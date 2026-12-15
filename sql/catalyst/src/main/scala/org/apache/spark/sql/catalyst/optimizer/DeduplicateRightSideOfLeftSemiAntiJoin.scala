@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
  * multiplies a right-side match (a left row is emitted or dropped based on the mere existence of
  * a match), so when the right side has few distinct values relative to its row count, grouping it
  * down to those distinct values with a map-side [[PartialAggregate]] before the join shrinks the
- * join's build side for free.
+ * join's right-side shuffle/build input.
  */
 object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
   with PartialAggregationHelper {
@@ -41,6 +41,7 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled ||
+        !conf.useHashAggregation ||
         plan.isInstanceOf[Subquery] ||
         !plan.containsPattern(LEFT_SEMI_OR_ANTI_JOIN)) {
       // See the matching check in `PushPartialAggregationThroughJoin.apply`: defer to the
@@ -49,12 +50,11 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
       return plan
     }
 
-    val allPlans = plan +: nonDppSubqueryPlans(plan)
-    val dppSides = dppProtectedBroadcastSides(allPlans)
+    val dppSides = dppProtectedBroadcastSides(plan)
     val blockedSides = computeBlockedPlans(plan, dppSides) {
       case (j @ Join(_, right, LeftSemiOrAnti(_), condition, _), blocked)
           if isEligibleForDedup(j, condition) && !blocked.contains(right.canonicalized) =>
-        Some((j, None, tryPartialDeduplicate(right)))
+        Some(ProposedJoinRewrite(j, None, tryPartialDeduplicate(right)))
       case _ => None
     }
 

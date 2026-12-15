@@ -54,10 +54,11 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * `groupingExps` (so every input row already maps to a distinct group under `groupingExps`,
    * e.g. a renamed/projected `Aggregate` or a `Distinct`).
    */
-  def isAlreadyReduced(plan: LogicalPlan, groupingExps: ExpressionSet): Boolean = plan match {
-    case _: Aggregate | _: PartialAggregate => true
-    case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
-  }
+  protected def isAlreadyReduced(plan: LogicalPlan, groupingExps: ExpressionSet): Boolean =
+    plan match {
+      case _: Aggregate | _: PartialAggregate => true
+      case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
+    }
 
   /**
    * Whether `plan` is already deduplicated and should not be wrapped in another full-row dedup
@@ -69,7 +70,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    *    every entry in `distinctKeys` is by construction a subset of `plan.output` -- including the
    *    empty `ExpressionSet()` from a 0-key global aggregate).
    */
-  def isAlreadyDeduplicated(plan: LogicalPlan): Boolean = plan match {
+  private def isAlreadyDeduplicated(plan: LogicalPlan): Boolean = plan match {
     case _: Aggregate | _: PartialAggregate | Project(_, _: PartialAggregate) => true
     case _ => plan.distinctKeys.nonEmpty
   }
@@ -83,7 +84,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * (e.g. `(ca_zip, ca_country, ca_state)` on `customer_address`), while columns from distinct
    * leaf relations are multiplied independently.
    */
-  def estimatedReductionRatio(
+  protected def estimatedReductionRatio(
       groupingAttrs: Seq[Attribute],
       plan: LogicalPlan): Double = {
     plan.stats.rowCount.filter(_ > 0).map { rows =>
@@ -123,7 +124,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * Whether a reduction ratio from [[estimatedReductionRatio]] clears the configured benefit
    * threshold, i.e. pushing a partial aggregation/dedup down is estimated to be worth it.
    */
-  def meetsBenefitRatio(ratio: Double): Boolean =
+  protected def meetsBenefitRatio(ratio: Double): Boolean =
     ratio <= conf.partialAggregationOptimizationBenefitRatio
 
   private def findLeaf(plan: LogicalPlan): Option[LeafNode] = plan match {
@@ -226,7 +227,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    *    on to a later expression that can tell them apart (e.g. `CAST(d AS STRING)`). Also excludes
    *    a `UserDefinedType` whose hidden `sqlType` could wrap floats or non-binary collations.
    */
-  def tryPartialDeduplicate(plan: LogicalPlan): Option[PartialAggregate] = {
+  protected def tryPartialDeduplicate(plan: LogicalPlan): Option[PartialAggregate] = {
     if (!conf.useHashAggregation || isAlreadyDeduplicated(plan)) {
       return None
     }
@@ -248,19 +249,22 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
   }
 
   /**
-   * All non-DPP subqueries reachable from `plan`, at any nesting depth. Mirrors
-   * [[org.apache.spark.sql.catalyst.plans.QueryPlan.subqueriesAll]], but excludes a
+   * All non-DPP subqueries reachable from `plan`, at any nesting depth. Excludes a
    * [[DynamicPruningSubquery]]'s own build plan, which [[dppProtectedBroadcastSides]] protects
-   * separately: its `buildQuery` is a snapshot `PartitionPruning` froze for broadcast-reuse
-   * matching, and must never be treated as just another subquery to push into.
+   * separately.
    */
-  def nonDppSubqueryPlans(plan: LogicalPlan): Seq[LogicalPlan] = {
-    val direct = plan.flatMap(_.expressions.filter(_.containsPattern(PLAN_EXPRESSION)).flatMap(
-      _.collect {
-        case _: DynamicPruningSubquery => Nil
-        case e: PlanExpression[LogicalPlan @unchecked] => Seq(e.plan)
-      }.flatten))
-    direct ++ direct.flatMap(nonDppSubqueryPlans)
+  private def nonDppSubqueryPlans(plan: LogicalPlan): Seq[LogicalPlan] = {
+    val result = new ArrayBuffer[LogicalPlan]()
+    def collect(p: LogicalPlan): Unit = {
+      p.foreach { node =>
+        forEachNonDppSubquery(node) { sub =>
+          result += sub
+          collect(sub)
+        }
+      }
+    }
+    collect(plan)
+    result.toSeq
   }
 
   /**
@@ -346,6 +350,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     }
     val bypassedPartial = conf.bypassPartialAggregation &&
       !aggExprs.exists(_.isDistinct) &&
+      !aggExprs.exists(_.aggregateFunction.isInstanceOf[PythonAggregate]) &&
       !hasSessionWindow
     allPythonUdafs || bypassedPartial
   }
@@ -361,12 +366,24 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
   }
 
   /**
+   * Candidate rewrite proposed by a rule for a matched node during [[computeBlockedPlans]]:
+   * `newLeft`/`newRight` are the candidate rewritten children of `join` (`None` if unchanged),
+   * and `newAggChild` is the candidate rewritten child of an enclosing `Aggregate` (`None` if
+   * unchanged or when the matched node is a bare `Join`).
+   */
+  protected case class ProposedJoinRewrite(
+      join: Join,
+      newLeft: Option[LogicalPlan],
+      newRight: Option[LogicalPlan],
+      newAggChild: Option[LogicalPlan] = None)
+
+  /**
    * Closes `blocked` over every descendant of each of its members, including the plans of any
    * non-DPP subquery expressions hosted on those descendants: once a plan is blocked (for either
    * DPP broadcast reuse or `ReuseExchange`), nothing inside it may be rewritten either, since
    * rewriting a child or embedded subquery would change the blocked plan's canonicalized form.
    */
-  def blockedDescendants(plans: Seq[LogicalPlan], blocked: Set[LogicalPlan]): Set[LogicalPlan] = {
+  private def blockedDescendants(root: LogicalPlan, blocked: Set[LogicalPlan]): Set[LogicalPlan] = {
     if (blocked.isEmpty) {
       return blocked
     }
@@ -379,7 +396,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       forEachNonDppSubquery(plan)(walk(_, isBlocked))
       plan.children.foreach(walk(_, isBlocked))
     }
-    plans.foreach(walk(_, inherited = false))
+    walk(root, inherited = false)
     result.toSet
   }
 
@@ -398,24 +415,25 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    *  - Non-equi joins: broadcast of the `getNonEquiJoinBuildSide` side (empty when planned as a
    *    Cartesian product).
    *  - `Window` (with non-empty `partitionSpec`) and grouped `Aggregate`s planned without a
-   *    partial phase (all-`PythonUDAF` or `bypassPartialAggregation`): their child with `None`.
+   *    partial phase (all-`PythonUDAF` or `bypassPartialAggregation`): their child with its
+   *    proposed rewritten canonical form (`None` when unchanged).
    *
-   * `proposeJoinSides` returns the exact candidate rewritten `(left, right)` children for a
-   * matched node under the current blocked set (`Some(rewritten)` when wrapped, `None` when
-   * unchanged). Any `ExchangeKey` whose consumers disagree (`sigs.size > 1`) blocks its plan, and
-   * all blocked plans (conflicting exchanges plus `dppProtectedSides`) are closed over their
-   * descendants and embedded non-DPP subqueries to a fixed point so bottom-up rewrites cannot
-   * alter a blocked plan's canonical form before its outer consumer checks the block.
+   * `proposeJoinSides` returns the exact candidate rewritten children for a matched node under the
+   * current blocked set (`Some(rewritten)` when wrapped, `None` when unchanged). Any
+   * `ExchangeKey` whose consumers disagree (`sigs.size > 1`) blocks its plan, and all blocked
+   * plans (conflicting exchanges plus `dppProtectedSides`) are closed over their descendants and
+   * embedded non-DPP subqueries to a fixed point so bottom-up rewrites cannot alter a blocked
+   * plan's canonical form before its outer consumer checks the block.
    */
   protected def computeBlockedPlans(
       root: LogicalPlan,
       dppProtectedSides: Set[LogicalPlan])(
-      proposeJoinSides: (LogicalPlan, Set[LogicalPlan]) =>
-        Option[(Join, Option[LogicalPlan], Option[LogicalPlan])]): Set[LogicalPlan] = {
+      proposeJoinSides: (LogicalPlan, Set[LogicalPlan]) => Option[ProposedJoinRewrite])
+    : Set[LogicalPlan] = {
     if (!conf.exchangeReuseEnabled) {
       return Set.empty
     }
-    var blocked = blockedDescendants(Seq(root), dppProtectedSides)
+    var blocked = blockedDescendants(root, dppProtectedSides)
     var converged = false
     while (!converged) {
       val consumers = mutable.HashMap.empty[ExchangeKey, mutable.Set[Option[LogicalPlan]]]
@@ -427,7 +445,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       def walk(p: LogicalPlan): Unit = {
         forEachNonDppSubquery(p)(walk)
         proposeJoinSides(p, blocked) match {
-          case Some((j, newLeftOpt, newRightOpt)) =>
+          case Some(ProposedJoinRewrite(j, newLeftOpt, newRightOpt, newAggChildOpt)) =>
             val (leftKeys, rightKeys) = joinExchangeKeys(j)
             record(leftKeys, newLeftOpt.map(_.canonicalized))
             record(rightKeys, newRightOpt.map(_.canonicalized))
@@ -443,7 +461,8 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
             p match {
               case a: Aggregate if hasDirectShuffleExchange(a) =>
                 record(
-                  Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
+                  Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)),
+                  newAggChildOpt.map(_.canonicalized))
               case _ =>
             }
             walk(j.left)
@@ -472,21 +491,30 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       if (added.isEmpty) {
         converged = true
       } else {
-        blocked = blocked ++ blockedDescendants(Seq(root), added)
+        blocked = blocked ++ blockedDescendants(root, added)
       }
     }
     blocked
   }
 
-  // `plan` without any top-level DPP filter conjuncts, e.g. after `PushDownPredicates` /
-  // `BooleanSimplification` have combined a DPP filter with other predicates into one `Filter`.
-  private def withoutDppFilters(plan: LogicalPlan): LogicalPlan = plan match {
-    case Filter(condition, child) if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
-      val newChild = withoutDppFilters(child)
-      val kept = splitConjunctivePredicates(condition)
-        .filterNot(_.isInstanceOf[DynamicPruningSubquery])
-      kept.reduceOption(And).map(Filter(_, newChild)).getOrElse(newChild)
-    case _ => plan
+  // `plan` with all DPP filter conjuncts stripped (traversing through `Project`/`Filter`/`Join`
+  // so DPP filters pushed below a `Project` by `PushDownPredicates` still match frozen snapshots).
+  private def withoutDppFilters(plan: LogicalPlan): LogicalPlan = {
+    if (!plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
+      plan
+    } else {
+      plan.transformUpWithPruning(_.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
+        case f @ Filter(condition, child)
+            if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
+          val conjuncts = splitConjunctivePredicates(condition)
+          val kept = conjuncts.filterNot(_.isInstanceOf[DynamicPruningSubquery])
+          if (kept.size == conjuncts.size) {
+            f
+          } else {
+            kept.reduceOption(And).map(Filter(_, child)).getOrElse(child)
+          }
+      }
+    }
   }
 
   // The plans whose broadcast a DPP filter may reuse: its build plan, and for an `onlyInBroadcast`
@@ -496,55 +524,49 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       .map(_.sourcePlan).toSeq
 
   // The join sides, anywhere in `plan`, that a broadcast hash join could broadcast, paired with
-  // their DPP-filter-stripped form (a build side may itself carry an unrelated DPP filter from a
-  // different, smaller broadcast join further pruning it).
-  private def broadcastablePlans(
-      plan: LogicalPlan): Seq[(LogicalPlan, LogicalPlan)] = plan.flatMap {
-    // AQE plans a DPP filter as `true` even if a null-aware anti join broadcasts its build plan.
-    // Without AQE, physical planning keeps such a filter, though the filter builds its own
-    // broadcast.
-    case ExtractSingleColumnNullAwareAntiJoin(_, _) if conf.adaptiveExecutionEnabled => Nil
-    case join: Join =>
-      getBroadcastHashJoinBuildSide(join, conf).map {
-        case BuildLeft => join.left
-        case BuildRight => join.right
-      }.map(side => side -> withoutDppFilters(side)).toSeq
-    case _ => Nil
-  }
+  // their DPP-filter-stripped form.
+  private def broadcastablePlans(plan: LogicalPlan): Seq[(LogicalPlan, LogicalPlan)] =
+    plan.flatMap {
+      // Under AQE, a DPP filter does not reuse a null-aware anti join's broadcast (degrading to
+      // `true` when `onlyInBroadcast` or a standalone SubqueryExec otherwise). Without AQE,
+      // physical planning keeps such a filter, though the filter builds its own broadcast.
+      case ExtractSingleColumnNullAwareAntiJoin(_, _) if conf.adaptiveExecutionEnabled => Nil
+      case join: Join =>
+        getBroadcastHashJoinBuildSide(join, conf).map {
+          case BuildLeft => join.left
+          case BuildRight => join.right
+        }.map(side => side -> withoutDppFilters(side)).toSeq
+      case _ => Nil
+    }
 
   /**
-   * Canonicalized join sides, anywhere in `plans`, whose broadcast a DPP filter anywhere in
-   * `plans` may reuse. `PlanDynamicPruningFilters` / `PlanAdaptiveDynamicPruningFilters` only
+   * Canonicalized join sides, anywhere in `plan` (and its non-DPP subqueries), whose broadcast a
+   * DPP filter may reuse. `PlanDynamicPruningFilters` / `PlanAdaptiveDynamicPruningFilters` only
    * reuse a broadcast whose build side has the exact same result as the
    * [[DynamicPruningSubquery]]'s own build plan -- a snapshot `PartitionPruning` captured when it
-   * ran, long before this rule. Reshaping the actual build side after that makes the two diverge,
-   * silently turning the filter into `true` (no pruning) at planning time instead of failing
-   * loudly. A rule that can reshape a join's build side must leave every side in this set alone
-   * (together with [[blockedDescendants]], since the frozen build plan may itself contain a
-   * nested occurrence, e.g. `Aggregate(Join(...))`).
+   * ran, long before this rule. Reshaping the actual build side after that breaks broadcast reuse
+   * (degrading `onlyInBroadcast` filters to `true` and forcing non-`onlyInBroadcast` filters to
+   * fall back to a duplicate `SubqueryExec`). A rule that can reshape a join's build side must
+   * leave every side in this set alone (together with [[blockedDescendants]], since the frozen
+   * build plan may itself contain a nested occurrence, e.g. `Aggregate(Join(...))`).
    *
    * Includes both the build side as it actually appears in the plan (`join.left`/`join.right`,
-   * the one `benefitRatioForSide` is called with) and its DPP-filter-stripped form (what the
-   * snapshot is matched against): a build side pruned by another, unrelated DPP filter would
-   * otherwise only have its stripped form protected, missing the actual, filter-wrapped node a
-   * rule checks against.
+   * the node the rules check against `blockedSides`) and its DPP-filter-stripped form.
    */
-  def dppProtectedBroadcastSides(plans: Seq[LogicalPlan]): Set[LogicalPlan] = {
-    // Physical planning reuses a broadcast only with exchange reuse on; without it, a DPP filter
-    // always degrades to `true` regardless of the build side's shape, so there is nothing to
-    // protect.
-    if (!conf.exchangeReuseEnabled) {
+  protected def dppProtectedBroadcastSides(plan: LogicalPlan): Set[LogicalPlan] = {
+    if (!conf.exchangeReuseEnabled || !plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
       return Set.empty
     }
-    val dppPlans = plans.flatMap(_.flatMap {
-      case Filter(condition, _) =>
+    val allPlans = plan +: nonDppSubqueryPlans(plan)
+    val dppPlans = allPlans.flatMap(_.flatMap {
+      case Filter(condition, _) if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
         splitConjunctivePredicates(condition).collect { case dpp: DynamicPruningSubquery => dpp }
       case _ => Nil
-    }).flatMap(dppReusablePlans)
+    }).flatMap(dppReusablePlans).map(withoutDppFilters)
     if (dppPlans.isEmpty) {
       Set.empty
     } else {
-      plans.flatMap(broadcastablePlans).collect {
+      allPlans.flatMap(broadcastablePlans).collect {
         case (raw, stripped) if dppPlans.exists(_.sameResult(stripped)) =>
           Seq(raw.canonicalized, stripped.canonicalized)
       }.flatten.toSet
@@ -560,7 +582,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
    * those build plans. Does not accept a `RuleId`, because both rules read plan-wide state computed
    * per invocation and run in a `Once` batch (see `TreeNode.transformUpWithPruning`).
    */
-  def transformUpSkippingDppBuildPlans(
+  protected def transformUpSkippingDppBuildPlans(
       plan: LogicalPlan,
       cond: TreePatternBits => Boolean)(
       f: PartialFunction[LogicalPlan, LogicalPlan]): LogicalPlan = {

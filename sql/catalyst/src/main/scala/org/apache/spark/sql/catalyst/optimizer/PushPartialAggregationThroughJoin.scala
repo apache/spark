@@ -20,7 +20,6 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
@@ -32,7 +31,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, PLAN_EX
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, Decimal, DecimalType, DoubleType, IntegralType, LongType, NumericType}
+import org.apache.spark.sql.types.{Decimal, DecimalType, DoubleType, IntegralType, NumericType}
 
 /**
  * Pushes map-side-only [[PartialAggregate]] operator(s) below one or both sides of an inner
@@ -124,7 +123,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         canPushUnconditionallyInternal(u.child)
       case _ => false
     }
-    case _: Alias | _: If | _: CaseWhen =>
+    case _: Alias | _: If | _: CaseWhen | _: Upper | _: Lower =>
       expr.children.forall(canPushUnconditionallyInternal)
     case _ if ExprUtils.isTotalOperator(expr) || isOverflowFreeArithmetic(expr) =>
       expr.children.forall(canPushUnconditionallyInternal)
@@ -174,63 +173,6 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       deferred.copyTagsFrom(s)
       deferred
     case other: DeclarativeAggregate => other
-  }
-
-  private def toTemplateFunction(targetFn: DeclarativeAggregate): DeclarativeAggregate = {
-    val templateFn = CurrentOrigin.withOrigin(targetFn.origin) {
-      targetFn match {
-        case _: Count => Count(Literal(1))
-        case other =>
-          val placeholderChildren = other.children.map(c => Literal.create(null, c.dataType))
-          other.withNewChildren(placeholderChildren).asInstanceOf[DeclarativeAggregate]
-      }
-    }
-    templateFn.copyTagsFrom(targetFn)
-    templateFn
-  }
-
-  private def castIfNeeded(e: Expression, dt: DataType): Expression =
-    if (e.dataType == dt) e else Cast(e, dt)
-
-  // Builds the 1-row partial buffer expressions for an aggregate whose owning side was NOT
-  // pushed, so it can be scaled by the opposite pushed side's multiplicity inside MergeBuffer.
-  private def singleRowBufferExprs(fn: DeclarativeAggregate): Seq[Expression] = fn match {
-    case DeferredIntegralSum(child, _) =>
-      if (child.nullable) {
-        val v = castIfNeeded(KnownNotNull(child), LongType)
-        Seq(
-          If(IsNull(child), Literal(0L), v),
-          If(IsNull(child), Literal(0L), ShiftRight(v, Literal(63))),
-          IsNull(child))
-      } else {
-        val v = castIfNeeded(child, LongType)
-        Seq(v, ShiftRight(v, Literal(63)), Literal(false))
-      }
-    case s @ Sum(child, _) =>
-      val dt = s.dataType
-      if (dt.isInstanceOf[DecimalType]) {
-        if (child.nullable) {
-          Seq(
-            If(IsNull(child), Literal.default(dt), castIfNeeded(KnownNotNull(child), dt)),
-            IsNull(child))
-        } else {
-          Seq(castIfNeeded(child, dt), Literal(false))
-        }
-      } else {
-        Seq(castIfNeeded(child, dt))
-      }
-    case a @ Average(child, _) =>
-      val dt = a.sumDataType
-      if (child.nullable) {
-        Seq(
-          If(IsNull(child), Literal.default(dt), castIfNeeded(KnownNotNull(child), dt)),
-          If(IsNull(child), Literal(0L), Literal(1L)))
-      } else {
-        Seq(castIfNeeded(child, dt), Literal(1L))
-      }
-    case other =>
-      throw SparkException.internalError(
-        s"Unsupported aggregate function $other in singleRowBufferExprs")
   }
 
   private def buildPartialSideSpec(
@@ -381,6 +323,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
         sideGroupingExps: Seq[NamedExpression],
         sideColAggs: Seq[AggregateExpression]): Option[Double] = {
       if (blockedSides.contains(sidePlan.canonicalized) ||
+          !sideKeys.forall(canPushUnconditionally) ||
           !sideProjectList.forall(canPushUnconditionally) ||
           !sideColAggs.forall(_.aggregateFunction.children.forall(canPushUnconditionally))) {
         return None
@@ -415,15 +358,11 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       return agg
     }
 
-    // Guard against SortAggregateExec fallback (e.g. MIN/MAX/FIRST/LAST on StringType or
-    // useHashAggregation = false): a pushed SortAggregateExec adds a full local SortExec with no
-    // adaptive partial aggregation bypass.
+    // Guard against SortAggregateExec fallback (e.g. MIN/MAX/FIRST/LAST on StringType): a pushed
+    // SortAggregateExec adds a full local SortExec with no adaptive partial aggregation bypass.
     def supportsHashForSide(
         sideAggs: Seq[AggregateExpression],
         groupingExps: Seq[Expression]): Boolean = {
-      if (!conf.useHashAggregation) {
-        return false
-      }
       val bufAttrs =
         sideAggs.flatMap(ae => toTargetFunction(ae.aggregateFunction).aggBufferAttributes)
       Aggregate.supportsHashAggregate(bufAttrs, groupingExps)
@@ -531,7 +470,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       sideSpecOpt match {
         case Some(spec) =>
           val (targetFn, bufAttrs) = spec.entryByKey(key)
-          val templateFn = toTemplateFunction(targetFn)
+          val templateFn = MergeBuffer.toTemplateFunction(targetFn)
           val multOpt = if (needsMultiplicity(ae)) otherMultAttr else None
           val mergeFn = CurrentOrigin.withOrigin(targetFn.origin) {
             MergeBuffer(templateFn, bufAttrs, multOpt, countEvalContext)
@@ -559,8 +498,8 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
                 ae.copy(aggregateFunction = mergeFn, mode = Complete)
               case fn =>
                 val targetFn = toTargetFunction(extractSingleRowChild(fn))
-                val templateFn = toTemplateFunction(targetFn)
-                val singleBuf = singleRowBufferExprs(targetFn)
+                val templateFn = MergeBuffer.toTemplateFunction(targetFn)
+                val singleBuf = MergeBuffer.singleRowBufferExprs(targetFn)
                 val mergeFn = CurrentOrigin.withOrigin(targetFn.origin) {
                   MergeBuffer(templateFn, singleBuf, Some(m), countEvalContext)
                 }
@@ -657,12 +596,9 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
     join.joinType match {
       case Inner | LeftOuter | RightOuter | FullOuter | Cross
           if join.condition.forall(_.deterministic) && aggExprs.forall(_.isDistinct) =>
-        val newPlan = deduplicateJoinChildren(join, blockedSides, dppProtectedSides) match {
-          case Some(newJoin) =>
-            agg.copy(child = projectListOpt.map(Project(_, newJoin)).getOrElse(newJoin))
-          case None => agg
+        deduplicateJoinChildren(join, blockedSides, dppProtectedSides).map { newJoin =>
+          agg.copy(child = projectListOpt.map(Project(_, newJoin)).getOrElse(newJoin))
         }
-        Some(newPlan)
       case _ => None
     }
   }
@@ -678,6 +614,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       case ExtractEquiJoinKeys(Inner, leftKeys, rightKeys, None, _, _, _, _)
           if join.condition.forall(_.deterministic) &&
             !join.condition.exists(_.containsPattern(PLAN_EXPRESSION)) &&
+            ExtractEquiJoinKeys.nullSafeKeysWithNullDefault(leftKeys).isEmpty &&
             agg.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
             aggExprs.forall(isPushableAggExpr) =>
         Some(pushAggThroughJoin(agg, aggExprs, projectListOpt, leftKeys, rightKeys, join,
@@ -705,6 +642,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
 
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!conf.partialAggregationOptimizationEnabled ||
+        !conf.useHashAggregation ||
         plan.isInstanceOf[Subquery] ||
         !plan.containsAllPatterns(AGGREGATE, JOIN)) {
       // `OptimizeSubqueries` eagerly runs the full optimizer (including this rule) on each
@@ -717,8 +655,7 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
       return plan
     }
 
-    val allPlans = plan +: nonDppSubqueryPlans(plan)
-    val dppSides = dppProtectedBroadcastSides(allPlans)
+    val dppSides = dppProtectedBroadcastSides(plan)
 
     def rewriteAgg(
         agg: Aggregate,
@@ -737,12 +674,13 @@ object PushPartialAggregationThroughJoin extends Rule[LogicalPlan]
           if isEligibleForPush(agg, groupingExps, aggExps, projectListOpt, j) =>
         val rewritten = rewriteAgg(agg, j, projectListOpt, blocked)
         if (rewritten eq agg) {
-          Some((j, None, None))
+          Some(ProposedJoinRewrite(j, None, None, None))
         } else {
-          val newJoin = rewritten.collectFirst { case nj: Join => nj }.get
+          val newAggChild = rewritten.asInstanceOf[Aggregate].child
+          val newJoin = newAggChild.collectFirst { case nj: Join => nj }.get
           val newLeftOpt = if (newJoin.left ne j.left) Some(newJoin.left) else None
           val newRightOpt = if (newJoin.right ne j.right) Some(newJoin.right) else None
-          Some((j, newLeftOpt, newRightOpt))
+          Some(ProposedJoinRewrite(j, newLeftOpt, newRightOpt, Some(newAggChild)))
         }
       case _ => None
     }

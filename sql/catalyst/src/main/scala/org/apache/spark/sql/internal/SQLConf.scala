@@ -4153,15 +4153,17 @@ object SQLConf {
         "RewriteDistinctAggregates). " +
         "3. Partially deduplicate the right side of a left semi/anti join. " +
         "These rules run late in SparkOptimizer (after join reorder, runtime filter injection, " +
-        "and subquery/distinct rewrites) and rely on cost-based statistics (see " +
-        "'spark.sql.cbo.enabled'); without collected statistics the estimated ratio defaults to " +
-        "1.0 (so values strictly below 1.0 are a no-op without stats, while 1.0 bypasses the " +
-        "CBO reduction-ratio threshold). A pushed partial aggregation whose estimated reduction " +
-        "does not materialize still hashes every row of its side and sends its buffer rows into " +
-        "the join; enabling 'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled', " +
-        "off by default, lets it pass rows through once it observes that it is not reducing " +
-        "them, though passed-through rows still keep their aggregation buffer columns into the " +
-        "join and are merged by the aggregate above the join.")
+        "and subquery/distinct rewrites) and rely on cost-based statistics (requiring " +
+        "'spark.sql.cbo.enabled=true' and collected table/column statistics); without them the " +
+        "estimated ratio defaults to 1.0 (so values strictly below 1.0 are a no-op without " +
+        "stats, while 1.0 bypasses the CBO reduction-ratio threshold). A pushed partial " +
+        "aggregation whose estimated reduction does not materialize still hashes every row of " +
+        "its side and sends its output rows into the join; enabling " +
+        "'spark.sql.execution.aggregate.adaptivePartialAggregation.enabled', off by default, " +
+        "lets it pass rows through once it observes that it is not reducing them (buffered " +
+        "aggregates still keep their aggregation buffer columns into the join for the post-join " +
+        "aggregate to merge, while group-only deduplication passes raw grouping-key rows " +
+        "straight through).")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doubleConf
@@ -5689,10 +5691,11 @@ object SQLConf {
         "rows enough to be worthwhile. Once bypassed, the remaining input rows are passed " +
         "through as single-row partial aggregation buffers for the final aggregation (or, for a " +
         "partial aggregation pushed below a join via " +
-        "'spark.sql.optimizer.partialAggregationOptimization.benefitRatio', the aggregate above " +
-        "the join) to merge, which avoids the cost of maintaining and spilling a large " +
-        "aggregation map with little reduction benefit. Disabled by default. This applies only " +
-        "to hash aggregation with grouping keys.")
+        "'spark.sql.optimizer.partialAggregationOptimization.benefitRatio', for the join and " +
+        "any post-join aggregate to merge, or for a group-only deduplication to pass raw " +
+        "grouping-key rows straight into the join), which avoids the cost of maintaining and " +
+        "spilling a large aggregation map with little reduction benefit. Disabled by default. " +
+        "This applies only to hash aggregation with grouping keys.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

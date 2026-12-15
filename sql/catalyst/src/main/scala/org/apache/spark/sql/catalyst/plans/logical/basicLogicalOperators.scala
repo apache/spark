@@ -1547,8 +1547,8 @@ object Aggregate {
  *
  * Unlike [[Aggregate]], `groupingExpressions` has type `Seq[Attribute]` because
  * `PartialAggregate` never introduces new aliases for its grouping keys and has no separate
- * output projection list: its output schema is directly `groupingExpressions ++ bufferAttributes`,
- * matching `BaseAggregateExec.groupingExpressions`.
+ * output projection list: its output schema is directly `groupingExpressions ++ bufferAttributes`
+ * (every `Attribute` is a `NamedExpression`, satisfying `BaseAggregateExec.groupingExpressions`).
  *
  * When `aggregateExpressions` is empty (and `bufferAttributes` is empty), this operator acts as
  * a partition-local deduplicator over `groupingExpressions`.

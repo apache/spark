@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Partial}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.SizeInBytesOnlyStatsPlanVisitor
 import org.apache.spark.sql.internal.SQLConf
 
 
@@ -178,8 +179,29 @@ class AggregateEstimationSuite extends StatsEstimationTestBase with PlanTest {
       pa.invalidateStatsCache()
       val stats = pa.stats
       assert(stats.rowCount === Some(BigInt(10)))
+      assert(stats.sizeInBytes === BigInt(10 * (8 + 4 + 8)))
       assert(stats.attributeStats.contains(keyAttr))
       assert(!stats.attributeStats.contains(droppedAttr))
+
+      // Pure deduplication (`bufferAttributes.isEmpty`) over a compressed scan whose on-disk
+      // `sizeInBytes` is smaller than uncompressed `getOutputSize` must not inflate `sizeInBytes`.
+      val compressedChild = StatsTestPlan(
+        outputList = Seq(keyAttr, droppedAttr),
+        rowCount = 500000,
+        size = Some(BigInt(2L * 1024 * 1024)),
+        attributeStats = AttributeMap(Seq("key12", "key11").map(nameToColInfo)))
+      val dedupFull = PartialAggregate(
+        compressedChild.output, Nil, Nil, compressedChild)
+      assert(dedupFull.stats.sizeInBytes === BigInt(2L * 1024 * 1024))
+      val dedupSubset = PartialAggregate(Seq(keyAttr), Nil, Nil, compressedChild)
+      assert(dedupSubset.stats.sizeInBytes === BigInt(2L * 1024 * 1024))
+
+      // Missing rowCount falls back cleanly to SizeInBytesOnly under CBO_ENABLED = true.
+      val noRowCountChild = LocalRelation(keyAttr, droppedAttr)
+      val noRowCountPa = PartialAggregate(Seq(keyAttr), Seq(cntExpr), Seq(bufAttr), noRowCountChild)
+      assert(noRowCountPa.stats.rowCount.isEmpty)
+      assert(noRowCountPa.stats.sizeInBytes ===
+        SizeInBytesOnlyStatsPlanVisitor.visit(noRowCountPa).sizeInBytes)
     }
 
     withSQLConf(SQLConf.CBO_ENABLED.key -> "false") {

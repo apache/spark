@@ -18,13 +18,13 @@
 package org.apache.spark.sql.catalyst.expressions.aggregate
 
 import org.apache.spark.QueryContext
-import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult}
+import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, FunctionRegistry, TypeCheckResult}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{EvalMode, _}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{SUM, TreePattern}
-import org.apache.spark.sql.catalyst.util.TypeUtils
+import org.apache.spark.sql.catalyst.util.{TypeUtils, UnsignedMath}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -57,7 +57,7 @@ case class Sum(
 
   def this(child: Expression) = this(child, NumericEvalContext.fromSQLConf(SQLConf.get))
 
-  private def shouldTrackIsEmpty: Boolean = resultType match {
+  private[aggregate] def shouldTrackIsEmpty: Boolean = resultType match {
     case _: DecimalType => true
     // For try_sum(), the result of following data types can be null on overflow.
     // Thus we need additional buffer to keep track of whether overflow happens.
@@ -204,6 +204,39 @@ case class Sum(
     copy(child = newChild)
 }
 
+// scalastyle:off line.size.limit
+@ExpressionDescription(
+  usage = "_FUNC_(expr) - Returns the sum calculated from values of a group and the result is null on overflow.",
+  arguments = """
+    Arguments:
+      * expr - The expression to sum over the group.
+        An expression that evaluates to a numeric or interval.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(col) FROM VALUES (5), (10), (15) AS tab(col);
+       30
+      > SELECT _FUNC_(col) FROM VALUES (NULL), (10), (15) AS tab(col);
+       25
+      > SELECT _FUNC_(col) FROM VALUES (NULL), (NULL) AS tab(col);
+       NULL
+      > SELECT _FUNC_(col) FROM VALUES (9223372036854775807L), (1L) AS tab(col);
+       NULL
+  """,
+  since = "3.3.0",
+  group = "agg_funcs")
+// scalastyle:on line.size.limit
+object TrySumExpressionBuilder extends ExpressionBuilder {
+  override def build(funcName: String, expressions: Seq[Expression]): Expression = {
+    val numArgs = expressions.length
+    if (numArgs == 1) {
+      Sum(expressions.head, NumericEvalContext(EvalMode.TRY))
+    } else {
+      throw QueryCompilationErrors.wrongNumArgsError(funcName, Seq(1, 2), numArgs)
+    }
+  }
+}
+
 /**
  * An internal 128-bit variant of ANSI/TRY integral [[Sum]] used when pushing a
  * [[org.apache.spark.sql.catalyst.plans.logical.PartialAggregate]] below an inner join.
@@ -230,7 +263,8 @@ case class DeferredIntegralSum(
     evalContext.evalMode == EvalMode.ANSI || evalContext.evalMode == EvalMode.TRY,
     s"DeferredIntegralSum requires ANSI or TRY eval mode, got ${evalContext.evalMode}")
 
-  override def prettyName: String = "sum"
+  override def prettyName: String =
+    getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("sum")
 
   override def nullable: Boolean = true
 
@@ -296,8 +330,10 @@ case class DeferredIntegralSum(
 }
 
 object DeferredIntegralSum {
-  private val legacyEvalContext = NumericEvalContext(EvalMode.LEGACY)
-  private val tryEvalContext = NumericEvalContext(EvalMode.TRY)
+  private val legacyEvalContext =
+    NumericEvalContext(EvalMode.LEGACY, allowDecimalPrecisionLoss = true)
+  private val tryEvalContext =
+    NumericEvalContext(EvalMode.TRY, allowDecimalPrecisionLoss = true)
 
   /**
    * Exact signed 128-bit addition `(hi1, lo1) + (hi2, lo2)`, setting `hi = null` on 128-bit
@@ -325,10 +361,11 @@ object DeferredIntegralSum {
 
   /**
    * Exact signed 128-bit `(hiBuf, loBuf)` multiplied by a non-null positive 64-bit `Long`
-   * multiplicity `m >= 1`. Since `m >= 1`, `unsigned(m) == m`, so `UnsignedMultiplyHigh(loBuf, m)`
-   * yields the exact unsigned high 64 bits `uMulHi in [0, m - 1]`. When `hiBuf < 0`,
-   * `hiBuf * m + uMulHi` is rewritten as `(hiBuf + 1) * m + (uMulHi - m)` so neither intermediate
-   * term can spuriously underflow `Long.MinValue` when the true 128-bit product fits.
+   * multiplicity `m >= 1`. Since `m >= 1`, `unsigned(m) == m`, so
+   * [[UnsignedMath.multiplyHigh]] yields the exact unsigned high 64 bits `uMulHi in [0, m - 1]`.
+   * When `hiBuf < 0`, `hiBuf * m + uMulHi` is rewritten as `(hiBuf + 1) * m + (uMulHi - m)` so
+   * neither intermediate term can spuriously underflow `Long.MinValue` when the true 128-bit
+   * product fits.
    */
   private[aggregate] def scale128(
       loBuf: Expression,
@@ -349,9 +386,8 @@ object DeferredIntegralSum {
 }
 
 /**
- * Internal expression computing the unsigned high 64 bits of the 128-bit product of two `Long`
- * values using Java 9+ `Math.multiplyHigh` (compatible with both Java 17 and Java 21 HotSpot
- * intrinsics), used by [[DeferredIntegralSum.scale128]].
+ * Internal Catalyst expression delegating to [[UnsignedMath.multiplyHigh]] for
+ * [[DeferredIntegralSum.scale128]] without reflection or mutable codegen state.
  */
 private[aggregate] case class UnsignedMultiplyHigh(left: Expression, right: Expression)
   extends BinaryExpression with ExpectsInputTypes {
@@ -362,51 +398,14 @@ private[aggregate] case class UnsignedMultiplyHigh(left: Expression, right: Expr
 
   override def dataType: DataType = LongType
 
-  override protected def nullSafeEval(input1: Any, input2: Any): Any = {
-    val x = input1.asInstanceOf[Long]
-    val y = input2.asInstanceOf[Long]
-    java.lang.Math.multiplyHigh(x, y) + ((x >> 63) & y) + ((y >> 63) & x)
-  }
+  override protected def nullSafeEval(input1: Any, input2: Any): Any =
+    UnsignedMath.multiplyHigh(input1.asInstanceOf[Long], input2.asInstanceOf[Long])
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    defineCodeGen(ctx, ev, (x, y) =>
-      s"java.lang.Math.multiplyHigh($x, $y) + ((($x) >> 63) & ($y)) + ((($y) >> 63) & ($x))")
+    defineCodeGen(ctx, ev, (x, y) => s"${classOf[UnsignedMath].getName}.multiplyHigh($x, $y)")
 
   override protected def withNewChildrenInternal(
       newLeft: Expression,
       newRight: Expression): UnsignedMultiplyHigh =
     copy(left = newLeft, right = newRight)
-}
-
-// scalastyle:off line.size.limit
-@ExpressionDescription(
-  usage = "_FUNC_(expr) - Returns the sum calculated from values of a group and the result is null on overflow.",
-  arguments = """
-    Arguments:
-      * expr - The expression to sum over the group.
-        An expression that evaluates to a numeric or interval.
-  """,
-  examples = """
-    Examples:
-      > SELECT _FUNC_(col) FROM VALUES (5), (10), (15) AS tab(col);
-       30
-      > SELECT _FUNC_(col) FROM VALUES (NULL), (10), (15) AS tab(col);
-       25
-      > SELECT _FUNC_(col) FROM VALUES (NULL), (NULL) AS tab(col);
-       NULL
-      > SELECT _FUNC_(col) FROM VALUES (9223372036854775807L), (1L) AS tab(col);
-       NULL
-  """,
-  since = "3.3.0",
-  group = "agg_funcs")
-// scalastyle:on line.size.limit
-object TrySumExpressionBuilder extends ExpressionBuilder {
-  override def build(funcName: String, expressions: Seq[Expression]): Expression = {
-    val numArgs = expressions.length
-    if (numArgs == 1) {
-      Sum(expressions.head, NumericEvalContext(EvalMode.TRY))
-    } else {
-      throw QueryCompilationErrors.wrongNumArgsError(funcName, Seq(1, 2), numArgs)
-    }
-  }
 }
