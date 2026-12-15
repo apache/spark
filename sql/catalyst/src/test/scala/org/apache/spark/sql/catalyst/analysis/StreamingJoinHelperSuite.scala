@@ -565,6 +565,39 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(cutoff(ByValue(leftTime, conditionBoundsColumn = false)) === Some(5000L))
   }
 
+  // An input without a watermark of its own is never late-filtered. That is safe only because
+  // the other input, which has a watermark, is never evicted by a range condition: its cutoff
+  // would need a watermark on the input without one. A change that gives it a cutoff, for
+  // example through a cast or another column, fails this test, and must also late-filter the
+  // input without a watermark, or late rows of that input would silently miss matches.
+  test("the watermarked input of a join whose other input has no watermark is never evicted") {
+    import JoinStateEviction._
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val rightEnd = AttributeReference("rightEnd", TimestampType)()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val leftDate = AttributeReference("leftDate", DateType)()
+    val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, wholeInputFallback = false,
+      anySignCutoffs = false, evictWithoutOwnWatermark = true)
+    val rules = Seq(
+      defaultRules,
+      defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true),
+      defaultRules.copy(anySignCutoffs = true, inexactTermsAsExact = true),
+      JoinEvictionRules.legacy)
+    val conditions = Seq(
+      rightTime >= TimestampAddInterval(leftTime, Literal(Duration.ofSeconds(-5))),
+      rightTime >= leftTime &&
+        rightTime <= TimestampAddInterval(leftTime, Literal(Duration.ofMinutes(10))),
+      rightEnd >= leftTime,
+      rightTime >= Cast(leftDate, TimestampType, Some("UTC")),
+      Cast(rightTime, LongType) + Cast(leftTime, LongType) > Literal(100L))
+    for (r <- rules; condition <- conditions) {
+      assert(StreamingJoinHelper.stateEviction(Seq(rightTime, rightEnd), Seq(leftTime, leftDate),
+        None, Some(condition), r) === NotEvicted, s"$condition $r")
+    }
+  }
+
   test("eviction rules from the confs") {
     val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
       evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
