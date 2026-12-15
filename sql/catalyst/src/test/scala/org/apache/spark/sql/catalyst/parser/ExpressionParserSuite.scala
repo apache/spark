@@ -659,7 +659,7 @@ class ExpressionParserSuite extends AnalysisTest {
           assertEqual(s"c:$path", Alias(SemiStructuredExtract($"c", "$" + path, legacy), "")())
         }
         // The legacy mode keeps the names of the JSON path parser, which read `['*']` as a
-        // wildcard.
+        // wildcard and skipped the whitespace before a key.
         val starAlias = if (legacy) "a" else "*"
         assertEqual("c:a['*']",
           Alias(SemiStructuredExtract($"c", "$.a['*']", legacy), starAlias)())
@@ -672,6 +672,9 @@ class ExpressionParserSuite extends AnalysisTest {
         } else {
           assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
         }
+        val spaceAlias = if (legacy) "key" else " key"
+        assertEqual("c:[' key']",
+          Alias(SemiStructuredExtract($"c", "$[' key']", legacy), spaceAlias)())
         val alias = if (legacy) """a\nb""" else "a\nb"
         assertEqual("""c:['a\nb']""",
           Alias(SemiStructuredExtract($"c", """$['a\nb']""", legacy), alias)())

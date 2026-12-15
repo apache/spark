@@ -4821,9 +4821,11 @@ class AstBuilder extends DataTypeAstBuilder
         ctx = ctx)
     }
     // Before Spark 4.4, colon paths were named by the JSON path parser, which read a bracket key
-    // `'*'` as a wildcard, so the legacy mode still names the column after the last other key.
+    // `'*'` as a wildcard and skipped the whitespace before a key, so the legacy mode still names
+    // the column after the last other key, without its leading whitespace.
     val potentialAlias = parsedPath.get.collect {
-      case ObjectExtraction(name) if !(legacyPathBackslashAsLiteral && name == "*") => name
+      case ObjectExtraction(name) if !(legacyPathBackslashAsLiteral && name == "*") =>
+        if (legacyPathBackslashAsLiteral) name.replaceFirst("^\\s+", "") else name
     }.lastOption
     val node = SemiStructuredExtract(expression(ctx.col), path, legacyPathBackslashAsLiteral)
     potentialAlias.map { colName => Alias(node, colName)() }.getOrElse(node)
