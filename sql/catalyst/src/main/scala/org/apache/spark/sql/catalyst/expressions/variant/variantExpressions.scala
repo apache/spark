@@ -874,7 +874,7 @@ case object VariantGet {
         } else {
           invalidCast()
         }
-      case MapType(_: StringType, valueType, _) =>
+      case MapType(kt: StringType, valueType, _) if StringHelper.isPlainString(kt) =>
         if (variantType == Type.OBJECT) {
           val size = v.objectSize()
           val keyArray = new Array[Any](size)

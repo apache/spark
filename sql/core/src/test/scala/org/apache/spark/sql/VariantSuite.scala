@@ -1959,6 +1959,11 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
           sql("SELECT try_cast(parse_json('{\"a\":1}') AS VARCHAR(3)), " +
             "length(cast(parse_json('[1,2]') AS CHAR(8)))"),
           Row(null, 8))
+        // Map keys with CHAR/VARCHAR are rejected at analysis time by `VariantGet.checkDataType`.
+        val e = intercept[AnalysisException] {
+          sql("SELECT cast(parse_json('{\"abcd\":1}') AS MAP<VARCHAR(2), INT>)").collect()
+        }
+        assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e.getMessage)
       }
     }
   }
