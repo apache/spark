@@ -23,7 +23,8 @@ import java.util.UUID
 /** Lossless conversion between JVM UUIDs and the canonical, big-endian 16-byte row value. */
 private[spark] object UuidUtils {
   def toBytes(value: UUID): Array[Byte] = {
-    ByteBuffer.allocate(16)
+    ByteBuffer
+      .allocate(16)
       .putLong(value.getMostSignificantBits)
       .putLong(value.getLeastSignificantBits)
       .array()

@@ -87,24 +87,33 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
-  test("UUID row projections copy byte arrays") {
+  test("UUID row projections use BINARY copy semantics") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val input = UuidUtils.toBytes(values(2))
       val expected = input.clone()
       val reference = BoundReference(0, UuidType, nullable = true)
       val row = InternalRow(input)
       val unsafe = UnsafeProjection.create(Seq(reference))(row).copy()
-      val safe = SafeProjection.create(Seq(reference))(row)
-      val interpreted = new InterpretedSafeProjection(Seq(reference))(row)
       val unsafeInterpreted =
         InterpretedUnsafeProjection.createProjection(Seq(reference))(row).copy()
-      input(0) = 99
-      Seq(unsafe, safe, interpreted, unsafeInterpreted).foreach { projected =>
+      Seq(
+        SafeProjection.create(Seq(reference))(row),
+        new InterpretedSafeProjection(Seq(reference))(row)).foreach { projected =>
         assert(projected.getBinary(0).toSeq == expected.toSeq)
       }
-      val safeFromUnsafe = SafeProjection.create(Seq(reference))(unsafe)
-      unsafe.pointTo(new Array[Byte](unsafe.getSizeInBytes), unsafe.getSizeInBytes)
-      assert(safeFromUnsafe.getBinary(0).toSeq == expected.toSeq)
+      // Unsafe projections copy the bytes into the row buffer.
+      input(0) = 99
+      Seq(unsafe, unsafeInterpreted).foreach { projected =>
+        assert(projected.getBinary(0).toSeq == expected.toSeq)
+      }
+      // A safe projection over an unsafe row does not alias the row's reused buffer.
+      Seq(SafeProjection.create(Seq(reference)), new InterpretedSafeProjection(Seq(reference)))
+        .foreach { project =>
+          val source = unsafe.copy()
+          val safeFromUnsafe = project(source)
+          source.pointTo(new Array[Byte](source.getSizeInBytes), source.getSizeInBytes)
+          assert(safeFromUnsafe.getBinary(0).toSeq == expected.toSeq)
+        }
       checkEvaluation(reference, null, InternalRow(null))
     }
   }

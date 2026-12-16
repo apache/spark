@@ -21,6 +21,7 @@ import java.util.UUID
 
 import scala.jdk.CollectionConverters._
 
+import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders
 import org.apache.spark.sql.execution.HiveResult
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -30,6 +31,9 @@ case class UuidRecord(id: UUID, optional: Option[UUID], ids: Seq[UUID])
 
 class UuidDatasetSuite extends QueryTest with SharedSparkSession {
   import testImplicits._
+
+  // EncoderImplicits does not expose a UUID encoder while the type is in preview.
+  private implicit val uuidEncoder: Encoder[UUID] = AgnosticEncoders.UuidEncoder
 
   private val value = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
   private val max = new UUID(-1L, -1L)
