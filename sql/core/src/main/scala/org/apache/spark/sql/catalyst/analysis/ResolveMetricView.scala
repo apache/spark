@@ -291,7 +291,7 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
         // `CheckAnalysis` reports it with INVALID_MEASURE_FUNCTION_USAGE.
         case AggregateExpression(Measure(a: AttributeReference), _, _, _, _)
           if measuresMap.contains(a.exprId) =>
-          Cast(measuresMap(a.exprId).expr, a.dataType, ansiEnabled = true)
+          UpCast(measuresMap(a.exprId).expr, a.dataType)
       }.asInstanceOf[NamedExpression]
     }
     aggregate.copy(aggregateExpressions = newAggExprs)
@@ -327,7 +327,7 @@ sealed trait MetricViewColumn {
   def exprId: ExprId
   def dataType: DataType
   def namedExpr: NamedExpression = {
-    Alias(Cast(expr, dataType, ansiEnabled = true), name)(exprId = exprId)
+    Alias(UpCast(expr, dataType), name)(exprId = exprId)
   }
 }
 
