@@ -356,14 +356,20 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * below the state watermark that the join reports for it: `key` is a watermarked column of
    * `input`, such as its event time or its window; that event time shifted forward by one
    * constant that [[forwardShiftOfEventTimeMicros]] bounds, by which the state watermark is
-   * lowered; or that event time shifted by one constant that never moves it forward. False for
-   * every other key, such as a shift by months or by TIMESTAMPADD in DAY or a longer unit, or an
-   * expression that can take another column, such as `coalesce(lc, lt)`.
+   * lowered, when `accountsForKeyShift` is true; or that event time shifted by one constant that
+   * never moves it forward. False for every other key, such as a shift by months or by TIMESTAMPADD
+   * in DAY or a longer unit, or an expression that can take another column, such as
+   * `coalesce(lc, lt)`. `accountsForKeyShift` is false when
+   * `spark.sql.streaming.join.legacy.ignoreKeyShiftInStateWatermark` keeps the join reporting the
+   * watermark itself for a key that shifts the event time forward.
    */
-  def keyBoundsEventTime(key: Expression, input: Seq[Attribute]): Boolean = (key match {
+  def keyBoundsEventTime(
+      key: Expression,
+      input: Seq[Attribute],
+      accountsForKeyShift: Boolean): Boolean = (key match {
       case a: Attribute => input.exists(i => i.semanticEquals(a) && i.metadata.contains(delayKey))
       case _ => false
-    }) || forwardShiftOfEventTimeMicros(key, input).isDefined ||
+    }) || (accountsForKeyShift && forwardShiftOfEventTimeMicros(key, input).isDefined) ||
       (shiftsEventTime(key, input) && constantTimeShiftMicros(key).exists(_._2 <= 0))
 
   // The watermark comes from the input's output, not from the key's reference, which keeps the
@@ -409,7 +415,13 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * this input is the other input's first watermarked key. [[findJoinKeyOrdinalForWatermark]]
    * already prefers the left keys, so it is that key for the right input, and only the left
    * input can be evicted by another key: the first right key that is a watermarked column of the
-   * right input's output, `rightOutput`, when there is one. Without `evictByOppositeKey`, as in
+   * right input's output, `rightOutput`, when there is one, unless the shared key loses no match.
+   * That holds when the right key at the shared position is a watermarked column of
+   * `rightOutput` or that column shifted forward by constants none of whose fields is below
+   * zero: a later right row then has that key above the watermark, so it matches only left rows
+   * whose shared key is above it too. When no key carries a watermark, which the key's reference
+   * can lack although the output has it, the left input keeps the earlier eviction, by a range
+   * condition or not at all. Without `evictByOppositeKey`, as in
    * the legacy mode and in a restored checkpoint, both inputs keep
    * [[findJoinKeyOrdinalForWatermark]]. State format version 4
    * orders the state of both inputs by that shared key either way, and evicts a left input whose
@@ -430,8 +442,21 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       // The watermark comes from the right input's output, which late-row filtering compares, not
       // from the key's reference, which keeps the metadata of the plan it was taken from.
       val watermarked = rightOutput.filter(_.metadata.contains(delayKey))
-      Some(rightKeys.indexWhere(k => watermarked.exists(_.semanticEquals(k))))
-        .filter(_ >= 0).orElse(shared)
+      // A later row of the right input passes late-row filtering only with its watermarked column
+      // above the watermark. When the right key at the shared position is that column, or that
+      // column shifted forward, such a row matches only left rows whose shared key is above the
+      // watermark, so eviction by the shared key loses no match and the left input keeps it. Else
+      // a later right row can match a left row that the shared key already evicted, and the left
+      // input moves to the right key that is the watermarked column. Without a shared key, the
+      // left input is evicted as earlier versions did, by a range condition or not at all.
+      shared.flatMap { s =>
+        if (shiftOfLateFilteredColumn(rightKeys(s), rightOutput).exists(_.forall(_ >= 0))) {
+          Some(s)
+        } else {
+          Some(rightKeys.indexWhere(k => watermarked.exists(_.semanticEquals(k))))
+            .filter(_ >= 0).orElse(shared)
+        }
+      }
     } else {
       shared
     }
@@ -456,7 +481,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * one; with more than one otherwise, the join fails with MULTIPLE_EVENT_TIME_COLUMNS.
    */
   def isBackwardShiftOfLateFilteredColumn(key: Expression, other: LogicalPlan): Boolean =
-    shiftOfLateFilteredColumn(key, other).exists { signs =>
+    shiftOfLateFilteredColumn(key, other.output).exists { signs =>
       signs.forall(_ <= 0) && signs.exists(_ < 0)
     }
 
@@ -472,7 +497,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       other: LogicalPlan): Boolean = {
     def isBound(bounded: Expression, bound: Expression): Boolean =
       bounded.semanticEquals(stateKey) &&
-        shiftOfLateFilteredColumn(bound, other).exists(_.forall(_ >= 0))
+        shiftOfLateFilteredColumn(bound, other.output).exists(_.forall(_ >= 0))
     condition.toSeq.flatMap(splitConjunctivePredicates).exists {
       case GreaterThanOrEqual(bounded, bound) => isBound(bounded, bound)
       case GreaterThan(bounded, bound) => isBound(bounded, bound)
@@ -498,8 +523,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * The signs of the fields of each constant by which `e` shifts a column that late-row filtering
    * of `other` compares, or the end of such a window, if `e` is such a shift.
    */
-  private def shiftOfLateFilteredColumn(e: Expression, other: LogicalPlan): Option[Seq[Int]] = {
-    val watermarked = other.output.filter(_.metadata.contains(delayKey))
+  private def shiftOfLateFilteredColumn(
+      e: Expression,
+      otherOutput: Seq[Attribute]): Option[Seq[Int]] = {
+    val watermarked = otherOutput.filter(_.metadata.contains(delayKey))
     val compared = (if (SQLConf.get.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)) {
       watermarked
     } else {

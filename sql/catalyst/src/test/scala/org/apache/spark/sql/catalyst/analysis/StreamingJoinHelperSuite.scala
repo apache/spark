@@ -1033,4 +1033,46 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(StreamingJoinHelper.stateKeyOrdinalForWatermark(true, Seq(la, lb), Seq(ra, bareRb),
       Seq(ra, rb), rules) === Some(1))
   }
+  // A later row of the right input passes late-row filtering only with its watermarked column
+  // above the watermark. When the right key at the shared position is that column, or that column
+  // shifted forward, such a row matches only left rows whose shared key is above the watermark, so
+  // the left input keeps the shared key, as in the base branch. Else the left input moves to the
+  // right key that is the watermarked column.
+  test("the left input keeps the shared key when the right key there is the watermarked column") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val la = AttributeReference("la", TimestampType, metadata = watermark)()
+    val lb = AttributeReference("lb", TimestampType)()
+    val ra = AttributeReference("ra", TimestampType)()
+    val rb = AttributeReference("rb", TimestampType, metadata = watermark)()
+    val rules = JoinEvictionRules.fromConf(new SQLConf)
+    def shifted(key: Expression, seconds: Long): Expression =
+      TimestampAddInterval(key, Literal(Duration.ofSeconds(seconds)), Some("UTC"))
+    def ordinal(leftKeys: Seq[Expression], rightKeys: Seq[Expression],
+        rightOutput: Seq[Attribute]): Option[Int] =
+      StreamingJoinHelper.stateKeyOrdinalForWatermark(
+        forLeftInput = true, leftKeys, rightKeys, rightOutput, rules)
+    // lb = rb AND la = rb: eviction of the left input by la = rb loses no match.
+    assert(ordinal(Seq(lb, la), Seq(rb, rb), Seq(rb)) === Some(1))
+    // la = rb + 10 s AND lb = rb: the right key at the shared position is rb shifted forward.
+    assert(ordinal(Seq(la, lb), Seq(shifted(rb, 10), rb), Seq(rb)) === Some(0))
+    // A shift of zero or by a calendar interval with only non-negative fields counts too.
+    assert(ordinal(Seq(la, lb), Seq(shifted(rb, 0), rb), Seq(rb)) === Some(0))
+    // la = rb - 10 s AND lb = rb: a later right row can have rb - 10 s at or below the
+    // watermark, so the left input moves to lb = rb.
+    assert(ordinal(Seq(la, lb), Seq(shifted(rb, -10), rb), Seq(rb)) === Some(1))
+    // la = ra AND lb = rb: the right key at the shared position is another column.
+    assert(ordinal(Seq(la, lb), Seq(ra, rb), Seq(ra, rb)) === Some(1))
+    // The watermarked key is on the right only: that key is the shared one.
+    assert(ordinal(Seq(lb, lb), Seq(ra, rb), Seq(ra, rb)) === Some(1))
+    // No key reference carries the watermark, as with columns taken before the right input's
+    // withWatermark, so there is no shared key and the left input is evicted as in the base
+    // branch, even though the right input's output has a watermarked column among its keys.
+    val bareRb = rb.withMetadata(Metadata.empty)
+    assert(ordinal(Seq(lb, lb), Seq(ra, bareRb), Seq(ra, rb)) === None)
+    // The legacy mode and a checkpoint that keeps the shared key do not move the left input.
+    Seq(JoinEvictionRules.legacy, rules.copy(evictByOppositeKey = false)).foreach { r =>
+      assert(StreamingJoinHelper.stateKeyOrdinalForWatermark(
+        true, Seq(la, lb), Seq(ra, rb), Seq(ra, rb), r) === Some(0))
+    }
+  }
 }

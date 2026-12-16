@@ -279,7 +279,10 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
   }
 
   // A window aggregation on la after a join on la = ra AND lb = rb, or on la = ra only.
-  private def countJoined(crossed: Boolean): (MemoryStream[(Int, Int)], DataFrame) = {
+  private def countJoined(
+      crossed: Boolean,
+      conditionOverride: Option[(String, String)] = None)
+      : (MemoryStream[(Int, Int)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Int)]
     val rightInput = MemoryStream[(Int, Int)]
     val left = leftInput.toDF().toDF("a", "b")
@@ -287,8 +290,9 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
       .withWatermark("la", "10 seconds")
     val right = rightInput.toDF().toDF("a", "b")
       .select(timestamp_seconds($"a").as("ra"), timestamp_seconds($"b").as("rb"))
-      .withWatermark(if (crossed) "rb" else "ra", "10 seconds")
-    val condition = if (crossed) "la = ra AND lb = rb" else "la = ra"
+      .withWatermark(if (crossed || conditionOverride.nonEmpty) "rb" else "ra", "10 seconds")
+    val condition = conditionOverride.map(_._1)
+      .getOrElse(if (crossed) "la = ra AND lb = rb" else "la = ra")
     val result = left.join(right, expr(condition))
       .groupBy(window($"la", "10 seconds")).count()
       .select($"window.start".cast("long"), $"count")
@@ -315,6 +319,17 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
       withJoinConf(version) {
         val (leftInput, result) = countJoined(crossed = false)
         testStream(result)(AddData(leftInput, (1, 5)), CheckNewAnswer())
+      }
+    }
+
+    // The right key at the shared position is the right watermarked column, or that column
+    // shifted forward, so the left input keeps the shared key and has a cutoff on la.
+    Seq("lb = rb AND la = rb", "la = rb + INTERVAL 10 SECONDS AND lb = rb").foreach { cond =>
+      test(s"accept a window aggregation after a join on `$cond`, V$version") {
+        withJoinConf(version) {
+          val (leftInput, result) = countJoined(crossed = true, Some((cond, "rb")))
+          testStream(result)(AddData(leftInput, (1, 5)), CheckNewAnswer())
+        }
       }
     }
   }

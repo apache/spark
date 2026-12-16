@@ -5113,7 +5113,10 @@ object SQLConf {
         "of that equality carries the watermark and the right key does not, the left input is " +
         "then evicted by a key that the right input's later rows are not late-filtered on, so " +
         "the join can lose matches. When false, the left input is evicted by the first key that " +
-        "carries a watermark in the right keys, if there is one. A new checkpoint records false. " +
+        "carries a watermark in the right keys, if there is one, but keeps the shared key when " +
+        "its right key is that watermarked column or that column shifted forward, as eviction " +
+        "by it loses no match, and when no key carries a watermark. A new checkpoint records " +
+        "false. " +
         "A checkpoint written before this conf existed restores true, so that a query restarted " +
         "from it keeps the eviction of its earlier version in every micro-batch, until the " +
         "query starts from a new checkpoint.")

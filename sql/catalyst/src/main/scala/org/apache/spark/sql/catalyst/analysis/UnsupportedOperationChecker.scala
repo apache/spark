@@ -294,6 +294,9 @@ object UnsupportedOperationChecker extends Logging {
       val keyOrdinal = StreamingJoinHelper.findJoinKeyOrdinalForWatermark(leftKeys, rightKeys)
       // The confs of the checkpoint are restored here, so this follows eviction.
       val rules = JoinEvictionRules.fromConf(SQLConf.get)
+      // As the join reports the state watermark, see StreamingSymmetricHashJoinExec.
+      val accountsForKeyShift = !SQLConf.get.getConf(
+        SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK)
       def counts(input: LogicalPlan) = sources.exists(input.outputSet.contains)
       def finding(side: String, input: LogicalPlan, other: LogicalPlan): Option[WithoutCutoff] =
         if (input.output.exists(hasEventTimeCol)) {
@@ -303,7 +306,8 @@ object UnsupportedOperationChecker extends Logging {
           StreamingJoinHelper.stateEviction(
               input.output, other.output, inputKeyOrdinal, condition, rules) match {
             case JoinStateEviction.ByKey(i) if !keyOrdinal.contains(i) &&
-                !StreamingJoinHelper.keyBoundsEventTime(keys(i), input.output) =>
+                !StreamingJoinHelper.keyBoundsEventTime(
+                  keys(i), input.output, accountsForKeyShift) =>
               Some(WithoutCutoff(side, "EVICTED_BY_ANOTHER_KEY",
                 Map("key" -> toSQLExpr(keys(i)))))
             case JoinStateEviction.ByKey(_) => None

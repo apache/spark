@@ -1943,6 +1943,50 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  // With watermarks on la and rb, the left input of `lb = rb AND la = rb` keeps the shared key
+  // la = rb, as the right key there is the right watermarked column: a later right row matches
+  // only left rows above the watermark, so the left input has a cutoff on la and the check
+  // accepts the aggregation, as it does in the base branch. The same holds when that right key is
+  // the watermarked column shifted forward, but not shifted backward.
+  test("join output watermark: a left input that keeps the shared key") {
+    val lb = AttributeReference("lb", TimestampType)()
+    def shifted(seconds: Long): Expression =
+      TimestampAddInterval(rightTime, Literal(Duration.ofSeconds(seconds)), Some("UTC"))
+    def check(leftOutput: Seq[Attribute], condition: Expression): Unit =
+      UnsupportedOperationChecker.checkStreamStreamJoinOutputWatermark(Aggregate(
+        Seq(leftTime), Seq(leftTime), joinOf(leftOutput, Seq(rightTime), condition)))
+    check(Seq(lb, leftTime), lb === rightTime && leftTime === rightTime)
+    check(Seq(leftTime, lb), leftTime === shifted(10) && lb === rightTime)
+    val e = intercept[AnalysisException](
+      check(Seq(leftTime, lb), leftTime === shifted(-10) && lb === rightTime))
+    checkError(e,
+      condition = "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY",
+      sqlState = Some("0A000"), parameters = Map("side" -> "left", "key" -> "\"lb\""))
+  }
+
+  // The join reports the state watermark with a forward shift of the key only without
+  // spark.sql.streaming.join.legacy.ignoreKeyShiftInStateWatermark. With the conf true, the left
+  // input evicted by la + 10 s keeps rows with la down to 10 s below the reported watermark, so
+  // the check must not count that key as bounding the event time. A key that is the event time
+  // itself, or shifted backward, still does.
+  test("join output watermark: a forward-shifted key with the key shift ignored") {
+    val ra = AttributeReference("ra", TimestampType)()
+    val lc = AttributeReference("lc", TimestampType)()
+    def shifted(seconds: Long): Expression =
+      TimestampAddInterval(leftTime, Literal(Duration.ofSeconds(seconds)), Some("UTC"))
+    def check(key: Expression): Unit = UnsupportedOperationChecker
+      .checkStreamStreamJoinOutputWatermark(Aggregate(Seq(leftTime), Seq(leftTime),
+        joinOf(Seq(leftTime, lc), Seq(ra, rightTime), leftTime === ra && key === rightTime)))
+    check(shifted(10))
+    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK.key -> "true") {
+      checkError(intercept[AnalysisException](check(shifted(10))),
+        condition = "STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY",
+        sqlState = Some("0A000"),
+        parameters = Map("side" -> "left", "key" -> ".*"), matchPVals = true)
+      Seq(shifted(-10), leftTime).foreach(check)
+    }
+  }
+
   // The watermark direction check reads the key that evicts each input. In
   // `lk = rk AND lt = rt - INTERVAL 10 SECONDS AND lb = rt` with watermarks on lt and rt, a new
   // checkpoint evicts the left input by `lb = rt`, which the right watermark bounds, so the left
