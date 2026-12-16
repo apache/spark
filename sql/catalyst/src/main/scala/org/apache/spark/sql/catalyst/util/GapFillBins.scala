@@ -191,7 +191,8 @@ class GapFillBins(
   private def leadingRun(time: Long): (Long, Long) = range match {
     // No row comes before the range start, so the gap starts there.
     case Some((start, end)) => if (tooLong(start, time)) NO_RUN else (start, math.min(time, end))
-    // Without a range, the bin start before an unaligned first row is in no gap.
+    // Without RANGE BETWEEN, the bin start before an unaligned first row is added. No row comes
+    // before it, so MAX GAP does not apply.
     case None => (binOf(time)._2, time)
   }
 

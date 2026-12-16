@@ -1162,7 +1162,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row("d", ntz("2026-01-01 00:15:00"), true),
           Row("d", ntz("2026-01-01 00:30:00"), false),
           Row("d", ntz("2026-01-01 01:10:00"), false)))
-      // Without RANGE BETWEEN, the bin start before an unaligned first row is in no gap.
+      // Without RANGE BETWEEN, the bin start before an unaligned first row is added. No row comes
+      // before it, so MAX GAP does not apply.
       checkAnswer(
         sql(s"SELECT * FROM (${times("e" -> "2026-01-01 00:07:00",
           "e" -> "2026-01-01 00:22:00")}) GAP FILL (PARTITION BY p ORDER BY ts " +
