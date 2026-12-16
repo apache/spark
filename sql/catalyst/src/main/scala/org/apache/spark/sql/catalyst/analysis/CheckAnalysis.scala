@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, METRIC_VIEW_PLACEHOLDER, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
@@ -400,6 +400,8 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
   }
 
   def checkAnalysis0(plan: LogicalPlan): Unit = {
+    val waitingForMetricViewBinding =
+      plan.containsPattern(METRIC_VIEW_PLACEHOLDER) && !plan.resolved
     // The target table is not a child plan of the insert command. We should report errors for table
     // not found first, instead of errors in the input query of the insert command, by doing a
     // top-down traversal.
@@ -699,9 +701,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case g: GroupingID =>
             if (stagedError.isEmpty) stagedError = Some(() => g.failAnalysis(
               errorClass = "UNSUPPORTED_GROUPING_EXPRESSION", messageParameters = Map.empty))
-          // `ResolveMetricView` replaces each `measure()` that reads a measure of a metric view, so
-          // a remaining one cannot be evaluated. Like `Grouping`, it has a lower priority.
-          case m: Measure =>
+          // Lowering replaces valid MEASURE() calls once the query binds. An unresolved parent
+          // must report its own error before a valid call in an aggregate waiting for that parent.
+          case m: Measure if !waitingForMetricViewBinding =>
             if (stagedError.isEmpty) stagedError = Some(() => m.failAnalysis(
               errorClass = "INVALID_MEASURE_FUNCTION_USAGE",
               messageParameters = Map("sqlExpr" -> toSQLExpr(m))))

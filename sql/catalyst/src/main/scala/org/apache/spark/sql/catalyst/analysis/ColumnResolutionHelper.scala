@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.types.NullType
 
 trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
@@ -966,13 +967,13 @@ object ColumnResolutionHelper {
 
   /**
    * Returns true if `resolveExprsAndAddMissingAttrs` can resolve a name below `plan` and add the
-   * attribute to the output of `plan`. It cannot for a `Distinct`, a `SubqueryAlias`, or a
-   * `PipeOperator`, nor for an operator with more than one child. Nor can it for the `Generate` of
-   * GAP FILL and the `Project` over it: GAP FILL adds rows, so only its PARTITION BY columns pass
-   * through, and they are in its output already.
+   * attribute to the output of `plan`. It cannot for a `Distinct`, a `SubqueryAlias`, a
+   * `PipeOperator`, or a `MetricViewPlaceholder`, nor for an operator with more than one child.
+   * It also cannot pass through the `Generate` of GAP FILL or the `Project` over it: GAP FILL adds
+   * rows, so only its PARTITION BY columns pass through, and they are in its output already.
    */
   def canAddMissingAttrsThrough(plan: LogicalPlan): Boolean = plan match {
-    case _: Distinct | _: SubqueryAlias | _: PipeOperator => false
+    case _: Distinct | _: SubqueryAlias | _: PipeOperator | _: MetricViewPlaceholder => false
     case Generate(_: GapFillRows, _, _, _, _, _) => false
     case Project(_, Generate(_: GapFillRows, _, _, _, _, _)) => false
     case _: UnaryNode => true
