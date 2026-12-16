@@ -129,15 +129,18 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * Whether every copy of `plan` is guaranteed to give the same rows, so that each join of a
    * stream-stream left semi join split per Union child can read its own copy of `plan` as the
    * right input. This holds for operators that compute their output rows from the same input rows
-   * with deterministic expressions, whatever the order in which they read them:
+   * with deterministic expressions, or that have no single correct answer:
    *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, sorts,
-   *    `Distinct`, `Intersect`, `Except`, and the aliases, views and hints that analysis leaves;
+   *    `Distinct`, `Intersect`, `Except`, limits, samples, and the aliases, views and hints that
+   *    analysis leaves. A limit and a sample have no single correct answer, and nothing fixes
+   *    which rows a copy keeps, as for a deduplication on some of the columns: each copy gives a
+   *    valid answer for its input, as in Spark 4.3;
    *  - stateful operators that build the same state from the same rows in the same micro-batches:
    *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`) and joins;
    *  - streaming sources, and static leaves: in-memory relations and tables, as Spark 4.3 reads
    *    them in each copy.
-   * Every other operator fails the check, among them aggregations, limits, sampling, windows, and
-   * object and Python operators that run user code, and so do non-deterministic expressions in
+   * Every other operator fails the check, among them aggregations, windows, and object and
+   * Python operators that run user code, and so do non-deterministic expressions in
    * `plan`, and a CTE reference that the optimizer does not inline. The current time and date
    * are the same in every copy, see [[sameInEveryCopy]].
    */
@@ -147,7 +150,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     case p @ (_: Project | _: Filter | _: EventTimeWatermark | _: Union | _: Expand |
         _: Generate | _: RepartitionOperation | _: RebalancePartitions | _: SubqueryAlias |
         _: View | _: ResolvedHint | _: Deduplicate | _: DeduplicateWithinWatermark | _: Join |
-        _: Sort | _: Distinct | _: Intersect | _: Except) =>
+        _: Sort | _: Distinct | _: Intersect | _: Except | _: Sample | _: GlobalLimit |
+        _: LocalLimit) =>
       !p.expressions.forall(sameInEveryCopy)
     case _ => true
   }

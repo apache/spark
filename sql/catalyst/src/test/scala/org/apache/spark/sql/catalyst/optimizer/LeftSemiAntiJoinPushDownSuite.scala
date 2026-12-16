@@ -370,6 +370,11 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       streamingRight.union(LocalRelation(Seq($"e".int), isStreaming = true)),
       streamingRight.repartition(2),
       streamingRight.orderBy($"d".asc),
+      // A limit and a sample have no single correct answer: each copy gives a valid one.
+      streamingRight.limit(1),
+      streamingRight.sample(0.0, 0.5, withReplacement = false, 1L),
+      staticLocal.limit(1).join(streamingRight,
+        condition = Some(streamingRight.output.head === $"h")),
       Distinct(streamingRight),
       // Each copy deduplicates the same rows, and builds the same state.
       streamingRight.deduplicate(streamingRight.output.head),
@@ -382,13 +387,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       streamingRight.join(LocalRelation(Seq($"f".int), isStreaming = true),
         condition = Some(streamingRight.output.head === $"f")))
     val differentRows = Seq(
-      streamingRight.limit(1),
       streamingRight.where(Rand(Literal(1L)) > 0.5),
       streamingRight.select($"d", (Rand(Literal(1L)) > 0.5).as("p")),
-      streamingRight.sample(0.0, 0.5, withReplacement = false, 1L),
-      // A join whose static side or stream side has one of the above.
-      streamingRight.join(staticLocal.limit(1),
-        condition = Some(streamingRight.output.head === $"h")),
       // Aggregations: Spark 4.3 gives rows of one input only, in a probe.
       streamingRight.groupBy($"d")(count($"d").as("c")),
       streamingDoubles.groupBy($"k")(sum($"x").as("s")),
@@ -411,7 +411,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       }
     }
     assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
-      query(streamingRight.limit(1))))
+      query(streamingRight.where(Rand(Literal(1L)) > 0.5))))
     assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
       query(streamingRight)))
   }

@@ -257,17 +257,30 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     visible(result.rows)
   }
 
-  test("one join when the copies of the right input can give different rows") {
-    // A limit on the right input: each copy would keep its own first row.
+  test("a limit or a sample on the right input keeps the split, as in Spark 4.3") {
+    // A limit and a sample have no single correct answer, and each copy gives a valid one.
     val limitBatches = Seq(
       Batch(a = Seq((1, 100L, 100L)), b = Seq((1, 100L, 100L)), r = Seq((1, 100L, 0L))),
       Batch(a = Seq((2, 110L, 110L)), b = Seq((2, 110L, 110L)), r = Seq((2, 110L, 0L))))
     val limit = (in: Inputs) => in("a").union(in("b"))
       .join(in("r").limit(1), expr("k = rk AND t1 = rt"), "left_semi")
       .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-    assert(checkOneJoin(limit, limitBatches) === batchAnswer(limit, limitBatches))
+    checkSplit(limit, limitBatches, joins = 2)
     assert(batchAnswer(limit, limitBatches) === Seq("[1,100,100]", "[1,100,100]"))
+    // The limit and the sample of a static input.
+    val dimension = (1 to 20).map(k => (k, 0L, 0L)).toDF("sk", "x", "y")
+    Seq(dimension.limit(10), dimension.sample(withReplacement = false, 0.5, seed = 3L))
+      .foreach { static =>
+        val query = (in: Inputs) => in("a").union(in("b"))
+          .join(in("r").join(static.select($"sk"), $"rk" === $"sk").drop("sk"),
+            expr("k = rk AND rt < t2"), "left_semi")
+          .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+        val result = newQuery(query, allBatches)
+        assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
+      }
+  }
 
+  test("one join when the copies of the right input can give different rows") {
     // A random sample of the right input: each copy would keep its own sample, and a key could
     // then match a's row but not b's. In the batch answer, and with one join, every key matches
     // the rows of both inputs or of neither.

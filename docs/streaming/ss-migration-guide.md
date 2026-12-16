@@ -110,11 +110,12 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     streaming sources or batch data (in-memory data, files and tables, read by each join, as in
     Spark 4.3). It can also hold `dropDuplicates` and `dropDuplicatesWithinWatermark`, and a join
     of streams or of a stream with a batch input: each join keeps its own copy of the state, so
-    the state is as large as one copy times the number of union inputs. When a deduplication
-    uses only some of the columns and several rows with a key differ in the other columns, the
-    copies can keep different rows, as in Spark 4.3. The current time and date, such as
+    the state is as large as one copy times the number of union inputs. It can also hold a limit
+    or a sample. When a deduplication uses only some of the columns and several rows with a key
+    differ in the other columns, or a limit or sample keeps some of the rows, the copies can keep
+    different rows, as in Spark 4.3. The current time and date, such as
     `current_timestamp()` and `current_date()`, count as deterministic, since every copy reads
-    the timestamp of the micro-batch. A right input with an aggregation, a limit, sampling, an
+    the timestamp of the micro-batch. A right input with an aggregation, a window, an
     operator that runs user code, such as a typed `map` or `mapInPandas`, or a non-deterministic
     expression, such as `rand()`, `uuid()` or `input_file_name()`, is not copied. Then every
     stream-stream left semi join of the query stays one join over the union.
