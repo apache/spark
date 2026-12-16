@@ -35,7 +35,7 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
 /**
@@ -59,7 +59,7 @@ trait TestWithV4StateFormat extends StreamingJoinSuite {
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinV4Suite
   extends StreamingInnerJoinBase
   with TestWithV4StateFormat {
@@ -627,7 +627,7 @@ class StreamingInnerJoinV4Suite
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinV4Suite
   extends StreamingOuterJoinBase
   with TestWithV4StateFormat {
@@ -750,12 +750,12 @@ class StreamingOuterJoinV4Suite
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinV4Suite
   extends StreamingFullOuterJoinBase
   with TestWithV4StateFormat
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinV4Suite
   extends StreamingLeftSemiJoinBase
     with TestWithV4StateFormat
