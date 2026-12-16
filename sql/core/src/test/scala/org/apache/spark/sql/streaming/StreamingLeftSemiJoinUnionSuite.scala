@@ -23,6 +23,7 @@ import java.nio.file.Files
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.{Column, DataFrame, Row}
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqLog
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
@@ -57,7 +58,8 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       r: MemoryStream[Row3] = MemoryStream[Row3])
 
   private case class Batch(
-      a: Seq[Row3] = Nil, b: Seq[Row3] = Nil, c: Seq[Row3] = Nil, r: Seq[Row3] = Nil)
+      a: Seq[Row3] = Nil, b: Seq[Row3] = Nil, c: Seq[Row3] = Nil, r: Seq[Row3] = Nil,
+      before: () => Unit = () => ())
 
   // The inputs of a query, by name: "a" on t1, "b" on t2, "c", "a-" and "b-" without a watermark,
   // "r" on rt, and "raw-r" as its source gives it.
@@ -110,7 +112,8 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
         val added = Seq(streams.a -> batch.a, streams.b -> batch.b, streams.c -> batch.c,
           streams.r -> batch.r)
           .collect { case (stream, data) if data.nonEmpty => AddDataMemory(stream, data) }
-        Seq(StreamProgressLockedActions(added), ProcessAllAvailable(),
+        Seq(Execute { _ => batch.before() }, StreamProgressLockedActions(added),
+          ProcessAllAvailable(),
           Execute { q =>
             joins += streamingJoins(q)
             stateful += statefulOperators(q)
@@ -250,15 +253,6 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
   }
 
   test("one join when the copies of the right input can give different rows") {
-    // A stateful right input: each copy would own its own state. As on master, b's row is
-    // dropped as late by t1, and no row is wrong.
-    val dedup = (in: Inputs) => in("a").union(in("b"))
-      .join(in("r").dropDuplicates("rk", "rt"), expr("k = rk AND rt < t2"), "left_semi")
-      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-    val dedupRows = checkOneJoin(dedup, allBatches)
-    assert(!dedupRows.contains("[1,150,400]"))
-    assert(dedupRows.toSet.subsetOf(batchAnswer(dedup, allBatches).toSet))
-
     // A limit on the right input: each copy would keep its own first row.
     val limitBatches = Seq(
       Batch(a = Seq((1, 100L, 100L)), b = Seq((1, 100L, 100L)), r = Seq((1, 100L, 0L))),
@@ -313,10 +307,26 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       (in => in("r"), "k = rk AND rt < t2"),
       (below(timestamp_seconds($"s1") < current_timestamp()), "k = rk AND rt < t2"),
       (below(to_date(timestamp_seconds($"s1")) < current_date()), "k = rk AND rt < t2"))
+    for ((right, condition) <- rights) {
+      checkSplitWithoutRData(right, condition)
+    }
+  }
+
+  // A right input that gives the same rows in every copy keeps the split: r has no data in the
+  // second micro-batch, and the query restarts after the third, with no-data micro-batches on and
+  // off. Every micro-batch has 2 joins, and the rows are the batch answer's.
+  private def checkSplitWithoutRData(
+      right: Inputs => DataFrame,
+      condition: String,
+      stateful: Option[Int] = None,
+      batchRight: Option[Inputs => DataFrame] = None): Unit = {
     val batches = Seq(warmup.head, warmup(1).copy(r = Nil), lateByT1) ++ flush
-    for ((right, condition) <- rights; noData <- Seq("true", "false")) {
+    for (noData <- Seq("true", "false")) {
       val query = (in: Inputs) => in("a").union(in("b"))
         .join(right(in), expr(condition), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      val batchQuery = (in: Inputs) => in("a").union(in("b"))
+        .join(batchRight.getOrElse(right)(in), expr(condition), "left_semi")
         .select($"k", $"t1".cast("long"), $"t2".cast("long"))
       withTempDir { dir =>
         val streams = Streams()
@@ -329,15 +339,130 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
         }
         val joins = runs.flatMap(_.joinsPerBatch)
         assert(joins.forall(_ == 2), (condition, noData, joins))
-        assert(visible(runs.flatMap(_.rows)) === batchAnswer(query, batches), (condition, noData))
+        stateful.foreach { n =>
+          assert(runs.flatMap(_.statefulPerBatch).forall(_ == n), (condition, noData, runs))
+        }
+        assert(visible(runs.flatMap(_.rows)) === batchAnswer(batchQuery, batches),
+          (condition, noData))
         assert(visible(runs.flatMap(_.rows)).contains("[1,150,400]"))
       }
     }
   }
 
+  test("a deduplicated right input keeps the split, with its own state in each copy") {
+    // Each copy deduplicates the same rows in the same micro-batches, so it builds the same
+    // state: 2 joins and 2 deduplications in every micro-batch.
+    Seq[(Inputs => DataFrame, String)](
+      (in => in("r").dropDuplicates("rk", "rt"), "k = rk AND rt < t2"),
+      (in => in("r").dropDuplicates("rk"), "k = rk AND rt < t2"),
+      (in => in("r").dropDuplicates("rk", "rt").filter($"rk" > 0), "k = rk AND rt < t2"),
+      (in => in("raw-r").select($"k".as("rk"), timestamp_seconds($"s1").as("rt"))
+        .withWatermark("rt", "0 seconds").dropDuplicates("rk", "rt"), "k = rk AND rt < t2"))
+      .foreach { case (right, condition) =>
+        checkSplitWithoutRData(right, condition, stateful = Some(4))
+      }
+    // The batch answer has no dropDuplicatesWithinWatermark; r has one row for each key, so
+    // dropDuplicates gives the same rows.
+    checkSplitWithoutRData(in => in("r").dropDuplicatesWithinWatermark("rk"),
+      "k = rk AND rt < t2", stateful = Some(4),
+      batchRight = Some(in => in("r").dropDuplicates("rk")))
+  }
+
+  test("a stream-static join on the right input keeps the split when the static side is fixed") {
+    // A static side that is in the plan: every copy reads the same rows.
+    val dimension = (1 to 20).map(k => (k, 0L, 0L)).toDF("sk", "x", "y")
+    Seq("inner", "left_outer").foreach { joinType =>
+      checkSplitWithoutRData(
+        in => in("r").join(dimension.select($"sk"), $"rk" === $"sk", joinType).drop("sk"),
+        "k = rk AND rt < t2")
+    }
+  }
+
+  test("a static relation over a path keeps the split: both copies read the same files") {
+    // The static side lacks key 3 when the query starts. A file with key 3 is added before the
+    // micro-batch that has rows with key 3, so rows with key 3 have a match only if a copy
+    // lists the path again.
+    withTempDir { dir =>
+      val path = new File(dir, "static").getCanonicalPath
+      (Seq(1, 2, 6, 7, 8, 9, 10) ++ (11 to 20)).toDF("sk").write.parquet(path)
+      val static = spark.read.parquet(path)
+      val query = (in: Inputs) => in("a").union(in("b"))
+        .join(in("r").join(static, $"rk" === $"sk").drop("sk"), expr("k = rk AND rt < t2"),
+          "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      def scans(q: StreamExecution): Seq[FileSourceScanExec] =
+        q.lastExecution.executedPlan.collect { case f: FileSourceScanExec => f }
+      val addKey3 = () => Seq(3).toDF("sk").write.mode("append").parquet(path)
+      val keyThree = Batch(a = Seq((3, 400L, 400L)), b = Seq((3, 300L, 500L)),
+        r = Seq((3, 350L, 0L)), before = addKey3)
+      val batches = Seq(warmup.head, warmup(1), lateByT1, keyThree) ++ flush
+      val result = newQuery(query, batches)
+      assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
+      assert(visible(result.rows).contains("[1,150,400]"), result.rows)
+      assert(!visible(result.rows).exists(_.startsWith("[3,")), result.rows)
+      assert(visible(result.rows) === batchAnswer(query, batches))
+      // A listing of the path now has key 3, so a copy that listed it again would have matched.
+      assert(spark.read.parquet(path).filter($"sk" === 3).count() === 1)
+      // Both copies read one relation, with one file listing: with exchange reuse, as one scan,
+      // and without it, as two scans.
+      Seq(("true", 1), ("false", 2)).foreach { case (reuse, scanCount) =>
+        val streams = Streams()
+        var found = Seq.empty[FileSourceScanExec]
+        withBaseConfs("spark.sql.exchange.reuse" -> reuse) {
+          testStream(query(inputs(streams.a.toDF(), streams.b.toDF(), streams.c.toDF(),
+            streams.r.toDF())))(
+            AddDataMemory(streams.a, Seq((1, 100L, 100L))), ProcessAllAvailable(),
+            Execute { q => found = scans(q) })
+        }
+        assert(found.size === scanCount, (reuse, found))
+        assert(found.map(f => System.identityHashCode(f.relation.location)).distinct.size === 1,
+          found)
+      }
+    }
+  }
+
+  test("a static table on the right input keeps one join: a copy can read it at another time") {
+    // A table that the catalog resolves is not fixed by the analyzed plan: a write of the
+    // session refreshes its file index, and a partitioned table lists its partitions in each
+    // micro-batch, so two copies can read different data.
+    withTable("static_t", "static_p") {
+      val rows = (1 to 20).map(k => (k, 0L, 0L)).toDF("sk", "x", "y")
+      rows.write.saveAsTable("static_t")
+      rows.withColumn("p", $"sk" % 2).write.partitionBy("p").saveAsTable("static_p")
+      Seq("static_t", "static_p").foreach { table =>
+        val query = (in: Inputs) => in("a").union(in("b"))
+          .join(in("r").join(spark.table(table).select($"sk"), $"rk" === $"sk").drop("sk"),
+            expr("k = rk AND rt < t2"), "left_semi")
+          .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+        assert(checkOneJoin(query, allBatches).toSet
+          .subsetOf(batchAnswer(query, allBatches).toSet), table)
+      }
+    }
+  }
+
+  test("a static relation over a file sink's output keeps one join: only plain listings count") {
+    // The output of a streaming file sink is read through its metadata log, a file index that the
+    // check does not accept.
+    withTempDir { dir =>
+      val sinkPath = new File(dir, "sink").getCanonicalPath
+      val input = MemoryStream[Int]
+      val writer = input.toDF().toDF("sk").writeStream.format("parquet")
+        .option("checkpointLocation", new File(dir, "cp").getCanonicalPath).start(sinkPath)
+      input.addData(1 to 20)
+      writer.processAllAvailable()
+      writer.stop()
+      val static = spark.read.parquet(sinkPath)
+      val query = (in: Inputs) => in("a").union(in("b"))
+        .join(in("r").join(static, $"rk" === $"sk").drop("sk"), expr("k = rk AND rt < t2"),
+          "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      assert(checkOneJoin(query, allBatches).toSet.subsetOf(batchAnswer(query, allBatches).toSet))
+    }
+  }
+
   test("keeps one join across a restart") {
     val query = (in: Inputs) => in("a").union(in("b"))
-      .join(in("r").dropDuplicates("rk", "rt"), expr("k = rk AND rt < t2"), "left_semi")
+      .join(in("r").filter(rand() > -1.0), expr("k = rk AND rt < t2"), "left_semi")
       .select($"k", $"t1".cast("long"), $"t2".cast("long"))
     withTempDir { dir =>
       val streams = Streams()

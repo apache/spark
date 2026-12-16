@@ -107,13 +107,20 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     only when every copy gives the same rows. The right input can then hold only projections,
     filters, watermarks, unions, repartitions, `explode` and other generators, time windows,
     views and hints, with deterministic expressions, over streaming sources or in-memory data.
+    It can also hold `dropDuplicates` and `dropDuplicatesWithinWatermark`: each join keeps its
+    own copy of the state, so the state is as large as one copy times the number of union
+    inputs. When the deduplication uses only some of the columns and several rows with a key
+    differ in the other columns, the copies can keep different rows, as in Spark 4.3. A join of
+    a stream with a static input is also allowed, when the static input is in-memory data, or a
+    table that a path gives, for example `spark.read.parquet(path)`: every copy reads the files
+    that the query found when it started.
     The current time and date, such as `current_timestamp()` and `current_date()`, count as
-    deterministic, since every copy reads the timestamp of the micro-batch. A right input with a
-    stateful operator, such as a deduplication or an aggregation, a limit, sampling, a join,
-    such as with a static table, an operator that runs user code, such as a typed `map` or
-    `mapInPandas`, a non-deterministic expression, such as `rand()`, or another batch table is
-    not copied. Then every stream-stream left semi join of the query stays one join over the
-    union.
+    deterministic, since every copy reads the timestamp of the micro-batch. A right input with
+    another stateful operator, such as an aggregation, a limit, sampling, a stream-stream join, a
+    join with a table of a catalog or another source that can change between the reads of two
+    joins, an operator that runs user code, such as a typed `map` or `mapInPandas`, a
+    non-deterministic expression, such as `rand()`, or another batch table is not copied. Then
+    every stream-stream left semi join of the query stays one join over the union.
   - The query decides this once, when it first starts, and the checkpoint records it. So the
     number of joins stays the same in every micro-batch and across restarts, also when the
     query changes later. If a restarted query adds a non-deterministic expression, such as

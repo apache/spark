@@ -128,23 +128,37 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   /**
    * Whether every copy of `plan` gives the same rows, so that each join of a stream-stream left
    * semi join split per Union child can read its own copy of `plan` as the right input. This
-   * holds only for operators that compute each output row from one input row with deterministic
-   * expressions, over sources that each copy reads at the same offsets:
+   * holds only for operators that compute each output row from the same input rows with
+   * deterministic expressions, over sources that each copy reads at the same offsets or the same
+   * data:
    *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, and the
    *    aliases, views and hints that analysis leaves;
+   *  - deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`): each copy owns its
+   *    own state, reads the same rows in the same micro-batches, and so builds the same state;
+   *  - joins of a stream with a static input (not stream-stream joins), over a static input
+   *    that every copy reads as the same data: an in-memory relation, or a leaf that
+   *    `readsFixedData` accepts;
    *  - streaming sources and in-memory relations.
-   * Every other operator fails the check, among them stateful operators (each copy would own its
-   * own state), limits, sampling, joins, object and Python operators that run user code, and
-   * operators over a table that each copy would read on its own. So do non-deterministic
-   * expressions anywhere in `plan`, and a CTE reference that the optimizer does not inline.
-   * The current time and date are the same in every copy, see [[sameInEveryCopy]].
+   * Every other operator fails the check, among them other stateful operators, limits, sampling,
+   * stream-stream joins, object and Python operators that run user code, and operators over a
+   * table that each copy would read on its own. So do non-deterministic expressions anywhere in
+   * `plan`, and a CTE reference that the optimizer does not inline. The current time and date
+   * are the same in every copy, see [[sameInEveryCopy]].
+   *
+   * @param readsFixedData whether every copy of a static leaf reads the same data in a
+   *   micro-batch and across micro-batches, for example a relation whose file listing the
+   *   analyzed plan fixes. Leaves that read a table, a database or another source that can
+   *   change between the copies' reads must give false.
    */
-  def copiesGiveSameRows(plan: LogicalPlan): Boolean = !plan.exists {
+  def copiesGiveSameRows(
+      plan: LogicalPlan,
+      readsFixedData: LeafNode => Boolean = _ => false): Boolean = !plan.exists {
     case _: CTERelationRef => true
-    case l: LeafNode => !l.isStreaming && !l.isInstanceOf[LocalRelation]
+    case l: LeafNode => !l.isStreaming && !l.isInstanceOf[LocalRelation] && !readsFixedData(l)
+    case j: Join => j.isStateful || !j.expressions.forall(sameInEveryCopy)
     case p @ (_: Project | _: Filter | _: EventTimeWatermark | _: Union | _: Expand |
         _: Generate | _: RepartitionOperation | _: RebalancePartitions | _: SubqueryAlias |
-        _: View | _: ResolvedHint) =>
+        _: View | _: ResolvedHint | _: Deduplicate | _: DeduplicateWithinWatermark) =>
       !p.expressions.forall(sameInEveryCopy)
     case _ => true
   }
@@ -163,8 +177,11 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * [[copiesGiveSameRows]]. `plan` is the analyzed plan of a new streaming query, with its CTEs
    * inlined. Such a query keeps every stream-stream left semi join above a streaming Union.
    */
-  def hasStatefulLeftSemiJoinWithUnsafeRightCopies(plan: LogicalPlan): Boolean = plan.exists {
-    case j: Join => j.joinType == LeftSemi && j.isStateful && !copiesGiveSameRows(j.right)
+  def hasStatefulLeftSemiJoinWithUnsafeRightCopies(
+      plan: LogicalPlan,
+      readsFixedData: LeafNode => Boolean = _ => false): Boolean = plan.exists {
+    case j: Join =>
+      j.joinType == LeftSemi && j.isStateful && !copiesGiveSameRows(j.right, readsFixedData)
     case _ => false
   }
 

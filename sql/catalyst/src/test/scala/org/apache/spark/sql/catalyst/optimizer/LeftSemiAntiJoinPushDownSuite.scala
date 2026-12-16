@@ -350,6 +350,9 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     val left1 = LocalRelation(Seq($"a".int), isStreaming = true)
     val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
     val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
+    // A static leaf that is not an in-memory relation, such as a table.
+    val staticTable = StatsTestPlan(Seq($"g".int), 1, AttributeMap(Seq.empty[(Attribute,
+      ColumnStat)]))
     def query(right: LogicalPlan): LogicalPlan = Union(Seq(left1, left2))
       .join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)).analyze
     def staysAboveUnion(plan: LogicalPlan): Boolean = plan.exists {
@@ -362,15 +365,23 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       streamingRight.select($"d",
         CurrentBatchTimestamp(0L, TimestampType, Some("UTC")).as("now")),
       streamingRight.union(LocalRelation(Seq($"e".int), isStreaming = true)),
-      streamingRight.repartition(2))
+      streamingRight.repartition(2),
+      // Each copy deduplicates the same rows, and builds the same state.
+      streamingRight.deduplicate(streamingRight.output.head),
+      DeduplicateWithinWatermark(streamingRight.output.take(1), streamingRight.where($"d" > 0)),
+      // A join with a static input that is in the plan.
+      streamingRight.join(testRelation1, joinType = LeftOuter,
+        condition = Some(streamingRight.output.head === testRelation1.output.head)))
     val differentRows = Seq(
       streamingRight.limit(1),
       streamingRight.where(Rand(Literal(1L)) > 0.5),
       streamingRight.select($"d", (Rand(Literal(1L)) > 0.5).as("p")),
       streamingRight.sample(0.0, 0.5, withReplacement = false, 1L),
-      streamingRight.deduplicate(streamingRight.output.head),
-      streamingRight.join(testRelation1,
-        condition = Some(streamingRight.output.head === testRelation1.output.head)),
+      // A stream-stream join owns its state.
+      streamingRight.join(LocalRelation(Seq($"f".int), isStreaming = true),
+        condition = Some(streamingRight.output.head === $"f")),
+      // A join with a static input that each copy would read on its own.
+      streamingRight.join(staticTable, condition = Some(streamingRight.output.head === $"g")),
       streamingRight.union(
         StatsTestPlan(Seq($"e".int), 1, AttributeMap(Seq.empty[(Attribute, ColumnStat)]))))
     sameRows.foreach { right =>
@@ -388,6 +399,11 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         assert(staysAboveUnion(Optimize.execute(query(right))), right)
       }
     }
+    // A static leaf that the caller knows to read the same data in every copy.
+    val withTable = streamingRight.join(staticTable,
+      condition = Some(streamingRight.output.head === $"g")).analyze
+    assert(!PushDownLeftSemiAntiJoin.copiesGiveSameRows(withTable))
+    assert(PushDownLeftSemiAntiJoin.copiesGiveSameRows(withTable, _.isInstanceOf[StatsTestPlan]))
     assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
       query(streamingRight.limit(1))))
     assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(

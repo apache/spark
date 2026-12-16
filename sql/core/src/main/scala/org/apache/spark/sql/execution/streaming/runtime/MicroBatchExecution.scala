@@ -43,7 +43,7 @@ import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Tabl
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset => OffsetV2, ReadLimit, SparkDataStream, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InMemoryFileIndex, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, RealTimeStreamScanExec, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation, StreamWriterCommitProgress, WriteToDataSourceV2Exec}
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, Offset, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, Sink, Source, StreamingQueryPlanTraverseHelper}
@@ -577,6 +577,15 @@ class MicroBatchExecution(
     }
   }
 
+  // A static relation over a path, whose file listing the analyzed plan fixes: every copy of it
+  // reads the same files in every micro-batch. A table from a catalog does not: it can be
+  // refreshed by a write of the same session, or listed again by each micro-batch.
+  private def readsFixedFiles(leaf: LeafNode): Boolean = leaf match {
+    case LogicalRelation(h: HadoopFsRelation, _, None, false, _, _) =>
+      h.location.getClass == classOf[InMemoryFileIndex]
+    case _ => false
+  }
+
   /**
    * A new query splits a stream-stream left semi join over a streaming Union per Union child only
    * when every copy of the join's right input gives the same rows (SPARK-62903). The query
@@ -591,7 +600,7 @@ class MicroBatchExecution(
     val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
     if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(split) &&
         PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
-          InlineCTE(alwaysInline = true).apply(analyzedPlan))) {
+          InlineCTE(alwaysInline = true).apply(analyzedPlan), readsFixedFiles)) {
       logInfo(log"Setting ${MDC(CONFIG, split.key)} to false because the right input of a " +
         log"stream-stream left semi join can give different rows in each copy that a split " +
         log"join would read.")
