@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparabl
 import org.apache.spark.sql.connector.catalog.functions.Reducer
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, FloatType, IntegerType, IntegralType, LongType}
 import org.apache.spark.util.TransientBestEffortLazyVal
 
 /**
@@ -1402,9 +1402,12 @@ object KeyedPartitioning {
    * clustering still names the column. A `bucket` over the bytes, or a transform of the bits,
    * then splits equal values, so such a reference covers no cluster key, whoever built the
    * expression: a scan, or a broadcast hash join that reports the streamed side's layout over the
-   * build side's key, e.g. over `c.s COLLATE UTF8_BINARY` (SPARK-62150). This also holds for a
-   * join: one built from an `IN` or `EXISTS` subquery compares a collated column itself, since it
-   * is planned after `RewriteCollationJoin`, and is clustered on it.
+   * build side's key, e.g. over `c.s COLLATE UTF8_BINARY` (SPARK-62150). It holds for every
+   * operator that clusters rows by the column as it is: an aggregate, a window, a grouped map such
+   * as `applyInPandas`, and a join that compares the collated column itself. `RewriteCollationJoin`
+   * compares an equi-join of two collated columns through their collation keys, but it runs before
+   * the optimizer moves an equality out of `WHERE` into a join, and before an `IN` or `EXISTS`
+   * subquery, a `LATERAL` join or a correlated scalar subquery becomes one.
    *
    * What `e` reads of `ref` is each part of it that `e` reads (the `paths` of `reads`), so a
    * transform of a stable field of a struct covers the struct, even if another field of it is
@@ -1414,18 +1417,27 @@ object KeyedPartitioning {
    * equality, which groups equal values together, and equal structs have equal fields, as equal
    * arrays have equal elements. A scan reports no such part, but a planner does, e.g. a broadcast
    * hash join reports a layout over its build side's key `ps.st.a`. An expression that is itself a
-   * cluster key is not asked about. Spark cannot tell whether a transform respects the equality,
-   * so this holds for every transform.
+   * cluster key is not asked about. Spark cannot tell whether a connector's transform respects
+   * the equality, so this holds for every transform. Some of Spark's own functions of a floating
+   * point value do respect it, and are read as paths of their own (`mapsEqualFloatsAlike`).
+   *
+   * With `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled`, a reference
+   * that is a cluster key covers it whatever `e` reads of it, as before SPARK-62150, for a
+   * connector whose transforms do map equal values to one partition key.
    *
    * The paths are read once for `e`, and the result is asked for each of its references.
    */
   private[physical] def coversKey(
       required: ClusteredDistribution,
       e: Expression): Expression => Boolean =
-    reads(e) match {
-      case Reads(true, _) => required.isClusterKey
-      case Reads(false, paths) => ref => required.isClusterKey(ref) && paths.forall { path =>
-        !path.references.exists(_.semanticEquals(ref)) || equalValuesStoredAlike(path.dataType)
+    if (SQLConf.get.legacyV2BucketingTransformClustersUnstableColumns) {
+      required.isClusterKey
+    } else {
+      reads(e) match {
+        case Reads(true, _) => required.isClusterKey
+        case Reads(false, paths) => ref => required.isClusterKey(ref) && paths.forall { path =>
+          !path.references.exists(_.semanticEquals(ref)) || equalValuesStoredAlike(path.dataType)
+        }
       }
     }
 
@@ -1478,7 +1490,32 @@ object KeyedPartitioning {
     case GetArrayItem(child, ordinal, _) => readsThroughIndex(e, child, ordinal)
     case ElementAt(child, index, None, _) if child.dataType.isInstanceOf[ArrayType] =>
       readsThroughIndex(e, child, index)
+    case _ if mapsEqualFloatsAlike(e) => Reads(extraction = false, Seq(e))
     case _ => Reads(extraction = false, e.children.flatMap(reads(_).paths))
+  }
+
+  /**
+   * Whether `e` maps the equal values of a floating point column, or a part of one, to one value
+   * of a type that stores equal values alike, so that it is a path of its own (see `reads`): a cast
+   * to an integral or decimal type, or `floor` or `ceil` returning `BIGINT`. Each maps `0.0` and
+   * `-0.0` to one value, and every NaN to one value, or fails on it under ANSI. A cast to `STRING`
+   * does not, since `0.0` and `-0.0` give different strings, and neither does such a function of
+   * anything but a column or a part of one, e.g. `CAST(d * 2 AS BIGINT)`, which is not asked about.
+   */
+  private def mapsEqualFloatsAlike(e: Expression): Boolean = e match {
+    case Cast(child, _: IntegralType | _: DecimalType, _, _) => isFloatingPart(child)
+    case f: Floor if f.dataType == LongType => isFloatingPart(f.child)
+    case c: Ceil if c.dataType == LongType => isFloatingPart(c.child)
+    case _ => false
+  }
+
+  /**
+   * Whether `e` is a `FLOAT` or `DOUBLE` column, or a part of one (`reads`), or such a `FLOAT`
+   * widened to `DOUBLE`, which keeps every value apart as the `FLOAT` does.
+   */
+  private def isFloatingPart(e: Expression): Boolean = e match {
+    case Cast(inner, DoubleType, _, _) if inner.dataType == FloatType => isFloatingPart(inner)
+    case _ => (e.dataType == FloatType || e.dataType == DoubleType) && reads(e).extraction
   }
 
   /** What `e`, a part of `child`, reads. */

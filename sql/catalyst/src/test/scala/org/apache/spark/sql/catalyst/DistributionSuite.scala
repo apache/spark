@@ -23,12 +23,13 @@ import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast, CollationAwareMurmur3Hash, ElementAt, Expression, GetArrayItem, GetArrayStructFields, GetStructField, Length, Literal, Pmod, Rand, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast, Ceil, CollationAwareMurmur3Hash, ElementAt, Expression, Floor, GetArrayItem, GetArrayStructFields, GetStructField, Length, Literal, Multiply, Pmod, Rand, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
+import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, IntegerType, MapType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
 class DistributionSuite extends SparkFunSuite with SQLHelper {
@@ -572,8 +573,8 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     checkSatisfied(transformedBy(GetArrayStructFields(array, StructField("s", lcase), 1, 2, true)),
       onArray, false)
     val eachA = GetArrayStructFields(array, StructField("a", IntegerType), 0, 2, true)
-    checkSatisfied(KeyedPartitioning(Seq(eachA), Seq(InternalRow(1), InternalRow(2))), onArray,
-      true)
+    checkSatisfied(KeyedPartitioning(Seq(eachA), Seq(InternalRow(ArrayData.toArrayData(Array(1))),
+      InternalRow(ArrayData.toArrayData(Array(2))))), onArray, true)
     checkSatisfied(transformedBy(eachA), onArray, true)
     val firstByElementAt = GetStructField(ElementAt(array, Literal(1)), 0)
     checkSatisfied(transformedBy(firstByElementAt), onArray, true)
@@ -589,12 +590,12 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     // Not an index computed from a collated or floating point column, as a key of its own or
     // under a transform. Such an index can pick different elements for equal values, as
     // `ascii(c)` does for 'A' and 'a', and `length(CAST(f AS STRING))` for 0.0 and -0.0. Spark
-    // cannot tell one that does not, e.g. `CAST(f AS INT)`, from one that does, so it refuses
-    // that one too, conservatively.
+    // cannot tell a function of a collated string that does not, e.g. `CAST(c AS INT)`, from one
+    // that does, so it refuses that one too, conservatively.
     val lc = AttributeReference("c", lcase)()
     val dbl = AttributeReference("f", DoubleType)()
-    Seq(lc -> Ascii(lc), dbl -> Length(Cast(dbl, StringType)), lc -> Cast(lc, IntegerType),
-        dbl -> Cast(dbl, IntegerType)).foreach { case (col, index) =>
+    Seq(lc -> Ascii(lc), dbl -> Length(Cast(dbl, StringType)),
+        lc -> Cast(lc, IntegerType)).foreach { case (col, index) =>
       withClue(s"index ${index.sql}: ") {
         val onBoth = ClusteredDistribution(Seq(array, col))
         checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, index), 0)),
@@ -606,6 +607,10 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
           Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, i, col)), false)
       }
     }
+    // A cast of a floating point column to an integral type maps 0.0 and -0.0 to one index, so an
+    // element at it is a part of the array as well.
+    checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, Cast(dbl, IntegerType)),
+      0)), Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, dbl)), true)
     // Nor an element of a map, which `element_at` also reads, nor one with a default value.
     val map = AttributeReference("m", MapType(IntegerType, DoubleType))()
     checkSatisfied(KeyedPartitioning(Seq(ElementAt(map, Literal(1))),
@@ -635,6 +640,45 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     val ofBoth = TransformExpression(TestYearsFunction, Seq(Add(id, Cast(d, IntegerType))))
     assert(KeyedPartitioning(Seq(ofBoth), Seq(InternalRow(1), InternalRow(2)))
       .positionsCoveringClusterKeys(ClusteredDistribution(Seq(id))) == Set(0))
+
+    // Some of Spark's own functions of a floating point value map equal values to one value of a
+    // stable type: a cast to an integral or decimal type, and `floor` or `ceil` returning BIGINT,
+    // of the column, a part of one, or a FLOAT widened to DOUBLE. A transform of one covers the
+    // column. A cast to STRING does not, since 0.0 and -0.0 give different strings, and neither
+    // does such a function of anything else, e.g. `CAST(d * 2 AS BIGINT)`.
+    val fl = AttributeReference("fl", FloatType)()
+    val pt = AttributeReference("pt", StructType(Seq(StructField("d", DoubleType),
+      StructField("s", lcase))))()
+    val ptD = GetStructField(pt, 0)
+    Seq(
+      (d, Cast(d, LongType), true),
+      (d, Cast(d, IntegerType), true),
+      (d, Cast(d, DecimalType(10, 0)), true),
+      (d, Floor(d), true),
+      (d, Ceil(d), true),
+      (fl, Cast(fl, LongType), true),
+      (fl, Floor(Cast(fl, DoubleType)), true),
+      (pt, Cast(ptD, LongType), true),
+      (d, Cast(d, StringType), false),
+      (d, Cast(Multiply(d, Literal(2.0)), LongType), false),
+      (fl, Cast(fl, DoubleType), false),
+      (s, Cast(s, IntegerType), false)
+    ).foreach { case (col, argument, covers) =>
+      withClue(s"${argument.sql}: ") {
+        checkSatisfied(transformedBy(argument), ClusteredDistribution(Seq(col)), covers)
+      }
+    }
+
+    // `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled` restores the rule
+    // from before: a reference that is a cluster key covers it, whatever its type.
+    withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> "true") {
+      Seq(s -> transformOf(s), d -> transformOf(d), d -> transformOf(Cast(d, StringType)))
+        .foreach { case (col, transform) =>
+          checkSatisfied(KeyedPartitioning(Seq(transform), Seq(InternalRow(1), InternalRow(2))),
+            ClusteredDistribution(Seq(col)), true)
+        }
+      assert(mixed.positionsCoveringClusterKeys(onBoth) == Set(0, 1))
+    }
 
     // A position over several columns covers a key through one of them, but is not one to project
     // onto, since no single cluster key stands for it: `(a, bucket(b + c))` clustered on `(a, b)`

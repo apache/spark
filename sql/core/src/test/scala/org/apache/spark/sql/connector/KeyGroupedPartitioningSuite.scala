@@ -3540,7 +3540,8 @@ class KeyGroupedPartitioningSuite
         sql(query).collect().toSeq
       }
       assert(expected.length == 1, query)
-      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
         val df = sql(query)
         checkAnswer(df, expected)
         val exchanges = collectAllShuffles(df.queryExecution.executedPlan)
@@ -3598,6 +3599,53 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62150: a broadcast join's layout over an integral cast of a floating point key " +
+      "still clusters it") {
+    // A cast of a DOUBLE to BIGINT, and `floor` and `ceil` of one, map 0.0 and -0.0 to one value,
+    // so the layout a broadcast hash join reports over such a build key keeps the rows sharing
+    // `cd.d` together, and an aggregate over `cd.d` needs no shuffle, as on master.
+    createTable("x_id", Array(Column.create("id", LongType)), Array(identity("id")))
+    createTable("x_b4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    Seq("x_id", "x_b4").foreach(t => sql(s"INSERT INTO testcat.ns.$t VALUES (0), (1), (2)"))
+    createTable("cd", Array(Column.create("d", DoubleType)), Array.empty)
+    sql("INSERT INTO testcat.ns.cd VALUES (0.0D), (-0.0D), (1.0D)")
+    withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8") {
+      for (
+        fact <- Seq("x_id", "x_b4");
+        key <- Seq("CAST(cd.d AS BIGINT)", "TRY_CAST(cd.d AS BIGINT)", "floor(cd.d)", "ceil(cd.d)")
+      ) {
+        val query = s"SELECT /*+ BROADCAST(cd) */ cd.d, count(*) FROM testcat.ns.$fact x " +
+          s"JOIN testcat.ns.cd cd ON x.id = $key GROUP BY cd.d"
+        val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(expected.nonEmpty, query)
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assert(shuffleCount(df) == 0, query)
+      }
+    }
+  }
+
+  test("SPARK-62150: the legacy conf restores the plans of a transform of a collated column") {
+    // With the legacy conf, a bucket of a collated column clusters it again, as for a connector
+    // whose bucket maps equal values to one key. The rows here hold no two equal values, so the
+    // answer is the same either way.
+    withFunction(UnboundStringBucketFunction) {
+      createTable("collated", Array(Column.create("s", StringType("UTF8_LCASE"))),
+        Array(bucket(separatingBucketCount, "s")))
+      sql("INSERT INTO testcat.ns.collated VALUES ('A'), ('b')")
+      val query = "SELECT s, count(*) OVER (PARTITION BY s) FROM testcat.ns.collated"
+      Seq("false" -> 1, "true" -> 0).foreach { case (legacy, shuffles) =>
+        withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> legacy) {
+          val df = sql(query)
+          checkAnswer(df, Seq(Row("A", 1L), Row("b", 1L)))
+          assert(shuffleCount(df) == shuffles, s"legacy=$legacy")
+        }
+      }
+    }
+  }
+
   test("SPARK-62150: a semi-join on a collated column does not pair a bucket of it") {
     // A semi-join from an IN or EXISTS subquery is built after `RewriteCollationJoin`, so it
     // compares the collated `s` itself rather than its collation key, and asks each side to be
@@ -3649,6 +3697,29 @@ class KeyGroupedPartitioningSuite
           }
         }
         catalog.clearTables()
+      }
+    }
+  }
+
+  test("SPARK-62150: a join that compares a collated column itself does not pair a bucket of it") {
+    // `RewriteCollationJoin` compares an equi-join of two collated columns through their
+    // collation keys, but it runs before the optimizer moves an equality out of `WHERE` into the
+    // join, and before a `LATERAL` join or a correlated scalar subquery becomes a join. Each of
+    // those joins compares `s` itself, so a bucket of `s` must not pair the sides on it.
+    withFunction(UnboundStringBucketFunction) {
+      Seq("t1" -> "'A'", "t2" -> "'a'").foreach { case (t, v) =>
+        createTable(t, Array(Column.create("s", StringType("UTF8_LCASE"))),
+          Array(bucket(separatingBucketCount, "s")))
+        sql(s"INSERT INTO testcat.ns.$t VALUES ($v)")
+      }
+      Seq(
+        "SELECT count(*) FROM testcat.ns.t1, testcat.ns.t2 WHERE t1.s = t2.s" -> Row(1L),
+        "SELECT count(*) FROM testcat.ns.t1, LATERAL " +
+          "(SELECT * FROM testcat.ns.t2 WHERE t2.s = t1.s)" -> Row(1L),
+        "SELECT t1.s, (SELECT count(*) FROM testcat.ns.t2 WHERE t2.s = t1.s) " +
+          "FROM testcat.ns.t1" -> Row("A", 1L)
+      ).foreach { case (query, expected) =>
+        checkAnswer(sql(query), Seq(expected))
       }
     }
   }
@@ -3716,9 +3787,13 @@ class KeyGroupedPartitioningSuite
         sql(query).collect().toSeq
       }
       assert(expected.map(_.getLong(0)).sorted == Seq(1L, 2L), query)
-      val df = sql(query)
-      checkAnswer(df, expected)
-      assert(shuffleCount(df) == 0, query)
+      // The broadcast hash join reports a layout over its build key only with a positive expand
+      // limit.
+      withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assert(shuffleCount(df) == 0, query)
+      }
     }
 
     // An element picked by an index computed from a collated column is not such a part: 'A' and
