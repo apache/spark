@@ -1509,7 +1509,9 @@ class SessionCatalog(
     val qualifiedIdent = qualifyIdentifier(tableName)
     val db = qualifiedIdent.database.get
     requireDbExists(db)
-    requireTableExists(qualifiedIdent)
+    // DO NOT need to check whether the table exists separately
+    // because getTableMetadata will also throw exception if
+    // the table does not exist.
     requireExactMatchedPartitionSpec(parts.map(_.spec), getTableMetadata(qualifiedIdent))
     requireNonEmptyValueInPartitionSpec(parts.map(_.spec))
     externalCatalog.createPartitions(
