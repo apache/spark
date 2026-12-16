@@ -55,10 +55,12 @@ private[sql] object PlanExternalUDFs
       preparedPlan = extractExternalUDFFromAggregate(preparedPlan)
       preparedPlan = extractGroupingExternalUDFFromAggregate(preparedPlan)
       preparedPlan.transformUpWithPruning(_.containsPattern(EXTERNAL_UDF)) {
-        // These nodes already own their external UDF expressions.
-        case udfPlan: ExternalUDF => udfPlan
+        // An UPDATE or a MERGE that is not rewritten as a row-level operation does not run. The
+        // planner rejects it, and it names the table only when the table is the command's child.
         case u: UpdateTable => u
         case m: MergeIntoTable => m
+        // These nodes already own their external UDF expressions.
+        case udfPlan: ExternalUDF => udfPlan
         case d: DeleteFromTable => d
         // A row-level write never evaluates its condition. The planner plans only its query, which
         // evaluates the condition itself.
