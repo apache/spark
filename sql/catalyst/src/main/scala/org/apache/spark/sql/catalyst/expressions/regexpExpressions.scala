@@ -18,6 +18,8 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.lang.{StringBuilder => JStringBuilder}
+import java.nio.{ByteBuffer, CharBuffer}
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.regex.{Matcher, Pattern, PatternSyntaxException}
 
@@ -40,6 +42,7 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{StringTypeBinaryLcase, StringTypeWithCollation}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.UTF8StringBuilder
 import org.apache.spark.unsafe.types.UTF8String
 
 abstract class StringRegexExpression extends BinaryExpression
@@ -971,7 +974,8 @@ case class RegExpReplace(subject: Expression, regexp: Expression, rep: Expressio
       lastReplacementInUTF8 = r.asInstanceOf[UTF8String].clone()
       lastReplacement = lastReplacementInUTF8.toString
     }
-    RegExpUtils.replace(pattern, s.toString, lastReplacement, i.asInstanceOf[Int])
+    RegExpUtils.replace(
+      pattern, s.asInstanceOf[UTF8String], lastReplacement, i.asInstanceOf[Int])
   }
 
   override def dataType: DataType =
@@ -1004,7 +1008,7 @@ case class RegExpReplace(subject: Expression, regexp: Expression, rep: Expressio
           $termLastReplacement = $termLastReplacementInUTF8.toString();
         }
         ${ev.value} = $regExpUtils.replace(
-          $termPattern, $subject.toString(), $termLastReplacement, $pos);
+          $termPattern, $subject, $termLastReplacement, $pos);
         $setEvNotNull
       """
     })
@@ -1480,33 +1484,99 @@ object RegExpUtils {
    * construction. The matcher is built here from `pattern`. `source` is returned (as a new
    * UTF8String) when the start position is out of range; `pos` and `pattern.pattern()` (the
    * original regex string) are only used to build the error message on a failed replacement.
+   * The bytes of `source` outside the matches stay unchanged, also if they are not valid UTF-8.
    */
   def replace(
       pattern: Pattern,
-      source: String,
+      source: UTF8String,
       replacement: String,
       pos: Int): UTF8String = {
+    val str = source.toString
     val position = pos - 1
-    if (position == 0 || position < source.codePointCount(0, source.length)) {
-      val matcher = pattern.matcher(source)
-      matcher.region(source.offsetByCodePoints(0, position), source.length)
-      val result = new JStringBuilder
-      while (matcher.find()) {
-        try {
-          matcher.appendReplacement(result, replacement)
-        } catch {
-          case NonFatal(e) =>
-            // pattern.pattern() is the original regexp string: the pattern is compiled from the
-            // raw regexp without escaping (see ExpressionImplUtils.compileRegexPattern), so it
-            // round-trips exactly into the error message.
-            throw QueryExecutionErrors.invalidRegexpReplaceError(
-              source, pattern.pattern(), replacement, pos, e)
+    if (position == 0 || position < str.codePointCount(0, str.length)) {
+      val matcher = pattern.matcher(str)
+      matcher.region(str.offsetByCodePoints(0, position), str.length)
+      if (source.isValid) {
+        val result = new JStringBuilder
+        while (matcher.find()) {
+          appendReplacement(matcher, result, str, replacement, pos)
         }
+        matcher.appendTail(result)
+        UTF8String.fromString(result.toString)
+      } else {
+        replaceKeepingBytes(matcher, source, str, replacement, pos)
       }
-      matcher.appendTail(result)
-      UTF8String.fromString(result.toString)
     } else {
-      UTF8String.fromString(source)
+      source.copy()
+    }
+  }
+
+  // Like `replace`, but copies the parts of `source` between the matches as bytes, so that their
+  // invalid UTF-8 sequences do not change. `str` is `source` decoded, with U+FFFD for each one.
+  private def replaceKeepingBytes(
+      matcher: Matcher,
+      source: UTF8String,
+      str: String,
+      replacement: String,
+      pos: Int): UTF8String = {
+    val bytes = source.getBytes
+    val offsets = byteOffsets(bytes, str)
+    val result = new UTF8StringBuilder
+    def appendSource(from: Int, until: Int): Unit =
+      result.append(UTF8String.fromBytes(bytes, offsets(from), offsets(until) - offsets(from)))
+    var last = 0
+    while (matcher.find()) {
+      val replaced = new JStringBuilder
+      appendReplacement(matcher, replaced, str, replacement, pos)
+      appendSource(last, matcher.start)
+      // `appendReplacement` adds the text since the last match before the replacement.
+      result.append(replaced.substring(matcher.start - last))
+      last = matcher.end
+    }
+    appendSource(last, str.length)
+    result.build()
+  }
+
+  // Returns the offset in `bytes` of each char of `str`, the decoded `bytes`, and `bytes.length`
+  // at index `str.length`.
+  private def byteOffsets(bytes: Array[Byte], str: String): Array[Int] = {
+    val offsets = new Array[Int](str.length + 1)
+    val decoder = StandardCharsets.UTF_8.newDecoder()
+    var i = 0
+    var b = 0
+    while (i < str.length) {
+      val c = str.codePointAt(i)
+      offsets(i) = b
+      if (Character.isSupplementaryCodePoint(c)) offsets(i + 1) = b
+      b += (if (c != 0xFFFD) {
+        if (c < 0x80) 1 else if (c < 0x800) 2 else if (c < 0x10000) 3 else 4
+      } else {
+        // U+FFFD is either in `bytes` or replaces an invalid sequence that starts at `b`.
+        val in = ByteBuffer.wrap(bytes, b, bytes.length - b)
+        val r = decoder.reset().decode(in, CharBuffer.allocate(1), true)
+        if (r.isMalformed && in.position() == b) r.length else 3
+      })
+      i += Character.charCount(c)
+    }
+    offsets(str.length) = b
+    offsets
+  }
+
+  private def appendReplacement(
+      matcher: Matcher,
+      result: JStringBuilder,
+      source: String,
+      replacement: String,
+      pos: Int): Unit = {
+    try {
+      matcher.appendReplacement(result, replacement)
+    } catch {
+      case NonFatal(e) =>
+        // pattern.pattern() is the original regexp string: the pattern is compiled from the
+        // raw regexp without escaping (see ExpressionImplUtils.compileRegexPattern), so it
+        // round-trips exactly into the error message.
+        throw QueryExecutionErrors.invalidRegexpReplaceError(
+          source, matcher.pattern().pattern(), replacement, pos, e)
     }
   }
 }

@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjectio
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Unit tests for regular expression (regexp) related SQL expressions.
@@ -395,6 +396,29 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       RegExpReplace(Literal("a😀b"), Literal("b"), Literal("Z"), Literal(3)),
       "a😀Z")
     // scalastyle:on nonascii
+  }
+
+  test("SPARK-62938: regexp_replace keeps invalid UTF-8 bytes outside the matches") {
+    def bytes(b: Int*): UTF8String = UTF8String.fromBytes(b.map(_.toByte).toArray)
+    def check(s: UTF8String, p: String, r: String, pos: Int, expected: UTF8String): Unit =
+      checkEvaluation(RegExpReplace(Literal(s), Literal(p), Literal(r), Literal(pos)), expected)
+
+    // Latin-1 text, as from CAST(X'4A6F73E9' AS STRING).
+    check(bytes(0x4A, 0x6F, 0x73, 0xE9), "x", "y", 1, bytes(0x4A, 0x6F, 0x73, 0xE9))
+    check(bytes(0x4A, 0xE9, 0x20, 0x20, 0x50, 0xE9), "\\s+", " ", 1,
+      bytes(0x4A, 0xE9, 0x20, 0x50, 0xE9))
+    check(bytes(0xE9, 0x2D, 0xE8), "[-]", " ", 1, bytes(0xE9, 0x20, 0xE8))
+    // The position counts each invalid sequence as one character.
+    check(bytes(0xE9, 0x61, 0xE9, 0x61), "a", "b", 3, bytes(0xE9, 0x61, 0xE9, 0x62))
+    check(bytes(0xE9, 0x61), "a", "b", 5, bytes(0xE9, 0x61))
+    // A truncated 3-byte sequence, valid 2-byte and 4-byte characters, and a valid U+FFFD.
+    check(bytes(0xE2, 0x82, 0x61), "a", "b", 1, bytes(0xE2, 0x82, 0x62))
+    check(bytes(0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, 0xFF, 0x61), "a", "b", 1,
+      bytes(0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, 0xFF, 0x62))
+    check(bytes(0xEF, 0xBF, 0xBD, 0xFF, 0x61), "a", "b", 1, bytes(0xEF, 0xBF, 0xBD, 0xFF, 0x62))
+    check(bytes(0xE9, 0x61, 0xE9), "(a)", "$1$1", 1, bytes(0xE9, 0x61, 0x61, 0xE9))
+    // A match replaces the invalid bytes in it.
+    check(bytes(0x61, 0xE9, 0x62), "a.", "x", 1, bytes(0x78, 0x62))
   }
 
   test("SPARK-22570: RegExpReplace should not create a lot of global variables") {
