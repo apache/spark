@@ -815,8 +815,14 @@ object CatalogTable {
 
   /**
    * Set by CREATE VIEW on a view with a column list (`CREATE VIEW v (c1, ...) AS ...`) and removed
-   * by ALTER VIEW ... AS. For such views, ALTER VIEW ... WITH SCHEMA EVOLUTION means TYPE
-   * EVOLUTION, as in CREATE VIEW.
+   * by ALTER VIEW ... AS and by CREATE OR REPLACE VIEW without a column list. For such views, ALTER
+   * VIEW ... WITH SCHEMA EVOLUTION means TYPE EVOLUTION, as in CREATE VIEW.
+   *
+   * Spark versions that predate this property keep it when their ALTER VIEW ... AS redefines the
+   * view. A later ALTER VIEW ... WITH SCHEMA EVOLUTION then stores TYPE EVOLUTION for a view that
+   * no longer has a column list, until ALTER VIEW ... UNSET TBLPROPERTIES ('view.hasColumnList')
+   * removes the property, CREATE OR REPLACE VIEW in any version replaces the view, or ALTER VIEW
+   * ... AS in a version that knows the property redefines it.
    */
   val VIEW_HAS_COLUMN_LIST = VIEW_PREFIX + "hasColumnList"
 

@@ -671,7 +671,8 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           // VIEW ... WITH SCHEMA still copies them. A view that such an ALTER has already switched
           // returns swapped columns or fails until it is recreated or redefined with
           // ALTER VIEW ... AS, because later syncs never remove the names. Switching it back to
-          // WITH SCHEMA EVOLUTION does not help: the names look like a column list, so it gets
+          // WITH SCHEMA EVOLUTION also repairs it when it stores more or fewer names than it has
+          // columns; with as many names as columns, the names look like a column list, so it gets
           // TYPE EVOLUTION and keeps them.
           val newProperties = if (viewSchemaMode == SchemaEvolution) {
             metaData.properties.filterNot(_._1.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_PREFIX))

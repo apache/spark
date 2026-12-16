@@ -37,6 +37,10 @@ class AlterViewSchemaBindingSuite
       CatalogV2Util.viewInfoBuilderFrom(stored).withQueryColumnNames(names.toArray).build())
   }
 
+  override protected def storedQueryColumnNames(name: String): Seq[String] =
+    Option(viewCatalog.getStoredView(Array(namespace), name).queryColumnNames)
+      .map(_.toSeq).getOrElse(Seq.empty)
+
   test("V2: catalog stores the new schema mode on View") {
     val view = s"$catalog.$namespace.v2_schema_mode"
     createView(view)

@@ -76,6 +76,9 @@ trait AlterViewSchemaBindingSuiteBase extends QueryTest with DDLCommandTestUtils
   // Overwrites the stored query column names of the view `name` in `namespace`.
   protected def setStoredQueryColumnNames(name: String, names: Seq[String]): Unit
 
+  // The stored query column names of the view `name` in `namespace`.
+  protected def storedQueryColumnNames(name: String): Seq[String]
+
   test("EVOLUTION on a view with a reordered column list keeps the column list") {
     withTable("prices") {
       sql("CREATE TABLE prices (sku STRING, list_price INT, sale_price INT) USING parquet")
@@ -178,6 +181,25 @@ trait AlterViewSchemaBindingSuiteBase extends QueryTest with DDLCommandTestUtils
         setStoredQueryColumnNames(viewName, staleNames)
         sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
         assert(schemaModeOf(view) == "EVOLUTION")
+        checkAnswer(sql(s"SELECT * FROM $view"), Row(1, 2, 3))
+      }
+    }
+  }
+
+  test("EVOLUTION repairs a view whose stale query column names differ in count") {
+    val viewName = "v_evo_stale_names_count_mismatch"
+    val view = s"$catalog.$namespace.$viewName"
+    for {
+      mode <- Seq("BINDING", "COMPENSATION", "TYPE EVOLUTION")
+      // Names left over from an older write, with fewer and with more columns than the schema.
+      staleNames <- Seq(Seq("a", "b"), Seq("a", "b", "c", "d"))
+    } {
+      withView(view) {
+        sql(s"CREATE VIEW $view WITH SCHEMA $mode AS SELECT 1 AS c1, 2 AS c2, 3 AS c3")
+        setStoredQueryColumnNames(viewName, staleNames)
+        sql(s"ALTER VIEW $view WITH SCHEMA EVOLUTION")
+        assert(schemaModeOf(view) == "EVOLUTION", s"mode $mode, names $staleNames")
+        assert(storedQueryColumnNames(viewName).isEmpty, s"mode $mode, names $staleNames")
         checkAnswer(sql(s"SELECT * FROM $view"), Row(1, 2, 3))
       }
     }

@@ -36,6 +36,9 @@ class AlterViewSchemaBindingSuite
   override protected def storedViewProperties(name: String): Map[String, String] =
     viewMeta(name).properties
 
+  override protected def storedQueryColumnNames(name: String): Seq[String] =
+    viewMeta(name).viewQueryColumnNames
+
   // Overwrites the view's stored query column names and keeps its schema.
   override protected def setStoredQueryColumnNames(viewName: String, names: Seq[String]): Unit = {
     val meta = viewMeta(viewName)
