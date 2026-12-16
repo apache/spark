@@ -140,7 +140,13 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
     val checkedValues = insertAction.assignments.map { assignment =>
       if (probeEnabled) {
-        tryFoldInsertOnlyMergeExpression(assignment.value, isCondition = false).map(_.expression)
+        // Probe the assigned expressions while keeping sharing markers in the planned values.
+        val probeValue = assignment.value.transformDown {
+          case shared: GeneratedColumnSharedAssignmentValue => trimAliases(shared.child)
+        }
+        tryFoldInsertOnlyMergeExpression(probeValue, isCondition = false).map { folded =>
+          if (probeValue.fastEquals(assignment.value)) folded.expression else assignment.value
+        }
       } else {
         Some(assignment.value)
       }
@@ -174,10 +180,28 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       }
       Project(projectList, projectedPlan)
     } else {
+      val (projectedPlan, projectedAssignments) = projectAssignmentValues(joinPlan, assignments)
+      // Shared values must also defer failed folds until a row selects the INSERT action.
+      val (input, actionCondition) = projectedPlan match {
+        case project: Project =>
+          val sharedValues = MergeRows(
+            isSourceRowPresent = TrueLiteral,
+            isTargetRowPresent = FalseLiteral,
+            matchedInstructions = Nil,
+            notMatchedInstructions = Seq(Keep(Insert,
+              retainedCondition.getOrElse(TrueLiteral), project.projectList)),
+            notMatchedBySourceInstructions = Nil,
+            checkCardinality = false,
+            output = project.output,
+            child = project.child)
+          (sharedValues, None)
+        case _ =>
+          (joinPlan, retainedCondition)
+      }
       val action = insertAction.copy(
-        condition = retainedCondition,
-        assignments = assignments)
-      buildInsertOnlyMergeRows(relation, joinPlan, Seq(action))
+        condition = actionCondition,
+        assignments = projectedAssignments)
+      buildInsertOnlyMergeRows(relation, input, Seq(action))
     }
   }
 

@@ -381,6 +381,44 @@ class GeneratedColumnDMLSuite extends QueryTest with SharedSparkSession {
                        |FROM $targetTableName""".stripMargin), Seq.fill(12)(Row(true, true)))
   }
 
+  Seq("1 DIV 0", "0").foreach { assignedValue =>
+    testDML(s"insert-only MERGE defers generated-column failures ($assignedValue)") { props =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
+        createTable("a BIGINT, g BIGINT GENERATED ALWAYS AS (100 DIV a)", props)
+        sql(s"INSERT INTO $targetTableName (pk, part, a) VALUES (1, 'p', 1)")
+        def merge(pk: Int): Unit = {
+          sql(s"""MERGE INTO $targetTableName t
+                 |USING (SELECT $pk AS pk) s ON t.pk = s.pk
+                 |WHEN NOT MATCHED THEN INSERT (pk, part, a)
+                 |  VALUES (s.pk, 'p', $assignedValue)
+                 |""".stripMargin)
+        }
+        merge(1)
+        checkAnswer(spark.table(targetTableName), Row(1, "p", 1L, 100L))
+        val error = intercept[Exception] { merge(2) }
+        assert(error.getMessage.contains("DIVIDE_BY_ZERO"))
+        checkAnswer(spark.table(targetTableName), Row(1, "p", 1L, 100L))
+      }
+    }
+  }
+
+  testDML("insert-only MERGE shares assignments after deferring a condition") { props =>
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED.key -> "true") {
+      createTable("id STRING, g STRING GENERATED ALWAYS AS (upper(id))", props)
+      sql(s"""MERGE INTO $targetTableName t
+             |USING (SELECT id AS pk FROM range(0, 12, 1, 1)) s ON t.pk = s.pk
+             |WHEN NOT MATCHED AND (s.pk >= 0 OR 1 DIV 0 = 1)
+             |  THEN INSERT (pk, part, id)
+             |  VALUES (s.pk, 'p', reflect('java.util.UUID', 'randomUUID'))
+             |""".stripMargin)
+      checkAnswer(sql(s"SELECT g <=> upper(id) FROM $targetTableName"), Seq.fill(12)(Row(true)))
+    }
+  }
+
   testDML("UPDATE validates nested assignments to generated structs") { props =>
     createTable("a INT, " +
       "g STRUCT<x: INT, y: INT> GENERATED ALWAYS AS (named_struct('x', a, 'y', a + 1))", props)
