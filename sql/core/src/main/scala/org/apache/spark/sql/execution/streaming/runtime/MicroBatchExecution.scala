@@ -1458,7 +1458,7 @@ class MicroBatchExecution(
     }
 
     val nextBatch = new Dataset(execCtx.executionPlan,
-      RowEncoder.encoderForResultSchema(execCtx.executionPlan.schemaForDataset))
+      RowEncoder.encoderFor(execCtx.executionPlan.schemaForDataset))
 
     val batchSinkProgress: Option[StreamWriterCommitProgress] =
       execCtx.reportTimeTaken("addBatch") {
