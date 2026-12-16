@@ -3441,6 +3441,27 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-62196: signed zero literals in AND predicates") {
+    Seq("true", "false").foreach { wholeStage =>
+      withSQLConf(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+        checkAnswer(
+          sql("""
+            |SELECT id FROM (
+            |  SELECT id, IF(id = 0, CAST(NULL AS DOUBLE), CAST(id AS DOUBLE)) AS y
+            |  FROM range(2)
+            |) t
+            |WHERE concat(CAST(coalesce(y, -0.0D) AS STRING),
+            |             CAST(coalesce(y, 0.0D) AS STRING)) = '-0.00.0'
+            |  AND concat(CAST(coalesce(y, 0.0D) AS STRING),
+            |             CAST(coalesce(y, -0.0D) AS STRING)) = '0.0-0.0'
+            |""".stripMargin),
+          Row(0L))
+      }
+    }
+  }
+
   test("SPARK-29213: FilterExec should not throw NPE") {
     // Under ANSI mode, casting string '' as numeric will cause runtime error
     if (!conf.ansiEnabled) {
