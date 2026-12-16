@@ -755,6 +755,8 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     //   that a lookup side reads keep using cached data. Today the whole definition is skipped.
     val lookupSidePlans =
       if (entries.isEmpty) Nil else ExternalLookupJoinEligibility.lookupSidePlans(plan)
+    // The planner needs the relation of a DELETE target, so do not replace it with cached data.
+    // The subqueries of its condition still get cached data below.
     // An UPDATE or a MERGE that was not rewritten as a row-level operation does not run, so
     // nothing under it needs cached data. The planner only rejects it, and it needs the relation
     // of the target to name the table.
