@@ -53,6 +53,11 @@ import org.apache.spark.annotation.Evolving;
  *        <li>r(x) = x / 24</li>
  *     </ul>
  * </ul>
+ * <p>
+ * A function implements only the overload for its kind: a bucket function the bucket overload,
+ * and every other function the one-argument overload. Each overload throws
+ * {@link UnsupportedOperationException} by default, which Spark reads as no reducer.
+ *
  * @param <I> reducer function input type
  * @param <O> reducer function output type
  * @since 4.0.0

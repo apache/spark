@@ -28,6 +28,7 @@ import scala.util.control.NonFatal
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.hive.ql.io.sarg.SearchArgument
 import org.apache.hadoop.hive.serde2.io.DateWritable
 import org.apache.hadoop.io.{BooleanWritable, ByteWritable, DoubleWritable, FloatWritable, IntWritable, LongWritable, ShortWritable, WritableComparable}
 import org.apache.hadoop.mapreduce.lib.input.FileSplit
@@ -142,6 +143,12 @@ object OrcUtils extends Logging {
         case Category.STRUCT => toStructType(orcType)
         case Category.LIST => toArrayType(orcType)
         case Category.MAP => toMapType(orcType)
+        // A Spark TIMESTAMP_LTZ column (catalyst type attribute `timestamp`) and a foreign ORC
+        // TIMESTAMP column (no attribute) are both read as TimestampType, so do not let the
+        // parser resolve `timestamp` by spark.sql.timestampType.
+        case Category.TIMESTAMP if Option(orcType.getAttributeValue(CATALYST_TYPE_ATTRIBUTE_NAME))
+            .forall(_ == TimestampType.typeName) =>
+          TimestampType
         case _ =>
           val catalystTypeAttrValue = orcType.getAttributeValue(CATALYST_TYPE_ATTRIBUTE_NAME)
           if (catalystTypeAttrValue != null) {
@@ -237,7 +244,7 @@ object OrcUtils extends Logging {
   /**
    * Reads ORC entry schemas from one archive.
    *
-   * @param stopAtFirst when true, returns just the first entry's schema (sample-one); otherwise
+   * @param stopAtFirst when true, returns just the first schema found (sample-one); otherwise
    *                    reads every entry so a corrupt entry fails the whole archive.
    */
   private def readArchiveSchemas(
@@ -254,8 +261,7 @@ object OrcUtils extends Logging {
     try {
       entries = SupportsArchiveFormat.localizeEntries(
         archive.getPath, conf, tempDir, _ => true, archivePathFilter)
-      // With ignore flags off, a corrupt entry throws to the per-archive catch below. `.toList`
-      // reads every entry (whole archive atomic); `stopAtFirst` stays lazy and stops at the first.
+      // The ignore flags are off here so a corrupt entry throws to the per-archive catch below.
       val schemas = entries.flatMap { case (_, entryFile) =>
         try {
           readSchema(new Path(entryFile.toURI), conf, ignoreCorruptFiles = false,
@@ -264,7 +270,7 @@ object OrcUtils extends Logging {
       }
       if (stopAtFirst) schemas.take(1).toList else schemas.toList
     } catch {
-      // A corrupt container throws IOException at open; a corrupt entry footer throws
+      // A corrupt container throws IOException; a corrupt entry footer throws
       // cannotReadFooterForFileError, whose root cause is also an IOException.
       case e: Exception if ignoreMissingFiles &&
           ExceptionUtils.getThrowables(e).exists(_.isInstanceOf[FileNotFoundException]) =>
@@ -727,7 +733,8 @@ object OrcUtils extends Logging {
       filePath: Path,
       conf: Configuration,
       fileSplit: FileSplit,
-      readerOptions: OrcFile.ReaderOptions): OrcMapreduceRecordReader[OrcStruct] = {
+      readerOptions: OrcFile.ReaderOptions,
+      searchArgument: Option[SearchArgument]): OrcMapreduceRecordReader[OrcStruct] = {
     val fs = filePath.getFileSystem(conf)
     val orcReader = OrcFile.createReader(
       filePath,
@@ -738,6 +745,11 @@ object OrcUtils extends Logging {
     val options = OrcMapredInputFormat
       .buildOptions(conf, orcReader, fileSplit.getStart, fileSplit.getLength)
       .useSelected(true)
+    // Set it directly rather than with `OrcInputFormat.setSearchArgument`, whose Kryo round trip
+    // truncates timestamp values to milliseconds.
+    searchArgument.foreach { sarg =>
+      options.searchArgument(sarg, orcReader.getSchema.getFieldNames.asScala.toArray)
+    }
     new OrcMapreduceRecordReader[OrcStruct](orcReader, options)
   }
 }

@@ -437,6 +437,7 @@ class SparkContext(config: SparkConf) extends Logging {
       }
       setLogLevel(level)
     }
+    Utils.setLoggerLevels(_conf)
     _conf.validateSettings()
     _conf.set("spark.app.startTime", startTime.toString)
 
@@ -638,11 +639,6 @@ class SparkContext(config: SparkConf) extends Logging {
     _plugins = PluginContainer(this, _resources.asJava)
     _resourceProfileManager = new ResourceProfileManager(_conf, _listenerBus)
     _env.initializeShuffleManager()
-    // The driver in non-local deployments never runs tasks or stores off-heap blocks, and its
-    // container memory is not sized for spark.memory.offHeap.size, so don't reserve off-heap
-    // memory there.
-    _env.initializeMemoryManager(
-      SparkContext.numDriverCores(master, conf), offHeapAllowed = isLocal)
 
     // Create and start the scheduler
     val (sched, ts) = SparkContext.createTaskScheduler(this, master)
@@ -650,6 +646,13 @@ class SparkContext(config: SparkConf) extends Logging {
     _taskScheduler = ts
     _dagScheduler = new DAGScheduler(this)
     _heartbeatReceiver.ask[Boolean](TaskSchedulerIsSet)
+    // Only a driver that runs tasks itself, with a LocalSchedulerBackend, stores off-heap blocks.
+    // Other drivers' container memory is not sized for spark.memory.offHeap.size, so don't
+    // reserve off-heap memory there. This follows the DAGScheduler so that stop() also stops
+    // the scheduler backend if this fails, e.g. with too little executor memory.
+    _env.initializeMemoryManager(
+      SparkContext.numDriverCores(master, conf),
+      offHeapAllowed = _schedulerBackend.isInstanceOf[LocalSchedulerBackend])
 
     if (_conf.get(EXECUTOR_ALLOW_SYNC_LOG_LEVEL)) {
       _conf.get(SPARK_LOG_LEVEL)
@@ -3144,6 +3147,9 @@ class SparkContext(config: SparkConf) extends Logging {
    * Kill and reschedule the given task attempt. Task ids can be obtained from the Spark UI
    * or through SparkListener.onTaskStart.
    *
+   * A task of a pipelined group (see [[PipelinedShuffleDependency]]) is not rescheduled: killing
+   * it fails its job, as any other failure of such a task does.
+   *
    * @param taskId the task ID to kill. This id uniquely identifies the task attempt.
    * @param interruptThread whether to interrupt the thread running the task.
    * @param reason the reason for killing the task, which should be a short string. If a task
@@ -3169,7 +3175,8 @@ class SparkContext(config: SparkConf) extends Logging {
    * @param checkSerializable whether or not to immediately check <tt>f</tt> for serializability
    * @throws SparkException if <tt>checkSerializable</tt> is set but <tt>f</tt> is not
    *   serializable
-   * @return the cleaned closure
+   * @return the cleaned closure, which may be a new object rather than <tt>f</tt>. Callers
+   *   must use the returned closure, not <tt>f</tt>.
    */
   private[spark] def clean[F <: AnyRef](f: F, checkSerializable: Boolean = true): F = {
     SparkClosureCleaner.clean(f, checkSerializable)

@@ -22,7 +22,7 @@ import java.util.{HashMap, HashSet}
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, ExprId, NamedExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Join, LateralJoin, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util._
 
 trait RetainsOriginalJoinOutput {
@@ -32,7 +32,9 @@ trait RetainsOriginalJoinOutput {
    * changed when metadata columns are added to [[Project]] nodes below the [[Join]]. This is
    * necessary in order to stay compatible with fixed-point analyzer. Instead of doing this in
    * [[JoinResolver]] we must do this here, because while resolving [[Join]] we still don't know if
-   * we should add a [[Project]] or not. For example consider the following query:
+   * we should add a [[Project]] or not. A top-level [[Join]] has no operator above it, so
+   * [[JoinResolver]] wraps it itself (see `JoinResolver.retainTopLevelJoinOutput`). For example
+   * consider the following query:
    *
    * {{{
    * -- tables: nt1(k, v1), nt2(k, v2), nt3(k, v3)
@@ -108,11 +110,17 @@ trait RetainsOriginalJoinOutput {
    * column and will therefore place k#27 in the [[Project]] node below outer [[Join]]. This is
    * important, because by [[AddMetadataColumns]] logic, we don't check whether the output of the
    * outer [[Join]] has changed, and we only check the output change for top-most [[Project]].
-   * Because we need to stay fully compatible with fixed-point, in this case w don't place a
+   * Because we need to stay fully compatible with fixed-point, in this case we don't place a
    * [[Project]] on top of the outer [[Join]] even though its output has changed.
    *
    * The above example also holds true for cases when there is a [[Project]], [[Aggregate]] or
    * [[Filter]] node on top of a [[Join]].
+   *
+   * The same handling applies to [[LateralJoin]]: a metadata column added below it can change its
+   * output, so when a parent [[Project]]/[[Aggregate]]/[[Filter]] resolver invokes this method on a
+   * [[LateralJoin]] child, we place a [[Project]] with the original output on top for the same
+   * fixed-point compatibility reason. This is driven by the parent resolver (as for [[Join]]), not
+   * by [[LateralJoinResolver]] itself.
    */
   def retainOriginalJoinOutput(
       plan: LogicalPlan,
@@ -126,9 +134,27 @@ trait RetainsOriginalJoinOutput {
             outputExpressions = outputExpressions,
             referencedAttributes = childReferencedAttributes
           ) =>
-        Project(scopes.current.output, join)
+        projectOriginalJoinOutput(join = join, scopes = scopes)
+      case lateralJoin: LateralJoin
+          if childHasMissingAttributesNotInOutput(
+            scopes = scopes,
+            outputExpressions = outputExpressions,
+            referencedAttributes = childReferencedAttributes
+          ) =>
+        projectOriginalJoinOutput(join = lateralJoin, scopes = scopes)
       case other => other
     }
+  }
+
+  /**
+   * Places a [[Project]] with [[NameScope.output]] on top of `join`. The [[Project]] doesn't output
+   * any qualified access only attributes from hidden output, so this clears
+   * [[NameScope.qualifiedAccessOnlyOutputIds]].
+   */
+  private def projectOriginalJoinOutput(join: LogicalPlan, scopes: NameScopeStack): Project = {
+    val project = Project(scopes.current.output, join)
+    scopes.overwriteCurrent(qualifiedAccessOnlyOutputIds = Some(new HashSet[ExprId]))
+    project
   }
 
   /**

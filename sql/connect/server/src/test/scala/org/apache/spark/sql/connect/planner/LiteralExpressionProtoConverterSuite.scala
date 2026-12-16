@@ -90,6 +90,63 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
     }
   }
 
+  test("SPARK-61751: FILE DataType proto round-trip preserves the mode") {
+    val dataTypes = Seq(
+      FileType(),
+      FileType.external,
+      ArrayType(FileType.external),
+      MapType(StringType, FileType()),
+      new StructType().add("f", FileType.external).add("g", FileType()))
+    dataTypes.foreach { dataType =>
+      val protoType = DataTypeProtoConverter.toConnectProtoType(dataType)
+      assertResult(dataType)(DataTypeProtoConverter.toCatalystType(protoType))
+    }
+
+    assert(
+      DataTypeProtoConverter.toConnectProtoType(FileType.external).getFile.getMode ==
+        proto.DataType.FileTypeMode.FILE_TYPE_MODE_EXTERNAL)
+    assert(
+      DataTypeProtoConverter.toConnectProtoType(FileType()).getFile.getMode ==
+        proto.DataType.FileTypeMode.FILE_TYPE_MODE_UNKNOWN)
+    // A file without a mode, or with a mode this side does not know, such as the reserved value
+    // 2 or a value added later, is an unknown file.
+    Seq(None, Some(2), Some(42)).foreach { modeValue =>
+      val file = proto.DataType.File.newBuilder()
+      modeValue.foreach(file.setModeValue)
+      val protoType = proto.DataType.newBuilder().setFile(file).build()
+      assertResult(FileType())(DataTypeProtoConverter.toCatalystType(protoType))
+    }
+  }
+
+  test("a null FILE is a typed null literal, a FILE value is not a literal") {
+    Seq(FileType(), FileType.external).foreach { fileType =>
+      val expectedType = DataTypeProtoConverter.toConnectProtoType(fileType)
+      Seq(null, None, Some(null)).foreach { value =>
+        Seq(true, false).foreach { deprecatedFields =>
+          val literal = LiteralValueProtoConverter.toLiteralProtoWithOptions(
+            value,
+            Some(fileType),
+            ToLiteralProtoOptions(useDeprecatedDataTypeFields = deprecatedFields))
+          assert(literal.hasNull)
+          // The data type of a null literal is its null value, as for the other types.
+          if (deprecatedFields) {
+            assertResult(expectedType)(literal.getNull)
+          }
+          assert(LiteralValueProtoConverter.toScalaValue(literal) == null)
+        }
+      }
+      // A null element of an array of FILE is a null literal, too.
+      val array = toLiteralProto(Array[Any](null), ArrayType(fileType))
+      assert(array.getArray.getElements(0).hasNull)
+
+      // A FILE value is not supported as a literal, on its own or as an array element.
+      val file = new FileRef("/data/a", null, null, null, null)
+      intercept[UnsupportedOperationException](toLiteralProto(file, fileType))
+      intercept[UnsupportedOperationException](toLiteralProto(Some(file), fileType))
+      intercept[UnsupportedOperationException](toLiteralProto(Array(file), ArrayType(fileType)))
+    }
+  }
+
   test("SPARK-59276: CHAR/VARCHAR DataType proto round-trip preserves collations") {
     val dataTypes = Seq(
       CharType(4),

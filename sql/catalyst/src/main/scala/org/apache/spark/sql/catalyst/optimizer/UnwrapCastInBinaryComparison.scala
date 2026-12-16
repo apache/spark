@@ -17,15 +17,21 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import java.time.LocalDate
+
 import scala.collection.mutable.ArrayBuffer
 
+import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.FalseLiteral
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, INSET}
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType}
+import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils}
+import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Unwrap casts in binary comparison or `In/InSet` operations with patterns like following:
@@ -39,11 +45,11 @@ import org.apache.spark.sql.types._
  * constructs, or moving the cast from the expression side to the literal side, which enables them
  * to be optimized away later and pushed down to data sources.
  *
- * Currently this only handles cases where:
+ * Currently this handles cases where:
  *   1). `fromType` (of `fromExp`) and `toType` are of numeric types (i.e., short, int, float,
  *     decimal, etc), boolean type or datetime type
  *   2). `fromType` can be safely coerced to `toType` without precision loss (e.g., short to int,
- *     int to long, but not long to int, nor int to boolean)
+ *     int to long, time(3) to time(6), but not long to int, nor int to boolean)
  *
  * If the above conditions are satisfied, the rule checks to see if the literal `value` is within
  * range `(min, max)`, where `min` and `max` are the minimum and maximum value of `fromType`,
@@ -98,8 +104,16 @@ import org.apache.spark.sql.types._
  *   ...
  * )`
  * and using the same rule with `BinaryComparison` show as before to optimize each `EqualTo`.
+ *
+ * Additionally, for binary comparisons of `Cast(dateExp, StringType)` with a `StringType` literal
+ * (not `In`/`InSet`), see `unwrapStringToDate`.
  */
-object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
+object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper {
+
+  private val minDateDays: Int = DateTimeUtils.localDateToDays(LocalDate.of(1, 1, 1))
+  private val maxDateDays: Int = DateTimeUtils.localDateToDays(LocalDate.of(9999, 12, 31))
+  private val maxDateLit: Literal = Literal(maxDateDays, DateType)
+
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsAnyPattern(BINARY_COMPARISON, IN, INSET), ruleId) {
     case l: LogicalPlan =>
@@ -127,9 +141,10 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
       unwrapCast(swap(exp)).map(swap)
 
     // In case both sides have numeric type, optimize the comparison by removing casts or
-    // moving cast to the literal side.
+    // moving cast to the literal side. The same applies to a time cast to a larger precision,
+    // which keeps the value like a decimal cast to a larger scale.
     case be @ BinaryComparison(
-      Cast(fromExp, toType: NumericType, _, _), Literal(value, literalType))
+      Cast(fromExp, toType @ (_: NumericType | _: TimeType), _, _), Literal(value, literalType))
         if canImplicitlyCast(fromExp, toType, literalType) && value != null =>
       Some(simplifyNumericComparison(be, fromExp, toType, value))
 
@@ -143,6 +158,12 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
         if fromExp.dataType == DateType && AnyTimestampType.acceptsType(ts.dataType) &&
           value != null =>
       Some(unwrapTimestampToDate(be, fromExp, ts, timeZoneId, evalMode))
+
+    case exp @ BinaryComparison(
+      Cast(fromExp, StringType, _, _), Literal(value: UTF8String, StringType))
+        if fromExp.dataType == DateType &&
+          conf.legacyTimeParserPolicy != LegacyBehaviorPolicy.LEGACY =>
+      unwrapStringToDate(exp, fromExp, value)
 
     // Timestamp/Timestamp_NTZ -> Timestamp_NTZ/Timestamp
     case be @ BinaryComparison(
@@ -165,9 +186,10 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
     // 1. this rule doesn't convert in when `in.list` is empty or `in.list` contains only null
     // values.
     // 2. this rule only handles the case when both `fromExp` and value in `in.list` are of numeric
-    // type.
+    // type, or of time type.
     // 3. this rule doesn't optimize In when `in.list` contains an expression that is not literal.
-    case in @ In(Cast(fromExp, toType: NumericType, tz, mode), list @ Seq(firstLit, _*))
+    case in @ In(Cast(fromExp, toType @ (_: NumericType | _: TimeType), tz, mode),
+        list @ Seq(firstLit, _*))
       if canImplicitlyCast(fromExp, toType, firstLit.dataType) && in.inSetConvertible =>
       val (nullList, canCastList) = castLiterals(fromExp.dataType, toType, list)
       if (nullList.isEmpty && canCastList.isEmpty) {
@@ -199,7 +221,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
   private def simplifyNumericComparison(
       exp: BinaryComparison,
       fromExp: Expression,
-      toType: NumericType,
+      toType: DataType,
       value: Any): Expression = {
 
     val fromType = fromExp.dataType
@@ -273,7 +295,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
     // decimal type), or that the literal `value` is within range `(min, max)`. For these, we
     // optimize by moving the cast to the literal side.
 
-    val newValue = Cast(Literal(value), fromType, ansiEnabled = false).eval()
+    val newValue = Cast(Literal(value, toType), fromType, ansiEnabled = false).eval()
     if (newValue == null) {
       // This means the cast failed, for instance, due to the value is not representable in the
       // narrower type. In this case we simply return the original expression.
@@ -407,6 +429,38 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
   }
 
   /**
+   * Unwraps `Cast(fromExp, StringType) op literal` when `fromExp` is `DateType`
+   * (skipped under `LEGACY` timeParserPolicy, whose formatter is neither order-preserving
+   * nor injective).
+   */
+  private def unwrapStringToDate(
+      exp: BinaryComparison,
+      fromExp: Expression,
+      literal: UTF8String): Option[Expression] = {
+    // Require exact formatting round-trip (e.g. reject "2023-1-1"), [0001-01-01, 9999-12-31]
+    // (for range ordering and `toJavaDate` pushdown), and lossless `toJavaDate` round-trip
+    // (rejecting the 1582 Julian/Gregorian gap and JVM-zone-skipped days).
+    DateTimeUtils.stringToDate(literal).filter { dateDays =>
+      dateDays >= minDateDays && dateDays <= maxDateDays &&
+        DateFormatter().format(dateDays) == literal.toString &&
+        DateTimeUtils.fromJavaDate(DateTimeUtils.toJavaDate(dateDays)) == dateDays
+    }.flatMap { dateDays =>
+      val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateDays, DateType)))
+      // Range rewrites evaluate `fromExp` twice; years > 9999 format with '+' (< '0'),
+      // so as strings they sort before [0001, 9999] while years <= 0 already match date order.
+      val canRewriteRange = CollapseProject.isCheap(fromExp) && fromExp.deterministic
+      exp match {
+        case Equality(_, _) => Some(rewritten)
+        case _: LessThan | _: LessThanOrEqual if canRewriteRange =>
+          Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
+        case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRange =>
+          Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
+        case _ => None
+      }
+    }
+  }
+
+  /**
    * Unwraps the cast of `InSet(Cast(fromExp, toType), hset)`. Returns `fromExp` and the values
    * of `hset` converted to its type, dropping the ones that don't survive the round trip (see
    * `castLiterals`), so the set is empty when no row can match. Returns None if the cast can't
@@ -418,8 +472,8 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
   private[sql] def unwrapCastInSet(inSet: InSet): Option[(Expression, Set[Any])] = inSet match {
     // The same with `In` expression, the analyzer makes sure that the hset of InSet is already of
     // the same data type, so simply check `fromExp.dataType` can implicitly cast to `toType` and
-    // both `fromExp.dataType` and `toType` is numeric type or not.
-    case InSet(Cast(fromExp, toType: NumericType, _, _), hset)
+    // both `fromExp.dataType` and `toType` is numeric type (or time type) or not.
+    case InSet(Cast(fromExp, toType @ (_: NumericType | _: TimeType), _, _), hset)
         if hset.nonEmpty && canImplicitlyCast(fromExp, toType, toType) =>
       val (nullList, canCastList) =
         castLiterals(fromExp.dataType, toType, hset.map(v => Literal.create(v, toType)).toSeq)
@@ -433,7 +487,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
    */
   private def castLiterals(
       fromType: DataType,
-      toType: NumericType,
+      toType: DataType,
       list: Seq[Expression]): (ArrayBuffer[Literal], ArrayBuffer[Literal]) = {
     // There are 3 kinds of literals in the list:
     // 1. null literals
@@ -457,7 +511,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
     list.foreach {
       case lit @ Literal(null, _) => nullList += lit
       case NonNullLiteral(value, _) =>
-        val newValue = Cast(Literal(value), fromType, ansiEnabled = false).eval()
+        val newValue = Cast(Literal(value, toType), fromType, ansiEnabled = false).eval()
         val valueRoundTrip = Cast(Literal(newValue, fromType), toType).eval()
         if (newValue != null && ordering.compare(value, valueRoundTrip) == 0) {
           canCastList += Literal(newValue, fromType)
@@ -470,7 +524,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
   /**
    * Check if the input `fromExp` can be safely cast to `toType` without any loss of precision,
    * i.e., the conversion is injective. Note this only handles the case when both sides are of
-   * numeric type.
+   * numeric type, or of time type.
    */
   private def canImplicitlyCast(
       fromExp: Expression,
@@ -478,7 +532,7 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
       literalType: DataType): Boolean = {
     DataTypeUtils.sameType(toType, literalType) &&
       !fromExp.foldable &&
-      toType.isInstanceOf[NumericType] &&
+      (toType.isInstanceOf[NumericType] || toType.isInstanceOf[TimeType]) &&
       canUnwrapCast(fromExp.dataType, toType)
   }
 
@@ -490,6 +544,9 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
     case (LongType, FloatType) => false
     case (LongType, DoubleType) => false
     case _ if from.isInstanceOf[NumericType] => Cast.canUpCast(from, to)
+    // A time(p) value has at most p fractional digits, so casting it to a larger precision keeps
+    // the value. Casting a literal back to time(p) truncates it, i.e. rounds it down.
+    case (f: TimeType, t: TimeType) => f.precision < t.precision
     case _ => false
   }
 

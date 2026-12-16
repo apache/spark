@@ -19,8 +19,10 @@ package org.apache.spark.deploy.history
 
 import java.io.{ByteArrayInputStream, File, FileNotFoundException, InputStream, IOException, SequenceInputStream}
 import java.lang.{Long => JLong}
+import java.nio.charset.CharacterCodingException
 import java.util.{Date, NoSuchElementException, ServiceLoader}
 import java.util.concurrent.{ConcurrentHashMap, ExecutorService, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipOutputStream
 
 import scala.collection.mutable
@@ -157,8 +159,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
             s"${duplicates.mkString(", ")}")
         mapping.toMap
       case Some(n) =>
-        logWarning(s"${HISTORY_LOG_DIR_NAMES.key} has ${n.length} names but " +
-          s"${logDirs.length} directories were specified. Falling back to full paths.")
+        logWarning(log"${MDC(CONFIG, HISTORY_LOG_DIR_NAMES.key)} has ${MDC(COUNT, n.length)} " +
+          log"names but ${MDC(NUM_PATHS, logDirs.length)} directories were specified. " +
+          log"Falling back to full paths.")
         logDirs.map(d => d -> d).toMap
       case None =>
         logDirs.map(d => d -> d).toMap
@@ -441,12 +444,23 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         return None
     }
 
-    val ui = SparkUI.create(None, new HistoryAppStatusStore(conf, kvstore), conf, secManager,
-      app.info.name, HistoryServer.getAttemptURI(appId, attempt.info.attemptId),
-      attempt.info.startTime.getTime(), attempt.info.appSparkVersion)
+    val ui = try {
+      val ui = SparkUI.create(None, new HistoryAppStatusStore(conf, kvstore), conf, secManager,
+        app.info.name, HistoryServer.getAttemptURI(appId, attempt.info.attemptId),
+        attempt.info.startTime.getTime(), attempt.info.appSparkVersion)
 
-    // place the tab in UI based on the display order
-    loadPlugins().toSeq.sortBy(_.displayOrder).foreach(_.setupUI(ui))
+      // place the tab in UI based on the display order
+      loadPlugins().toSeq.sortBy(_.displayOrder).foreach(_.setupUI(ui))
+      ui
+    } catch {
+      case e: Throwable if !Utils.isFatalError(e) =>
+        // onUIDetached() only cleans up a UI in activeUIs, so close the store and release it in
+        // the disk manager here. Otherwise it stays open and leased, and later loads fail. This
+        // also covers a LinkageError, e.g. from a plugin built for another Spark version.
+        Utils.tryLogNonFatalError(kvstore.close())
+        Utils.tryLogNonFatalError(diskManager.foreach(_.release(appId, attemptId)))
+        throw e
+    }
 
     val loadedUI = LoadedAppUI(ui)
     synchronized {
@@ -874,14 +888,15 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
    * Resolve the log path by searching across all log directories.
    * Returns the FileSystem and full Path for the given log path name.
    *
-   * If logSourceFullPath is available, it is used first to avoid ambiguity
-   * when the same filename exists in multiple directories.
+   * If logSourceFullPath is available (non-null and non-empty), it is used first to avoid
+   * ambiguity when the same filename exists in multiple directories.
    * Falls back to scanning all directories if the source path is not found.
    */
   private def resolveLogPath(
       logPathName: String, logSourceFullPath: String): (FileSystem, Path) = {
-    // Try the known source directory first
-    if (logSourceFullPath.nonEmpty) {
+    // Try the known source directory first. logSourceFullPath is null for listing entries
+    // written before SPARK-55793 (Spark 4.1 and earlier), or carried over from them.
+    if (Option(logSourceFullPath).exists(_.nonEmpty)) {
       try {
         val sourceFs = logDirFs(logSourceFullPath)
         val fullPath = new Path(logSourceFullPath, logPathName)
@@ -1194,7 +1209,18 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
                 info.lastEvaluatedForCompaction.get < lastIndex) {
               // haven't tried compaction for this index, do compaction
               val compactor = fileCompactors(logDirForPath(reader.rootPath))
-              compactor.compact(reader.listEventLogFiles)
+              try {
+                compactor.compact(reader.listEventLogFiles)
+              } catch {
+                case e: CharacterCodingException =>
+                  // rewrite() only runs after initializeBuilders has replayed every file to compact
+                  // without error, so no files have been written or deleted at this point.
+                  // Only rolled event log files are compacted and they are no longer modified,
+                  // so retrying would fail the same way. Record this index as evaluated to
+                  // avoid replaying the same files on every scan.
+                  logWarning(log"Skipping compaction for ${MDC(PATH, rootPath)} as the event " +
+                    log"log files contain malformed input", e)
+              }
               listing.write(info.copy(lastEvaluatedForCompaction = Some(lastIndex)))
             }
           } catch {
@@ -1333,6 +1359,10 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     toDelete.foreach { attempt =>
       logInfo(log"Deleting expired event log for ${MDC(PATH, attempt.logPath)}")
       val (logFs, logPath) = resolveLogPath(attempt.logPath, attempt.logSourceFullPath)
+      // LogInfo is keyed by the qualified path returned by FileSystem.listStatus.
+      listing.synchronized {
+        listing.delete(classOf[LogInfo], logFs.makeQualified(logPath).toString())
+      }
       cleanAppData(app.id, attempt.info.attemptId, logPath.toString())
       if (deleteLog(logFs, logPath)) {
         countDeleted += 1
@@ -1567,8 +1597,26 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       appId: String,
       attempt: AttemptInfoWrapper,
       metadata: AppStatusStoreMetadata): KVStore = {
+    class LeasedHybridStore extends HybridStore {
+      private val released = new AtomicBoolean(false)
+
+      def releaseMemory(): Unit = {
+        if (released.compareAndSet(false, true)) {
+          memoryManager.release(appId, attempt.info.attemptId)
+        }
+      }
+
+      override def close(): Unit = {
+        try {
+          super.close()
+        } finally {
+          releaseMemory()
+        }
+      }
+    }
+
     var retried = false
-    var hybridStore: HybridStore = null
+    var hybridStore: LeasedHybridStore = null
     val (logFs, logPath) = resolveLogPath(attempt.logPath, attempt.logSourceFullPath)
     val reader = EventLogFileReader(logFs, logPath,
       attempt.lastIndex)
@@ -1578,9 +1626,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       // A RuntimeException will be thrown if the heap memory is not sufficient
       memoryManager.lease(appId, attempt.info.attemptId, reader.totalSize,
         reader.compressionCodec)
-      var store: HybridStore = null
+      var store: LeasedHybridStore = null
       try {
-        store = new HybridStore()
+        store = new LeasedHybridStore()
         rebuildAppStore(store, reader, attempt.info.lastUpdated.getTime())
         hybridStore = store
       } catch {
@@ -1591,11 +1639,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
             log"${MDC(PATH, attempt.logPath)} - " +
             log"trying again...", ioe)
           store.close()
-          memoryManager.release(appId, attempt.info.attemptId)
           retried = true
         case e: Exception =>
           store.close()
-          memoryManager.release(appId, attempt.info.attemptId)
           throw e
       }
     }
@@ -1615,7 +1661,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
           diskStore.close()
           val newStorePath = lease.commit(appId, attempt.info.attemptId)
           hybridStore.setDiskStore(KVUtils.open(newStorePath, metadata, conf, live = false))
-          memoryManager.release(appId, attempt.info.attemptId)
+          hybridStore.releaseMemory()
         }
         override def onSwitchToDiskStoreFail(e: Exception): Unit = {
           logWarning(log"Failed to switch to diskStore for app ${MDC(APP_ID, appId)} / " +
@@ -1627,7 +1673,6 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     } catch {
       case e: Exception =>
         hybridStore.close()
-        memoryManager.release(appId, attempt.info.attemptId)
         if (lease != null) {
           lease.rollback()
         }
@@ -1869,6 +1914,8 @@ private[history] class AttemptInfoWrapper(
     val viewAcls: Option[String],
     val adminAclsGroups: Option[String],
     val viewAclsGroups: Option[String],
+    // Both are null for listing entries written before SPARK-55793 (Spark 4.1 and earlier), or
+    // carried over from such entries, which did not record the log source; see resolveLogPath.
     val logSourceName: String,
     val logSourceFullPath: String)
 

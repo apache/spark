@@ -41,7 +41,8 @@ case class JsonFileFormat() extends TextBasedFileFormat with DataSourceRegister 
       path: Path): Boolean = {
     val parsedOptions = getJsonOptions(sparkSession, options)
     if (parsedOptions.archiveFormatEnabled && SupportsArchiveFormat.isArchivePath(path)) {
-      // A tar archive is read as one sequential stream (entry by entry), so it is never split.
+      SupportsArchiveFormat.checkNoDecompressionCodec(path, parsedOptions.decompressionCodec)
+      // An archive is read whole by one reader, entry by entry, so it is never split.
       return false
     }
     JsonDataSource(parsedOptions).isSplitable && super.isSplitable(sparkSession, options, path)
@@ -52,8 +53,7 @@ case class JsonFileFormat() extends TextBasedFileFormat with DataSourceRegister 
       options: Map[String, String],
       files: Seq[FileStatus]): Option[StructType] = {
     val parsedOptions = getJsonOptions(sparkSession, options)
-    JsonDataSource(parsedOptions)
-      .inferSchema(sparkSession, files, parsedOptions, supportsArchiveScan = true)
+    JsonDataSource(parsedOptions).inferSchema(sparkSession, files, parsedOptions)
   }
 
   override def prepareWrite(
