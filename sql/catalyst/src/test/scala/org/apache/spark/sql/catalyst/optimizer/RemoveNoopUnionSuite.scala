@@ -97,14 +97,15 @@ class RemoveNoopUnionSuite extends PlanTest {
     val deduplicate = Deduplicate(union.output, union)
     comparePlans(Optimize.execute(deduplicate), deduplicate)
     // A checkpoint written before SPARK-62903 keeps the earlier rule.
-    withSQLConf(
-        SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
+    withSQLConf(SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key -> "false") {
       comparePlans(Optimize.execute(deduplicate), Deduplicate(union.output, joinWith(left1)))
     }
   }
 
-  test("SPARK-62903: merge equal stateful children whose copies can give different rows") {
-    // Keeping both would give rows that removing one does not, so the Union keeps one copy.
+  test("SPARK-62903: a query that has a Union child with different copies merges equal children") {
+    // Keeping both would give rows that removing one does not, so such a query keeps one copy.
+    // It decides this once, when it first starts, and records it in the conf, which is all the
+    // optimizer follows.
     val left = LocalRelation(Seq($"a".int, $"b".int), Nil, isStreaming = true)
     val right = LocalRelation(Seq($"c".int), Nil, isStreaming = true)
     val joined =
@@ -115,13 +116,25 @@ class RemoveNoopUnionSuite extends PlanTest {
       Limit(Literal(1), joined)).foreach { child =>
       val union = Union(child :: child :: Nil)
       val deduplicate = Deduplicate(union.output, union)
-      comparePlans(Optimize.execute(deduplicate), Deduplicate(union.output, child))
+      assert(RemoveNoopUnion.hasStreamingUnionChildWithDifferentCopies(deduplicate), child)
+      withSQLConf(SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key -> "false") {
+        comparePlans(Optimize.execute(deduplicate), Deduplicate(union.output, child))
+      }
+      // The conf is all that the optimizer follows, so that no micro-batch decides differently.
+      comparePlans(Optimize.execute(deduplicate), deduplicate)
     }
     // The current time, as a micro-batch reads it, is the same in every copy.
     val withTime = Project(Seq(left.output.head,
       Alias(CurrentBatchTimestamp(0L, TimestampType, Some("UTC")), "now")()), joined)
     val union = Union(withTime :: withTime :: Nil)
     val deduplicate = Deduplicate(union.output, union)
+    assert(!RemoveNoopUnion.hasStreamingUnionChildWithDifferentCopies(deduplicate))
     comparePlans(Optimize.execute(deduplicate), deduplicate)
+    // A Union of a batch plan, or one with deterministic children, is not affected.
+    val batch = LocalRelation(Seq($"a".int))
+    assert(!RemoveNoopUnion.hasStreamingUnionChildWithDifferentCopies(
+      Union(Sample(0.0, 0.5, withReplacement = false, Some(1L), batch) :: batch :: Nil)))
+    assert(!RemoveNoopUnion.hasStreamingUnionChildWithDifferentCopies(
+      Union(joined :: joined :: Nil)))
   }
 }

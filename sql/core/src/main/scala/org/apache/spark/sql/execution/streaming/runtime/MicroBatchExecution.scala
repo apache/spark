@@ -32,7 +32,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
-import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownLeftSemiAntiJoin}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PushDownLeftSemiAntiJoin, RemoveNoopUnion}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -250,6 +250,7 @@ class MicroBatchExecution(
     val streamConf = sparkSessionForStream.sessionState.conf
     applyJoinStateConfigGuardrails(streamConf)
     applyLeftSemiJoinSplitGuardrail(streamConf)
+    applyStatefulUnionChildrenGuardrail(streamConf)
     val orderDeterministically = initialLatestOffsetSeq.flatMap { case (_, offsetSeq) =>
       offsetSeq.metadataOpt.flatMap { metadata =>
         OffsetSeqMetadata.readValueOpt(metadata, SQLConf.DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER)
@@ -605,6 +606,27 @@ class MicroBatchExecution(
         log"stream-stream left semi join can give different rows in each copy that a split " +
         log"join would read.")
       streamConf.setConf(split, false)
+    }
+  }
+
+  /**
+   * A new query keeps the equal stateful children of a streaming Union (see
+   * `RemoveNoopUnion`), unless a streaming Union of its analyzed plan has a child that can give
+   * different rows in each copy (SPARK-62903). Like the split above, the query decides this once,
+   * from its analyzed plan, before the offset log records
+   * `keepStatefulStreamingUnionChildren`: the plan of a micro-batch holds the batch plan of each
+   * source, which a source can build with a sample, a limit or a non-deterministic expression in
+   * the micro-batches in which it has data, so a decision made in each micro-batch could change
+   * the number of stateful operators. On restart the checkpoint's value applies.
+   */
+  private def applyStatefulUnionChildrenGuardrail(streamConf: SQLConf): Unit = {
+    val keep = SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN
+    if (initialLatestOffsetSeq.isEmpty && streamConf.getConf(keep) &&
+        RemoveNoopUnion.hasStreamingUnionChildWithDifferentCopies(
+          InlineCTE(alwaysInline = true).apply(analyzedPlan))) {
+      logInfo(log"Setting ${MDC(CONFIG, keep.key)} to false because a streaming Union has a " +
+        log"child that can give different rows in each copy.")
+      streamConf.setConf(keep, false)
     }
   }
 

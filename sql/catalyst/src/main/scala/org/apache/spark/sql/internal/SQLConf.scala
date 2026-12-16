@@ -7866,12 +7866,28 @@ object SQLConf {
         "Each join then drops late rows of its Union child, and evicts its state, by that " +
         "child's own watermark. A new query records false when the right input of such a " +
         "join can give different rows in each copy that the joins would read, and keeps one " +
-        "join. RemoveNoopUnion then keeps every child of a streaming Union that holds a " +
-        "stateful operator and gives the same rows in every copy, so that an input without " +
-        "data in a micro-batch does not remove one of the joins. A streaming query restarted " +
-        "from a checkpoint written before this flag existed reads it as false and keeps the " +
-        "plan that " +
+        "join. A streaming query restarted from a checkpoint written before this flag " +
+        "existed reads it as false and keeps the plan that " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
+  val KEEP_STATEFUL_STREAMING_UNION_CHILDREN =
+    buildConf("spark.sql.optimizer.keepStatefulStreamingUnionChildren")
+      .internal()
+      .doc("Allow RemoveNoopUnion to keep every child of a streaming Union that holds a " +
+        "stateful operator, also when it is equal to another child, so that a source without " +
+        "data in a micro-batch does not remove one of the stateful operators, each of which " +
+        "owns its own state. A new streaming query records false when a streaming Union of " +
+        "its analyzed plan has a child that can give different rows in each copy, such as " +
+        "one with a non-deterministic expression, sampling or a limit, because keeping an " +
+        "equal copy then gives other rows than removing it. The query decides this once, " +
+        "from its analyzed plan, because the plan of a micro-batch holds the batch plan of " +
+        "each source, which can differ from one micro-batch to the next. A streaming query " +
+        "restarted from a checkpoint written before this flag existed reads it as false and " +
+        "removes equal children, as Spark 4.3 does.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
