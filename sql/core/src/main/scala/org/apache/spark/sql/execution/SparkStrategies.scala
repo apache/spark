@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.{InternalOutputModes, StreamingRelationV2}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{SparkStrategy => Strategy}
@@ -1256,7 +1257,13 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         catalogTable.fullIdent.quoted
       case r: NamedRelation =>
         r.name
-      case p @ Project(_, child) if p.output.map(_.name) == child.output.map(_.name) =>
+      case p @ Project(projectList, child) if p.output.map(_.name) == child.output.map(_.name) &&
+          projectList.forall {
+            case _: Attribute => true
+            case Alias(CharVarcharUtils.ReadSidePaddingOrCheck(a: Attribute, _, _), name) =>
+              a.name == name
+            case _ => false
+          } =>
         extractTableNameForError(child)
       case _ =>
         "unknown"

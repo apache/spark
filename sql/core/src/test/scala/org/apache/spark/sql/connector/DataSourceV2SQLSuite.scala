@@ -3212,6 +3212,25 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62892: UPDATE TABLE: view computing or reordering columns of a table with a " +
+    "CHAR column") {
+    withTable("tbl") {
+      withTempView("v1", "v2") {
+        sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+        sql("CREATE TEMPORARY VIEW v1 AS SELECT id + 1 AS id, c FROM tbl")
+        sql("CREATE TEMPORARY VIEW v2 AS SELECT c, id FROM tbl")
+        Seq("v1", "v2").foreach { v =>
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException] {
+              sql(s"UPDATE $v SET id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map("tableName" -> "`unknown`", "operation" -> "UPDATE TABLE"))
+        }
+      }
+    }
+  }
+
   test("SPARK-62892: UPDATE TABLE: v1 table with a CHAR column in a nested namespace") {
     withSQLConf("spark.sql.catalog.relcat" -> classOf[InMemoryRelationCatalog].getName) {
       withTable("relcat.ns1.ns2.tbl") {
