@@ -32,6 +32,54 @@ import org.apache.spark.util.collection.unsafe.sort.{PrefixComparators, RecordPo
 class ExternalSorterSuite extends SparkFunSuite with LocalSparkContext {
   import TestUtils.{assertNotSpilled, assertSpilled}
 
+  for (spillDuringInsert <- Seq(false, true)) {
+    test(s"SPARK-62735: report spill bytes during iteration " +
+      s"(insertion spills: $spillDuringInsert)") {
+      val conf = createSparkConf(loadDefaults = false, kryo = false)
+        .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, 1L)
+        .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD,
+          if (spillDuringInsert) 50 else Int.MaxValue)
+      sc = new SparkContext("local", "test", conf)
+      val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+      TaskContext.setTaskContext(context)
+      val sorter = new ExternalSorter[Int, Int, Int](context)
+      val records = (0 until 200).map(i => (i, i))
+      try {
+        val iterator = sorter.insertAllAndUpdateMetrics(records.iterator)
+        val metrics = context.taskMetrics()
+        assert(metrics.diskBytesSpilled == sorter.diskBytesSpilled)
+        assert(metrics.memoryBytesSpilled == sorter.memoryBytesSpilled)
+        // Insertion spills are governed by the force-spill threshold, so they are expected on
+        // that side. When they are not forced, whether the memory manager grants enough memory
+        // to avoid a spill depends on the runtime, so only assert the forced case here.
+        if (spillDuringInsert) {
+          assert(metrics.diskBytesSpilled > 0)
+        }
+        val diskBefore = metrics.diskBytesSpilled
+        val memoryBefore = metrics.memoryBytesSpilled
+        val first = iterator.next()
+        // Pass a trigger other than the sorter itself, as the memory manager does under
+        // pressure, so that the in-memory data is spilled even though the sorter is not
+        // over its own memory threshold.
+        val released = sorter.spill(Long.MaxValue, null)
+        assert(released > 0)
+        assert(metrics.diskBytesSpilled > diskBefore)
+        assert(metrics.diskBytesSpilled == sorter.diskBytesSpilled)
+        assert(metrics.memoryBytesSpilled == memoryBefore + released)
+        assert(metrics.memoryBytesSpilled == sorter.memoryBytesSpilled)
+        val diskAfter = metrics.diskBytesSpilled
+        assert(sorter.spill(Long.MaxValue, null) == 0)
+        assert(metrics.diskBytesSpilled == diskAfter)
+        assert(metrics.memoryBytesSpilled == memoryBefore + released)
+        assert((Iterator(first) ++ iterator).toSet == records.toSet)
+        assert(metrics.diskBytesSpilled == diskAfter)
+      } finally {
+        sorter.stop()
+        TaskContext.unset()
+      }
+    }
+  }
+
   testWithMultipleSer("empty data stream")(emptyDataStream)
 
   testWithMultipleSer("few elements per partition")(fewElementsPerPartition)

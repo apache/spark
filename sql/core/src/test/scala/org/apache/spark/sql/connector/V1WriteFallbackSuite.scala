@@ -26,24 +26,26 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode, SparkSession, SQLContext}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
-import org.apache.spark.sql.catalyst.expressions.Attribute
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, V2CommandOutputs}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, LocalRelation, LogicalPlan, OverwriteByExpression, V2CommandOutputs}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.quoteIdentifier
+import org.apache.spark.sql.catalyst.util.{quoteIdentifier, DateTimeUtils}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTable, SupportsRead, SupportsRowLevelOperations, SupportsWrite, Table, TableCapability}
 import org.apache.spark.sql.connector.expressions.{FieldReference, IdentityTransform, Transform}
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, V1Scan}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, LogicalWriteInfoImpl, RowLevelOperationBuilder, RowLevelOperationInfo, SupportsOverwrite, SupportsTruncate, V1Write, WriteBuilder}
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
 import org.apache.spark.sql.execution.datasources.v2.{AppendDataExecV1, OverwriteByExpressionExecV1}
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.functions.{current_timestamp, lit}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER, LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT, OPTIMIZER_MAX_ITERATIONS, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.ArrayImplicits._
@@ -147,7 +149,8 @@ class V1WriteFallbackSuite extends SharedSparkSession with BeforeAndAfter {
         .master("local[1]")
         .withExtensions(_.injectPostHocResolutionRule(_ => OnlyOnceRule))
         .withExtensions(_.injectOptimizerRule(_ => OnlyOnceOptimizerRule))
-        // Dual-running Analyzers would lead to rule being invoked twice
+        // Keep the fixed-point analysis used by this invocation-count test.
+        .config(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         .config(ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
         .config(OPTIMIZER_MAX_ITERATIONS.key, "1")
         .config(V2_SESSION_CATALOG_IMPLEMENTATION.key, classOf[V1FallbackTableCatalog].getName)
@@ -383,6 +386,70 @@ class V1WriteFallbackSessionCatalogSuite
             |ON t.id = s.id
             |WHEN NOT MATCHED THEN INSERT *""".stripMargin,
           Row(2, "b"), Row(3, "c"))
+      }
+    }
+  }
+
+  /**
+   * Runs `write`, an overwrite whose condition reads the current time, and returns the current
+   * time that the optimizer computed in the condition, in microseconds.
+   */
+  private def overwriteConditionTime(write: => Unit): Long = {
+    val times = withQueryExecutionsCaptured(spark)(write).flatMap { qe =>
+      qe.optimizedPlan.collect {
+        case o: OverwriteByExpression =>
+          o.deleteExpr.collect { case Literal(micros: Long, TimestampType) => micros }
+      }.flatten
+    }
+    assert(times.length == 1, times)
+    times.head
+  }
+
+  test("overwrite by expression reads one current time in the condition and the query") {
+    withTable("t") {
+      sql(s"CREATE TABLE t (id INT, ts TIMESTAMP) USING $v2Format PARTITIONED BY (ts)")
+      val time1 = overwriteConditionTime {
+        sql("INSERT INTO t REPLACE WHERE ts = current_timestamp() SELECT 1, current_timestamp()")
+      }
+      val time2 = overwriteConditionTime {
+        sql("INSERT INTO t REPLACE WHERE ts = now() SELECT 2, (SELECT current_timestamp())")
+      }
+      val time3 = overwriteConditionTime {
+        spark.range(1).select(lit(3).as("id"), current_timestamp().as("ts"))
+          .writeTo("t").overwrite($"ts" === current_timestamp())
+      }
+      val expected = Seq(1 -> time1, 2 -> time2, 3 -> time3).map { case (id, micros) =>
+        Row(id, DateTimeUtils.toJavaTimestamp(micros))
+      }
+      checkAnswer(sql("SELECT * FROM t"), expected)
+    }
+  }
+
+  test("V1 fallback writes read cached data that reads the current time") {
+    withTable("t") {
+      sql(s"CREATE TABLE t (id INT, ts TIMESTAMP) USING $v2Format PARTITIONED BY (id)")
+      val df = spark.range(1).select($"id".cast("int").as("id"), current_timestamp().as("ts"))
+      df.cache()
+      try {
+        val cachedTime = df.collect().head.getTimestamp(1)
+        // Runs `write`, whose own expressions read no current time, and checks that the fallback
+        // plans its input with the cached data, so that it writes the cached time.
+        def checkCachedWrite(write: => Unit): Unit = {
+          val qes = withQueryExecutionsCaptured(spark)(write)
+          assert(qes.exists(_.executedPlan match {
+            case _: AppendDataExecV1 | _: OverwriteByExpressionExecV1 => true
+            case _ => false
+          }), qes.map(_.executedPlan))
+          val inputs = qes.filterNot(_.analyzed.isInstanceOf[Command])
+          assert(inputs.length == 1, qes.map(_.analyzed))
+          assert(inputs.head.withCachedData.exists(_.isInstanceOf[InMemoryRelation]),
+            inputs.head.withCachedData)
+          checkAnswer(sql("SELECT * FROM t"), Row(0, cachedTime))
+        }
+        checkCachedWrite(df.writeTo("t").append())
+        checkCachedWrite(df.writeTo("t").overwrite($"id" === 0))
+      } finally {
+        df.unpersist(blocking = true)
       }
     }
   }
