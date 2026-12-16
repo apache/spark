@@ -424,9 +424,9 @@ class ConstantPropagationSuite extends PlanTest {
       }
       // It keeps `d` also where an operand after it, or one inside such an operand, ends its
       // operator, which removes the operands after that one, e.g. `id < 3` here, and also where
-      // the constant of `d` comes from elsewhere: once
-      // `CAST(0 AS DOUBLE)` is folded, or from `d = 0.0` around the OR that the AND with `id = 7`
-      // is in, which is rewritten with `id = 7` alone.
+      // the constant of `d` comes from elsewhere: once `CAST(0 AS DOUBLE)` is folded, or from
+      // `d = 0.0` around the OR that the AND with `id = 7` is in, which is rewritten with `id = 7`
+      // alone.
       val withX = LocalRelation($"d".double, $"y".double, $"id".long, $"x".long, $"s".string)
       val dIsZero = $"d".cast(StringType) === "0.0"
       val ifZero = If(dIsZero, Literal(null, DoubleType), Literal(-1.0))
@@ -449,9 +449,9 @@ class ConstantPropagationSuite extends PlanTest {
         $"d" === 0.0 && $"id" === 7L && dIsZero)
       checkOrdered(withX, (($"id" === 7L && endsAfter) || $"x" > 5L) && $"d" === 0.0,
         $"d" === 0.0 && (($"id" === 7L && dIsZero) || $"x" > 5L))
-      // Also in a COALESCE or an IN, also where the operand is the value of a COALESCE, where an
-      // operand that ends an operator is kept with the ones
-      // after it, which can fail, until `NullPropagation` removes them, so these run with it.
+      // Also in a COALESCE or an IN, and where the operand is the value of a COALESCE, where an
+      // operand that ends an operator is kept with the ones after it, which can fail, until
+      // `NullPropagation` removes them, so these run with it.
       Seq[(Expression, Expression)](
         ((dIsZero && Coalesce(Seq($"id" > 0L, tenDividedBy($"y") > 1.0))) || $"x" > 5L) ->
           (dIsZero || $"x" > 5L),

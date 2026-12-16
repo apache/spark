@@ -330,10 +330,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    *    folds to with all of the constants in, as before SPARK-60983, e.g. with TRUE for
    *    `x > 0 AND (id > 0 OR 10 / i > 1) AND i = 0 AND id = CAST(7 AS BIGINT)` for a BIGINT `id`.
    *    That is its value on the rows where the equalities hold, and the AND is not TRUE on the
-   *    others. If such a replacement can fail, e.g. one that reads another column, as `10 / x > 5`
-   *    does, the equalities over the other columns, also those whose constant is not folded yet,
-   *    but for one over a column that can fail, go first, so that it runs only on the rows where
-   *    those hold.
+   *    others. If such a replacement can fail, e.g. one that reads another column, the equalities
+   *    over the other columns, also those whose constant is not folded yet, but for one over a
+   *    column that can fail, go first, so that it runs only on the rows where those hold.
    *
    * The equality over a column that can fail stays in the condition, so the rule checks such
    * conjuncts again each time it runs on the filter, e.g. for `id = 7 AND (id < 3 OR 10 / x > 1)
@@ -806,9 +805,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         case _ => e
       }
       // A comparison that tells a zero apart only inside, e.g. `length(CAST(d AS STRING)) > 0`,
-      // may still give the same with either zero, which then goes in whole.
+      // may still give the same with either zero, which then goes in whole. `canFold` holds for one
+      // inside `b` too: a `b` that it holds for by collation compares two columns, with nothing
+      // inside.
       def foldsWhole(c: BinaryComparison): Boolean = c.references.nonEmpty &&
-        c.references.forall(a => canFold(a) && replaceableIn(c, foldConstants)(a)) &&
+        c.references.forall(canFold) &&
         tellsApart(c, keptZeros) && foldsAlike(c)
       if (foldsWhole(b)) {
         fold(b.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
