@@ -256,7 +256,11 @@ object UnimplementedDirectionBucketFunction extends ScalarFunction[Int]
     if (thisNumBuckets < otherNumBuckets) {
       throw new UnsupportedOperationException("no reducer from the coarser side")
     }
-    BucketFunction.reducer(thisNumBuckets, BucketFunction, otherNumBuckets)
+    if (otherFunc == UnimplementedDirectionBucketFunction) {
+      BucketFunction.reducer(thisNumBuckets, BucketFunction, otherNumBuckets)
+    } else {
+      null
+    }
   }
 }
 

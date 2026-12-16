@@ -67,9 +67,11 @@ import org.apache.spark.annotation.Evolving;
  * used when the other function implements no reducer for the pair, since Spark then cannot tell
  * whether that reducer is one-sided. So a bucket function that implements only the bucket
  * overload and a function of another kind are never reduced onto each other: such a pair is asked
- * the one-argument overload, which the bucket function does not implement. Spark does not ask a
- * pair of one function, the same canonical name and bucket count on both sides, whose result types
- * agree: it reads such a pair's keys as they stand.
+ * the one-argument overload, which the bucket function does not implement. A bucket function that
+ * a function of another kind may reduce onto keeps that reduce by also implementing the
+ * one-argument overload and returning {@code null} from it. Spark does not ask a pair of one
+ * function, the same canonical name and bucket count on both sides, whose result types agree: it
+ * reads such a pair's keys as they stand.
  *
  * @param <I> reducer function input type
  * @param <O> reducer function output type

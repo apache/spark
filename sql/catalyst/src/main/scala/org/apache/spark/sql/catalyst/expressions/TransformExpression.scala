@@ -130,7 +130,7 @@ case class TransformExpression(
   /**
    * Whether this transform and `other` are read as they stand, with no reduce: the same function
    * ([[isSameFunction]]) with result types that compare alike as partition key types. Both sides'
-   * keys are then in one key space, unless an earlier join reduced one side's keys
+   * keys are then in one key space, unless an earlier join reduced both of its sides' keys
    * ([[TransformExpression.hasReducedKeys]]), which `KeyedShuffleSpec`'s two callers below rule
    * out before asking. `isCompatible`, and both arms of
    * `KeyedShuffleSpec.isTransformExpressionCompatible` and `reducersBothWays`, ask this one
@@ -158,7 +158,7 @@ case class TransformExpression(
    * read as one-sided that would pair keys from two different key spaces. So a reducer counts only
    * if the other direction answered, and otherwise the pair has no reducer in either direction.
    */
-  def pairReducers(other: TransformExpression)
+  private[catalyst] def pairReducers(other: TransformExpression)
       : (Option[Reducer[_, _]], Option[Reducer[_, _]]) = {
     import TransformExpression.{Reducible, Unimplemented}
     (reducerAnswer(other), other.reducerAnswer(this)) match {
@@ -365,7 +365,7 @@ object TransformExpression extends Logging {
    * method that cannot be invoked, since one class can declare other input types per instance,
    * e.g. one per column type, `failure:functionClass:failureClass`, so that a function class
    * that fails in another way is warned about again, `noreducer:functionClass:functionClass`,
-   * and `onedirection:functionClass:numBuckets:functionClass:numBuckets`.
+   * and `onedirection:transform:transform`, each transform by name, bucket count and class.
    */
   private val loggedOnce: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
 
@@ -488,14 +488,14 @@ object TransformExpression extends Logging {
 
   /**
    * Logs that `reducing` has a reducer onto `other` that Spark does not use, because `other`
-   * implements no reducer back, once per pair of function classes and bucket counts, so that one
-   * class with several bucket counts is logged per pair of counts. The key holds no canonical name:
-   * `canonicalName()` defaults to a fresh random name per call, which would make every query's
-   * transforms a new key. See `pairReducers`.
+   * implements no reducer back, once per pair of transforms as the line names them, by name, bucket
+   * count and class (`transformText`). So one class bound under several names, or with several
+   * bucket counts, is logged per pair. The key holds no canonical name: `canonicalName()` defaults
+   * to a fresh random name per call, which would make every query's transforms a new key. See
+   * `pairReducers`.
    */
   private def logOneDirection(reducing: TransformExpression, other: TransformExpression): Unit = {
-    val key = s"onedirection:${reducing.function.getClass.getName}:${reducing.numBucketsOpt}:" +
-      s"${other.function.getClass.getName}:${other.numBucketsOpt}"
+    val key = s"onedirection:${transformText(reducing)}:${transformText(other)}"
     logOnce(key, log.isInfoEnabled) {
       logInfo(log"A storage-partitioned join does not use the reducer of the partition transform " +
         log"${MDC(LEFT_EXPR, transformText(reducing))} onto the partition transform " +

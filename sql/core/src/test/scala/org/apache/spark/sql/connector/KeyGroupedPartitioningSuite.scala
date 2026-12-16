@@ -7461,8 +7461,8 @@ class KeyGroupedPartitioningSuite
               checkAnswer(inner, (0 until 48).map(Row(_)))
               assert(collectAllShuffles(inner.queryExecution.executedPlan).size == 2,
                 s"AQE $aqe, $left JOIN $right:\n${inner.queryExecution.executedPlan}")
-              // Master pairs the reduced keys with raw keys here too: a full outer join returns
-              // rows of one side with no match, and an anti join returns rows that have one.
+              // Read as a one-side reduce, the pairing would also make a full outer join return
+              // rows of one side with no match, and an anti join return rows that have one.
               checkAnswer(sql(s"SELECT $left.id, $right.id FROM testcat.ns.$left " +
                 s"FULL OUTER JOIN testcat.ns.$right $on"), (0 until 48).map(i => Row(i, i)))
               checkAnswer(sql(s"SELECT $left.id FROM testcat.ns.$left " +

@@ -198,8 +198,12 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         }
       }
       // With two positions against one, only the matching across positions could pair them:
-      // the pairing at equal indices is refused on master too.
-      withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      // the pairing at equal indices is refused on master too. The pair of `bucket(4)` and
+      // `bucket(8)` is refused by the veto as well, although 8 onto 4 is one-sided, because
+      // `FinerSideBucket` implements no reducer from 4 back to 8.
+      withSQLConf(
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false") {
         val bucket4 = TransformExpression(fn, Seq(a), Some(4))
         def specOf(expressions: Expression*): KeyedShuffleSpec = KeyedShuffleSpec(
           KeyedPartitioning(expressions, Seq(InternalRow.fromSeq(expressions.map(_ => 0L)),
@@ -374,7 +378,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         // pair out and pairs the two layouts on the column they share as it stands.
         withSQLConf(
             SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
-            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false") {
           val (b, c, d) = ($"b".long, $"c".int, $"d".int)
           def twoPositions(
               reported: DataType,
@@ -444,9 +449,59 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  /**
+   * A reducible function without a bucket count, one class bound under several names: it reduces
+   * onto a function of a higher `rank` and implements no reducer onto any other.
+   */
+  private class RankedFunction(val rank: Int, functionName: String) extends FakeNoReducer {
+    override def name(): String = functionName
+    override def reducer(other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] =
+      other match {
+        case o: RankedFunction if o.rank > rank =>
+          new Reducer[java.lang.Long, java.lang.Long] {
+            override def reduce(v: java.lang.Long): java.lang.Long = v
+            override def resultType(): DataType = LongType
+          }
+        case _ => throw new UnsupportedOperationException()
+      }
+  }
+
+  /** A `RankedFunction` of another class, for a pair that differs from another only in class. */
+  private class OtherRankedFunction(rank: Int, functionName: String)
+    extends RankedFunction(rank, functionName)
+
+  test("SPARK-62858: an unused reducer is logged once per pair of transforms by name and class") {
+    // One class bound as three functions, none with a bucket count: hours onto days and days onto
+    // months, each with nothing back. A line keyed by class and bucket count alone would log only
+    // the first pair. The same names under another class are a pair of their own. Names no other
+    // test uses, since each line is logged once per JVM.
+    val a = $"a".long
+    def ranked(rank: Int, name: String): TransformExpression =
+      TransformExpression(new RankedFunction(rank, name), Seq(a))
+    val (hours, days, months) =
+      (ranked(1, "test.rankedHours"), ranked(2, "test.rankedDays"), ranked(3, "test.rankedMonths"))
+    val appender = new LogAppender("an unused reducer of one class under several names")
+    val logger = TransformExpression.getClass.getName.stripSuffix("$")
+    withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+      assert(hours.pairReducers(days) == ((None, None)))
+      assert(days.pairReducers(months) == ((None, None)))
+      val otherHours = TransformExpression(new OtherRankedFunction(1, "test.rankedHours"), Seq(a))
+      val otherDays = TransformExpression(new OtherRankedFunction(2, "test.rankedDays"), Seq(a))
+      assert(otherHours.pairReducers(otherDays) == ((None, None)))
+    }
+    val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("does not use the reducer"))
+    assert(lines.size == 3, lines.mkString("\n"))
+    assert(lines(2).contains(classOf[OtherRankedFunction].getName), lines(2))
+    assert(lines.head.contains("test.rankedHours") && lines.head.contains("test.rankedDays"),
+      lines.head)
+    assert(lines(1).contains("test.rankedDays") && lines(1).contains("test.rankedMonths"), lines(1))
+  }
+
   test("SPARK-62858: a reducer that is not used is logged once per pair of bucket counts") {
-    // Pairs of bucket counts no other test uses, since each line is logged once per JVM. Three
-    // pairs of one class give three lines, so the line is keyed by both sides' bucket counts, not
+    // Pairs of bucket counts no other test uses, since each line is logged once per JVM. Four
+    // pairs of one class give four lines, so the line is keyed by both sides' bucket counts, not
     // only the classes.
     val a = $"a".long
     val fn = new FinerSideBucket
@@ -454,6 +509,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val bucket12 = TransformExpression(fn, Seq(a), Some(12))
     val bucket27 = TransformExpression(fn, Seq(a), Some(27))
     val bucket9 = TransformExpression(fn, Seq(a), Some(9))
+    val bucket24 = TransformExpression(fn, Seq(a), Some(24))
     val appender = new LogAppender("a reducer that is not used")
     val logger = TransformExpression.getClass.getName.stripSuffix("$")
     withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
@@ -462,11 +518,13 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       assert(bucket27.pairReducers(bucket18) == ((None, None)))
       // The same reducing side onto another count is a pair of its own.
       assert(bucket18.pairReducers(bucket9) == ((None, None)))
+      // Another reducing side onto the same count is a pair of its own as well.
+      assert(bucket24.pairReducers(bucket12) == ((None, None)))
     }
     val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
       .map(_.getMessage.getFormattedMessage)
       .filter(_.contains("does not use the reducer"))
-    assert(lines.size == 3, lines.mkString("\n"))
+    assert(lines.size == 4, lines.mkString("\n"))
     Seq(
       "test.finerSideBucket(18)",
       "test.finerSideBucket(12)",
@@ -477,6 +535,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     }
     assert(lines(1).contains("test.finerSideBucket(27)"), lines(1))
     assert(lines(2).contains("test.finerSideBucket(9)"), lines(2))
+    assert(lines(3).contains("test.finerSideBucket(24)"), lines(3))
   }
 
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {
