@@ -1478,7 +1478,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
       messageParameters = Map(
-        "tableName" -> toSQLId(tableName),
+        // `Table.name()` need not parse as an identifier, for example for a file source table.
+        "tableName" -> toSQLFreeFormId(tableName),
         "operation" -> operation))
   }
 
@@ -2318,12 +2319,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def failToResolveDataSourceForTableError(table: CatalogTable, key: String): Throwable = {
-    val tableIdent = table.identifier
-    val tableParts = (tableIdent.catalog.toSeq ++ tableIdent.database.toSeq) :+ tableIdent.table
     new AnalysisException(
       errorClass = "CONFLICTING_EXTRA_OPTION_WITH_TABLE_PROPERTY",
       messageParameters = Map(
-        "table" -> toSQLId(tableParts),
+        "table" -> toSQLId(table.identifier.nameParts),
         "key" -> toSQLValue(key),
         "config" -> toSQLConf(SQLConf.LEGACY_EXTRA_OPTIONS_BEHAVIOR.key)))
   }
@@ -4210,7 +4209,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def unresolvedColumnError(fieldName: Seq[String], fields: Array[String]): AnalysisException = {
-    unresolvedColumnError(fieldName, fields, Origin())
+    new AnalysisException(
+      errorClass = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+      messageParameters = Map(
+        "objectName" -> toSQLId(fieldName),
+        // The candidates are the names of output columns, so each one is a single part.
+        "proposal" -> fields.map(name => toSQLId(Seq(name))).mkString(", ")))
   }
 
   def unresolvedColumnError(

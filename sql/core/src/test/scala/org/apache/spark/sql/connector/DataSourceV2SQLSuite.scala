@@ -5563,6 +5563,65 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("DELETE FROM a v2 table that supports truncation but not deletes") {
+    withSQLConf(
+      "spark.sql.catalog.truncate_only" -> classOf[InMemoryTruncatableOnlyTableCatalog].getName) {
+      withTable("truncate_only.ns.t") {
+        sql("CREATE TABLE truncate_only.ns.t (id INT) USING foo")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("DELETE FROM truncate_only.ns.t WHERE id = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          sqlState = "0A000",
+          parameters = Map("tableName" -> "`truncate_only`.`ns`.`t`", "operation" -> "deletes"))
+      }
+    }
+  }
+
+  test("TRUNCATE TABLE on a v2 table that does not support truncation") {
+    withSQLConf(
+      "spark.sql.catalog.testcat3" -> classOf[V2CatalogSupportBuiltinDataSource].getName) {
+      withTempPath { path =>
+        withTable("testcat3.default.t") {
+          sql(s"CREATE TABLE testcat3.default.t (id INT) USING PARQUET LOCATION '$path'")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("TRUNCATE TABLE testcat3.default.t")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            sqlState = "0A000",
+            parameters = Map(
+              "tableName" -> "`default`.`t`",
+              "operation" -> "truncates"))
+        }
+      }
+    }
+  }
+
+  test("DELETE FROM a file source table whose name is not an identifier") {
+    withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      withTempDir { dir =>
+        // The name of a file source table holds its paths, which need not parse as an identifier.
+        val path = dir.getCanonicalPath + "/data..parquet"
+        spark.range(3).write.parquet(path)
+        withTempView("v") {
+          spark.read.parquet(path).createOrReplaceTempView("v")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("DELETE FROM v WHERE id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            sqlState = Some("0A000"),
+            parameters = Map(
+              "tableName" -> "`parquet .*/data\\.\\.parquet`",
+              "operation" -> "deletes"),
+            matchPVals = true)
+        }
+      }
+    }
+  }
+
   test("SPARK-49246: read-only catalog") {
     def assertPrivilegeError(f: => Unit, privilege: String): Unit = {
       val e = intercept[RuntimeException](f)
