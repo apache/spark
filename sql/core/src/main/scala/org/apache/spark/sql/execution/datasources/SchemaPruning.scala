@@ -31,8 +31,8 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, MapType, StructField,
-  StructType}
+import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, FileType, MapType,
+  StructField, StructType}
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.Utils
 
@@ -180,9 +180,11 @@ object SchemaPruning extends Rule[LogicalPlan] {
       case _ => None
     }
     array match {
-      // a field that is itself nested, e.g. `items.parts`: read a field of `items` instead
+      // a field that is itself nested, e.g. `items.parts`: read a field of `items` instead.
+      // Not for a FILE, which is read whole: another field of `items` would only add a read.
       case g @ GetArrayStructFields(child, field, _, _, _)
-          if !field.dataType.isInstanceOf[AtomicType] =>
+          if !field.dataType.isInstanceOf[AtomicType] &&
+            !field.dataType.existsRecursively(_.isInstanceOf[FileType]) =>
         smallestField(child).orElse(smallestField(g)).getOrElse(g)
       case _ => smallestField(array).getOrElse(array)
     }
