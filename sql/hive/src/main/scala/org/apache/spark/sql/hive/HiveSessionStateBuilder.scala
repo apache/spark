@@ -35,7 +35,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.SparkPlanner
 import org.apache.spark.sql.execution.aggregate.ResolveEncodersInScalaAgg
 import org.apache.spark.sql.execution.analysis.DetectAmbiguousSelfJoin
-import org.apache.spark.sql.execution.command.CommandCheck
+import org.apache.spark.sql.execution.command.{CheckViewReferences, CommandCheck}
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.v2.TableCapabilityCheck
 import org.apache.spark.sql.execution.streaming.runtime.ResolveWriteToStream
@@ -95,14 +95,14 @@ class HiveSessionStateBuilder(
 
     override val singlePassMetadataResolverExtensions: Seq[ResolverExtension] = Seq(
       new DataSourceResolver(session),
-      new FileResolver(session),
-      new HiveTableRelationResolver(catalog)
+      new FileResolver(session)
     )
 
     override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
       DetectAmbiguousSelfJoin +:
-      ApplyCharTypePadding +:
       new DetermineTableStats(session) +:
+      SinglePassRelationConversions(catalog) +:
+      ApplyCharTypePadding +:
       singlePassCustomPostHocResolutionRules
 
     override val singlePassExtendedResolutionChecks: Seq[LogicalPlan => Unit] = {
@@ -160,6 +160,7 @@ class HiveSessionStateBuilder(
         TableCapabilityCheck +:
         CheckExternalLookupJoin +:
         CommandCheck +:
+        CheckViewReferences +:
         ViewSyncSchemaToMetaStore +:
         customCheckRules
   }

@@ -42,10 +42,19 @@ def determine_modules_for_files(filenames):
     ['root']
     >>> [x.name for x in determine_modules_for_files(["python/README.md"])]
     []
+
+    Ignored files select only the modules that opt in to matching them:
+    >>> [x.name for x in determine_modules_for_files(["python/pyspark/ml/connect/AGENTS.md"])]
+    ['lint-agent-docs']
     """
     changed_modules = set()
     for filename in filenames:
         if modules.is_ignored_file(filename):
+            changed_modules.update(
+                module
+                for module in modules.all_modules
+                if module.match_ignored_files and module.contains_file(filename)
+            )
             continue
         matched_at_least_one_module = False
         for module in modules.all_modules:

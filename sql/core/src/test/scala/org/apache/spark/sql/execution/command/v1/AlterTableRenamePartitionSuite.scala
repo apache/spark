@@ -17,9 +17,12 @@
 
 package org.apache.spark.sql.execution.command.v1
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.execution.command
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 
 /**
  * This base suite contains unified tests for the `ALTER TABLE .. RENAME PARTITION` command that
@@ -76,4 +79,22 @@ trait AlterTableRenamePartitionSuiteBase extends command.AlterTableRenamePartiti
  */
 class AlterTableRenamePartitionSuite
   extends AlterTableRenamePartitionSuiteBase
-  with CommandSuiteBase
+  with CommandSuiteBase {
+  test("SPARK-62815: reject renaming a partition to NULL for a NOT NULL partition column") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
+      sql(s"ALTER TABLE $t ADD PARTITION (p = 5)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        Seq("NULL", s"'$DEFAULT_PARTITION_NAME'").foreach { value =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql(s"ALTER TABLE $t PARTITION (p = 5) RENAME TO PARTITION (p = $value)")
+            },
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> "\np\n"))
+        }
+      }
+      checkPartitions(t, Map("p" -> "5"))
+    }
+  }
+}

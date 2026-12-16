@@ -50,3 +50,30 @@ case class PositionalParameterContext(params: Seq[Expression]) extends Parameter
 case class HybridParameterContext(
     args: Seq[Expression],
     paramNames: Seq[String]) extends ParameterContext
+
+/** ANALYZE binds the arguments at these normalized positions without replacing their SQL text. */
+private[sql] case class AnalyzeParameterContext(
+    params: HybridParameterContext,
+    deferredPositions: Set[Int]) extends ParameterContext
+
+object HybridParameterContext {
+  private[sql] def prepare[A <: Expression](
+      args: Seq[A],
+      names: Seq[String])(
+      resolve: Map[String, A] => Map[String, Expression]): HybridParameterContext = {
+    HybridParameterContext(normalize(args, names)(resolve), names)
+  }
+
+  /**
+   * Resolve arguments by name, then read them back in USING order. Repeated names use the last
+   * value even if the statement being parsed uses positional markers.
+   */
+  private[sql] def normalize[A, B](
+      args: Seq[A],
+      names: Seq[String])(
+      resolve: Map[String, A] => Map[String, B]): Seq[B] = {
+    val keys = args.indices.map(i => names.lift(i).filter(_.nonEmpty).getOrElse(s"_pos_$i"))
+    val resolved = resolve(keys.zip(args).toMap)
+    keys.map(resolved)
+  }
+}
