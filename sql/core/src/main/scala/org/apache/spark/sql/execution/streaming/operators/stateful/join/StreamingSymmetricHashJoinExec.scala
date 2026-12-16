@@ -425,14 +425,13 @@ case class StreamingSymmetricHashJoinExec(
           // matches.
           case JoinStateEviction.ByValue(column, false, _) if !evictionRules.legacyMode &&
               newEviction(side) != JoinStateEviction.ByValue(column, true) =>
-            // With a new checkpoint, an input that the condition bounds only through what
-            // eviction can't evaluate is not evicted, so the query needs another bound too.
+            // With a new checkpoint, this input is not evicted either, so the query needs another
+            // bound too. The warning names no cause, as the check of a new checkpoint names the
+            // exact one, such as NON_RISING_BOUND or UNEVALUABLE_BOUND.
             val remedy = if (defaultNewEviction(side) == JoinStateEviction.NotEvicted) {
-              log" Its join condition bounds that input only through a column or expression " +
-                log"that state eviction cannot evaluate exactly, so also bound the event time " +
-                log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
-                log"for example a column that `timestamp_seconds` computes before the join, or " +
-                log"use `try_cast` for a cast that can fail."
+              log" A new checkpoint would not evict that input either, so also bound the event " +
+                log"time of that input, or a TIMESTAMP column of it, by the other input's " +
+                log"watermark."
             } else {
               log""
             }
