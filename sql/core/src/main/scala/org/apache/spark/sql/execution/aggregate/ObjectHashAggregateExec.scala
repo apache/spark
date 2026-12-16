@@ -39,7 +39,9 @@ import org.apache.spark.sql.execution.metric.SQLMetrics
  *
  *  - It tracks entry count of the hash map instead of byte size to decide when we should fall back.
  *    This is because it's hard to estimate the accurate size of arbitrary JVM objects in a
- *    lightweight way.
+ *    lightweight way. An optional threshold on the map's accounted size, a lower bound that
+ *    aggregates such as collect_list count as they grow, can also trigger the fallback; see
+ *    `ObjectAggregationIterator.startSizeAccounting`.
  *
  *  - Whenever fallen back to sort-based aggregation, this operator feeds all of the rest input rows
  *    into external sorters instead of building more hash map(s) as what [[HashAggregateExec]] does.
@@ -55,6 +57,7 @@ import org.apache.spark.sql.execution.metric.SQLMetrics
  * The fallback threshold can be configured by tuning:
  * {{{
  *   spark.sql.objectHashAggregate.sortBased.fallbackThreshold
+ *   spark.sql.objectHashAggregate.sortBased.fallbackSizeThreshold
  * }}}
  */
 case class ObjectHashAggregateExec(
@@ -77,7 +80,16 @@ case class ObjectHashAggregateExec(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
     "aggTime" -> SQLMetrics.createTimingMetric(sparkContext, "time in aggregation build"),
     "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size"),
-    "numTasksFallBacked" -> SQLMetrics.createMetric(sparkContext, "number of sort fallback tasks")
+    "numTasksFallBacked" -> SQLMetrics.createMetric(sparkContext, "number of sort fallback tasks"),
+    // The tasks among numTasksFallBacked whose hash map reached the size threshold.
+    "numTasksFallBackedOnSize" ->
+      SQLMetrics.createMetric(sparkContext, "number of sort fallback tasks on map size"),
+    // Each task's accounted hash map size, a lower bound, when its hash phase ended (at a
+    // fallback or at the end of its input); only with grouping keys, the size threshold set and
+    // an accounted aggregate. Like peakMemory, the tasks' values add up, and the UI shows their
+    // min, median and max.
+    "peakAccountedHashMapSize" ->
+      SQLMetrics.createSizeMetric(sparkContext, "peak accounted hash map size")
   )
 
   protected override def doExecute(): RDD[InternalRow] = {
@@ -86,6 +98,9 @@ case class ObjectHashAggregateExec(
     val spillSize = longMetric("spillSize")
     val numTasksFallBacked = longMetric("numTasksFallBacked")
     val fallbackCountThreshold = conf.objectAggSortBasedFallbackThreshold
+    val numTasksFallBackedOnSize = longMetric("numTasksFallBackedOnSize")
+    val peakAccountedHashMapSize = longMetric("peakAccountedHashMapSize")
+    val fallbackSizeThreshold = conf.objectAggSortBasedFallbackSizeThreshold
 
     child.execute().mapPartitionsWithIndexInternal { (partIndex, iter) =>
       val beforeAgg = System.nanoTime()
@@ -111,7 +126,10 @@ case class ObjectHashAggregateExec(
             fallbackCountThreshold,
             numOutputRows,
             spillSize,
-            numTasksFallBacked)
+            numTasksFallBacked,
+            fallbackSizeThreshold,
+            numTasksFallBackedOnSize,
+            peakAccountedHashMapSize)
         if (!hasInput && groupingExpressions.isEmpty) {
           numOutputRows += 1
           Iterator.single[UnsafeRow](aggregationIterator.outputForEmptyGroupingKeyWithoutInput())

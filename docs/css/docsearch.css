@@ -31,6 +31,71 @@
     color: blue;
 }
 
-.searchbox {
-    margin-top: 2%;
+/* Compact search box inside the 42px docs sub-bar (loaded after docsearch.min.css). */
+.spark-docs-bar .searchbox {
+    margin-top: 0;
+    width: 220px;
+    height: 28px !important;
+}
+
+.spark-docs-bar .searchbox__input {
+    border-radius: 5px;
+    box-shadow: inset 0 0 0 1px #cedbe4;
+    background: #f6f9fb !important;
+    font-size: 13px;
+    font-family: "DM Sans", sans-serif;
+    color: #1f3344;
+}
+
+.spark-docs-bar .searchbox__input:hover {
+    box-shadow: inset 0 0 0 1px #b3c6d4;
+}
+
+.spark-docs-bar .searchbox__input:active,
+.spark-docs-bar .searchbox__input:focus {
+    background: #ffffff !important;
+    box-shadow: inset 0 0 0 1px #1d6890, 0 0 0 2px rgba(29, 104, 144, 0.16);
+}
+
+.spark-docs-bar .searchbox__submit {
+    border-radius: 5px 0 0 5px;
+}
+
+.spark-docs-bar .searchbox__reset {
+    top: 6px;
+}
+
+.spark-docs-bar .algolia-autocomplete .ds-dropdown-menu {
+    right: 0 !important;
+    left: auto !important;
+}
+
+@media all and (max-width: 991.98px) {
+    .spark-docs-bar .docs-search .searchbox,
+    .spark-docs-bar .docs-search .searchbox__wrapper,
+    .spark-docs-bar .docs-search .algolia-autocomplete {
+        width: 100%;
+        height: auto !important;
+    }
+
+    .spark-docs-bar .docs-search .searchbox__input,
+    .spark-docs-bar .docs-search .searchbox__submit {
+        height: 32px;
+    }
+
+    .spark-docs-bar .docs-search .searchbox__reset {
+        top: 8px;
+    }
+
+    .spark-docs-bar .algolia-autocomplete .ds-dropdown-menu {
+        position: static !important;
+        width: 100% !important;
+        min-width: 0 !important;
+        max-width: none !important;
+        margin-top: 8px;
+    }
+
+    .spark-docs-bar .algolia-autocomplete .ds-dropdown-menu:before {
+        display: none;
+    }
 }

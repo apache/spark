@@ -41,6 +41,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SupportsRuntimeCatalystFiltering
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StringType, StructType}
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.Utils
 
 /**
@@ -49,6 +50,7 @@ import org.apache.spark.util.Utils
  * where runtime filters are pushed once as Catalyst expressions instead of connector
  * predicates.
  */
+@DataSourceV2Test
 class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
 
   protected val v2Source = classOf[FakeV2ProviderWithCustomSchema].getName
@@ -70,9 +72,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val dim = s"$catalogName.dim1"
     withTable(tbl, dim) {
       sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Source PARTITIONED BY (part)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (3)")
 
@@ -102,9 +103,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
         "TBLPROPERTIES('fully-pushed-filter-attributes' = 'part')")
       // Matching and nonmatching partitions: the scan must prune nonmatching ones itself
       // because Spark drops the post-scan FilterExec for fully pushed attributes.
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (3)")
 
@@ -115,6 +115,45 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
       val part = AttributeReference("part", IntegerType, nullable = false)()
       assertPushedCatalystPredicatesEqual(df, EqualTo(part, Literal(3)))
       assertScalarSubqueryEvaluatedAfterScan(df, expected = false)
+    }
+  }
+
+  test("an unused CHAR does not change scalar partition pruning") {
+    val tbl = s"$catalogName.orders"
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withTable(tbl) {
+        sql(s"CREATE TABLE $tbl (units INT, code CHAR(4), part INT) USING $v2Source " +
+          "PARTITIONED BY (part) TBLPROPERTIES('fully-pushed-filter-attributes' = 'part')")
+        sql(s"INSERT INTO $tbl VALUES (0, 'old', 0), (2, 'new', 1)")
+        val latest = s"part = (SELECT max(part) FROM $tbl)"
+        val missing = s"part = (SELECT max(part) FROM $tbl WHERE units < 0)"
+        val unitPrice = "CASE WHEN units < 0 THEN 0 ELSE 100 DIV units END > 0"
+        def ordersWhere(condition: String): DataFrame =
+          sql(s"SELECT units FROM $tbl WHERE $condition")
+
+        for (inScan <- Seq("false", "true")) {
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan) {
+            // Both the partition filter and the division read only raw columns. The scan fully
+            // enforces the scalar filter, so the division never sees the zero denominator.
+            Seq(s"$unitPrice AND $latest" -> Seq(Row(2)),
+              s"$missing AND $unitPrice" -> Seq.empty[Row]).foreach { case (condition, expected) =>
+              val df = ordersWhere(condition)
+              assertScalarSubqueryRuntimeFilters(df)
+              assertScalarSubqueryEvaluatedAfterScan(df, expected = false)
+              checkAnswer(df, expected)
+            }
+            val stateful = ordersWhere(s"rand(42) > 0.5 AND $latest")
+            assertScalarSubqueryRuntimeFilters(stateful)
+          }
+        }
+      }
     }
   }
 
@@ -282,9 +321,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     withTable(tbl, dim) {
       sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Source PARTITIONED BY (part) " +
         "TBLPROPERTIES('fully-pushed-filter-attributes' = 'part')")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (3)")
 
@@ -309,9 +347,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
       sql(s"CREATE TABLE $tbl (id INT, p1 INT, p2 INT) USING $v2Source " +
         "PARTITIONED BY (p1, p2) " +
         "TBLPROPERTIES('fully-pushed-filter-attributes' = 'p1')")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, 1, 2)")
-      }
+      val values = (0 until 5).map(i => s"($i, 1, 2)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (3)")
 
@@ -333,9 +370,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val dim = s"$catalogName.dim2"
     withTable(tbl, dim) {
       sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Source PARTITIONED BY (part)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (2)")
 
@@ -357,9 +393,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val dim = s"$catalogName.dim_merged"
     withTable(tbl, dim) {
       sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Source PARTITIONED BY (part)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (1), (3)")
 
@@ -383,9 +418,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val dim = s"$catalogName.dim_untranslatable"
     withTable(tbl, dim) {
       sql(s"CREATE TABLE $tbl (id INT, part STRING) USING $v2Source PARTITIONED BY (part)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, '$i')")
-      }
+      val values = (0 until 5).map(i => s"($i, '$i')").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val STRING) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES ('3')")
 
@@ -409,9 +443,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val dim = s"$catalogName.dim3"
     withTable(fact, dim) {
       sql(s"CREATE TABLE $fact (id INT, part INT) USING $v2Source PARTITIONED BY (part)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $fact VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $fact VALUES $values")
       sql(s"CREATE TABLE $dim (dim_id INT, dim_val STRING) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (2, 'two')")
 
@@ -707,9 +740,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
       sql(s"CREATE TABLE $tbl (id INT, p1 INT, p2 INT) USING $v2Source " +
         "PARTITIONED BY (p1, p2) " +
         "TBLPROPERTIES('filter-attributes' = 'p1')")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i, $i)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (3)")
 
@@ -732,9 +764,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val dim2 = s"$catalogName.dim_two_predicates2"
     withTable(tbl, dim1, dim2) {
       sql(s"CREATE TABLE $tbl (id INT, p1 INT, p2 INT) USING $v2Source PARTITIONED BY (p1, p2)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i, ${i * 10})")
-      }
+      val values = (0 until 5).map(i => s"($i, $i, ${i * 10})").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim1 (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim1 VALUES (3)")
       sql(s"CREATE TABLE $dim2 (val INT) USING $v2Source")
@@ -760,9 +791,10 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     withTable(tbl, dim) {
       sql(s"CREATE TABLE $tbl (id INT, s STRUCT<tz: STRING>) USING $v2Source " +
         "PARTITIONED BY (s.tz)")
-      for (i <- 0 until 3) {
-        sql(s"INSERT INTO $tbl VALUES ($i, named_struct('tz', 'tz$i'))")
-      }
+      val values = (0 until 3)
+        .map(i => s"($i, named_struct('tz', 'tz$i'))")
+        .mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val STRING) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES ('tz1')")
 
@@ -792,9 +824,10 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
       // 30, so binding a filter on the nested field to the top-level slot would find nothing.
       sql(s"CREATE TABLE $tbl (id INT, `x.y` INT, x STRUCT<y: INT>) USING $v2Source " +
         "PARTITIONED BY (`x.y`, x.y)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i, named_struct('y', ${i * 10}))")
-      }
+      val values = (0 until 5)
+        .map(i => s"($i, $i, named_struct('y', ${i * 10}))")
+        .mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
       sql(s"CREATE TABLE $dim (val INT) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (30)")
 
@@ -820,9 +853,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val tbl = s"$catalogName.tbl5"
     withTable(tbl) {
       sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Source PARTITIONED BY (part)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $tbl VALUES $values")
 
       val df = sql(s"SELECT * FROM $tbl WHERE part = 3")
       checkAnswer(df, Row(3, 3))
@@ -837,9 +869,8 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
     val dim = s"$catalogName.dim_screened"
     withTable(fact, dim) {
       sql(s"CREATE TABLE $fact (id INT, part INT) USING $v2Source PARTITIONED BY (part)")
-      for (i <- 0 until 5) {
-        sql(s"INSERT INTO $fact VALUES ($i, $i)")
-      }
+      val values = (0 until 5).map(i => s"($i, $i)").mkString(", ")
+      sql(s"INSERT INTO $fact VALUES $values")
       sql(s"CREATE TABLE $dim (dim_id INT, dim_val STRING) USING $v2Source")
       sql(s"INSERT INTO $dim VALUES (2, 'two')")
 

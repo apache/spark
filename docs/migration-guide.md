@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Migration Guide
-displayTitle: Migration Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -27,4 +26,3 @@ for users to migrate effectively.
 * [Structured Streaming](./streaming/ss-migration-guide.html)
 * [MLlib (Machine Learning)](ml-migration-guide.html)
 * [PySpark (Python on Spark)](pyspark-migration-guide.html)
-* [SparkR (R on Spark)](sparkr-migration-guide.html)

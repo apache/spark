@@ -570,12 +570,14 @@ class DataFrameStatSuite extends SharedSparkSession {
   test("Bloom filter") {
     val df = spark.range(1000)
 
+    // `expectedFpp` estimates the probability from the share of set bits. For a filter of its
+    // expected number of items at 3%, that is 2.9% on average, with a deviation of about 0.1%.
     val filter1 = df.stat.bloomFilter("id", 1000, 0.03)
-    assert(filter1.expectedFpp() - 0.03 < 1e-3)
+    assert(filter1.expectedFpp() - 0.03 < 2e-3)
     assert(0.until(1000).forall(filter1.mightContain))
 
     val filter2 = df.stat.bloomFilter($"id" * 3, 1000, 0.03)
-    assert(filter2.expectedFpp() - 0.03 < 1e-3)
+    assert(filter2.expectedFpp() - 0.03 < 2e-3)
     assert(0.until(1000).forall(i => filter2.mightContain(i * 3)))
 
     val filter3 = df.stat.bloomFilter("id", 1000, 64 * 5)
@@ -585,6 +587,46 @@ class DataFrameStatSuite extends SharedSparkSession {
     val filter4 = df.stat.bloomFilter($"id" * 3, 1000, 64 * 5)
     assert(filter4.bitSize() == 64 * 5)
     assert(0.until(1000).forall(i => filter4.mightContain(i * 3)))
+  }
+
+  test("SPARK-62645: the max numbers of items and bits of runtime bloom filters do not cap " +
+      "bloomFilter") {
+    withSQLConf(
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key -> "10",
+        SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> "64") {
+      val filter = spark.range(1000).stat.bloomFilter("id", 1000, 0.03)
+      // The bits that 1000 items need for 3%, rounded up to 64-bit words.
+      assert(filter.bitSize() == 7360)
+      assert(filter.expectedFpp() < 0.04)
+    }
+  }
+
+  test("SPARK-62714: bloomFilter with zero items or bits reports a range that excludes zero") {
+    val df = spark.range(1000)
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.stat.bloomFilter("id", 0L, 0.03)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> "\"bloom_filter_agg(id, 0, 0)\"",
+        "exprName" -> "estimatedNumItems",
+        "valueRange" -> s"(0, ${Long.MaxValue}]",
+        "currentValue" -> "0L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.stat.bloomFilter("id", 1000L, 0L)
+      },
+      condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      parameters = Map(
+        "sqlExpr" -> "\"bloom_filter_agg(id, 1000, 0)\"",
+        "exprName" -> "numBits",
+        "valueRange" -> s"(0, ${Long.MaxValue}]",
+        "currentValue" -> "0L"),
+      context = ExpectedContext(
+        fragment = "bloomFilter", callSitePattern = getCurrentClassCallSitePattern))
   }
 
   test("SPARK-34165: Add count_distinct to summary") {

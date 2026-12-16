@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.analysis.Star
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.analysis.resolver.ExplicitlyUnsupportedResolverFeature
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
   Cast,
   CodegenObjectFactoryMode,
   Collate,
@@ -39,6 +40,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join}
 import org.apache.spark.sql.connector.ConstantStringOfAnyArity
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
 import org.apache.spark.sql.execution.{ProjectExec, WholeStageCodegenExec}
+import org.apache.spark.sql.functions.{call_function, expr, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, CharType, GeographyType, GeometryType, IntegerType, MapType, StringType, StructType, VarcharType}
@@ -298,6 +300,7 @@ class JsonObjectSuite extends QueryTest with SharedSparkSession {
       sql("SELECT json_object('id', 7, 'name')")
     }
     assert(e.getCondition == "WRONG_NUM_ARGS.WITHOUT_SUGGESTION")
+    assert(e.getSqlState == "42605")
   }
 
   test("mixing the VALUE/colon form and the comma form is a parse error") {
@@ -664,8 +667,9 @@ world'))"""))
         case other => fail(s"expected DataTypeMismatch for a spatial type in $dt, got $other")
       }
     }
-    // A spatial type appearing only as a MAP KEY is fine: JacksonGenerator writes map keys via
-    // toString, so the value-type guard must not over-reject it.
+    // A spatial type appearing only as a MAP KEY is fine: JacksonGenerator writes map keys as
+    // strings, a BINARY key in base64 and other keys with `toString`, so the value-type guard
+    // must not over-reject it.
     val ok = JsonObjectExpr(
       Seq((Literal("k"), Literal.create(null, MapType(GeometryType(4326), IntegerType)))),
       Seq(false), Seq(false), JsonConstructorNullBehavior.Null, StringType)
@@ -694,6 +698,37 @@ world'))"""))
       Seq((Literal("k"), Literal(1))), Seq(false), Seq(false),
       JsonConstructorNullBehavior.Null, StringType)
     assert(default.sql == "JSON_OBJECT('k' VALUE 1 NULL ON NULL)")
+  }
+
+  test("SPARK-59243: SQL of a raw aliased value drops the alias") {
+    val inner = JsonObjectExpr(
+      Seq((Literal("b"), Literal(1))), Seq(false), Seq(false), JsonConstructorNullBehavior.Null,
+      StringType)
+    val aliased = JsonObjectExpr(
+      Seq((Literal("a"), Alias(inner, "x")())), Seq(true), Seq(false),
+      JsonConstructorNullBehavior.Null, StringType)
+    assert(aliased.sql ==
+      "JSON_OBJECT('a' VALUE JSON_OBJECT('b' VALUE 1 NULL ON NULL) NULL ON NULL)")
+    checkAnswer(sql(s"SELECT ${aliased.sql}"), Row("""{"a":{"b":1}}"""))
+    val literal = JsonObjectExpr(
+      Seq((Literal("a"), Alias(Literal("[1]"), "x")())), Seq(true), Seq(true),
+      JsonConstructorNullBehavior.Null, StringType)
+    assert(literal.sql == "JSON_OBJECT('a' VALUE '[1]' FORMAT JSON NULL ON NULL)")
+    checkAnswer(sql(s"SELECT ${literal.sql}"), Row("""{"a":[1]}"""))
+    val collated = JsonObjectExpr(
+      Seq((Literal("a"), Collate(Alias(inner, "x")(), Literal("UTF8_BINARY")))), Seq(true),
+      Seq(false), JsonConstructorNullBehavior.Null, StringType)
+    assert(collated.sql == aliased.sql)
+    // The column name drops the alias too; a user cast still quotes and keeps it.
+    val df = spark.range(1).select(
+      call_function("json_object", lit("a"), expr("json_object('b', 1)").as("x")))
+    assert(!df.columns.head.contains(" AS ") && !df.columns.head.contains("FORMAT JSON"),
+      df.columns.head)
+    checkAnswer(df, Row("""{"a":{"b":1}}"""))
+    val quoted = spark.range(1).select(call_function(
+      "json_object", lit("a"), expr("CAST(json_object('b', 1) AS STRING)").as("x")))
+    assert(quoted.columns.head.contains(" AS x"), quoted.columns.head)
+    checkAnswer(quoted, Row("""{"a":"{\"b\":1}"}"""))
   }
 
   test("SQL renders a raw nested value spliced back to raw even after collation wrapping") {
@@ -874,11 +909,17 @@ world'))"""))
   }
 
   test("SPARK-59243: a routed nested JSON_OBJECT keeps the NULL ON NULL default") {
-    // The routed wrapper supplies the clause-free default itself (dual-run covers both analyzers).
-    val expected = Row("""{"a":{"b":1},"c":null}""")
-    checkAnswer(sql("SELECT json_object('a' VALUE json_object('b' VALUE 1), 'c' VALUE NULL)"),
-      expected)
-    checkAnswer(sql("SELECT json_object('a', json_object('b', 1), 'c', NULL)"), expected)
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
+      // The routed wrapper supplies the clause-free default; dual-run covers both analyzers.
+      val expected = Row("""{"a":{"b":1},"c":null}""")
+      checkAnswer(sql("SELECT json_object('a' VALUE json_object('b' VALUE 1), 'c' VALUE NULL)"),
+        expected)
+      checkAnswer(sql("SELECT json_object('a', json_object('b', 1), 'c', NULL)"), expected)
+    }
   }
 
   test("SPARK-59243: a user cast stays quoted when a sibling defers the splice decision") {
@@ -905,9 +946,14 @@ world'))"""))
 
   test("view default collation preserves an explicit collated RETURNING") {
     // Exercises the CREATE VIEW resolution path (in addition to the CTAS path above): the explicit
-    // RETURNING collation must survive the view's default collation. Runs under dual-run (the
-    // default) so the single-pass resolver's view re-resolution is exercised for parity.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    // RETURNING collation must survive the view's default collation. Dual-run exercises the
+    // single-pass resolver's view re-resolution for parity.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1391,11 +1437,16 @@ world'))"""))
         sql(s"CREATE OR REPLACE FUNCTION perm_json_fn() RETURNS STRING RETURN $body")
         checkAnswer(sql("SELECT perm_json_fn()"), Row("""{"a":{"b":1}}"""))
       }
-      // The flat call is still rejected by name, as before.
-      val e = intercept[AnalysisException] {
-        sql("CREATE OR REPLACE FUNCTION perm_json_fn() RETURNS STRING RETURN json_object('a', 1)")
+      // The built-in owns the flat call too. Earlier versions rejected it by name, as the legacy
+      // flag does.
+      val flat = "CREATE OR REPLACE FUNCTION perm_json_fn() RETURNS STRING " +
+        "RETURN json_object('a', 1)"
+      sql(flat)
+      checkAnswer(sql("SELECT perm_json_fn()"), Row("""{"a":1}"""))
+      withSQLConf(SQLConf.LEGACY_ALLOW_TEMP_FUNCTION_IN_PERSISTED_SQL_FUNCTION.key -> "true") {
+        val e = intercept[AnalysisException](sql(flat))
+        assert(e.getCondition == "INVALID_TEMP_OBJ_REFERENCE")
       }
-      assert(e.getCondition == "INVALID_TEMP_OBJ_REFERENCE")
     } finally {
       sql("DROP FUNCTION IF EXISTS perm_json_fn")
       sql("DROP TEMPORARY FUNCTION IF EXISTS json_object")
@@ -1532,7 +1583,9 @@ world'))"""))
 
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val analyzed =
           sql("SELECT json_object('a' VALUE builtin.json_object('b', 1) FORMAT JSON)")
             .queryExecution.analyzed
@@ -1566,7 +1619,12 @@ world'))"""))
   test("SPARK-59243: routed/qualified JSON_OBJECT splices under a view default collation") {
     // Reading the view re-analyzes it (under dual-run in tests), so both analyzers must see
     // through their own default-collation casts, including one under a user COLLATE.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1657,6 +1715,7 @@ world'))"""))
     Seq("builtin.json_object", "system.builtin.json_object").foreach { func =>
       val e = intercept[AnalysisException](sql(s"SELECT $func('a', 1, 'b')"))
       assert(e.getCondition == "WRONG_NUM_ARGS.WITHOUT_SUGGESTION", s"for $func")
+      assert(e.getSqlState == "42605", s"for $func")
     }
   }
 
@@ -1679,7 +1738,10 @@ world'))"""))
         "FROM VALUES ('id', 7) AS t(a, b)"
     ).foreach { query =>
       Seq(false, true).foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           val e = intercept[AnalysisException] {
             sql(query).queryExecution.analyzed
           }
@@ -1771,7 +1833,12 @@ world'))"""))
     // unmaterialized wrapper, which must report the RETURNING type.
     val select =
       "SELECT json_object('a' VALUE (SELECT 1) RETURNING STRING COLLATE UTF8_BINARY) AS j"
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withTable("t") {
         sql(s"CREATE TABLE t DEFAULT COLLATION UTF8_LCASE AS $select")
         assert(spark.table("t").schema("j").dataType === StringType("UTF8_BINARY"))

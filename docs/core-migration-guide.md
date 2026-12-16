@@ -1,7 +1,6 @@
 ---
 layout: global
 title: "Migration Guide: Spark Core"
-displayTitle: "Migration Guide: Spark Core"
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -21,6 +20,16 @@ license: |
 
 * Table of contents
 {:toc}
+
+## Upgrading from Core 4.5 to 5.0
+
+- Since Spark 5.0, SparkR, which was deprecated in Spark 4.0, has been removed. `bin/sparkR` no longer exists, `spark-submit` rejects R applications, and `bin/docker-image-tool.sh` no longer accepts `-R`. The `spark.r.*` and `spark.sparkr.*` configurations, `spark.sql.execution.arrow.sparkr.enabled`, and the `SPARKR_DRIVER_R` environment variable no longer have any effect. Use [sparklyr](https://spark.posit.co/) to work with Spark from R. The Kubernetes developer APIs `org.apache.spark.deploy.k8s.submit.RMainAppResource` and `org.apache.spark.deploy.k8s.Constants.APP_RESOURCE_TYPE_R` are deprecated and kept only so that code referring to them still compiles; building a driver pod for an `RMainAppResource` fails.
+
+## Upgrading from Core 4.4 to 4.5
+
+- Since Spark 4.5, `RangePartitioner`, which `sortByKey` and `sortBy` use, seeds its per-partition sketch from each partition index alone; earlier versions combined the index with the RDD id. When it re-samples an oversized partition, that seed also no longer depends on the RDD id. The same range bounds repeat when the input data, partition membership, and row order within each partition are unchanged. The bounds, and so which partition or output file a record lands in, can differ from earlier versions. To restore the previous seeds, set `spark.rdd.rangePartitioner.legacySeedWithRddId` to `true` when the application starts.
+
+- Since Spark 4.5, with artifact isolation on (the default in Spark Connect, and in Scala and Java applications whose sessions don't enable Hive support), the Python workers that run in the folder of a session, such as those of Python UDFs, UDTFs and data sources, can also import the Python files that the application was started with (`--py-files` or `spark.submit.pyFiles`): the modules and the `.zip`, `.egg` and `.jar` archives among them, when they have a copy in the default files directory. A `.jar` that is also a JVM jar of the application (`spark.jars`, as with `--jars` and the jars that `--packages` resolves) is left out. spark-submit makes these copies in client mode outside YARN, and PySpark does when it starts the driver; a JVM driver on YARN in client mode and an application in standalone cluster deploy mode get none. The workers add these files when they set up a task, after the session's own Python files and before the standard library and installed packages, as the workers of a session without isolation add the default files directory. Before, they could import these files only on YARN's application master and executors. Workers started without the session's artifact state, such as the Spark Connect `foreachBatch` and streaming listener workers, are not affected. As a result, a module from these files can now take the place of an installed package with the same name. Each of these workers reads the index of every listed archive, so large archives make its first tasks slower and use memory. To avoid this or to restore the previous behavior, set `spark.python.isolatedSession.globalPyFiles.enabled` to `false` when starting the application. (See [SPARK-62000](https://issues.apache.org/jira/browse/SPARK-62000) for more details.)
 
 ## Upgrading from Core 4.3 to 4.4
 

@@ -283,6 +283,12 @@ class JDBCOptions(
       .map(_.toBoolean)
       .getOrElse(dialectTimestampNTZAsWallClock)
 
+  // Resolved once, so tasks compile pushed predicates under the value pushdown used.
+  val legacyIntegralCastPushdown: Boolean = SQLConf.get.legacyJdbcRoundIntegralCastPushdown
+  // Resolved once, so tasks compile pushed TIMESTAMP literals and casts as pushdown did.
+  val legacySessionZoneTimestampLiteral: Boolean = JdbcUtils.legacySessionZoneTimestampLiteral
+  val wallClockToTimestampCastPushdown: Boolean = JdbcUtils.wallClockToTimestampCastPushdown
+
   val hint = parameters.get(JDBC_HINT_STRING).map(value => {
     require(value.matches("(?s)^/\\*\\+ .* \\*/$"),
       s"Invalid value `$value` for option `$JDBC_HINT_STRING`." +
@@ -300,11 +306,21 @@ class JDBCOptions(
   }
 
   def getRedactUrl(): String = JDBCOptions.redactUrl(url, SQLConf.get.stringRedactionPattern)
+
+  /**
+   * Whether `other` opens a connection to the same database, with the same driver, connection
+   * provider and connection properties as these options.
+   */
+  def opensSameConnection(other: JDBCOptions): Boolean =
+    url == other.url &&
+      driverClass == other.driverClass &&
+      connectionProviderName == other.connectionProviderName &&
+      asConnectionProperties == other.asConnectionProperties
 }
 
 class JdbcOptionsInWrite(
     override val parameters: CaseInsensitiveMap[String])
-  extends JDBCOptions(parameters) {
+  extends JDBCOptions(JdbcOptionsInWrite.checkTableName(parameters)) {
 
   import JDBCOptions._
 
@@ -316,12 +332,19 @@ class JdbcOptionsInWrite(
       JDBCOptions.JDBC_TABLE_NAME -> table)))
   }
 
-  require(
-    parameters.get(JDBC_TABLE_NAME).isDefined,
-    s"Option '$JDBC_TABLE_NAME' is required. " +
-      s"Option '$JDBC_QUERY_STRING' is not applicable while writing.")
-
   val table = parameters(JDBC_TABLE_NAME)
+}
+
+object JdbcOptionsInWrite {
+  // Runs before the JDBCOptions constructor, whose (dbtable, query) check would otherwise reject a
+  // write with neither option with the read-oriented "'dbtable' or 'query' is required" error.
+  private def checkTableName(
+      parameters: CaseInsensitiveMap[String]): CaseInsensitiveMap[String] = {
+    if (!parameters.contains(JDBCOptions.JDBC_TABLE_NAME)) {
+      throw QueryExecutionErrors.jdbcWriteTableOptionMissingError(JDBCOptions.JDBC_TABLE_NAME)
+    }
+    parameters
+  }
 }
 
 object JDBCOptions {
