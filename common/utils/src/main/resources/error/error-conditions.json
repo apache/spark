@@ -568,6 +568,12 @@
     ],
     "sqlState" : "38000"
   },
+  "BUCKETING_MISMATCH" : {
+    "message" : [
+      "Specified bucketing does not match that of the existing table <tableName>. Specified bucketing: <specifiedBucketing>. Existing bucketing: <existingBucketing>."
+    ],
+    "sqlState" : "42P10"
+  },
   "BUCKET_COLUMN_IN_PARTITION_COLUMNS" : {
     "message" : [
       "Bucketing column <bucketColumn> should not be part of partition columns <partitionColumns>."
@@ -1332,6 +1338,12 @@
     ],
     "sqlState" : "42703"
   },
+  "COLUMN_NOT_FOUND_IN_EXISTING_COLUMNS" : {
+    "message" : [
+      "<columnType> column <columnName> not found in existing columns (<validColumnNames>)."
+    ],
+    "sqlState" : "42703"
+  },
   "COLUMN_ORDINAL_OUT_OF_BOUNDS" : {
     "message" : [
       "Column ordinal out of bounds. The number of columns in the table is <attributesLength>, but the column ordinal is <ordinal>.",
@@ -1459,6 +1471,12 @@
       "Please use a different name for the partition column."
     ],
     "sqlState" : "KD009"
+  },
+  "CONFLICTING_PATH_OPTION" : {
+    "message" : [
+      "The 'path' option is set, and <method>() is called with a path. Either remove the 'path' option, or call <method>() without a path. To let the path override the 'path' option, set <config> to \"true\"."
+    ],
+    "sqlState" : "42613"
   },
   "CONFLICTING_PIPELINE_FLOW_CASE_SENSITIVITY" : {
     "message" : [
@@ -2619,6 +2637,12 @@
       "Failed to find the data source: <provider>. Make sure the provider name is correct and the package is properly registered and compatible with your Spark version."
     ],
     "sqlState" : "42K02"
+  },
+  "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND" : {
+    "message" : [
+      "The column <columnName> in the data source option <option> does not exist in the schema <schema>."
+    ],
+    "sqlState" : "42703"
   },
   "DATA_SOURCE_ROW_ID_SCHEMA_NOT_IMPLEMENTED" : {
     "message" : [
@@ -4154,6 +4178,12 @@
       "Data columns: <dataColumns>."
     ],
     "sqlState" : "21S01"
+  },
+  "INSERT_PARTITION_SPEC_INCOMPLETE" : {
+    "message" : [
+      "The PARTITION clause of the INSERT into <tableName> does not specify the partition columns <missingPartitionColumns>. Specify every partition column of the table in the PARTITION clause, without a value for a dynamic partition column."
+    ],
+    "sqlState" : "42601"
   },
   "INSERT_REPLACE_ON_BY_NAME_NOT_ENABLED" : {
     "message" : [
@@ -7008,6 +7038,12 @@
     ],
     "sqlState" : "42000"
   },
+  "MEMORY_SINK_QUERY_NAME_MISSING" : {
+    "message" : [
+      "The memory sink requires a query name, which it uses as the name of the temporary view of the query output. Set the query name with queryName()."
+    ],
+    "sqlState" : "42601"
+  },
   "MERGE_CARDINALITY_VIOLATION" : {
     "message" : [
       "The ON search condition of the MERGE statement matched a single row from the target table with multiple rows of the source table.",
@@ -7805,6 +7841,12 @@
     ],
     "sqlState" : "42601"
   },
+  "PARTITIONING_NOT_SUPPORTED" : {
+    "message" : [
+      "'<operation>' does not support partitioning."
+    ],
+    "sqlState" : "42000"
+  },
   "PARTITIONS_ALREADY_EXIST" : {
     "message" : [
       "Cannot ADD or RENAME TO partition(s) <partitionList> in table <tableName> because they already exist.",
@@ -7825,6 +7867,12 @@
       "partitionBy() cannot be used with insertInto(). Partition columns for table <tableName> are determined by the table definition."
     ],
     "sqlState" : "42601"
+  },
+  "PARTITION_COLUMNS_MISMATCH" : {
+    "message" : [
+      "Specified partitioning does not match that of the existing table <tableName>. Specified partition columns: [<specifiedPartitionColumns>]. Existing partition columns: [<existingPartitionColumns>]."
+    ],
+    "sqlState" : "42P10"
   },
   "PARTITION_COLUMN_NOT_FOUND_IN_SCHEMA" : {
     "message" : [
@@ -8399,6 +8447,12 @@
       "A CREATE TABLE without explicit column list cannot specify bucketing information.",
       "Please use the form with explicit column list and specify bucketing information.",
       "Alternatively, allow bucketing information to be inferred by omitting the clause."
+    ],
+    "sqlState" : "42601"
+  },
+  "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED" : {
+    "message" : [
+      "A CREATE TABLE without explicit column list cannot specify CLUSTER BY. Please use the form with explicit column list and specify CLUSTER BY."
     ],
     "sqlState" : "42601"
   },
@@ -9439,6 +9493,18 @@
     ],
     "sqlState" : "42601"
   },
+  "TABLE_FORMAT_MISMATCH" : {
+    "message" : [
+      "Specified format does not match that of the existing table <tableName>. Specified format: <specifiedFormat>. Existing format: <existingFormat>."
+    ],
+    "sqlState" : "42KD7"
+  },
+  "TABLE_LOCATION_MISMATCH" : {
+    "message" : [
+      "Specified location does not match that of the existing table <tableName>. Specified location: <specifiedLocation>. Existing location: <existingLocation>."
+    ],
+    "sqlState" : "42KD7"
+  },
   "TABLE_LOCATION_URI_NOT_SPECIFIED" : {
     "message" : [
       "Table <identifier> did not specify locationUri."
@@ -10360,6 +10426,11 @@
           "CONTINUE exception handler is not supported. Use EXIT handler."
         ]
       },
+      "CONTINUOUS_TRIGGER_FOR_SINK" : {
+        "message" : [
+          "The '<sink>' sink with a continuous trigger."
+        ]
+      },
       "CREATE_FLOW_QUERY_EXECUTION" : {
         "message" : [
           "Direct execution of a CREATE FLOW statement is not supported. To create a flow, create and execute a pipeline with a SQL file containing your statement attached in the pipeline spec."
@@ -10475,6 +10546,11 @@
           "Alter the location of the database <database> in this version of the Hive metastore."
         ]
       },
+      "HIVE_DATA_SOURCE_FILES" : {
+        "message" : [
+          "Cannot <operation> files with the Hive data source, which can only be used with tables."
+        ]
+      },
       "HIVE_TABLE_TYPE" : {
         "message" : [
           "The <tableName> is hive <tableType>."
@@ -10503,6 +10579,11 @@
       "INTERRUPT_TYPE" : {
         "message" : [
           "Unsupported interrupt type: <interruptType>."
+        ]
+      },
+      "INTERVAL_TYPE_IN_TABLE" : {
+        "message" : [
+          "Cannot store \"INTERVAL\" values in a table, but the column <columnName> has the type <columnType>."
         ]
       },
       "LAMBDA_FUNCTION_WITH_EXTERNAL_UDF" : {
@@ -11474,6 +11555,12 @@
     ],
     "sqlState" : "42000"
   },
+  "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED" : {
+    "message" : [
+      "`<operation>` does not support a user-specified schema. Remove the call of schema() from the reader."
+    ],
+    "sqlState" : "0A000"
+  },
   "V2_EXPRESSION_SQL_BUILDER_UDAF_NOT_SUPPORTED" : {
     "message" : [
       "<class> does not support user defined aggregate function: <funcName>."
@@ -11732,117 +11819,6 @@
   "_LEGACY_ERROR_TEMP_1110" : {
     "message" : [
       "Cannot delete from table <table> where <filters>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1158" : {
-    "message" : [
-      "Saving data into a view is not allowed."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1159" : {
-    "message" : [
-      "The format of the existing table <tableName> is `<existingProvider>`. It doesn't match the specified format `<specifiedProvider>`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1160" : {
-    "message" : [
-      "The location of the existing table <identifier> is `<existingTableLoc>`. It doesn't match the specified location `<tableDescLoc>`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1161" : {
-    "message" : [
-      "The column number of the existing table <tableName> (<existingTableSchema>) doesn't match the data schema (<querySchema>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1163" : {
-    "message" : [
-      "Specified partitioning does not match that of the existing table <tableName>.",
-      "Specified partition columns: [<specifiedPartCols>].",
-      "Existing partition columns: [<existingPartCols>]."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1164" : {
-    "message" : [
-      "Specified bucketing does not match that of the existing table <tableName>.",
-      "Specified bucketing: <specifiedBucketString>.",
-      "Existing bucketing: <existingBucketString>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1165" : {
-    "message" : [
-      "It is not allowed to specify partitioning when the table schema is not defined."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1169" : {
-    "message" : [
-      "Requested partitioning does not match the table <tableName>:",
-      "Requested partitions: <normalizedPartSpec>.",
-      "Table partitions: <partColNames>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1171" : {
-    "message" : [
-      "createTableColumnTypes option column <col> not found in schema <schema>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1183" : {
-    "message" : [
-      "Cannot use \"INTERVAL\" type in the table schema."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1187" : {
-    "message" : [
-      "Hive data source can only be used with tables, you can not <operation> files of Hive data source directly."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1188" : {
-    "message" : [
-      "There is a 'path' option set and <method>() is called with a path parameter. Either remove the path option, or call <method>() without the parameter. To ignore this check, set '<config>' to 'true'."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1189" : {
-    "message" : [
-      "User specified schema not supported with `<operation>`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1190" : {
-    "message" : [
-      "Temporary view <viewName> doesn't support streaming write."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1191" : {
-    "message" : [
-      "Streaming into views <viewName> is not supported."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1192" : {
-    "message" : [
-      "The input source(<source>) is different from the table <tableName>'s data source provider(<provider>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1193" : {
-    "message" : [
-      "Table <tableName> doesn't support streaming write - <t>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1194" : {
-    "message" : [
-      "queryName must be specified for memory sink."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1195" : {
-    "message" : [
-      "'<source>' is not supported with continuous trigger."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1196" : {
-    "message" : [
-      "<columnType> column <columnName> not found in existing columns (<validColumnNames>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1197" : {
-    "message" : [
-      "'<operation>' does not support partitioning."
     ]
   },
   "_LEGACY_ERROR_TEMP_1212" : {
