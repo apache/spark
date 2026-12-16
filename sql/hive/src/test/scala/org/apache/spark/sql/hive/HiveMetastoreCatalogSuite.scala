@@ -733,20 +733,26 @@ class DataSourceWithHiveMetastoreCatalogSuite
   }
 
   Seq(
-    "parquet" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
-    "orc" -> HiveUtils.CONVERT_METASTORE_ORC.key
-  ).foreach { case (format, formatConvertConf) =>
+    ("parquet", HiveUtils.CONVERT_METASTORE_PARQUET, SQLConf.PARQUET_VECTORIZED_READER_ENABLED),
+    ("orc", HiveUtils.CONVERT_METASTORE_ORC, SQLConf.ORC_VECTORIZED_READER_ENABLED)
+  ).foreach { case (format, convertConf, vectorizedReaderConf) =>
     test("SPARK-62913: Read and write partitioned Hive tables with nested NOT NULL fields " +
       s"using $format file format") {
-      withTable("t") {
-        withSQLConf(
-          formatConvertConf -> "true",
-          HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
-          HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
-          sql("CREATE TABLE t (s STRUCT<x: INT NOT NULL>, p INT) PARTITIONED BY (p) " +
-            s"STORED AS $format")
-          sql("INSERT INTO t PARTITION (p = 1) SELECT named_struct('x', 1)")
-          checkAnswer(spark.table("t"), Row(Row(1), 1))
+      withTempDir { dir =>
+        withTable("t") {
+          withSQLConf(
+            convertConf.key -> "true",
+            vectorizedReaderConf.key -> "false",
+            HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+            HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+            sql("CREATE TABLE t (s STRUCT<x: INT NOT NULL>, p INT) PARTITIONED BY (p) " +
+              s"STORED AS $format LOCATION '${dir.getCanonicalPath}'")
+            sql("INSERT INTO t PARTITION (p = 1) SELECT named_struct('x', 1)")
+            sql("SELECT named_struct('x', CAST(NULL AS INT)) AS s")
+              .write.format(format).save(s"${dir.getCanonicalPath}/p=2")
+            sql("ALTER TABLE t ADD PARTITION (p = 2)")
+            checkAnswer(spark.table("t"), Seq(Row(Row(1), 1), Row(Row(null), 2)))
+          }
         }
       }
     }

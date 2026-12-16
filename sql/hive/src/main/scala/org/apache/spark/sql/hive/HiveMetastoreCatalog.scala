@@ -285,7 +285,8 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
           val fsRelation = HadoopFsRelation(
             location = fileIndex,
             partitionSchema = partitionSchema,
-            dataSchema = updatedTable.dataSchema,
+            dataSchema = StructType(updatedTable.dataSchema.map(f =>
+              f.copy(dataType = f.dataType.asNullable))),
             bucketSpec = hiveBucketSpec,
             fileFormat = fileFormat,
             options = enableDynamicPartition)(sparkSession = sparkSession)
@@ -344,7 +345,7 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
           "ident" -> relation.tableMeta.identifier.toString))
     }
     if (!result.output.zip(relation.output).forall {
-          case (a1, a2) => DataTypeUtils.equalsIgnoreNullability(a1.dataType, a2.dataType) }) {
+          case (a1, a2) => a1.dataType == a2.dataType }) {
       throw new AnalysisException(
         errorClass = "_LEGACY_ERROR_TEMP_3097",
         messageParameters = Map(
