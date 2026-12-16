@@ -2900,6 +2900,234 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set(0)) === 0)
   }
 
+  test("outstandingTasksForOtherWorkInProfile counts still-running tasks of a cancelled zombie " +
+      "attempt") {
+    val taskScheduler = setupScheduler(numCores = 4)
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+
+    // Launch 2 of 4 tasks in stage 0, then mark it zombie (as on cancelJobGroup where one task
+    // ignores kill and keeps occupying its executor core).
+    val attempt0 = FakeTask.createTaskSet(4, stageId = 0, stageAttemptId = 0)
+    taskScheduler.submitTasks(attempt0)
+    val tsm0 = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(new WorkerOffer("executor0", "host0", 2))).flatten
+    assert(launched.length === 2)
+    tsm0.suspend()
+    assert(tsm0.isZombie && tsm0.runningTasks === 2)
+
+    // Unlaunched tasks (2) are dropped, while the 2 running tasks still occupy physical cores.
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
+
+    // Once one killed task exits, only the remaining uncooperative task is charged.
+    taskScheduler.statusUpdate(launched(0).taskId, TaskState.KILLED, ByteBuffer.allocate(0))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+
+    // Once the last zombie task exits, occupancy returns to zero.
+    taskScheduler.statusUpdate(launched(1).taskId, TaskState.KILLED, ByteBuffer.allocate(0))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 0)
+  }
+
+  test("outstandingTasksForOtherWorkInProfile counts zombie running tasks on active executors " +
+      "but excludes those on decommissioning or lost executors") {
+    val taskScheduler = setupScheduler(
+      config.SCHEDULER_MAX_RETAINED_REMOVED_EXECUTORS.key -> "10")
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+
+    // 4 tasks in stage 0: one runs on executor0, one runs on executor1, and two stay unlaunched.
+    taskScheduler.submitTasks(FakeTask.createTaskSet(4, stageId = 0, stageAttemptId = 0))
+    val tsm0 = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(
+        new WorkerOffer("executor0", "host0", 1),
+        new WorkerOffer("executor1", "host1", 1))).flatten
+    assert(launched.length === 2)
+    val onExec1 = launched.find(_.executorId == "executor1").get
+    tsm0.suspend()
+    assert(tsm0.isZombie && tsm0.runningTasks === 2)
+
+    // Both executors are active: the 2 running zombie tasks hold counted slots, while the 2
+    // unlaunched zombie tasks are not counted.
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
+
+    // executor0 starts decommissioning: its slots leave active capacity, so the zombie task
+    // running on executor0 is excluded while the zombie task on active executor1 remains counted.
+    taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("drain", None))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+
+    // executor0 is lost with LossReasonPending: unlike a live task set, a zombie task set never
+    // re-enqueues its tasks when the loss reason arrives, so executor0's zombie task stays out.
+    taskScheduler.executorLost("executor0", LossReasonPending)
+    assert(tsm0.runningTasksSet.exists(tid => tsm0.taskInfos(tid).executorId == "executor0"))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+
+    // Once the remaining zombie task on active executor1 exits and executor0's loss completes,
+    // occupancy returns to zero.
+    taskScheduler.statusUpdate(onExec1.taskId, TaskState.KILLED, ByteBuffer.allocate(0))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 0)
+    taskScheduler.executorLost("executor0", ExecutorProcessLost("lost"))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 0)
+  }
+
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile leaves out tasks running on a " +
+      "decommissioning executor until the executor is lost") {
+    // The slot admission check compares this count with a capacity that leaves out a
+    // decommissioning executor. So a task running there must not be charged: it holds none of the
+    // slots that the capacity counts.
+    // Keep the decommission state of a removed executor (dropped at once by default), so that a
+    // count keyed on that state, not on the executors this scheduler tracks, fails below.
+    val taskScheduler = setupScheduler(
+      config.SCHEDULER_MAX_RETAINED_REMOVED_EXECUTORS.key -> "10")
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+    // 4 tasks and 3 cores: two tasks run on executor0, one on executor1, and one stays enqueued.
+    val workerOffers = IndexedSeq(
+      new WorkerOffer("executor0", "host0", 2),
+      new WorkerOffer("executor1", "host1", 1))
+    taskScheduler.submitTasks(FakeTask.createTaskSet(4, stageId = 0, stageAttemptId = 0))
+    val launched = taskScheduler.resourceOffers(workerOffers).flatten
+    assert(launched.count(_.executorId == "executor0") === 2)
+    assert(launched.count(_.executorId == "executor1") === 1)
+    // No executor is decommissioning, so all 4 tasks are charged: 3 running and 1 enqueued.
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 4)
+
+    // executor0 starts decommissioning. Its two tasks are left out, so only the task on executor1
+    // and the enqueued task are charged: 4 - 2 = 2.
+    taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("test", None))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
+
+    // executor1 starts decommissioning too, while executor0 still is. The tasks on both are left
+    // out, so only the enqueued task is charged: 4 - 2 - 1 = 1. A count that leaves out the tasks
+    // of only one decommissioning executor would give 2 or 3.
+    taskScheduler.executorDecommission("executor1", ExecutorDecommissionInfo("test", None))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+
+    // The loss of executor0 is reported before its reason is known. Its two tasks will be
+    // enqueued again when the reason arrives, so they are charged again from now on. executor1
+    // is still decommissioning, so its task stays left out: 4 - 1 = 3.
+    taskScheduler.executorLost("executor0", LossReasonPending)
+    // The next count catches a count keyed on the retained decommission state only while
+    // executor0's decommission state is on record and its two tasks still run in the task set.
+    assert(taskScheduler.getExecutorDecommissionState("executor0").isDefined)
+    val tsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    assert(tsm.runningTasksSet.count(tid => tsm.taskInfos(tid).executorId == "executor0") === 2)
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
+
+    // The reason arrives, and the two tasks are enqueued again. Three tasks are now enqueued, and
+    // the task on executor1 stays left out: 4 - 1 = 3.
+    taskScheduler.executorLost("executor0", ExecutorProcessLost("test"))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
+  }
+
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile leaves out only the tasks it would " +
+      "have counted when an executor decommissions") {
+    // executor0 runs a task of an excluded stage, a still-running task of a zombie attempt (which
+    // also has an unlaunched task), and a task of another resource profile. In defaultRp only the
+    // zombie attempt's actively running task on executor0 is part of the count while executor0 is
+    // alive, so when executor0 starts decommissioning only that one task leaves the count -- tasks
+    // of the excluded stage, unlaunched zombie tasks and the other profile must not be subtracted.
+    val taskScheduler = setupScheduler()
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+    // Only a task-only resource profile can share an executor with the default profile.
+    val otherRp = new TaskResourceProfile(new TaskResourceRequests().cpus(1).requests)
+    taskScheduler.sc.resourceProfileManager.addResourceProfile(otherRp)
+    def offer(executorId: String, cores: Int): Seq[TaskDescription] = {
+      val host = "host" + executorId.last
+      taskScheduler.resourceOffers(IndexedSeq(new WorkerOffer(executorId, host, cores))).flatten
+    }
+
+    // Stage 0, which the caller excludes: one task on executor0.
+    taskScheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 0, stageAttemptId = 0))
+    assert(offer("executor0", 1).length === 1)
+    // Stage 1, attempt 0: two tasks, one running on executor0 and one unlaunched, then zombie.
+    taskScheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 1, stageAttemptId = 0))
+    assert(offer("executor0", 1).length === 1)
+    taskScheduler.taskSetManagerForAttempt(1, 0).get.isZombie = true
+    // Stage 2, in the other resource profile: one task on executor0.
+    taskScheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 2, stageAttemptId = 0,
+      priority = 0, rpId = otherRp.id))
+    assert(offer("executor0", 1).length === 1)
+    // Live work elsewhere: the live attempt of stage 1 has one task on executor1, and stage 3 has
+    // one task on executor1 and one enqueued task.
+    taskScheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 1, stageAttemptId = 1))
+    taskScheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 3, stageAttemptId = 0))
+    assert(offer("executor1", 2).length === 2)
+
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set(0)) === 4)
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(otherRp.id, Set.empty) === 1)
+
+    taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("test", None))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set(0)) === 3,
+      "only the zombie attempt's running task on executor0 leaves the count; tasks of an " +
+        "excluded stage, unlaunched zombie tasks or another profile must not be subtracted")
+    // The other profile's only task runs on the decommissioning executor.
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(otherRp.id, Set.empty) === 0)
+  }
+
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile counts a task again when it fails " +
+      "or is killed on a decommissioning executor") {
+    val taskScheduler = setupScheduler()
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+    taskScheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 0, stageAttemptId = 0))
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(new WorkerOffer("executor0", "host0", 2))).flatten
+    assert(launched.length === 2)
+    val tsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+
+    taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("test", None))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 0)
+
+    // A task that fails on the still-decommissioning executor is enqueued again, so it needs a
+    // slot on another executor.
+    failTask(launched(0).taskId, TaskState.FAILED, TaskResultLost, tsm)
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+    // The same holds for a task that is killed there.
+    failTask(launched(1).taskId, TaskState.KILLED, TaskKilled("test"), tsm)
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
+  }
+
+  test("SPARK-62875: outstandingTasksForOtherWorkInProfile does not subtract a task twice when " +
+      "another attempt completes it while its copy runs on a decommissioning executor") {
+    val taskScheduler = setupScheduler()
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+    // 4 tasks: one runs on executor0, two run on executor1, and one stays enqueued. The count
+    // stays above zero throughout, so a second subtraction cannot hide behind the clamp at zero.
+    taskScheduler.submitTasks(FakeTask.createTaskSet(4, stageId = 0, stageAttemptId = 0))
+    val onExecutor0 = taskScheduler.resourceOffers(
+      IndexedSeq(new WorkerOffer("executor0", "host0", 1))).flatten
+    assert(onExecutor0.length === 1)
+    val onExecutor1 = taskScheduler.resourceOffers(
+      IndexedSeq(new WorkerOffer("executor1", "host1", 2))).flatten
+    assert(onExecutor1.length === 2)
+    val tsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 4)
+
+    taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("test", None))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
+
+    // Another attempt of the stage completes the partition of the task on executor0. The task set
+    // now counts that task as successful, while its copy is still running on executor0.
+    val index = onExecutor0.head.index
+    taskScheduler.notifyPartitionCompletion(0, tsm.tasks(index).partitionId)
+    eventually(timeout(10.seconds), interval(10.milliseconds)) {
+      assert(tsm.successful(index))
+    }
+    assert(tsm.runningTasksSet.contains(onExecutor0.head.taskId))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3,
+      "the completed task left the count once; its running copy must not be subtracted again")
+
+    // If another attempt also completes a partition whose copy is still running on active
+    // executor1, that running copy continues to occupy a counted slot until it exits.
+    val activeIndex = onExecutor1.head.index
+    taskScheduler.notifyPartitionCompletion(0, tsm.tasks(activeIndex).partitionId)
+    eventually(timeout(10.seconds), interval(10.milliseconds)) {
+      assert(tsm.successful(activeIndex))
+    }
+    assert(tsm.runningTasksSet.contains(onExecutor1.head.taskId))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
+    taskScheduler.statusUpdate(onExecutor1.head.taskId, TaskState.KILLED, ByteBuffer.allocate(0))
+    assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
+  }
+
   /**
    * A TaskSet marked as a pipelined-group member. FakeTask.createTaskSet always leaves
    * `isPipelined` at its default (false), so build the TaskSet directly here.
@@ -2954,6 +3182,56 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     taskScheduler.taskSetFinished(tsm)
     assert(!taskScheduler.hasPipelinedTaskSets,
       "a finished task set is no longer held by the task scheduler")
+  }
+
+  test("LossReasonPending immediately aborts live pipelined task sets with " +
+      "PipelinedGroupLostException while leaving regular task sets running") {
+    val taskScheduler = setupScheduler(numCores = 2)
+    taskScheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 0, stageAttemptId = 0))
+    taskScheduler.submitTasks(pipelinedTaskSet(1, stageId = 1, stageAttemptId = 0))
+    val regularTsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    val pipelinedTsm = taskScheduler.taskSetManagerForAttempt(1, 0).get
+
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(
+        new WorkerOffer("executor0", "host0", 1),
+        new WorkerOffer("executor1", "host1", 1))).flatten
+    assert(launched.length === 2)
+    val pipelinedExec = launched.find(_.name.contains("stage 1.0")).get.executorId
+
+    taskScheduler.executorLost(pipelinedExec, LossReasonPending)
+    assert(pipelinedTsm.isZombie)
+    assert(failedTaskSet)
+    assert(failedTaskSetException.exists(_.isInstanceOf[PipelinedGroupLostException]))
+    assert(taskScheduler.hasLostExecutorWithLiveTask(Set(1)))
+    taskScheduler.clearPipelinedStageExecutorLoss(1)
+    assert(!taskScheduler.hasLostExecutorWithLiveTask(Set(1)))
+    assert(!regularTsm.isZombie)
+  }
+
+  test("hasLostExecutorWithLiveTask checks live group tasks and ignores finished tasks") {
+    val taskScheduler = setupScheduler(numCores = 2)
+    taskScheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 0, stageAttemptId = 0))
+    val tsm = taskScheduler.taskSetManagerForAttempt(0, 0).get
+    val launched = taskScheduler.resourceOffers(
+      IndexedSeq(
+        new WorkerOffer("executor0", "host0", 1),
+        new WorkerOffer("executor1", "host1", 1))).flatten
+    assert(launched.length === 2)
+    val finishedOnExec0 = launched.find(_.executorId == "executor0").get
+    val valueSer = SparkEnv.get.serializer.newInstance()
+    tsm.handleSuccessfulTask(
+      finishedOnExec0.taskId,
+      new DirectTaskResult[Int](valueSer.serialize(0), Seq.empty, Array.emptyLongArray))
+
+    // executor0's task in stage 0 already finished, so losing executor0 must not mark stage 0 as
+    // having lost an executor with a live task.
+    taskScheduler.executorDecommission("executor0", ExecutorDecommissionInfo("done", None))
+    assert(!taskScheduler.hasLostExecutorWithLiveTask(Set(0)))
+
+    // executor1 still has a running task in stage 0, so losing executor1 marks stage 0 lost.
+    taskScheduler.executorDecommission("executor1", ExecutorDecommissionInfo("live", None))
+    assert(taskScheduler.hasLostExecutorWithLiveTask(Set(0)))
   }
 
   test("error() with no active task sets reports a cluster manager failure") {

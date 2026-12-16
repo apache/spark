@@ -2490,8 +2490,6 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
-  // A DSv2 table keeps the padding projection, and the file tables of a write read like those of
-  // a query, so that a write that reads a cached table hits its cache entry.
   private def withDsv2Table(name: String, schema: String)(f: => Unit): Unit = {
     sql(s"CREATE TABLE testcat.$name ($schema) USING foo")
     try f finally sql(s"DROP TABLE testcat.$name")
