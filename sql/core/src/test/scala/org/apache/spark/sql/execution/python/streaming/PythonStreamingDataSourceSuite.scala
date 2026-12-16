@@ -205,8 +205,11 @@ class PythonStreamingDataSourceSimpleSuite extends PythonDataSourceSuiteBase {
          |    def simpleStreamReader(self, schema):
          |        return FileSimpleStreamReader()
          |""".stripMargin
-    // A new session, so that its files are not visible to the other tests.
+    // A new session, so that its files are not visible to the other tests. The fix needs artifact
+    // isolation and the propagation of the artifact state, so the test pins both.
     val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "true")
+    session.conf.set(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, "true")
     withTempDir { dir =>
       val file = new File(dir, fileName)
       Files.writeString(file.toPath, "session file")
@@ -672,6 +675,7 @@ class PythonStreamingDataSourceSuite extends PythonDataSourceSuiteBase {
          |""".stripMargin
     // A new session, so that its file is not visible to the other tests.
     val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "true")
     session.conf.set(
       SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, propagateArtifactState.toString)
     var rows: Seq[Row] = Nil
@@ -749,9 +753,11 @@ class PythonStreamingDataSourceSuite extends PythonDataSourceSuiteBase {
       }
     }
     JobArtifactSet.withActiveJobArtifactState(JobArtifactState("spark-61959-state", None)) {
-      val (root, cwd) = directoriesOfDriverWorker()
-      assert(root.endsWith(s"${File.separator}spark-61959-state"))
-      assert(cwd.endsWith(s"${File.separator}spark-61959-state"))
+      withSQLConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key -> "true") {
+        val (root, cwd) = directoriesOfDriverWorker()
+        assert(root.endsWith(s"${File.separator}spark-61959-state"))
+        assert(cwd.endsWith(s"${File.separator}spark-61959-state"))
+      }
       // The previous behavior: a fixed directory, whatever the artifact state.
       withSQLConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key -> "false") {
         val (root, cwd) = directoriesOfDriverWorker()
@@ -1580,8 +1586,11 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
          |    def streamWriter(self, schema, overwrite):
          |        return FileStreamWriter(self.options)
          |""".stripMargin
-    // A new session, so that its file is not visible to the other tests.
+    // A new session, so that its file is not visible to the other tests. The fix needs artifact
+    // isolation and the propagation of the artifact state, so the test pins both.
     val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "true")
+    session.conf.set(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, "true")
     var written: Seq[String] = Nil
     withTempDir { dir =>
       val file = new File(dir, fileName)

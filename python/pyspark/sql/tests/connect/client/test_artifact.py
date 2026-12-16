@@ -187,11 +187,18 @@ class ArtifactTestsMixin:
 
     def collect_streaming_query(self, df):
         query_name = f"artifact_streaming_{uuid.uuid4().hex}"
-        q = df.writeStream.format("memory").queryName(query_name).trigger(availableNow=True).start()
-        try:
-            q.awaitTermination()
-        finally:
-            q.stop()
+        # The fix needs the propagation of the artifact state, so the test pins it.
+        with self.sql_conf({"spark.sql.streaming.propagateArtifactState.enabled": "true"}):
+            q = (
+                df.writeStream.format("memory")
+                .queryName(query_name)
+                .trigger(availableNow=True)
+                .start()
+            )
+            try:
+                q.awaitTermination()
+            finally:
+                q.stop()
         return [tuple(r) for r in df.sparkSession.table(query_name).collect()]
 
     def check_add_file_streaming(self, use_arrow):

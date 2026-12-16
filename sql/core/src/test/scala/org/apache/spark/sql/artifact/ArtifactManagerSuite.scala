@@ -912,6 +912,7 @@ class ArtifactManagerSuite extends SharedSparkSession {
 
   test("SPARK-61959: Streaming query plans its batches with the artifact state of its session") {
     val session = spark.newSession()
+    session.conf.set(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, "true")
     val (query, states) = artifactStatesWhilePlanningStream(session)
     // The batches run in a clone of the session, which has its own copy of the artifacts.
     val streamState = query.sparkSessionForStream.artifactManager.state
