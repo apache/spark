@@ -376,8 +376,9 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  *
  * It raises two errors, both with the GAP FILL clause as their query context. It raises
  * GAP_FILL_TOO_MANY_ROWS when one input row would add more than [[GapFillBins.MAX_ADDED_ROWS]]
- * rows, before any added row is made. It raises DATETIME_OVERFLOW when a bin start does not fit
- * in a long or a bin start that it outputs is not between the years 1 and 9999.
+ * rows, before any added row is made. It raises DATETIME_OVERFLOW when the bin of a time does not
+ * fit in a long, or when a bin start that it outputs is outside the years 1 to 9999. A next bin
+ * start too large for a long only ends the added rows, with no error.
  */
 case class GapFillRows(
     neighbors: Expression,
@@ -593,7 +594,6 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private val added = new GenericInternalRow(generator.elementSchema.length)
 
   private var neighborsRow: InternalRow = _
-  private var time = 0L
   // The stage of the rows of the current input row, one of the stages of the companion object.
   private var stage = LEADING_ROWS
   private var timeIsNull = false
@@ -621,7 +621,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
    * Starts the rows of an input row whose values are already in [[row]]. `inputNeighbors` is read
    * only when the time is not NULL.
    */
-  def start(timeIsNull: Boolean, inputTime: Long, inputNeighbors: InternalRow): this.type = {
+  def start(timeIsNull: Boolean, time: Long, inputNeighbors: InternalRow): this.type = {
     this.timeIsNull = timeIsNull
     bins.setEmpty()
     stage = INPUT_ROW_NEXT
@@ -629,13 +629,12 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       row.setNullAt(TIME_FIELD)
       if (generator.outputBinStart) row.setNullAt(binStartIndex)
     } else {
-      time = inputTime
       row.update(TIME_FIELD, timeValue(time))
       // The bin of every time is computed, so a time whose bin does not fit in a long raises as
       // TIME_BUCKET does, also when no bin start is output.
-      val binStart = bins.binOf(time)._2
+      val timeBin = bins.binOf(time)
       if (generator.outputBinStart) {
-        row.update(binStartIndex, timeValue(bins.checkBinStartYear(binStart)))
+        row.update(binStartIndex, timeValue(bins.checkBinStartYear(timeBin._2)))
       }
       neighborsRow = inputNeighbors
       // The added rows are checked before any of them is written, so a row that would add too
@@ -646,7 +645,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         neighborsRow.getLong(NEXT_TIME_FIELD)
       }
       val first = neighborsRow.getBoolean(FIRST_FIELD)
-      bins.checkAddedRows(time, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
+      bins.checkAddedRows(time, timeBin, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
       if (first) {
         bins.setRun(GapFillBins.LEADING_RUN)
         if (bins.hasNext) setAddedValues(afterInput = false)

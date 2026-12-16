@@ -116,17 +116,30 @@ class GapFillBins(
   /**
    * Checks the rows that GAP FILL adds next to a row at `time` before any of them is written: the
    * rows before it when `first` is true, as `setLeading` finds, and the rows after it, as
-   * `setAfter` finds. The first and the last bin start of each run must be between the years 1
+   * `setAfter` finds. `timeBin` is the number and the start of the bin of `time`, as [[binOf]]
+   * returns them. The first and the last bin start of each run must be between the years 1
    * and 9999. Each next bin start of a run is larger than the one before, and none comes after
    * the last one, so all of them are in these years and [[next]] does not check them again. Then
    * the bins of both runs, counted by their numbers, can be at most [[MAX_ADDED_ROWS]], or
    * GAP_FILL_TOO_MANY_ROWS is raised. [[setRun]] then sets the rows of a run.
    */
-  def checkAddedRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Unit = {
+  def checkAddedRows(
+      time: Long,
+      timeBin: (Long, Long),
+      first: Boolean,
+      next: Long,
+      isLast: Boolean): Unit = {
     val (leadingFrom, leadingTo) = if (first) leadingRun(time) else NO_RUN
-    val leading = findRun(LEADING_RUN, leadingFrom, leadingTo)
+    set(leadingFrom, leadingTo)
+    val leading = keepRun(LEADING_RUN)
     val (afterFrom, afterTo) = afterRun(time, next, isLast)
-    val after = findRun(AFTER_RUN, afterFrom, afterTo)
+    // Unless RANGE BETWEEN starts them later, the rows after the row start right after `time`.
+    if (afterFrom == time + 1) {
+      setAfterBin(timeBin, afterFrom, afterTo)
+    } else {
+      set(afterFrom, afterTo)
+    }
+    val after = keepRun(AFTER_RUN)
     setEmpty()
     if (leading + after > MAX_ADDED_ROWS) {
       throw QueryExecutionErrors.gapFillTooManyRowsError(leading + after, context)
@@ -145,7 +158,8 @@ class GapFillBins(
 
   /**
    * Returns whether GAP FILL adds a row next to a row at `time`, as `setLeading` and `setAfter`
-   * find. It does not raise an error. When a bin start overflows, it says that rows are added.
+   * find. It does not raise an error. When the bin of a time that it searches does not fit in a
+   * long, it says that rows are added.
    */
   def addsRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Boolean = {
     try {
@@ -195,11 +209,10 @@ class GapFillBins(
     }
   }
 
-  // Finds the rows in [from, to) as `set` does and keeps them as run `run`. It checks the first
-  // bin start and the start of the bin that holds `to - 1`, which is the last bin start before
-  // `to`, and returns the number of bins.
-  private def findRun(run: Int, from: Long, to: Long): Long = {
-    set(from, to)
+  // Keeps the bin starts that `set` or `setAfterBin` set last as run `run`. It checks the first
+  // bin start and the start of the bin that holds `until - 1`, which is the last bin start before
+  // `until`, and returns the number of bins.
+  private def keepRun(run: Int): Long = {
     runIndex(run) = index
     runStart(run) = start
     runUntil(run) = until
@@ -207,7 +220,7 @@ class GapFillBins(
       0L
     } else {
       checkBinStartYear(start)
-      val (lastIndex, lastStart) = binOf(to - 1)
+      val (lastIndex, lastStart) = binOf(until - 1)
       checkBinStartYear(lastStart)
       lastIndex - index + 1
     }
@@ -239,6 +252,22 @@ class GapFillBins(
       if (start < from) {
         nextBinStart()
       }
+    }
+  }
+
+  // Sets the bin starts in [from, to) as `set` does, where `from` is right after a time whose bin
+  // is `timeBin`. That bin holds the time, so the bin start after it is the first one at or after
+  // `from`, and the grid is not searched again. When that bin start does not fit in a long,
+  // `set` searches the grid, so the bin starts and the errors stay the ones of `set`.
+  private def setAfterBin(timeBin: (Long, Long), from: Long, to: Long): Unit = {
+    if (from >= to) {
+      setEmpty()
+    } else {
+      index = timeBin._1
+      start = timeBin._2
+      until = to
+      nextBinStart()
+      if (start == Long.MaxValue) set(from, to)
     }
   }
 

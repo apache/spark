@@ -472,13 +472,15 @@ case class GenerateExec(
    * LIMIT has all its rows. It reads the next input row only after the last row of the current
    * one, so the current input row stays valid while its rows are made.
    *
-   * The generator reads the input columns as variables, read from a local variable holding the
-   * input row, as it reads the variables of a child in its stage. Its code then stays in the loop
-   * and is not split into a method, which could not return the iterator that it makes. As
-   * `consume` does for the columns that its parent reads, the loop reads each column that the
-   * generator reads once, before the code of the generator, so a column that the generator reads
-   * twice is declared once. The required child columns are read for every output row, after the
-   * loop may have returned, so they read the field.
+   * The work for each input row is one method of the generated class, which takes the input row
+   * and sets the iterator field, so a wide input does not push the loop past the 8000 bytes
+   * HotSpot JIT-compiles. In it, the generator reads the input columns as variables, read from the
+   * input row, as it reads the variables of a child in its stage. Code that reads variables is not
+   * split into other methods, so the whole generator stays in this method, where the variables
+   * are declared. As `consume` does for the columns that its parent reads, the method reads each
+   * column that the generator reads once, before the code of the generator, so a column that the
+   * generator reads twice is declared once. The required child columns are read for every output
+   * row, after the loop may have returned, so they read the field.
    */
   private def codeGenManyRows(ctx: CodegenContext, manyRows: Expression): String = {
     val input = ctx.addMutableState(
@@ -509,15 +511,21 @@ case class GenerateExec(
     val values = schema.fields.toImmutableArraySeq.zipWithIndex.map { case (field, i) =>
       codeGenAccessor(ctx, current, s"st_col${i}", s"$i", field.dataType, field.nullable, Nil)
     }
+    val loadName = ctx.freshName("generateLoad")
+    val load = ctx.addNewFunction(loadName,
+      s"""
+         |private void $loadName(InternalRow $loadRow) {
+         |  $readInputColumns
+         |  ${data.code}
+         |  $rows = ${data.value}.toIterator();
+         |}
+       """.stripMargin)
     val numOutput = metricTerm(ctx, "numOutputRows")
     s"""
        |while ($limitNotReachedCond (($rows != null && $rows.hasNext()) || $input.hasNext())) {
        |  if ($rows == null || !$rows.hasNext()) {
        |    $row = (InternalRow) $input.next();
-       |    InternalRow $loadRow = $row;
-       |    $readInputColumns
-       |    ${data.code}
-       |    $rows = ${data.value}.toIterator();
+       |    $load($row);
        |    continue;
        |  }
        |  $numOutput.add(1);

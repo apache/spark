@@ -1016,7 +1016,9 @@ final class GapFillNeighborsWindowFunctionFrame(
     val first = previousTimeIsNull
     result.setBoolean(GapFillNeighbors.FIRST_FIELD, first)
     previousTimeIsNull = inputs.isNullAt(GapFillRows.TIME_FIELD)
-    val adds = !inputs.isNullAt(GapFillRows.TIME_FIELD) && {
+    // Only the value fields below read `adds`, so a frame without value columns, as when every
+    // fill is NULL or CONSTANT, does not search the grid. It has no last value to keep either.
+    val adds = numColumns > 0 && !inputs.isNullAt(GapFillRows.TIME_FIELD) && {
       var column = 0
       while (column < numColumns) {
         val field = GapFillRows.valueField(column)

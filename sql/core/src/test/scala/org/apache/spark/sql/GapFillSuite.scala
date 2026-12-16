@@ -23,10 +23,11 @@ import java.time.{Duration, LocalDateTime}
 
 import scala.concurrent.duration._
 
-import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkUnsupportedOperationException, TaskContext, TaskKilledException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, Expression, GapFillNeighbors, GapFillRows, Literal, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, Expression, GapFillNeighbors, GapFillRows, GenericInternalRow, Literal, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodeGenerator
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, GapFillMethod, Generate, LogicalPlan, Project, UnresolvedGapFill, Window}
 import org.apache.spark.sql.catalyst.trees.TreePattern.GAP_FILL_ROWS
@@ -1272,6 +1273,60 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("the first row added after a row can be one microsecond after it") {
+    // The first row of each query is one microsecond before a bin start, which is then the first
+    // row added after it: the start of a day of 23 hours, a start that two bin numbers share in a
+    // skipped day (Pacific/Apia skipped 2011-12-30), and the start of a 15 minute bin.
+    def query(first: String, second: String, binWidth: String): String =
+      s"SELECT CAST(ts AS STRING), is_generated FROM VALUES (TIMESTAMP '$first'), " +
+        s"(TIMESTAMP '$second') AS t(ts) GAP FILL (ORDER BY ts BIN WIDTH $binWidth IS_GENERATED)"
+    val cases = Seq(
+      ("America/Los_Angeles",
+        query("2026-03-07 23:59:59.999999", "2026-03-10 00:00:00", "INTERVAL 1 DAY"),
+        Seq(
+          Row("2026-03-07 00:00:00", true),
+          Row("2026-03-07 23:59:59.999999", false),
+          Row("2026-03-08 00:00:00", true),
+          Row("2026-03-09 00:00:00", true),
+          Row("2026-03-10 00:00:00", false))),
+      ("Pacific/Apia",
+        query("2011-12-29 23:59:59.999999", "2012-01-01 00:00:00", "INTERVAL 1 DAY"),
+        Seq(
+          Row("2011-12-29 00:00:00", true),
+          Row("2011-12-29 23:59:59.999999", false),
+          Row("2011-12-31 00:00:00", true),
+          Row("2012-01-01 00:00:00", false))),
+      ("UTC",
+        query("2026-01-01 00:14:59.999999", "2026-01-01 00:45:00", "INTERVAL 15 MINUTES"),
+        Seq(
+          Row("2026-01-01 00:00:00", true),
+          Row("2026-01-01 00:14:59.999999", false),
+          Row("2026-01-01 00:15:00", true),
+          Row("2026-01-01 00:30:00", true),
+          Row("2026-01-01 00:45:00", false))))
+    // With ALIGN TO 2 microseconds before 1970-01-01 and 1 microsecond bins, the bin number of the
+    // row is the largest long. The bin start one microsecond after it fits in a long, but its bin
+    // number does not, so the row added there fails.
+    val lastBin = "SELECT * FROM VALUES (timestamp_micros(9223372036854775805)) AS t(ts) " +
+      "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND ALIGN TO timestamp_micros(-2) " +
+      "RANGE BETWEEN timestamp_micros(9223372036854775805) " +
+      "AND timestamp_micros(9223372036854775807))"
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          cases.foreach { case (zone, rowsQuery, expected) =>
+            withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+              checkAnswer(sql(rowsQuery), expected)
+            }
+          }
+          withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+            checkOverflow(lastBin)
+          }
+        }
+      }
+    }
+  }
+
   test("MAX GAP compares the elapsed time across a daylight saving change") {
     // From midnight of 2026-10-31 to midnight of 2026-11-02 is 49 hours in the session time zone.
     withSQLConf(
@@ -1572,6 +1627,39 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       } finally {
         sparkContext.removeSparkListener(listener)
       }
+    }
+  }
+
+  test("GAP FILL counts the added rows of every input row toward the next task kill check") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      val generator = generateOf(sql("SELECT * FROM VALUES (TIMESTAMP_NTZ '1970-01-01 00:00:00') " +
+        "AS t(ts) GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND)")
+        .queryExecution.optimizedPlan).generator.asInstanceOf[GapFillRows]
+      // One iterator makes the rows of input rows 1000 microseconds apart, so each input row adds
+      // 999 rows, fewer than the 1024 added rows between two checks.
+      val times = Seq(0L, 1000L, 2000L)
+      val rows = generator.newIterator()
+      val context = TaskContext.empty()
+      context.markInterrupted("killed by the test")
+      var addedRows = 0
+      TaskContext.withTaskContext(context) {
+        intercept[TaskKilledException] {
+          times.indices.foreach { i =>
+            val neighbors = new GenericInternalRow(2)
+            if (i + 1 < times.length) {
+              neighbors.update(GapFillNeighbors.NEXT_TIME_FIELD, times(i + 1))
+            } else {
+              neighbors.setNullAt(GapFillNeighbors.NEXT_TIME_FIELD)
+            }
+            neighbors.setBoolean(GapFillNeighbors.FIRST_FIELD, i == 0)
+            rows.start(false, times(i), neighbors).foreach { row =>
+              if (row ne rows.row) addedRows += 1
+            }
+          }
+        }
+      }
+      // The check comes at the 1024th added row, the 25th row added after the second input row.
+      assert(addedRows == 1023)
     }
   }
 
@@ -1884,19 +1972,22 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  /** Whether the GAP FILL generator of `df` runs inside a whole-stage code generation stage. */
-  private def generatorInCodegenStage(df: DataFrame): Boolean = {
+  /** The whole-stage code generation stage that runs the GAP FILL generator of `df`, if any. */
+  private def gapFillCodegenStage(df: DataFrame): Option[WholeStageCodegenExec] = {
     def stageNodes(plan: SparkPlan): Seq[SparkPlan] = plan match {
       case _: InputAdapter => Nil
       case _ => plan +: plan.children.flatMap(stageNodes)
     }
-    df.queryExecution.executedPlan.collect {
-      case stage: WholeStageCodegenExec => stageNodes(stage.child)
-    }.flatten.exists {
-      case g: GenerateExec => g.generator.isInstanceOf[GapFillRows]
-      case _ => false
+    df.queryExecution.executedPlan.collect { case stage: WholeStageCodegenExec => stage }.find {
+      stage => stageNodes(stage.child).exists {
+        case g: GenerateExec => g.generator.isInstanceOf[GapFillRows]
+        case _ => false
+      }
     }
   }
+
+  /** Whether the GAP FILL generator of `df` runs inside a whole-stage code generation stage. */
+  private def generatorInCodegenStage(df: DataFrame): Boolean = gapFillCodegenStage(df).isDefined
 
   /**
    * The interpreted generator in a plan without generated code, then with generated code for the
@@ -2050,6 +2141,51 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row("p1", ntz("2026-01-01 00:15:00"), null, null),
           Row("p1", ntz("2026-01-01 00:30:00"), null, null),
           Row("p1", ntz("2026-01-01 00:45:00"), 75, 75)))
+      }
+    }
+  }
+
+  test("the generated GAP FILL loop over a wide input is small enough for HotSpot to compile") {
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString,
+        SQLConf.CODEGEN_FALLBACK.key -> "false",
+        // The Window under GAP FILL has more fields than the default limit of 100.
+        SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "200") {
+      withTempView("wide") {
+        // 100 value columns of five types, each NULL in one row of five. Each of the two series
+        // has a row every 30 minutes, so GAP FILL adds a row between each two.
+        val types = Seq("INT", "STRING", "DECIMAL(10, 2)", "DOUBLE", "BIGINT")
+        val values = (0 until 100).map { column =>
+          s"CAST(IF((id + $column) % 5 = 0, NULL, id + $column) AS " +
+            s"${types(column % types.length)}) AS v$column"
+        }
+        spark.range(20)
+          .selectExpr(Seq("CAST(id % 2 AS STRING) AS p",
+            "timestamp_seconds(id DIV 2 * 1800) AS ts") ++ values: _*)
+          .createOrReplaceTempView("wide")
+        val wideGapFill = "SELECT * FROM wide GAP FILL (PARTITION BY p ORDER BY ts " +
+          "BIN WIDTH INTERVAL 15 MINUTES FILL (v0 FFILL, v1 FFILL, v3 CONSTANT 0) IS_GENERATED)"
+        Seq(
+          wideGapFill -> 38,
+          // An aggregate in the same stage.
+          s"SELECT p, count(*), count(v1), sum(v0), max(v99) FROM ($wideGapFill) GROUP BY p" -> 2
+        ).foreach { case (query, numRows) =>
+          val df = sql(query)
+          val stage = gapFillCodegenStage(df)
+          assert(stage.isDefined, df.queryExecution.executedPlan)
+          // Every method of the stage, also the loop, is at most the 8000 bytes that HotSpot
+          // compiles.
+          val maxMethodSize = CodeGenerator.compile(stage.get.doCodeGen()._2)._2.maxMethodCodeSize
+          assert(maxMethodSize <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT, maxMethodSize)
+          val expected = withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          assert(expected.length == numRows, query)
+          checkAnswer(df, expected)
+        }
       }
     }
   }
