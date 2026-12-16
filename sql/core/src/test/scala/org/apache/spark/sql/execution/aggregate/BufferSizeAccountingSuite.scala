@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AccountedSize, BufferElementSizer, BufferSizeAccountedAggregate, BufferValueSharing, CollectList, CollectSet, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, UuidUtils}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{BinaryView, CalendarInterval, TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.util.{SizeEstimator, Utils}
@@ -596,6 +596,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       Decimal(BigDecimal(unscaled, d.scale), d.precision, d.scale)
     case _: StringType => UTF8String.fromString(f"$i%06d-$pad")
     case BinaryType => f"$i%06d-$pad".getBytes
+    case UuidType => UuidUtils.toBytes(new java.util.UUID(0L, i.toLong))
     case CalendarIntervalType => new CalendarInterval(i, i, 1000L * i)
     case _: TimestampNTZNanosType | _: TimestampLTZNanosType =>
       TimestampNanosVal.fromParts(1000000L * (i + 1), (i % 1000).toShort)
@@ -748,8 +749,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "CharType" -> Sized(Seq(CharType(80)), stringFloor),
       "VarcharType" -> Sized(Seq(VarcharType(80)), stringFloor),
       "BinaryType" -> Sized(Seq(BinaryType), stringFloor),
-      // UUID is schema-only until Spark can pass UUID values to aggregates.
-      "UuidType" -> NotAnInput,
+      "UuidType" -> Sized(Seq(UuidType), stringFloor),
       "VariantType" -> Sized(Seq(VariantType), stringFloor),
       "GeometryType" -> Sized(Seq(GeometryType(4326)), stringFloor),
       "GeographyType" -> Sized(Seq(GeographyType(4326)), stringFloor),
