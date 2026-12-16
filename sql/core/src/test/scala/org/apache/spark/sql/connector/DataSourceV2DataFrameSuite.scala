@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, Filter, LogicalPlan, ReplaceTableAsSelect}
-import org.apache.spark.sql.catalyst.util.V2ExpressionBuilder
+import org.apache.spark.sql.catalyst.util.{GenericArrayData, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CachingInMemoryTableCatalog, CatalogV2Util, Column, ColumnDefaultValue, DefaultValue, GenerationExpression, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MixedColumnIdTableCatalog, NullColumnIdInMemoryTableCatalog, NullTableIdAndNullColumnIdInMemoryTableCatalog, NullTableIdInMemoryTableCatalog, SupportsV1OverwriteWithSaveAsTable, TableCatalog, TableInfo, TypeChangeResetsColIdTableCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.TableChange.{AddColumn, UpdateColumnDefaultValue}
@@ -1983,7 +1983,32 @@ class DataSourceV2DataFrameSuite
     }
   }
 
-  test("refresh recreates a captured nested schema without nested pruning or filter pushdown") {
+  test("refresh checks only the captured CHAR/VARCHAR fields of an array element") {
+    val t = "testcat.ns1.ns2.tbl"
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, n ARRAY<STRUCT<c: CHAR(3)>>) USING foo")
+        val captured = spark.table(t)
+        assert(captured.queryExecution.analyzed.resolved)
+
+        sql(s"ALTER TABLE $t ADD COLUMN n.element.bad VARCHAR(1)")
+        // Bypass write-side normalization so the fresh read has to reject this row.
+        val element = InternalRow(UTF8String.fromString("x"), UTF8String.fromString("long"))
+        val row = InternalRow(1, new GenericArrayData(Seq(element)))
+        externalAppend(catalog("testcat"), testIdent, row)
+
+        checkAnswer(captured, Row(1, Seq(Row("x  "))))
+        checkError(
+          exception = intercept[SparkRuntimeException] { spark.table(t).collect() },
+          condition = "EXCEED_LIMIT_LENGTH",
+          parameters = Map("limit" -> "1"))
+      }
+    }
+  }
+
+  test("refresh recreates a captured nested schema with nested pruning but no filter pushdown") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
       sql(s"CREATE TABLE $t (id INT, person STRUCT<name: STRING, city: STRING>) USING foo")
@@ -2024,12 +2049,13 @@ class DataSourceV2DataFrameSuite
       assert(personFieldsRead(fresh) == Seq("name"))
       assert(filtersReachingSource(fresh).nonEmpty)
 
-      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))`, which
-      // the extraction, schema-pruning and pushdown rules cannot see through, so the captured plan
-      // reads the whole current struct and its predicate never reaches the source. Results stay
-      // correct, only wider than necessary. Tighten both assertions to match `fresh` once the
-      // projection uses an optimizer-friendly null-preserving form.
-      assert(personFieldsRead(captured) == Seq("age", "name", "city"))
+      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))` over
+      // `KnownNotNull(person)` field accesses. The field extraction folds through it to the plain
+      // `person.name`, so the captured plan prunes like `fresh`, but its predicate stays
+      // `if (isnull(person)) false else ...`, which pushdown cannot translate. Results stay
+      // correct. Tighten the second assertion to match `fresh` once the projection uses a
+      // null-preserving form that pushdown can see through.
+      assert(personFieldsRead(captured) == Seq("name"))
       assert(filtersReachingSource(captured).isEmpty)
     }
   }
