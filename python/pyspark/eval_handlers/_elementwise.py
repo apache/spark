@@ -274,7 +274,7 @@ def _pickled_result_coercer(data_type: DataType) -> Callable[[Any], Any]:
         def coerce_decimal(value: Any) -> Any:
             if not isinstance(value, decimal.Decimal):
                 return None
-            # `Decimal.apply` rounds half up, whereas the Arrow conversion rounds half even.
+            # `Decimal.apply` rounds half up.
             return value.quantize(quantum, rounding=decimal.ROUND_HALF_UP, context=context)
 
         return coerce_decimal

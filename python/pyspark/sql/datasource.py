@@ -1622,7 +1622,7 @@ class DataSourceLookupReader(ABC):
         Every returned row must carry the stored values of the columns that the selected
         predicates read. A value may be NULL only where both the table and the read schema
         allow one. In the `(ordinal, row)` form, the Python worker rounds a DECIMAL to the scale
-        of its column, half to even, and it must then fit the column's precision. The results may
+        of its column, half up, and it must then fit the column's precision. The results may
         omit a row that fails a pushed filter. Do not keep `parameters` after the generator ends.
 
         Spark fails the task when this method raises an exception, and when its result breaks
