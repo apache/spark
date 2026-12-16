@@ -121,7 +121,7 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
                     cteMap(r.cteId)._2 >= precedence => r
               }.nonEmpty
             case _ => false
-          } .isEmpty), attrMapping).filter(_.references.forall(cteDef.outputSet.contains))
+          }.isEmpty), attrMapping).filter(_.references.forall(cteDef.outputSet.contains))
           if (filteredPredicates.isEmpty) {
             Seq(Literal.TrueLiteral)
           } else {
