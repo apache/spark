@@ -111,6 +111,70 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     checkAnswer(df.select(try_variant_get(v, "$.a", "binary")), rows(null, null))
   }
 
+  test("variant colon paths with escapes") {
+    val df = Seq("""{"a'b":1,"a\"b":2,"a\\b":3,"items":[{"a'b":4}]}""")
+      .toDF("json").select(parse_json($"json").as("v"))
+    withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> "false") {
+      checkAnswer(
+        df.selectExpr("""v:['a\'b']::int""", """v:["a\"b"]::int""",
+          """v:items[0]['a\'b']::int"""),
+        Row(1, 2, 4))
+      // Colon paths decode escapes independently of SQL string literal settings.
+      Seq(false, true).foreach { escapedStringLiterals =>
+        withSQLConf(SQLConf.ESCAPED_STRING_LITERALS.key -> escapedStringLiterals.toString) {
+          checkAnswer(df.selectExpr("""v:['a\\b']::int"""), Row(3))
+        }
+      }
+    }
+  }
+
+  test("variant colon path names with a bracket key '*'") {
+    withTempView("star_v") {
+      Seq("""{"a":{"*":[1]}}""").toDF("json").select(parse_json($"json").as("v"))
+        .createOrReplaceTempView("star_v")
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> "false") {
+        assert(sql("SELECT v:a['*'], v:a['*'][0], v:['*'] FROM star_v").columns.toSeq ==
+          Seq("*", "*", "*"))
+        checkAnswer(sql("SELECT to_json(`*`) FROM (SELECT v:a['*'] FROM star_v)"), Row("[1]"))
+      }
+      // The legacy mode restores the names of the JSON path parser, which read `['*']` as a
+      // wildcard.
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> "true") {
+        assert(sql("SELECT v:a['*'], v:a['*'][0] FROM star_v").columns.toSeq == Seq("a", "a"))
+        checkAnswer(sql("SELECT to_json(a) FROM (SELECT v:a['*'] FROM star_v)"), Row("[1]"))
+        checkAnswer(sql("SELECT a::int FROM (SELECT v:a['*'][0] FROM star_v)"), Row(1))
+      }
+    }
+  }
+
+  test("variant colon paths retain the parse-time legacy mode") {
+    for (legacy <- Seq(false, true); singlePass <- Seq(false, true)) {
+      val plan = withSQLConf(
+          SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+        spark.sessionState.sqlParser.parsePlan(
+          """SELECT v:['a\nb'], v:["a\nb"]
+            |FROM (SELECT parse_json(r'{"a\nb":1,"a\\nb":2}') AS v)
+            |""".stripMargin)
+      }
+      // Reuse the parsed plan with both the original setting and the opposite setting.
+      Seq(false, true).foreach { analysisLegacy =>
+        withSQLConf(
+          SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> analysisLegacy.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+          val result = classic.Dataset.ofRows(spark, plan)
+          val name = if (legacy) """a\nb""" else "a\nb"
+          assert(result.columns.toSeq == Seq(name, name))
+          val expected = VariantExpressionEvalUtils.parseJson(
+            UTF8String.fromString(if (legacy) "2" else "1"))
+          // The single-pass analyzer does not support the RDD deserializer.
+          QueryTest.checkAnswer(result, Seq(Row(expected, expected)), checkToRDD = false)
+        }
+      }
+    }
+  }
+
   test("non-literal variant_get") {
     def rows(results: Any*): Seq[Row] = results.map(Row(_))
 
@@ -1903,6 +1967,141 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         // genuine 0 of row 4.
         checkAnswer(sql(notNullUserIdQuery),
           Seq(Row(1, 42L, false), Row(2, 0L, false), Row(3, 0L, false), Row(4, 0L, false)))
+      }
+    }
+  }
+
+  private def charVarcharJsonInput: DataFrame =
+    // `repartition` keeps the cast out of constant folding and local relation conversion.
+    Seq((1, """{"a":1}"""), (2, "[1,2]"), (3, "\"XY\"")).toDF("id", "j").repartition(1)
+
+  // Read back as STRING so collecting does not apply the row deserializer's own length check.
+  private def charVarcharJsonCast(df: DataFrame, expr: String): Seq[Row] =
+    df.selectExpr("id", s"cast($expr as string)", s"length($expr)").collect()
+      .sortBy(_.getInt(0)).map(r => Row(r.get(1), r.get(2))).toSeq
+
+  private def withLengths(values: String*): Seq[Row] =
+    values.map(v => Row(v, if (v == null) null else v.length))
+
+  test("SPARK-62965: cast variant object or array to CHAR / VARCHAR checks JSON text length") {
+    Seq(
+      (SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false"),
+      (SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true")
+    ).foreach { case (stdConf, preserveConf) =>
+      withSQLConf(stdConf, preserveConf) {
+        Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { codegenMode =>
+          withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode) {
+            val df = charVarcharJsonInput.selectExpr("id", "parse_json(j) as v")
+            assert(charVarcharJsonCast(df, "try_cast(v as varchar(3))") ==
+              withLengths(null, null, "XY"))
+            assert(charVarcharJsonCast(df, "try_cast(v as varchar(3) collate utf8_lcase)") ==
+              withLengths(null, null, "XY"))
+            Seq("cast(v as varchar(3))", "cast(v as char(3))").foreach { expr =>
+              val e = intercept[SparkRuntimeException] {
+                df.where("id = 1").selectExpr(expr).collect()
+              }
+              assert(e.getCondition == "INVALID_VARIANT_CAST", e.getMessage)
+              assert(e.getMessage.contains("{\"a\":1}"), e.getMessage)
+            }
+            assert(charVarcharJsonCast(df, "cast(v as varchar(7))") ==
+              withLengths("{\"a\":1}", "[1,2]", "XY"))
+            assert(charVarcharJsonCast(df, "cast(v as char(8))") ==
+              withLengths("{\"a\":1} ", "[1,2]   ", "XY      "))
+            assert(charVarcharJsonCast(df, "cast(v as char(8) collate utf8_lcase)") ==
+              withLengths("{\"a\":1} ", "[1,2]   ", "XY      "))
+            assert(charVarcharJsonCast(df,
+              "cast(named_struct('c', v) as struct<c: char(8)>).c") ==
+              withLengths("{\"a\":1} ", "[1,2]   ", "XY      "))
+            assert(charVarcharJsonCast(df, "cast(v as string)") ==
+              withLengths("{\"a\":1}", "[1,2]", "XY"))
+          }
+        }
+        // Constant-folded path (without repartition).
+        checkAnswer(
+          sql("SELECT try_cast(parse_json('{\"a\":1}') AS VARCHAR(3)), " +
+            "length(cast(parse_json('[1,2]') AS CHAR(8)))"),
+          Row(null, 8))
+        // Map keys with CHAR/VARCHAR are rejected at analysis time by `VariantGet.checkDataType`.
+        val e = intercept[AnalysisException] {
+          sql("SELECT cast(parse_json('{\"abcd\":1}') AS MAP<VARCHAR(2), INT>)").collect()
+        }
+        assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e.getMessage)
+      }
+    }
+  }
+
+  test("SPARK-62965: cast shredded variant object or array to CHAR / VARCHAR checks length") {
+    Seq("a int", "array<int>").foreach { shreddingSchema =>
+      withTempPath { path =>
+        withSQLConf(
+            SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+            SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> "true",
+            SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key -> shreddingSchema) {
+          charVarcharJsonInput.selectExpr("id", "parse_json(j) as v")
+            .write.parquet(path.getAbsolutePath)
+        }
+        for (pushDown <- Seq(true, false)) {
+          withSQLConf(
+              SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+              SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> "true",
+              SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushDown.toString) {
+            val df = spark.read.parquet(path.getAbsolutePath)
+            assert(charVarcharJsonCast(df, "try_cast(v as varchar(3))") ==
+              withLengths(null, null, "XY"))
+            assert(charVarcharJsonCast(df, "cast(v as char(8))") ==
+              withLengths("{\"a\":1} ", "[1,2]   ", "XY      "))
+            assert(charVarcharJsonCast(df, "cast(v as string)") ==
+              withLengths("{\"a\":1}", "[1,2]", "XY"))
+            withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true") {
+              assert(charVarcharJsonCast(df,
+                "case when id = 3 then cast(v as varchar(3)) end") ==
+                withLengths(null, null, "XY"))
+              val failId = if (shreddingSchema == "a int") 1 else 2
+              val e = intercept[SparkRuntimeException] {
+                df.where(s"id = $failId").selectExpr("cast(v as varchar(3))").collect()
+              }
+              assert(e.getCondition == "INVALID_VARIANT_CAST", e.getMessage)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62965: cast shredded variant decimal to CHAR / VARCHAR checks text length") {
+    withTempPath { path =>
+      withSQLConf(
+          SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+          SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> "true",
+          SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key -> "decimal(10, 2)") {
+        Seq((1, "12.34"), (2, "1.2"), (3, "10.00"))
+          .toDF("id", "j").selectExpr("id", "parse_json(j) as v")
+          .write.parquet(path.getAbsolutePath)
+      }
+      for (pushDown <- Seq(true, false)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+            SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> "true",
+            SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushDown.toString) {
+          val df = spark.read.parquet(path.getAbsolutePath)
+          assert(charVarcharJsonCast(df, "try_cast(v as varchar(3))") ==
+            withLengths(null, "1.2", "10"))
+          assert(charVarcharJsonCast(df, "cast(v as char(8))") ==
+            withLengths("12.34   ", "1.2     ", "10      "))
+          assert(charVarcharJsonCast(df, "cast(v as string)") ==
+            withLengths("12.34", "1.2", "10"))
+          withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true") {
+            assert(charVarcharJsonCast(df,
+              "case when id > 1 then cast(v as varchar(3)) end") ==
+              withLengths(null, "1.2", "10"))
+            val e = intercept[SparkRuntimeException] {
+              df.where("id = 1").selectExpr("cast(v as varchar(3))").collect()
+            }
+            assert(e.getCondition == "INVALID_VARIANT_CAST", e.getMessage)
+          }
+        }
       }
     }
   }

@@ -296,6 +296,14 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       case p: BatchEvalPython => p
       case p: ArrowEvalPython => p
 
+      // A DELETE that is not rewritten as a row-level operation does not read its table: the
+      // planner expects the table as its child, and translates the condition into filters for the
+      // data source or rejects the DELETE. A Python UDF left in the condition cannot be translated.
+      case d: DeleteFromTable => d
+      // A row-level write never evaluates its condition. The planner plans only its query, which
+      // evaluates the condition itself.
+      case w: RowLevelWrite => w
+
       case plan: LogicalPlan => extract(plan)
     }
   }
