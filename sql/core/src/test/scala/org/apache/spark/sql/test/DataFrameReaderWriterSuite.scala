@@ -727,8 +727,8 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
       exception = intercept[AnalysisException] {
         spark.read.format(classOf[WriteOnlyDataSourceForTest].getName).load()
       },
-      condition = "DATA_SOURCE_NOT_READABLE",
-      parameters = Map("provider" -> s"'${classOf[WriteOnlyDataSourceForTest].getName}'"),
+      condition = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+      parameters = Map("description" -> classOf[WriteOnlyDataSourceForTest].getName),
       sqlState = "0A000")
   }
 

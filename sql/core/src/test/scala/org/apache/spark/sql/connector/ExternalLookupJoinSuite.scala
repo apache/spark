@@ -1842,8 +1842,8 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           exception = intercept[AnalysisException] {
             spark.read.format(lookupOnlyFormat).load()
           },
-          condition = "DATA_SOURCE_NOT_READABLE",
-          parameters = Map("provider" -> s"'$lookupOnlyFormat'"),
+          condition = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+          parameters = Map("description" -> lookupOnlyFormat),
           sqlState = "0A000")
       }
     }

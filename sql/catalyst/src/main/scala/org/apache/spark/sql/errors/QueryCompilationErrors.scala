@@ -2206,8 +2206,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def invalidDataSourceError(className: String): Throwable = {
     new AnalysisException(
-      errorClass = "DATA_SOURCE_NOT_READABLE",
-      messageParameters = Map("provider" -> toSQLValue(className)))
+      errorClass = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+      messageParameters = Map("description" -> className))
   }
 
   def orcNotUsedWithHiveEnabledError(): Throwable = {
