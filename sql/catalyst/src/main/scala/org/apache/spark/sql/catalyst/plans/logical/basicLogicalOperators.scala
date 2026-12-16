@@ -2515,6 +2515,7 @@ case class Distinct(child: LogicalPlan) extends UnaryNode {
     val base = child.output
     if (isStateful) WidenStatefulOpNullability.widenOutputForStatefulOp(base) else base
   }
+  override def metadataOutput: Seq[Attribute] = Nil
   final override val nodePatterns: Seq[TreePattern] = Seq(DISTINCT_LIKE)
   override protected def withNewChildInternal(newChild: LogicalPlan): Distinct =
     copy(child = newChild)
