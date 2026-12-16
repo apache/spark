@@ -1392,6 +1392,16 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     catalog.loadTable(Identifier.of(Array(recordingNamespace), name))
   }
 
+  /**
+   * Makes the recording catalog and namespace the current ones, to reach their tables through
+   * one-part names: the Hive test session cannot resolve a three-part name in `spark.table`.
+   * [[withRecordingCatalog]] restores the current catalog afterwards.
+   */
+  private def useRecordingNamespace(): Unit = {
+    spark.catalog.setCurrentCatalog(recordingCatalogName)
+    spark.catalog.setCurrentDatabase(recordingNamespace)
+  }
+
   test("re-materializing an unchanged table does not issue an alterTable") {
     withRecordingCatalog {
       val schema = new StructType().add("id", IntegerType).add("value", StringType)
@@ -1518,10 +1528,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
         )
       }
       materializeMaterializedView(format = Option("parquet"))
-      // Reach the view through a one-part name: the Hive test session cannot resolve a three-part
-      // name in `spark.table`. `withRecordingCatalog` restores the current catalog afterwards.
-      spark.catalog.setCurrentCatalog(recordingCatalogName)
-      spark.catalog.setCurrentDatabase(recordingNamespace)
+      useRecordingNamespace()
       val tableName = "mv"
       spark.sql(s"INSERT INTO $tableName VALUES (1), (2), (3)")
       assert(spark.table(tableName).count() == 3)
@@ -1534,6 +1541,65 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       // detected before that, so the existing data is untouched and nothing was altered.
       assert(spark.table(tableName).count() == 3)
       assert(recordingCatalog.recordedAlters.isEmpty)
+    }
+  }
+
+  test("SPARK-62028: a conflicting format on one table fails the update before another table " +
+    "of the update is changed") {
+    withRecordingCatalog {
+      // `downstream` reads `upstream`, so it is resolved, and then materialized, after it.
+      def graph(upstreamProperties: Map[String, String], downstreamFormat: String): DataflowGraph =
+        new TestGraphRegistrationContext(spark) {
+          registerMaterializedView(
+            "upstream",
+            query = dfFlowFunc(Seq(1, 2, 3).toDF("id")),
+            properties = upstreamProperties,
+            catalog = Option(recordingCatalogName),
+            database = Option(recordingNamespace)
+          )
+          registerMaterializedView(
+            "downstream",
+            query = readFlowFunc("upstream"),
+            format = Option(downstreamFormat),
+            catalog = Option(recordingCatalogName),
+            database = Option(recordingNamespace)
+          )
+        }.toDataflowGraph
+      materializeGraph(
+        graph(Map.empty, downstreamFormat = "parquet")
+          .resolve(spark.sessionState.conf.caseSensitiveAnalysis),
+        storageRoot = storageRoot
+      )
+      useRecordingNamespace()
+      spark.sql("INSERT INTO upstream VALUES (1), (2), (3)")
+      val upstreamProperties = loadTableFromRecordingCatalog("upstream").properties().asScala.toMap
+
+      // The update would truncate `upstream` and set a property on it before it reaches
+      // `downstream`, whose declared format conflicts.
+      val context = TestPipelineUpdateContext(
+        spark = spark,
+        unresolvedGraph = graph(Map("p.a" -> "1"), downstreamFormat = "json"),
+        storageRoot = storageRoot
+      )
+      val ex = intercept[TableMaterializationException] {
+        context.pipelineExecution.startPipeline()
+      }
+      checkError(
+        exception = ex.cause.asInstanceOf[AnalysisException],
+        condition = "CANNOT_UPDATE_TABLE_FORMAT",
+        parameters = Map(
+          "tableName" ->
+            TableIdentifier("downstream", Some(recordingNamespace), Some(recordingCatalogName))
+              .quotedString,
+          "existingFormat" -> "parquet",
+          "requestedFormat" -> "json"
+        )
+      )
+      assert(recordingCatalog.recordedAlters.isEmpty)
+      checkAnswer(spark.table("upstream"), Seq(1, 2, 3).toDF("id"))
+      assert(
+        loadTableFromRecordingCatalog("upstream").properties().asScala.toMap == upstreamProperties
+      )
     }
   }
 

@@ -116,10 +116,10 @@ object DatasetManager extends Logging {
               try {
                 val isFullRefresh = tablesToMaterialize(table.identifier).isFullRefresh
                 // Load the existing auxiliary table (if any) once here and thread the snapshot into
-                // both materializeTable (which uses it for format and AutoCDC config-drift
-                // validation) and materializeAuxiliaryTable (which uses it to decide
-                // evolve-vs-create). Nothing between them mutates the auxiliary table, so a single
-                // load is safe and avoids a redundant catalog round trip.
+                // both materializeTable (which uses it for AutoCDC config-drift validation) and
+                // materializeAuxiliaryTable (which uses it to decide evolve-vs-create). Nothing
+                // between them mutates the auxiliary table, so a single load is safe and avoids a
+                // redundant catalog round trip.
                 val auxiliaryTableSpecOpt = auxiliaryTableSpecs.get(table.identifier)
                 val existingAuxiliaryTable = auxiliaryTableSpecOpt.flatMap { spec =>
                   val (auxCatalog, auxId) =
@@ -368,6 +368,65 @@ object DatasetManager extends Logging {
   }
 
   /**
+   * Checks the format declared for every table that [[materializeDatasets]] materializes in the
+   * update, and fails with a [[TableMaterializationException]] for the first table whose format
+   * check fails. A table declares its format with `format` or with a `provider` table property,
+   * which must agree if both are given, and the declared format must match the format of the
+   * existing table, as the format of an existing table cannot be changed. The declared format is
+   * resolved with the other reserved properties, by [[resolveReservedProperties]], so a definition
+   * that contradicts itself in any of them fails here with the same error, `comment` before
+   * `format`, as when the table is materialized. The check does not validate `pipelines.*` values,
+   * so on the same table an invalid one is reported after a conflict. The existing auxiliary table
+   * of an AutoCDC target takes its format from the target and is checked with it, unless the target
+   * is fully refreshed, which drops and recreates the auxiliary table.
+   *
+   * The check only reads the catalog. `PipelineExecution.startPipeline` runs it before
+   * `State.reset` rolls the streaming checkpoints of a full refresh and before
+   * [[materializeDatasets]] truncates or alters any table, so an update that it rejects leaves
+   * every table and checkpoint as it was.
+   */
+  def validateDeclaredFormats(
+      resolvedDataflowGraph: DataflowGraph,
+      context: PipelineUpdateContext): Unit = {
+    val (_, refreshTableIdentsSet, fullRefreshTableIdentsSet) =
+      constructFullRefreshSet(resolvedDataflowGraph.tables, context)
+    // Built from the inferred schemas, so only when a table below needs its auxiliary table spec.
+    lazy val auxiliaryTableSpecs = resolvedDataflowGraph.auxiliaryTableSpecs(
+      resolvedDataflowGraph.inferSchemas(context.spark.sessionState.conf.caseSensitiveAnalysis))
+    resolvedDataflowGraph.tables.foreach { table =>
+      val isFullRefresh = fullRefreshTableIdentsSet.contains(table.identifier)
+      if (isFullRefresh || refreshTableIdentsSet.contains(table.identifier)) {
+        // An auxiliary table takes its format from the `format` of its target. Its spec is read
+        // outside the `try`, as an error from schema inference is not a failure of this table.
+        val auxiliaryTableSpecOpt = if (!isFullRefresh && table.format.isDefined) {
+          auxiliaryTableSpecs.get(table.identifier)
+        } else {
+          None
+        }
+        try {
+          val (_, identifier) =
+            PipelinesCatalogUtils.resolveTableCatalog(context.spark, table.identifier)
+          // The values that resolveTableProperties resolves: canonicalizing the properties, as it
+          // does first, leaves the reserved properties as they are.
+          val declaredFormat = resolveReservedProperties(table, identifier, table.properties)
+            .get(TableCatalog.PROP_PROVIDER)
+          validateDeclaredFormat(table.identifier, declaredFormat, context.spark)
+          auxiliaryTableSpecOpt.foreach { auxiliaryTableSpec =>
+            validateDeclaredFormat(
+              auxiliaryTableSpec.identifier,
+              auxiliaryTableSpec.properties.get(TableCatalog.PROP_PROVIDER),
+              context.spark)
+          }
+        } catch {
+          case NonFatal(e) =>
+            throw TableMaterializationException(
+              table.displayName, cause = e.addOrigin(table.origin))
+        }
+      }
+    }
+  }
+
+  /**
    * Materializes a table in the catalog. This method will create or update the table in the
    * catalog based on the given table and context.
    * @param resolvedDataflowGraph The resolved [[DataflowGraph]] used for table metadata.
@@ -376,9 +435,8 @@ object DatasetManager extends Logging {
    * @param isFullRefresh Whether this table should be full refreshed or not.
    * @param auxiliaryTableSpecOpt The spec for the auxiliary table (if this table has one)
    * @param existingAuxiliaryTable The already-loaded auxiliary table for this target (if it has one
-   *                               and it exists), used for format and AutoCDC config-drift
-   *                               validation. Loaded once by the caller and shared with
-   *                               [[materializeAuxiliaryTable]].
+   *                               and it exists), used for AutoCDC config-drift validation. Loaded
+   *                               once by the caller and shared with [[materializeAuxiliaryTable]].
    * @param context The context for the pipeline update.
    * @return The materialized graph [[Table]] (with additional metadata set) paired with the loaded
    *         DSv2 handle of the just created/evolved table.
@@ -428,24 +486,6 @@ object DatasetManager extends Logging {
             "requestedPartitionColumns" -> allTransforms.mkString(", ")
           )
         )
-      }
-    }
-
-    // Error if the declared format doesn't match the existing table's, or the existing auxiliary
-    // table's when it is evolved below. Checked before the table is truncated or altered.
-    existingTableOpt.foreach { existingTable =>
-      validateDeclaredFormat(
-        table.identifier, mergedProperties.get(TableCatalog.PROP_PROVIDER), existingTable)
-    }
-    if (!isFullRefresh) {
-      for {
-        auxiliaryTableSpec <- auxiliaryTableSpecOpt
-        existingAuxTable <- existingAuxiliaryTable
-      } {
-        validateDeclaredFormat(
-          auxiliaryTableSpec.identifier,
-          auxiliaryTableSpec.properties.get(TableCatalog.PROP_PROVIDER),
-          existingAuxTable)
       }
     }
 
@@ -623,7 +663,7 @@ object DatasetManager extends Logging {
           // track-history columns) intentionally runs in [[materializeTable]] BEFORE the target's
           // schema is evolved, not here -- see `validateNoAutoCdcAuxConfigDrift`. Validating here
           // would be too late: the target has already been ALTERed by the time an aux-owned check
-          // could reject the run. The format check runs there too, for the same reason.
+          // could reject the run.
           evolveTable(
             catalog = catalog,
             tableIdentifier = auxiliaryTableIdentifier,
@@ -727,28 +767,32 @@ object DatasetManager extends Logging {
 
   /**
    * Checks that `declaredFormat`, the `provider` this run declares for the table (if any), matches
-   * the `provider` property of `existingTable`, ignoring case as data source names do. Nothing is
-   * checked when either side is absent.
+   * the `provider` property of the table at `tableIdentifier` (if it exists), ignoring case as
+   * data source names do. Nothing is checked when either side is absent, and the table is loaded
+   * only when a format is declared.
    *
    * @throws AnalysisException with condition `CANNOT_UPDATE_TABLE_FORMAT` if the two differ.
    */
   private def validateDeclaredFormat(
       tableIdentifier: TableIdentifier,
       declaredFormat: Option[String],
-      existingTable: V2Table): Unit = {
+      spark: SparkSession): Unit = {
     declaredFormat.foreach { requestedFormat =>
-      Option(existingTable.properties().get(TableCatalog.PROP_PROVIDER)).foreach { existingFormat =>
-        if (!requestedFormat.equalsIgnoreCase(existingFormat)) {
-          throw new AnalysisException(
-            errorClass = "CANNOT_UPDATE_TABLE_FORMAT",
-            messageParameters = Map(
-              "tableName" -> tableIdentifier.quotedString,
-              "existingFormat" -> existingFormat,
-              "requestedFormat" -> requestedFormat
+      val (catalog, identifier) = PipelinesCatalogUtils.resolveTableCatalog(spark, tableIdentifier)
+      loadTableIfExists(catalog, identifier)
+        .flatMap(t => Option(t.properties().get(TableCatalog.PROP_PROVIDER)))
+        .foreach { existingFormat =>
+          if (!requestedFormat.equalsIgnoreCase(existingFormat)) {
+            throw new AnalysisException(
+              errorClass = "CANNOT_UPDATE_TABLE_FORMAT",
+              messageParameters = Map(
+                "tableName" -> tableIdentifier.quotedString,
+                "existingFormat" -> existingFormat,
+                "requestedFormat" -> requestedFormat
+              )
             )
-          )
+          }
         }
-      }
     }
   }
 
@@ -858,9 +902,10 @@ object DatasetManager extends Logging {
     // The reserved `provider` property (the table format) is never re-set on an existing table: a
     // table's format cannot be changed in place. Spark SQL rejects it in
     // `ALTER TABLE ... SET TBLPROPERTIES`, and DSv2 catalogs either reject such a change outright
-    // or store it as an ordinary property without changing the format. Callers reject a declared
-    // `provider` that conflicts with the existing table first (see `validateDeclaredFormat`), so
-    // here the values can only differ by case, or the existing table reports no `provider`.
+    // or store it as an ordinary property without changing the format. The update rejects a
+    // declared `provider` that conflicts with the existing table first (see
+    // `validateDeclaredFormats`), so here the values can only differ by case, or the existing
+    // table reports no `provider`.
     val propertiesToSet = properties.collect {
       case (k, v)
           if k != TableCatalog.PROP_PROVIDER && !Option(existingProperties.get(k)).contains(v) =>
@@ -887,24 +932,39 @@ object DatasetManager extends Logging {
         warnFunction = s => logWarning(s)
       )
 
-    val specialProps = Seq(
+    validatedAndCanonicalizedProps ++
+      resolveReservedProperties(table, identifier, validatedAndCanonicalizedProps)
+  }
+
+  /**
+   * Returns the values that `table` declares for the reserved table properties `comment` and
+   * `provider`, keyed by property. Each is the value of the dedicated field of the table
+   * (`comment`, and `format` for `provider`), or else the value of the property in `properties`.
+   *
+   * @throws IllegalArgumentException for the first of the reserved properties, in the order above,
+   *                                  whose field and property are both given and are not equal.
+   *                                  They are compared exactly, case included.
+   */
+  private def resolveReservedProperties(
+      table: Table,
+      identifier: Identifier,
+      properties: Map[String, String]): Map[String, String] = {
+    Seq(
       (table.comment, "comment", TableCatalog.PROP_COMMENT),
       (table.format, "format", TableCatalog.PROP_PROVIDER)
-    ).map {
-        case (value, name, reservedPropKey) =>
-          validatedAndCanonicalizedProps.get(reservedPropKey).foreach { pc =>
-            if (value.isDefined && value.get != pc) {
-              throw new IllegalArgumentException(
-                s"For dataset $identifier, $name '${value.get}' does not match value '$pc' for " +
-                s"reserved table property '$reservedPropKey''"
-              )
-            }
+    ).flatMap {
+      case (value, name, reservedPropKey) =>
+        val propertyValue = properties.get(reservedPropKey)
+        propertyValue.foreach { pc =>
+          if (value.isDefined && value.get != pc) {
+            throw new IllegalArgumentException(
+              s"For dataset $identifier, $name '${value.get}' does not match value '$pc' for " +
+              s"reserved table property '$reservedPropKey''"
+            )
           }
-          reservedPropKey -> value
-      }
-      .collect { case (key, Some(value)) => key -> value }
-
-    validatedAndCanonicalizedProps ++ specialProps
+        }
+        value.orElse(propertyValue).map(reservedPropKey -> _)
+    }.toMap
   }
 
   /**

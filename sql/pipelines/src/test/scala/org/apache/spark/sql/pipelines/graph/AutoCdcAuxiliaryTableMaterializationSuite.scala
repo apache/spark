@@ -226,6 +226,17 @@ class AutoCdcAuxiliaryTableMaterializationSuite
       val target = recordingCatalog.loadTable(
         Identifier.of(Array(namespace), targetIdentifier.table))
       assert(!target.properties().containsKey("p.a"))
+
+      // A full refresh drops and recreates the auxiliary table, so its format is not checked.
+      val graph = scd2Graph(sourceSchema, declaredSchema = None, format = Some("parquet"))
+      val fullRefresh = TestPipelineUpdateContext(
+        spark = spark,
+        unresolvedGraph = graph,
+        storageRoot = storageRoot,
+        refreshTables = NoTables,
+        fullRefreshTables = AllTables)
+      materializeGraph(graph, contextOpt = Option(fullRefresh), storageRoot = storageRoot)
+      assert(auxiliaryTable.properties().get(TableCatalog.PROP_PROVIDER) === "parquet")
     }
   }
 }
