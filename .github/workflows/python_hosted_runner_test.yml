@@ -154,7 +154,6 @@ jobs:
           - >-
             pyspark-pandas-slow-connect
     env:
-      DEVELOCITY_ACCESS_KEY: ${{ secrets.SPARK_DEVELOCITY_ACCESS_KEY }}
       MODULES_TO_TEST: ${{ matrix.modules }}
       PYTHON_TO_TEST: python${{inputs.python}}
       HADOOP_PROFILE: ${{ inputs.hadoop }}
