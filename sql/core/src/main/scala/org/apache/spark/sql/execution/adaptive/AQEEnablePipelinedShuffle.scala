@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 
 /**
@@ -92,7 +92,11 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       case other => other.children.exists(hasRegularPrefix)
     }
     if (hasRegularPrefix(plan)) return plan
-    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, toFlip.toSet)) return plan
+    val ids = toFlip.toSet
+    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, ids) ||
+        !PipelinedExchangePlacementPolicy.allowsLocalGroup(plan, ids, isAdaptive = true)) {
+      return plan
+    }
 
     // transformDown, NOT transformUp: candidates can be nested (a SinglePartition candidate
     // above a hash candidate). transformUp rebuilds children first, so by the time it

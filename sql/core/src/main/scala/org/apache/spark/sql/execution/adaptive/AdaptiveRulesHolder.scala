@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.adaptive
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.exchange._
 
 /**
  * A holder to warp the SQL extension rules of adaptive query execution.
@@ -31,10 +32,24 @@ import org.apache.spark.sql.execution.SparkPlan
  *                                 all children query stages are materialized
  * @param queryPostPlannerStrategyRules applied between `plannerStrategy` and `queryStagePrepRules`,
  *                                      so it can get the whole plan before injecting exchanges.
+ * @param resultStageOptimizerRules applied only when optimizing the final result stage
+ * @param physicalPreparationRules applied during non-adaptive physical plan preparation
+ * @param pipelinedExchangePlacementPolicy policy for pipelined vs. blocking exchange placement
  */
 class AdaptiveRulesHolder(
     val queryStagePrepRules: Seq[Rule[SparkPlan]],
     val runtimeOptimizerRules: Seq[Rule[LogicalPlan]],
     val queryStageOptimizerRules: Seq[Rule[SparkPlan]],
-    val queryPostPlannerStrategyRules: Seq[Rule[SparkPlan]]) {
+    val queryPostPlannerStrategyRules: Seq[Rule[SparkPlan]],
+    val resultStageOptimizerRules: Seq[Rule[SparkPlan]],
+    val physicalPreparationRules: Seq[Rule[SparkPlan]],
+    val pipelinedExchangePlacementPolicy: PipelinedExchangePlacementPolicy) {
+
+  def this(
+      queryStagePrepRules: Seq[Rule[SparkPlan]],
+      runtimeOptimizerRules: Seq[Rule[LogicalPlan]],
+      queryStageOptimizerRules: Seq[Rule[SparkPlan]],
+      queryPostPlannerStrategyRules: Seq[Rule[SparkPlan]]) =
+    this(queryStagePrepRules, runtimeOptimizerRules, queryStageOptimizerRules,
+      queryPostPlannerStrategyRules, Nil, Nil, NoopPipelinedExchangePlacementPolicy)
 }

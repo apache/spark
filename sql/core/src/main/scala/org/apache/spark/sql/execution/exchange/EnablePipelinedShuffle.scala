@@ -114,7 +114,9 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       return plan
     }
 
-    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, shuffles.map(_.id).toSet)) {
+    val ids = shuffles.map(_.id).toSet
+    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, ids) ||
+        !PipelinedExchangePlacementPolicy.allowsLocalGroup(plan, ids, isAdaptive = false)) {
       return plan
     }
 
