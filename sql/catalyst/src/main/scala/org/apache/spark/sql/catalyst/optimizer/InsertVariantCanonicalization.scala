@@ -85,85 +85,91 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
     if (!conf.insertVariantCanonicalizationEnabled) {
       return plan
     }
-    canonicalizeComparedArguments(plan).transformUpWithPruning(_.containsPattern(AGGREGATE)) {
-      case agg @ Aggregate(groupingExprs, aggregateExpressions, child, hint)
-          if (groupingExprs ++ distinctAggregateChildren(aggregateExpressions))
-            .exists(variantTypeExistsRecursively) =>
-        val known = canonicalizedOutputAttributes(child)
-        val groupingAliases = canonicalizeExpressions(
-          groupingExprs, "_groupingvariantcanonicalization", known)
-        val distinctAliases = canonicalizeExpressions(
-          distinctAggregateChildren(aggregateExpressions),
-          "_distinctvariantcanonicalization",
-          known,
-          reusableAliases = groupingAliases)
-        if (groupingAliases.isEmpty && distinctAliases.isEmpty) {
-          agg
+    // Each operator is rewritten after the operators below it: first the arguments of its
+    // aggregate functions, then its keys. An argument that reads a key which an Aggregate below
+    // has canonicalized is then known to be canonical, and is not canonicalized a second time.
+    plan.transformUpWithPruning(_.containsAnyPattern(AGGREGATE, AGGREGATE_EXPRESSION)) {
+      case node => canonicalizeKeys(canonicalizeComparedArguments(node))
+    }
+  }
+
+  /**
+   * Canonicalizes, in place, the arguments of the aggregate functions of `node` that compare
+   * their inputs.
+   */
+  private def canonicalizeComparedArguments(node: LogicalPlan): LogicalPlan = {
+    lazy val known = AttributeSet(node.children.flatMap(canonicalizedOutputAttributes(_).toSeq))
+    def canonicalize(argument: Expression): Expression = {
+      if (variantTypeExistsRecursively(argument)) {
+        canonicalizeVariantsRecursively(argument, known)
+      } else {
+        argument
+      }
+    }
+    node.transformExpressionsUpWithPruning(_.containsPattern(AGGREGATE_EXPRESSION)) {
+      case ae: AggregateExpression =>
+        val function = ae.aggregateFunction
+        val canonical = function match {
+          case _: CollectUnion => function.mapChildren(canonicalize)
+          case _: CollectSet | _: Mode | _: PandasMode | _: HyperLogLogPlusPlus =>
+            function.mapChildren {
+              case constant if constant.foldable => constant
+              case argument => canonicalize(argument)
+            }
+          case _ => function
+        }
+        if (canonical eq function) {
+          ae
         } else {
-          val groupingKeys = groupingExprs.map(_.canonicalized).toSet
-          val newGroupingKeys = groupingExprs.map { expr =>
-            groupingAliases.get(expr.canonicalized).map(_.toAttribute).getOrElse(expr)
-          }
-          val newAggregateExprs = aggregateExpressions.map {
-            case named if groupingAliases.contains(named.canonicalized) =>
-              Alias(groupingAliases(named.canonicalized).toAttribute, named.name)(
-                exprId = named.exprId,
-                qualifier = named.qualifier,
-                explicitMetadata = Some(named.metadata))
-            case other =>
-              replaceAggregateReferences(other, groupingKeys, groupingAliases, distinctAliases)
-                .asInstanceOf[NamedExpression]
-          }
-          // The projection passes on only the child columns the new Aggregate still reads, so
-          // no column pruning has to follow this rule.
-          val references = AttributeSet.fromAttributeSets(
-            (newGroupingKeys ++ newAggregateExprs).map(_.references))
-          val newChild = Project(
-            child.output.filter(references.contains) ++
-              (groupingAliases ++ distinctAliases).values,
-            child)
-          Aggregate(newGroupingKeys, newAggregateExprs, newChild, hint)
+          ae.copy(aggregateFunction = canonical.asInstanceOf[AggregateFunction])
         }
     }
   }
 
   /**
-   * Canonicalizes, in place, the arguments of the aggregate functions that compare their inputs,
-   * in every operator that holds such a function.
+   * Canonicalizes the grouping keys and the distinct arguments of an Aggregate, in a projection
+   * below it. Any other operator is returned as it is.
    */
-  private def canonicalizeComparedArguments(plan: LogicalPlan): LogicalPlan = {
-    // TODO: SparkOptimizer runs RewriteDistinctAggregates again after this rule, in its
-    // "MergeSubplans" batch, on the scalar subqueries that batch merges into one Aggregate with
-    // a FILTER per subquery. An argument canonicalized here then moves into an Expand, where it
-    // is evaluated for the rows its FILTER excludes.
-    plan.transformUpWithPruning(_.containsPattern(AGGREGATE_EXPRESSION)) { case node =>
-      lazy val known = AttributeSet(node.children.flatMap(canonicalizedOutputAttributes(_).toSeq))
-      def canonicalize(argument: Expression): Expression = {
-        if (variantTypeExistsRecursively(argument)) {
-          canonicalizeVariantsRecursively(argument, known)
-        } else {
-          argument
+  private def canonicalizeKeys(node: LogicalPlan): LogicalPlan = node match {
+    case agg @ Aggregate(groupingExprs, aggregateExpressions, child, hint)
+        if (groupingExprs ++ distinctAggregateChildren(aggregateExpressions))
+          .exists(variantTypeExistsRecursively) =>
+      val known = canonicalizedOutputAttributes(child)
+      val groupingAliases = canonicalizeExpressions(
+        groupingExprs, "_groupingvariantcanonicalization", known)
+      val distinctAliases = canonicalizeExpressions(
+        distinctAggregateChildren(aggregateExpressions),
+        "_distinctvariantcanonicalization",
+        known,
+        reusableAliases = groupingAliases)
+      if (groupingAliases.isEmpty && distinctAliases.isEmpty) {
+        agg
+      } else {
+        val groupingKeys = groupingExprs.map(_.canonicalized).toSet
+        val newGroupingKeys = groupingExprs.map { expr =>
+          groupingAliases.get(expr.canonicalized).map(_.toAttribute).getOrElse(expr)
         }
+        val newAggregateExprs = aggregateExpressions.map {
+          case named if groupingAliases.contains(named.canonicalized) =>
+            Alias(groupingAliases(named.canonicalized).toAttribute, named.name)(
+              exprId = named.exprId,
+              qualifier = named.qualifier,
+              explicitMetadata = Some(named.metadata))
+          case other =>
+            replaceAggregateReferences(other, groupingKeys, groupingAliases, distinctAliases)
+              .asInstanceOf[NamedExpression]
+        }
+        // The projection passes on only the child columns the new Aggregate still reads, so
+        // no column pruning has to follow this rule.
+        val references = AttributeSet.fromAttributeSets(
+          (newGroupingKeys ++ newAggregateExprs).map(_.references))
+        val newChild = Project(
+          child.output.filter(references.contains) ++
+            (groupingAliases ++ distinctAliases).values,
+          child)
+        Aggregate(newGroupingKeys, newAggregateExprs, newChild, hint)
       }
-      node.transformExpressionsUpWithPruning(_.containsPattern(AGGREGATE_EXPRESSION)) {
-        case ae: AggregateExpression =>
-          val function = ae.aggregateFunction
-          val canonical = function match {
-            case _: CollectUnion => function.mapChildren(canonicalize)
-            case _: CollectSet | _: Mode | _: PandasMode | _: HyperLogLogPlusPlus =>
-              function.mapChildren {
-                case constant if constant.foldable => constant
-                case argument => canonicalize(argument)
-              }
-            case _ => function
-          }
-          if (canonical eq function) {
-            ae
-          } else {
-            ae.copy(aggregateFunction = canonical.asInstanceOf[AggregateFunction])
-          }
-      }
-    }
+    case _ => node
   }
 
   private def distinctAggregateChildren(

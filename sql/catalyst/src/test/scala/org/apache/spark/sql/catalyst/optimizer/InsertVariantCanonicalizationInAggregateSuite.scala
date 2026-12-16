@@ -669,6 +669,31 @@ class InsertVariantCanonicalizationInAggregateSuite extends VariantCanonicalizat
     assert(canonicalizations(optimized).size == 1)
   }
 
+  test("canonicalize the argument of a split distinct aggregate that compares its inputs once") {
+    val relation = LocalRelation(
+      Seq(variantArray, intAttribute), Seq(InternalRow(null, 1), InternalRow(null, 2)))
+    val plan = Aggregate(
+      Nil,
+      Seq(
+        CollectUnion(variantArray).toAggregateExpression(isDistinct = true).as("union"),
+        countDistinct(intAttribute).as("count")),
+      relation)
+    val optimized = optimize(plan)
+
+    // RewriteDistinctAggregates runs before the rule. It makes the argument of collect_union a
+    // grouping key of the lower Aggregate, which the rule canonicalizes. collect_union reads that
+    // key in the upper Aggregate, so it must not canonicalize it a second time.
+    assert(optimized.output == plan.output)
+    assert(optimized.exists(_.isInstanceOf[Expand]), s"Unexpected plan:\n$optimized")
+    assertCanonicalGroupingKeys(optimized)
+    val unions = aggregateExpressions(optimized)
+      .filter(_.aggregateFunction.isInstanceOf[CollectUnion])
+    assert(unions.size == 1, s"Unexpected plan:\n$optimized")
+    assert(canonicalizations(unions.head.aggregateFunction).isEmpty,
+      s"Unexpected plan:\n$optimized")
+    assert(canonicalizations(optimized).size == 1, s"Unexpected plan:\n$optimized")
+  }
+
   test("plan an aggregate that reads no row over a constant that cannot be canonicalized") {
     // Canonicalizing this constant while planning would fail the query.
     val constant = Literal(malformedVariant, VariantType)
