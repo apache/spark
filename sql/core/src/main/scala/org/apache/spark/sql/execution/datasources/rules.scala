@@ -27,20 +27,21 @@ import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog._
-import org.apache.spark.sql.catalyst.expressions.{Expression, InputFileBlockLength, InputFileBlockStart, InputFileName, RowOrdering}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, CreateMap, Expression, If, In, InputFileBlockLength, InputFileBlockStart, InputFileName, Literal, RaiseError}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.expressions.{FieldReference, RewritableTransform}
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.InsertableRelation
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.PartitioningUtils.normalizePartitionSpec
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -116,7 +117,15 @@ class ResolveSQLOnFile(sparkSession: SparkSession) extends Rule[LogicalPlan] {
     dataSource
   }
 
-  def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
+  def apply(plan: LogicalPlan): LogicalPlan = plan match {
+    // Like the other ALTER TABLE commands, which take an `UnresolvedTable`, ADD CONSTRAINT with a
+    // CHECK constraint does not run on a file. Its target is an `UnresolvedRelation` only to
+    // validate the existing rows, so leave it unresolved to be reported as not found.
+    case _: AddCheckConstraint => plan
+    case _ => resolveRelations(plan)
+  }
+
+  private def resolveRelations(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
     case r @ RelationTimeTravel(u: UnresolvedRelation, timestamp, _)
         if maybeSQLFile(u) && timestamp.forall(_.resolved) =>
       // If we successfully look up the data source, then this is a path-based table, so we should
@@ -144,18 +153,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
     // Since the runtime inferred partition columns could be different from what user specified,
     // we fail the query if the partitioning information is specified.
     case c @ CreateTableV1(tableDesc, _, None) if tableDesc.schema.isEmpty =>
-      if (tableDesc.bucketSpec.isDefined) {
-        throw new AnalysisException(
-          errorClass = "SPECIFY_BUCKETING_IS_NOT_ALLOWED",
-          messageParameters = Map.empty
-        )
-      }
-      if (tableDesc.partitionColumnNames.nonEmpty) {
-        throw new AnalysisException(
-          errorClass = "SPECIFY_PARTITION_IS_NOT_ALLOWED",
-          messageParameters = Map.empty)
-      }
-      c
+      CreateTableHelper.checkCreateTableWithoutSchema(c)
 
     // When we append data to an existing table, check if the given provider, partition columns,
     // bucket spec, etc. match the existing table, and adjust the columns order of the given query
@@ -181,7 +179,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // inserting into (i.e. using the same compression).
       // If the one of the provider is [[FileDataSourceV2]] and the other one is its corresponding
       // [[FileFormat]], the two providers are considered compatible.
-      if (fallBackV2ToV1(existingProvider) != fallBackV2ToV1(specifiedProvider)) {
+      val existingV1Provider = fallBackV2ToV1(existingProvider)
+      if (existingV1Provider != fallBackV2ToV1(specifiedProvider)) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
           tableName, existingProvider, specifiedProvider)
       }
@@ -250,11 +249,16 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
         query
       }
 
-      c.copy(
-        tableDesc = existingTable,
-        query = Some(TableOutputResolver.resolveOutputColumns(
-          tableDesc.qualifiedName, toAttributes(existingTable.schema), newQuery,
-          byName = true, conf)))
+      val tableAttrs = toAttributes(existingTable.schema)
+      val resolvedQuery = TableOutputResolver.resolveOutputColumns(
+        tableDesc.qualifiedName, tableAttrs, newQuery, byName = true, conf)
+      val checkedQuery = if (classOf[FileFormat].isAssignableFrom(existingV1Provider)) {
+        PreprocessTableInsertion.assertNonDefaultPartitionValues(
+          resolvedQuery, tableAttrs, existingTable.partitionSchema)
+      } else {
+        resolvedQuery
+      }
+      c.copy(tableDesc = existingTable, query = Some(checkedQuery))
 
     // Here we normalize partition, bucket and sort column names, w.r.t. the case sensitivity
     // config, and do various checks:
@@ -271,7 +275,10 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
           "Schema may not be specified in a Create Table As Select (CTAS) statement")
 
         val analyzedQuery = query.get
-        val normalizedTable = normalizeCatalogTable(analyzedQuery.schema, tableDesc)
+        checkNoUnknownFileTypeWrite(analyzedQuery.schema)
+        checkNoFileTypeInComparableColumns(analyzedQuery.schema, tableDesc)
+        val normalizedTable =
+          CreateTableHelper.normalizeCatalogTable(analyzedQuery.schema, tableDesc)
 
         DDLUtils.checkTableColumns(tableDesc.copy(schema = analyzedQuery.schema))
         SchemaUtils.checkIndeterminateCollationInSchema(analyzedQuery.schema)
@@ -293,59 +300,13 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
 
         c.copy(tableDesc = normalizedTable, query = Some(reorderedQuery))
       } else {
-        DDLUtils.checkTableColumns(tableDesc)
-
-        val normalizedTable = normalizeCatalogTable(tableDesc.schema, tableDesc)
-
-        val normalizedSchemaByName = HashMap(normalizedTable.schema.map(s => s.name -> s): _*)
-        val partitionSchema = normalizedTable.partitionColumnNames.map { partCol =>
-          normalizedSchemaByName(partCol)
-        }
-        val partitionSchemaSet = HashSet(partitionSchema: _*)
-        val reorderedSchema = StructType(
-          normalizedTable.schema.filterNot(partitionSchemaSet.contains) ++ partitionSchema
-        )
-
-        c.copy(tableDesc = normalizedTable.copy(schema = reorderedSchema))
+        checkFileTypeHasQualifier(tableDesc.schema)
+        checkNoFileTypeInComparableColumns(tableDesc.schema, tableDesc)
+        CreateTableHelper.normalizeCreateTableWithoutQuery(c)
       }
 
     case create: V2CreateTablePlan if create.childrenResolved =>
-      val schema = create.tableSchema
-      val partitioning = create.partitioning
-      val isCaseSensitive = conf.caseSensitiveAnalysis
-      // Check that columns are not duplicated in the schema
-      val flattenedSchema = SchemaUtils.explodeNestedFieldNames(schema)
-      SchemaUtils.checkColumnNameDuplication(
-        flattenedSchema,
-        isCaseSensitive)
-
-      // Check that columns are not duplicated in the partitioning statement
-      SchemaUtils.checkTransformDuplication(
-        partitioning, "in the partitioning", isCaseSensitive)
-
-      if (schema.isEmpty) {
-        if (partitioning.nonEmpty) {
-          throw QueryCompilationErrors.specifyPartitionNotAllowedWhenTableSchemaNotDefinedError()
-        }
-
-        create
-      } else {
-        // Resolve and normalize partition columns as necessary
-        val resolver = conf.resolver
-        val normalizedPartitions = partitioning.map {
-          case transform: RewritableTransform =>
-            val rewritten = transform.references().map { ref =>
-              // Throws an exception if the reference cannot be resolved
-              val position = SchemaUtils
-                .findColumnPosition(ref.fieldNames().toImmutableArraySeq, schema, resolver)
-              FieldReference(SchemaUtils.getColumnName(position, schema))
-            }
-            transform.withReferences(rewritten.toImmutableArraySeq)
-          case other => other
-        }
-
-        create.withPartitioning(normalizedPartitions)
-      }
+      CreateTableHelper.preprocessV2CreateTablePlan(create)
   }
 
   private def fallBackV2ToV1(cls: Class[_]): Class[_] =
@@ -354,100 +315,21 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       case _ => cls
     }
 
-  private def normalizeCatalogTable(schema: StructType, table: CatalogTable): CatalogTable = {
-    SchemaUtils.checkSchemaColumnNameDuplication(
-      schema,
-      conf.caseSensitiveAnalysis)
-    if (!conf.allowCollationsInMapKeys) {
-      SchemaUtils.checkNoCollationsInMapKeys(schema)
-    }
-
-    val normalizedPartCols = normalizePartitionColumns(schema, table)
-    val normalizedBucketSpec = normalizeBucketSpec(schema, table)
-
-    normalizedBucketSpec.foreach { spec =>
-      for (bucketCol <- spec.bucketColumnNames if normalizedPartCols.contains(bucketCol)) {
-        throw QueryCompilationErrors.bucketingColumnCannotBePartOfPartitionColumnsError(
-          bucketCol, normalizedPartCols)
-      }
-      for (sortCol <- spec.sortColumnNames if normalizedPartCols.contains(sortCol)) {
-        throw QueryCompilationErrors.bucketSortingColumnCannotBePartOfPartitionColumnsError(
-          sortCol, normalizedPartCols)
+  // FILE is not comparable, so it cannot be a partition, bucket, bucket sort or clustering column.
+  private def checkNoFileTypeInComparableColumns(
+      schema: StructType,
+      table: CatalogTable): Unit = {
+    def check(names: Seq[String], usage: FileTypeColumnUsage): Unit = names.foreach { name =>
+      schema.find(f => conf.resolver(f.name, name)).foreach { field =>
+        checkNoFileTypeInColumnUsage(Seq(field.name), field.dataType, usage)
       }
     }
-
-    val normalizedProperties = table.properties ++ table.clusterBySpec.map { spec =>
-      ClusterBySpec.toProperty(schema, spec, conf.resolver)
+    check(table.partitionColumnNames, FileTypeColumnUsage.PartitionColumn)
+    table.bucketSpec.foreach { bucketSpec =>
+      check(bucketSpec.bucketColumnNames, FileTypeColumnUsage.BucketColumn)
+      check(bucketSpec.sortColumnNames, FileTypeColumnUsage.BucketSortColumn)
     }
-
-    table.copy(partitionColumnNames = normalizedPartCols, bucketSpec = normalizedBucketSpec,
-      properties = normalizedProperties)
-  }
-
-  private def normalizePartitionColumns(schema: StructType, table: CatalogTable): Seq[String] = {
-    val normalizedPartitionCols = CatalogUtils.normalizePartCols(
-      tableName = table.identifier.unquotedString,
-      tableCols = schema.map(_.name),
-      partCols = table.partitionColumnNames,
-      resolver = conf.resolver)
-
-    SchemaUtils.checkColumnNameDuplication(normalizedPartitionCols, conf.resolver)
-
-    if (schema.nonEmpty && normalizedPartitionCols.length == schema.length) {
-      throw new AnalysisException(
-        errorClass = "ALL_PARTITION_COLUMNS_NOT_ALLOWED",
-        messageParameters = Map.empty)
-    }
-
-    val normalizedPartitionColsSet = HashSet(normalizedPartitionCols: _*)
-    schema
-      .filter(f => normalizedPartitionColsSet.contains(f.name))
-      .foreach { field =>
-        if (!PartitioningUtils.canPartitionOn(field.dataType)) {
-          throw QueryCompilationErrors.invalidPartitionColumnDataTypeError(field)
-        }
-      }
-
-    normalizedPartitionCols
-  }
-
-  private def normalizeBucketSpec(schema: StructType, table: CatalogTable): Option[BucketSpec] = {
-    table.bucketSpec match {
-      case Some(bucketSpec) =>
-        val normalizedBucketSpec = CatalogUtils.normalizeBucketSpec(
-          tableName = table.identifier.unquotedString,
-          tableCols = schema.map(_.name),
-          bucketSpec = bucketSpec,
-          resolver = conf.resolver)
-
-        SchemaUtils.checkColumnNameDuplication(
-          normalizedBucketSpec.bucketColumnNames,
-          conf.resolver)
-        SchemaUtils.checkColumnNameDuplication(
-          normalizedBucketSpec.sortColumnNames,
-          conf.resolver)
-
-        normalizedBucketSpec.sortColumnNames.map(schema(_)).map(_.dataType).foreach {
-          case dt if RowOrdering.isOrderable(dt) => // OK
-          case other => failAnalysis(s"Cannot use ${other.catalogString} for sorting column")
-        }
-
-        schema.filter(f => normalizedBucketSpec.bucketColumnNames.contains(f.name))
-          .foreach { field =>
-            if (!BucketingUtils.canBucketOn(field.dataType)) {
-              throw QueryCompilationErrors.invalidBucketColumnDataTypeError(field.dataType)
-            }
-          }
-
-        Some(normalizedBucketSpec)
-
-      case None => None
-    }
-  }
-
-  private def failAnalysis(msg: String) = {
-    throw new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_3072", messageParameters = Map("msg" -> msg))
+    table.clusterBySpec.foreach(checkNoFileTypeClusteringColumn(schema, _, conf.resolver))
   }
 }
 
@@ -480,13 +362,13 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
       insert.partitionSpec, partColNames, tblName, conf.resolver)
 
     val staticPartCols = normalizedPartSpec.filter(_._2.isDefined).keySet
-    val expectedColumns = {
-      val cols = insert.table.output.filterNot(a => staticPartCols.contains(a.name))
+    val tableColumns = {
+      val cols = insert.table.output
       // When the legacy config is disabled, restore the original nullability from the
       // catalog table schema. HadoopFsRelation forces dataSchema.asNullable for safe reads,
       // which strips NOT NULL constraints (both top-level and nested) from the
       // LogicalRelation output. We restore nullability so that AssertNotNull checks are
-      // properly injected.
+      // properly injected and a NULL static partition value is rejected below.
       if (conf.getConf(SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL)) {
         catalogTable.map { ct =>
           val catalogFields = ct.schema.fields.map(f => f.name -> f).toMap
@@ -503,6 +385,7 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
         cols
       }
     }
+    val expectedColumns = tableColumns.filterNot(a => staticPartCols.contains(a.name))
 
     val partitionsTrackedByCatalog = catalogTable.isDefined &&
       catalogTable.get.partitionColumnNames.nonEmpty &&
@@ -515,6 +398,19 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
           s"The spec ($spec) contains an empty partition column value")
       }
     }
+    // Reject a static partition value of NULL, an empty string or the default partition name at
+    // analysis time. A per-row check would be too late: a static INSERT OVERWRITE deletes the
+    // partition before writing, and an insert of no rows still registers the partition.
+    if (conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY) {
+      normalizedPartSpec.foreach {
+        case (name, Some(null)) if tableColumns.exists(a => a.name == name && !a.nullable) =>
+          throw QueryExecutionErrors.notNullAssertViolation(s"\n$name\n")
+        case (name, Some("" | ExternalCatalogUtils.DEFAULT_PARTITION_NAME))
+            if tableColumns.exists(a => a.name == name && !a.nullable) =>
+          throw QueryExecutionErrors.invalidNotNullPartitionValueError(name)
+        case _ =>
+      }
+    }
 
     // Create a project if this INSERT has a user-specified column list.
     val hasColumnList = insert.userSpecifiedCols.nonEmpty
@@ -523,7 +419,7 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
     } else {
       insert.query
     }
-    val newQuery = try {
+    val resolvedQuery = try {
       val byName = hasColumnList || insert.byName
       TableOutputResolver.suitableForByNameCheck(byName, expected = expectedColumns,
         queryOutput = query.output)
@@ -547,6 +443,7 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
         newException.setStackTrace(e.getStackTrace)
         throw newException
     }
+    val newQuery = assertNonDefaultPartitionValues(resolvedQuery, expectedColumns, partColNames)
     if (normalizedPartSpec.nonEmpty) {
       if (normalizedPartSpec.size != partColNames.length) {
         throw QueryCompilationErrors.requestedPartitionsMismatchTablePartitionsError(
@@ -604,6 +501,36 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
           restoreDataTypeNullability(rVal, oVal),
           oValNull)
       case _ => resolved
+    }
+  }
+
+  /**
+   * File source and Hive tables write an empty partition value, and the default partition name
+   * itself, to the default partition, which is read back as NULL. Fails such a value for a
+   * NOT NULL partition column.
+   */
+  private[datasources] def assertNonDefaultPartitionValues(
+      query: LogicalPlan,
+      expectedColumns: Seq[Attribute],
+      partitionSchema: StructType): LogicalPlan = {
+    if (conf.storeAssignmentPolicy == SQLConf.StoreAssignmentPolicy.LEGACY) {
+      query
+    } else {
+      val output = query.output.zip(expectedColumns).map {
+        case (attr, col) if !col.nullable && partitionSchema.exists(_.name == col.name) &&
+            (attr.dataType.isInstanceOf[StringType] || attr.dataType == BinaryType) =>
+          val nullPartitionValues =
+            Seq("", ExternalCatalogUtils.DEFAULT_PARTITION_NAME).map(Literal(_))
+          val error = RaiseError(
+            Literal("INVALID_NOT_NULL_PARTITION_VALUE"),
+            CreateMap(Seq(Literal("columnName"), Literal(toSQLId(col.name)))),
+            attr.dataType)
+          val checked = If(In(Cast(attr, StringType), nullPartitionValues), error, attr)
+          Alias(AssertNotNull(checked, Seq(col.name)), attr.name)(
+            explicitMetadata = Some(attr.metadata))
+        case (attr, _) => attr
+      }
+      if (output == query.output) query else Project(output, query)
     }
   }
 }
@@ -757,7 +684,7 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
 
         val redo = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
           val planField = viewQueryFields(index)
-          (field.dataType != planField.dataType ||
+          (!sameType(field, planField) ||
             field.nullable != planField.nullable ||
             (viewSchemaMode == SchemaEvolution && (
               field.getComment() != planField.getComment() ||
@@ -777,7 +704,21 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
           }
           SchemaUtils.checkColumnNameDuplication(fieldNames.toImmutableArraySeq,
             session.sessionState.conf.resolver)
-          val updatedViewMeta = metaData.copy(schema = newSchema)
+          // EVOLUTION views don't use stored query-output names, but a later ALTER VIEW ... WITH
+          // SCHEMA would copy them, so drop any left by older versions whenever the schema is
+          // rewritten.
+          // TODO: views that Spark 4.1.0+ synced before this fix keep stale names until their
+          // schema changes again or they are recreated, as their reads need no sync, and ALTER
+          // VIEW ... WITH SCHEMA still copies them. A view that such an ALTER has already switched
+          // returns swapped columns or fails until it is recreated, redefined with
+          // ALTER VIEW ... AS, or switched back to WITH SCHEMA EVOLUTION, because later syncs
+          // never remove the names.
+          val newProperties = if (viewSchemaMode == SchemaEvolution) {
+            metaData.properties.filterNot(_._1.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_PREFIX))
+          } else {
+            metaData.properties
+          }
+          val updatedViewMeta = metaData.copy(schema = newSchema, properties = newProperties)
           try {
             session.sessionState.catalog.alterTable(updatedViewMeta)
           } catch {
@@ -794,5 +735,17 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         }
       case _ => // OK
     }
+  }
+
+  // A CHAR/VARCHAR type and a STRING that records it are the same type here: which of the two a
+  // column has depends on the configs its relation was typed under, which can differ between a
+  // view's stored schema and its body, for example through a view's captured configs or a
+  // relation that the per-query cache shares. Keep the existing comparison for equal types: a
+  // change to only a column's top-level CHAR/VARCHAR annotation (when its physical DataType is
+  // unchanged) has never counted as a type change.
+  private def sameType(stored: StructField, body: StructField): Boolean = {
+    stored.dataType == body.dataType ||
+      CharVarcharUtils.restoreCharVarcharTypes(stored.dataType, stored.metadata) ==
+        CharVarcharUtils.restoreCharVarcharTypes(body.dataType, body.metadata)
   }
 }

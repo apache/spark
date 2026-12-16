@@ -647,7 +647,8 @@ object ContainsExpressionBuilder extends StringBinaryPredicateExpressionBuilderB
   }
 }
 
-case class Contains(left: Expression, right: Expression) extends StringPredicate {
+case class Contains(left: Expression, right: Expression)
+  extends StringPredicate with NoThrow {
   override def compare(l: UTF8String, r: UTF8String): Boolean = {
     CollationSupport.Contains.exec(l, r, collationId)
   }
@@ -698,7 +699,8 @@ object StartsWithExpressionBuilder extends StringBinaryPredicateExpressionBuilde
   }
 }
 
-case class StartsWith(left: Expression, right: Expression) extends StringPredicate {
+case class StartsWith(left: Expression, right: Expression)
+  extends StringPredicate with NoThrow {
   override def compare(l: UTF8String, r: UTF8String): Boolean = {
     CollationSupport.StartsWith.exec(l, r, collationId)
   }
@@ -754,7 +756,8 @@ object EndsWithExpressionBuilder extends StringBinaryPredicateExpressionBuilderB
   }
 }
 
-case class EndsWith(left: Expression, right: Expression) extends StringPredicate {
+case class EndsWith(left: Expression, right: Expression)
+  extends StringPredicate with NoThrow {
   override def compare(l: UTF8String, r: UTF8String): Boolean = {
     CollationSupport.EndsWith.exec(l, r, collationId)
   }
@@ -2668,7 +2671,7 @@ case class StringSpace(child: Expression)
   group = "string_funcs")
 // scalastyle:on line.size.limit
 case class Substring(str: Expression, pos: Expression, len: Expression)
-  extends TernaryExpression with ImplicitCastInputTypes {
+  extends TernaryExpression with ImplicitCastInputTypes with NoThrow {
   override def nullIntolerant: Boolean = true
 
   def this(str: Expression, pos: Expression) = {
@@ -2744,15 +2747,23 @@ case class Right(str: Expression, len: Expression) extends RuntimeReplaceable
   // Substring then returns STRING, so the If branches match.
   private lazy val resultType: DataType = str.dataType
 
-  override lazy val replacement: Expression = If(
-    IsNull(str),
-    Literal(null, resultType),
+  override lazy val replacement: Expression = if (str.deterministic && len.deterministic) {
     If(
-      LessThanOrEqual(len, Literal(0)),
-      Literal(UTF8String.EMPTY_UTF8, resultType),
-      new Substring(str, UnaryMinus(len, failOnError = false))
+      IsNull(str),
+      Literal(null, resultType),
+      If(
+        LessThanOrEqual(len, Literal(0)),
+        Literal(UTF8String.EMPTY_UTF8, resultType),
+        new Substring(str, UnaryMinus(len, failOnError = false))
+      )
     )
-  )
+  } else {
+    // The `If` above reads each argument twice, and two reads of a nondeterministic argument can
+    // disagree. A `With` would read it once, but `RewriteWithExpression` computes it in a project
+    // below the operator: out of any lambda or short-circuiting parent, and with the other
+    // conjuncts of a filter no longer pushed below it.
+    RightOnce(str, len)
+  }
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(
@@ -2765,6 +2776,39 @@ case class Right(str: Expression, len: Expression) extends RuntimeReplaceable
       newLeft: Expression, newRight: Expression): Expression = {
     copy(str = newLeft, len = newRight)
   }
+}
+
+/**
+ * [[Right]] computed from one read of each argument. [[Right]] uses it for nondeterministic
+ * arguments, which its `If` form would read twice. As in that form, `len` is not read when `str`
+ * is null.
+ */
+private case class RightOnce(str: Expression, len: Expression)
+  extends BinaryExpression {
+  override def nullIntolerant: Boolean = true
+  override def left: Expression = str
+  override def right: Expression = len
+  override def dataType: DataType = str.dataType
+  // The `If` form is nullable for any arguments, through its null branch.
+  override def nullable: Boolean = true
+  override def prettyName: String = "right"
+
+  override protected def nullSafeEval(s: Any, l: Any): Any = {
+    val n = l.asInstanceOf[Int]
+    if (n <= 0) {
+      UTF8String.EMPTY_UTF8
+    } else {
+      s.asInstanceOf[UTF8String].substringSQL(-n, Int.MaxValue)
+    }
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    defineCodeGen(ctx, ev, (s, l) =>
+      s"$l <= 0 ? UTF8String.EMPTY_UTF8 : $s.substringSQL(-($l), Integer.MAX_VALUE)")
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): RightOnce =
+    copy(str = newLeft, len = newRight)
 }
 
 /**
@@ -2839,7 +2883,7 @@ case class Left(str: Expression, len: Expression) extends RuntimeReplaceable
   group = "string_funcs")
 // scalastyle:on line.size.limit
 case class Length(child: Expression)
-  extends UnaryExpression with ImplicitCastInputTypes {
+  extends UnaryExpression with ImplicitCastInputTypes with NoThrow {
   override def nullIntolerant: Boolean = true
   override def dataType: DataType = IntegerType
   override def inputTypes: Seq[AbstractDataType] =
@@ -2936,7 +2980,7 @@ case class BitLength(child: Expression)
   since = "2.3.0",
   group = "string_funcs")
 case class OctetLength(child: Expression)
-  extends UnaryExpression with ImplicitCastInputTypes {
+  extends UnaryExpression with ImplicitCastInputTypes with NoThrow {
   override def nullIntolerant: Boolean = true
   override def dataType: DataType = IntegerType
   override def inputTypes: Seq[AbstractDataType] =

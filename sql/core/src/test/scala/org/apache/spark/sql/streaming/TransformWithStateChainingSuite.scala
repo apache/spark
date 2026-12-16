@@ -27,7 +27,7 @@ import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExe
 import org.apache.spark.sql.execution.streaming.state.{AlsoTestWithEncodingTypes, AlsoTestWithRocksDBFeatures, EnableStateStoreRowChecksum, RocksDBStateStoreProvider}
 import org.apache.spark.sql.functions.window
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
 case class InputEventRow(
     key: String,
@@ -104,7 +104,7 @@ case class AggEventRow(
     window: Window,
     count: Long)
 
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithStateChainingSuite extends StreamTest
   with AlsoTestWithEncodingTypes
   with AlsoTestWithRocksDBFeatures {
@@ -437,6 +437,6 @@ class TransformWithStateChainingSuite extends StreamTest
 /**
  * Test suite that runs all TransformWithStateChainingSuite tests with row checksum enabled.
  */
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithStateChainingSuiteWithRowChecksum
   extends TransformWithStateChainingSuite with EnableStateStoreRowChecksum

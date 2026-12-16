@@ -1,7 +1,6 @@
 ---
 layout: global
 title: SQL Syntax
-displayTitle: SQL Syntax
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -85,6 +84,7 @@ ability to generate logical and physical plan for a given query using
    * [Table-valued Function](sql-ref-syntax-qry-select-tvf.html)
    * [JSON_QUERY](sql-ref-syntax-qry-select-json-query.html)
    * [JSON_ARRAY](sql-ref-syntax-qry-select-json-array.html)
+   * [JSON_OBJECT](sql-ref-syntax-qry-select-json-object.html)
    * [JSON_TABLE](sql-ref-syntax-qry-select-json-table.html)
    * [JSON_VALUE](sql-ref-syntax-qry-select-json-value.html)
    * [JSON_EXISTS](sql-ref-syntax-qry-select-json-exists.html)

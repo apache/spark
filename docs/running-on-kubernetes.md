@@ -122,9 +122,6 @@ Example usage is
 ```bash
 # To build additional PySpark docker image
 $ ./bin/docker-image-tool.sh -r <repo> -t my-tag -p ./kubernetes/dockerfiles/spark/bindings/python/Dockerfile build
-
-# To build additional SparkR docker image
-$ ./bin/docker-image-tool.sh -r <repo> -t my-tag -R ./kubernetes/dockerfiles/spark/bindings/R/Dockerfile build
 ```
 
 You can also use the [Apache Spark Docker images](https://hub.docker.com/r/apache/spark) (such as `apache/spark:<version>`) directly.
@@ -579,7 +576,8 @@ change to the application code. They apply to executor pods of every resource pr
 
 The resize plugins are registered via `spark.plugins` and run in the driver, while the recovery mode is
 built into the executor pod allocator and needs no plugin. All three features require the default
-`direct` pods allocator (`spark.kubernetes.allocation.pods.allocator`).
+`direct` pods allocator (`spark.kubernetes.allocation.pods.allocator`), except that the memory resize
+plugin also supports the `deployment` pods allocator.
 
 ### Executor Memory Resize
 
@@ -593,7 +591,7 @@ request are increased by `spark.kubernetes.executor.resizeFactor`, up to
 the container is not restarted.
 
 ```
---conf spark.plugins=org.apache.spark.scheduler.cluster.k8s.ExecutorResizePlugin
+--conf spark.plugins=ExecutorResizePlugin
 --conf spark.kubernetes.executor.resizeInterval=1m
 ```
 
@@ -624,7 +622,7 @@ the filesystem usage of its local directories and reports the highest usage rati
 up to `spark.kubernetes.executor.pvc.resizeMaxStorage`.
 
 ```
---conf spark.plugins=org.apache.spark.scheduler.cluster.k8s.ExecutorPVCResizePlugin
+--conf spark.plugins=ExecutorPVCResizePlugin
 --conf spark.kubernetes.executor.volumes.persistentVolumeClaim.spark-local-dir-1.options.claimName=OnDemand
 --conf spark.kubernetes.executor.volumes.persistentVolumeClaim.spark-local-dir-1.options.storageClass=gp3
 --conf spark.kubernetes.executor.volumes.persistentVolumeClaim.spark-local-dir-1.options.sizeLimit=100Gi
@@ -683,7 +681,7 @@ the replacement executors behave rather than the resources of the existing ones.
 registered together:
 
 ```
---conf spark.plugins=org.apache.spark.scheduler.cluster.k8s.ExecutorResizePlugin,org.apache.spark.scheduler.cluster.k8s.ExecutorPVCResizePlugin
+--conf spark.plugins=ExecutorResizePlugin,ExecutorPVCResizePlugin
 ```
 
 All of these features operate at the level of the driver, not of an individual job or session. In a
@@ -713,15 +711,89 @@ the cluster.
 When there exists a log collection system, you can expose it at Spark Driver `Executors` tab UI. For example,
 
 ```
-spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}'
+{% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}'{% endraw %}
 ```
 
 You can add additional custom variables to this url template, populated with the values of existing executor environment variables like
 
 ```
 spark.executorEnv.SPARK_EXECUTOR_ATTRIBUTE_YOUR_VAR='$(EXISTING_EXECUTOR_ENV_VAR)'
-spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'
+{% raw %}spark.ui.custom.executor.log.url='https://log-server/log?appId={{APP_ID}}&execId={{EXECUTOR_ID}}&your_var={{YOUR_VAR}}'{% endraw %}
 ```
+
+Kubernetes replaces `$(EXISTING_EXECUTOR_ENV_VAR)` only with a variable defined earlier in the executor container,
+and keeps the reference as it is otherwise. So, the reference works with the following variables.
+
+* The `env` and `envFrom` variables of the executor container in the [pod template](#pod-template)
+* `SPARK_USER`, `SPARK_DRIVER_URL`, `SPARK_EXECUTOR_CORES`, `SPARK_EXECUTOR_MEMORY`, `SPARK_APPLICATION_ID`,
+  `SPARK_CONF_DIR`, `SPARK_EXECUTOR_ID`, `SPARK_RESOURCE_PROFILE_ID`, `SPARK_EXECUTOR_ATTRIBUTE_APP_ID`,
+  and `SPARK_EXECUTOR_ATTRIBUTE_EXECUTOR_ID`
+* The other `spark.executorEnv.[EnvironmentVariableName]` variables without `$(` in their values,
+  because Spark adds them before the ones with `$(`
+
+It does not work with `SPARK_EXECUTOR_POD_IP` and `SPARK_EXECUTOR_POD_NAME` because Spark adds them later.
+Instead, define a variable with `valueFrom.fieldRef` in the pod template, for example, `fieldPath: metadata.name`
+for the pod name.
+
+{% raw %}
+The driver log link works the same way with `spark.ui.custom.driver.log.url`. For example,
+
+```
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver'
+```
+
+Each driver environment variable `SPARK_DRIVER_ATTRIBUTE_<NAME>` provides the attribute for the pattern `{{<NAME>}}`, with `<NAME>` in upper case, for example
+
+```
+spark.kubernetes.driverEnv.SPARK_DRIVER_ATTRIBUTE_YOUR_VAR='$(EXISTING_DRIVER_ENV_VAR)'
+spark.ui.custom.driver.log.url='https://log-server/log?appId={{APP_ID}}&execId=driver&your_var={{YOUR_VAR}}'
+```
+
+Notes on the driver log URL:
+
+- `SPARK_DRIVER_ATTRIBUTE_<NAME>` takes precedence over the built-in attribute of the same name. The `{{FILE_NAME}}`
+  pattern is the exception: it is set via `SPARK_DRIVER_ATTRIBUTE_LOG_FILES` (see the table below).
+- Kubernetes expands a `$(VAR)` reference only if `VAR` is defined earlier in the container's env list, for example
+  via a pod template or another `spark.kubernetes.driverEnv.[EnvironmentVariableName]` variable without `$(` in its
+  value. Otherwise, Kubernetes leaves the reference as is, which gives a broken link.
+- In client mode, `spark.kubernetes.driverEnv.*` has no effect; set `SPARK_DRIVER_ATTRIBUTE_<NAME>` in the
+  environment of the driver process instead.
+- In client mode, the driver may run outside any pod. Then `{{KUBERNETES_NAMESPACE}}` is the namespace of the
+  executors, and a URL template without `{{KUBERNETES_POD_NAME}}` also gives a link to such drivers. Include
+  `{{KUBERNETES_POD_NAME}}` to link only drivers that set `spark.kubernetes.driver.pod.name`: Spark sets it in cluster
+  mode, and a client-mode driver in a pod should set it (see
+  [Client Mode Executor Pod Garbage Collection](#client-mode-executor-pod-garbage-collection)).
+- Driver-pod-only mode (`spark.kubernetes.driver.master` set to a local master) does not support this configuration.
+- In the History Server, `spark.history.custom.driver.log.url`, and then `spark.history.custom.executor.log.url`, also
+  apply to the driver row (see [Monitoring](monitoring.html)). They replace the recorded driver log URL if the recorded
+  driver attributes fill all patterns of their URL template.
+- Neither the URL template nor `SPARK_DRIVER_ATTRIBUTE_*` values may contain secrets: when this configuration is
+  set, the log URLs and the driver attributes are written to the event log and can be read through the REST API.
+{% endraw %}
+
+#### Available patterns for custom driver log URL
+
+<table>
+    <thead><tr><th>Pattern</th><th>Meaning</th></tr></thead>
+    <tr>
+      <td>&#123;&#123;APP_ID&#125;&#125;</td>
+      <td>The Spark application ID.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_NAMESPACE&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.namespace</code>, which is <code>default</code> if not set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;KUBERNETES_POD_NAME&#125;&#125;</td>
+      <td>The value of <code>spark.kubernetes.driver.pod.name</code>, which Spark sets in cluster mode. In client mode, only available if <code>spark.kubernetes.driver.pod.name</code> is set.</td>
+    </tr>
+    <tr>
+      <td>&#123;&#123;FILE_NAME&#125;&#125;</td>
+      <td>The name of the driver log, which is <code>log</code> by default. Set <code>SPARK_DRIVER_ATTRIBUTE_LOG_FILES</code> to a comma-separated list of names without spaces, for example <code>stdout,stderr</code>, to get one link per name.</td>
+    </tr>
+</table>
+
+If the URL template uses a pattern that has no attribute, no custom driver log URL is shown.
 
 ### Accessing Driver UI
 
@@ -923,7 +995,7 @@ See the [configuration page](configuration.html) for information on Spark config
     Container image to use for the Spark application.
     This is usually of the form <code>example.com/repo/spark:v1.0.0</code>.
     This configuration is required and must be provided by the user, unless explicit
-    images are provided for each different container type. Note that <code>{{SPARK_VERSION}}</code> 
+    images are provided for each different container type. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -932,7 +1004,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.driver.container.image</code></td>
   <td><code>(value of spark.kubernetes.container.image)</code></td>
   <td>
-    Custom container image to use for the driver. Note that <code>{{SPARK_VERSION}}</code> 
+    Custom container image to use for the driver. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -941,7 +1013,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.container.image</code></td>
   <td><code>(value of spark.kubernetes.container.image)</code></td>
   <td>
-    Custom container image to use for executors. Note that <code>{{SPARK_VERSION}}</code> 
+    Custom container image to use for executors. Note that <code>{% raw %}{{SPARK_VERSION}}{% endraw %}</code> 
     is the built-in variable that will be substituted with current Spark's version.
   </td>
   <td>2.3.0</td>
@@ -1317,8 +1389,8 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Prefix to use in front of the executor pod names. It must conform the rules defined by the Kubernetes
     <a href="https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#dns-label-names">DNS Label Names</a>.
-    The prefix will be used to generate executor pod names in the form of <code>\$podNamePrefix-exec-\$id</code>, where the `id` is
-    a positive int value, so the length of the `podNamePrefix` needs to be less than or equal to 47(= 63 - 10 - 6).
+    The prefix will be used to generate executor pod names in the form of <code>\$podNamePrefix-exec-\$id</code>, where the <code>id</code> is
+    a positive int value, so the length of the <code>podNamePrefix</code> needs to be less than or equal to 47(= 63 - 10 - 6).
   </td>
   <td>2.3.0</td>
 </tr>
@@ -1423,6 +1495,10 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Add the environment variable specified by <code>EnvironmentVariableName</code> to
     the Driver process. The user can specify multiple of these to set multiple environment variables.
+    A <code>$(VAR)</code> reference in the value works with the <code>env</code> and <code>envFrom</code>
+    variables of the driver container in the pod template, <code>SPARK_USER</code>, <code>SPARK_APPLICATION_ID</code>,
+    and the other <code>spark.kubernetes.driverEnv.[EnvironmentVariableName]</code> variables without
+    <code>$(</code> in their values.
   </td>
   <td>2.3.0</td>
 </tr>
@@ -1809,8 +1885,8 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.scheduler.name</code></td>
   <td>(none)</td>
   <td>
-    Specify the scheduler name for driver and executor pods. If `spark.kubernetes.driver.scheduler.name` or
-    `spark.kubernetes.executor.scheduler.name` is set, will override this.
+    Specify the scheduler name for driver and executor pods. If <code>spark.kubernetes.driver.scheduler.name</code> or
+    <code>spark.kubernetes.executor.scheduler.name</code> is set, will override this.
   </td>
   <td>3.3.0</td>
 </tr>
@@ -1936,7 +2012,7 @@ See the [configuration page](configuration.html) for information on Spark config
     If true, driver pod tries to reuse driver-owned on-demand persistent volume claims
     of the deleted executor pods if exists. This can be useful to reduce executor pod
     creation delay by skipping persistent volume creations. Note that a pod in
-    `Terminating` pod status is not a deleted pod by definition and its resources
+    <code>Terminating</code> pod status is not a deleted pod by definition and its resources
     including persistent volume claims are not reusable yet. Spark will create new
     persistent volume claims when there exists no reusable one. In other words, the total
     number of persistent volume claims can be larger than the number of running executors
@@ -1969,9 +2045,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>(none)</td>
   <td>
     Class names of an extra driver pod feature step implementing
-    `KubernetesFeatureConfigStep`. This is a stable developer API. Comma separated.
+    <code>KubernetesFeatureConfigStep</code>. This is a stable developer API. Comma separated.
     Runs after all of Spark internal feature steps. Since 3.3.0, your driver feature step
-    can implement `KubernetesDriverCustomFeatureConfigStep` where the driver config
+    can implement <code>KubernetesDriverCustomFeatureConfigStep</code> where the driver config
     is also available.
   </td>
   <td>3.2.0</td>
@@ -1990,9 +2066,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>(none)</td>
   <td>
     Class names of an extra executor pod feature step implementing
-    `KubernetesFeatureConfigStep`. This is a stable developer API. Comma separated.
+    <code>KubernetesFeatureConfigStep</code>. This is a stable developer API. Comma separated.
     Runs after all of Spark internal feature steps. Since 3.3.0, your executor feature step
-    can implement `KubernetesExecutorCustomFeatureConfigStep` where the executor config
+    can implement <code>KubernetesExecutorCustomFeatureConfigStep</code> where the executor config
     is also available.
   </td>
   <td>3.2.0</td>
@@ -2035,7 +2111,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Allocator to use for pods. Possible values are <code>direct</code> (the default),
     <code>statefulset</code>, <code>deployment</code>, or a full class name of a class
-    implementing `AbstractPodsAllocator`. Future version may add Job or replicaset. 
+    implementing <code>AbstractPodsAllocator</code>. Future version may add Job or replicaset.
     This is a developer API and may change or be removed at anytime.  
   </td>
   <td>3.3.0</td>
@@ -2063,7 +2139,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.enablePollingWithResourceVersion</code></td>
   <td><code>false</code></td>
   <td>
-    If true, `resourceVersion` is set with `0` during invoking pod listing APIs
+    If true, <code>resourceVersion</code> is set with <code>0</code> during invoking pod listing APIs
     in order to allow API Server-side caching. This should be used carefully.
   </td>
   <td>3.3.0</td>
@@ -2080,7 +2156,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>spark.kubernetes.executor.rollInterval</code></td>
   <td><code>0s</code></td>
   <td>
-    Interval between executor roll operations. It's disabled by default with `0s`.
+    Interval between executor roll operations. It's disabled by default with <code>0s</code>.
   </td>
   <td>3.3.0</td>
 </tr>
@@ -2099,7 +2175,9 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>OUTLIER</code></td>
   <td>
     Executor roll policy: Valid values are ID, ADD_TIME, TOTAL_GC_TIME,
-    TOTAL_DURATION, FAILED_TASKS, and OUTLIER (default).
+    TOTAL_DURATION, AVERAGE_DURATION, FAILED_TASKS, PEAK_JVM_ONHEAP_MEMORY,
+    PEAK_JVM_OFFHEAP_MEMORY, TOTAL_SHUFFLE_WRITE, DISK_USED, ACTIVE_TASKS,
+    OUTLIER (default), and OUTLIER_NO_FALLBACK.
     When executor roll happens, Spark uses this policy to choose
     an executor and decommission it. The built-in policies are based on executor summary
     and newly started executors are protected by spark.kubernetes.executor.minTasksPerExecutorBeforeRolling.
@@ -2109,14 +2187,24 @@ See the [configuration page](configuration.html) for information on Spark config
     TOTAL_DURATION policy chooses an executor with the biggest total task time.
     AVERAGE_DURATION policy chooses an executor with the biggest average task time.
     FAILED_TASKS policy chooses an executor with the most number of failed tasks.
+    PEAK_JVM_ONHEAP_MEMORY policy chooses an executor with the biggest peak JVM on-heap memory.
+    PEAK_JVM_OFFHEAP_MEMORY policy chooses an executor with the biggest peak JVM off-heap memory.
+    TOTAL_SHUFFLE_WRITE policy chooses an executor with the biggest total shuffle write.
+    DISK_USED policy chooses an executor with the biggest disk size used by its
+    stored blocks (e.g., disk-persisted RDD blocks).
     ACTIVE_TASKS policy chooses an executor with the smallest number of active tasks.
     If there is a tie, it chooses an executor with the smallest add-time.
     It is recommended to use it with spark.kubernetes.executor.minTasksPerExecutorBeforeRolling
     because newly started executors usually have no active tasks.
     OUTLIER policy chooses an executor with outstanding statistics which is bigger than
     at least two standard deviation from the mean in average task time,
-    total task time, total task GC time, and the number of failed tasks if exists.
+    total task time, total task GC time, the number of failed tasks,
+    peak JVM on-heap memory, peak JVM off-heap memory, total shuffle write,
+    and disk used if exists.
+    The dimensions are checked in this order and the first outlier found is chosen.
     If there is no outlier, it works like TOTAL_DURATION policy.
+    OUTLIER_NO_FALLBACK policy picks an outlier using the OUTLIER policy above.
+    If there is no outlier then no executor will be rolled.
   </td>
   <td>3.3.0</td>
 </tr>
@@ -2125,7 +2213,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>1min</code></td>
   <td>
     Interval between executor resize operations. To disable, set 0.
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorResizePlugin</code>
+    Takes effect only when <code>ExecutorResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.2.0</td>
@@ -2135,7 +2223,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>0.9</code></td>
   <td>
     The threshold to resize. It should be in (0, 1).
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorResizePlugin</code>
+    Takes effect only when <code>ExecutorResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.2.0</td>
@@ -2145,7 +2233,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>0.1</code></td>
   <td>
     The factor to resize. It should be in (0, 1].
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorResizePlugin</code>
+    Takes effect only when <code>ExecutorResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.2.0</td>
@@ -2156,7 +2244,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     The upper bound of the executor container memory limit that the resize plugin can grow to.
     By default, it is <code>Long.MaxValue</code>, which means no upper bound.
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorResizePlugin</code>
+    Takes effect only when <code>ExecutorResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.4.0</td>
@@ -2167,7 +2255,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     Interval between executor PVC resize operations, in minutes. Defaults to 5 minutes.
     Set to 0 to disable. Must be 0 or a positive multiple of 5 minutes.
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorPVCResizePlugin</code>
+    Takes effect only when <code>ExecutorPVCResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.2.0</td>
@@ -2177,7 +2265,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>0.5</code></td>
   <td>
     The PVC usage ratio (used / capacity) above which the driver triggers a resize.
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorPVCResizePlugin</code>
+    Takes effect only when <code>ExecutorPVCResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.2.0</td>
@@ -2187,7 +2275,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td><code>1.0</code></td>
   <td>
     The factor to grow PVC storage by, relative to the current request.
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorPVCResizePlugin</code>
+    Takes effect only when <code>ExecutorPVCResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.2.0</td>
@@ -2198,7 +2286,7 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>
     The upper bound of the PVC storage request that the resize plugin can grow to.
     By default, it is <code>Long.MaxValue</code>, which means no upper bound.
-    Takes effect only when <code>org.apache.spark.scheduler.cluster.k8s.ExecutorPVCResizePlugin</code>
+    Takes effect only when <code>ExecutorPVCResizePlugin</code>
     is registered via <code>spark.plugins</code>.
   </td>
   <td>4.4.0</td>

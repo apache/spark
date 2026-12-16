@@ -99,7 +99,8 @@ private[spark] object UI {
       "spark.decommission.enabled is true, the shuffle data is kept outside the executors " +
       "(through either spark.shuffle.service.enabled or a ShuffleDataIO with reliable " +
       "storage), and the cluster manager can hold executors: Standalone, YARN, and " +
-      "Kubernetes with spark.kubernetes.allocation.pods.allocator=direct.")
+      "Kubernetes with spark.kubernetes.allocation.pods.allocator=direct. On a Standalone " +
+      "Master, this also gates the hold and resume actions of the Master REST API.")
     .version("4.4.0")
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .booleanConf
@@ -131,6 +132,19 @@ private[spark] object UI {
     .version("4.0.0")
     .booleanConf
     .createWithDefault(true)
+
+  val UI_THREAD_DUMP_DOWNLOAD_IN_BROWSER_ENABLED =
+    ConfigBuilder("spark.ui.threadDump.downloadInBrowser.enabled")
+      .internal()
+      .doc("Whether the Download button on the executor thread dump page builds the file in " +
+        "the browser from the dump embedded in the page. When disabled, the button is a link " +
+        "with the whole dump inlined into a data: URI, which browsers truncate at the first " +
+        "'#' (a character that thread names contain). This is a kill switch to restore the " +
+        "old link if building the file in the browser causes a regression.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   val UI_HEAP_HISTOGRAM_ENABLED = ConfigBuilder("spark.ui.heapHistogramEnabled")
     .doc("Whether to show a link for executor heap histogram in Executor page.")
@@ -280,6 +294,20 @@ private[spark] object UI {
   val PROXY_REDIRECT_URI = ConfigBuilder("spark.ui.proxyRedirectUri")
     .doc("Proxy address to use when responding with HTTP redirects.")
     .version("3.0.0")
+    .stringConf
+    .createOptional
+
+  val CUSTOM_DRIVER_LOG_URL = ConfigBuilder("spark.ui.custom.driver.log.url")
+    .doc("Specifies a custom Spark driver log URL to support an external log service instead " +
+      "of using cluster managers' application log URLs in the Spark UI. Spark supports some " +
+      "path variables via patterns, which vary by cluster manager. Please check the " +
+      "documentation for your cluster manager to see which patterns are supported, if any. " +
+      "The resulting log URLs are recorded in the event log, so they also take effect when the " +
+      "application is viewed in the History Server. The new log URLs must be permanent, " +
+      "otherwise the driver log links may become dead links. Currently, only the Kubernetes " +
+      "cluster manager supports this configuration; other cluster managers ignore it.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .stringConf
     .createOptional
 
