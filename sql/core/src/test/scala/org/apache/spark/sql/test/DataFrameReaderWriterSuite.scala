@@ -712,11 +712,41 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
 
     // when users do not specify the schema
     val e = intercept[AnalysisException] { dfReader.load() }
-    assert(e.getMessage.contains("A schema needs to be specified when using"))
+    checkError(
+      exception = e,
+      condition = "UNABLE_TO_INFER_SCHEMA",
+      parameters = Map("format" -> "org.apache.spark.sql.sources.AllDataTypesScanSource"),
+      sqlState = "42KD9")
 
     // when users specify the schema
     val inputSchema = new StructType().add("s", StringType, nullable = false)
     assert(dfReader.schema(inputSchema).load().count() == 10)
+  }
+
+  test("read a data source that does not support reads") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.format(classOf[WriteOnlyDataSourceForTest].getName).load()
+      },
+      condition = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+      parameters = Map("description" -> classOf[WriteOnlyDataSourceForTest].getName),
+      sqlState = "0A000")
+  }
+
+  test("read a table whose storage option conflicts with an extra option") {
+    withTable("t1151") {
+      sql("CREATE TABLE t1151 (a INT) USING parquet OPTIONS (k 'v1')")
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read.option("k", "v2").table("t1151").collect()
+        },
+        condition = "CONFLICTING_EXTRA_OPTION_WITH_TABLE_PROPERTY",
+        parameters = Map(
+          "table" -> "`spark_catalog`.`default`.`t1151`",
+          "key" -> "'k'",
+          "config" -> "\"spark.sql.legacy.extraOptionsBehavior.enabled\""),
+        sqlState = "42710")
+    }
   }
 
   test("text - API and behavior regarding schema") {
@@ -1645,4 +1675,12 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
       exception = intercept[SparkIllegalArgumentException](dataFrameWriter.save()),
       condition = "_LEGACY_ERROR_TEMP_2047")
   }
+}
+
+class WriteOnlyDataSourceForTest extends CreatableRelationProvider {
+  override def createRelation(
+      sqlContext: SQLContext,
+      mode: SaveMode,
+      parameters: Map[String, String],
+      data: DataFrame): BaseRelation = null
 }

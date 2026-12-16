@@ -204,8 +204,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // if the column names do not match.
       val adjustedColumns = tableCols.map { col =>
         query.resolve(Seq(col), resolver).getOrElse {
-          val inputColumns = query.schema.map(_.name).mkString(", ")
-          throw QueryCompilationErrors.cannotResolveColumnGivenInputColumnsError(col, inputColumns)
+          throw QueryCompilationErrors.unresolvedColumnError(
+            Seq(col), query.schema.map(_.name).toArray)
         }
       }
 
