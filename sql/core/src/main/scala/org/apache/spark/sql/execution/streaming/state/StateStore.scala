@@ -1951,7 +1951,29 @@ object StateStore extends Logging {
       processUnloadedOnly: Boolean = false): Unit = {
     logDebug("Doing maintenance")
     if (SparkEnv.get == null) {
-      throw new IllegalStateException("SparkEnv not active, cannot do maintenance on StateStores")
+      val (providers, pools) = loadedProviders.synchronized {
+        if (maintenanceTask != null) maintenanceTask.stop()
+        val providers = loadedProviders.toSeq
+        loadedProviders.clear()
+        (providers, Seq(highPriorityThreadPool, lowPriorityThreadPool).filter(_ != null))
+      }
+      pools.foreach(_.shutdown())
+      pools.foreach(_.awaitStop())
+      val queued = Iterator.continually(unloadedProvidersToClose.poll()).takeWhile(_ != null)
+        .map { case (id, provider, _) => (id, provider) }
+      val error = new IllegalStateException(
+        "SparkEnv not active, cannot do maintenance on StateStores")
+      (providers.iterator ++ queued).foreach { case (id, provider) =>
+        provider.maintenanceLock.writeLock().lock()
+        try {
+          closeProvider(id, provider)
+        } catch {
+          case NonFatal(e) => error.addSuppressed(e)
+        } finally {
+          provider.maintenanceLock.writeLock().unlock()
+        }
+      }
+      throw error
     }
 
     // Providers that couldn't be processed now and need to be added back to the queue
