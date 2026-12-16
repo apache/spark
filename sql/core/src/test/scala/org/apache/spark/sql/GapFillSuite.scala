@@ -1327,19 +1327,54 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("MAX GAP compares the elapsed time across a daylight saving change") {
-    // From midnight of 2026-10-31 to midnight of 2026-11-02 is 49 hours in the session time zone.
+  test("MAX GAP adds its whole days to a TIMESTAMP as calendar days") {
+    // A gap is too long when the earlier time plus MAX GAP comes before the later time, with `+`
+    // in the session time zone. The clocks move back on 2026-11-01 and forward on 2026-03-08.
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
-      def query(maxGap: String): DataFrame =
-        sql("SELECT CAST(ts AS STRING) FROM VALUES (TIMESTAMP '2026-10-31 00:00:00'), " +
-          "(TIMESTAMP '2026-11-02 00:00:00') AS t(ts) GAP FILL (ORDER BY ts " +
-          s"BIN WIDTH INTERVAL 1 DAY MAX GAP $maxGap)")
-      checkAnswer(query("INTERVAL 48 HOURS"),
-        Seq(Row("2026-10-31 00:00:00"), Row("2026-11-02 00:00:00")))
-      checkAnswer(query("INTERVAL 49 HOURS"),
-        Seq(Row("2026-10-31 00:00:00"), Row("2026-11-01 00:00:00"), Row("2026-11-02 00:00:00")))
+      def query(first: String, second: String, maxGap: String): DataFrame =
+        sql("SELECT CAST(ts AS STRING), v, is_generated FROM VALUES " +
+          s"(TIMESTAMP '$first', 1), (TIMESTAMP '$second', 2) AS t(ts, v) GAP FILL (ORDER BY ts " +
+          s"BIN WIDTH INTERVAL 1 DAY MAX GAP $maxGap FILL (v FFILL) IS_GENERATED)")
+      val fallBack = Seq(Row("2026-10-31 00:00:00", 1, false), Row("2026-11-02 00:00:00", 2, false))
+      // Two calendar days are 49 hours here. 48 HOURS is the same interval as 2 DAYS.
+      Seq("INTERVAL 2 DAYS", "INTERVAL 48 HOURS").foreach { maxGap =>
+        checkAnswer(query("2026-10-31 00:00:00", "2026-11-02 00:00:00", maxGap),
+          fallBack :+ Row("2026-11-01 00:00:00", 1, true))
+      }
+      checkAnswer(
+        query("2026-10-31 00:00:00", "2026-11-02 00:00:00", "INTERVAL '1 23' DAY TO HOUR"),
+        fallBack)
+      // Two calendar days and 30 minutes are 47 hours and 30 minutes here, more than 2 DAYS.
+      checkAnswer(query("2026-03-07 00:00:00", "2026-03-09 00:30:00", "INTERVAL 2 DAYS"),
+        Seq(Row("2026-03-07 00:00:00", 1, false), Row("2026-03-09 00:30:00", 2, false)))
+      // The gap from the range start is measured the same way.
+      checkAnswer(
+        sql("SELECT CAST(ts AS STRING), is_generated FROM VALUES " +
+          "(TIMESTAMP '2026-11-02 00:00:00') AS t(ts) GAP FILL (ORDER BY ts BIN WIDTH " +
+          "INTERVAL 1 DAY RANGE BETWEEN TIMESTAMP '2026-10-31 00:00:00' " +
+          "AND TIMESTAMP '2026-11-02 00:00:01' MAX GAP INTERVAL 2 DAYS IS_GENERATED)"),
+        Seq(
+          Row("2026-10-31 00:00:00", true),
+          Row("2026-11-01 00:00:00", true),
+          Row("2026-11-02 00:00:00", false)))
+      // A MAX GAP under a day is exact time. From 00:30 before the clocks move back to 01:30
+      // after it is 2 hours, with the bin starts 01:00, 01:30 and again 01:00 between them.
+      def subDay(maxGap: String): DataFrame =
+        sql("SELECT count(*) FROM VALUES (TIMESTAMP '2026-11-01 00:30:00'), " +
+          "(TIMESTAMP '2026-11-01 01:30:00-08:00') AS t(ts) GAP FILL (ORDER BY ts " +
+          s"BIN WIDTH INTERVAL 30 MINUTES MAX GAP $maxGap)")
+      checkAnswer(subDay("INTERVAL 90 MINUTES"), Row(2L))
+      checkAnswer(subDay("INTERVAL 2 HOURS"), Row(5L))
+      // A sum too large for a long comes after every time, so the gap to the range end is not
+      // too long.
+      checkAnswer(
+        sql("SELECT CAST(ts AS STRING), v FROM VALUES (TIMESTAMP '2026-01-01 00:00:00', 1) " +
+          "AS t(ts, v) GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES RANGE BETWEEN " +
+          "TIMESTAMP '2026-01-01 00:00:00' AND TIMESTAMP '2026-01-01 01:00:00' " +
+          "MAX GAP INTERVAL '106751991 04:00:54.775807' DAY TO SECOND FILL (v FFILL))"),
+        Seq("00:00", "00:15", "00:30", "00:45").map(time => Row(s"2026-01-01 $time:00", 1)))
     }
   }
 

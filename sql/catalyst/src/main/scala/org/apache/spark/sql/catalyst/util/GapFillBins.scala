@@ -74,6 +74,10 @@ class GapFillBins(
   private val maxBinStart = if (isDate) MAX_BIN_START_DAYS else MAX_BIN_START
   private val rangeStart = range.map(_._1).getOrElse(Long.MinValue)
   private val rangeEnd = range.map(_._2).getOrElse(Long.MaxValue)
+  // Only a MAX GAP of a day or more, in a zone whose offset changes, adds calendar days that are
+  // not 24 hours long. Otherwise adding it is exact time, and `tooLong` needs no zone.
+  private val maxGapAddsCalendarDays =
+    !isDate && maxGap.exists(_ >= MICROS_PER_DAY) && !zone.getRules.isFixedOffset
 
   /** Returns the number and the start of the bin that holds `time`. */
   def binOf(time: Long): (Long, Long) = {
@@ -226,17 +230,27 @@ class GapFillBins(
     }
   }
 
-  // MAX GAP compares microseconds, so a DATE gap counts 24 hours a day. For a TIMESTAMP time
-  // column it compares the exact elapsed time, while the grid adds whole days as calendar days in
-  // `zone`. So across a daylight saving change, a gap of a whole number of days is an hour longer
-  // or shorter than that many days of MAX GAP. A gap too long for a long is longer than any MAX
-  // GAP.
+  // A gap is too long when `from` plus MAX GAP comes before `to`. MAX GAP is added as `+` and a
+  // window RANGE frame add an interval to a TIMESTAMP, and as the grid adds BIN WIDTH: its whole
+  // days are calendar days in `zone`, and the rest is exact time. So a gap of n calendar days is
+  // not longer than MAX GAP n DAYS, also when the clocks change in it, and 48 HOURS is the same
+  // as 2 DAYS. A sum too large for a long comes after every time. Without calendar days, the
+  // gap is compared as exact time: a DATE gap counts 24 hours a day, and a gap too long for a
+  // long is longer than any MAX GAP.
   private def tooLong(from: Long, to: Long): Boolean = maxGap.exists { max =>
-    try {
-      val length = Math.subtractExact(to, from)
-      (if (isDate) Math.multiplyExact(length, MICROS_PER_DAY) else length) > max
-    } catch {
-      case _: ArithmeticException => true
+    if (maxGapAddsCalendarDays) {
+      try {
+        DateTimeUtils.timestampAddDayTime(from, max, zone) < to
+      } catch {
+        case _: ArithmeticException => false
+      }
+    } else {
+      try {
+        val length = Math.subtractExact(to, from)
+        (if (isDate) Math.multiplyExact(length, MICROS_PER_DAY) else length) > max
+      } catch {
+        case _: ArithmeticException => true
+      }
     }
   }
 
