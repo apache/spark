@@ -384,14 +384,41 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
         }
         val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
           .filter(_.contains("is never evicted, so its state grows without limit"))
-        Seq(("left", "`lt` >= `rt`"), ("right", "`rt` >= `lt`")).foreach { case (side, fix) =>
-          assert(warnings.exists(w =>
-            w.contains(s"The $side input of a stream-stream $joinTypeSql join") &&
-              w.contains(s"such as $fix - INTERVAL 10 MINUTES")), warnings)
-        }
+        Seq(("left", "leftTime >= rightTime"), ("right", "rightTime >= leftTime"))
+          .foreach { case (side, fix) =>
+            assert(warnings.exists(w =>
+              w.contains(s"The $side input of a stream-stream $joinTypeSql join") &&
+                w.contains(s"such as $fix - INTERVAL 10 MINUTES")), warnings)
+          }
         assert(warnings.forall(_.contains("does not rise with the other input's watermark")),
           warnings)
       }
+    }
+  }
+
+  // The warning depends on the side, not only on the join type. In a left outer join, the
+  // conjunct `lt > rt - INTERVAL 5 SECONDS` gives the left input a cutoff that rises, while the
+  // right input, whose unmatched rows the join does not emit, is bounded only through the
+  // negative-sign conjunct, so only the right input is never evicted.
+  test("a new left_outer join logs that only its right input, bounded only by a negative-sign " +
+      "conjunct, grows without limit") {
+    withJoinStateVersion(2) {
+      val (leftInput, rightInput, left, right) = inputs()
+      val joined = left.join(right,
+        expr(s"$negativeSign AND lt > rt - INTERVAL 5 SECONDS"), "left_outer")
+        .select($"leftKey", $"lt".cast("long"))
+      val logAppender = new LogAppender("never evicted input")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(joined)(
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (1, 50L)), AddData(rightInput, (1, 52L)))),
+          CheckNewAnswer(Row(1, 50L)))
+      }
+      val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("is never evicted, so its state grows without limit"))
+      assert(warnings.size == 1, warnings)
+      assert(warnings.head.contains("The right input of a stream-stream LEFT OUTER join"))
+      assert(warnings.head.contains("such as rightTime >= leftTime - INTERVAL 10 MINUTES"))
     }
   }
 
