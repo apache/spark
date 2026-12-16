@@ -403,8 +403,9 @@ class SQLFunctionSuite extends SharedSparkSession {
           assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq(outerAttr))
           assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
         }
-        // The enclosing query reads the nondeterministic item, which keeps the HAVING Filter
-        // above the Projects, so the decorrelated join is above the Aggregate.
+        // The enclosing query reads the nondeterministic item, which the Aggregate computes, so
+        // the HAVING Filter is not pushed below the Aggregate and the decorrelated join is above
+        // it.
         val nondeterministic = sql(query(s"$name, r >= 0", "count(*) * rand()"))
         checkAnswer(nondeterministic, Row(1, true) :: Row(2, true) :: Nil)
         checkOuterAttrs(nondeterministic)

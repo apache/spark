@@ -763,7 +763,7 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         s"EXISTS (SELECT 1 FROM $t " +
           s"WHERE t.th BETWEEN min($testTable.bonus) AND max($testTable.bonus))",
         Row(1, 2, true) :: Row(2, 2, true) :: Nil),
-      // The aggregate of the subquery is also aliased and referenced in the SELECT list.
+      // The outer aggregate in the subquery is also aliased and referenced in the SELECT list.
       ("dept, max(bonus) AS mb, mb + 100 AS mb100",
         "dept, max(bonus) AS mb, max(bonus) + 100 AS mb100",
         s"EXISTS (SELECT 1 FROM $t WHERE t.th > max($testTable.bonus))",
@@ -869,22 +869,51 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     checkAnswer(dfOverCnt, Row(1, 2) :: Row(2, 2) :: Nil)
     assert(outerAttrNames(dfOverCnt) === Seq("dept"))
     assert(joinInputs(dfOverCnt) === Seq("dept"))
-    // The reference also stays as written in a subquery that holds an aggregate, here in a nested
-    // scalar subquery, which the rule does not skip.
+    // The written-out form, whose HAVING Filter is directly over the Aggregate, keeps dept as its
+    // outer attribute when the Aggregate also outputs dept, as before, so the plan of this query,
+    // which analyzes already, does not change. Its enclosing query selects d10, which the
+    // subquery reads. The single-pass analyzer keeps `outer(dept) * 10` in this form.
+    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      val writtenOut = sql(s"SELECT dept, d10, cnt FROM (SELECT dept, dept * 10 AS d10, " +
+        s"count(*) AS cnt, count(*) > 1 AS multi FROM $testTable GROUP BY dept, dept * 10 " +
+        s"HAVING cnt > 100 OR $exists)")
+      checkAnswer(writtenOut, Row(1, 10, 2) :: Row(2, 20, 2) :: Nil)
+      val subquery = writtenOut.queryExecution.analyzed.collect {
+        case f: Filter => f.condition.collect { case e: Exists => e }
+      }.flatten.head
+      assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("dept"))
+    }
+    // The reference also stays as written in a subquery whose only aggregate is in a nested
+    // scalar subquery and reads no outer column.
     val nested = sql(s"SELECT dept, dept * 10 AS d10, count(*) AS cnt, cnt > 1 AS multi " +
       s"FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS (SELECT 1 FROM " +
       s"VALUES (10, 1), (20, 2) AS s(x, y) WHERE s.x = $testTable.dept * 10 AND " +
       "s.y < (SELECT max(u.z) FROM VALUES (5) AS u(z)))")
     checkAnswer(nested, Row(1, 10, 2, true) :: Row(2, 20, 2, true) :: Nil)
     assert(outerAttrNames(nested) === Seq("dept"))
-    // A grouping expression over a column that the Projects do not carry, as with GROUP BY
-    // dept * 10 alone, is pointed at the output that carries it, d10. The single-pass analyzer
-    // does not resolve this form.
+    // Next to an outer aggregate, for which the rule compares the subquery with the outputs of
+    // the Projects, the reference also stays as written, while the outer aggregate is pointed at
+    // the output that carries it. The single-pass analyzer does not resolve this form.
     withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
-      val overUncarried = sql(s"SELECT cnt FROM (SELECT dept * 10 AS d10, count(*) AS cnt, " +
-        s"cnt > 1 AS multi FROM $testTable GROUP BY dept * 10 HAVING cnt > 100 OR $exists)")
-      checkAnswer(overUncarried, Row(2) :: Row(2) :: Nil)
-      assert(outerAttrNames(overUncarried) === Seq("d10"))
+      val nextToOuterAggregate = sql(s"SELECT dept, dept * 10 AS d10, count(*) AS cnt, " +
+        s"cnt > 1 AS multi FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS (SELECT 1 " +
+        s"FROM VALUES (10, 1200), (20, 1200) AS s(x, y) WHERE s.x = $testTable.dept * 10 AND " +
+        s"s.y < max($testTable.bonus))")
+      checkAnswer(nextToOuterAggregate, Row(2, 20, 2, true) :: Nil)
+      assert(outerAttrNames(nextToOuterAggregate) === Seq("dept", "max(bonus)"))
+    }
+    // A grouping expression over a column that the Projects do not carry, as with GROUP BY
+    // dept * 10 alone, is pointed at the output that carries it, d10. So is the written-out form,
+    // whose HAVING Filter is directly over the Aggregate, and both record d10 as the outer
+    // attribute, because the Aggregate does not output dept. The single-pass analyzer does not
+    // resolve these forms.
+    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      Seq("cnt > 1", "count(*) > 1").foreach { multi =>
+        val overUncarried = sql(s"SELECT cnt FROM (SELECT dept * 10 AS d10, count(*) AS cnt, " +
+          s"$multi AS multi FROM $testTable GROUP BY dept * 10 HAVING cnt > 100 OR $exists)")
+        checkAnswer(overUncarried, Row(2) :: Row(2) :: Nil)
+        assert(outerAttrNames(overUncarried) === Seq("d10"))
+      }
     }
     // When the SELECT list renames dept, the Project directly under the HAVING Filter does not
     // output dept, so the reference to dept is pointed at the renamed column d, which the subquery

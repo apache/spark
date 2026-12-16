@@ -240,6 +240,23 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     checkOuterAttrs(df)
   }
 
+  test("EXISTS predicate subquery over a select of an aggregation with an outer aggregate in " +
+    "its condition") {
+    // `max(dept.outer())` resolves against the select, which passes through md, the column that
+    // the aggregation computes as `max(dept)`, so the outer aggregate is pointed at md, as when
+    // the filter is directly over the aggregation.
+    val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
+    val s = Seq(2, 3).toDF("x")
+    val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
+    def exists: Column = s.where($"x" > max($"dept".outer())).exists()
+    val df = agg.select($"dept", $"md").where(exists)
+    checkAnswer(df, agg.where(exists))
+    checkAnswer(df, Row(1, 1) :: Row(2, 2) :: Nil)
+    val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+    assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("md"))
+    assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
+  }
+
   test("EXISTS predicate subquery over a select of an aggregation that carries an outer " +
     "aggregate") {
     // count(*) without outer columns is an aggregate of the subquery, which its condition cannot
