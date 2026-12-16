@@ -21,6 +21,7 @@ import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Exists, SubExprUtils}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join}
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
 class DataFrameSubquerySuite extends SharedSparkSession {
@@ -249,12 +250,14 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     val s = Seq(2, 3).toDF("x")
     val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
     def exists: Column = s.where($"x" > max($"dept".outer())).exists()
-    val df = agg.select($"dept", $"md").where(exists)
-    checkAnswer(df, agg.where(exists))
-    checkAnswer(df, Row(1, 1) :: Row(2, 2) :: Nil)
-    val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
-    assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("md"))
-    assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
+    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      val df = agg.select($"dept", $"md").where(exists)
+      checkAnswer(df, agg.where(exists))
+      checkAnswer(df, Row(1, 1) :: Row(2, 2) :: Nil)
+      val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+      assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("md"))
+      assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
+    }
   }
 
   test("EXISTS predicate subquery over a select of an aggregation that carries an outer " +

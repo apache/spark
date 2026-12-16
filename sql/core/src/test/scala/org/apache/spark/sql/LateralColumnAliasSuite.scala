@@ -794,7 +794,9 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         s"SELECT $list FROM $testTable GROUP BY dept HAVING $having"
       checkAnswer(sql(query(inlineSelectList)), expected)
       // The single-pass analyzer does not resolve the queries with lateral column aliases yet.
-      withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withSQLConf(
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
         checkAnswer(sql(query(selectList)), expected)
       }
     }
@@ -845,7 +847,9 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       val direct = "SELECT dept FROM t GROUP BY dept " +
         "HAVING EXISTS (SELECT 1 FROM VALUES (15), (35) AS s(x) WHERE s.x > max(t.v))"
       // The single-pass analyzer does not resolve the first two queries.
-      withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withSQLConf(
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
         checkAnswer(sql(lateralAlias),
           Row("a", 2, true) :: Row("b", 2, true) :: Row("c", 1, false) :: Nil)
         checkAnswer(sql(writtenOut), Row(10, 2) :: Row(20, 1) :: Nil)
@@ -943,7 +947,9 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // Next to an outer aggregate, for which the rule compares the subquery with the outputs of
     // the Projects, the reference also stays as written, while the outer aggregate is pointed at
     // the output that carries it. The single-pass analyzer does not resolve this form.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
       val nextToOuterAggregate = sql(s"SELECT dept, dept * 10 AS d10, count(*) AS cnt, " +
         s"cnt > 1 AS multi FROM $testTable GROUP BY dept, dept * 10 HAVING EXISTS (SELECT 1 " +
         s"FROM VALUES (10, 1200), (20, 1200) AS s(x, y) WHERE s.x = $testTable.dept * 10 AND " +
@@ -956,7 +962,9 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // whose HAVING Filter is directly over the Aggregate, and both record d10 as the outer
     // attribute, because the Aggregate does not output dept. The single-pass analyzer does not
     // resolve these forms.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
       Seq("cnt > 1", "count(*) > 1").foreach { multi =>
         val overUncarried = sql(s"SELECT cnt FROM (SELECT dept * 10 AS d10, count(*) AS cnt, " +
           s"$multi AS multi FROM $testTable GROUP BY dept * 10 HAVING cnt > 100 OR $exists)")
@@ -987,7 +995,9 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     // output dept, so the reference to dept is pointed at the renamed column d, which the subquery
     // then records as an outer attribute, and the decorrelated join still computes `dept * 10`
     // instead of reading d10. The single-pass analyzer does not resolve the renamed form yet.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
       def renamed(select: String, item: String, having: String): String =
         s"SELECT $select FROM (SELECT dept AS d, dept * 10 AS d10, count(*) AS cnt, $item AS r " +
           s"FROM $testTable GROUP BY dept, dept * 10 HAVING $having)"

@@ -4875,8 +4875,12 @@ object ResolveExpressionsWithNamePlaceholders extends Rule[LogicalPlan] {
  * its outer attributes, and an expression that holds such an aggregate is still compared with the
  * outputs of the Aggregate, so that the queries that this case accepts keep their plans and
  * results. The outer attributes of the other subquery expressions of such a Filter read a column
- * that the Aggregate does not output, such as dept after `outer(dept) * 10` is updated under
- * GROUP BY dept * 10, which the Filter cannot evaluate.
+ * that the Aggregate does not output, such as dept when the subquery references `outer(dept) * 10`
+ * under GROUP BY dept * 10. The legacy way would point `outer(dept) * 10` at the output that
+ * computes `dept * 10`, such as d10, but keep dept, which the Filter cannot evaluate. So when the
+ * update changes the plan of such a subquery expression, the expression gets the outer references
+ * of the updated plan, such as d10, as its outer attributes; when the plan does not change, it
+ * keeps its outer attributes.
  *
  * With `spark.sql.analyzer.updateOuterReferencesOverProjects.enabled` off, the rule handles only
  * a Filter directly over an Aggregate, and every subquery expression in the legacy way.
