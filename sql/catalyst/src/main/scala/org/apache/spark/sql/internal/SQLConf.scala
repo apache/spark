@@ -4930,13 +4930,15 @@ object SQLConf {
       .doc("When true, a watermark on a window struct column tracks the end of the window, " +
         "and dropDuplicatesWithinWatermark keeps a key until the end of its window plus the " +
         "delay. When false, both read the struct as a timestamp, which gives a meaningless " +
-        "time. State eviction and late-row predicates use the second field when false; " +
-        "stream-stream join state format 4 keeps its old two-field row read. Set this kill " +
-        "switch before a query first runs with the fix: changing it later cannot move back " +
-        "an advanced watermark, and stored deduplication expiries do not change. A window " +
-        "input may stop advancing its watermark, but another input can still advance the " +
-        "global watermark under the max policy. A state format 4 join can need a new " +
-        "checkpoint when its indexed field changes.")
+        "time: a watermark on the struct stays near 1970, and a deduplication key on a window " +
+        "of a watermarked timestamp column expires in the micro-batch that stores it. State " +
+        "eviction and late-row predicates use the second field when false; " +
+        "stream-stream join state format 4 keeps its old two-field row read. A new query " +
+        "records the value in its checkpoint, and a restart keeps the recorded value. A " +
+        "checkpoint written before Spark 4.4 does not record it and uses false, because its " +
+        "stored deduplication expiries and state format 4 time indexes come from that read. " +
+        "Setting this conf has no effect on a query restarted from a checkpoint; only a new " +
+        "checkpoint takes the session value.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

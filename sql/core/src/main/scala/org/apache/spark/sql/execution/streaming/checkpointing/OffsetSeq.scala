@@ -210,6 +210,7 @@ object OffsetSeqMetadata extends Logging {
     DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER,
     ALLOW_EXCEPT_ON_STREAMING_DATAFRAME,
     LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS,
+    STREAMING_WATERMARK_READ_WINDOW_END,
     REGEX_PATTERN_COST_ESTIMATE_VERSION,
     AVOID_DOUBLE_FILTER_EVAL,
     AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF
@@ -289,6 +290,9 @@ object OffsetSeqMetadata extends Logging {
     ALLOW_EXCEPT_ON_STREAMING_DATAFRAME.key -> "true",
     // A batch DataFrame as-of join on column names kept both key columns before this config.
     LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true",
+    // A checkpoint written before Spark 4.4 keeps reading a window struct the old way: its
+    // stored dedup expiries and join state format 4 time indexes come from that read.
+    STREAMING_WATERMARK_READ_WINDOW_END.key -> "false",
     REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
     AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false"
   )
