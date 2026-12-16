@@ -3239,7 +3239,11 @@ object SQLConf {
         "4.4, so an operator that clusters rows by the column can skip its shuffle. That holds " +
         "only for a transform that maps equal values to one partition key, e.g. a connector's " +
         "bucket of a collation key. For a transform that does not, such as a bucket of the raw " +
-        "bytes, the operator splits equal values and returns wrong results.")
+        "bytes, the operator splits equal values and returns wrong results. The previous rule is " +
+        "restored as a whole, so this also applies to the partitioning a broadcast hash join or " +
+        "a one-side shuffle reports over such a column, e.g. for a join on " +
+        "`f.b = c.s COLLATE UTF8_BINARY`, which can then return wrong results whatever the " +
+        "connector does.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

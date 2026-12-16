@@ -3724,6 +3724,70 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62150: a grouped map over a transform of a collated or floating point column " +
+      "shuffles") {
+    // A grouped map clusters rows by its grouping column as it is, like an aggregate, so a
+    // transform that splits equal values must not stand in for it.
+    import testImplicits._
+    withFunction(UnboundStringBucketFunction) {
+      createTable("collated", Array(Column.create("s", StringType("UTF8_LCASE"))),
+        Array(bucket(separatingBucketCount, "s")))
+      sql("INSERT INTO testcat.ns.collated VALUES ('A'), ('a')")
+      val df = spark.table("testcat.ns.collated").groupBy($"s").as[String, String]
+        .mapGroups((_, rows) => rows.size).toDF("n")
+      checkAnswer(df, Seq(Row(2)))
+      assert(shuffleCount(df) == 1)
+    }
+    withFunction(SignBitFunction) {
+      createTable("signed", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("sign_bit", Expressions.column("d"))))
+      sql("INSERT INTO testcat.ns.signed VALUES (0.0D), (-0.0D)")
+      val df = spark.table("testcat.ns.signed").groupBy($"d").as[Double, Double]
+        .mapGroups((_, rows) => rows.size).toDF("n")
+      checkAnswer(df, Seq(Row(2)))
+      assert(shuffleCount(df) == 1)
+
+      // A cogroup clusters both sides by their grouping columns as they are, so with the
+      // one-side shuffle on, two `sign_bit` sides must not pair as they stand.
+      createTable("signed2", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("sign_bit", Expressions.column("d"))))
+      sql("INSERT INTO testcat.ns.signed2 VALUES (-0.0D), (0.0D), (2.0D)")
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val left = spark.table("testcat.ns.signed").groupBy($"d").as[Double, Double]
+        val right = spark.table("testcat.ns.signed2").groupBy($"d").as[Double, Double]
+        val cogrouped = left.cogroup(right) { (key, l, r) =>
+          Iterator((math.abs(key), l.size, r.size))
+        }.toDF("d", "l", "r")
+        checkAnswer(cogrouped, Seq(Row(0.0, 2, 2), Row(2.0, 0, 1)))
+      }
+    }
+  }
+
+  test("SPARK-62150: a one-side shuffle is laid out on the covering positions of a layout") {
+    // `(identity(id), bucket(n, s))` over a collated `s` is projected onto `identity(id)` for a
+    // join on `(id, s)`, so the other side is shuffled onto that and the keyed side keeps its
+    // layout. Laying the other side out on the bucket of `s` too would split 'A' from 'a'.
+    withFunction(UnboundStringBucketFunction) {
+      val cols =
+        Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
+      createTable("t1", cols, Array(identity("id"), bucket(separatingBucketCount, "s")))
+      createTable("u", cols, Array.empty)
+      sql("INSERT INTO testcat.ns.t1 VALUES (1, 'A'), (2, 'b'), (3, 'C')")
+      sql("INSERT INTO testcat.ns.u VALUES (1, 'a'), (2, 'B'), (4, 'd')")
+      withSQLConf(
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val df = sql("SELECT id FROM testcat.ns.t1 WHERE EXISTS " +
+          "(SELECT 1 FROM testcat.ns.u WHERE u.id = t1.id AND u.s = t1.s)")
+        checkAnswer(df, Seq(Row(1), Row(2)))
+        assert(shuffleCount(df) == 1)
+      }
+    }
+  }
+
   test("SPARK-62150: a semi-join does not pair a bucket of a collated column beside a join key " +
       "expression") {
     // A broadcast hash join reports the streamed side's `(identity(id), bucket(n, s))` over its

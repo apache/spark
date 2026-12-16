@@ -1059,10 +1059,10 @@ case class KeyedPartitioning(
    *  - the expression *itself* is a cluster key, as a `years(ts)` under a clustering that names
    *    `years(ts)` rather than `ts`.
    *
-   * `EnsureRequirements.resolveKeyedPartitioning`, `EnsureRequirements.createKeyedShuffleSpecs`,
-   * `PartitioningCollection.reportedSpecOf`, `keysSatisfy` and `projectablePositions` all read
-   * this, so the predicate deciding whether a projection is needed and the ones choosing the
-   * positions to project onto, or refusing a spec that pairs on a position outside them, cannot
+   * `EnsureRequirements.resolveKeyedPartitioning`, `PartitioningCollection.reportedSpecOf`,
+   * `keysSatisfy`, `projectablePositions` and `KeyedShuffleSpec.coveringPositions` all read
+   * this, so the predicate deciding whether a projection is needed, the ones choosing the
+   * positions to project onto, and the one refusing to pair on a position outside them cannot
    * drift apart.
    *
    * Not the same question as `KeyedShuffleSpec.keyPositions`, and the two must not be merged. That
@@ -1118,8 +1118,9 @@ case class KeyedPartitioning(
    * also where the spec pairs the expression as its own cluster key. Unlike
    * `positionsCoveringClusterKeys`, this reads the references only, as `keyPositions` does. So it
    * counts a function of a cluster key that does not cover it (`KeyedPartitioning.coversKey`),
-   * e.g. a bucket of a collated column, which `createShuffleSpec` projects away;
-   * `EnsureRequirements.createKeyedShuffleSpecs` asks this of the projected layout too.
+   * e.g. a bucket of a collated column, which `createShuffleSpec` projects away and
+   * `KeyedShuffleSpec.isKeyCompatible` does not pair on; `mayCoPartition` asks this of a projected
+   * side too.
    */
   def meetsCoPartitionKeyRequirement(required: ClusteredDistribution): Boolean =
     !SQLConf.get.v2BucketingRequireAllClusterKeysForCoPartition ||
@@ -1419,7 +1420,7 @@ object KeyedPartitioning {
    * hash join reports a layout over its build side's key `ps.st.a`. An expression that is itself a
    * cluster key is not asked about. Spark cannot tell whether a connector's transform respects
    * the equality, so this holds for every transform. Some of Spark's own functions of a floating
-   * point value do respect it, and are read as paths of their own (`mapsEqualFloatsAlike`).
+   * point value do respect it, and are read as paths of their own (`readsThroughFloatFunction`).
    *
    * With `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled`, a reference
    * that is a cluster key covers it whatever `e` reads of it, as before SPARK-62150, for a
@@ -1461,7 +1462,8 @@ object KeyedPartitioning {
 
   /**
    * What an expression reads, see [[reads]]: whether it is a column or a part of one, and the
-   * parts of columns it reads.
+   * parts of columns it reads, or the functions of a floating point part it reads as paths of
+   * their own.
    */
   private case class Reads(extraction: Boolean, paths: Seq[Expression])
 
@@ -1479,9 +1481,10 @@ object KeyedPartitioning {
    * where that names the index's columns too. Conservatively, not an `element_at` with a default
    * value.
    *
-   * `paths` are the parts of columns `e` reads: `e` itself if it is one, or else each outermost
-   * one in it, those of an index included. One pass, since an index's paths are both what decides
-   * whether the element is a part and, if it is not, part of what `e` reads.
+   * `paths` are the parts of columns `e` reads, and the functions of a floating point part that
+   * are read as paths of their own (`readsThroughFloatFunction`): `e` itself if it is one, or else
+   * each outermost one in it, those of an index included. One pass, since an index's paths are both
+   * what decides whether the element is a part and, if it is not, part of what `e` reads.
    */
   private def reads(e: Expression): Reads = e match {
     case _: Attribute => Reads(extraction = true, Seq(e))
@@ -1490,32 +1493,34 @@ object KeyedPartitioning {
     case GetArrayItem(child, ordinal, _) => readsThroughIndex(e, child, ordinal)
     case ElementAt(child, index, None, _) if child.dataType.isInstanceOf[ArrayType] =>
       readsThroughIndex(e, child, index)
-    case _ if mapsEqualFloatsAlike(e) => Reads(extraction = false, Seq(e))
+    case Cast(child, _: IntegralType | _: DecimalType, _, _) => readsThroughFloatFunction(e, child)
+    case f: Floor if f.dataType == LongType => readsThroughFloatFunction(e, f.child)
+    case c: Ceil if c.dataType == LongType => readsThroughFloatFunction(e, c.child)
     case _ => Reads(extraction = false, e.children.flatMap(reads(_).paths))
   }
 
   /**
-   * Whether `e` maps the equal values of a floating point column, or a part of one, to one value
-   * of a type that stores equal values alike, so that it is a path of its own (see `reads`): a cast
-   * to an integral or decimal type, or `floor` or `ceil` returning `BIGINT`. Each maps `0.0` and
-   * `-0.0` to one value, and every NaN to one value, or fails on it under ANSI. A cast to `STRING`
-   * does not, since `0.0` and `-0.0` give different strings, and neither does such a function of
-   * anything but a column or a part of one, e.g. `CAST(d * 2 AS BIGINT)`, which is not asked about.
+   * What `e`, a cast of `child` to an integral or decimal type, or `floor` or `ceil` of it, reads.
+   * Such a function of a floating point column, or a part of one, maps its equal values to one
+   * value of a type that stores equal values alike, so `e` is then a path of its own: it maps
+   * `0.0` and `-0.0` to one value, and every NaN to one value, or fails on it under ANSI. A `FLOAT`
+   * widened to `DOUBLE` keeps every value apart as the `FLOAT` does, so it counts as the `FLOAT`. A
+   * cast to `STRING` does not, since `0.0` and `-0.0` give different strings, and neither does
+   * such a function of anything but a column or a part of one, e.g. `CAST(d * 2 AS BIGINT)`, which
+   * reads what its child reads. The child is read once, so a chain of such casts is read in one
+   * pass too.
    */
-  private def mapsEqualFloatsAlike(e: Expression): Boolean = e match {
-    case Cast(child, _: IntegralType | _: DecimalType, _, _) => isFloatingPart(child)
-    case f: Floor if f.dataType == LongType => isFloatingPart(f.child)
-    case c: Ceil if c.dataType == LongType => isFloatingPart(c.child)
-    case _ => false
-  }
-
-  /**
-   * Whether `e` is a `FLOAT` or `DOUBLE` column, or a part of one (`reads`), or such a `FLOAT`
-   * widened to `DOUBLE`, which keeps every value apart as the `FLOAT` does.
-   */
-  private def isFloatingPart(e: Expression): Boolean = e match {
-    case Cast(inner, DoubleType, _, _) if inner.dataType == FloatType => isFloatingPart(inner)
-    case _ => (e.dataType == FloatType || e.dataType == DoubleType) && reads(e).extraction
+  private def readsThroughFloatFunction(e: Expression, child: Expression): Reads = {
+    val part = child match {
+      case Cast(inner, DoubleType, _, _) if inner.dataType == FloatType => inner
+      case _ => child
+    }
+    val ofPart = reads(part)
+    if ((part.dataType == FloatType || part.dataType == DoubleType) && ofPart.extraction) {
+      Reads(extraction = false, Seq(e))
+    } else {
+      Reads(extraction = false, ofPart.paths)
+    }
   }
 
   /** What `e`, a part of `child`, reads. */

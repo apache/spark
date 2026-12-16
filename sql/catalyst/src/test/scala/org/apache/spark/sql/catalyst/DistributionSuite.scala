@@ -23,7 +23,7 @@ import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast, Ceil, CollationAwareMurmur3Hash, ElementAt, Expression, Floor, GetArrayItem, GetArrayStructFields, GetStructField, Length, Literal, Multiply, Pmod, Rand, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast, Ceil, CollationAwareMurmur3Hash, ElementAt, Expression, Floor, GetArrayItem, GetArrayStructFields, GetStructField, Length, Literal, Multiply, Pmod, Rand, SortOrder, StringSplit, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.ArrayData
@@ -611,6 +611,12 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     // element at it is a part of the array as well.
     checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, Cast(dbl, IntegerType)),
       0)), Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, dbl)), true)
+    // Nor an element of an array that is not a part of a column, e.g. one split out of a string
+    // of a DOUBLE, whose strings tell 0.0 from -0.0.
+    checkSatisfied(KeyedPartitioning(
+      Seq(GetArrayItem(StringSplit(Cast(dbl, StringType), Literal("x"), Literal(-1)), Literal(0))),
+      Seq(InternalRow(UTF8String.fromString("0.0")), InternalRow(UTF8String.fromString("-0.0")))),
+      ClusteredDistribution(Seq(dbl)), false)
     // Nor an element of a map, which `element_at` also reads, nor one with a default value.
     val map = AttributeReference("m", MapType(IntegerType, DoubleType))()
     checkSatisfied(KeyedPartitioning(Seq(ElementAt(map, Literal(1))),
@@ -631,8 +637,15 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     val deep = (1 to 30).foldLeft(Cast(collated, IntegerType): Expression) { (index, _) =>
       GetArrayItem(ints, Cast(index, IntegerType))
     }
+    // The same through casts of floating point elements to an integral index, each read once.
+    val doubles = AttributeReference("dbls", ArrayType(DoubleType))()
+    val deepCasts = (1 to 30).foldLeft(Cast(collated, DoubleType): Expression) { (element, _) =>
+      GetArrayItem(doubles, Cast(element, IntegerType))
+    }
     failAfter(Span(10, Seconds)) {
       checkSatisfied(transformedBy(deep), ClusteredDistribution(Seq(ints, collated)), false)
+      checkSatisfied(transformedBy(deepCasts), ClusteredDistribution(Seq(doubles, collated)),
+        false)
     }
 
     // Only what an expression reads of a reference decides whether that reference is covered: a
@@ -668,6 +681,19 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
         checkSatisfied(transformedBy(argument), ClusteredDistribution(Seq(col)), covers)
       }
     }
+
+    // Two sides pair through the reference form only where both cover their cluster key: a
+    // transform of a binary string does, the same transform of a collated one does not, so the
+    // two do not pair, in either order.
+    val bin = AttributeReference("bin", StringType)()
+    val keys = Seq(InternalRow(1), InternalRow(2))
+    val ofBinary = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(bin)), keys),
+      ClusteredDistribution(Seq(bin)))
+    val ofCollated = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(s)), keys),
+      ClusteredDistribution(Seq(s)))
+    assert(!ofBinary.areKeysCompatible(ofCollated, allowReduce = true))
+    assert(!ofCollated.areKeysCompatible(ofBinary, allowReduce = true))
+    assert(ofBinary.areKeysCompatible(ofBinary.copy(), allowReduce = true))
 
     // `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled` restores the rule
     // from before: a reference that is a cluster key covers it, whatever its type.
