@@ -1523,7 +1523,7 @@ private class BufferedRowsReader(
             }
             val childRow = row.toSeq(writeSchema)(writeIndex).asInstanceOf[InternalRow]
             val childWriteSchema = writeSchema.fields(writeIndex).dataType.asInstanceOf[StructType]
-            val childReadSchema = readSchema.fields(writeIndex).dataType.asInstanceOf[StructType]
+            val childReadSchema = readSchema.fields(readIndex).dataType.asInstanceOf[StructType]
             val resultValue = new Array[Any](fields.length)
             fields.zipWithIndex.foreach { case (childField, idx) =>
               val childValue = extractFieldValue(childField, childReadSchema,

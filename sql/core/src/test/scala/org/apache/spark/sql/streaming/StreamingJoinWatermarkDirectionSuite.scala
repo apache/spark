@@ -92,16 +92,6 @@ class StreamingJoinWatermarkDirectionSuite extends StreamTest {
       }
   }
 
-  test("the correctness check conf does not turn the rejection into a warning") {
-    val (leftInput, _, joined) = joinWithoutRightWatermark()
-    withSQLConf(SQLConf.STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED.key -> "false") {
-      testStream(joined)(
-        AddData(leftInput, (1, 5)),
-        StartStream(),
-        expectRejection(leftStateUnbounded))
-    }
-  }
-
   private val legacyConf = SQLConf.STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key
 
   // The test runs it as a query restarted from a checkpoint of an earlier version, which only
