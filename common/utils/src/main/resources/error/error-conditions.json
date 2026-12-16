@@ -1423,6 +1423,12 @@
     ],
     "sqlState" : "KD009"
   },
+  "CONFLICTING_EXTRA_OPTION_WITH_TABLE_PROPERTY" : {
+    "message" : [
+      "Failed to resolve the data source for the table <table> because its serde property has the duplicated key <key> with an extra option specified for this scan. To fix this, set <config> to `false` to ignore the extra options, or resolve the conflicting values of the same key."
+    ],
+    "sqlState" : "42710"
+  },
   "CONFLICTING_PARTITION_COLUMN_NAMES" : {
     "message" : [
       "Conflicting partition column names detected:",
@@ -8794,6 +8800,12 @@
     ],
     "sqlState" : "42802"
   },
+  "STATIC_PARTITION_AFTER_DYNAMIC_PARTITION" : {
+    "message" : [
+      "Static partition column <staticPartitionColumn> comes after dynamic partition column <dynamicPartitionColumn>. Partition columns with constant values must come before partition columns without them."
+    ],
+    "sqlState" : "42000"
+  },
   "STATIC_PARTITION_COLUMN_IN_INSERT_COLUMN_LIST" : {
     "message" : [
       "Static partition column <staticName> is also specified in the column list."
@@ -10287,6 +10299,11 @@
           "The <option> option when <config> is false, because Hadoop's line reader infers the codec from the file name extension. Remove the option."
         ]
       },
+      "DELETE_BY_SUBQUERY" : {
+        "message" : [
+          "DELETE with a subquery condition."
+        ]
+      },
       "DESC_TABLE_COLUMN_JSON" : {
         "message" : [
           "DESC TABLE COLUMN AS JSON not supported for individual columns."
@@ -10472,6 +10489,11 @@
       "MATERIALIZED_CTE_WITH_OUTER_REFERENCE" : {
         "message" : [
           "MATERIALIZED CTE referencing the outer query column <colName>."
+        ]
+      },
+      "MIXED_STREAMING_SOURCE_EXECUTION_MODES" : {
+        "message" : [
+          "Streaming sources that have no execution mode in common. Sources that support micro-batch: <microBatchSources>. Sources that support continuous: <continuousSources>."
         ]
       },
       "MULTIPLE_BUCKET_TRANSFORMS" : {
@@ -11611,16 +11633,6 @@
       "Column statistics serialization is not supported for column <colName> of data type: <dataType>."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1107" : {
-    "message" : [
-      "Table <table> declares <batchWrite> capability but <v2WriteClassName> is not an instance of <v1WriteClassName>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1108" : {
-    "message" : [
-      "Delete by condition with subquery is not supported: <condition>."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1109" : {
     "message" : [
       "Exec update failed: cannot translate expression to source filter: <f>."
@@ -11631,96 +11643,9 @@
       "Cannot delete from table <table> where <filters>."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1114" : {
-    "message" : [
-      "The streaming sources in a query do not have a common supported execution mode.",
-      "Sources support micro-batch: <microBatchSources>.",
-      "Sources support continuous: <continuousSources>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1120" : {
-    "message" : [
-      "Unsupported NamespaceChange <changes> in JDBC catalog."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1121" : {
-    "message" : [
-      "Table does not support <cmd>: <table>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1122" : {
-    "message" : [
-      "Table <table> is not a row-level operation table."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1123" : {
-    "message" : [
-      "Cannot rename a table with ALTER VIEW. Please use ALTER TABLE instead."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1127" : {
     "message" : [
       "Invalid partitionExprs specified: <sortOrders> For range partitioning use REPARTITION_BY_RANGE instead."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1128" : {
-    "message" : [
-      "Failed to resolve the schema for <format> for the partition column: <partitionColumn>. It must be specified manually."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1132" : {
-    "message" : [
-      "A schema needs to be specified when using <className>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1135" : {
-    "message" : [
-      "<className> is not a valid Spark SQL Data Source."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1137" : {
-    "message" : [
-      "Unable to resolve <name> given [<outputStr>]."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1143" : {
-    "message" : [
-      "The data to be inserted needs to have the same number of columns as the target table: target table has <targetSize> column(s) but the inserted data has <actualSize> column(s), which contain <staticPartitionsSize> partition column(s) having assigned constant values."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1144" : {
-    "message" : [
-      "The data to be inserted needs to have the same number of partition columns as the target table: target table has <targetSize> partition column(s) but the inserted data has <providedPartitionsSize> partition columns specified."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1145" : {
-    "message" : [
-      "<partKey> is not a partition column. Partition columns are <partitionColumns>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1146" : {
-    "message" : [
-      "Partition column <partColumn> have multiple values specified, <values>. Please only specify a single value."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1147" : {
-    "message" : [
-      "The ordering of partition columns is <partColumns>. All partition columns having constant values need to appear before other partition columns that do not have an assigned constant value."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1149" : {
-    "message" : [
-      "Fail to rebuild expression: missing key <filter> in `translatedFilterToExpr`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1151" : {
-    "message" : [
-      "Fail to resolve data source for the table <table> since the table serde property has the duplicated key <key> with extra options specified for this scan operation. To fix this, you can rollback to the legacy behavior of ignoring the extra options by setting the config <config> to `false`, or address the conflicts of the same config."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1155" : {
-    "message" : [
-      "Partition column `<col>` not found in schema <schemaCatalog>."
     ]
   },
   "_LEGACY_ERROR_TEMP_1158" : {
@@ -11741,11 +11666,6 @@
   "_LEGACY_ERROR_TEMP_1161" : {
     "message" : [
       "The column number of the existing table <tableName> (<existingTableSchema>) doesn't match the data schema (<querySchema>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1162" : {
-    "message" : [
-      "Cannot resolve '<col>' given input columns: [<inputColumns>]."
     ]
   },
   "_LEGACY_ERROR_TEMP_1163" : {

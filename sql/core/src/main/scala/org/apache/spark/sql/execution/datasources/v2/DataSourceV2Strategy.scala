@@ -788,7 +788,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
 
     case RenameTable(r @ ResolvedTable(catalog, oldIdent, _, _), newIdent, isView) =>
       if (isView) {
-        throw QueryCompilationErrors.cannotRenameTableWithAlterViewError()
+        throw QueryCompilationErrors.cannotAlterTableWithAlterViewError(
+          tableName = (catalog.name +: oldIdent.asMultipartIdentifier).quoted)
       }
       RenameTableExec(
         catalog,
