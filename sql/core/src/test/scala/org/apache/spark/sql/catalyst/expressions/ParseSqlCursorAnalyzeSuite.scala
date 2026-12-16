@@ -274,7 +274,7 @@ class ParseSqlCursorAnalyzeSuite extends ParseSqlAnalyzeSuiteBase {
         val script = evalStatement(
           """BEGIN
             |  DECLARE p CURSOR FOR SELECT ?[0] + ?[0], CAST(0 AS DECIMAL(?, ?)) AS d;
-            |  DECLARE n CURSOR FOR SELECT :xs? AS xs, CAST(0 AS DECIMAL(:pr, :pr)) AS d;
+            |  DECLARE n CURSOR FOR SELECT :xs AS xs, CAST(0 AS DECIMAL(:pr, :pr)) AS d;
             |  OPEN p USING 1 AS xs, array(2L) AS xs, array(3) AS pr, 4 AS pr;
             |  OPEN n USING 1 AS xs, array(2L) AS xs, array(3) AS pr, 4 AS pr;
             |END""".stripMargin)

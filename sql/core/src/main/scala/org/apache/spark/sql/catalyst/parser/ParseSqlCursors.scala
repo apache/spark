@@ -26,7 +26,7 @@ import org.antlr.v4.runtime.tree.{ParseTree, Trees}
 import org.json4s.{JArray, JObject, JString}
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, OptionalReferences}
+import org.apache.spark.sql.catalyst.analysis.GeneralParameterizedQuery
 import org.apache.spark.sql.catalyst.expressions.{
   CursorDefinition, Expression, Literal, VariableReference
 }
@@ -220,14 +220,10 @@ private[parser] object ParseSqlCursors {
           })
       }
       val bound = if (arguments.nonEmpty && legacy) {
-        val optional = SQLConf.get.optionalReferencesEnabled &&
-          OptionalReferences.hasOptionalReferences(query)
         // Legacy positional binding uses the original argument order even for repeated names.
-        GeneralParameterizedQuery(query, arguments.map(_.value), names, optional)
+        GeneralParameterizedQuery(query, arguments.map(_.value), names)
       } else if (deferred.nonEmpty) {
-        // The pre-parser already validated the original argument list against optional markers.
-        GeneralParameterizedQuery(
-          query, deferred.map(values), deferred.map(names), hasOptionalReferences = false)
+        GeneralParameterizedQuery(query, deferred.map(values), deferred.map(names))
       } else {
         query
       }

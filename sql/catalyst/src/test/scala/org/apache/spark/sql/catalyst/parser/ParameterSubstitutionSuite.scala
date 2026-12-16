@@ -99,9 +99,9 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
     val value = Literal.create(null, IntegerType)
     val params = HybridParameterContext(Seq(value, value), Seq("a", "b"))
     val context = AnalyzeParameterContext(params, Set(1))
-    assert(ParameterHandler.substituteParameters("SELECT ?, ?", context).sqlText ===
+    assert(ParameterHandler.substituteParameters("SELECT ?, ?", context)._1 ===
       s"SELECT ${value.sql}, ?")
-    assert(ParameterHandler.substituteParameters("SELECT :b, :a, :b", context).sqlText ===
+    assert(ParameterHandler.substituteParameters("SELECT :b, :a, :b", context)._1 ===
       s"SELECT :b, ${value.sql}, :b")
   }
 
