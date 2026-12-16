@@ -33,12 +33,13 @@ license: |
   during analysis. `queryExecution.analyzed` is a `Call`, and invalid arguments are rejected before
   the procedure runs. In classic mode, `spark.sql("CALL ...")` still runs the procedure immediately.
   `EXECUTE IMMEDIATE ... INTO` with a `CALL` payload is the exception: it runs the `CALL` during
-  analysis to resolve the assignment. In Spark Connect, persisting an unexecuted SQL relation of a
+  analysis to resolve the assignment. A Spark Connect SCHEMA or TREE_STRING request for an
+  unexecuted `CALL` still runs the procedure to report its columns, as before. In Spark Connect, persisting an unexecuted SQL relation of a
   `CALL` fails with `UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL`; execute the `CALL` first, then
   persist the returned DataFrame. This error also rejects `EXECUTE IMMEDIATE` if its text depends on
   a session variable or cannot be determined as a non-null foldable string. A `CALL` that is not
   the root of its plan, such as a Spark Connect SQL relation of a `CALL` under another DataFrame
-  operation, fails with `UNSUPPORTED_FEATURE.NESTED_CALL` instead of running the procedure during
+  operation or in a subquery, fails with `UNSUPPORTED_FEATURE.NESTED_CALL` instead of running the procedure during
   analysis; execute the `CALL` first, then use the returned DataFrame. To restore the previous
   behavior, set `spark.sql.legacy.runCallDuringAnalysis` to `true`.
 - Since Spark 4.5, a subquery in an argument of the `CALL` statement fails analysis with the `UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL` error, which names the invoked procedure. An `IN` or `EXISTS` subquery fails with `UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_IN_EXISTS_SUBQUERY`, and an invalid subquery keeps its more specific error. Previously, a subquery that the optimizer could fold into a constant worked: for example, `CALL p((SELECT 5))` invoked the procedure with the value 5, and so did an uncorrelated `EXISTS` subquery. Pass the value to the procedure directly instead, as a literal or a variable, for example `CALL p(5)`. To restore the previous behavior, set `spark.sql.legacy.allowSubqueryInCallArguments` to `true`.

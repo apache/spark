@@ -1670,6 +1670,40 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("a CALL on the right side of a lateral join fails with NESTED_CALL without running it") {
+    withCountingProcedure(spark) {
+      def sql(query: String): proto.Relation =
+        proto.Relation.newBuilder().setSql(proto.SQL.newBuilder().setQuery(query)).build()
+      val lateral = proto.Relation
+        .newBuilder()
+        .setLateralJoin(
+          proto.LateralJoin
+            .newBuilder()
+            .setLeft(sql("SELECT 1 AS x"))
+            .setRight(sql(countingCallSql))
+            .setJoinType(proto.Join.JoinType.JOIN_TYPE_INNER))
+        .build()
+      val callContext =
+        ExpectedContext(fragment = countingCallSql, start = 0, stop = countingCallSql.length - 1)
+      checkError(
+        exception = intercept[AnalysisException](analyzeSchema(lateral)),
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        sqlState = "0A000",
+        parameters = Map.empty,
+        context = callContext)
+      checkError(
+        exception = intercept[AnalysisException] {
+          val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(lateral)
+          Dataset.ofRows(spark, plan).collect()
+        },
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        sqlState = "0A000",
+        parameters = Map.empty,
+        context = callContext)
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
   test("a CALL nested under another relation fails with NESTED_CALL without running it") {
     withCountingProcedure(spark) {
       val holder = sparkSessionHolder

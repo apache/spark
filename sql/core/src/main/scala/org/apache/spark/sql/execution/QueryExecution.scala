@@ -48,14 +48,7 @@ import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
-import org.apache.spark.sql.execution.datasources.v2.{
-  CallExec,
-  CallExecutionResult,
-  PackV2ScanPartitions,
-  SizePerPartitionStorageFilters,
-  TransactionalExec,
-  V2TableRefreshUtil
-}
+import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
 import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -402,8 +395,6 @@ class QueryExecution(
 
   def assertOptimized(): Unit = optimizedPlan
 
-  private lazy val callExecutionResult = new CallExecutionResult
-
   private val lazySparkPlan = LazyTry {
     // We need to materialize the optimizedPlan here because sparkPlan is also tracked under
     // the planning phase
@@ -411,13 +402,7 @@ class QueryExecution(
     val plan = executePhase(QueryPlanningTracker.PLANNING) {
       // Clone the logical plan here, in case the planner rules change the states of the logical
       // plan.
-      if (optimizedPlan.isInstanceOf[Call]) {
-        CallExec.withResult(callExecutionResult) {
-          QueryExecution.createSparkPlan(planner, optimizedPlan.clone())
-        }
-      } else {
-        QueryExecution.createSparkPlan(planner, optimizedPlan.clone())
-      }
+      QueryExecution.createSparkPlan(planner, optimizedPlan.clone())
     }
     attachTransaction(plan)
   }

@@ -30,7 +30,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.LazyTry
 
-/** A result cell owned by the QueryExecution that plans a CALL. */
+/** The result of a CALL, shared by the copies of its [[CallExec]]. */
 private[sql] class CallExecutionResult {
   private var cached: Option[LazyTry[Seq[LocalRelation]]] = None
 
@@ -46,31 +46,21 @@ private[sql] class CallExecutionResult {
   }
 }
 
-private[sql] object CallExec {
-  private val currentResult = new ThreadLocal[CallExecutionResult]
-
-  def withResult[T](result: CallExecutionResult)(f: => T): T = {
-    val previous = currentResult.get()
-    currentResult.set(result)
-    try f finally {
-      if (previous == null) currentResult.remove() else currentResult.set(previous)
-    }
-  }
-
-  def resultForPlanning(): CallExecutionResult = {
-    Option(currentResult.get()).getOrElse(new CallExecutionResult)
-  }
-}
-
 /**
- * Physical plan node for the CALL statement. The QueryExecution that plans the CALL owns the
- * result cell, which all copies of this node share, so the copies run the procedure at most
- * once; the parent QueryExecution, whose command execution ran this plan, then replaces the
- * CALL in its own plan with a CallResult built from this plan's output and rows.
+ * Physical plan node for the CALL statement. The planner creates its result cell, and all copies
+ * of this node share it as a constructor argument, so they run the procedure at most once. A
+ * QueryExecution plans a CALL once; the parent QueryExecution, whose command execution ran this
+ * plan, then replaces the CALL in its own plan with a CallResult built from its output and rows.
  *
  * Reading `output` runs the procedure, as its columns are known only after it runs. So nothing
  * may read it before `run()`, which runs inside the CALL's SQL execution: `producedAttributes` is
- * empty, unlike other commands, and whole-stage codegen skips this node.
+ * empty, unlike other commands, and whole-stage codegen skips this node. A preparation rule,
+ * including one that an extension injects, must not read the `output` or `schema` of a
+ * `CallExec`, or it runs the procedure during planning, outside the CALL's SQL execution. The
+ * `output` is the procedure's columns rather than `Nil`, like the logical `Call`, because
+ * `QueryExecution.eagerlyExecute` builds the `CallResult` from it, `V2CommandExec.result` reads
+ * it to apply `spark.sql.legacy.emptyV2WriteCommandOutput`, and `HiveResult` formats the rows of
+ * the `CallExec` under a `CommandResultExec`.
  */
 private[sql] case class CallExec(
     procedure: BoundProcedure,

@@ -1379,6 +1379,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     }
     checkCollectedMetrics(plan)
     checkFileTypeInUserDefinedRoutines(plan)
+    checkNestedCalls(plan)
     extendedCheckRules.foreach(_(plan))
     plan.foreachUp {
       case o if !o.resolved =>
@@ -1436,7 +1437,38 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       plan.failAnalysis("INVALID_SUBQUERY_EXPRESSION.STREAMING_QUERY", Map.empty)
     }
     checkAnalysis0(expr.plan)
+    expr.plan match {
+      case c: Call if c.execute && !runsCallDuringAnalysis =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
+      case _ =>
+    }
     ValidateSubqueryExpression(plan, expr)
+  }
+
+  private def runsCallDuringAnalysis: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS)
+
+  /**
+   * Checks that a runnable CALL is the root of its plan. Its columns are known only after it runs,
+   * so an operator above it would be resolved against no columns. `checkSubqueryExpression`
+   * rejects a runnable CALL that is the plan of a subquery expression. A staged CALL, as under
+   * EXPLAIN, does not run and may be nested. With the legacy config
+   * `spark.sql.legacy.runCallDuringAnalysis`, the analysis runs a CALL and replaces it with its
+   * result, so this checks nothing.
+   *
+   * An analyzed operator and its descendants were checked when they were analyzed. The children of
+   * an operator that is not analyzed yet are tested even when analyzed themselves, which a CALL
+   * that EXECUTE IMMEDIATE spliced in is.
+   */
+  private def checkNestedCalls(plan: LogicalPlan): Unit = {
+    def check(operator: LogicalPlan): Unit = if (!operator.analyzed) {
+      operator.children.foreach {
+        case c: Call if c.execute => throw QueryCompilationErrors.nestedCallError(c.origin)
+        case _ =>
+      }
+      operator.children.foreach(check)
+    }
+    if (!runsCallDuringAnalysis) check(plan)
   }
 
   /**

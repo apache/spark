@@ -28,14 +28,18 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{ResolvedBoundProcedure, ResolvedProcedure}
-import org.apache.spark.sql.catalyst.expressions.Literal
+import org.apache.spark.sql.catalyst.expressions.{Exists, LateralSubquery, Literal}
+import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{
   Call,
   CommandResult,
+  Filter,
+  LateralJoin,
   Limit,
   LocalRelation,
   LogicalPlan,
   MergeIntoTable,
+  OneRowRelation,
   Project
 }
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -973,6 +977,28 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     // A staged CALL, as under EXPLAIN, does not run and may be nested.
     val staged = call.transform { case c: Call => c.copy(execute = false) }
     spark.sessionState.executePlan(Limit(Literal(1), staged)).assertAnalyzed()
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("a CALL in a subquery fails with NESTED_CALL without running it") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val call = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    Seq(
+      Filter(Exists(call), OneRowRelation()),
+      LateralJoin(OneRowRelation(), LateralSubquery(call), Inner, None)).foreach { plan =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.sessionState.executePlan(plan).assertAnalyzed()
+        },
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        parameters = Map.empty,
+        context = ExpectedContext(fragment = "CALL cat.ns.counter()", start = 0, stop = 20))
+    }
+    assert(InvocationCounter.count == 0)
+    // A staged CALL, as under EXPLAIN, does not run and may be in a subquery.
+    val staged = call.transform { case c: Call => c.copy(execute = false) }
+    spark.sessionState.executePlan(Filter(Exists(staged), OneRowRelation())).assertAnalyzed()
     assert(InvocationCounter.count == 0)
   }
 

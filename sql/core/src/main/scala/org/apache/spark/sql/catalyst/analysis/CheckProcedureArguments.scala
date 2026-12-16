@@ -25,13 +25,15 @@ import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
 /**
- * Checks a runnable CALL without executing the procedure:
- *  - It must be the root of its plan. A CALL's columns are known only after it runs, so an
- *    operator above it would be resolved against no columns. A staged CALL, as under EXPLAIN,
- *    does not run and may be nested.
- *  - Its optimized arguments must fold. A CALL analyzed only to be explained or validated, under
- *    `CallAnalysis.withoutExecution`, will not run, so this is not checked there, as for
- *    `EXPLAIN CALL`.
+ * Checks that the optimized arguments of a runnable CALL fold, without executing the procedure.
+ * A CALL analyzed only to be explained or validated, under `CallAnalysis.withoutExecution`, will
+ * not run, so this is not checked there, as for `EXPLAIN CALL`. `CheckAnalysis` checks that a
+ * runnable CALL is the root of its plan.
+ *
+ * `CallExec` checks the same before it invokes the procedure. This check runs during analysis, so
+ * that analysis-only paths, such as `assertAnalyzed()` or a Spark Connect SEMANTIC_HASH request,
+ * report an argument that does not fold, and so that a CALL that the planner cannot run, such as
+ * one with an operator under it for a Python UDF argument, fails with `NON_FOLDABLE_ARGUMENT`.
  *
  * With the legacy config `spark.sql.legacy.runCallDuringAnalysis`, `InvokeProcedures` runs a CALL
  * during analysis and checks its arguments, so this checks nothing.
@@ -39,14 +41,8 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 class CheckProcedureArguments(session: SparkSession) extends (LogicalPlan => Unit) {
   override def apply(plan: LogicalPlan): Unit = if (!InvokeProcedures.enabled) check(plan)
 
-  // An analyzed operator and its descendants were checked when they were analyzed. The children of
-  // an operator that is not analyzed yet are tested even when analyzed themselves, which a CALL
-  // that EXECUTE IMMEDIATE spliced in is.
+  // An analyzed operator and its descendants were checked when they were analyzed.
   private def check(plan: LogicalPlan): Unit = if (!plan.analyzed) {
-    plan.children.foreach {
-      case c: Call if c.execute => throw QueryCompilationErrors.nestedCallError(c.origin)
-      case _ =>
-    }
     plan.children.foreach(check)
     if (!CallAnalysis.executionSuppressed) checkCall(plan)
   }

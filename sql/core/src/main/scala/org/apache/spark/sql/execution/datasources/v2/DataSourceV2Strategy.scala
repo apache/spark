@@ -1018,7 +1018,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         pattern) :: Nil
 
     case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _) if c.execute =>
-      CallExec(procedure, args, CallExec.resultForPlanning()) :: Nil
+      CallExec(procedure, args, new CallExecutionResult) :: Nil
 
     case c: Call =>
       ExplainOnlySparkPlan(c) :: Nil
