@@ -34,7 +34,8 @@ import org.apache.spark.sql.internal.connector.InferredFilter
 object RemoveInferredFilters extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {
     plan.transformUpWithPruning(_.containsPattern(INFERRED_FILTER)) {
-      case filter: FilterExec if filter.condition.containsPattern(INFERRED_FILTER) =>
+      case filter: FilterExec if filter.condition.containsPattern(INFERRED_FILTER) &&
+          filter.condition.exists(_.isInstanceOf[InferredFilter]) =>
         remove(filter.condition) match {
           case Literal.TrueLiteral => filter.child
           case remaining => filter.copy(condition = remaining)

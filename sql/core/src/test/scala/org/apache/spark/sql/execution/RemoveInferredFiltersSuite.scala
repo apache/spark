@@ -18,7 +18,9 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, GreaterThan, LessThan, Literal, Or, Rand}
+import org.apache.spark.sql.catalyst.expressions.{And, AttributeReference, GreaterThan, LessThan, Literal, Or, Rand, ScalarSubquery => LogicalScalarSubquery}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation}
+import org.apache.spark.sql.catalyst.trees.TreePattern.INFERRED_FILTER
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types.IntegerType
 
@@ -58,5 +60,16 @@ class RemoveInferredFiltersSuite extends SparkFunSuite {
     val cleaned = RemoveInferredFilters(plan).asInstanceOf[FilterExec]
     assert(cleaned.condition eq condition)
     assert(cleaned.child eq scan)
+  }
+
+  test("leaves a condition whose subquery holds a marker unchanged") {
+    val inner = AttributeReference("inner", IntegerType)()
+    val marker = InferredFilter(GreaterThan(inner, Literal(0)), Nil)
+    val condition = And(Literal.TrueLiteral,
+      GreaterThan(value, LogicalScalarSubquery(Filter(marker, LocalRelation(inner)))))
+    assert(condition.containsPattern(INFERRED_FILTER))
+    assert(!condition.exists(_.isInstanceOf[InferredFilter]))
+    val plan = FilterExec(condition, scan)
+    assert(RemoveInferredFilters(plan) eq plan)
   }
 }
