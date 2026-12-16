@@ -524,10 +524,21 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 SELECT 1 AS a, explode(array(a)) AS col, a
 -- !query analysis
-Project [a#x AS a#x, col#x, a#x]
-+- Generate explode(array(a#x)), false, [col#x]
-   +- Project [1 AS a#x]
-      +- OneRowRelation
+Project [a#x, col#x, a#x]
++- Project [a#x, col#x, a#x AS a#x]
+   +- Generate explode(array(a#x)), false, [col#x]
+      +- Project [1 AS a#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT 1 AS A, explode(array(a)) AS col, a
+-- !query analysis
+Project [A#x, col#x, a#x]
++- Project [A#x, col#x, A#x AS A#x]
+   +- Generate explode(array(a#x)), false, [col#x]
+      +- Project [1 AS A#x]
+         +- OneRowRelation
 
 
 -- !query
@@ -559,6 +570,21 @@ Project [arr#x, col#x]
          +- Generate explode(arr#x), false, [col#x]
             +- Project [array(1, 2) AS arr#x]
                +- OneRowRelation
+
+
+-- !query
+SELECT * FROM VALUES (1), (2) AS t(c),
+LATERAL (SELECT 10 AS k, explode(array(k, t.c)) AS x)
+-- !query analysis
+Project [c#x, k#x, x#x]
++- LateralJoin lateral-subquery#x [c#x], Inner
+   :  +- SubqueryAlias __auto_generated_subquery_name
+   :     +- Project [k#x AS k#x, x#x]
+   :        +- Generate explode(array(k#x, c#x)), false, [x#x]
+   :           +- Project [10 AS k#x, outer(c#x) AS c#x]
+   :              +- OneRowRelation
+   +- SubqueryAlias t
+      +- LocalRelation [c#x]
 
 
 -- !query
@@ -623,6 +649,22 @@ org.apache.spark.sql.AnalysisException
   "messageParameters" : {
     "generatorExpr" : "\"explode(array(cnt))\"",
     "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT count(*) OVER () AS c, sum(id) OVER () AS s, explode(array(s, c)) AS x,
+       explode(array(1, 2)) AS y
+FROM VALUES (1), (2) AS t(id)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(s, c))\"",
+    "lca" : "`c`, `s`"
   }
 }
 

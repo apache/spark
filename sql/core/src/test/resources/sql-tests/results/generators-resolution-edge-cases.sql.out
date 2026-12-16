@@ -526,6 +526,14 @@ struct<a:int,col:int,a:int>
 
 
 -- !query
+SELECT 1 AS A, explode(array(a)) AS col, a
+-- !query schema
+struct<A:int,col:int,a:int>
+-- !query output
+1	1	1
+
+
+-- !query
 SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n
 -- !query schema
 struct<arr:array<int>,col:int,n:int>
@@ -549,6 +557,18 @@ SELECT * FROM (SELECT array(1, 2) AS arr, explode(arr) AS col) WHERE col > 1
 struct<arr:array<int>,col:int>
 -- !query output
 [1,2]	2
+
+
+-- !query
+SELECT * FROM VALUES (1), (2) AS t(c),
+LATERAL (SELECT 10 AS k, explode(array(k, t.c)) AS x)
+-- !query schema
+struct<c:int,k:int,x:int>
+-- !query output
+1	10	1
+1	10	10
+2	10	10
+2	10	2
 
 
 -- !query
@@ -615,6 +635,24 @@ org.apache.spark.sql.AnalysisException
   "messageParameters" : {
     "generatorExpr" : "\"explode(array(cnt))\"",
     "lca" : "`cnt`"
+  }
+}
+
+
+-- !query
+SELECT count(*) OVER () AS c, sum(id) OVER () AS s, explode(array(s, c)) AS x,
+       explode(array(1, 2)) AS y
+FROM VALUES (1), (2) AS t(id)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "generatorExpr" : "\"explode(array(s, c))\"",
+    "lca" : "`c`, `s`"
   }
 }
 

@@ -223,13 +223,31 @@ package object util extends Logging {
   val AGGREGATED_ACCESS_ONLY = "__aggregated_access_only"
 
   /**
-   * If set, no column reference by name resolves to this column, and it is never proposed for an
-   * unresolved column: the name lookup of
-   * [[org.apache.spark.sql.catalyst.expressions.AttributeSeq]] skips it. The analyzer sets it on
-   * the columns that it adds below a generator to evaluate the lateral column aliases that the
-   * generator reads, and removes it once the query is resolved.
+   * If set, no column reference by name resolves to this column, as the name lookup of
+   * [[org.apache.spark.sql.catalyst.expressions.AttributeSeq]] skips it, and the analysis error
+   * for an unresolved column (CheckAnalysis.failUnresolvedAttribute) never proposes it. The
+   * analyzer sets it on the columns that it adds below a generator to evaluate the lateral column
+   * aliases and outer references that the generator reads, and removes it once the query is
+   * resolved.
    */
   val HIDDEN_FROM_NAME_LOOKUP = "__hidden_from_name_lookup"
+
+  /**
+   * The analyzer sets it, next to [[HIDDEN_FROM_NAME_LOOKUP]], on the columns that it adds below a
+   * generator to evaluate the lateral column aliases with a window function that the generator
+   * reads. The value holds the names of these aliases and the generator, which the analyzer
+   * reports if it extracts another generator from the same SELECT list. The analyzer removes it
+   * once the query is resolved.
+   */
+  val WINDOW_ALIAS_BELOW_GENERATOR = "__window_alias_below_generator"
+
+  /**
+   * The analyzer adds this key to the non-inheritable metadata keys of the window function
+   * aliases of a SELECT list once it extracted a generator from the SELECT list. No metadata
+   * holds the key, so the alias's metadata stays unchanged. The analyzer removes it once the
+   * query is resolved.
+   */
+  val GENERATOR_EXTRACTED_FROM_SELECT_LIST = "__generator_extracted_from_select_list"
 
   implicit class MetadataColumnHelper(attr: Attribute) {
 
@@ -282,6 +300,7 @@ package object util extends Logging {
     METADATA_COL_ATTR_KEY,
     QUALIFIED_ACCESS_ONLY,
     HIDDEN_FROM_NAME_LOOKUP,
+    WINDOW_ALIAS_BELOW_GENERATOR,
     FIELD_ID_METADATA_KEY,
     FileSourceMetadataAttribute.FILE_SOURCE_METADATA_COL_ATTR_KEY,
     FileSourceConstantMetadataStructField.FILE_SOURCE_CONSTANT_METADATA_COL_ATTR_KEY,

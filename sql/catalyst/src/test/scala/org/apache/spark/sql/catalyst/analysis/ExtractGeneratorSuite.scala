@@ -21,6 +21,7 @@ import scala.collection.immutable.LazyList
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.HIDDEN_FROM_NAME_LOOKUP
 import org.apache.spark.sql.types._
 
 /**
@@ -38,5 +39,32 @@ class ExtractGeneratorSuite extends AnalysisTest {
     val plan = Project(rel.output ++ (explode :: Nil), rel)
 
     assertAnalysisSuccess(plan)
+  }
+
+  test("RemoveHiddenFromNameLookupMarks does not walk analyzed plans") {
+    val marked = new MetadataBuilder().putBoolean(HIDDEN_FROM_NAME_LOOKUP, true).build()
+    val arr = AttributeReference("arr", ArrayType(IntegerType))()
+    // An analyzed plan with a generator. Only the analysis of a plan marks columns in it, so an
+    // analyzed plan holds no mark; the mark here only shows whether the rule walks the plan.
+    def analyzedPlan(): LogicalPlan = {
+      val plan = Project(
+        Seq(Alias(arr, "a")(explicitMetadata = Some(marked))),
+        Generate(Explode(arr), Nil, outer = false, None,
+          Seq(AttributeReference("x", IntegerType)()), LocalRelation(arr)))
+      plan.setAnalyzed()
+      plan
+    }
+    val child = analyzedPlan()
+    val subquery = analyzedPlan()
+    val plan = Filter(
+      Exists(subquery),
+      Project(Seq(Alias(child.output.head, "b")(explicitMetadata = Some(marked))), child))
+    RemoveHiddenFromNameLookupMarks(plan) match {
+      case Filter(exists: Exists, Project(Seq(b: Alias), newChild)) =>
+        assert(!b.metadata.contains(HIDDEN_FROM_NAME_LOOKUP))
+        assert(newChild eq child)
+        assert(exists.plan eq subquery)
+      case other => fail(s"Unexpected plan:\n$other")
+    }
   }
 }

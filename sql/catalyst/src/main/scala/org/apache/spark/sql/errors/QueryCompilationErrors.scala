@@ -4726,14 +4726,18 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     )
   }
 
+  /**
+   * @param generatorSql the generator as `toPrettySQL` renders it, with the lateral column alias
+   *                     references as written.
+   */
   def lateralColumnAliasInGeneratorWithWindowUnsupportedError(
-      windowAliasNames: Seq[String], generatorExpr: Expression): Throwable = {
+      windowAliasNames: Seq[String], generatorSql: String): Throwable = {
     new AnalysisException(
       errorClass =
         "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
       messageParameters = Map(
         "lca" -> windowAliasNames.map(name => toSQLId(Seq(name))).mkString(", "),
-        "generatorExpr" -> toSQLExpr(generatorExpr)
+        "generatorExpr" -> quoteByDefault(generatorSql)
       )
     )
   }

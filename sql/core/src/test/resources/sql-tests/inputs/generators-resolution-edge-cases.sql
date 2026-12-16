@@ -153,8 +153,11 @@ SELECT 1 AS a, 2 AS b, explode(array(a)) AS x, b + 1 AS c;
 -- reference to an LCA that a generator reads, before the LCA, should fail
 SELECT a AS z, 1 AS a, explode(array(a)) AS col;
 
--- reference to an LCA that a generator reads, after the generator, should keep the LCA name
+-- reference to an LCA that a generator reads, after the generator, should work
 SELECT 1 AS a, explode(array(a)) AS col, a;
+
+-- reference to an LCA that a generator reads, spelled differently, should keep its spelling
+SELECT 1 AS A, explode(array(a)) AS col, a;
 
 -- generator with LCA in argument and the same LCA after the generator should work
 SELECT array(1, 2) AS arr, explode(arr) AS col, size(arr) AS n;
@@ -164,6 +167,10 @@ SELECT array(1, 2) AS arr, explode(arr) AS x, explode(array(size(arr))) AS y;
 
 -- generator with LCA in argument in a subquery should work
 SELECT * FROM (SELECT array(1, 2) AS arr, explode(arr) AS col) WHERE col > 1;
+
+-- generator with LCA and an outer reference in argument in a LATERAL subquery should work
+SELECT * FROM VALUES (1), (2) AS t(c),
+LATERAL (SELECT 10 AS k, explode(array(k, t.c)) AS x);
 
 -- generator with LCA in argument in pipe SELECT should work
 VALUES (1), (2) tab(id)
@@ -183,6 +190,11 @@ FROM VALUES (1), (2) AS t(id);
 
 -- generator with LCA on a window function in argument after another generator should fail
 SELECT id, count(*) OVER () AS cnt, explode(array(1, 2)) AS x, explode(array(cnt)) AS col
+FROM VALUES (1), (2) AS t(id);
+
+-- generator with LCAs on window functions in argument and another generator should fail
+SELECT count(*) OVER () AS c, sum(id) OVER () AS s, explode(array(s, c)) AS x,
+       explode(array(1, 2)) AS y
 FROM VALUES (1), (2) AS t(id);
 
 -- generator with LCA on a window function in argument over a generator in FROM should work

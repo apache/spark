@@ -43,11 +43,11 @@ import org.apache.spark.sql.catalyst.optimizer.OptimizeUpdateFields
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin, TreeNodeTag}
+import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn, HIDDEN_FROM_NAME_LOOKUP}
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn, GENERATOR_EXTRACTED_FROM_SELECT_LIST, HIDDEN_FROM_NAME_LOOKUP, WINDOW_ALIAS_BELOW_GENERATOR}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
 // `View` is excluded to avoid clashing with the logical-plan `View` imported via
 // `org.apache.spark.sql.catalyst.plans.logical._`.
@@ -3530,38 +3530,61 @@ class Analyzer(
       }
     }
 
+    private def hasWindowFunction(alias: Alias): Boolean =
+      alias.child.exists(_.isInstanceOf[WindowExpression])
+
     /**
-     * Set on each [[Project]] that this rule rebuilds from a SELECT list after extracting a
-     * generator from it. If the extracted generator reads lateral column aliases with a window
-     * function, the value holds the names of these aliases and the generator.
-     * [[pushDownLateralAliases]] evaluates such window functions below the generator, so a SELECT
-     * list with such a generator must not hold another one: the window functions would see either
-     * the input rows or the rows of the other generator, depending on which generator this rule
-     * extracts first.
+     * Marks the window function aliases of a SELECT list after this rule extracted a generator
+     * from it. [[pushDownLateralAliases]] evaluates the window functions of the lateral column
+     * aliases that a generator reads below that generator, so a SELECT list with such a generator
+     * must not hold another one: the window functions would see either the input rows or the rows
+     * of the other generator, depending on which generator this rule extracts first. The SELECT
+     * list records in its own expressions what this rule extracted from it, so that the check
+     * holds however other rules rebuild its [[Project]]:
+     *  - after each extraction, its window function aliases list
+     *    GENERATOR_EXTRACTED_FROM_SELECT_LIST among their non-inheritable metadata keys, which no
+     *    metadata holds, so their metadata stays unchanged;
+     *  - each alias whose window function is evaluated below a generator reads its column through
+     *    an attribute with WINDOW_ALIAS_BELOW_GENERATOR in its metadata, which holds the names of
+     *    these aliases and the generator, and lists the key among its non-inheritable metadata
+     *    keys, so that its own metadata does not hold it (see [[windowAliasesBelowGenerator]]).
+     * [[RemoveHiddenFromNameLookupMarks]] removes both marks once the plan is resolved.
      */
-    private val EXTRACTED_GENERATOR_TAG =
-      TreeNodeTag[Option[(Seq[String], Generator)]]("extractedGenerator")
-
-    private def withExtractedGeneratorTag(
-        p: Project,
-        newProject: Project,
-        windowAliasGenerator: Option[(Seq[String], Generator)]): Project = {
-      // Copy the tags first: copyTagsFrom only copies tags to a node that has none.
-      newProject.copyTagsFrom(p)
-      newProject.setTagValue(EXTRACTED_GENERATOR_TAG, windowAliasGenerator)
-      newProject
-    }
-
-    private def windowAliasInGeneratorError(
-        windowAliasNames: Seq[String],
-        generator: Generator): Throwable = {
-      // Show the lateral column alias references as written.
-      val generatorExpr = generator.transform {
-        case lcaRef: LateralColumnAliasReference => UnresolvedAttribute(lcaRef.nameParts)
+    private def markWindowAliases(projectList: Seq[NamedExpression]): Seq[NamedExpression] =
+      projectList.map {
+        case a: Alias if hasWindowFunction(a) &&
+            !a.nonInheritableMetadataKeys.contains(GENERATOR_EXTRACTED_FROM_SELECT_LIST) =>
+          Alias(a.child, a.name)(a.exprId, a.qualifier, a.explicitMetadata,
+            a.nonInheritableMetadataKeys :+ GENERATOR_EXTRACTED_FROM_SELECT_LIST)
+        case e => e
       }
-      QueryCompilationErrors.lateralColumnAliasInGeneratorWithWindowUnsupportedError(
-        windowAliasNames, generatorExpr)
-    }
+
+    private val windowAliasNamesKey = "aliases"
+    private val windowAliasGeneratorKey = "generator"
+
+    /**
+     * Returns the names of the window function aliases that an extracted generator of the SELECT
+     * list reads, and that generator in SQL.
+     */
+    private def windowAliasesBelowGenerator(
+        projectList: Seq[NamedExpression]): Option[(Seq[String], String)] =
+      projectList.iterator.flatMap(_.collectFirst {
+        case a: AttributeReference if a.metadata.contains(WINDOW_ALIAS_BELOW_GENERATOR) =>
+          val info = a.metadata.getMetadata(WINDOW_ALIAS_BELOW_GENERATOR)
+          val names = info.getStringArray(windowAliasNamesKey).toSeq
+          (names, info.getString(windowAliasGeneratorKey))
+      }).nextOption()
+
+    /** Returns `generator` in SQL, with the lateral column alias references as written. */
+    private def generatorSql(generator: Generator): String = toPrettySQL(generator.transform {
+      case lcaRef: LateralColumnAliasReference => UnresolvedAttribute(lcaRef.nameParts)
+    })
+
+    private def hiddenFromNameLookup(metadata: Metadata): Metadata =
+      new MetadataBuilder()
+        .withMetadata(metadata)
+        .putBoolean(HIDDEN_FROM_NAME_LOOKUP, true)
+        .build()
 
     /**
      * Pushes down the lateral column aliases that the generator of `generate` reads, such as `a`
@@ -3581,17 +3604,20 @@ class Analyzer(
      * the same value. The new columns have the names of their aliases and, while the query is
      * resolved, are hidden from name lookup (see HIDDEN_FROM_NAME_LOOKUP and
      * [[RemoveHiddenFromNameLookupMarks]]), so a reference by name still matches only a preceding
-     * alias of the SELECT list, as without the generator, and an item that reads a new column is
-     * named after its alias. A pushed-down alias that references another pushed-down alias is
-     * resolved by [[ResolveLateralColumnAliasReference]] in the new [[Project]].
+     * alias of the SELECT list, as without the generator. An item that reads a new column reads it
+     * under the name of the reference as written, and a SELECT item that is only a reference to a
+     * pushed-down alias is left to [[ResolveLateralColumnAliasReference]], which keeps its name
+     * and makes it the alias's own column. A pushed-down alias that references another pushed-down
+     * alias is resolved by [[ResolveLateralColumnAliasReference]] in the new [[Project]]. In a
+     * correlated subquery, the new [[Project]] also evaluates the outer references that the
+     * generator reads, as hidden columns, since a [[Generate]] with child columns must not hold
+     * outer references.
      *
-     * @param p the [[Project]] of the SELECT list.
      * @param projectList the SELECT list, with the generator replaced by its output attributes.
-     * @return the rewritten plan, or None to keep `p` unchanged if the generator references a
-     *         lateral column alias that is not an alias of `projectList`.
+     * @return the rewritten plan, or None to keep the SELECT list unchanged if the generator
+     *         references a lateral column alias that is not an alias of `projectList`.
      */
     private def pushDownLateralAliases(
-        p: Project,
         projectList: Seq[NamedExpression],
         generate: Generate): Option[LogicalPlan] = {
       val aliases = projectList.collect { case a: Alias => a.exprId -> a }.toMap
@@ -3613,32 +3639,34 @@ class Analyzer(
           case a: Alias if pushedDownIds.contains(a.exprId) => a
         }
         // The window functions of the pushed-down aliases are evaluated below the generator. If
-        // this rule extracted another generator of the SELECT list before (see
-        // EXTRACTED_GENERATOR_TAG), that generator is below, and if one is still in the SELECT
-        // list, this rule extracts it above, so the window functions would see either the input
-        // rows or the rows of the other generator, depending on which generator this rule
-        // extracts first. A window function in a subquery sees the rows of the subquery, and
-        // `exists` does not enter subquery plans.
-        val windowAliasNames = pushedDownAliases
-          .filter(_.child.exists(_.isInstanceOf[WindowExpression]))
-          .map(_.name)
-        if (windowAliasNames.nonEmpty &&
-            (p.getTagValue(EXTRACTED_GENERATOR_TAG).isDefined ||
+        // this rule extracted another generator of the SELECT list before, that generator is
+        // below, and if one is still in the SELECT list, this rule extracts it above, so the
+        // window functions would see either the input rows or the rows of the other generator,
+        // depending on which generator this rule extracts first. A window function in a subquery
+        // sees the rows of the subquery, and `exists` does not enter subquery plans.
+        val windowAliases = pushedDownAliases.filter(hasWindowFunction)
+        val windowAliasNames = windowAliases.map(_.name)
+        if (windowAliases.nonEmpty &&
+            (windowAliases.exists(
+              _.nonInheritableMetadataKeys.contains(GENERATOR_EXTRACTED_FROM_SELECT_LIST)) ||
               projectList.exists(hasGenerator))) {
-          throw windowAliasInGeneratorError(windowAliasNames, generate.generator)
+          throw QueryCompilationErrors.lateralColumnAliasInGeneratorWithWindowUnsupportedError(
+            windowAliasNames, generatorSql(generate.generator))
         }
         // The columns that hold the pushed-down aliases below the generator, by alias ID.
         val columns = mutable.HashMap.empty[ExprId, Attribute]
         // Replaces each reference to a pushed-down alias, also within a nested field extraction,
-        // with its column, or, with `keepReference`, with a reference to the column, which
-        // ResolveLateralColumnAliasReference resolves in the new Project.
+        // with its column, named as the reference is written, or, with `keepReference`, with a
+        // reference to the column, which ResolveLateralColumnAliasReference resolves in the new
+        // Project.
         def readColumns(e: Expression, keepReference: Boolean = false): Expression =
           e.transformWithPruning(_.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
             case LateralColumnAliasReference(ne, nameParts, a: AttributeReference)
                 if columns.contains(a.exprId) =>
               val column = columns(a.exprId)
               val readColumn = ne.transformUp {
-                case attr: AttributeReference if attr.exprId == a.exprId => column
+                case attr: AttributeReference if attr.exprId == a.exprId =>
+                  column.withName(attr.name)
               }.asInstanceOf[NamedExpression]
               if (keepReference) {
                 LateralColumnAliasReference(readColumn, nameParts, column)
@@ -3653,15 +3681,29 @@ class Analyzer(
           // Only the new alias marks its column as hidden from name lookup: the generator and the
           // SELECT list read the column through an attribute with the metadata of `writtenOut`.
           val newAlias = Alias(readColumns(a.child, keepReference = true), a.name)(
-            explicitMetadata = Some(new MetadataBuilder()
-              .withMetadata(writtenOut.metadata)
-              .putBoolean(HIDDEN_FROM_NAME_LOOKUP, true)
-              .build()))
+            explicitMetadata = Some(hiddenFromNameLookup(writtenOut.metadata)))
           columns(a.exprId) = AttributeReference(
             a.name, writtenOut.dataType, writtenOut.nullable, writtenOut.metadata)(newAlias.exprId)
           newAlias
         }
-        val newGenerator = trimAliases(readColumns(generate.generator)).asInstanceOf[Generator]
+        // In a correlated subquery, a Generate with child columns must not hold outer references
+        // (see ValidateSubqueryExpression), so the new Project also evaluates the outer references
+        // that the generator reads outside its subquery expressions, as hidden columns, and the
+        // generator reads them through attributes with the metadata of the outer references.
+        val outerColumns = mutable.LinkedHashMap.empty[ExprId, (Alias, Attribute)]
+        def readOuterColumns(e: Expression): Expression = e match {
+          case _ if !e.containsPattern(OUTER_REFERENCE) => e
+          case _: SubqueryExpression => e
+          case o: OuterReference =>
+            outerColumns.getOrElseUpdate(o.exprId, {
+              val alias =
+                Alias(o, o.name)(explicitMetadata = Some(hiddenFromNameLookup(o.metadata)))
+              (alias, AttributeReference(o.name, o.dataType, o.nullable, o.metadata)(alias.exprId))
+            })._2
+          case _ => e.mapChildren(readOuterColumns)
+        }
+        val newGenerator = readOuterColumns(trimAliases(readColumns(generate.generator)))
+          .asInstanceOf[Generator]
         // The generator output was derived while the generator read lateral column alias
         // references, which have no metadata such as column comments, so derive it again.
         val newGeneratorOutput = GeneratorResolution
@@ -3671,18 +3713,35 @@ class Analyzer(
         val newGenerate = generate.copy(
           generator = newGenerator,
           generatorOutput = newGeneratorOutput,
-          child = Project(generate.child.output ++ newAliases, generate.child))
+          child = Project(
+            generate.child.output ++ newAliases ++ outerColumns.values.map(_._1),
+            generate.child))
         val newOutput = AttributeMap(generate.nullableOutput.zip(newGenerate.nullableOutput))
+        // The aliases with a window function read their columns through an attribute that holds
+        // the names of these aliases and the generator, see markWindowAliases.
+        val windowAliasInfo = new MetadataBuilder()
+          .putStringArray(windowAliasNamesKey, windowAliasNames.toArray)
+          .putString(windowAliasGeneratorKey, generatorSql(generate.generator))
+          .build()
+        val windowAliasIds = windowAliases.map(_.exprId).toSet
         val newProjectList = projectList.map {
+          case a: Alias if windowAliasIds.contains(a.exprId) =>
+            val column = columns(a.exprId)
+            val markedColumn = column.withMetadata(new MetadataBuilder()
+              .withMetadata(column.metadata)
+              .putMetadata(WINDOW_ALIAS_BELOW_GENERATOR, windowAliasInfo)
+              .build())
+            Alias(markedColumn, a.name)(a.exprId, a.qualifier, a.explicitMetadata,
+              a.nonInheritableMetadataKeys :+ WINDOW_ALIAS_BELOW_GENERATOR)
           case a: Alias if columns.contains(a.exprId) =>
             a.withNewChildren(Seq(columns(a.exprId))).asInstanceOf[Alias]
           case a: Attribute if a.resolved && newOutput.contains(a) => newOutput(a)
+          case lcaRef @ LateralColumnAliasReference(_, _, a: AttributeReference)
+              if columns.contains(a.exprId) =>
+            lcaRef
           case e => readColumns(e).asInstanceOf[NamedExpression]
         }
-        val windowAliasGenerator =
-          if (windowAliasNames.nonEmpty) Some((windowAliasNames, generate.generator)) else None
-        Some(withExtractedGeneratorTag(
-          p, Project(newProjectList, newGenerate), windowAliasGenerator))
+        Some(Project(markWindowAliases(newProjectList), newGenerate))
       }
     }
 
@@ -3780,16 +3839,17 @@ class Analyzer(
 
         resolvedGenerator match {
           case Some(g) =>
-            // A generator that reads a lateral column alias with a window function was extracted
-            // from this SELECT list before, see EXTRACTED_GENERATOR_TAG.
-            p.getTagValue(EXTRACTED_GENERATOR_TAG).flatten.foreach { case (names, generator) =>
-              throw windowAliasInGeneratorError(names, generator)
+            // This rule extracted a generator that reads lateral column aliases with a window
+            // function from this SELECT list before, see pushDownLateralAliases.
+            windowAliasesBelowGenerator(newProjectList).foreach { case (names, sql) =>
+              throw QueryCompilationErrors.lateralColumnAliasInGeneratorWithWindowUnsupportedError(
+                names, sql)
             }
             if (g.generator.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
               // The generator reads lateral column aliases, which must be evaluated below it.
-              pushDownLateralAliases(p, newProjectList, g).getOrElse(p)
+              pushDownLateralAliases(newProjectList, g).getOrElse(p)
             } else {
-              withExtractedGeneratorTag(p, Project(newProjectList, g), windowAliasGenerator = None)
+              Project(markWindowAliases(newProjectList), g)
             }
           case None => p
         }
@@ -4696,8 +4756,11 @@ class Analyzer(
 
     /**
      * Check if the resolved child plan already contains a Window node (from SELECT list), also
-     * below a generator of the SELECT list, which evaluates below it the window functions that
-     * its generator reads.
+     * below a generator of the SELECT list. The Window is below the generator if the generator
+     * reads lateral column aliases with a window function, which [[ExtractGenerator]] evaluates
+     * below it, or if the SELECT list aggregates: [[ExtractGenerator]] puts the generator above
+     * the [[Aggregate]], so the Window that [[ExtractWindowExpressions]] adds for the window
+     * functions of the SELECT list is between them.
      */
     private def hasWindowInPlan(plan: LogicalPlan): Boolean = plan match {
       case _: Window => true
@@ -4961,31 +5024,39 @@ object RemoveTempResolvedColumn extends Rule[LogicalPlan] {
 }
 
 /**
- * Removes [[HIDDEN_FROM_NAME_LOOKUP]] from a resolved plan. [[Analyzer.ExtractGenerator]] sets it
- * on the columns that it adds below a generator for the lateral column aliases that the generator
- * reads, so that no name lookup finds them while the query is resolved. Once the plan is resolved,
- * no name lookup reaches them, and the optimizer may make such a column, or the alias that
- * produces it, an output of the query, which must not hide that output from later name lookups,
- * for example after it is written to files and read back.
+ * Removes from a resolved plan the marks that [[Analyzer.ExtractGenerator]] sets while it
+ * extracts generators from a SELECT list: [[HIDDEN_FROM_NAME_LOOKUP]], which it sets on the
+ * columns that it adds below a generator for the lateral column aliases and outer references that
+ * the generator reads, so that no name lookup finds these columns while the query is resolved, and
+ * [[WINDOW_ALIAS_BELOW_GENERATOR]] and [[GENERATOR_EXTRACTED_FROM_SELECT_LIST]], which record the
+ * generators extracted from the SELECT list. Once the plan is resolved, no name lookup reaches
+ * these columns, but the optimizer may make such a column, or the alias that produces it, an
+ * output of the query, and [[HIDDEN_FROM_NAME_LOOKUP]] must not hide that output from later name
+ * lookups, for example after the output is written to files and read back. Only the analysis of a
+ * plan marks columns in it, so this rule skips the sub-plans that are already analyzed.
  */
 object RemoveHiddenFromNameLookupMarks extends Rule[LogicalPlan] {
+  private def isMarked(metadata: Metadata): Boolean =
+    metadata.contains(HIDDEN_FROM_NAME_LOOKUP) || metadata.contains(WINDOW_ALIAS_BELOW_GENERATOR)
+
   private def unmark(metadata: Metadata): Metadata =
-    metadata.withKeyRemoved(HIDDEN_FROM_NAME_LOOKUP)
+    metadata.withKeyRemoved(HIDDEN_FROM_NAME_LOOKUP).withKeyRemoved(WINDOW_ALIAS_BELOW_GENERATOR)
+
+  private val markKeys = Set(GENERATOR_EXTRACTED_FROM_SELECT_LIST, WINDOW_ALIAS_BELOW_GENERATOR)
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     // An unresolved plan fails analysis, and the error proposes no marked column.
     if (!plan.resolved || !plan.containsPattern(GENERATE)) {
       plan
     } else {
-      AnalysisHelper.allowInvokingTransformsInAnalyzer {
-        plan.transformUpWithSubqueries { case p =>
-          p.transformExpressions {
-            case a: Alias if a.explicitMetadata.exists(_.contains(HIDDEN_FROM_NAME_LOOKUP)) =>
-              Alias(a.child, a.name)(
-                a.exprId, a.qualifier, a.explicitMetadata.map(unmark), a.nonInheritableMetadataKeys)
-            case a: AttributeReference if a.metadata.contains(HIDDEN_FROM_NAME_LOOKUP) =>
-              a.withMetadata(unmark(a.metadata))
-          }
+      plan.resolveOperatorsUpWithSubqueriesAndPruning(AlwaysProcess.fn) { case p =>
+        p.transformExpressions {
+          case a: Alias if a.explicitMetadata.exists(isMarked) ||
+              a.nonInheritableMetadataKeys.exists(markKeys.contains) =>
+            Alias(a.child, a.name)(a.exprId, a.qualifier, a.explicitMetadata.map(unmark),
+              a.nonInheritableMetadataKeys.filterNot(markKeys.contains))
+          case a: AttributeReference if isMarked(a.metadata) =>
+            a.withMetadata(unmark(a.metadata))
         }
       }
     }

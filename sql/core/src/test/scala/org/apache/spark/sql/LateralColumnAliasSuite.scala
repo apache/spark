@@ -1513,7 +1513,8 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
         sql("SELECT transform(x, y -> y + a) AS t, 1 AS a, explode(array(array(a))) AS x"),
         Row(Seq(6), 1, Seq(1)))
     }
-    // No name binds the columns that hold the aliases below the generator.
+    // A name that no column below the generator has resolves as in the SELECT list without the
+    // generator.
     withSessionVariable("_lca_a") {
       sql("DECLARE VARIABLE _lca_a INT DEFAULT 5")
       checkAnswer(
@@ -1550,19 +1551,35 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     checkAnswer(
       spark.range(1).select(lit(1).as("a"), explode(array(col("a"))).as("x"), col("x")),
       Row(1, 1, 1))
-    // A reference to an alias that the generator reads is named as the alias, and an item named
-    // after the generator is extracted is named from the alias's name.
-    val reread = sql("SELECT 1 AS a, explode(array(a)) AS col, a")
-    checkAnswer(reread, Row(1, 1, 1))
-    assert(reread.columns.toSeq == Seq("a", "col", "a"))
-    val rereadByDataFrame =
-      spark.range(1).select(lit(1).as("a"), explode(array(col("a"))).as("x"), col("a"))
-    checkAnswer(rereadByDataFrame, Row(1, 1, 1))
-    assert(rereadByDataFrame.columns.toSeq == Seq("a", "x", "a"))
-    val named = sql("SELECT 1 AS a, explode(array(a)) AS col, transform(array(a), y -> y)")
-    checkAnswer(named, Row(1, 1, Seq(1)))
-    assert(named.columns.last ==
-      "transform(array(a), lambdafunction(namedlambdavariable(), namedlambdavariable()))")
+    // A reference to an alias that the generator reads is named as written and is the alias's own
+    // column, as in the SELECT list without the generator, and an item named after the generator
+    // is extracted is named from the reference as written.
+    Seq("a", "A").foreach { alias =>
+      val reread = sql(s"SELECT 1 AS $alias, explode(array(a)) AS col, a")
+      checkAnswer(reread, Row(1, 1, 1))
+      assert(reread.columns.toSeq == Seq(alias, "col", "a"))
+      val rereadByDataFrame =
+        spark.range(1).select(lit(1).as(alias), explode(array(col("a"))).as("x"), col("a"))
+      checkAnswer(rereadByDataFrame, Row(1, 1, 1))
+      assert(rereadByDataFrame.columns.toSeq == Seq(alias, "x", "a"))
+      val named =
+        sql(s"SELECT 1 AS $alias, explode(array(a)) AS col, transform(array(a), y -> y)")
+      checkAnswer(named, Row(1, 1, Seq(1)))
+      assert(named.columns.last ==
+        "transform(array(a), lambdafunction(namedlambdavariable(), namedlambdavariable()))")
+    }
+    // Later references to such an item resolve to it, and it reads the value that the generator
+    // reads, also for a nondeterministic alias.
+    checkAnswer(sql("SELECT 1 AS a, explode(array(a)) AS col, a ORDER BY a"), Row(1, 1, 1))
+    checkAnswer(sql("SELECT a FROM (SELECT 1 AS a, explode(array(a)) AS col, a)"), Row(1))
+    checkAnswer(
+      sql("SELECT id, count(*) OVER () AS cnt, explode(array(cnt)) AS col, cnt " +
+        "FROM VALUES (1), (2) AS t(id) QUALIFY cnt > 1"),
+      Row(1, 2, 2, 2) :: Row(2, 2, 2, 2) :: Nil)
+    checkAnswer(
+      sql("SELECT count(*), count_if(r = v) FROM " +
+        "(SELECT rand() AS r, explode(array(r, r)) AS v, r FROM range(10))"),
+      Row(20, 20))
     Seq(
       "SELECT 1 AS a, explode(array(a)) AS col, bogus" -> "`bogus`",
       "SELECT id, array(id) AS arr, explode(arr) AS x, idd FROM VALUES (1), (2) AS t(id)" -> "`idd`"
@@ -1609,6 +1626,11 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       s"SELECT named_struct('f', count(*) OVER ()) AS w, explode(array(w.f)) AS x, " +
         s"explode(array(1, 2)) AS y $from",
       "`w`", "\"explode(array(w.f))\"")
+    // Several such aliases are listed in the order of the SELECT list.
+    checkWindowAliasError(
+      s"SELECT count(*) OVER () AS c, sum(id) OVER () AS s, explode(array(s, c)) AS x, " +
+        s"explode(array(1, 2)) AS y $from",
+      "`c`, `s`", "\"explode(array(s, c))\"")
     // Also when the generator extracted first reads a hidden column of a USING join or a
     // metadata column.
     checkWindowAliasError(
@@ -1650,6 +1672,115 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       sql("SELECT (SELECT max(id) OVER () FROM range(3) LIMIT 1) AS m, explode(array(m)) AS x, " +
         "explode(array(1, 2)) AS y"),
       Row(2, 2, 1) :: Row(2, 2, 2) :: Nil)
+  }
+
+  test("Lateral column alias read by a generator: window function check when a rule rebuilds " +
+    "the SELECT list") {
+    import org.apache.spark.sql.catalyst.QueryPlanningTracker
+    import org.apache.spark.sql.catalyst.analysis.Analyzer
+    import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+    import org.apache.spark.sql.catalyst.rules.Rule
+    // A rule that builds the SELECT list's Project anew from its project list and child, outside
+    // a tree transform that copies tags, keeps none of the old node's tags. The check still knows
+    // which generators were extracted from the SELECT list before.
+    object RebuildRootProject extends Rule[LogicalPlan] {
+      override def apply(plan: LogicalPlan): LogicalPlan = plan match {
+        case p: Project => Project(p.projectList, p.child)
+        case other => other
+      }
+    }
+    val analyzer = new Analyzer(spark.sessionState.catalogManager) {
+      override val extendedResolutionRules: Seq[Rule[LogicalPlan]] = Seq(RebuildRootProject)
+    }
+    val from = "FROM VALUES (1), (2) AS t(id)"
+    Seq(
+      s"SELECT count(*) OVER () AS c, explode(array(1L, 2L)) AS z, explode(array(c)) AS x $from",
+      s"SELECT count(*) OVER () AS c, explode(array(c)) AS x, explode(array(x)) AS z $from"
+    ).foreach { query =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyzer.executeAndCheck(
+            spark.sessionState.sqlParser.parsePlan(query), new QueryPlanningTracker)
+        },
+        condition =
+          "UNSUPPORTED_FEATURE.LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_GENERATOR",
+        sqlState = "0A000",
+        parameters = Map("lca" -> "`c`", "generatorExpr" -> "\"explode(array(c))\""))
+    }
+  }
+
+  test("Lateral column alias read by a generator: correlated subqueries") {
+    withTempView("t") {
+      sql("CREATE TEMPORARY VIEW t AS SELECT * FROM VALUES (1), (2) AS t(c)")
+      // A generator that reads a lateral column alias and an outer reference returns the rows of
+      // the query with the alias written out.
+      Seq(
+        "SELECT * FROM t, LATERAL (SELECT 10 AS k, explode(array(k, t.c)) AS x)" ->
+          (Row(1, 10, 10) :: Row(1, 10, 1) :: Row(2, 10, 10) :: Row(2, 10, 2) :: Nil),
+        "SELECT c, (SELECT max(x) FROM (SELECT 10 AS k, explode(array(k, t.c)) AS x)) AS m " +
+          "FROM t" -> (Row(1, 10) :: Row(2, 10) :: Nil),
+        "SELECT * FROM t WHERE EXISTS (SELECT 10 AS k, explode(array(k, t.c)) AS x)" ->
+          (Row(1) :: Row(2) :: Nil),
+        "SELECT * FROM t WHERE c IN " +
+          "(SELECT x FROM (SELECT 10 AS k, explode(array(k, t.c)) AS x))" ->
+          (Row(1) :: Row(2) :: Nil)
+      ).foreach { case (query, expected) =>
+        checkAnswer(sql(query), expected)
+        checkAnswer(sql(query.replace("array(k, t.c)", "array(10, t.c)")), expected)
+      }
+      // An outer reference in the alias, and a generator over a table.
+      checkAnswer(
+        sql("SELECT * FROM t, LATERAL (SELECT t.c AS k, explode(array(k, 10)) AS x)"),
+        Row(1, 1, 1) :: Row(1, 1, 10) :: Row(2, 2, 2) :: Row(2, 2, 10) :: Nil)
+      checkAnswer(
+        sql("SELECT * FROM t, LATERAL " +
+          "(SELECT id AS k, explode(array(k, t.c)) AS x FROM range(2))"),
+        Row(1, 0, 0) :: Row(1, 0, 1) :: Row(1, 1, 1) :: Row(1, 1, 1) ::
+          Row(2, 0, 0) :: Row(2, 0, 2) :: Row(2, 1, 1) :: Row(2, 1, 2) :: Nil)
+    }
+  }
+
+  test("Lateral column alias read by a generator: no marks after analysis") {
+    import org.apache.spark.sql.catalyst.expressions.AttributeReference
+    import org.apache.spark.sql.catalyst.util.{GENERATOR_EXTRACTED_FROM_SELECT_LIST, HIDDEN_FROM_NAME_LOOKUP, WINDOW_ALIAS_BELOW_GENERATOR}
+    import org.apache.spark.sql.types.Metadata
+    val markKeys = Seq(
+      HIDDEN_FROM_NAME_LOOKUP, WINDOW_ALIAS_BELOW_GENERATOR, GENERATOR_EXTRACTED_FROM_SELECT_LIST)
+    def marked(metadata: Metadata): Boolean = markKeys.exists(metadata.contains)
+    def checkAnswerWithoutMarks(query: String, expected: Seq[Row]): Unit = {
+      val df = sql(query)
+      checkAnswer(df, expected)
+      val plan = df.queryExecution.analyzed
+      val expressions = plan.collectWithSubqueries { case p => p.expressions }.flatten
+      val marks = expressions.flatMap(_.collect {
+        case a: Alias if a.explicitMetadata.exists(marked) ||
+            a.nonInheritableMetadataKeys.exists(markKeys.contains) => a
+        case a: AttributeReference if marked(a.metadata) => a
+      })
+      assert(marks.isEmpty, s"Marks left in the analyzed plan:\n$plan")
+    }
+    // Only the last batch of the analyzer cleans a plan that ResolveUnresolvedHaving resolves.
+    val from = "FROM (SELECT 1 AS b, explode(array(b, 2)) AS a)"
+    checkAnswerWithoutMarks(
+      s"SELECT explode(array(a)) AS col, a $from GROUP BY a HAVING a IS NOT NULL",
+      Row(1, 1) :: Row(2, 2) :: Nil)
+    checkAnswerWithoutMarks(
+      s"SELECT explode(array(a)) AS col, count(*) OVER () AS cnt, a $from GROUP BY a " +
+        "HAVING a IS NOT NULL",
+      Row(1, 2, 1) :: Row(2, 2, 2) :: Nil)
+    checkAnswerWithoutMarks(s"SELECT b, a $from", Row(1, 1) :: Row(1, 2) :: Nil)
+    // Window function aliases, extracted with and without a generator that reads them, and an
+    // outer reference that a generator reads.
+    checkAnswerWithoutMarks(
+      "SELECT count(*) OVER () AS c, explode(array(c)) AS x FROM VALUES (1), (2) AS t(id)",
+      Row(2, 2) :: Row(2, 2) :: Nil)
+    checkAnswerWithoutMarks(
+      "SELECT count(*) OVER () AS c, explode(array(1)) AS x FROM VALUES (1), (2) AS t(id)",
+      Row(2, 1) :: Row(2, 1) :: Nil)
+    checkAnswerWithoutMarks(
+      "SELECT * FROM VALUES (1), (2) AS t(c), " +
+        "LATERAL (SELECT 10 AS k, explode(array(k, t.c)) AS x)",
+      Row(1, 10, 10) :: Row(1, 10, 1) :: Row(2, 10, 10) :: Row(2, 10, 2) :: Nil)
   }
 
   test("Lateral column alias read by a generator: QUALIFY") {
