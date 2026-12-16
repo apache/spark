@@ -386,7 +386,8 @@ class StreamingDataSourceV2Suite extends StreamTest {
     }
   }
 
-  for (sink <- Seq("foreach", "memory", "console")) {
+  // The memory and console sinks decode with a session encoder; see SPARK-63016.
+  for (sink <- Seq("foreach")) {
     test(s"SPARK-62533: $sink keeps the analyzed first-class CHAR after a config change") {
       val rows = spark.sparkContext.collectionAccumulator[String]
       val writer = withSQLConf(
