@@ -641,8 +641,7 @@ object PartitioningUtils extends SQLConfHelper {
       partitionColumns: Seq[String]): StructType = {
     StructType(partitionColumns.map { col =>
       schema.find(f => conf.resolver(f.name, col)).getOrElse {
-        val schemaCatalog = schema.catalogString
-        throw QueryCompilationErrors.partitionColumnNotFoundInSchemaError(col, schemaCatalog)
+        throw QueryCompilationErrors.partitionColumnNotFoundInSchemaError(col, schema)
       }
     }).asNullable
   }

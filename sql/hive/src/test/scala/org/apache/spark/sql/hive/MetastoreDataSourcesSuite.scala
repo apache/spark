@@ -585,7 +585,11 @@ class MetastoreDataSourcesSuite extends QueryTest
   }
 
   test("scan a parquet table created through a CTAS statement") {
-    withSQLConf(HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(
+      HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
       withTempView("jt") {
         (1 to 10).map(i => i -> s"str$i").toDF("a", "b").createOrReplaceTempView("jt")
 
@@ -1234,8 +1238,18 @@ class MetastoreDataSourcesSuite extends QueryTest
           Seq((3, 4)).toDF("i", "k")
             .write.mode("append").saveAsTable("saveAsTable_mismatch_column_names")
         },
-        condition = "_LEGACY_ERROR_TEMP_1162",
-        parameters = Map("col" -> "j", "inputColumns" -> "i, k"))
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`j`", "proposal" -> "`i`, `k`"),
+        sqlState = "42703")
+      // Each input column is suggested as one identifier part, even one with a backtick.
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq((3, 4)).toDF("i", "k`x")
+            .write.mode("append").saveAsTable("saveAsTable_mismatch_column_names")
+        },
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`j`", "proposal" -> "`i`, `k``x`"),
+        sqlState = "42703")
     }
   }
 

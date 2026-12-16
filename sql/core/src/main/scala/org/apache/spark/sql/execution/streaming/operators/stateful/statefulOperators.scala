@@ -716,13 +716,10 @@ object WatermarkSupport {
    * arguments to the old read.
    */
   private[sql] def windowEndField(window: StructType): WindowEventTimeRead = {
-    val ordinal = window.fields.indexWhere(_.name == "end")
-    if (SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END) &&
-        ordinal >= 0 && window.fields(ordinal).dataType == TimestampType) {
-      WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
-    } else {
+    EventTimeWatermark.windowEndOrdinalByName(window) match {
+      case Some(ordinal) => WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
       // transformWithState can set an event time column without the withWatermark type check.
-      WindowEventTimeRead(2, 1, readsWindowEnd = false)
+      case None => WindowEventTimeRead(2, 1, readsWindowEnd = false)
     }
   }
 
