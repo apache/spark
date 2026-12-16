@@ -64,7 +64,10 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   // Analyzing a large plan may be expensive, and it is not uncommon to build the plan step-by-step
   // with several analysis during the process. This cache aids the recursive analysis process by
   // memorizing `LogicalPlan`s which may be a sub-tree in a subsequent plan.
-  private lazy val planCache: Option[Cache[proto.Relation, LogicalPlan]] = {
+  // The cache is keyed by the plan ID of the relation, as hashing a large relation on every lookup
+  // is expensive. Each entry keeps its relation, and a lookup only hits if the relation is equal,
+  // so a plan ID that a client reuses for another relation never returns the wrong plan.
+  private lazy val planCache: Option[Cache[java.lang.Long, SessionHolder.CachedPlan]] = {
     if (SparkEnv.get.conf.get(Connect.CONNECT_SESSION_PLAN_CACHE_SIZE) <= 0) {
       logWarning(
         log"Session plan cache is disabled due to non-positive cache size." +
@@ -78,7 +81,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
         CacheBuilder
           .newBuilder()
           .maximumSize(SparkEnv.get.conf.get(Connect.CONNECT_SESSION_PLAN_CACHE_SIZE))
-          .build[proto.Relation, LogicalPlan]())
+          .build[java.lang.Long, SessionHolder.CachedPlan]())
     }
   }
 
@@ -634,17 +637,21 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
     val cachedPlan = planCache match {
       case Some(cache) if canCachePlan(rel) =>
-        Option(cache.getIfPresent(rel)).map { plan =>
-          logDebug(s"Using cached plan for relation '$rel': $plan")
-          plan
-        }
+        Option(cache.getIfPresent(rel.getCommon.getPlanId))
+          .filter(_.relation == rel)
+          .map { cached =>
+            logDebug(s"Using cached plan for relation '$rel': ${cached.plan}")
+            cached.plan
+          }
       case _ => None
     }
     cachedPlan.getOrElse {
       val plan = transform(rel)
       if ((cachePlan && plan.analyzed) ||
         (alwaysCacheDataSourceReadsEnabled && isDataSourceRead)) {
-        planCache.filter(_ => canCachePlan(rel)).foreach(_.put(rel, plan))
+        planCache
+          .filter(_ => canCachePlan(rel))
+          .foreach(_.put(rel.getCommon.getPlanId, SessionHolder.CachedPlan(rel, plan)))
       }
       plan
     }
@@ -652,9 +659,10 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
   /**
    * Caches the analyzed plan of `rel`, so that later requests that contain `rel` reuse it instead
-   * of analyzing it again. The first analyzed plan stays: an existing entry is not replaced. Does
-   * nothing if the plan cache is disabled, `rel` has no plan ID, `analyzedPlan` is not analyzed,
-   * or it contains a command, which must not run again when the plan is reused.
+   * of analyzing it again. The first analyzed plan stays: an existing entry for the same relation
+   * is not replaced, while an entry for another relation with the same plan ID is. Does nothing
+   * if the plan cache is disabled, `rel` has no plan ID, `analyzedPlan` is not analyzed, or it
+   * contains a command, which must not run again when the plan is reused.
    *
    * Like a DataFrame in classic Spark, the reused plan is the one resolved when the DataFrame was
    * first analyzed: later changes to the catalog are not reflected. A new DataFrame gets a new
@@ -675,7 +683,16 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
         if (analyzedPlan.getTagValue(LogicalPlan.PLAN_ID_TAG).isEmpty) {
           analyzedPlan.setTagValue(LogicalPlan.PLAN_ID_TAG, rel.getCommon.getPlanId)
         }
-        cache.asMap().putIfAbsent(rel, analyzedPlan)
+        cache
+          .asMap()
+          .compute(
+            rel.getCommon.getPlanId,
+            (_, existing) =>
+              if (existing != null && existing.relation == rel) {
+                existing
+              } else {
+                SessionHolder.CachedPlan(rel, analyzedPlan)
+              })
       case _ =>
     }
   }
@@ -690,10 +707,14 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   // For testing. Expose the plan cache for testing purposes.
-  private[service] def getPlanCache: Option[Cache[proto.Relation, LogicalPlan]] = planCache
+  private[service] def getPlanCache: Option[Cache[java.lang.Long, SessionHolder.CachedPlan]] =
+    planCache
 }
 
 object SessionHolder {
+
+  /** An entry of the session plan cache: a plan and the relation it was built from. */
+  private[connect] case class CachedPlan(relation: proto.Relation, plan: LogicalPlan)
 
   // The maximum number of distinct errors in the cache.
   private val ERROR_CACHE_SIZE = 20

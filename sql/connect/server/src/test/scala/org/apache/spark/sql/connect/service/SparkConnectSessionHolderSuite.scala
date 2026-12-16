@@ -513,14 +513,17 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
   }
 
   private def cachedPlan(sessionHolder: SessionHolder, rel: proto.Relation): Option[LogicalPlan] =
-    Option(sessionHolder.getPlanCache.get.getIfPresent(rel))
+    Option(sessionHolder.getPlanCache.get.getIfPresent(rel.getCommon.getPlanId))
+      .filter(_.relation == rel)
+      .map(_.plan)
 
   private def assertPlanCache(
       sessionHolder: SessionHolder,
       optionExpectedCachedRelations: Option[Set[proto.Relation]]) = {
     optionExpectedCachedRelations match {
       case Some(expectedCachedRelations) =>
-        val cachedRelations = sessionHolder.getPlanCache.get.asMap().keySet().asScala
+        val cachedRelations =
+          sessionHolder.getPlanCache.get.asMap().values().asScala.map(_.relation).toSet
         assert(cachedRelations.size == expectedCachedRelations.size)
         expectedCachedRelations.foreach(relation => assert(cachedRelations.contains(relation)))
       case None => assert(sessionHolder.getPlanCache.isEmpty)
@@ -894,6 +897,29 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     val withoutPlanId = buildRelation("select 1").toBuilder.clearCommon().build()
     assert(runSqlCommand(sessionHolder, withoutPlanId) == withoutPlanId)
     assertPlanCache(sessionHolder, Some(Set()))
+  }
+
+  test("SPARK-49610: The plan cache is keyed by plan ID and checks the relation on a hit") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val planner = new SparkConnectPlanner(sessionHolder)
+    val rel = buildRelation("select 1 as a")
+    val analyzed = analyze(sessionHolder, planner, rel)
+    assert(
+      sessionHolder.getPlanCache.get.asMap().keySet().asScala ==
+        Set(java.lang.Long.valueOf(rel.getCommon.getPlanId)))
+
+    // A different relation with the same plan ID, e.g. from a client that reuses plan IDs, does
+    // not get the cached plan, and replaces the entry once it is analyzed.
+    val other = buildRelation("select 2 as a").toBuilder
+      .setCommon(rel.getCommon)
+      .build()
+    val otherPlan = planner.transformRelation(other, cachePlan = true)
+    assert(!(otherPlan eq analyzed))
+    assert(Dataset.ofRows(spark, otherPlan).collect().map(_.getInt(0)).toSeq == Seq(2))
+    val otherAnalyzed = analyze(sessionHolder, planner, other)
+    assert(cachedPlan(sessionHolder, other).exists(_ eq otherAnalyzed))
+    assert(cachedPlan(sessionHolder, rel).isEmpty)
+    assertPlanCache(sessionHolder, Some(Set(other)))
   }
 
   test("SPARK-50903: Do not cache a plan that fails analysis or runs a command") {
