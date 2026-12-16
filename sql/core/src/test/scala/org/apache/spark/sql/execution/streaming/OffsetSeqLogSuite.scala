@@ -233,6 +233,25 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62947: old checkpoints keep reading a window struct as a timestamp") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END
+    assert(!metadata.conf.contains(entry.key))
+    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+    // The restored value replaces the session value.
+    val sessionConf = spark.sessionState.conf.clone()
+    sessionConf.setConf(entry, true)
+    OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
+    assert(!sessionConf.getConf(entry))
+  }
+
+  test("SPARK-62947: new checkpoints record reading the end of a window struct") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains("true"))
+  }
+
   test("SPARK-60632: regex pattern cost estimate is version 0 for old checkpoints") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

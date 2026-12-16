@@ -1109,7 +1109,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               case rowLevelWrite: RowLevelWrite => rowLevelWrite.checkProjectionOrdinals()
               case _ =>
             }
-            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
+            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(Seq(f.name), f.dataType))
             // A table that accepts any schema skips the check that the query matches the table,
             // so a FILE without a qualifier in the query would reach the connector, which may
             // evolve its schema from the data and store it.
@@ -1174,6 +1174,26 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                 c.dataTypeMismatch("CALL", mismatch)
               case _ =>
                 throw SparkException.internalError("Invalid input for procedure")
+            }
+            // Reject a subquery in an argument: pass the value directly instead. Whether such an
+            // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
+            // folding a one-row scalar subquery into a literal. `InvokeProcedures` leaves such a
+            // `Call` for this check, so it fails before the procedure runs and also when it would
+            // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
+            // The legacy config keeps accepting such an argument.
+            c.procedure match {
+              case ResolvedBoundProcedure(_, _, procedure)
+                  if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
+                c.args.iterator
+                  .filter(_.containsPattern(PLAN_EXPRESSION))
+                  .flatMap(_.collectFirst { case s: SubqueryExpression => s })
+                  .nextOption()
+                  .foreach { subquery =>
+                    throw QueryCompilationErrors.subqueryInCallError(
+                      procedure.name, subquery.origin)
+                  }
+              // The legacy config is set. An unbound procedure has failed the analysis above.
+              case _ =>
             }
 
           case _ => // Falls back to the following checks
