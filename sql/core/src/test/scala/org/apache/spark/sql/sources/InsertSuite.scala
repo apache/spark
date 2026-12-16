@@ -3496,6 +3496,19 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("static partition after a dynamic partition is rejected") {
+    withTable("t") {
+      sql("CREATE TABLE t (a INT, b INT, c INT) USING parquet PARTITIONED BY (b, c)")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("INSERT INTO t PARTITION (b, c=1) SELECT 1, 2")
+        },
+        condition = "STATIC_PARTITION_AFTER_DYNAMIC_PARTITION",
+        parameters = Map("staticPartitionColumn" -> "`c`", "dynamicPartitionColumn" -> "`b`"),
+        sqlState = "42000")
+    }
+  }
+
   test("SPARK-51830: static partition insert with a non-numeric partition value") {
     // The LEGACY store assignment policy keeps the non-numeric static partition value out of an
     // ANSI cast, so the insert reaches the partition metadata refresh of the write command.
