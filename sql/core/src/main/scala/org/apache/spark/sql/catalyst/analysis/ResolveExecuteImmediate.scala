@@ -206,12 +206,10 @@ object ResolveExecuteImmediate {
       session: ClassicSparkSession,
       sqlString: String,
       args: Seq[Expression]): LogicalPlan = {
-    // Extract the USING arguments the same way OPEN CURSOR does.
-    val (values, paramNames) = ParameterBindingUtils.buildUnifiedParameters(args)
     // parseParameterizedPlan self-activates the session; withActive here also covers analysis.
     // The caller has already hidden local variables and set the EXECUTE IMMEDIATE origin.
     session.withActive {
-      val parsedPlan = session.parseParameterizedPlan(sqlString, values, paramNames)
+      val parsedPlan = parseInnerStatement(session, sqlString, args)
       // EXECUTE IMMEDIATE does not support SQL scripts.
       if (parsedPlan.isInstanceOf[CompoundBody]) {
         throw QueryCompilationErrors.sqlScriptInExecuteImmediate(sqlString)
@@ -223,6 +221,18 @@ object ResolveExecuteImmediate {
         analyzer.executeAndCheck(parsedPlan, new QueryPlanningTracker)
       }
     }
+  }
+
+  /**
+   * Parses the text of an EXECUTE IMMEDIATE statement with its resolved USING arguments bound.
+   * The arguments are extracted the same way OPEN CURSOR does.
+   */
+  private[sql] def parseInnerStatement(
+      session: ClassicSparkSession,
+      sqlString: String,
+      args: Seq[Expression]): LogicalPlan = {
+    val (values, paramNames) = ParameterBindingUtils.buildUnifiedParameters(args)
+    session.parseParameterizedPlan(sqlString, values, paramNames)
   }
 
   private def extractQueryString(queryExpr: Expression): String = {

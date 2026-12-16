@@ -36,7 +36,8 @@ license: |
   analysis to resolve the assignment. A Spark Connect SCHEMA or TREE_STRING request for an
   unexecuted `CALL` still runs the procedure to report its columns, as before. In Spark Connect, persisting an unexecuted SQL relation of a
   `CALL` fails with `UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL`; execute the `CALL` first, then
-  persist the returned DataFrame. This error also rejects `EXECUTE IMMEDIATE` if its text depends on
+  persist the returned DataFrame. In a SQL relation with references or a SQL script, which run
+  before the plan is analyzed, this error also rejects `EXECUTE IMMEDIATE` if its text depends on
   a session variable or cannot be determined as a non-null foldable string. A `CALL` that is not
   the root of its plan, such as a Spark Connect SQL relation of a `CALL` under another DataFrame
   operation or in a subquery, fails with `UNSUPPORTED_FEATURE.NESTED_CALL` instead of running the procedure during

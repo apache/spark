@@ -1426,6 +1426,41 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("persist classifies EXECUTE IMMEDIATE of a session variable by the plan it caches") {
+    withCountingProcedure(spark) {
+      withSessionVariable("persist_query") {
+        spark.sql("DECLARE VARIABLE persist_query = 'SELECT 42 AS n'")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val holder = sparkSessionHolder
+        val relation = sqlRelation("EXECUTE IMMEDIATE persist_query")
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        try {
+          // The variable holds a query, so the analyzed plan that is cached has no CALL.
+          handler.process(persistRequest(relation), holder)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          val plan = new SparkConnectPlanner(holder).transformRelation(relation)
+          assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(42)))
+        } finally {
+          handler.process(unpersistRequest(relation), holder)
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        // With a CALL in the variable, the analyzed plan has a staged CALL, which is rejected.
+        spark.sql(s"SET VAR persist_query = '$countingCallSql'")
+        Seq(relation, limitOf(relation)).foreach { persisted =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              handler.process(persistRequest(persisted), holder)
+            },
+            condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+            sqlState = "0A000",
+            parameters = Map.empty)
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
   test("persist still accepts SQL with references, including dynamic SQL") {
     val handler = new SparkConnectAnalyzeHandler(null)
     val holder = sparkSessionHolder
