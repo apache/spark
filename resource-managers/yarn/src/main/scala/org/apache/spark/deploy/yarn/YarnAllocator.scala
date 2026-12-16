@@ -483,8 +483,8 @@ private[yarn] class YarnAllocator(
           driverRef.send(DecommissionExecutorsOnHost(host))
           decommissioningNodesCache.put(host, true)
         case NodeState.RUNNING =>
-          // The node was recommissioned (YARN-10538 reports it as RUNNING again). Forget it so
-          // that a later decommissioning of the same node is notified to the driver again.
+          // The node is usable again, e.g. recommissioned (YARN-10538) or re-registered
+          // after being DECOMMISSIONED. Forget it so we notify the driver next time.
           decommissioningNodesCache.remove(host)
         case _ =>
       }

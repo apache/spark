@@ -901,34 +901,39 @@ class YarnAllocatorSuite extends SparkFunSuite
     handler.allocateResources()
     verify(rpcEndPoint, times(0)).send(DecommissionExecutorsOnHost("host1"))
 
-    def nodeReportWithState(state: NodeState): util.List[NodeReport] = {
-      val nodeReport = mock(classOf[NodeReport])
-      val nodeId = mock(classOf[NodeId])
-      when(nodeReport.getNodeState).thenReturn(state)
-      when(nodeReport.getNodeId).thenReturn(nodeId)
-      when(nodeId.getHost).thenReturn("host1")
-      new util.ArrayList[NodeReport](Seq(nodeReport).asJava)
+    def heartbeat(states: (String, NodeState)*): Unit = {
+      val reports = states.map { case (host, state) =>
+        val nodeReport = mock(classOf[NodeReport])
+        val nodeId = mock(classOf[NodeId])
+        when(nodeReport.getNodeState).thenReturn(state)
+        when(nodeReport.getNodeId).thenReturn(nodeId)
+        when(nodeId.getHost).thenReturn(host)
+        nodeReport
+      }
+      when(allocateResponse.getUpdatedNodes)
+        .thenReturn(new util.ArrayList[NodeReport](reports.asJava))
+      handler.allocateResources()
     }
 
-    // Heartbeat 2: host1 goes DECOMMISSIONING, executors on it must be decommissioned.
+    // Heartbeat 2: notify the driver for both hosts.
     when(allocateResponse.getAllocatedContainers).thenReturn(new util.ArrayList[Container]())
-    val decommissioning1 = nodeReportWithState(NodeState.DECOMMISSIONING)
-    when(allocateResponse.getUpdatedNodes).thenReturn(decommissioning1)
-    handler.allocateResources()
+    heartbeat("host1" -> NodeState.DECOMMISSIONING, "host2" -> NodeState.DECOMMISSIONING)
+    verify(rpcEndPoint, times(1)).send(DecommissionExecutorsOnHost("host1"))
+    verify(rpcEndPoint, times(1)).send(DecommissionExecutorsOnHost("host2"))
+
+    // Heartbeat 3: repeated reports must not trigger duplicate notifications.
+    heartbeat("host1" -> NodeState.DECOMMISSIONING, "host2" -> NodeState.DECOMMISSIONING)
+    verify(rpcEndPoint, times(1)).send(DecommissionExecutorsOnHost("host1"))
+    verify(rpcEndPoint, times(1)).send(DecommissionExecutorsOnHost("host2"))
+
+    // Heartbeat 4: only host1 is recommissioned.
+    heartbeat("host1" -> NodeState.RUNNING)
     verify(rpcEndPoint, times(1)).send(DecommissionExecutorsOnHost("host1"))
 
-    // Heartbeat 3: host1 is recommissioned, YARN reports it as RUNNING again.
-    val running = nodeReportWithState(NodeState.RUNNING)
-    when(allocateResponse.getUpdatedNodes).thenReturn(running)
-    handler.allocateResources()
-    verify(rpcEndPoint, times(1)).send(DecommissionExecutorsOnHost("host1"))
-
-    // Heartbeat 4: host1 goes DECOMMISSIONING a second time. Executors launched on host1
-    // after the recommission must be decommissioned as well.
-    val decommissioning2 = nodeReportWithState(NodeState.DECOMMISSIONING)
-    when(allocateResponse.getUpdatedNodes).thenReturn(decommissioning2)
-    handler.allocateResources()
+    // Heartbeat 5: only host1 should trigger a second notification to the driver.
+    heartbeat("host1" -> NodeState.DECOMMISSIONING, "host2" -> NodeState.DECOMMISSIONING)
     verify(rpcEndPoint, times(2)).send(DecommissionExecutorsOnHost("host1"))
+    verify(rpcEndPoint, times(1)).send(DecommissionExecutorsOnHost("host2"))
   }
 
   test("SPARK-43510: Running executors should be none when YarnAllocator adds running executors " +
