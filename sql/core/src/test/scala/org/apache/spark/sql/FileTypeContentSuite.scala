@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
-import org.apache.spark.sql.execution.{ExtendedMode, FileSourceScanExec, FilterExec, SparkPlan}
+import org.apache.spark.sql.execution.{ExtendedMode, FileSourceScanExec, FilterExec, SparkPlan, TakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
@@ -678,7 +678,8 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("a filter that reads a file and eliminates no outer join is evaluated by the tasks") {
+  test("an outer join below a filter that reads a file is eliminated without the driver " +
+      "reading the file") {
     withTempDir { dir =>
       val ref = new File(dir, "ref.bin")
       Files.write(ref.toPath, utf8("a"))
@@ -698,6 +699,38 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
           assert(qe.optimizedPlan.collect { case j: Join => j.joinType } === Seq(Inner))
           checkAnswer(df, Row(1, 1, "a"))
           assertNoDriverAccess()
+        }
+      }
+    }
+  }
+
+  test("a collected top-N whose sort order reads a file compares its rows in tasks") {
+    withTempDir { dir =>
+      val files = Seq(1 -> "b", 2 -> "a", 3 -> "zzzzzzzzzz", 4 -> "c").map { case (id, s) =>
+        val file = new File(dir, s"$id.txt")
+        Files.write(file.toPath, utf8(s))
+        id -> file
+      }
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        withDriverAccessFs {
+          withFilesView(files.map { case (id, f) =>
+              id -> ref(FileTypeDriverAccessFileSystem.uriOf(f)) }: _*) {
+            // Two non-empty partitions, so that the partitions' top rows are merged.
+            val input = "(SELECT /*+ REPARTITION(2) */ * FROM files)"
+            def topN(cast: String): DataFrame =
+              sql(s"SELECT id FROM $input ORDER BY $cast(f AS STRING), id LIMIT 3")
+            val df = topN("CAST")
+            val plan = df.queryExecution.executedPlan
+            assert(plan.exists(_.isInstanceOf[TakeOrderedAndProjectExec]), plan.toString)
+            assert(df.collect().toSeq === Seq(Row(2), Row(1), Row(4)))
+            assertNoDriverAccess()
+            // The comparisons read with the session's maximum size: the file above it is NULL
+            // under TRY_CAST, which sorts first.
+            withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "5") {
+              assert(topN("TRY_CAST").collect().toSeq === Seq(Row(3), Row(2), Row(1)))
+            }
+            assertNoDriverAccess()
+          }
         }
       }
     }

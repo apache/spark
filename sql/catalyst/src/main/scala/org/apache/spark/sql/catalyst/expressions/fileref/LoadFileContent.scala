@@ -57,17 +57,18 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  * evaluate expressions on the driver check for reads first; see [[LoadFileContent.readsFile]].
  * Operators that evaluate expressions on the driver while a query runs,
  * such as the projection of a top-N collect and the build keys of a broadcast hash join, read
- * there.
+ * there. A top-N collect whose sort order reads a file compares and projects its rows in tasks.
  *
  * A value near the largest size, 2147483632 bytes, can still fail after the read, when a row that
  * holds it is written, as the size of a row is limited as well. That failure is not a
  * `LOAD_FILE_ERROR`.
  *
  * It returns NULL for a NULL FILE. A failed read throws a `LOAD_FILE_ERROR`. Under `TRY_CAST`,
- * invalid references or ranges, missing files, short reads, oversized reads, denied reads and
- * directories return NULL. Other I/O failures fail the task so it can be retried. In particular,
- * a `FileNotFoundException` opening an existing file may indicate a transient failure rather
- * than permission denied, so it fails the task unless the directory or denial is explicit.
+ * invalid references or ranges, missing files, short reads, oversized reads, reads that the file
+ * system rejects with an access-denied error, and directories return NULL. Other I/O failures
+ * fail the task so it can be retried. In particular, an existing file that fails to open with a
+ * `FileNotFoundException`, as the local file system reports a file that the process may not
+ * read, fails the task, as that may also be a transient failure.
  * Interrupts and failures to set up the reader also fail, including on the driver.
  *
  * @param child
@@ -120,8 +121,11 @@ case class LoadFileContent(
   // Without the flag and the broadcast, which are noise in a plan.
   override def toString: String = s"$prettyName($child)"
 
-  // The Hadoop configuration does not change the result, so that plans which differ only in it are
-  // the same, for the reuse of exchanges and subqueries.
+  // The canonical form leaves out the bound Hadoop configuration, so that plans that differ only
+  // in it share exchanges, subqueries and cached data, as file scans do, whose identity does not
+  // include the session's Hadoop configuration either. That configuration can change what a read
+  // returns, through `fs.defaultFS`, `fs.<scheme>.impl` or the credentials, so a query that
+  // combines reads bound to different configurations can read them all with one of them.
   override lazy val canonicalized: Expression =
     copy(child = child.canonicalized, hadoopConf = None)
 
@@ -198,8 +202,12 @@ object LoadFileContent {
    */
   def readsFile(e: Expression): Boolean = e.containsPattern(LOAD_FILE_CONTENT)
 
-  /** Whether the expression itself reads a file, excluding any subquery plans. */
-  def readsFileInExpression(e: Expression): Boolean = e.exists(_.isInstanceOf[LoadFileContent])
+  /**
+   * Whether the expression itself reads a file, excluding any subquery plans. The pattern check
+   * settles the common case of no read without walking the expression.
+   */
+  def readsFileInExpression(e: Expression): Boolean =
+    readsFile(e) && e.exists(_.isInstanceOf[LoadFileContent])
 
   private def isDeterministicReadError(e: SparkThrowable with Throwable): Boolean = {
     e.getCondition match {

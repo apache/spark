@@ -453,6 +453,10 @@ class FileContentReaderSuite extends SparkFunSuite {
   }
 
   test("a file that cannot be read by the user") {
+    // As HDFS denies a file that the user may not read or a directory it may not traverse.
+    checkLoadError("LOAD_FILE_ERROR.READ_UNAUTHORIZED", Map("path" -> "fake:///hdfsDenied")) {
+      read(fileRow("fake:///hdfsDenied"))
+    }
     checkLoadError("LOAD_FILE_ERROR.READ_UNAUTHORIZED", Map("path" -> "fake:///denied")) {
       read(fileRow("fake:///denied"))
     }
@@ -604,6 +608,8 @@ object FileContentReaderSuite {
 
     override def open(path: Path, bufferSize: Int): FSDataInputStream = path.getName match {
       case "denied" => throw new AccessDeniedException(path.toString)
+      case "hdfsDenied" =>
+        throw new org.apache.hadoop.security.AccessControlException(path.toString)
       case "missing" => throw new FileNotFoundException(path.toString)
       case _ => throw new IOException("the disk is gone")
     }

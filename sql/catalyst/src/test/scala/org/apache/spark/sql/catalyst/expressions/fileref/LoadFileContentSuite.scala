@@ -26,9 +26,10 @@ import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, Path, RawLocalFileSy
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, CodegenObjectFactoryMode, ExpressionEvalHelper, GenericInternalRow, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, BoundReference, Cast, CodegenObjectFactoryMode, EqualTo, ExpressionEvalHelper, GenericInternalRow, Literal, ScalarSubquery}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, FileType, IntegerType}
+import org.apache.spark.sql.types.{BinaryType, FileType, IntegerType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -233,6 +234,32 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("a read that HDFS denies fails as unauthorized, and gives NULL under TRY_CAST") {
+    withFile(digits) { uri =>
+      withSQLConf(
+        "spark.hadoop.fs.file.impl" ->
+          classOf[LoadFileContentSuite.AccessControlDenyingFileSystem].getName,
+        "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
+        checkErrorInExpression[SparkRuntimeException](
+          load(true), input(fileRow(uri)), "LOAD_FILE_ERROR.READ_UNAUTHORIZED",
+          Map("path" -> uri))
+        checkEvaluation(load(false), null, input(fileRow(uri)))
+      }
+    }
+  }
+
+  test("readsFileInExpression finds a read in the expression, not in a subquery") {
+    val read = LoadFileContent(fileRef, failOnError = true)
+    assert(LoadFileContent.readsFileInExpression(EqualTo(Cast(read, StringType), Literal("x"))))
+    assert(!LoadFileContent.readsFileInExpression(EqualTo(Literal("y"), Literal("x"))))
+    // A subquery whose plan reads a file: the pattern check sees its plan, the walk does not.
+    val subquery = ScalarSubquery(Project(Seq(Alias(Cast(read, StringType), "s")()),
+      LocalRelation()))
+    val filter = EqualTo(Literal("x"), subquery)
+    assert(LoadFileContent.readsFile(filter))
+    assert(!LoadFileContent.readsFileInExpression(filter))
+  }
+
   test("TRY_CAST does not turn an interrupted read into NULL") {
     withFile(digits) { uri =>
       withSQLConf(
@@ -333,6 +360,12 @@ object LoadFileContentSuite {
 
     override def getFileStatus(path: Path): FileStatus =
       throw new SocketTimeoutException("status timed out")
+  }
+
+  /** A local file system that refuses to open a file as HDFS does. */
+  class AccessControlDenyingFileSystem extends RawLocalFileSystem {
+    override def open(path: Path, bufferSize: Int): FSDataInputStream =
+      throw new org.apache.hadoop.security.AccessControlException(path.toString)
   }
 
   /** A local file system that refuses to open a file. */

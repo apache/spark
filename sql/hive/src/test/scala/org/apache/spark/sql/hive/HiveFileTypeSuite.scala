@@ -140,6 +140,44 @@ class HiveFileTypeSuite extends QueryTest with TestHiveSingleton {
     }
   }
 
+  test("a Hive partition filter whose subquery reads a file prunes the partitions") {
+    withTempDir { dir =>
+      val x = new java.io.File(dir, "x.txt")
+      java.nio.file.Files.write(x.toPath, "x".getBytes("UTF-8"))
+      val xUri = FileTypeDriverAccessFileSystem.uriOf(x)
+      withSQLConf(FileTypeDriverAccessFileSystem.conf) {
+        FileTypeDriverAccessFileSystem.clear()
+        withTable("ht", "refs") {
+          sql("CREATE TABLE ht (id INT) PARTITIONED BY (p STRING) STORED AS TEXTFILE")
+          sql("INSERT INTO ht PARTITION (p = 'x') VALUES (1)")
+          sql("INSERT INTO ht PARTITION (p = 'y') VALUES (2)")
+          sql("CREATE TABLE refs (id INT, uri STRING) USING parquet")
+          sql(s"INSERT INTO refs VALUES (1, '$xUri')")
+          // The subquery has a FROM clause, as the optimizer inlines a scalar subquery over a
+          // single-row SELECT without one into the filter. It runs its own plan, so its read
+          // does not keep the filter from pruning.
+          val df = sql("SELECT id FROM ht WHERE p = (SELECT CAST(CAST(named_struct('uri', uri, " +
+            "'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT), " +
+            "'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING)) AS FILE) " +
+            "AS STRING) FROM refs WHERE id = 1)")
+          checkAnswer(df, Row(1))
+          val plan = df.queryExecution.executedPlan
+          val aqe = new org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper {}
+          val scans = aqe.collect(plan) {
+            case s: org.apache.spark.sql.hive.execution.HiveTableScanExec => s
+          }
+          assert(scans.size === 1, plan.toString)
+          assert(scans.head.partitionPruningPred.exists(
+            _.exists(_.isInstanceOf[org.apache.spark.sql.execution.ScalarSubquery])),
+            plan.toString)
+          assert(FileTypeDriverAccessFileSystem.driverAccesses.isEmpty,
+            FileTypeDriverAccessFileSystem.driverAccesses.mkString(", "))
+        }
+        FileTypeDriverAccessFileSystem.clear()
+      }
+    }
+  }
+
   test("a data source Parquet table in the Hive catalog stores FILE") {
     withSource {
       withTable("t") {
