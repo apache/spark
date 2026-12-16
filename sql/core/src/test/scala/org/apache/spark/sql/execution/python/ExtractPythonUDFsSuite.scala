@@ -395,7 +395,8 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
     assert(evals.head.child.output.map(_.name).toSet == Set("a", "b"))
   }
 
-  test("Python UDFs in a join condition read a UDF with no input under their own join side") {
+  test("SPARK-63031: Python UDFs in a join condition read a UDF with no input under their " +
+      "own join side") {
     def register(name: String, evalType: Int): Unit = spark.udf.registerPython(name,
       UserDefinedPythonFunction(name, new DummyUDF, IntegerType, evalType, udfDeterministic = true))
     // The Python evaluation nodes of a plan, each as the sorted names of its UDFs, in sorted order.
@@ -457,10 +458,10 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
                 val actual = (evalNodes(join.left), evalNodes(join.right))
                 val udfInCondition = join.condition.exists(_.exists(_.isInstanceOf[PythonUDF]))
                 val leftCopies = noInputResults(join.left)
+                // Reading a left copy would still plan and return the same rows, because both
+                // copies hold equal values. So only this check catches it.
                 val readsLeftCopy =
                   join.condition.exists(_.references.exists(a => leftCopies.contains(a.exprId)))
-                // Check the nodes and that the condition holds no Python UDF and reads no left copy
-                // of a UDF with no input. Such a read plans with equal values; only this sees it.
                 if (actual != ((left, right)) || udfInCondition || readsLeftCopy ||
                     evalNodes(plan).length != left.length + right.length) {
                   Some(s"row $i: $query\ngot $actual, udfInCondition=$udfInCondition, " +

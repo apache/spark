@@ -409,12 +409,16 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       // The outermost reader of results of this pass is evaluated later, under the last child that
       // has its input. It and the UDFs in it read the results there; others read the last child's.
       def rewrite(e: Expression, readerChild: Int): Expression = e match {
-        case p: PythonUDF if attributeMap.contains(canonicalizeDeterministic(p)) =>
+        case p: PythonUDF =>
           val key = canonicalizeDeterministic(p)
-          childAttributeMaps.lift(readerChild).flatMap(_.get(key)).getOrElse(attributeMap(key))
-        case p: PythonUDF if readerChild < 0 =>
-          val child = plan.children.lastIndexWhere(c => p.references.subsetOf(c.outputSet))
-          p.mapChildren(rewrite(_, child))
+          attributeMap.get(key) match {
+            case Some(result) =>
+              childAttributeMaps.lift(readerChild).flatMap(_.get(key)).getOrElse(result)
+            case None if readerChild < 0 =>
+              val child = plan.children.lastIndexWhere(c => p.references.subsetOf(c.outputSet))
+              p.mapChildren(rewrite(_, child))
+            case None => p.mapChildren(rewrite(_, readerChild))
+          }
         case _ => e.mapChildren(rewrite(_, readerChild))
       }
       val rewritten =

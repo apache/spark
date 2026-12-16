@@ -188,7 +188,8 @@ class PythonUDFSuite extends SharedSparkSession {
     }
   }
 
-  test("Python UDFs on both join sides that read a UDF with no input give the right rows") {
+  test("SPARK-63031: Python UDFs on both join sides that read a UDF with no input give the " +
+    "right rows") {
     assume(shouldTestPythonUDFs)
     val l = Seq((1, 10), (2, 20), (3, 30)).toDF("id", "v")
     val r = Seq((1, 20), (2, 20), (3, 5)).toDF("id", "v")
