@@ -585,7 +585,11 @@ class MetastoreDataSourcesSuite extends QueryTest
   }
 
   test("scan a parquet table created through a CTAS statement") {
-    withSQLConf(HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true") {
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(
+      HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
       withTempView("jt") {
         (1 to 10).map(i => i -> s"str$i").toDF("a", "b").createOrReplaceTempView("jt")
 

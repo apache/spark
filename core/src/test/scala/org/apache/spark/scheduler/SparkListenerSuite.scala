@@ -18,7 +18,7 @@
 package org.apache.spark.scheduler
 
 import java.io.{Externalizable, ObjectInput, ObjectOutput}
-import java.util.{Collections, IdentityHashMap}
+import java.util.{Collections, IdentityHashMap, Properties}
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
@@ -26,6 +26,7 @@ import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
+import org.apache.logging.log4j.Level
 import org.mockito.Mockito
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.matchers.must.Matchers
@@ -36,7 +37,7 @@ import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Network.RPC_MESSAGE_MAX_SIZE
 import org.apache.spark.metrics.MetricsSystem
-import org.apache.spark.util.{ResetSystemProperties, RpcUtils}
+import org.apache.spark.util.{ResetSystemProperties, RpcUtils, Utils}
 
 class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Matchers
   with ResetSystemProperties {
@@ -260,6 +261,39 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     // Allow the remaining events to be processed so we can stop the listener bus:
     listenerWait.release(2)
     bus.stop()
+  }
+
+  test("SPARK-63001: Log only the name of a dropped event in the trace log") {
+    val bus = new LiveListenerBus(new SparkConf(false).set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1))
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        listenerStarted.release()
+        listenerWait.acquire()
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    // Block the listener with one event and fill the queue with another.
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+
+    // A SQL execution sets the configs of its session as the local properties of its jobs.
+    val properties = new Properties()
+    properties.setProperty("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD", "secret_password")
+    val testAppender = new LogAppender("dropped events")
+    testAppender.setThreshold(Level.TRACE)
+    withLogAppender(testAppender, level = Some(Level.TRACE)) {
+      bus.post(SparkListenerJobStart(1, jobCompletionTime, Seq.empty, properties))
+    }
+    listenerWait.release(2)
+    bus.stop()
+
+    val messages = testAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+      .filter(_.startsWith("Dropping event SparkListenerJobStart"))
+    assert(messages === Seq("Dropping event SparkListenerJobStart"))
   }
 
   test("basic creation of StageInfo") {
@@ -581,6 +615,124 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     bus.stop()
   }
 
+  test("SPARK-62731: a full queue stopped from its own dispatch thread does not hang") {
+    val bus = new LiveListenerBus(new SparkConf(false).set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1))
+    val listenerCalled = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerCalled.release()
+        // Fill the queue while this thread is busy. The bus then removes this interrupted
+        // listener, the last one of the queue, so the dispatch thread stops its own queue.
+        bus.post(SparkListenerJobEnd(1, jobCompletionTime, JobSucceeded))
+        Thread.currentThread().interrupt()
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerCalled.acquire()
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    assert(bus.activeQueues().isEmpty)
+  }
+
+  test("SPARK-62731: stopping a full queue whose dispatch thread died does not hang") {
+    val bus = new LiveListenerBus(new SparkConf(false).set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1))
+    val listenerCalled = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerCalled.release()
+        // A fatal error ends the dispatch thread.
+        // scalastyle:off throwerror
+        throw new LinkageError("Fatal error in listener")
+        // scalastyle:on throwerror
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerCalled.acquire()
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    // Nothing takes events from the queue any more, so it becomes full.
+    bus.post(SparkListenerJobEnd(1, jobCompletionTime, JobSucceeded))
+
+    val stoppingThread = new Thread(() => bus.stop())
+    stoppingThread.setDaemon(true)
+    stoppingThread.start()
+    stoppingThread.join(10000)
+    assert(!stoppingThread.isAlive)
+    assert(bus.activeQueues().isEmpty)
+  }
+
+  test("SPARK-62731: a queue whose dispatch thread died does not keep the poison pill") {
+    val bus = new LiveListenerBus(new SparkConf(false))
+    val listenerCalled = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerCalled.release()
+        // scalastyle:off throwerror
+        throw new LinkageError("Fatal error in listener")
+        // scalastyle:on throwerror
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerCalled.acquire()
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    // The poison pill fits in the queue, but no thread takes it.
+    bus.stop()
+    assert(sharedQueueSize(bus) === 0)
+  }
+
+  test("SPARK-62731: stopping a full queue does not wait beyond the exit timeout") {
+    val conf = new SparkConf(false)
+      .set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1)
+      .set(LISTENER_BUS_EXIT_TIMEOUT, 100L)
+    val bus = new LiveListenerBus(conf)
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    val dispatchThread = new AtomicReference[Thread]()
+    val jobIds = mutable.Buffer[Int]()
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        dispatchThread.set(Thread.currentThread())
+        listenerStarted.release()
+        listenerWait.acquire()
+        jobIds += jobEnd.jobId
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+    // The queue becomes full while the listener is blocked.
+    bus.post(SparkListenerJobEnd(1, jobCompletionTime, JobSucceeded))
+
+    val stoppingThread = new Thread(() => bus.stop())
+    stoppingThread.setDaemon(true)
+    stoppingThread.start()
+    stoppingThread.join(10000)
+    try {
+      assert(!stoppingThread.isAlive)
+      assert(bus.activeQueues().isEmpty)
+    } finally {
+      listenerWait.release(2)
+    }
+    // The events posted before the stop are still delivered, and then the dispatch thread exits.
+    dispatchThread.get().join(10000)
+    assert(!dispatchThread.get().isAlive)
+    assert(jobIds === Seq(0, 1))
+  }
+
   Seq(true, false).foreach { throwInterruptedException =>
     val suffix = if (throwInterruptedException) "throw interrupt" else "set Thread interrupted"
     test(s"interrupt within listener is handled correctly: $suffix") {
@@ -617,8 +769,7 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
       assert(counter1.count === 6)
       assert(counter2.count === 6)
 
-      // Make sure stopping works -- this requires putting a poison pill in all active queues, which
-      // would fail if our interrupted queue was still active, as its queue would be full.
+      // Make sure stopping works.
       bus.stop()
     }
   }
@@ -762,6 +913,32 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     assert(bus.getQueueCapacity(APP_STATUS_QUEUE) == Some(5))
     // check the size of event log queue is 5 as configured
     assert(bus.getQueueCapacity(EVENT_LOG_QUEUE) == Some(2))
+  }
+
+  test("SPARK-62935: Redact the properties of job and stage events in the slow event log") {
+    val (secretKey, secretValue) =
+      ("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD", "secret_password")
+    sc = new SparkContext("local", "SparkListenerSuite", new SparkConf()
+      .set(LISTENER_BUS_LOG_SLOW_EVENT_ENABLED, true)
+      .set(LISTENER_BUS_LOG_SLOW_EVENT_TIME_THRESHOLD, 0L)
+      .set(secretKey, secretValue))
+    val testAppender = new LogAppender("slow events")
+    withLogAppender(testAppender) {
+      // A SQL execution sets the configs of its session, which include the SparkConf, as local
+      // properties, so they become the properties of its jobs and stages.
+      sc.setLocalProperty(secretKey, secretValue)
+      sc.parallelize(1 to 10).count()
+      sc.listenerBus.waitUntilEmpty()
+    }
+    val messages = testAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+    Seq("SparkListenerJobStart", "SparkListenerStageSubmitted").foreach { event =>
+      val slowEventMessages = messages.filter(_.startsWith(s"Process of event $event("))
+      assert(slowEventMessages.nonEmpty)
+      slowEventMessages.foreach { message =>
+        assert(message.contains(s"$secretKey=${Utils.REDACTION_REPLACEMENT_TEXT}"))
+        assert(!message.contains(secretValue))
+      }
+    }
   }
 
   test("SPARK-39973: Suppress error logs when the number of timers is set to 0") {
