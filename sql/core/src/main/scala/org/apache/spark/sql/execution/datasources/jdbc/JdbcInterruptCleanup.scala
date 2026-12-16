@@ -53,7 +53,8 @@ private[jdbc] object JdbcInterruptCleanup extends Logging {
   private lazy val cleanupPool: ThreadPoolExecutor =
     ThreadUtils.newDaemonCachedThreadPool("jdbc-interrupt-cleanup")
 
-  private val runningCancels = new AtomicInteger(0)
+  /** The statement cancels running on this executor. Visible for tests. */
+  private[jdbc] val runningCancels = new AtomicInteger(0)
 
   /**
    * Registers the cleanup listener. Call it on the task thread: it reads the cancel confs here,

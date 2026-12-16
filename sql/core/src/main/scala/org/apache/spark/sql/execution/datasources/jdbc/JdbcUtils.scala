@@ -726,9 +726,10 @@ object JdbcUtils extends Logging with SQLConfHelper {
     // Cancel the statement and close the JDBC connection so blocked native reads (e.g.
     // executeBatch) fail instead of ignoring Thread.interrupt(). A cleanup thread does this, off
     // the kill path. Listener registered after opening the connection.
-    // Interrupt during connection setup can miss the listener; finally still closes the
-    // connection. After registration, closing connection makes later JDBC calls throw
-    // SQLException and the task unwinds.
+    // A kill during connection setup is not missed: the listener runs as soon as it is
+    // registered, and the task thread then closes conn too and stops before writing (see below).
+    // After registration, closing conn makes later JDBC calls throw SQLException and the task
+    // unwinds.
     // Unlike conn, the statement is created after the listener is registered and is read on the
     // killing thread, so it is published through an AtomicReference. The kill does not wait for
     // the cleanup to close conn, so the task checks for a kill itself before each batch and before

@@ -22,6 +22,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
+import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 import org.mockito.ArgumentMatchers._
@@ -569,6 +570,58 @@ class JdbcTaskInterruptSuite extends SharedSparkSession {
     )(_ => ())
     // The cleanup decides whether to cancel before it closes, so this check is not racy.
     verify(stmt, never()).cancel()
+  }
+
+  test("SPARK-62967: the cancel cap is shared by the cleanups of every killed task") {
+    // Every registered cleanup counts its cancel in the same executor-wide counter. Wait for the
+    // cancels that earlier tests released to finish, so that this test starts from 0.
+    eventually(timeout(10.seconds)) {
+      assert(JdbcInterruptCleanup.runningCancels.get == 0)
+    }
+    val confs = Map(SQLConf.JDBC_INTERRUPT_CLEANUP_MAX_RUNNING_CANCELS.key -> "1")
+    val first = newBlockingRead()
+    val firstCancelEntered = new CountDownLatch(1)
+    val releaseFirstCancel = new CountDownLatch(1)
+    doAnswer { _ =>
+      firstCancelEntered.countDown()
+      releaseFirstCancel.await(60, TimeUnit.SECONDS)
+      null
+    }.when(first.stmt).cancel()
+    val second = newBlockingRead()
+    val secondClosed = new CountDownLatch(1)
+    doAnswer { _ => secondClosed.countDown(); null }.when(second.conn).close()
+    val firstContext = TaskContext.empty()
+    val secondContext = TaskContext.empty()
+    // Task threads read SQLConf from the task's local properties.
+    Seq(firstContext, secondContext).foreach { context =>
+      confs.foreach { case (key, value) => context.getLocalProperties.setProperty(key, value) }
+    }
+    val firstThread = startCompute(first, firstContext)
+    val secondThread = startCompute(second, secondContext)
+    try {
+      assert(first.enteredRead.await(10, TimeUnit.SECONDS), "the first read should start")
+      assert(second.enteredRead.await(10, TimeUnit.SECONDS), "the second read should start")
+      assert(killAsync(firstContext).await(10, TimeUnit.SECONDS))
+      assert(firstCancelEntered.await(10, TimeUnit.SECONDS),
+        "the cleanup of the first task should cancel its statement")
+      // The first cancel is still blocked, so it holds the only cancel the cap allows.
+      assert(killAsync(secondContext).await(10, TimeUnit.SECONDS))
+      assert(secondClosed.await(10, TimeUnit.SECONDS),
+        "the cleanup of the second task should close its connection")
+      // The cleanup decides whether to cancel before it closes, so this check is not racy.
+      verify(second.stmt, never()).cancel()
+    } finally {
+      releaseFirstCancel.countDown()
+      first.releaseDriver.countDown()
+      second.releaseDriver.countDown()
+      firstThread.join(10000)
+      secondThread.join(10000)
+    }
+    assert(!firstThread.isAlive && !secondThread.isAlive)
+    eventually(timeout(10.seconds)) {
+      assert(JdbcInterruptCleanup.runningCancels.get == 0,
+        "the released cancel should no longer count toward the cap")
+    }
   }
 
   /** A `savePartition` target whose `executeBatch()` runs `onExecuteBatch`. */
