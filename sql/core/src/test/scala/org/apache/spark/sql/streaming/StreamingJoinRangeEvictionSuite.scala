@@ -245,8 +245,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
     }
   }
 
-  // The left input is bounded only through `bound` of the string leftEnd, cast to TIMESTAMP.
-  // Built under the session confs of each run, as a user's restarted query is.
+  // The left input is bounded only through `cast` of leftEnd, CAST(leftEnd AS TIMESTAMP) by
+  // default, where `bound` computes leftEnd from the STRING column end. Built under the session
+  // confs of each run, as a user's restarted query is.
   private def joinWithCastEnd(
       leftInput: MemoryStream[(Int, Long, String)],
       rightInput: MemoryStream[(Int, Long)],

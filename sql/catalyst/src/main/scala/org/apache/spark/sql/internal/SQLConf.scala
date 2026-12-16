@@ -5021,9 +5021,10 @@ object SQLConf {
         "watermark by a column cast to TIMESTAMP that the join condition bounds, such as " +
         "CAST(leftDate AS TIMESTAMP). Such an input is then evicted as by versions without that " +
         "eviction: by its event time when spark.sql.streaming.join.legacy.evictByEventTime is " +
-        "true, and otherwise not at all, so that an outer join that emits its unmatched rows " +
-        "fails at its first micro-batch and an inner or left semi join keeps its state. A new " +
-        "checkpoint records false. A checkpoint written before this conf existed restores true, " +
+        "true or spark.sql.streaming.statefulOperator.allowMultiple is false, and otherwise not " +
+        "at all, so that an outer join that emits its unmatched rows fails at its first " +
+        "micro-batch and an inner or left semi join keeps its state. A new checkpoint records " +
+        "false. A checkpoint written before this conf existed restores true, " +
         "so that a query restarted from it keeps the eviction of its earlier version in every " +
         "micro-batch, until the query starts from a new checkpoint.")
       .version("4.5.0")
