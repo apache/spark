@@ -1163,6 +1163,60 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62939: char type comparison: IN subquery over CHAR values stored without padding") {
+    // Values stored without padding, as another writer may store them, are padded when they are
+    // compared, also with read-side padding off, where both CHAR columns of a comparison are
+    // padded. Each IN query is checked against its EXISTS query, as in the test above.
+    val inAndExists: Seq[(String, String)] = Seq(
+      // CHAR columns of the same length, the value stored without padding.
+      "SELECT id FROM u5 WHERE c5 <IN> (SELECT c5 FROM p5)" ->
+        "SELECT id FROM u5 WHERE <EXISTS> (SELECT 1 FROM p5 WHERE p5.c5 = u5.c5)",
+      // A longer subquery column stored without padding.
+      "SELECT id FROM p5 WHERE c5 <IN> (SELECT c8 FROM u8)" ->
+        "SELECT id FROM p5 WHERE <EXISTS> (SELECT 1 FROM u8 WHERE u8.c8 = p5.c5)",
+      // A longer value stored without padding.
+      "SELECT id FROM u8 WHERE c8 <IN> (SELECT c5 FROM p5)" ->
+        "SELECT id FROM u8 WHERE <EXISTS> (SELECT 1 FROM p5 WHERE p5.c5 = u8.c8)")
+
+    Seq("true", "false").foreach { readSidePadding =>
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+        withTable("u5", "p5", "u8") {
+          sql(s"CREATE TABLE u5(id INT, c5 CHAR(5)) USING $format")
+          sql(s"CREATE TABLE p5(id INT, c5 CHAR(5)) USING $format")
+          sql(s"CREATE TABLE u8(id INT, c8 CHAR(8)) USING $format")
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            sql("INSERT INTO u5 VALUES (1, 'AB1'), (2, 'CD22')")
+            sql("INSERT INTO u8 VALUES (1, 'AB1'), (2, 'ZZ9')")
+          }
+          sql("INSERT INTO u5 VALUES (3, 'AB1')")
+          sql("INSERT INTO p5 VALUES (1, 'AB1'), (2, 'EF333')")
+
+          checkAnswer(sql("SELECT id FROM u5 WHERE c5 IN (SELECT c5 FROM p5)"), Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id FROM u5 WHERE c5 NOT IN (SELECT c5 FROM p5)"), Row(2))
+          checkAnswer(sql("SELECT id FROM p5 WHERE c5 IN (SELECT c8 FROM u8)"), Row(1))
+          checkAnswer(sql("SELECT id FROM p5 WHERE c5 NOT IN (SELECT c8 FROM u8)"), Row(2))
+          checkAnswer(sql("SELECT id FROM u8 WHERE c8 IN (SELECT c5 FROM p5)"), Row(1))
+          checkAnswer(sql("SELECT id FROM u8 WHERE c8 NOT IN (SELECT c5 FROM p5)"), Row(2))
+
+          inAndExists.foreach { case (in, exists) =>
+            Seq(("IN", "EXISTS"), ("NOT IN", "NOT EXISTS")).foreach { case (inKw, existsKw) =>
+              checkAnswer(
+                sql(in.replace("<IN>", inKw)),
+                sql(exists.replace("<EXISTS>", existsKw)))
+            }
+          }
+
+          // Checked last: a read with the legacy config would change how these queries read the
+          // tables.
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            checkAnswer(sql("SELECT c5 FROM u5"), Seq(Row("AB1"), Row("CD22"), Row("AB1  ")))
+            checkAnswer(sql("SELECT c8 FROM u8"), Seq(Row("AB1"), Row("ZZ9")))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60876: char type comparison: outer reference returned by a LATERAL subquery") {
     withTable("t1", "t2") {
       sql(s"CREATE TABLE t1(c CHAR(5), s STRING, v VARCHAR(3)) USING $format")

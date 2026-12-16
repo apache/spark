@@ -1198,6 +1198,44 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
     }
   }
 
+  test("SPARK-62939: update with an IN subquery returning a CHAR column of another length") {
+    sql(s"CREATE TABLE $sourceNameAsString (v CHAR(5))")
+    sql(s"INSERT INTO $sourceNameAsString VALUES ('hr'), ('zz')")
+
+    // the target column is compared with the source column, both padded to the longer length,
+    // whether it is the longer or the shorter one and whether its values are padded in the storage
+    def checkUpdate(targetType: String, condition: String, updatedPks: Set[Int]): Unit = {
+      createTable(s"pk INT NOT NULL, c $targetType, id INT, dep STRING")
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, c STRING, id INT, dep STRING",
+          """{ "pk": 1, "c": "hr", "id": 1, "dep": "hr" }
+            |{ "pk": 2, "c": "sw", "id": 2, "dep": "software" }
+            |""".stripMargin)
+      }
+      append("pk INT NOT NULL, c STRING, id INT, dep STRING",
+        """{ "pk": 3, "c": "hr", "id": 3, "dep": "hr" }""")
+
+      sql(s"UPDATE $tableNameAsString SET id = -1 WHERE $condition")
+
+      checkAnswer(
+        sql(s"SELECT pk, id FROM $tableNameAsString"),
+        Seq(1, 2, 3).map(pk => Row(pk, if (updatedPks(pk)) -1 else pk)))
+      // only the condition reads the padded values, the rows keep what is stored
+      val padded = "hr".padTo(targetType.stripPrefix("CHAR(").stripSuffix(")").toInt, ' ')
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(
+          sql(s"SELECT pk, c FROM $tableNameAsString"),
+          Row(1, "hr") :: Row(2, "sw") :: Row(3, padded) :: Nil)
+      }
+      catalog.dropTable(ident)
+    }
+
+    Seq("CHAR(8)", "CHAR(3)").foreach { targetType =>
+      checkUpdate(targetType, s"c IN (SELECT v FROM $sourceNameAsString)", Set(1, 3))
+      checkUpdate(targetType, s"c NOT IN (SELECT v FROM $sourceNameAsString)", Set(2))
+    }
+  }
+
   test("SPARK-61479: update with a condition on a CHAR partition column stored without padding") {
     createTable("pk INT NOT NULL, id INT, dep CHAR(8)")
     withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {

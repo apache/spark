@@ -219,13 +219,16 @@ object ApplyCharTypePaddingHelper {
   }
 
   /**
-   * Pads each CHAR column value of `values IN (query)` and the CHAR column that the subquery
-   * returns at the same position to their common length, as the comparison of the two columns
-   * pads them. A column of the subquery is padded in a projection over its plan, which keeps the
-   * name and the position of every column. The other values and columns are left as they are.
+   * Pads each value of `values IN (query)` that is a column, or an outer reference to one, and the
+   * column that the subquery returns at the same position, as the comparison of the two columns
+   * pads them: wherever both hold a CHAR type, as top-level columns or as fields or elements of
+   * struct and array columns, their CHAR values are padded to the common length. A column of the
+   * subquery is padded in a projection over its plan, which keeps the name and the position of
+   * every column. The other values and columns are left as they are.
    *
    * TODO: A literal value compared with a CHAR column of the subquery is not padded, as a literal
-   * value with an IN list of CHAR columns is not.
+   * value with an IN list of CHAR columns is not. A CHAR column compared with a scalar subquery
+   * that returns a CHAR column, such as `c = (SELECT c8 FROM t LIMIT 1)`, is not padded either.
    */
   private def padInSubqueryWithColumns(
       i: InSubquery,
