@@ -1737,27 +1737,40 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
           "(SELECT id AS k, explode(array(k, t.c)) AS x FROM range(2))"),
         Row(1, 0, 0) :: Row(1, 0, 1) :: Row(1, 1, 1) :: Row(1, 1, 1) ::
           Row(2, 0, 0) :: Row(2, 0, 2) :: Row(2, 1, 1) :: Row(2, 1, 2) :: Nil)
+      // A name resolved after the generator is extracted, here in a lambda function that reads
+      // its output, matches the column of the subquery and not the outer column that the
+      // generator reads.
+      checkAnswer(
+        sql("SELECT * FROM t, LATERAL (SELECT 10 AS k, explode(array(array(k, t.c))) AS arr, " +
+          "transform(arr, y -> y + c) AS z FROM VALUES (99) AS u(c))"),
+        Row(1, 10, Seq(10, 1), Seq(109, 100)) :: Row(2, 10, Seq(10, 2), Seq(109, 101)) :: Nil)
     }
   }
 
   test("Lateral column alias read by a generator: no marks after analysis") {
     import org.apache.spark.sql.catalyst.expressions.AttributeReference
+    import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
     import org.apache.spark.sql.catalyst.util.{GENERATOR_EXTRACTED_FROM_SELECT_LIST, HIDDEN_FROM_NAME_LOOKUP, WINDOW_ALIAS_BELOW_GENERATOR}
     import org.apache.spark.sql.types.Metadata
     val markKeys = Seq(
       HIDDEN_FROM_NAME_LOOKUP, WINDOW_ALIAS_BELOW_GENERATOR, GENERATOR_EXTRACTED_FROM_SELECT_LIST)
     def marked(metadata: Metadata): Boolean = markKeys.exists(metadata.contains)
-    def checkAnswerWithoutMarks(query: String, expected: Seq[Row]): Unit = {
-      val df = sql(query)
-      checkAnswer(df, expected)
-      val plan = df.queryExecution.analyzed
-      val expressions = plan.collectWithSubqueries { case p => p.expressions }.flatten
-      val marks = expressions.flatMap(_.collect {
+    // The plan, the plans of its subqueries, and the queries that analyzed commands keep outside
+    // their children.
+    def allPlans(plan: LogicalPlan): Seq[LogicalPlan] = plan +: (plan.children ++
+      plan.subqueries ++ plan.innerChildren.collect { case p: LogicalPlan => p }).flatMap(allPlans)
+    def checkNoMarks(plan: LogicalPlan): Unit = {
+      val marks = allPlans(plan).flatMap(_.expressions).flatMap(_.collect {
         case a: Alias if a.explicitMetadata.exists(marked) ||
             a.nonInheritableMetadataKeys.exists(markKeys.contains) => a
         case a: AttributeReference if marked(a.metadata) => a
       })
       assert(marks.isEmpty, s"Marks left in the analyzed plan:\n$plan")
+    }
+    def checkAnswerWithoutMarks(query: String, expected: Seq[Row]): Unit = {
+      val df = sql(query)
+      checkAnswer(df, expected)
+      checkNoMarks(df.queryExecution.analyzed)
     }
     // Only the last batch of the analyzer cleans a plan that ResolveUnresolvedHaving resolves.
     val from = "FROM (SELECT 1 AS b, explode(array(b, 2)) AS a)"
@@ -1781,6 +1794,47 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       "SELECT * FROM VALUES (1), (2) AS t(c), " +
         "LATERAL (SELECT 10 AS k, explode(array(k, t.c)) AS x)",
       Row(1, 10, 10) :: Row(1, 10, 1) :: Row(2, 10, 10) :: Row(2, 10, 2) :: Nil)
+    // Commands whose query HandleSpecialCommand takes out of their children, where the last batch
+    // of the analyzer does not reach it.
+    withTempView("c", "v") {
+      val query = "SELECT 'a,b' AS t, explode(split(t, ',')) AS tag"
+      checkNoMarks(sql(s"CACHE TABLE c AS $query").queryExecution.analyzed)
+      checkNoMarks(sql(s"CREATE TEMPORARY VIEW v AS $query").queryExecution.analyzed)
+      Seq("c", "v").foreach { view =>
+        checkAnswer(spark.table(view), Row("a,b", "a") :: Row("a,b", "b") :: Nil)
+      }
+    }
+  }
+
+  test("Lateral column alias read by a generator: mark removal does not walk a plan again") {
+    import org.apache.spark.sql.catalyst.analysis.RemoveHiddenFromNameLookupMarks
+    import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Explode}
+    import org.apache.spark.sql.catalyst.plans.logical.{Generate, LeafNode}
+    import org.apache.spark.sql.catalyst.rules.{RuleId, RuleIdCollection}
+    import org.apache.spark.sql.types.{ArrayType, IntegerType}
+    // The analyzer runs the rule once before HandleSpecialCommand and once at its end, also when
+    // the rule removes marks.
+    Seq(
+      "SELECT 'a,b' AS t, explode(split(t, ',')) AS tag",
+      "SELECT count(*) OVER () AS c, explode(array(1, 2)) AS x",
+      "SELECT * FROM VALUES (array(1, 2)) AS t(arr) LATERAL VIEW explode(arr) lv AS x"
+    ).foreach { query =>
+      val rules = sql(query).queryExecution.tracker.rules
+      assert(rules(RemoveHiddenFromNameLookupMarks.ruleName).numInvocations == 2, query)
+    }
+    // The rule marks the operators that it leaves unchanged, so that its next run skips them.
+    // TreeNode keeps that mark protected, so a relation of the test exposes it.
+    case class ProbeRelation(output: Seq[Attribute]) extends LeafNode {
+      def isIneffective(ruleId: RuleId): Boolean = isRuleIneffective(ruleId)
+    }
+    val arr = AttributeReference("arr", ArrayType(IntegerType))()
+    val relation = ProbeRelation(arr :: Nil)
+    val plan = Generate(
+      Explode(arr), Nil, outer = false, None, AttributeReference("x", IntegerType)() :: Nil,
+      relation)
+    assert(RemoveHiddenFromNameLookupMarks(plan) eq plan)
+    assert(relation.isIneffective(
+      RuleIdCollection.getRuleId(RemoveHiddenFromNameLookupMarks.ruleName)))
   }
 
   test("Lateral column alias read by a generator: QUALIFY") {

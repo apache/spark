@@ -233,11 +233,12 @@ package object util extends Logging {
   val HIDDEN_FROM_NAME_LOOKUP = "__hidden_from_name_lookup"
 
   /**
-   * The analyzer sets it, next to [[HIDDEN_FROM_NAME_LOOKUP]], on the columns that it adds below a
-   * generator to evaluate the lateral column aliases with a window function that the generator
-   * reads. The value holds the names of these aliases and the generator, which the analyzer
-   * reports if it extracts another generator from the same SELECT list. The analyzer removes it
-   * once the query is resolved.
+   * The analyzer evaluates the lateral column aliases with a window function that a generator
+   * reads below that generator. Each such alias of the SELECT list then reads its column through
+   * an attribute whose metadata holds this key, and lists the key among its non-inheritable
+   * metadata keys, so that the alias's own metadata does not hold it. The value holds the names of
+   * these aliases and the generator, which the analyzer reports if it extracts another generator
+   * from the same SELECT list. The analyzer removes it once the query is resolved.
    */
   val WINDOW_ALIAS_BELOW_GENERATOR = "__window_alias_below_generator"
 

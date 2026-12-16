@@ -990,8 +990,9 @@ class Analyzer(
     Batch("Subquery", Once,
       UpdateOuterReferences),
     Batch("Cleanup", fixedPoint,
-      CleanupAliases,
-      // Before HandleSpecialCommand, which can take the query out of the children of a command.
+      CleanupAliases),
+    // Before HandleSpecialCommand, which can take the query out of the children of a command.
+    Batch("Remove hidden from name lookup marks before special commands", Once,
       RemoveHiddenFromNameLookupMarks),
     Batch("HandleSpecialCommand", Once,
       HandleSpecialCommand),
@@ -3602,7 +3603,7 @@ class Analyzer(
      * }}}
      * Each alias is thus evaluated once per input row, and the generator and the SELECT list see
      * the same value. The new columns have the names of their aliases and, while the query is
-     * resolved, are hidden from name lookup (see HIDDEN_FROM_NAME_LOOKUP and
+     * being resolved, are hidden from name lookup (see HIDDEN_FROM_NAME_LOOKUP and
      * [[RemoveHiddenFromNameLookupMarks]]), so a reference by name still matches only a preceding
      * alias of the SELECT list, as without the generator. An item that reads a new column reads it
      * under the name of the reference as written, and a SELECT item that is only a reference to a
@@ -5027,13 +5028,21 @@ object RemoveTempResolvedColumn extends Rule[LogicalPlan] {
  * Removes from a resolved plan the marks that [[Analyzer.ExtractGenerator]] sets while it
  * extracts generators from a SELECT list: [[HIDDEN_FROM_NAME_LOOKUP]], which it sets on the
  * columns that it adds below a generator for the lateral column aliases and outer references that
- * the generator reads, so that no name lookup finds these columns while the query is resolved, and
- * [[WINDOW_ALIAS_BELOW_GENERATOR]] and [[GENERATOR_EXTRACTED_FROM_SELECT_LIST]], which record the
- * generators extracted from the SELECT list. Once the plan is resolved, no name lookup reaches
- * these columns, but the optimizer may make such a column, or the alias that produces it, an
- * output of the query, and [[HIDDEN_FROM_NAME_LOOKUP]] must not hide that output from later name
- * lookups, for example after the output is written to files and read back. Only the analysis of a
- * plan marks columns in it, so this rule skips the sub-plans that are already analyzed.
+ * the generator reads, so that no name lookup finds these columns while the query is being
+ * resolved, and [[WINDOW_ALIAS_BELOW_GENERATOR]] and [[GENERATOR_EXTRACTED_FROM_SELECT_LIST]],
+ * which record the generators extracted from the SELECT list. Once the plan is resolved, no name
+ * lookup reaches these columns, but the optimizer may make such a column, or the alias that
+ * produces it, an output of the query, and [[HIDDEN_FROM_NAME_LOOKUP]] must not hide that output
+ * from later name lookups, for example after the output is written to files and read back.
+ *
+ * As an operator can copy a marked column of its child into its own expressions, this rule visits
+ * every operator of a resolved plan that holds a [[Generate]], except the sub-plans that are
+ * already analyzed: only the analysis of a plan marks columns in it. The analyzer runs the rule
+ * twice, and its rule id lets the second run skip the operators that the first left unchanged, so
+ * that it visits only the operators rebuilt since, such as an operator whose marks the first run
+ * removed and the operators above it. Skipping plans without marks altogether would need a tree
+ * pattern that marked [[Alias]] and [[AttributeReference]] nodes report, which every query would
+ * pay for.
  */
 object RemoveHiddenFromNameLookupMarks extends Rule[LogicalPlan] {
   private def isMarked(metadata: Metadata): Boolean =
@@ -5049,7 +5058,7 @@ object RemoveHiddenFromNameLookupMarks extends Rule[LogicalPlan] {
     if (!plan.resolved || !plan.containsPattern(GENERATE)) {
       plan
     } else {
-      plan.resolveOperatorsUpWithSubqueriesAndPruning(AlwaysProcess.fn) { case p =>
+      plan.resolveOperatorsUpWithSubqueriesAndPruning(AlwaysProcess.fn, ruleId) { case p =>
         p.transformExpressions {
           case a: Alias if a.explicitMetadata.exists(isMarked) ||
               a.nonInheritableMetadataKeys.exists(markKeys.contains) =>
