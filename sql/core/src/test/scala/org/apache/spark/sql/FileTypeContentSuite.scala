@@ -711,25 +711,30 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
         Files.write(file.toPath, utf8(s))
         id -> file
       }
-      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-        withDriverAccessFs {
-          withFilesView(files.map { case (id, f) =>
-              id -> ref(FileTypeDriverAccessFileSystem.uriOf(f)) }: _*) {
-            // Two non-empty partitions, so that the partitions' top rows are merged.
-            val input = "(SELECT /*+ REPARTITION(2) */ * FROM files)"
-            def topN(cast: String): DataFrame =
-              sql(s"SELECT id FROM $input ORDER BY $cast(f AS STRING), id LIMIT 3")
-            val df = topN("CAST")
-            val plan = df.queryExecution.executedPlan
-            assert(plan.exists(_.isInstanceOf[TakeOrderedAndProjectExec]), plan.toString)
-            assert(df.collect().toSeq === Seq(Row(2), Row(1), Row(4)))
-            assertNoDriverAccess()
-            // The comparisons read with the session's maximum size: the file above it is NULL
-            // under TRY_CAST, which sorts first.
-            withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "5") {
-              assert(topN("TRY_CAST").collect().toSeq === Seq(Row(3), Row(2), Row(1)))
+      // With AQE the collect runs the top-N of the final plan, as without it.
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          withDriverAccessFs {
+            withFilesView(files.map { case (id, f) =>
+                id -> ref(FileTypeDriverAccessFileSystem.uriOf(f)) }: _*) {
+              // Two non-empty partitions, so that the partitions' top rows are merged.
+              val input = "(SELECT /*+ REPARTITION(2) */ * FROM files)"
+              def topN(cast: String): DataFrame =
+                sql(s"SELECT id FROM $input ORDER BY $cast(f AS STRING), id LIMIT 3")
+              val df = topN("CAST")
+              assert(df.collect().toSeq === Seq(Row(2), Row(1), Row(4)), s"AQE $aqe")
+              val plan = df.queryExecution.executedPlan
+              assert(collect(plan) { case t: TakeOrderedAndProjectExec => t }.nonEmpty,
+                s"AQE $aqe: $plan")
+              assertNoDriverAccess()
+              // The comparisons read with the session's maximum size: the file above it is
+              // NULL under TRY_CAST, which sorts first.
+              withSQLConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ.key -> "5") {
+                assert(topN("TRY_CAST").collect().toSeq === Seq(Row(3), Row(2), Row(1)),
+                  s"AQE $aqe")
+              }
+              assertNoDriverAccess()
             }
-            assertNoDriverAccess()
           }
         }
       }
