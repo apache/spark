@@ -129,7 +129,25 @@ trait V2WriteCommand
       "`outputResolved` can only be called when `table` and `query` are both resolved.")
     // If the table doesn't require schema match, we don't need to resolve the output columns.
     table.skipSchemaResolution ||
-      (areCompatible(query.output, table.output) && !hasWidenedUnionVarchar(query.output))
+      (!hasPendingCharVarcharWriteCheck && areCompatible(query.output, table.output) &&
+        !hasWidenedUnionVarchar(query.output))
+  }
+
+  // True when `query.output` and `table.output` already match in names, types, and nullability,
+  // so `ResolveOutputRelation` only needs to run pending CHAR/VARCHAR write-side checks rather
+  // than store-assignment coercion.
+  private[catalyst] def isOutputSchemaCompatible: Boolean = {
+    areCompatible(query.output, table.output)
+  }
+
+  // For a DataSourceV2Relation with CHAR/VARCHAR columns, WriteOutputResolution must run at least
+  // once to apply write-side length checks (even when input and output column names and declared
+  // types already match) and clean the raw-type metadata from `table.output`.
+  private def hasPendingCharVarcharWriteCheck: Boolean = table match {
+    case r: DataSourceV2Relation =>
+      CharVarcharUtils.shouldApplyWriteSideLengthCheck(SQLConf.get) &&
+        r.output.exists(attr => CharVarcharUtils.getRawTypeString(attr.metadata).isDefined)
+    case _ => false
   }
 
   // A union whose declared VARCHAR type was widened trusts each SELECT's declared type to bound

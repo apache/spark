@@ -4513,6 +4513,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
+  def nonBooleanMergeCondition(cond: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
+      messageParameters = Map(
+        "sqlExpr" -> toSQLExpr(cond),
+        "filter" -> toSQLExpr(cond),
+        "type" -> toSQLType(cond.dataType)),
+      origin = cond.origin)
+  }
+
   def nonDeterministicMergeCondition(condName: String, cond: Expression): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_MERGE_CONDITION.NON_DETERMINISTIC",
@@ -5504,6 +5514,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty,
       origin = inlineTable.origin
     )
+  }
+
+  def subqueryInCallError(procedureName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL",
+      messageParameters = Map("procedureName" -> toSQLId(procedureName)),
+      origin = origin)
   }
 
   def ordinalOutOfBoundsError(

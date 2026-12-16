@@ -696,7 +696,10 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
   private def withBothAnalyzers(body: => Unit): Unit =
     Seq("false", "true").foreach { singlePass =>
       withClue(s"single-pass analyzer $singlePass: ") {
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           body
         }
       }
