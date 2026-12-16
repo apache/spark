@@ -3158,8 +3158,11 @@ class DataSourceV2SQLSuiteV1Filter
       checkAnswer(sql("SHOW TABLES FROM testcat.ns1.ns2"), Seq(Row("ns1.ns2", "old", false)))
       checkError(
         exception = analysisException("ALTER VIEW testcat.ns1.ns2.old RENAME TO ns1.new"),
-        condition = "_LEGACY_ERROR_TEMP_1123",
-        parameters = Map.empty)
+        condition = "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE",
+        parameters = Map(
+          "operation" -> "ALTER VIEW",
+          "tableName" -> "`testcat`.`ns1`.`ns2`.`old`"),
+        sqlState = "42809")
     }
   }
 

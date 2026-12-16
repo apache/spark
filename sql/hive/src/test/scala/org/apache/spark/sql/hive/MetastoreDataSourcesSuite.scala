@@ -1238,8 +1238,9 @@ class MetastoreDataSourcesSuite extends QueryTest
           Seq((3, 4)).toDF("i", "k")
             .write.mode("append").saveAsTable("saveAsTable_mismatch_column_names")
         },
-        condition = "_LEGACY_ERROR_TEMP_1162",
-        parameters = Map("col" -> "j", "inputColumns" -> "i, k"))
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`j`", "proposal" -> "`i`, `k`"),
+        sqlState = "42703")
     }
   }
 

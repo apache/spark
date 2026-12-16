@@ -1896,19 +1896,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def batchWriteCapabilityError(
       table: Table, v2WriteClassName: String, v1WriteClassName: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1107",
-      messageParameters = Map(
-        "table" -> table.name,
-        "batchWrite" -> TableCapability.V1_BATCH_WRITE.toString,
-        "v2WriteClassName" -> v2WriteClassName,
-        "v1WriteClassName" -> v1WriteClassName))
+    SparkException.internalError(
+      s"Table ${table.name} has the ${TableCapability.V1_BATCH_WRITE} capability, but its " +
+        s"write builder built $v2WriteClassName instead of $v1WriteClassName.")
   }
 
   def unsupportedDeleteByConditionWithSubqueryError(condition: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1108",
-      messageParameters = Map("condition" -> condition.toString))
+      errorClass = "UNSUPPORTED_FEATURE.DELETE_BY_SUBQUERY",
+      messageParameters = Map.empty,
+      origin = condition.origin)
   }
 
   def cannotTranslateExpressionToSourceFilterError(f: Expression): Throwable = {
@@ -1971,10 +1968,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       microBatchSources: Seq[String],
       continuousSources: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1114",
+      errorClass = "UNSUPPORTED_FEATURE.MIXED_STREAMING_SOURCE_EXECUTION_MODES",
       messageParameters = Map(
-        "microBatchSources" -> microBatchSources.mkString(", "),
-        "continuousSources" -> continuousSources.mkString(", ")))
+        "microBatchSources" -> microBatchSources.map(toSQLFreeFormId).mkString("[", ", ", "]"),
+        "continuousSources" -> continuousSources.map(toSQLFreeFormId).mkString("[", ", ", "]")))
   }
 
   def noSuchTableError(catalogName: String, ident: Identifier): NoSuchTableException = {
@@ -2066,54 +2063,36 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def unsupportedJDBCNamespaceChangeInCatalogError(changes: Seq[NamespaceChange]): Throwable = {
-    val changesDesc = changes.map(_.toString).mkString("; ")
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1120",
-      messageParameters = Map("changes" -> changesDesc))
-  }
-
-  private def tableDoesNotSupportError(cmd: String, table: Table): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1121",
-      messageParameters = Map(
-        "cmd" -> cmd,
-        "table" -> table.name))
+    SparkException.internalError(
+      s"Unexpected JDBC namespace changes: ${changes.map(_.toString).mkString("; ")}")
   }
 
   def tableDoesNotSupportReadsError(table: Table): Throwable = {
-    tableDoesNotSupportError("reads", table)
+    unsupportedTableOperationError(table, "reads")
   }
 
   def tableDoesNotSupportWritesError(table: Table): Throwable = {
-    tableDoesNotSupportError("writes", table)
+    unsupportedTableOperationError(table, "writes")
   }
 
   def tableDoesNotSupportDeletesError(table: Table): Throwable = {
-    tableDoesNotSupportError("deletes", table)
+    unsupportedTableOperationError(table, "deletes")
   }
 
   def tableDoesNotSupportTruncatesError(table: Table): Throwable = {
-    tableDoesNotSupportError("truncates", table)
+    unsupportedTableOperationError(table, "truncates")
   }
 
   def tableDoesNotSupportPartitionManagementError(table: Table): Throwable = {
-    tableDoesNotSupportError("partition management", table)
+    unsupportedTableOperationError(table, "partition management")
   }
 
   def tableDoesNotSupportAtomicPartitionManagementError(table: Table): Throwable = {
-    tableDoesNotSupportError("atomic partition management", table)
+    unsupportedTableOperationError(table, "atomic partition management")
   }
 
   def tableIsNotRowLevelOperationTableError(table: Table): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1122",
-      messageParameters = Map("table" -> table.name()))
-  }
-
-  def cannotRenameTableWithAlterViewError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1123",
-      messageParameters = Map.empty)
+    SparkException.internalError(s"Table ${table.name()} is not a row-level operation table.")
   }
 
   private def notSupportedForV2TablesError(cmd: String): Throwable = {
@@ -2169,11 +2148,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def partitionColumnNotSpecifiedError(format: String, partitionColumn: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1128",
-      messageParameters = Map(
-        "format" -> format,
-        "partitionColumn" -> partitionColumn))
+    SparkException.internalError(
+      s"The table schema for $format omits the partition column $partitionColumn.")
   }
 
   def dataSchemaNotSpecifiedError(format: String): Throwable = {
@@ -2216,12 +2192,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "column" -> toSQLId(Seq(column.name))))
   }
 
-  def schemaNotSpecifiedForSchemaRelationProviderError(className: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1132",
-      messageParameters = Map("className" -> className))
-  }
-
   def userSpecifiedSchemaMismatchActualSchemaError(
       schema: StructType, actualSchema: StructType): Throwable = {
     new AnalysisException(
@@ -2233,14 +2203,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def invalidDataSourceError(className: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1135",
-      messageParameters = Map("className" -> className))
-  }
-
-  def cannotResolveAttributeError(name: String, outputStr: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1137",
-      messageParameters = Map("name" -> name, "outputStr" -> outputStr))
+      errorClass = "DATA_SOURCE_NOT_READABLE",
+      messageParameters = Map("provider" -> toSQLValue(className)))
   }
 
   def orcNotUsedWithHiveEnabledError(): Throwable = {
@@ -2293,48 +2257,41 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       targetAttributes: Seq[Attribute],
       sourceAttributes: Seq[Attribute],
       staticPartitionsSize: Int): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1143",
-      messageParameters = Map(
-        "targetSize" -> targetAttributes.size.toString,
-        "actualSize" -> (sourceAttributes.size + staticPartitionsSize).toString,
-        "staticPartitionsSize" -> staticPartitionsSize.toString))
+    SparkException.internalError(
+      s"The target table has ${targetAttributes.size} columns, but the INSERT provides " +
+        s"${sourceAttributes.size} columns and $staticPartitionsSize static partition values.")
   }
 
   def insertMismatchedPartitionNumberError(
       targetPartitionSchema: StructType,
       providedPartitionsSize: Int): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1144",
-      messageParameters = Map(
-        "targetSize" -> targetPartitionSchema.fields.length.toString,
-        "providedPartitionsSize" -> providedPartitionsSize.toString))
+    SparkException.internalError(
+      s"The target table has ${targetPartitionSchema.fields.length} partition columns, but the " +
+        s"INSERT specifies $providedPartitionsSize partition columns.")
   }
 
   def invalidPartitionColumnError(
       partKey: String, targetPartitionSchema: StructType): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1145",
-      messageParameters = Map(
-        "partKey" -> partKey,
-        "partitionColumns" -> targetPartitionSchema.fields.map(_.name).mkString("[", ",", "]")))
+    SparkException.internalError(
+      s"$partKey is not a partition column of the target table. Partition columns: " +
+        targetPartitionSchema.fieldNames.mkString("[", ", ", "]"))
   }
 
   def multiplePartitionColumnValuesSpecifiedError(
       field: StructField, potentialSpecs: Map[String, String]): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1146",
-      messageParameters = Map(
-        "partColumn" -> field.name,
-        "values" -> potentialSpecs.mkString("[", ", ", "]")))
+    SparkException.internalError(
+      s"The partition column ${field.name} has multiple static values: " +
+        potentialSpecs.mkString("[", ", ", "]"))
   }
 
   def invalidOrderingForConstantValuePartitionColumnError(
-      targetPartitionSchema: StructType): Throwable = {
+      staticPartitionColumn: String,
+      dynamicPartitionColumn: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1147",
+      errorClass = "STATIC_PARTITION_AFTER_DYNAMIC_PARTITION",
       messageParameters = Map(
-        "partColumns" -> targetPartitionSchema.fields.map(_.name).mkString("[", ",", "]")))
+        "staticPartitionColumn" -> toSQLId(Seq(staticPartitionColumn)),
+        "dynamicPartitionColumn" -> toSQLId(Seq(dynamicPartitionColumn))))
   }
 
   def cannotWriteDataToRelationsWithMultiplePathsError(paths: Seq[Path]): Throwable = {
@@ -2345,9 +2302,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def failedToRebuildExpressionError(filter: Filter): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1149",
-      messageParameters = Map("filter" -> filter.toString))
+    SparkException.internalError(s"Missing translated expression for filter $filter.")
   }
 
   def dataTypeUnsupportedByDataSourceError(format: String, column: StructField): Throwable = {
@@ -2360,12 +2315,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def failToResolveDataSourceForTableError(table: CatalogTable, key: String): Throwable = {
+    val tableIdent = table.identifier
+    val tableParts = (tableIdent.catalog.toSeq ++ tableIdent.database.toSeq) :+ tableIdent.table
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1151",
+      errorClass = "CONFLICTING_EXTRA_OPTION_WITH_TABLE_PROPERTY",
       messageParameters = Map(
-        "table" -> table.identifier.toString,
-        "key" -> key,
-        "config" -> SQLConf.LEGACY_EXTRA_OPTIONS_BEHAVIOR.key))
+        "table" -> toSQLId(tableParts),
+        "key" -> toSQLValue(key),
+        "config" -> toSQLConf(SQLConf.LEGACY_EXTRA_OPTIONS_BEHAVIOR.key)))
   }
 
   def outputPathAlreadyExistsError(outputPath: Path): Throwable = {
@@ -2386,10 +2343,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
-  def partitionColumnNotFoundInSchemaError(col: String, schemaCatalog: String): Throwable = {
+  def partitionColumnNotFoundInSchemaError(col: String, schema: StructType): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1155",
-      messageParameters = Map("col" -> col, "schemaCatalog" -> schemaCatalog))
+      errorClass = "PARTITION_COLUMN_NOT_FOUND_IN_SCHEMA",
+      messageParameters = Map(
+        "column" -> toSQLId(Seq(col)),
+        "schema" -> toSQLType(schema)))
   }
 
   def columnNotFoundInSchemaError(
@@ -2445,14 +2404,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "tableName" -> tableName,
         "existingTableSchema" -> existingTable.schema.catalogString,
         "querySchema" -> query.schema.catalogString))
-  }
-
-  def cannotResolveColumnGivenInputColumnsError(col: String, inputColumns: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1162",
-      messageParameters = Map(
-        "col" -> col,
-        "inputColumns" -> inputColumns))
   }
 
   def mismatchedTablePartitionColumnError(
@@ -4253,6 +4204,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "proposal" -> fields.map(toSQLId).mkString(", ")
       )
     )
+  }
+
+  def unresolvedColumnError(fieldName: Seq[String], fields: Array[String]): AnalysisException = {
+    unresolvedColumnError(fieldName, fields, Origin())
   }
 
   def unresolvedColumnError(
