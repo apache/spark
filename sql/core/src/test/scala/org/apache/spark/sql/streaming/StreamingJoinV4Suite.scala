@@ -31,7 +31,7 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * Trait that overrides test execution to run with state format version 4.
@@ -54,7 +54,7 @@ trait TestWithV4StateFormat extends StreamingJoinSuite {
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinV4Suite
   extends StreamingInnerJoinBase
   with TestWithV4StateFormat {
@@ -111,6 +111,35 @@ class StreamingInnerJoinV4Suite
         CheckNewAnswer(),
         AddData(rightInput, (1, -1)),
         CheckNewAnswer((1, 1)))
+    }
+  }
+
+  Seq("inner", "left_semi").foreach { joinType =>
+    testWithVirtualColumnFamilyJoins(
+        s"V4 reusable probes keep the $joinType join matches across batches and a restart") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val left = leftInput.toDF().toDF("leftKey", "time")
+        .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+        .withWatermark("leftTime", "1 hour")
+      val right = rightInput.toDF().toDF("rightKey", "time")
+        .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+        .withWatermark("rightTime", "1 hour")
+      val joined = left.join(right,
+        expr("leftKey = rightKey AND leftTime >= rightTime - INTERVAL 5 SECONDS " +
+          "AND leftTime <= rightTime + INTERVAL 5 SECONDS"), joinType).select($"leftKey")
+      val matches = if (joinType == "inner") Seq(Row(3), Row(3), Row(3), Row(3))
+        else Seq(Row(3), Row(3))
+      withSQLConf(SQLConf.STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS.key -> "true") {
+        testStream(joined)(
+          AddData(leftInput, (3, 10), (1, 10), (3, 11)), CheckNewAnswer(),
+          AddData(rightInput, (3, 10), (3, 11)), CheckNewAnswer(matches: _*),
+          StopStream, StartStream(),
+          AddData(rightInput, (1, 10)), CheckNewAnswer(Row(1)),
+          AddData(leftInput, (3, 12)),
+          CheckNewAnswer((if (joinType == "inner") Seq(Row(3), Row(3)) else Seq(Row(3))): _*)
+        )
+      }
     }
   }
 
@@ -593,7 +622,7 @@ class StreamingInnerJoinV4Suite
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinV4Suite
   extends StreamingOuterJoinBase
   with TestWithV4StateFormat {
@@ -643,12 +672,12 @@ class StreamingOuterJoinV4Suite
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinV4Suite
   extends StreamingFullOuterJoinBase
   with TestWithV4StateFormat
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinV4Suite
   extends StreamingLeftSemiJoinBase
     with TestWithV4StateFormat
