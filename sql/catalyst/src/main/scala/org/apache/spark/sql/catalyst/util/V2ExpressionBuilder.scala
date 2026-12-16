@@ -638,10 +638,11 @@ class V2ExpressionBuilder(
 object V2ExpressionBuilder {
   /**
    * A V2 arithmetic expression carries no result type, so a source computes it with its own
-   * decimal rules. Spark rounds (HALF_UP) the result of a decimal division to the scale that
-   * `DecimalPrecision` gives it, and so the result of a decimal addition, subtraction or
-   * multiplication whose exact scale exceeds that scale, while a database such as PostgreSQL or
-   * SQL Server keeps a scale of its own. Exact decimal arithmetic gives the same value everywhere.
+   * decimal rules. Spark rounds (HALF_UP) the result of a decimal division to the scale of its
+   * result type (the operator's `resultDecimalType`), and likewise the result of a decimal
+   * addition, subtraction or multiplication whose exact scale exceeds its result scale, while a
+   * database such as PostgreSQL or SQL Server keeps a scale of its own. Exact decimal arithmetic
+   * gives the same value everywhere.
    */
   def isRoundedDecimalArithmetic(b: BinaryOperator): Boolean =
     (b, b.left.dataType, b.right.dataType, b.dataType) match {
