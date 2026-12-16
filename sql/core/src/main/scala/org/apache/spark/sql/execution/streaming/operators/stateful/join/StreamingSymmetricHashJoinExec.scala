@@ -650,8 +650,9 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   /**
-   * The order of each input in this plan, as state format version 4 picks it, or None for a
-   * plan that state format version 4 fails, with more than one event time in an input.
+   * The order of each input in this plan, as state format version 4 picks it, or None when no join
+   * key carries a watermark and an input has more than one distinct event-time column, a plan that
+   * state format version 4 fails.
    */
   private lazy val stateOrders: Option[(JoinStateOrder, JoinStateOrder)] = {
     val keyOrdinal =

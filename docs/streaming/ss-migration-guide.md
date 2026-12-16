@@ -537,13 +537,20 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   first watermarked join key, else of the input's event time, else a random bucket, so after
   such a change the restarted query looked up and evicted the stored rows by the wrong values:
   it could miss matches, and an outer join could never emit a stored row with NULLs. When the
-  restarted query orders each input by a join key or an event time, the restart fails if the
-  watermark:
-  - moved to another column of an input;
-  - was added to an input, including one whose watermark an earlier restart removed;
-  - moved into or out of the join keys;
-  - was removed from the join key that ordered both inputs while the other input's watermark is
-    on another join key, which then orders both inputs.
+  restarted query orders each input by a join key or an event time, the restart fails if an
+  input's order differs from the previous run's. When a join key carries a watermark, the first
+  such key, looking at the left input's join keys before the right input's, orders both inputs,
+  so the restart fails when:
+  - that join key is at another position than in the previous run, or only one of the two runs
+    has one, as when the watermark moved onto a join key while none carried one, moved off the
+    only join key that carried one, or was removed from the join key that ordered both inputs
+    while the other input's watermark is on a join key at another position;
+  - neither run has such a join key, and the watermark moved to another column of an input or
+    was added to an input, including one whose watermark an earlier restart removed.
+
+  A watermark change that keeps the order of both inputs runs, such as moving the watermark of
+  one input between columns that are not join keys while the same watermarked join key orders
+  both inputs in both runs.
 
   This also holds for a query that reads no stored row by its timestamp, such as an inner join
   whose condition bounds no event time, although its restart would read the stored rows
@@ -552,16 +559,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
   These restarts still run: a change of the watermark delay; a renamed watermarked column;
   any other removal of the watermark from an input; and any watermark change of one input while
-  the other input has no watermark and no join key carries one. In the last two, the query reads
-  every stored row of a key of either input. A restart with
+  the other input has no watermark and no join key carries one. In the last two, unless a
+  watermarked join key still orders both inputs, neither input is then evicted or probed by a
+  range, and the query reads every stored row of a key of either input. A restart with
   `spark.sql.streaming.stateStore.stateSchemaCheck` set to `false` is not checked either. It
   records its order, and once it commits a micro-batch, the next restart is compared with that
   order, so any row stored under the earlier order is then read by the new order.
 
   A checkpoint written by an earlier version records no order, so the check reads the
   watermarks of the query's first run from its state schema, if it can read the schema where
-  the checkpoint records it. A restart whose watermarks differ from those fails, and one that
-  restores them runs without a check against the rows that later runs stored. The check does
+  the checkpoint records it. A restart that orders each input by a join key or an event time fails
+  when that order differs from the one those watermarks give, and one that restores them runs
+  without a check against the rows that later runs stored. The check does
   not decide, and the restart runs as before, when it cannot read that schema, or when a join
   key refers to a watermarked column as it was before `withWatermark`. If any earlier
   run of such a checkpoint changed the watermark, including a first attempt that never
