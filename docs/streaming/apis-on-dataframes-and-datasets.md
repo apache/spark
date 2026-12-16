@@ -1889,7 +1889,7 @@ Since Spark 2.2, this can be done using the legacy `mapGroupsWithState` and `fla
 
 Since the Spark 4.0 release, users are encouraged to use the new `transformWithState` operator to build their complex stateful applications. For more details, please refer to the in-depth documentation [here](./structured-streaming-transform-with-state.html).
 
-Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. In any output mode, the state function can emit rows with an event time older than the watermark, and Spark does not fail the query for it. A later stateful operator in the same query, such as an aggregation or a deduplication on that event time, drops such rows as late. With an event time timeout, Spark rejects such a chain when the query starts; see [Unsupported Operations](#unsupported-operations). Without one, Spark accepts the chain, and its results are correct only when the state function emits each row once and never with an event time older than the watermark. `transformWithState` with an event time column fails the query when its function emits a row older than the watermark.
+Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. In any output mode, the state function can emit rows with an event time older than the watermark, and Spark does not fail the query for it. A later stateful operator in the same query, such as an aggregation or a deduplication on that event time, drops such rows as late. With an event time timeout, Spark rejects such a chain when the query starts; see [Unsupported Operations](#unsupported-operations). Without one, Spark does not reject the chain for this reason, and its results are correct only when the state function emits each row once and never with an event time older than the watermark. Spark still rejects some combinations of `mapGroupsWithState`, `flatMapGroupsWithState` and `applyInPandasWithState` with each other or with an aggregation, whatever the timeout, such as `flatMapGroupsWithState` in Update mode in a query with an aggregation; the list in [Unsupported Operations](#unsupported-operations) names them. `transformWithState` with an event time column fails the query when its function emits a row older than the watermark.
 
 ### Unsupported Operations
 There are a few DataFrame/Dataset operations that are not supported with streaming DataFrames/Datasets.
@@ -1948,6 +1948,15 @@ Some of them are as follows.
     inputs' columns, or through a stateful operator that does not drop late rows by it, such as
     transformWithState or flatMapGroupsWithState without an event-time timeout (see
     [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)).
+  - Some combinations of `mapGroupsWithState`, `flatMapGroupsWithState` and
+    `applyInPandasWithState` are not supported, whatever their timeouts: more than one
+    `mapGroupsWithState`, `mapGroupsWithState` together with `flatMapGroupsWithState`, more than
+    one `applyInPandasWithState`, and more than one `flatMapGroupsWithState` unless all of them are
+    in Append mode and the query runs in Append output mode. In a query with a streaming
+    aggregation, also SQL `SELECT DISTINCT` or SQL `UNION` (without `ALL`), `flatMapGroupsWithState`
+    and `applyInPandasWithState` are not supported in Update mode, and `applyInPandasWithState` is
+    not supported after a streaming aggregation. A query with one of these combinations fails at
+    start.
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 
