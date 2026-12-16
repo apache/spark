@@ -763,12 +763,7 @@ class DataSourceWithHiveMetastoreCatalogSuite
       val baseDir = s"${dir.getCanonicalFile.toURI.toString}/t"
       spark.range(3).selectExpr("id").write.orc(s"$baseDir/dt=20191113")
       withTable("t") {
-        // The single-pass analyzer accepts this table without the conversion (SPARK-62872), so
-        // pin the fixed-point analyzer to check its error.
-        withSQLConf(
-          HiveUtils.CONVERT_METASTORE_ORC.key -> "true",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        withSQLConf(HiveUtils.CONVERT_METASTORE_ORC.key -> "true") {
           sql(s"CREATE TABLE t (id BIGINT) STORED AS ORC LOCATION '$baseDir'")
           checkError(
             exception = intercept[AnalysisException](spark.table("t")),
