@@ -1040,17 +1040,7 @@ case class AdaptiveSparkPlanExec(
         }
       case _ =>
         // 2. Create non result query stage
-        val policy = context.session.sessionState.pipelinedExchangePlacementPolicy
-        var result = createNonResultQueryStages(
-          plan, policy.shouldDeferExchangeStage(_, plan, conf))
-        // If every ready exchange was deferred, there is no completion event to wake up AQE.
-        if ((policy ne NoopPipelinedExchangePlacementPolicy) && result.newStages.isEmpty &&
-            !result.allChildStagesMaterialized && !result.newPlan.exists {
-              case q: QueryStageExec => !q.isMaterialized
-              case _ => false
-            }) {
-          result = createNonResultQueryStages(result.newPlan, _ => false)
-        }
+        val result = createNonResultQueryStages(plan)
         var allNewStages = result.newStages
         var newPlan = result.newPlan
         var allChildStagesMaterialized = result.allChildStagesMaterialized
@@ -1068,6 +1058,22 @@ case class AdaptiveSparkPlanExec(
     }
   }
 
+  private def createNonResultQueryStages(plan: SparkPlan): CreateStageResult = {
+    val policy = context.session.sessionState.pipelinedExchangePlacementPolicy
+    val result = createNonResultQueryStagesWithDeferral(
+      plan, policy.shouldDeferExchangeStage(_, plan, conf))
+    // If every ready exchange was deferred, there is no completion event to wake up AQE.
+    if ((policy ne NoopPipelinedExchangePlacementPolicy) && result.newStages.isEmpty &&
+        !result.allChildStagesMaterialized && !result.newPlan.exists {
+          case q: QueryStageExec => !q.isMaterialized
+          case _ => false
+        }) {
+      createNonResultQueryStagesWithDeferral(result.newPlan, _ => false)
+    } else {
+      result
+    }
+  }
+
   /**
    * This method is called recursively to traverse the plan tree bottom-up and create a new query
    * stage or try reusing an existing stage if the current node is an [[Exchange]] node and all of
@@ -1078,7 +1084,7 @@ case class AdaptiveSparkPlanExec(
    * 2) Whether the child query stages (if any) of the current node have all been materialized.
    * 3) A list of the new query stages that have been created.
    */
-  private def createNonResultQueryStages(
+  private def createNonResultQueryStagesWithDeferral(
       plan: SparkPlan,
       defer: Exchange => Boolean): CreateStageResult = plan match {
     case re: CTEReuseExchange =>
@@ -1109,7 +1115,7 @@ case class AdaptiveSparkPlanExec(
     // here) plus a pipelined suffix group. Recurse through it so child stages still
     // materialize normally.
     case s: ShuffleExchangeExec if s.pipelined =>
-      val result = createNonResultQueryStages(s.child, defer)
+      val result = createNonResultQueryStagesWithDeferral(s.child, defer)
       CreateStageResult(
         newPlan = s.withNewChildren(Seq(result.newPlan)),
         allChildStagesMaterialized = result.allChildStagesMaterialized,
@@ -1136,7 +1142,7 @@ case class AdaptiveSparkPlanExec(
             newStages = if (isMaterialized) Seq.empty else Seq(stage))
 
         case None =>
-          val result = createNonResultQueryStages(e.child, defer)
+          val result = createNonResultQueryStagesWithDeferral(e.child, defer)
           val newPlan = e.withNewChildren(Seq(result.newPlan)).asInstanceOf[Exchange]
           // Create a query stage only when all the child query stages are ready.
           if (result.allChildStagesMaterialized && !defer(e)) {
@@ -1184,7 +1190,7 @@ case class AdaptiveSparkPlanExec(
       if (plan.children.isEmpty) {
         CreateStageResult(newPlan = plan, allChildStagesMaterialized = true, newStages = Seq.empty)
       } else {
-        val results = plan.children.map(createNonResultQueryStages(_, defer))
+        val results = plan.children.map(createNonResultQueryStagesWithDeferral(_, defer))
         CreateStageResult(
           newPlan = plan.withNewChildren(results.map(_.newPlan)),
           allChildStagesMaterialized = results.forall(_.allChildStagesMaterialized),
