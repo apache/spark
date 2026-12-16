@@ -1795,28 +1795,36 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                     override def close(errorOrNull: Throwable): Unit = {}
                   }).trigger(RealTimeTrigger("1 second")).start()
                 try {
-                  assert(PythonRealTimeSinkGate.firstRow.await(30, TimeUnit.SECONDS),
-                    failing.exception.toString)
-                  val failedInput = scala.io.Source.fromFile(failedPlans)
-                  val recoveredStart = try failedInput.getLines().next() finally failedInput.close()
-                  assert(parse(recoveredStart) == parse(offsetJson(10)))
-                  val recoveredOffsets = new OffsetSeqLog(
-                    spark, new File(checkpoint, "offsets").getCanonicalPath)
-                  val recoveredCommits = new CommitLog(
-                    spark, new File(checkpoint, "commits").getCanonicalPath)
-                  assert(recoveredOffsets.getLatest().get._1 == previousCommit._1)
-                  assert(recoveredCommits.getLatest().get._1 == previousCommit._1)
-                  val recovered = recoveredOffsets.get(previousCommit._1).get.offsets.flatten
-                  assert(recovered.length == 1)
-                  assert(parse(recovered.head.json()) == parse(offsetJson(10)))
-                  PythonRealTimeSinkGate.release.countDown()
+                  if (startFormat == "ordinal") {
+                    assert(PythonRealTimeSinkGate.firstRow.await(30, TimeUnit.SECONDS),
+                      failing.exception.toString)
+                    val failedInput = scala.io.Source.fromFile(failedPlans)
+                    val recoveredStart =
+                      try failedInput.getLines().next() finally failedInput.close()
+                    assert(parse(recoveredStart) == parse(offsetJson(10)))
+                    val recoveredOffsets = new OffsetSeqLog(
+                      spark, new File(checkpoint, "offsets").getCanonicalPath)
+                    val recoveredCommits = new CommitLog(
+                      spark, new File(checkpoint, "commits").getCanonicalPath)
+                    assert(recoveredOffsets.getLatest().get._1 == previousCommit._1)
+                    assert(recoveredCommits.getLatest().get._1 == previousCommit._1)
+                    val recovered = recoveredOffsets.get(previousCommit._1).get.offsets.flatten
+                    assert(recovered.length == 1)
+                    assert(parse(recovered.head.json()) == parse(offsetJson(10)))
+                    PythonRealTimeSinkGate.release.countDown()
+                  }
                   val error = intercept[StreamingQueryException] {
                     failing.awaitTermination(60000)
                   }
                   val expected = if (startFormat == "ordinal") {
                     "intentional preserved checkpoint sink failure"
-                  } else "Implement mergeOffsets()"
+                  } else "Implement mergeOffsets() when using a custom starting offset format. " +
+                    "The implementation must include a partition's starting offset if none of " +
+                    "its poll() calls complete during the trigger interval."
                   assert(error.getMessage.contains(expected), error.getMessage)
+                  if (startFormat != "ordinal") {
+                    assert(PythonRealTimeSinkGate.firstRow.getCount == 1)
+                  }
                 } finally {
                   PythonRealTimeSinkGate.release.countDown()
                   failing.stop()
@@ -1830,9 +1838,13 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                 val durable = failedOffsets.get(previousCommit._1).get.offsets.flatten
                 assert(durable.length == 1)
                 assert(parse(durable.head.json()) == parse(offsetJson(10)))
-                val failedInput = scala.io.Source.fromFile(failedPlans)
-                val failedStart = try failedInput.getLines().next() finally failedInput.close()
-                assert(parse(failedStart) == parse(offsetJson(10)))
+                if (startFormat == "ordinal") {
+                  val failedInput = scala.io.Source.fromFile(failedPlans)
+                  val failedStart = try failedInput.getLines().next() finally failedInput.close()
+                  assert(parse(failedStart) == parse(offsetJson(10)))
+                } else {
+                  assert(!failedPlans.exists())
+                }
               }
             }
           } finally LowLatencyClock.setClock(previousClock)

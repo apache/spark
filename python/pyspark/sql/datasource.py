@@ -898,6 +898,20 @@ class DataSourceStreamReader(ABC):
             A dict or recursive dict whose key and value are primitive types, which includes
             Integer, String and Boolean.
 
+        Notes
+        -----
+        When implementing a reader with ``SupportsRealTimeMode``, use the following
+        format for the value returned by ``initialOffset()`` to work with the default
+        ``mergeOffsets()`` implementation::
+
+            {
+                "0": 10,  # First partition starts at offset 10.
+                "1": 20,  # Second partition starts at offset 20.
+            }
+
+        Spark numbers the partitions based on their order in the list returned by
+        ``planInputPartitions()``. To use another offset format, override ``mergeOffsets()``.
+
         Examples
         --------
         >>> def initialOffset(self):

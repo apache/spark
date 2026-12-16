@@ -1064,7 +1064,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 raise AssertionError("The driver must not read")
 
             def planInputPartitions(self, start):
-                return [InputPartition(5), InputPartition(9)]
+                raise AssertionError("The planner must not run for an incompatible start")
 
             def poll(self, timeout):
                 raise AssertionError("The driver must not poll")
@@ -1077,7 +1077,7 @@ class RealTimeSourceTests(unittest.TestCase):
         write_int(worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, request)
         write_with_length(b'{"shards":{"A":5,"B":9}}', request)
         write_int(worker.MERGE_OFFSETS_FUNC_ID, request)
-        write_with_length(b'[{"partition":0,"offset":10}]', request)
+        write_with_length(b'[{"partition":0,"offset":10},{"partition":1,"offset":11}]', request)
         request.seek(0)
         response = io.BytesIO()
         old_root, old_path = SparkFiles._root_directory, sys.path[:]
@@ -1089,12 +1089,17 @@ class RealTimeSourceTests(unittest.TestCase):
             SparkFiles._root_directory = old_root
             sys.path[:] = old_path
         response.seek(0)
-        self.assertEqual([read_int(response), read_int(response), read_int(response)], [0, 0, 2])
-        self.assertEqual(pickleSer._read_with_length(response).value, 5)
-        self.assertEqual(pickleSer._read_with_length(response).value, 9)
+        self.assertEqual([read_int(response), read_int(response)], [0, 0])
         self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
         message = response.read(read_int(response)).decode()
-        self.assertIn("Implement mergeOffsets()", message)
+        self.assertIn("PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR", message)
+        self.assertIn(
+            "Failed when running Python streaming data source: Implement mergeOffsets() when "
+            "using a custom starting offset format. The implementation must include a "
+            "partition's starting offset if none of its poll() calls complete during the "
+            "trigger interval.",
+            message,
+        )
         self.assertEqual(response.read(), b"")
 
     def test_inherited_default_callback_runs_once_for_real_reports_and_never_for_empty(self):
@@ -1154,7 +1159,7 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(read_int(response), 0)
         self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
 
-    def _driver_request(self, data_source, plan=True):
+    def _driver_request(self, data_source, plan=True, start=b'{"A":17,"B":29}'):
         request = io.BytesIO()
         write_with_length(f"{sys.version_info.major}.{sys.version_info.minor}".encode(), request)
         write_with_length(b"", request)
@@ -1165,7 +1170,7 @@ class RealTimeSourceTests(unittest.TestCase):
         write_int(worker.PREPARE_FOR_REAL_TIME_MODE_FUNC_ID, request)
         if plan:
             write_int(worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, request)
-            write_with_length(b'{"A":17,"B":29}', request)
+            write_with_length(start, request)
         return request
 
     def test_driver_transports_partition_embedded_starts_and_merges_opaque_offsets(self):
@@ -1232,7 +1237,7 @@ class RealTimeSourceTests(unittest.TestCase):
             def streamReader(self, schema):
                 return Reader()
 
-        request = self._driver_request(Source({}))
+        request = self._driver_request(Source({}), start=b'{"0":17}')
         request.seek(0)
         response = io.BytesIO()
         from pyspark.core.files import SparkFiles

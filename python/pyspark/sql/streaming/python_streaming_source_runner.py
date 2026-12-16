@@ -505,6 +505,26 @@ def main(infile: IO, outfile: IO) -> None:
                     elif func_id == PLAN_REAL_TIME_PARTITIONS_FUNC_ID:
                         start = json.loads(utf8_deserializer.loads(infile))
                         encoded_start = _encode_real_time_offset(start)
+                        if getattr(
+                            reader.mergeOffsets, "__func__", None
+                        ) is SupportsRealTimeMode.mergeOffsets and not all(
+                            key == "0"
+                            or (
+                                key
+                                and key[0] in "123456789"
+                                and all(c in "0123456789" for c in key)
+                            )
+                            for key in start
+                        ):
+                            raise PySparkException(
+                                errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
+                                messageParameters={
+                                    "msg": "Implement mergeOffsets() when using a custom starting "
+                                    "offset format. The implementation must include a "
+                                    "partition's starting offset if none of its poll() calls "
+                                    "complete during the trigger interval."
+                                },
+                            )
                         partitions = reader.planInputPartitions(start)
                         serialized = []
                         for partition in partitions:
