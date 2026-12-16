@@ -8295,6 +8295,7 @@ object SQLConf {
         "such as MAP<DOUBLE, INT> to MAP<INT, INT>, keeps every entry, so the result can have " +
         "duplicate keys. When false, such a cast applies spark.sql.mapKeyDedupPolicy.")
       .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
