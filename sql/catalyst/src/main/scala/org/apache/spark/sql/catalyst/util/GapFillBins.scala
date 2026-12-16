@@ -271,8 +271,8 @@ class GapFillBins(
 
   // Sets the bin starts in [from, to) as `set` does, where `from` is right after a time whose bin
   // is `timeBin`. That bin holds the time, so the bin start after it is the first one at or after
-  // `from`, and the grid is not searched again. When that bin start does not fit in a long,
-  // `set` searches the grid, so the bin starts and the errors stay the ones of `set`.
+  // `from`, and the grid is not searched again. When that bin start or its number does not fit in
+  // a long, `set` searches the grid, so the bin starts and the errors stay the ones of `set`.
   private def setAfterBin(timeBin: (Long, Long), from: Long, to: Long): Unit = {
     if (from >= to) {
       setEmpty()
@@ -296,7 +296,8 @@ class GapFillBins(
   }
 
   // Each bin start is computed from its number. In a zone that skipped a day, two numbers can have
-  // the same start, which is added once. A start that does not fit in a long comes after every row.
+  // the same start, which is added once. A start or a number that does not fit in a long comes
+  // after every row.
   private def nextBinStart(): Unit = {
     val previous = start
     try {

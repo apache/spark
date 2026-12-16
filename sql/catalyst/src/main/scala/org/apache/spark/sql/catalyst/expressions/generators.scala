@@ -376,9 +376,11 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  *
  * It raises two errors, both with the GAP FILL clause as their query context. It raises
  * GAP_FILL_TOO_MANY_ROWS when one input row would add more than [[GapFillBins.MAX_ADDED_ROWS]]
- * rows, before any added row is made. It raises DATETIME_OVERFLOW when the bin of a time does not
- * fit in a long, or when a bin start that it outputs is outside the years 1 to 9999. A next bin
- * start too large for a long only ends the added rows, with no error.
+ * rows, before any added row is made. It raises DATETIME_OVERFLOW when the number or the start of
+ * the bin of a time does not fit in a long, or when a bin start that it outputs is outside the
+ * years 1 to 9999. With TIMESTAMP or TIMESTAMP_NTZ bins of a day or more, the search for the bin
+ * of a time also computes the start of the next bin, so that start must fit in a long too.
+ * Otherwise a next bin start or number too large for a long only ends the added rows.
  */
 case class GapFillRows(
     neighbors: Expression,
