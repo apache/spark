@@ -3539,10 +3539,14 @@ class HiveDDLSuite
   }
 
   test("SPARK-47101: comma is allowed in column name") {
-    val tbl = "t1"
-    withTable(tbl) {
-      sql("CREATE TABLE t1 STORED AS parquet SELECT id as `a,b` FROM range(1)")
-      checkAnswer(sql("SELECT * FROM t1"), Row(0))
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val tbl = "t1"
+      withTable(tbl) {
+        sql("CREATE TABLE t1 STORED AS parquet SELECT id as `a,b` FROM range(1)")
+        checkAnswer(sql("SELECT * FROM t1"), Row(0))
+      }
     }
   }
 

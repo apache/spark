@@ -129,7 +129,25 @@ trait V2WriteCommand
       "`outputResolved` can only be called when `table` and `query` are both resolved.")
     // If the table doesn't require schema match, we don't need to resolve the output columns.
     table.skipSchemaResolution ||
-      (areCompatible(query.output, table.output) && !hasWidenedUnionVarchar(query.output))
+      (!hasPendingCharVarcharWriteCheck && areCompatible(query.output, table.output) &&
+        !hasWidenedUnionVarchar(query.output))
+  }
+
+  // True when `query.output` and `table.output` already match in names, types, and nullability,
+  // so `ResolveOutputRelation` only needs to run pending CHAR/VARCHAR write-side checks rather
+  // than store-assignment coercion.
+  private[catalyst] def isOutputSchemaCompatible: Boolean = {
+    areCompatible(query.output, table.output)
+  }
+
+  // For a DataSourceV2Relation with CHAR/VARCHAR columns, WriteOutputResolution must run at least
+  // once to apply write-side length checks (even when input and output column names and declared
+  // types already match) and clean the raw-type metadata from `table.output`.
+  private def hasPendingCharVarcharWriteCheck: Boolean = table match {
+    case r: DataSourceV2Relation =>
+      CharVarcharUtils.shouldApplyWriteSideLengthCheck(SQLConf.get) &&
+        r.output.exists(attr => CharVarcharUtils.getRawTypeString(attr.metadata).isDefined)
+    case _ => false
   }
 
   // A union whose declared VARCHAR type was widened trusts each SELECT's declared type to bound
@@ -142,8 +160,9 @@ trait V2WriteCommand
   protected def areCompatible(inAttrs: Seq[Attribute], outAttrs: Seq[Attribute]): Boolean = {
     inAttrs.size == outAttrs.size && inAttrs.zip(outAttrs).forall {
       case (inAttr, outAttr) =>
-        val inType = CharVarcharUtils.getRawType(inAttr.metadata).getOrElse(inAttr.dataType)
-        val outType = CharVarcharUtils.getRawType(outAttr.metadata).getOrElse(outAttr.dataType)
+        val inType = CharVarcharUtils.getRawTypeWithNullability(inAttr).getOrElse(inAttr.dataType)
+        val outType =
+          CharVarcharUtils.getRawTypeWithNullability(outAttr).getOrElse(outAttr.dataType)
         // names and types must match, nullability must be compatible
         inAttr.name == outAttr.name &&
           DataType.equalsIgnoreCompatibleNullability(inType, outType) &&
@@ -1218,17 +1237,39 @@ object DescribeColumn {
     import org.apache.spark.SparkException
     import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
     import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
-    import org.apache.spark.sql.catalyst.util.toPrettySQL
     import org.apache.spark.sql.errors.QueryCompilationErrors
     column match {
       case u: UnresolvedAttribute => u.nameParts
       case a: Attribute => a.qualifier :+ a.name
-      case Alias(child, _) =>
-        throw QueryCompilationErrors.commandNotSupportNestedColumnError(
-          "DESC TABLE COLUMN", toPrettySQL(child))
+      case a: Alias =>
+        throw QueryCompilationErrors.describeNestedColumnNotSupportedError(
+          nestedColumnNameParts(a))
       case _ =>
         throw SparkException.internalError(s"[BUG] unexpected column expression: $column")
     }
+  }
+
+  /**
+   * The name parts of a nested column that `ResolveReferences` resolved to field extractions,
+   * such as `col`, `x` for `Alias(GetStructField(col, _, Some("x")), "x")` or `m`, `x` for
+   * `Alias(GetMapValue(m, Literal("x")), "x")`. Reading them from the extractions keeps field
+   * names that contain dots intact.
+   */
+  def nestedColumnNameParts(column: Expression): Seq[String] = {
+    def nameParts(e: Expression): Option[Seq[String]] = e match {
+      case Alias(child, _) => nameParts(child)
+      case a: Attribute => Some(Seq(a.name))
+      case g: GetStructField => nameParts(g.child).map(_ :+ g.extractFieldName)
+      case g: GetArrayStructFields => nameParts(g.child).map(_ :+ g.field.name)
+      case GetMapValue(child, Literal(key, _: StringType)) if key != null =>
+        nameParts(child).map(_ :+ key.toString)
+      case _ => None
+    }
+    val unaliased = column match {
+      case Alias(child, _) => child
+      case other => other
+    }
+    nameParts(column).getOrElse(Seq(toPrettySQL(unaliased)))
   }
 }
 
