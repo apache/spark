@@ -684,6 +684,9 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
           i += numBytesForFirstByte(getByte(i));
           c += 1;
         }
+        // A last lead byte that claims more bytes than remain moves `i` past the end of the
+        // value; stop the copy at the end so it does not read the bytes that follow.
+        i = Math.min(i, numBytes);
       }
     }
 

@@ -379,6 +379,22 @@ class StringFunctionsSuite extends SharedSparkSession {
     checkAnswer(df.selectExpr("substring(a, -2147483647)"), Seq(Row("abc"), Row("")))
   }
 
+  test("SPARK-62933: substring of a string ending in a truncated multi-byte sequence") {
+    // The cast wraps the bytes without validating them, so the last character of each value
+    // is a lead byte that claims more bytes than remain.
+    checkAnswer(
+      sql("SELECT hex(substring(CAST(X'41E0' AS STRING), -2147483648)), " +
+        "hex(substring(CAST(X'41F0' AS STRING), 1, 5))"),
+      Row("41E0", "41F0"))
+    val df = Seq((Array[Byte](0x41, 0xE0.toByte), Array[Byte](0x58, 0x59, 0x5A))).toDF("a", "b")
+    checkAnswer(
+      df.selectExpr(
+        "hex(substring(CAST(a AS STRING), -2147483648))",
+        "hex(substring(CAST(a AS STRING), -2147483647))",
+        "hex(substring(CAST(a AS STRING), 2))"),
+      Row("41E0", "41E0", "E0"))
+  }
+
   test("string encode/decode function") {
     val bytes = Array[Byte](-27, -92, -89, -27, -115, -125, -28, -72, -106, -25, -107, -116)
     // scalastyle:off

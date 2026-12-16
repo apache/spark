@@ -611,6 +611,25 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void substringOfTruncatedMultiByteSequence() {
+    // Each value is the first 2 bytes of a larger array, and its last byte is a lead byte that
+    // claims more bytes than remain. A substring must stop at the end of the value instead of
+    // copying the bytes that follow it in the array.
+    for (byte lead : new byte[]{(byte) 0xE0, (byte) 0xF0}) {
+      byte[] bytes = new byte[]{0x41, lead, 0x58, 0x59, 0x5A};
+      byte[] expected = new byte[]{0x41, lead};
+      UTF8String s = UTF8String.fromBytes(bytes, 0, 2);
+      assertArrayEquals(expected, s.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected,
+        s.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected, s.substringSQL(1, 5).getBytes());
+      assertArrayEquals(expected, s.substring(0, s.numChars()).getBytes());
+      assertArrayEquals(new byte[]{lead}, s.substring(1, s.numChars()).getBytes());
+      assertEquals(EMPTY_UTF8, s.substring(2, 3));
+    }
+  }
+
+  @Test
   public void split() {
     UTF8String[] negativeAndZeroLimitCase =
       new UTF8String[]{fromString("ab"), fromString("def"), fromString("ghi"), fromString("")};
