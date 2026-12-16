@@ -19,10 +19,12 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.internal.config
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.CheckInvariant
-import org.apache.spark.sql.catalyst.plans.logical.Filter
+import org.apache.spark.sql.catalyst.plans.logical.{BatchEvalPython, Filter}
 import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.{Aborted, Committed, InMemoryRowLevelOperationTable, InMemoryTable, InMemoryTruncatableOnlyTable, InMemoryTruncatableOnlyTableCatalog, TableWritePrivilege}
 import org.apache.spark.sql.connector.write.DeleteSummary
 import org.apache.spark.sql.execution.datasources.v2.{DeleteFromTableExec, ReplaceDataExec, TruncateTableExec, WriteDeltaExec}
@@ -412,24 +414,25 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
   }
 
-  test("SPARK-61462: delete with a condition on a CHAR column stored with and without padding") {
+  gridTest("SPARK-61462, SPARK-62532: delete from a CHAR partition with and without padding")(
+      Seq(false, true)) { inScan =>
     createTable("pk INT NOT NULL, id INT, dep CHAR(8)")
-    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
-      append("pk INT NOT NULL, id INT, dep STRING",
-        """{ "pk": 1, "id": 1, "dep": "hr" }
-          |{ "pk": 2, "id": 2, "dep": "software" }
-          |""".stripMargin)
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, id INT, dep STRING",
+          """{ "pk": 1, "id": 1, "dep": "hr" }
+            |{ "pk": 2, "id": 2, "dep": "software" }
+            |""".stripMargin)
+      }
+      append("pk INT NOT NULL, id INT, dep STRING", """{ "pk": 3, "id": 3, "dep": "hr" }""")
+
+      // A filter comparing the padded literal with the stored partition value would miss pk 1.
+      val result = executeAndCheckTargetReadMode(
+        s"DELETE FROM $tableNameAsString WHERE dep = 'hr'",
+        Option.when(inScan)(CharVarcharReadMode.Padding))
+      validateDelete(result, numDeletedRows = 2, numCopiedRows = 0)
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
     }
-    append("pk INT NOT NULL, id INT, dep STRING", """{ "pk": 3, "id": 3, "dep": "hr" }""")
-
-    // the data source cannot delete these rows with filters that compare the padded literal with
-    // the stored values, so this delete must be executed as a row-level operation
-    validateDelete(
-      sql(s"DELETE FROM $tableNameAsString WHERE dep = 'hr'"),
-      numDeletedRows = 2,
-      numCopiedRows = 0)
-
-    checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
   }
 
   test("SPARK-61462: delete with a CHAR condition in an OR with a partition condition") {
@@ -1127,6 +1130,122 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         Row(3, 300, "hr")))      // unchanged (pk 3 not in source)
   }
 
+  test("delete target is not replaced by a same-named CTE") {
+    createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+      """{ "pk": 1, "salary": 100, "dep": "hr" }
+        |{ "pk": 2, "salary": 200, "dep": "software" }
+        |{ "pk": 3, "salary": 300, "dep": "hr" }
+        |{ "pk": 4, "salary": 400, "dep": "software" }
+        |{ "pk": 5, "salary": 500, "dep": "hr" }
+        |""".stripMargin)
+    sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, salary INT, dep STRING)")
+    sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10, 'hr'), (2, 20, 'software'), " +
+      "(3, 30, 'hr')")
+    // Make the unqualified table name resolve to the target table.
+    sql(s"USE cat.${namespace.mkString(".")}")
+    val target = ident.name
+
+    // The CTE shadows the target table name only inside the subquery. The statement must delete
+    // from the table it names, not from the table that the CTE reads.
+    Seq("CORRECTED", "LEGACY", "EXCEPTION").zipWithIndex.foreach { case (policy, i) =>
+      val pk = i + 1
+      withSQLConf(SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> policy) {
+        sql(
+          s"""WITH $target AS (TABLE $sourceNameAsString)
+             |DELETE FROM $target WHERE pk IN (SELECT pk FROM $target WHERE salary = ${pk * 10})
+             |""".stripMargin)
+      }
+      // The named table is loaded with the write privileges of the statement.
+      assertLastTransactionWriteLoadOptions()
+      checkAnswer(
+        sql(s"SELECT pk FROM $tableNameAsString"),
+        (pk + 1 to 5).map(Row(_)))
+    }
+    checkAnswer(
+      sql(s"SELECT * FROM $sourceNameAsString"),
+      Seq(Row(1, 10, "hr"), Row(2, 20, "software"), Row(3, 30, "hr")))
+
+    // A CTE body that is not a bare table reference, and a target with a table alias.
+    sql(
+      s"""WITH $target AS (SELECT * FROM $tableNameAsString WHERE salary > 450)
+         |DELETE FROM $target AS t WHERE t.pk IN (SELECT pk FROM $target)
+         |""".stripMargin)
+    assertLastTransactionWriteLoadOptions()
+    checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(4, 400, "software") :: Nil)
+  }
+
+  test("delete target is not replaced by a same-named recursive CTE") {
+    createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+      """{ "pk": 1, "salary": 100, "dep": "hr" }
+        |{ "pk": 2, "salary": 200, "dep": "software" }
+        |{ "pk": 3, "salary": 300, "dep": "hr" }
+        |""".stripMargin)
+    // Make the unqualified table name resolve to the target table.
+    sql(s"USE cat.${namespace.mkString(".")}")
+    val target = ident.name
+
+    // The recursive CTE shadows the target table name only inside its own body and the
+    // subquery, where it returns 1 and 2. The statement must delete these rows from the table it
+    // names.
+    sql(
+      s"""WITH RECURSIVE $target(pk) AS (
+         |  SELECT 1 UNION ALL SELECT pk + 1 FROM $target WHERE pk < 2
+         |) DELETE FROM $target WHERE pk IN (SELECT pk FROM $target)
+         |""".stripMargin)
+    assertLastTransactionWriteLoadOptions()
+    checkAnswer(sql(s"SELECT pk FROM $tableNameAsString"), Row(3) :: Nil)
+  }
+
+  test("delete target that matches only a CTE is not found") {
+    sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, salary INT, dep STRING)")
+    sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10, 'hr'), (2, 20, 'software')")
+    // Look up the unqualified target in the namespace of the table that the CTE reads.
+    sql(s"USE cat.${namespace.mkString(".")}")
+
+    // No table or view has the name of the CTE, so the target is not found, whatever the CTE
+    // body is. The statement must not delete from the table that the CTE reads.
+    Seq(
+      s"TABLE $sourceNameAsString",
+      s"SELECT * FROM $sourceNameAsString WHERE salary > 10").foreach { cteBody =>
+      val query = s"WITH cte_only AS ($cteBody) " +
+        "DELETE FROM cte_only WHERE pk IN (SELECT pk FROM cte_only)"
+      val start = query.indexOf("DELETE FROM cte_only") + "DELETE FROM ".length
+      checkError(
+        exception = intercept[AnalysisException](sql(query)),
+        condition = "TABLE_OR_VIEW_NOT_FOUND",
+        parameters = Map("relationName" -> "`cte_only`"),
+        context = ExpectedContext(fragment = "cte_only", start = start, stop = start + 7))
+    }
+    checkAnswer(
+      sql(s"SELECT * FROM $sourceNameAsString"),
+      Seq(Row(1, 10, "hr"), Row(2, 20, "software")))
+  }
+
+  test("delete target is replaced by a same-named CTE with the legacy config") {
+    createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+      """{ "pk": 1, "salary": 100, "dep": "hr" }
+        |{ "pk": 2, "salary": 200, "dep": "software" }
+        |""".stripMargin)
+    sql(s"CREATE TABLE $sourceNameAsString (pk INT NOT NULL, salary INT, dep STRING)")
+    sql(s"INSERT INTO $sourceNameAsString VALUES (1, 10, 'hr'), (2, 20, 'software')")
+    // Make the unqualified table name resolve to the target table.
+    sql(s"USE cat.${namespace.mkString(".")}")
+    val target = ident.name
+
+    // With the legacy config, the statement deletes from the table that the CTE reads, not from
+    // the table it names.
+    withSQLConf(SQLConf.LEGACY_CTE_SUBSTITUTE_DML_TARGET.key -> "true") {
+      sql(
+        s"""WITH $target AS (TABLE $sourceNameAsString)
+           |DELETE FROM $target WHERE pk IN (SELECT pk FROM $target WHERE salary = 10)
+           |""".stripMargin)
+    }
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Seq(Row(1, 100, "hr"), Row(2, 200, "software")))
+    checkAnswer(sql(s"SELECT * FROM $sourceNameAsString"), Row(2, 20, "software") :: Nil)
+  }
+
   test("delete using view with transactional checks") {
     withView("temp_view") {
       createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
@@ -1381,6 +1500,28 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         checkAnswer(spark.table("trunccat.ns.tbl"), Nil)
       }
     }
+  }
+
+  test("SPARK-62908: delete evaluates a Python UDF in the condition once") {
+    assume(shouldTestPythonUDFs)
+    createAndInitTable("pk INT NOT NULL, id INT, dep STRING",
+      """{ "pk": 1, "id": 1, "dep": "hr" }
+        |{ "pk": 2, "id": 2, "dep": "hr" }
+        |{ "pk": 3, "id": 3, "dep": "software" }
+        |""".stripMargin)
+
+    withUserDefinedFunction("pyudf" -> true) {
+      registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+      val Seq(qe) = withQueryExecutionsCaptured(spark) {
+        sql(s"DELETE FROM $tableNameAsString WHERE pyudf(pk) = 2")
+      }
+      val evals = qe.optimizedPlan.collect { case e: BatchEvalPython => e }
+      assert(evals.size === 1, qe.optimizedPlan)
+    }
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(1, 1, "hr") :: Row(3, 3, "software") :: Nil)
   }
 
   private def executeDeleteWithRewrite(
