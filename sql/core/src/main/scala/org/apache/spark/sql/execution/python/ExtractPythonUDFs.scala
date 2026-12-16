@@ -339,7 +339,6 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       // If there aren't any, we are done.
       plan
     } else {
-      val attributeMap = mutable.HashMap[PythonUDF, Expression]()
       // The results of the UDFs under each child, because a UDF with no input is under each.
       val childAttributeMaps = plan.children.map(_ => mutable.HashMap[PythonUDF, Expression]())
       // Rewrite the child that has the input required for the UDF
@@ -392,13 +391,14 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
           }
 
           val results = validUdfs.map(canonicalizeDeterministic).zip(resultAttrs)
-          attributeMap ++= results
           childAttributeMaps(childIndex) ++= results
           evaluation
         } else {
           child
         }
       }
+      // The result of each UDF under the last child that evaluates it.
+      val attributeMap = childAttributeMaps.flatten.toMap
       // Other cases are disallowed as they are ambiguous or would require a cartesian
       // product.
       udfs.map(canonicalizeDeterministic).filterNot(attributeMap.contains).foreach { udf =>
@@ -414,10 +414,11 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
           attributeMap.get(key) match {
             case Some(result) =>
               childAttributeMaps.lift(readerChild).flatMap(_.get(key)).getOrElse(result)
-            case None if readerChild < 0 =>
-              val child = plan.children.lastIndexWhere(c => p.references.subsetOf(c.outputSet))
+            case None =>
+              val child =
+                if (readerChild >= 0) readerChild
+                else plan.children.lastIndexWhere(c => p.references.subsetOf(c.outputSet))
               p.mapChildren(rewrite(_, child))
-            case None => p.mapChildren(rewrite(_, readerChild))
           }
         case _ => e.mapChildren(rewrite(_, readerChild))
       }

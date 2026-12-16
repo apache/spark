@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql.execution.python
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Column, DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, EvalOnlyWhen, Expression, ExprId, If, Literal, PythonUDF}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, ArrowEvalPython, BatchEvalPython, Join, Limit, LocalLimit, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, ArrowEvalPython, BaseEvalPython, BatchEvalPython, Join, Limit, LocalLimit, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.execution.{FileSourceScanExec, LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -401,13 +403,11 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
       UserDefinedPythonFunction(name, new DummyUDF, IntegerType, evalType, udfDeterministic = true))
     // The Python evaluation nodes of a plan, each as the sorted names of its UDFs, in sorted order.
     def evalNodes(plan: LogicalPlan): Seq[Seq[String]] = plan.collect {
-      case e: BatchEvalPython => e.udfs.map(_.name).sorted
-      case e: ArrowEvalPython => e.udfs.map(_.name).sorted
+      case e: BaseEvalPython => e.udfs.map(_.name).sorted
     }.sortBy(_.mkString(","))
     // The result ids of the UDFs with no input that the evaluation nodes of a plan evaluate.
     def noInputResults(plan: LogicalPlan): Set[ExprId] = plan.collect {
-      case e: BatchEvalPython => e.udfs.zip(e.resultAttrs)
-      case e: ArrowEvalPython => e.udfs.zip(e.resultAttrs)
+      case e: BaseEvalPython => e.udfs.zip(e.resultAttrs)
     }.flatten.collect { case (udf, result) if udf.references.isEmpty => result.exprId }.toSet
 
     withUserDefinedFunction("foo" -> true, "bar" -> true, "baz" -> true, "pbaz" -> true) {
@@ -449,8 +449,11 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
           ("FULL OUTER", "l.id = r.id AND bar(foo(1), 2) > 0", foo, barFoo),
           ("FULL OUTER", "l.id = r.id AND r.id = baz(foo(1))", Seq(Seq("baz")), Seq(Seq("baz"))))
 
-        val failures = rows.zipWithIndex.flatMap { case ((joinType, condition, left, right), i) =>
-          val query = s"SELECT l.id FROM l $joinType JOIN r ON $condition"
+        def mismatch(
+            i: Int,
+            query: String,
+            left: Seq[Seq[String]],
+            right: Seq[Seq[String]]): Option[String] =
           try {
             val plan = sql(query).queryExecution.optimizedPlan
             plan.collectFirst { case j: Join => j } match {
@@ -472,8 +475,11 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
               case None => Some(s"row $i: $query\nno join\n$plan")
             }
           } catch {
-            case e: Exception => Some(s"row $i: $query\n${e.getMessage}")
+            case NonFatal(e) => Some(s"row $i: $query\n$e")
           }
+
+        val failures = rows.zipWithIndex.flatMap { case ((joinType, condition, left, right), i) =>
+          mismatch(i, s"SELECT l.id FROM l $joinType JOIN r ON $condition", left, right)
         }
         assert(failures.isEmpty, failures.mkString("\n"))
       }
