@@ -1489,6 +1489,71 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
     }
   }
 
+  test("prepared implicit-width range retains width across pipelined and fallback clones") {
+    withCluster(2) { spark =>
+      val sc = spark.sparkContext
+      val sqlText =
+        """SELECT /*+ REPARTITION(2, id) */ id, row_number() OVER (ORDER BY id) AS rn
+          |FROM range(8)""".stripMargin
+      val fallbackSqlText =
+        """SELECT /*+ REPARTITION(3, id) */ id, row_number() OVER (ORDER BY id) AS rn
+          |FROM range(8)""".stripMargin
+
+      val (pipelinedDf, fallbackDf) = try {
+        spark.conf.set(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key, "1")
+        val pDf = spark.sql(sqlText)
+        assert(pDf.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+        val fDf = spark.sql(fallbackSqlText)
+        assert(fDf.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+        (pDf, fDf)
+      } finally {
+        spark.conf.set(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key, "2")
+      }
+
+      try {
+        // 1. Accepted pipelined path: 1 prepared range slice + 2 reducers <= 4 slots.
+        val pipelinedRanks = pipelinedDf.collect().sortBy(_.getLong(0)).map(_.getInt(1))
+        assert(pipelinedRanks.sameElements(1 to 8))
+        val pipelinedExchanges = collect(pipelinedDf.queryExecution.executedPlan) {
+          case s: ShuffleExchangeExec => s
+        }
+        assert(pipelinedExchanges.nonEmpty && pipelinedExchanges.forall(_.pipelined))
+
+        // 2. Ordinary fallback path: occupy 1 of the 4 cluster slots so 1 + 3 = 4 > 3 free slots
+        // triggers CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT -> runFallback().
+        withTempDir { dir =>
+          val blockerStarted = dir.toPath.resolve("blocker-started").toString
+          val releaseBlocker = dir.toPath.resolve("release-blocker").toString
+          val pool = Executors.newSingleThreadExecutor()
+          try {
+            val blocker = pool.submit(new Callable[Unit] {
+              override def call(): Unit =
+                SlotBlocker.occupyOneSlot(sc, blockerStarted, releaseBlocker)
+            })
+            eventually(timeout(30.seconds)) {
+              assert(Files.exists(Path.of(blockerStarted)))
+            }
+            val fallbackRanks = try {
+              fallbackDf.collect().sortBy(_.getLong(0)).map(_.getInt(1))
+            } finally {
+              Files.writeString(Path.of(releaseBlocker), "go")
+              blocker.get(30, TimeUnit.SECONDS)
+            }
+            assert(fallbackRanks.sameElements(1 to 8))
+            val fallbackExchanges = collect(fallbackDf.queryExecution.executedPlan) {
+              case s: ShuffleExchangeExec => s
+            }
+            assert(fallbackExchanges.nonEmpty && !fallbackExchanges.exists(_.pipelined))
+          } finally {
+            pool.shutdownNow()
+          }
+        }
+      } finally {
+        spark.conf.unset(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key)
+      }
+    }
+  }
+
   test("planning skip reasons, AQE warning ordering, reuse, subqueries, and transactions") {
     val ruleLogger = Seq(classOf[DistributedPipelinedShuffle].getName)
     val resultLogger = Seq(classOf[PipelinedShuffleResultExec].getName)
@@ -1750,4 +1815,21 @@ private[exchange] class NonStreamingPipelinedShuffleManager extends PipelinedShu
     throw new UnsupportedOperationException
   override def unregisterShuffle(shuffleId: Int): Boolean = false
   override def stop(): Unit = ()
+}
+
+
+private object SlotBlocker {
+  def occupyOneSlot(
+      sc: org.apache.spark.SparkContext,
+      startedPath: String,
+      releasePath: String): Unit = {
+    sc.parallelize(Seq(1), 1).foreach { _ =>
+      Files.writeString(Path.of(startedPath), "ready")
+      val release = Path.of(releasePath)
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+      while (!Files.exists(release) && System.nanoTime() < deadline) {
+        Thread.sleep(25)
+      }
+    }
+  }
 }

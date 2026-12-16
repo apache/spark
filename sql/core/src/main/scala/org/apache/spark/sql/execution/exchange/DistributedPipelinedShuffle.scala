@@ -214,6 +214,20 @@ private[sql] object DistributedPipelinedShuffle {
   private[exchange] def pipeline(plan: SparkPlan, ids: Set[Int]): SparkPlan =
     PipelinedShuffleEligibility.markExchanges(plan)(_.getTagValue(candidate).exists(ids.contains))
 
+  // `RangeExec` captures `val numSlices` at construction when `range.numSlices` is `None`.
+  // Pin that prepared width before `clone()` so action-owned plans retain the partitioning
+  // (such as `SinglePartition` below a global window) that `EnsureRequirements` planned against.
+  private[exchange] def cloneActionPlan(plan: SparkPlan): SparkPlan = {
+    plan.transformUpWithSubqueries {
+      case r: RangeExec if r.range.numSlices.isEmpty =>
+        val pinnedRange = r.range.copy(numSlices = Some(r.numSlices))
+        pinnedRange.copyTagsFrom(r.range)
+        val pinned = RangeExec(pinnedRange)
+        pinned.copyTagsFrom(r)
+        pinned
+    }.clone()
+  }
+
   def cleanup(plan: SparkPlan): Unit = {
     plan.session.sparkContext.cleaner.foreach { cleaner =>
       plan.foreach {
@@ -314,14 +328,14 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
       logDebug(s"Distributed pipelined shuffle fallback details for execution $executionId", cause)
       // Clone `regularPlan` so `regularPlan` retains its `candidate` tag for EXPLAIN and later
       // pipelined runs, and so concurrent or repeated fallback actions do not share SQLMetrics.
-      val fallback = regularPlan.clone()
+      val fallback = DistributedPipelinedShuffle.cloneActionPlan(regularPlan)
       fallback.foreach(_.unsetTagValue(DistributedPipelinedShuffle.candidate))
       select(fallback)
       collect(fallback)
     }
 
     // A fresh plan owns its shuffle dependencies and SQL metrics for this action.
-    val pipelined = fullInput.clone()
+    val pipelined = DistributedPipelinedShuffle.cloneActionPlan(fullInput)
     try {
       try {
         select(pipelined)
