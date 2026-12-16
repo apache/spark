@@ -33,10 +33,10 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   import testImplicits._
 
