@@ -2080,6 +2080,8 @@ class StructType(DataType):
 
         if isinstance(obj, VariantVal):
             raise PySparkValueError("Rows cannot be of type VariantVal")
+        if isinstance(obj, FileRef):
+            raise PySparkValueError("Rows cannot be of type FileRef")
 
         if self._needSerializeAnyField:
             # Only calling toInternal function for fields that need conversion
@@ -2226,7 +2228,8 @@ class FileType(DataType):
     Notes
     -----
     FILE is behind the ``spark.sql.fileType.enabled`` preview flag (disabled by default); while it
-    is off, DDL, casts and tables holding FILE raise an error.
+    is off, DDL, casts and tables holding FILE raise an error, and so do local data, the results
+    of Python functions and Python data sources holding FILE.
 
     A FILE value is a :class:`FileRef` in Python, physically a struct with six fields: ``uri``,
     ``offset``, ``size``, ``content_type``, ``checksum`` and ``inline``. Python functions that
@@ -2574,6 +2577,12 @@ class FileRef:
         An algorithm-tagged integrity token for the referenced bytes, e.g. ``"MD5:<digest>"``,
         or ``"ETAG:<etag>"`` for the whole file.
 
+    Notes
+    -----
+    Two values are equal, and hash alike, when all their fields, the inline bytes included,
+    are equal. The fields can be reassigned, so a value that is changed after it is put in a set,
+    used as a dict key or held in a pandas category is no longer found there.
+
     Examples
     --------
     >>> from pyspark.sql.types import FileRef
@@ -2614,8 +2623,9 @@ class FileRef:
 
     def __repr__(self) -> str:
         # The inline bytes stay out of the repr, as in the JVM FileRef.toString; only their
-        # length is shown, so two values that differ only there do not print alike.
-        # __eq__ and __hash__ still use the bytes.
+        # length is shown, so two values that differ only in their inline bytes print alike
+        # when both hold bytes of the same length, and differently otherwise. __eq__ and
+        # __hash__ still use the bytes.
         if self._inline is not None:
             return "FileRef(%r, %r, %r, %r, %r, inline=<%d bytes>)" % (
                 self.uri,
@@ -4210,8 +4220,11 @@ def _make_type_verifier(
         verify_value = verify_geography
 
     elif isinstance(dataType, FileType):
-        # Check the fields as a struct column's fields are checked, so that a value that the JVM
-        # reads as NULL (such as a float size) is rejected here.
+        # Check offset and size as a struct column's LongType fields are checked, and the inline
+        # bytes as its BinaryType fields are, so that a value the JVM would read as NULL, such
+        # as a float size, is rejected here. uri, content_type and checksum must be None or
+        # exactly str, which is stricter than a struct column's StringType field: its verifier
+        # accepts any value, and the JVM stores such a value as a string.
         offset_verifier = _make_type_verifier(LongType(), True, name=new_name("offset"))
         size_verifier = _make_type_verifier(LongType(), True, name=new_name("size"))
         inline_verifier = _make_type_verifier(BinaryType(), True, name=new_name("inline"))

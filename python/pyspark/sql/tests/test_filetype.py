@@ -1291,8 +1291,119 @@ class FileTypeValueTestsMixin:
             out = df.mapInArrow(map_func, df.schema)
             self.assertEqual([r.f for r in out.orderBy("id").collect()], refs)
 
+    def _assert_file_type_unsupported(self, run):
+        with self.assertRaises(Exception) as ctx:
+            run()
+        self.assertIn("UNSUPPORTED_FILE_TYPE", str(ctx.exception))
+
+    def test_python_data_and_functions_reject_file_while_flag_off(self):
+        from pyspark.sql.functions import udf, udtf
+
+        ref = FileRef("s3://bucket/a.pdf")
+        with self.sql_conf({"spark.sql.fileType.enabled": "false"}):
+            self._assert_file_type_unsupported(
+                lambda: self.spark.createDataFrame([(1, ref)], self._file_schema()).collect()
+            )
+            self._assert_file_type_unsupported(
+                lambda: self.spark.createDataFrame([(1, None)], self._file_schema()).collect()
+            )
+
+            file_udf = udf(lambda _: ref, FileType())
+            self._assert_file_type_unsupported(
+                lambda: self.spark.range(1).select(file_udf("id")).collect()
+            )
+
+            @udtf(returnType=StructType([StructField("f", FileType())]))
+            class FileUDTF:
+                def eval(self):
+                    yield (ref,)
+
+            self._assert_file_type_unsupported(lambda: FileUDTF().collect())
+
+    def test_python_data_source_rejects_file_while_flag_off(self):
+        from pyspark.sql.datasource import DataSource, DataSourceReader
+
+        class FileReader(DataSourceReader):
+            def read(self, partition):
+                yield (FileRef("s3://bucket/a.pdf"),)
+
+        class FileDataSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "file_type_test_source"
+
+            def schema(self):
+                return StructType([StructField("f", FileType())])
+
+            def reader(self, schema):
+                return FileReader()
+
+        self.spark.dataSource.register(FileDataSource)
+        with self.sql_conf(FILE_CONF):
+            rows = self.spark.read.format("file_type_test_source").load().collect()
+            self.assertEqual([r.f for r in rows], [FileRef("s3://bucket/a.pdf")])
+        with self.sql_conf({"spark.sql.fileType.enabled": "false"}):
+            self._assert_file_type_unsupported(
+                lambda: self.spark.read.format("file_type_test_source").load().collect()
+            )
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_pandas_data_and_functions_reject_file_while_flag_off(self):
+        import pandas as pd
+
+        ref = FileRef("s3://bucket/a.pdf")
+        pdf = pd.DataFrame({"id": [1], "f": [ref]})
+        for arrow in ("true", "false"):
+            with self.sql_conf(
+                {
+                    "spark.sql.fileType.enabled": "false",
+                    "spark.sql.execution.arrow.pyspark.enabled": arrow,
+                    "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+                }
+            ):
+                self._assert_file_type_unsupported(
+                    lambda: self.spark.createDataFrame(pdf, self._file_schema()).collect()
+                )
+        with self.sql_conf({"spark.sql.fileType.enabled": "false"}):
+            df = self.spark.range(1)
+
+            def map_func(iterator):
+                for _ in iterator:
+                    yield pd.DataFrame({"f": [ref]})
+
+            schema = StructType([StructField("f", FileType())])
+            self._assert_file_type_unsupported(lambda: df.mapInPandas(map_func, schema).collect())
+
+    def test_bare_file_ref_row_is_rejected(self):
+        from pyspark.sql.functions import udtf
+
+        ref = FileRef("s3://bucket/a.pdf")
+        schema = StructType([StructField("f", FileType())])
+        with self.sql_conf(FILE_CONF):
+            with self.assertRaisesRegex(Exception, "Rows cannot be of type FileRef"):
+                self.spark.createDataFrame([ref], schema).collect()
+
+            @udtf(returnType=schema, useArrow=False)
+            class BareFileRefUDTF:
+                def eval(self):
+                    yield ref
+
+            with self.assertRaisesRegex(Exception, "Rows cannot be of type FileRef"):
+                BareFileRefUDTF().collect()
+
 
 class FileTypeTests(FileTypeValueTestsMixin, ReusedSQLTestCase):
+    def test_bare_file_ref_with_file_schema_is_wrapped(self):
+        # With a FILE type rather than a struct as the schema, classic createDataFrame wraps each
+        # value into a one-field row, so a bare FileRef is a value here, not a row.
+        ref = FileRef("s3://bucket/a.pdf")
+        with self.sql_conf(FILE_CONF):
+            rows = self.spark.createDataFrame([ref], FileType()).collect()
+            self.assertEqual([r[0] for r in rows], [ref])
+
     def test_create_dataframe_rejects_mistyped_offset_and_size(self):
         # The pickle path would store a float size as NULL; the verifier rejects it instead.
         with self.sql_conf(FILE_CONF):

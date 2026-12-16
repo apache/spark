@@ -1081,6 +1081,8 @@ class LocalDataToArrowConversion:
                 return tuple([item.get(col) for col in column_names])
             elif isinstance(item, VariantVal):
                 raise PySparkValueError("Rows cannot be of type VariantVal")
+            elif isinstance(item, FileRef):
+                raise PySparkValueError("Rows cannot be of type FileRef")
             elif hasattr(item, "__dict__"):
                 item = item.__dict__
                 return tuple([item.get(col) for col in column_names])

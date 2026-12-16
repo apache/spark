@@ -144,10 +144,10 @@ def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Op
 def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
     """
     The positions of the columns of a pandas DataFrame whose first non-missing value is a
-    :class:`FileRef`. Only a numpy object column, or a categorical column through its
-    categories, can hold one. Every other column, sparse ones included, is decided from its
-    dtype alone and never read. Positions are used because the labels of a frame need not be
-    unique or strings.
+    :class:`FileRef`. Only numpy object columns, and categorical columns through their
+    categories, are read. Every other column is decided from its dtype alone and never read,
+    so a sparse object column is not detected even when it holds FileRef values. Positions are
+    used because the labels of a frame need not be unique or strings.
 
     Cost: on a frame without FileRef values, each object column is read up to its first present
     value, so an all-missing column is read in full, in vectorized slices of growing size (about
@@ -1875,9 +1875,9 @@ def _create_converter_from_pandas(
                 # PyArrow's struct builder takes a dict keyed by field name, so a FileRef
                 # becomes the dict of its fields, and a dict whose keys are all FILE field
                 # names, with or without a uri, is passed on unchanged. A scalar pandas
-                # missing marker (NaN, NaT, pd.NA) is None, so the null mask built from the
-                # series makes it a NULL FILE value, also when it is nested in a struct,
-                # array or map value.
+                # missing marker (NaN, NaT, pd.NA) is returned as None: at the top level of
+                # the series, the null mask built from the series then makes it a NULL FILE
+                # value, and in a struct, array or map value, PyArrow stores the None as null.
                 if value is None:
                     return None
                 if isinstance(value, dict):
