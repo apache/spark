@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, I
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, PushableExpression}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, CharVarcharUtils, PushableExpression}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -238,6 +238,17 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  * data source.
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
+  // Whether `plan` types its CHAR/VARCHAR columns differently from what the current configs give
+  // a relation built now, i.e. it was built while `spark.sql.preserveCharVarcharTypeInfo` or
+  // `spark.sql.charVarchar.standardSemantics.enabled` had another value.
+  private def hasStaleCharVarcharTypes(plan: LogicalPlan): Boolean = {
+    lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
+    plan.output.exists { attr =>
+      CharVarcharUtils.getRawTypeString(attr.metadata).isDefined &&
+        CharVarcharUtils.hasCharVarchar(attr.dataType) != firstClassTypes
+    }
+  }
+
   private def readDataSourceTable(
       table: CatalogTable, extraOptions: CaseInsensitiveStringMap): LogicalPlan = {
     val qualifiedTableName =
@@ -246,7 +257,15 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     val dsOptions = DataSourceUtils.generateDatasourceOptions(extraOptions, table)
     val readFileSourceTableCacheIgnoreOptions =
       SQLConf.get.getConf(SQLConf.READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS)
-    catalog.getCachedTable(qualifiedTableName) match {
+    val cached = catalog.getCachedTable(qualifiedTableName) match {
+      // The operators above the relation are resolved against its types, so a relation that types
+      // CHAR/VARCHAR differently from the current configs is built again, as a fresh read would.
+      case stale if stale != null && hasStaleCharVarcharTypes(stale) =>
+        catalog.invalidateCachedTable(qualifiedTableName)
+        null
+      case other => other
+    }
+    cached match {
       case null =>
         val dataSource =
           DataSource(

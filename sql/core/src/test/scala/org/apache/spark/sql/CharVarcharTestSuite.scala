@@ -24,7 +24,7 @@ import scala.util.Try
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
@@ -41,7 +41,8 @@ import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
 import org.apache.spark.sql.connector.catalog.{
-  CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog, InMemoryTable
+  CatalogManager, CatalogV2Util, InMemoryPartitionTableCatalog,
+  InMemoryRowLevelOperationTableCatalog, InMemoryTable
 }
 import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{
@@ -1283,8 +1284,10 @@ trait CharVarcharTestSuite extends QueryTest {
       Seq(
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
         SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"))
-    // The table is resolved with CHAR as STRING and read with CHAR as a type. A table cached
-    // without read-side padding is reused as it is.
+    // The table is resolved with CHAR as STRING and read with CHAR as a type. With
+    // spark.sql.charVarchar.readSideInScan.enabled off, a DSv2 table cached with CACHE TABLE is
+    // reused with its cached types, while a V1 or Hive table is read through a relation rebuilt
+    // with the current types.
     for {
       resolveConfs <- Seq(typesAsString, typesAsStringNoPadding)
       readConfs <- charAsType
@@ -4679,6 +4682,105 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
   override def format: String = "parquet"
   override protected def sparkConf: SparkConf = {
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, "parquet")
+  }
+
+  private val charAsString = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+  private val preserveCharType = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+  private val standardSemantics = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true")
+
+  private def cachedRelation(table: String): LogicalPlan = {
+    spark.sessionState.catalog.getCachedTable(
+      QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", table))
+  }
+
+  test("SPARK-62940: a V1 table's cached relation is rebuilt when the CHAR/VARCHAR typing " +
+    "configs change") {
+    // (configs the relation is cached with, configs it is read with, the type a read of c has)
+    val cases = Seq(
+      (charAsString, preserveCharType, CharType(5)),
+      (charAsString, standardSemantics :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"),
+        CharType(5)),
+      (preserveCharType, charAsString, StringType),
+      (standardSemantics, charAsString, StringType))
+    val queries = Seq(
+      "SELECT c FROM t",
+      "SELECT id FROM t WHERE c = 'ab'",
+      "SELECT c FROM t UNION ALL SELECT d FROM u")
+    for ((cacheConfs, readConfs, readType) <- cases; query <- queries) {
+      withTable("t", "u") {
+        withSQLConf(cacheConfs: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+          sql(s"CREATE TABLE u(d CHAR(7)) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
+          // The INSERT invalidates the cached relation; this read caches it.
+          sql("SELECT * FROM t").collect()
+          assert(cachedRelation("t") != null)
+        }
+        withSQLConf(readConfs: _*) {
+          val df = sql(query)
+          val (schema, rows) = (df.schema, df.collect().toSeq)
+          if (query == "SELECT c FROM t") {
+            assert(schema.map(_.dataType) === Seq(readType))
+            assert(rows.map(_.getString(0)).toSet === Set("ab   ", "abcde"))
+          }
+          // The read gives what a read after REFRESH TABLE gives.
+          sql("REFRESH TABLE t")
+          val fresh = sql(query)
+          assert(schema === fresh.schema, query)
+          checkAnswer(fresh, rows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 union of a CHAR(5) read through a stale cached relation with a " +
+    "CHAR(7) column pads to seven characters") {
+    withTable("t", "u") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+        sql(s"CREATE TABLE u(d CHAR(7)) USING $format")
+        sql("INSERT INTO t VALUES ('ab')")
+        sql("SELECT * FROM t").collect()
+      }
+      withSQLConf(preserveCharType: _*) {
+        val df = sql("SELECT c FROM t UNION ALL SELECT d FROM u")
+        assert(df.schema.map(_.dataType) === Seq(CharType(7)))
+        checkAnswer(df, Row("ab     "))
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table's cached relation is reused while its CHAR/VARCHAR typing " +
+    "matches the configs") {
+    withTable("t", "plain") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+        sql(s"CREATE TABLE plain(s STRING) USING $format")
+        sql("SELECT * FROM t").collect()
+        sql("SELECT * FROM plain").collect()
+        val cached = cachedRelation("t")
+        sql("SELECT * FROM t").collect()
+        assert(cachedRelation("t") eq cached)
+      }
+      val plainCached = cachedRelation("plain")
+      withSQLConf(preserveCharType: _*) {
+        sql("SELECT * FROM t").collect()
+        val rebuilt = cachedRelation("t")
+        assert(rebuilt.output.map(_.dataType) === Seq(CharType(5)))
+        // A rebuilt relation is not rebuilt again on the next read.
+        sql("SELECT * FROM t").collect()
+        assert(cachedRelation("t") eq rebuilt)
+        // A table without CHAR/VARCHAR columns keeps its cached relation.
+        sql("SELECT * FROM plain").collect()
+        assert(cachedRelation("plain") eq plainCached)
+      }
+    }
   }
 
   test("create table w/ location and fit length values") {
