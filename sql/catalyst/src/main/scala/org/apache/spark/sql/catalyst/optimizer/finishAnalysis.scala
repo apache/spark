@@ -56,7 +56,14 @@ object ReplaceExpressions extends Rule[LogicalPlan] {
   }
 
   private[sql] def replace(e: Expression): Expression = e match {
-    case r: RuntimeReplaceable => replace(r.replacement)
+    case r: RuntimeReplaceable =>
+      val replaced = replace(r.replacement)
+      // Keeps the mark of a simple CASE operand on the expression that replaces it, so that
+      // `MemoizeSimpleCaseOperand` still finds its copies.
+      r.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND).foreach { id =>
+        replaced.setTagValue(CaseWhen.SIMPLE_CASE_OPERAND, id)
+      }
+      replaced
     case _ => e.mapChildren(replace)
   }
 }
