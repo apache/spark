@@ -4056,6 +4056,14 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
         )
         self.assertEqual(TimeType(6).fromInternal(TimeType(6).toInternal(t)), t)
 
+        with self.assertRaises(PySparkValueError) as pe:
+            MapType(TimeType(0), IntegerType()).toInternal({t: 1, datetime.time(12): 2})
+        self.check_error(
+            exception=pe.exception,
+            errorClass="DUPLICATED_PYTHON_MAP_KEY",
+            messageParameters={"type": "time(0)"},
+        )
+
     # regression test for SPARK-10392
     def test_datetype_equal_zero(self):
         dt = DateType()

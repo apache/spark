@@ -1400,9 +1400,15 @@ class MapType(DataType):
     def toInternal(self, obj: Dict[T, Optional[U]]) -> Dict[T, Optional[U]]:
         if not self.needConversion():
             return obj
-        return obj and dict(
+        result = obj and dict(
             (self.keyType.toInternal(k), self.valueType.toInternal(v)) for k, v in obj.items()
         )
+        if obj and len(result) < len(obj):
+            raise PySparkValueError(
+                errorClass="DUPLICATED_PYTHON_MAP_KEY",
+                messageParameters={"type": self.keyType.simpleString()},
+            )
+        return result
 
     def fromInternal(self, obj: Dict[T, Optional[U]]) -> Dict[T, Optional[U]]:
         if not self.needConversion():
