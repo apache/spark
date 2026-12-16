@@ -4926,8 +4926,9 @@ object SQLConf {
         "with a fractional part, such as a time, to an integral type, or to a DECIMAL with " +
         "fewer fractional digits than its input; and by 2^-23 of a bound on the values " +
         "rounded, about twice the largest of them, for each cast to FLOAT and each FLOAT " +
-        "addition or subtraction. The checkpoint pins the value across restarts. Checkpoints " +
-        "written without this setting restore true.")
+        "addition or subtraction. When true, a join also never evicts the state of an input " +
+        "without a watermark of its own, as in Spark 4.4 and earlier. The checkpoint pins the " +
+        "value across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -4962,8 +4963,10 @@ object SQLConf {
         "global watermark, an input has a cutoff only when a conjunct that, written as " +
         "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
         "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
-        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
-        "across restarts. Checkpoints written without this setting restore true.")
+        "join's included, has an event time but no such cutoff. When true, a join also never " +
+        "evicts the state of an input without a watermark of its own, as in Spark 4.4 and " +
+        "earlier. The checkpoint pins the value across restarts. Checkpoints written without " +
+        "this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -5125,25 +5128,6 @@ object SQLConf {
         "A checkpoint written before this conf existed restores true, so that a query restarted " +
         "from it keeps the eviction of its earlier version in every micro-batch, until the " +
         "query starts from a new checkpoint.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .booleanConf
-      .createWithDefault(false)
-
-  val STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK =
-    buildConf("spark.sql.streaming.join.legacy.keepInputWithoutWatermark")
-      .internal()
-      .doc("When true, a stream-stream join never evicts the state of an input without a " +
-        "watermark of its own and without a watermark in the join keys, as Spark 4.4 and " +
-        "earlier do: its state grows without limit, and an outer join never emits its unmatched " +
-        "rows. When false, outside the legacy mode with a single global watermark, and with " +
-        "spark.sql.streaming.join.legacy.useAnySignCutoffs and " +
-        "spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact false too, the join " +
-        "evicts such an input by a TIMESTAMP column of it that the join condition bounds by the " +
-        "other input's watermark. A new checkpoint records false. " +
-        "A checkpoint written before this conf existed restores true, so that a query " +
-        "restarted from it keeps the eviction of its earlier version in every micro-batch, " +
-        "until the query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

@@ -354,7 +354,7 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
       logged.head
     }
     val anySign = warning("CAST(lt AS LONG) + CAST(rt AS LONG) > 100",
-      keepKey -> "true", SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true")
+      anySignKey -> "true")
     assert(anySign.contains("rises with the watermark") &&
       !anySign.contains("Start the query from a new checkpoint"))
     val legacy = warning("lt BETWEEN rt - INTERVAL 5 SECONDS AND rt + INTERVAL 5 SECONDS",
@@ -363,22 +363,23 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
       "that input.") && !legacy.contains("rises with the watermark"))
   }
 
-  // A checkpoint written before keepInputWithoutWatermark existed restores it as true, records it,
-  // and keeps never evicting the left input, with a warning that names the remedy.
+  // A checkpoint written by a released version has neither cutoff conf, so it restores both as
+  // true, records them, and keeps never evicting the left input, with a warning that names the
+  // remedy. The test removes both keys from the offset log, as such a version wrote it.
   for (version <- Seq(2, 4)) {
-    test(s"restart from a checkpoint without keepInputWithoutWatermark keeps the input, " +
-        s"V$version") {
+    test(s"restart from a checkpoint without the cutoff confs keeps the input, V$version") {
       withJoinConf(version) {
         val (leftInput, rightInput, joined) = oneSidedJoin(
           "lt BETWEEN rt - INTERVAL 5 SECONDS AND rt + INTERVAL 5 SECONDS", "left_outer")
         withTempDir { checkpoint =>
-          withSQLConf(keepKey -> "true") {
+          withSQLConf(anySignKey -> "true", inexactKey -> "true") {
             testStream(joined)(
               StartStream(checkpointLocation = checkpoint.getCanonicalPath),
               AddData(leftInput, (1, 5)), CheckNewAnswer(),
               StopStream)
           }
-          removeConf(checkpoint, keepKey)
+          removeConf(checkpoint, anySignKey)
+          removeConf(checkpoint, inexactKey)
           val logAppender = new LogAppender("restored input without its own watermark")
           withLogAppender(logAppender, level = Some(Level.WARN)) {
             testStream(joined)(
@@ -386,7 +387,8 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
               AddData(rightInput, (9, 30)), CheckNewAnswer(),
               AddData(rightInput, (9, 40)), CheckNewAnswer())
           }
-          assert(latestConf(checkpoint, keepKey) === Some("true"))
+          assert(latestConf(checkpoint, anySignKey) === Some("true"))
+          assert(latestConf(checkpoint, inexactKey) === Some("true"))
           assert(warnings(logAppender).exists(_.contains(
             "Start the query from a new checkpoint to evict it.")))
         }
@@ -394,7 +396,8 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
     }
   }
 
-  private val keepKey = SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK.key
+  private val anySignKey = SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key
+  private val inexactKey = SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key
 
   // A join of `leftKey = rightKey AND <bound>` of a left input without a watermark and a right
   // input with a watermark of 10 seconds, on rows (key, seconds).

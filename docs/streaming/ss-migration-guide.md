@@ -393,6 +393,19 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     it. State formats 1 to 3 test each stored row, and state format 4 keeps such an input's state
     out of its index and scans its whole state. Inner and left semi joins, which earlier versions
     never evicted, now pay that cost for bounded state.
+  - Cost, extra micro-batches: after a micro-batch that advances the watermark, the join runs one
+    more micro-batch without new data to evict by the new watermark, so a join of this kind can run
+    up to about twice as many micro-batches. In a test with a new row on each input in each
+    micro-batch, 20 micro-batches with data led to 37 micro-batches in total on state format 2
+    and 40 on state format 4, where earlier versions ran 19 and 20. Each of the extra ones plans
+    the query, writes its logs and loads and commits the state of every partition.
+  - Cost, state format 4: such an input's rows are stored in random buckets, so one stored entry
+    holds rows of every time, and an eviction rewrites the kept rows of each entry that loses a
+    row. For a key that gains many rows in every micro-batch, nearly all kept rows are written
+    again in each micro-batch. In a test of one key that gains 2,000 rows per micro-batch, with a
+    range of one hour and a watermark delay of 10 minutes, each eviction micro-batch wrote about
+    4.6 MB to RocksDB for 2,000 evicted rows, 29 times the 158 KB that a micro-batch with data
+    wrote; a key with fewer rows than buckets rewrites little.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 

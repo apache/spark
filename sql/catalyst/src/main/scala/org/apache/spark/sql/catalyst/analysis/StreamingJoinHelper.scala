@@ -77,8 +77,9 @@ import org.apache.spark.unsafe.types.CalendarInterval
  * @param evictWithoutOwnWatermark an input without a watermark of its own is evicted by a
  *                                 TIMESTAMP column of it that the condition bounds by the other
  *                                 input's watermark, see [[StreamingJoinHelper.stateEviction]].
- *                                 `spark.sql.streaming.join.legacy.keepInputWithoutWatermark`,
- *                                 which a restored checkpoint keeps, turns it off.
+ *                                 `spark.sql.streaming.join.legacy.useAnySignCutoffs` and
+ *                                 `spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact`,
+ *                                 which a restored checkpoint keeps, turn it off.
  */
 case class JoinEvictionRules(
     legacyMode: Boolean,
@@ -123,7 +124,6 @@ object JoinEvictionRules {
       // watermark and that is lowered for inexact terms keeps every row that can still match, so
       // the confs that restore the earlier cutoff rules keep such an input too.
       evictWithoutOwnWatermark = !legacyMode &&
-        !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK) &&
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS) &&
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT))
   }

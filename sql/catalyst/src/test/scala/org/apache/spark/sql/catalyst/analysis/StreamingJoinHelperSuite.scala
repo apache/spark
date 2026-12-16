@@ -634,10 +634,6 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY.key -> "true") {
       assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(evictByOppositeKey = false))
     }
-    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK.key -> "true") {
-      assert(JoinEvictionRules.fromConf(SQLConf.get) ===
-        fixed.copy(evictWithoutOwnWatermark = false))
-    }
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
       val earlierCutoffs = JoinEvictionRules.fromConf(SQLConf.get)
       assert(earlierCutoffs ===
