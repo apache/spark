@@ -2165,10 +2165,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("namespace" -> toSQLId(namespace)))
   }
 
-  def invalidRepartitionExpressionsError(sortOrders: Seq[Any]): Throwable = {
+  def invalidRepartitionExpressionsError(
+      hintName: String, sortOrders: Seq[Expression]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1127",
-      messageParameters = Map("sortOrders" -> sortOrders.toString()))
+      errorClass = "INVALID_HINT_PARAMETER.PARTITIONING_SORT_ORDER",
+      messageParameters = Map(
+        "hintName" -> hintName,
+        "parameters" -> sortOrders.map(toSQLExpr).mkString(", ")))
   }
 
   def partitionColumnNotSpecifiedError(format: String, partitionColumn: String): Throwable = {
@@ -2727,10 +2730,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       ))
   }
 
-  def streamJoinStreamWithoutEqualityPredicateUnsupportedError(plan: LogicalPlan): Throwable = {
+  def streamJoinStreamWithoutEqualityPredicateUnsupportedError(join: Join): Throwable = {
     new ExtendedAnalysisException(
-      new AnalysisException(errorClass = "_LEGACY_ERROR_TEMP_1181", messageParameters = Map.empty),
-      plan = plan)
+      new AnalysisException(
+        errorClass = "STREAM_STREAM_JOIN_WITHOUT_EQUALITY_PREDICATE",
+        messageParameters = Map("joinType" -> join.joinType.sql)),
+      plan = join)
   }
 
   def invalidPandasUDFPlacementError(
@@ -2761,10 +2766,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def ambiguousAttributesInSelfJoinError(
       ambiguousAttrs: Seq[AttributeReference]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1182",
-      messageParameters = Map(
-        "ambiguousAttrs" -> ambiguousAttrs.mkString(", "),
-        "config" -> SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key))
+      errorClass = "AMBIGUOUS_COLUMN_REFERENCE",
+      messageParameters = Map("name" -> ambiguousAttrs.map(toSQLExpr).distinct.mkString(", ")))
   }
 
   def ambiguousColumnOrFieldError(
@@ -2897,9 +2900,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def emptyMultipartIdentifierError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1186",
-      messageParameters = Map.empty)
+    SparkException.internalError("Multi-part identifier cannot be empty.")
   }
 
   def cannotOperateOnHiveDataSourceFilesError(operation: String): Throwable = {
@@ -3049,28 +3050,29 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def functionCannotProcessInputError(
-      functionName: String,
+      quotedFunctionName: String,
       arguments: Seq[Expression],
       unsupported: UnsupportedOperationException): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1198",
+      errorClass = "FUNCTION_CANNOT_PROCESS_INPUT",
       messageParameters = Map(
-        "unbound" -> functionName,
-        "arguments" -> arguments.map(_.dataType.simpleString).mkString(", "),
-        "unsupported" -> unsupported.getMessage),
+        "functionName" -> quotedFunctionName,
+        "argumentTypes" -> arguments.map(arg => toSQLType(arg.dataType)).mkString(", "),
+        "reason" -> unsupported.getMessage),
       cause = Some(unsupported))
   }
 
   def v2FunctionInvalidInputTypeLengthError(
-      functionName: String,
+      quotedFunctionName: String,
       argsLength: Int,
       inputTypesLength: Int): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1199",
+      errorClass = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
       messageParameters = Map(
-        "bound" -> functionName,
-        "argsLen" -> argsLength.toString,
-        "inputTypesLen" -> inputTypesLength.toString))
+        "functionName" -> quotedFunctionName,
+        "expectedNum" -> inputTypesLength.toString,
+        "actualNum" -> argsLength.toString,
+        "docroot" -> sqlFunctionsDocumentationRoot))
   }
 
   def cannotResolveColumnNameAmongAttributesError(
@@ -3255,10 +3257,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def nonPartitionPruningPredicatesNotExpectedError(
       nonPartitionPruningPredicates: Seq[Expression]): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1205",
-      messageParameters = Map(
-        "nonPartitionPruningPredicates" -> nonPartitionPruningPredicates.toString()))
+    SparkException.internalError(
+      s"Expected only partition pruning predicates: $nonPartitionPruningPredicates.")
   }
 
   def columnNotDefinedInTableError(
@@ -3272,10 +3272,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "tableCols" -> tableCols.map(toSQLId).mkString(", ")))
   }
 
-  def invalidLiteralForWindowDurationError(): Throwable = {
+  def invalidLiteralForWindowDurationError(argument: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1207",
-      messageParameters = Map.empty)
+      errorClass = "INVALID_TIME_WINDOW_ARGUMENT",
+      messageParameters = Map("argument" -> toSQLExpr(argument)))
   }
 
   def invalidMetricViewYamlError(message: String, cause: Throwable): Throwable = {
@@ -3300,20 +3300,24 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("field" -> toSQLId(field), "count" -> numberOfAppearance.toString))
   }
 
-  def secondArgumentInFunctionIsNotBooleanLiteralError(funcName: String): Throwable = {
+  def secondArgumentInFunctionIsNotBooleanLiteralError(
+      funcName: String, argument: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1210",
-      messageParameters = Map("funcName" -> funcName))
+      errorClass = "SECOND_FUNCTION_ARGUMENT_NOT_BOOLEAN_LITERAL",
+      messageParameters = Map(
+        "functionName" -> toSQLId(funcName),
+        "argument" -> toSQLExpr(argument)))
   }
 
   def joinConditionMissingOrTrivialError(
       join: Join, left: LogicalPlan, right: LogicalPlan): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1211",
+      errorClass = "IMPLICIT_CARTESIAN_PRODUCT",
       messageParameters = Map(
         "joinType" -> join.joinType.sql,
         "leftPlan" -> left.treeString(false).trim,
-        "rightPlan" -> right.treeString(false).trim))
+        "rightPlan" -> right.treeString(false).trim,
+        "config" -> toSQLConf(SQLConf.CROSS_JOINS_ENABLED.key)))
   }
 
   def usePythonUDFInJoinConditionUnsupportedError(joinType: JoinType): Throwable = {
@@ -3351,15 +3355,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def emptyWindowExpressionError(expr: Window): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1213",
-      messageParameters = Map("expr" -> expr.toString))
+    SparkException.internalError(s"Window expression is empty in $expr.")
   }
 
   def foundDifferentWindowFunctionTypeError(windowExpressions: Seq[NamedExpression]): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1214",
-      messageParameters = Map("windowExpressions" -> windowExpressions.toString()))
+    SparkException.internalError(
+      s"Found different window function type in $windowExpressions.")
   }
 
   def multiplePythonUDFTypesInWindowError(functionNames: Seq[String]): Throwable = {
@@ -3388,15 +3389,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def tableIdentifierNotConvertedToHadoopFsRelationError(
       tableIdentifier: TableIdentifier): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1218",
-      messageParameters = Map("tableIdentifier" -> tableIdentifier.toString))
+    SparkException.internalError(s"$tableIdentifier should be converted to HadoopFsRelation.")
   }
 
-  def alterDatabaseLocationUnsupportedError(): Throwable = {
+  def alterDatabaseLocationUnsupportedError(database: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1219",
-      messageParameters = Map.empty)
+      errorClass = "UNSUPPORTED_FEATURE.HIVE_ALTER_DATABASE_LOCATION",
+      messageParameters = Map("database" -> toSQLId(Seq(database))))
   }
 
   def hiveTableTypeUnsupportedError(tableName: String, tableType: String): Throwable = {
@@ -3408,9 +3407,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def unknownHiveResourceTypeError(resourceType: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1222",
-      messageParameters = Map("resourceType" -> resourceType))
+    resourceTypeNotSupportedError(resourceType)
   }
 
   def configRemovedInVersionError(
@@ -3418,9 +3415,9 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       version: String,
       comment: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1226",
+      errorClass = "CANNOT_MODIFY_REMOVED_CONFIG",
       messageParameters = Map(
-        "configName" -> configName,
+        "key" -> toSQLConf(configName),
         "version" -> version,
         "comment" -> comment))
   }
@@ -3437,12 +3434,9 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       specKeys: String,
       partitionColumnNames: Seq[String],
       tableName: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1232",
-      messageParameters = Map(
-        "specKeys" -> specKeys,
-        "partitionColumnNames" -> partitionColumnNames.mkString(", "),
-        "tableName" -> toSQLId(tableName)))
+    invalidPartitionSpecError(
+      s"The spec ($specKeys) must match the partition spec " +
+        s"(${partitionColumnNames.mkString(", ")}) defined in table ${toSQLId(tableName)}")
   }
 
   def columnAlreadyExistsError(columnName: String): Throwable = {
@@ -3480,17 +3474,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def unexpectedPartitionColumnPrefixError(
-      table: String,
-      database: String,
-      schemaColumns: String,
-      specColumns: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1237",
-      messageParameters = Map(
-        "table" -> table,
-        "database" -> database,
-        "schemaColumns" -> schemaColumns,
-        "specColumns" -> specColumns))
+      tableNameParts: Seq[String],
+      partitionColumnNames: Seq[String],
+      specifiedColumnNames: Seq[String]): Throwable = {
+    invalidPartitionSpecError(
+      s"The partition columns with values (${specifiedColumnNames.mkString(", ")}) must be " +
+        s"a prefix of the partition columns (${partitionColumnNames.mkString(", ")}) " +
+        s"defined in table ${toSQLId(tableNameParts)}")
   }
 
   def noSuchPartitionError(

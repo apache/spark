@@ -29,6 +29,7 @@ import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen.{JavaStr
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, SimpleFunction, UnboundFunction}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, StringType, StructType}
 import org.apache.spark.tags.DataSourceV2Test
@@ -156,7 +157,7 @@ class CreateV2FunctionSuite extends QueryTest with SharedSparkSession {
       // Without `bind`, the arguments are implicitly cast to the declared input types.
       checkAnswer(sql("SELECT strlen(1234)"), Row(4))
       val e = intercept[AnalysisException](sql("SELECT strlen('a', 'b')"))
-      assert(e.getCondition == "_LEGACY_ERROR_TEMP_1199")
+      assert(e.getCondition == "WRONG_NUM_ARGS.WITHOUT_SUGGESTION")
     }
   }
 
@@ -362,7 +363,6 @@ class CreateV2FunctionSuite extends QueryTest with SharedSparkSession {
     val ident = FunctionIdentifier(funcName, if (isTemp) None else Some("default"))
     val name = ident.quotedString
     val registeredIdent = if (isTemp) ident else ident.copy(catalog = Some("spark_catalog"))
-    val registeredName = registeredIdent.unquotedString
     val quotedName = registeredIdent.quotedString
     val create = if (isTemp) "CREATE TEMPORARY FUNCTION" else "CREATE FUNCTION"
 
@@ -382,10 +382,18 @@ class CreateV2FunctionSuite extends QueryTest with SharedSparkSession {
       }
     }
 
-    checkBindingError(strLenClass, "1", "_LEGACY_ERROR_TEMP_1198",
-      Map("unbound" -> registeredName, "arguments" -> "int", "unsupported" -> "Expect StringType"))
-    checkBindingError(classOf[V2SimpleStrLen].getName, "'a', 'b'", "_LEGACY_ERROR_TEMP_1199",
-      Map("bound" -> registeredName, "argsLen" -> "2", "inputTypesLen" -> "1"))
+    checkBindingError(strLenClass, "1", "FUNCTION_CANNOT_PROCESS_INPUT",
+      Map(
+        "functionName" -> quotedName,
+        "argumentTypes" -> "\"INT\"",
+        "reason" -> "Expect StringType"))
+    checkBindingError(
+      classOf[V2SimpleStrLen].getName, "'a', 'b'", "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      Map(
+        "functionName" -> quotedName,
+        "expectedNum" -> "1",
+        "actualNum" -> "2",
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
     checkBindingError(classOf[V2StrLenBadBound].getName, "'abc'", "INVALID_UDF_IMPLEMENTATION",
       Map("funcName" -> quotedName))
     checkBindingError(

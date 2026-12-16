@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{BoundReference, TransformExpre
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode.{FALLBACK, NO_CODEGEN}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryCatalog, SupportsNamespaces}
 import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, _}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -411,11 +412,12 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
 
     checkError(
       exception = intercept[AnalysisException](sql("SELECT testcat.ns.strlen(42)")),
-      condition = "_LEGACY_ERROR_TEMP_1198",
+      condition = "FUNCTION_CANNOT_PROCESS_INPUT",
+      sqlState = "42883",
       parameters = Map(
-        "unbound" -> "strlen",
-        "arguments" -> "int",
-        "unsupported" -> "Expect StringType"
+        "functionName" -> "`strlen`",
+        "argumentTypes" -> "\"INT\"",
+        "reason" -> "Expect StringType"
       ),
       context = ExpectedContext(
         fragment = "testcat.ns.strlen(42)",
@@ -426,11 +428,12 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
 
     checkError(
       exception = intercept[AnalysisException](sql("SELECT testcat.ns.strlen('a', 'b')")),
-      condition = "_LEGACY_ERROR_TEMP_1198",
+      condition = "FUNCTION_CANNOT_PROCESS_INPUT",
+      sqlState = "42883",
       parameters = Map(
-        "unbound" -> "strlen",
-        "arguments" -> "string, string",
-        "unsupported" -> "Expect exactly one argument"
+        "functionName" -> "`strlen`",
+        "argumentTypes" -> "\"STRING\", \"STRING\"",
+        "reason" -> "Expect exactly one argument"
       ),
       context = ExpectedContext(
         fragment = "testcat.ns.strlen('a', 'b')",
@@ -497,11 +500,13 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenBadInputTypes))
     checkError(
       exception = intercept[AnalysisException](sql("SELECT testcat.ns.strlen('abc')").collect()),
-      condition = "_LEGACY_ERROR_TEMP_1199",
+      condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
-        "bound" -> "strlen_bad_input_types",
-        "argsLen" -> "1",
-        "inputTypesLen" -> "2"
+        "functionName" -> "`strlen_bad_input_types`",
+        "expectedNum" -> "2",
+        "actualNum" -> "1",
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         fragment = "testcat.ns.strlen('abc')",
@@ -711,11 +716,12 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
       Seq(1.toShort, 2.toShort).toDF("i").write.saveAsTable(t)
       checkError(
         exception = intercept[AnalysisException](sql(s"SELECT testcat.ns.avg(i) from $t")),
-        condition = "_LEGACY_ERROR_TEMP_1198",
+        condition = "FUNCTION_CANNOT_PROCESS_INPUT",
+        sqlState = "42883",
         parameters = Map(
-          "unbound" -> "iavg",
-          "arguments" -> "smallint",
-          "unsupported" -> "Unsupported non-integral type: ShortType"
+          "functionName" -> "`iavg`",
+          "argumentTypes" -> "\"SMALLINT\"",
+          "reason" -> "Unsupported non-integral type: ShortType"
         ),
         context = ExpectedContext(
           fragment = "testcat.ns.avg(i)",

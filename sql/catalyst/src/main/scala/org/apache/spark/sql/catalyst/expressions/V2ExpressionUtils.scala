@@ -276,6 +276,8 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       unbound: UnboundFunction,
       arguments: Seq[Expression],
       displayName: Option[FunctionIdentifier] = None): Expression = {
+    def quotedName(functionName: String): String =
+      displayName.map(_.quotedString).getOrElse(toSQLId(Seq(functionName)))
     val inputType = StructType(arguments.zipWithIndex.map {
       case (exp, pos) => StructField(s"_$pos", exp.dataType, exp.nullable)
     })
@@ -284,22 +286,20 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
     } catch {
       case unsupported: UnsupportedOperationException =>
         throw QueryCompilationErrors.functionCannotProcessInputError(
-          displayName.map(_.unquotedString).getOrElse(unbound.name()), arguments, unsupported)
+          quotedName(unbound.name()), arguments, unsupported)
     }
 
     val inputTypesLength = bound.inputTypes().length
     if (inputTypesLength != arguments.length) {
       throw QueryCompilationErrors.v2FunctionInvalidInputTypeLengthError(
-        displayName.map(_.unquotedString).getOrElse(bound.name()),
-        arguments.length,
-        inputTypesLength)
+        quotedName(bound.name()), arguments.length, inputTypesLength)
     }
 
     // The return type is checked here, so that it covers a scalar function whichever way it is
     // invoked, such as through a magic method, and an aggregate function.
     if (conf.isFileTypeEnabled) {
       val resultType = bound.resultType()
-      val routineName = displayName.map(_.quotedString).getOrElse(toSQLId(Seq(bound.name())))
+      val routineName = quotedName(bound.name())
       TypeUtils.checkNoQualifierInRoutineSignature(Seq(resultType), routineName)
       TypeUtils.checkNoFileTypeMapKeyInReturnType(resultType, routineName)
     }
@@ -312,8 +312,7 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       case _ =>
         throw new AnalysisException(
           errorClass = "INVALID_UDF_IMPLEMENTATION",
-          messageParameters = Map(
-            "funcName" -> displayName.map(_.quotedString).getOrElse(toSQLId(bound.name()))))
+          messageParameters = Map("funcName" -> quotedName(bound.name())))
     }
   }
 

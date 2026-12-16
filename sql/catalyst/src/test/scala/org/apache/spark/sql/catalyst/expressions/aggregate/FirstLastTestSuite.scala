@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions.aggregate
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Literal}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, Literal}
 import org.apache.spark.sql.types.IntegerType
 
 class FirstLastTestSuite extends SparkFunSuite {
@@ -109,17 +109,18 @@ class FirstLastTestSuite extends SparkFunSuite {
   }
 
   test("SPARK-32344: correct error handling for a type mismatch") {
-    val msg1 = intercept[AnalysisException] {
-      new First(input, Literal(1, IntegerType))
-    }.getMessage
-    assert(msg1.contains("The second argument in first should be a boolean literal"))
-    val msg2 = intercept[AnalysisException] {
-      new Last(input, Literal(1, IntegerType))
-    }.getMessage
-    assert(msg2.contains("The second argument in last should be a boolean literal"))
-    val msg3 = intercept[AnalysisException] {
-      new AnyValue(input, Literal(1, IntegerType))
-    }.getMessage
-    assert(msg3.contains("The second argument in any_value should be a boolean literal"))
+    Seq[(String, Expression => Expression)](
+      "first" -> (new First(input, _)),
+      "last" -> (new Last(input, _)),
+      "any_value" -> (new AnyValue(input, _))).foreach { case (functionName, create) =>
+      Seq(Literal(1, IntegerType) -> "\"1\"", input -> "\"input\"").foreach {
+        case (ignoreNulls, argument) =>
+          checkError(
+            exception = intercept[AnalysisException](create(ignoreNulls)),
+            condition = "SECOND_FUNCTION_ARGUMENT_NOT_BOOLEAN_LITERAL",
+            sqlState = "42K08",
+            parameters = Map("functionName" -> s"`$functionName`", "argument" -> argument))
+      }
+    }
   }
 }

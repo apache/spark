@@ -119,8 +119,15 @@ class TimeWindowSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("parse sql expression for duration in microseconds - invalid expression") {
-    intercept[AnalysisException] {
-      TimeWindow.parseExpression(Rand(123))
+    Seq(Rand(123) -> "\"rand(123)\"", Literal(1.5) -> "\"1.5\"").foreach {
+      case (argument, sqlArgument) =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            TimeWindow.parseExpression(argument)
+          },
+          condition = "INVALID_TIME_WINDOW_ARGUMENT",
+          sqlState = "42K08",
+          parameters = Map("argument" -> sqlArgument))
     }
   }
 

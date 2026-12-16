@@ -215,7 +215,7 @@ object TimeWindow {
     case NonNullLiteral(s, _: StringType) => getIntervalInMicroSeconds(s.toString)
     case IntegerLiteral(i) => i.toLong
     case NonNullLiteral(l, LongType) => l.toString.toLong
-    case _ => throw QueryCompilationErrors.invalidLiteralForWindowDurationError()
+    case _ => throw QueryCompilationErrors.invalidLiteralForWindowDurationError(expr)
   }
 
   def apply(

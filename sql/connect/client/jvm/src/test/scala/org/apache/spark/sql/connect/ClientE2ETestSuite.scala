@@ -1019,7 +1019,7 @@ class ClientE2ETestSuite
     // TODO(SPARK-47749): Dataframe.collect should accept duplicated column names
     assert(
       // df1.join(df1_filter, df1("i") === 1) fails in classic spark due to:
-      // org.apache.spark.sql.AnalysisException: Column i#24 are ambiguous
+      // [AMBIGUOUS_COLUMN_REFERENCE] Column "i" is ambiguous
       df1.join(df1_filter, df1("i") === 1).columns ===
         Array("i", "j", "i", "j"))
 

@@ -1900,4 +1900,33 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       condition = "DECIMAL_SCALE_EXCEEDS_PRECISION",
       parameters = Map("scale" -> "3", "precision" -> "2"))
   }
+
+  test("ANSI interval types reject invalid fields") {
+    checkError(
+      exception = intercept[AnalysisException](DayTimeIntervalType(4.toByte, 4.toByte)),
+      condition = "INVALID_INTERVAL_TYPE_FIELDS.DAY_TIME_FIELD_ID",
+      sqlState = "22023",
+      parameters = Map(
+        "field" -> "4",
+        "supportedIds" -> "0 (day), 1 (hour), 2 (minute), 3 (second)"))
+    checkError(
+      exception = intercept[AnalysisException](YearMonthIntervalType(2.toByte, 2.toByte)),
+      condition = "INVALID_INTERVAL_TYPE_FIELDS.YEAR_MONTH_FIELD_ID",
+      sqlState = "22023",
+      parameters = Map("field" -> "2", "supportedIds" -> "0 (year), 1 (month)"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        DayTimeIntervalType(DayTimeIntervalType.SECOND, DayTimeIntervalType.DAY)
+      },
+      condition = "INVALID_INTERVAL_TYPE_FIELDS.START_FIELD_AFTER_END_FIELD",
+      sqlState = "22023",
+      parameters = Map("startField" -> "SECOND", "endField" -> "DAY"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        YearMonthIntervalType(YearMonthIntervalType.MONTH, YearMonthIntervalType.YEAR)
+      },
+      condition = "INVALID_INTERVAL_TYPE_FIELDS.START_FIELD_AFTER_END_FIELD",
+      sqlState = "22023",
+      parameters = Map("startField" -> "MONTH", "endField" -> "YEAR"))
+  }
 }
