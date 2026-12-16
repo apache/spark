@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.util.{Locale, ServiceConfigurationError, ServiceLoader}
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.Pattern
 
 import scala.jdk.CollectionConverters._
@@ -29,7 +30,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkException
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{CLASS_NAME, DATA_SOURCE, DATA_SOURCES, PATHS}
+import org.apache.spark.internal.LogKeys.{CLASS_NAME, CONFIG, DATA_SOURCE, DATA_SOURCES, PATHS}
 import org.apache.spark.sql.{AnalysisException, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.{DataSourceOptions, FileSourceOptions}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
@@ -693,6 +694,45 @@ object DataSource extends Logging {
     "org.apache.spark.sql.sources.HadoopFsRelationProvider",
     "org.apache.spark.Logging")
 
+  /**
+   * Whether the deprecation of the Hive ORC data source names, such as
+   * `org.apache.spark.sql.hive.orc`, has been logged. Visible for testing.
+   */
+  private[sql] val hiveOrcDataSourceDeprecationLogged = new AtomicBoolean(false)
+
+  private def logHiveOrcDataSourceDeprecation(provider: String): Unit = {
+    if (hiveOrcDataSourceDeprecationLogged.compareAndSet(false, true)) {
+      logWarning(log"The data source ${MDC(DATA_SOURCE, provider)} is deprecated since " +
+        log"Spark 4.5, together with the Hive ORC implementation that it selects regardless " +
+        log"of ${MDC(CONFIG, SQLConf.ORC_IMPLEMENTATION.key)}. Use the 'orc' data source " +
+        log"instead.")
+    }
+  }
+
+  /**
+   * Whether the provider is a Hive ORC data source name, such as `org.apache.spark.sql.hive.orc`,
+   * which selects the Hive ORC implementation regardless of `spark.sql.orc.impl`.
+   */
+  private[sql] def isHiveOrcDataSourceName(provider: String): Boolean =
+    backwardCompatibilityMap.getOrElse(provider, provider) ==
+      "org.apache.spark.sql.hive.orc.OrcFileFormat"
+
+  /** Whether the provider explicitly selects native ORC regardless of `spark.sql.orc.impl`. */
+  private[sql] def isNativeOrcDataSourceName(provider: String): Boolean = {
+    val name = backwardCompatibilityMap.getOrElse(provider, provider)
+    name == classOf[OrcFileFormat].getCanonicalName ||
+      name == classOf[OrcDataSourceV2].getCanonicalName
+  }
+
+  /**
+   * SPARK-44677: whether the native ORC format can append to a table of the Hive ORC format, for
+   * a seamless migration from the deprecated Hive ORC implementation to the native one.
+   */
+  private[sql] def isHiveOrcMigrationAppend(
+      tableFormat: Class[_], writeFormat: Class[_]): Boolean =
+    tableFormat.getName == "org.apache.spark.sql.hive.orc.OrcFileFormat" &&
+      (writeFormat == classOf[OrcFileFormat] || writeFormat == classOf[OrcDataSourceV2])
+
   /** Given a provider name, look up the data source class definition. */
   def lookupDataSource(provider: String, conf: SQLConf): Class[_] = {
     lookupDataSource(provider, conf, includeNativeDataSources = true)
@@ -720,6 +760,11 @@ object DataSource extends Logging {
       case "com.databricks.spark.avro" if conf.replaceDatabricksSparkAvroEnabled =>
         "org.apache.spark.sql.avro.AvroFileFormat"
       case name => name
+    }
+    // `orc` reaches the Hive ORC implementation through `spark.sql.orc.impl`, whose deprecation
+    // is logged when it is set.
+    if (isHiveOrcDataSourceName(provider)) {
+      logHiveOrcDataSourceDeprecation(provider)
     }
     val provider2 = s"$provider1.DefaultSource"
     val loader = Utils.getContextOrSparkClassLoader

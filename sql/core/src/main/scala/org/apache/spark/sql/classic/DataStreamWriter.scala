@@ -202,7 +202,16 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
         throw QueryCompilationErrors.writeIntoViewNotAllowedError(table.fullIdent)
       }
       require(table.provider.isDefined)
-      if (source != table.provider.get) {
+      // Avoid looking up unrelated providers when checking for an ORC migration.
+      def isHiveOrcMigrationAppend: Boolean =
+        DataSource.isHiveOrcDataSourceName(table.provider.get) &&
+          (source.equalsIgnoreCase("orc") || DataSource.isNativeOrcDataSourceName(source)) && {
+            val conf = ds.sparkSession.sessionState.conf
+            DataSource.isHiveOrcMigrationAppend(
+              DataSource.lookupDataSource(table.provider.get, conf),
+              DataSource.lookupDataSource(source, conf))
+          }
+      if (source != table.provider.get && !isHiveOrcMigrationAppend) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
           table.fullIdent, table.provider.get, source)
       }
@@ -217,8 +226,15 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
             table.fullIdent, specifiedPartCols, table.partitionColumnNames)
         }
       }
-      format(table.provider.get).startInternal(
-        Some(new Path(table.location).toString), catalogTable = Some(table))
+      // Write with the provider of the table, and restore the source, which differs from it in a
+      // Hive ORC migration append, so that this writer can be reused.
+      val specifiedSource = source
+      try {
+        format(table.provider.get).startInternal(
+          Some(new Path(table.location).toString), catalogTable = Some(table))
+      } finally {
+        format(specifiedSource)
+      }
     }
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
