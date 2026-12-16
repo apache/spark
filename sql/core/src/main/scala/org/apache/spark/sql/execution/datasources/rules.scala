@@ -180,7 +180,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // If the one of the provider is [[FileDataSourceV2]] and the other one is its corresponding
       // [[FileFormat]], the two providers are considered compatible.
       val existingV1Provider = fallBackV2ToV1(existingProvider)
-      if (existingV1Provider != fallBackV2ToV1(specifiedProvider)) {
+      if (!isCompatibleFileFormat(existingV1Provider, fallBackV2ToV1(specifiedProvider))) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
           tableIdentWithDB.nameParts, existingTable.provider.get, tableDesc.provider.get)
       }
@@ -309,6 +309,9 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       case f: FileDataSourceV2 => f.fallbackFileFormat
       case _ => cls
     }
+
+  private def isCompatibleFileFormat(existing: Class[_], specified: Class[_]): Boolean =
+    existing == specified || DataSource.isHiveOrcMigrationAppend(existing, specified)
 
   // FILE is not comparable, so it cannot be a partition, bucket, bucket sort or clustering column.
   private def checkNoFileTypeInComparableColumns(
