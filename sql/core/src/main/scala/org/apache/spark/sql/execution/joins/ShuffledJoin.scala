@@ -17,9 +17,9 @@
 
 package org.apache.spark.sql.execution.joins
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSingle, RightOuter}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, Distribution, KeyedPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coalesce, Expression}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
+import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -73,14 +73,23 @@ trait ShuffledJoin extends JoinCodegenSupport {
       // `PartitioningCollection` invariant), and `keysSatisfy` admits a marked side into it only
       // for full-key join keys, where the join equality ties every column of its claim: a row of
       // an undeclared key matches nothing on the accurate side and is filtered, so a marked
-      // member alongside an unmarked one is spurious. Clear it at the one site that can mix
-      // them, so consumers can take members' markers at face value (see
+      // member alongside an unmarked one is spurious. Clear it here so consumers can take
+      // members' markers at face value (see
       // `KeyedPartitioning.mayContainUnknownPartitionKeys`).
       PartitioningCollection.fromPartitionings(
         clearUnknownPartitionKeys(Seq(left.outputPartitioning, right.outputPartitioning)))
+    case LeftSemi =>
+      // A semi join emits only the left rows that match on the join keys, and a marked layout is
+      // admitted only when its partition key is a function of those keys. The pairing admits an
+      // unmarked right side only with its declared keys a subset of the marked left's on the same
+      // key space (see `KeyedShuffleSpec.areKeysCompatible`), and commits the two sides on one key
+      // sequence (see `EnsureRequirements`), so an undeclared left key matches nothing here and is
+      // filtered: the left layout's marker is spurious on the output. The right side only proves
+      // the marker spurious; it is not part of the output.
+      leftSemiOutputPartitioning
     case LeftOuter | LeftSingle => left.outputPartitioning
     case RightOuter => right.outputPartitioning
-    case FullOuter => UnknownPartitioning(left.outputPartitioning.numPartitions)
+    case FullOuter => fullOuterOutputPartitioning
     case LeftExistence(_) => left.outputPartitioning
     case x =>
       throw new IllegalArgumentException(
@@ -89,9 +98,9 @@ trait ShuffledJoin extends JoinCodegenSupport {
 
   /**
    * Clears the `mayContainUnknownPartitionKeys` marker of every `KeyedPartitioning` in
-   * `partitionings` when marked and unmarked keyed inputs meet; within a collection the
-   * constructor makes that unrepresentable. Only `ShuffledJoin`'s `InnerLike` arm can mix
-   * inputs this way; see the call site for the argument.
+   * `partitionings` when marked and unmarked keyed inputs meet in an `InnerLike` join. The
+   * `LeftSemi` arm uses `clearUnknownPartitionKeysAbove`. See the call sites for why the marker can
+   * be cleared.
    */
   private def clearUnknownPartitionKeys(
       partitionings: Seq[Partitioning]): Seq[Partitioning] = {
@@ -118,16 +127,182 @@ trait ShuffledJoin extends JoinCodegenSupport {
       partitionings.zip(representatives).map {
         case (partitioning: Partitioning with Expression, Some(representative))
             if representative.mayContainUnknownPartitionKeys =>
-          val copied = representative.layout.copy(mayContainUnknownPartitionKeys = false)
-          val cleared = unmarkedLayout
-            .filter(l => (l.partitionKeys eq copied.partitionKeys) && l == copied)
-            .getOrElse(copied)
-          partitioning.transform {
-            case k: KeyedPartitioning => k.copy(layout = cleared)
-          }.asInstanceOf[Partitioning]
+          clearedPartitioning(partitioning, representative, unmarkedLayout)
         case (p, _) => p
       }
     }
+  }
+
+  /**
+   * `target` with its `mayContainUnknownPartitionKeys` marker cleared, when the other side of the
+   * join reports an unmarked keyed layout whose declared keys are contained in the target's and
+   * whose expressions still describe those keys. Used by the `LeftSemi` arm, which outputs only
+   * the target: the join's equality filters the target's undeclared rows only with that relation,
+   * whose other half, that equal join keys give equal partition keys, is the pairing gate's (see
+   * the call site). The target is returned untouched unless the other side is unmarked, keyed,
+   * on the target's key types and declares no key the target does not, and both sides' expressions
+   * still describe their keys. The other side's own partitioning is never rewritten.
+   */
+  private def clearUnknownPartitionKeysAbove(
+      target: Partitioning,
+      otherSide: => Partitioning): Partitioning = {
+    PartitioningCollection.representativeOf(target) match {
+      case Some(representative) if representative.mayContainUnknownPartitionKeys =>
+        val targetKeys = representative.layout.partitionKeys
+        val targetDataTypes = representative.layout.dataTypes
+        PartitioningCollection.representativeOf(otherSide)
+          .filterNot(_.mayContainUnknownPartitionKeys)
+          .filter(otherSideRep =>
+            representative.expressionsDescribeKeys && otherSideRep.expressionsDescribeKeys)
+          .map(_.layout)
+          .filter(_.dataTypes == targetDataTypes)
+          .filter(otherSideLayout =>
+            (otherSideLayout.partitionKeys eq targetKeys) ||
+              otherSideLayout.partitionKeys.forall(targetKeys.toSet.contains))
+          .map(otherSideLayout => clearedPartitioning(
+            target.asInstanceOf[Partitioning with Expression],
+            representative, Some(otherSideLayout)))
+          .getOrElse(target)
+      case _ => target
+    }
+  }
+
+  /**
+   * `partitioning` with `representative`'s marker cleared. `canonicalLayout` is reused as the
+   * cleared layout when it already agrees with the copy, so the members that agree keep their
+   * instance.
+   */
+  private def clearedPartitioning(
+      partitioning: Partitioning with Expression,
+      representative: KeyedPartitioning,
+      canonicalLayout: Option[KeyLayout]): Partitioning = {
+    val copied = representative.layout.copy(unknownKeysOrigin = None)
+    val cleared = canonicalLayout
+      .filter(l => (l.partitionKeys eq copied.partitionKeys) && l == copied)
+      .getOrElse(copied)
+    partitioning.transform {
+      case k: KeyedPartitioning => k.copy(layout = cleared)
+    }.asInstanceOf[Partitioning]
+  }
+
+  /**
+   * The output partitioning of a LEFT SEMI join: the left's, with the marker cleared when the
+   * right side witnesses that it is spurious (see the `LeftSemi` arm). `outputPartitioning` is a
+   * `def` read repeatedly during planning and re-planning, and clearing walks the partition keys,
+   * so the result is fixed once per node.
+   */
+  private lazy val leftSemiOutputPartitioning: Partitioning =
+    clearUnknownPartitionKeysAbove(left.outputPartitioning, right.outputPartitioning)
+
+  /**
+   * The output partitioning of a FULL OUTER join, rebuilt on the coalesced join keys per
+   * partition expression, or `UnknownPartitioning` where that is not sound.
+   *
+   * Neither side's partitioning describes the output: a NULL-padded row of one side was placed by
+   * the other side's key. The coalesced key does describe every row. A matched row has equal keys
+   * on both sides, and an unmatched row has its own key next to NULLs, so it sits in the partition
+   * its coalesced key hashes to. That takes three things:
+   *  - the two sides are co-partitioned hash layouts, so the i-th expressions of the two sides are
+   *    the two sides of one join key pair and hash into the same partition space;
+   *  - every key evaluates to NULL on a NULL-padded row (see `isNullOnNullPadding`);
+   *  - every key is deterministic, which holds as a join condition cannot be non-deterministic.
+   * A null-aware side may have spread its NULL-keyed rows, and each of those has a NULL in its
+   * coalesced key, so the output is null-aware whenever either side is.
+   *
+   * Every sound pair of the children's members is reported, each in the two argument orders of
+   * `coalescedKeys`, in a `PartitioningCollection`.
+   */
+  private lazy val fullOuterOutputPartitioning: Partitioning = {
+    val leftPartitioning = left.outputPartitioning
+    // Spreading is allowed here rather than read from `requiredChildDistribution`, which follows
+    // the live `spark.sql.shuffle.spreadNullJoinKeys.enabled`. A null-aware side then pairs with a
+    // strict one however the conf has changed since planning, and the output takes the null-aware
+    // shape, which is sound either way.
+    val leftDist = ClusteredDistribution(leftKeys, allowNullKeySpreading = true)
+    val rightDist = ClusteredDistribution(rightKeys, allowNullKeySpreading = true)
+    lazy val rightHashes = hashPartitionings(right.outputPartitioning, right.outputSet)
+    val coalesced = for {
+      l <- hashPartitionings(leftPartitioning, left.outputSet)
+      r <- rightHashes
+      p <- coalescedPartitionings(l, leftDist, r, rightDist)
+    } yield p
+    if (coalesced.isEmpty) {
+      UnknownPartitioning(leftPartitioning.numPartitions)
+    } else {
+      PartitioningCollection.fromPartitionings(coalesced)
+    }
+  }
+
+  /**
+   * The hash members of `partitioning` whose every expression is NULL on the rows that pad
+   * `side` (see `isNullOnNullPadding`).
+   */
+  private def hashPartitionings(
+      partitioning: Partitioning,
+      side: AttributeSet): Seq[HashPartitioningLike] =
+    PartitioningCollection.flatten(partitioning).collect {
+      case h: HashPartitioningLike if h.expressions.forall(isNullOnNullPadding(_, side)) => h
+    }
+
+  private def coalescedPartitionings(
+      leftPartitioning: HashPartitioningLike,
+      leftDist: ClusteredDistribution,
+      rightPartitioning: HashPartitioningLike,
+      rightDist: ClusteredDistribution): Seq[Partitioning] = {
+    // Compatibility pairs the i-th expressions of the two sides by join key position, and for a
+    // coalesced pair also requires the same reducer boundaries.
+    val compatible = leftPartitioning.createShuffleSpec(leftDist)
+      .isCompatibleWith(rightPartitioning.createShuffleSpec(rightDist))
+    if (!compatible) return Nil
+
+    // A compatible pair has the same number of partitions and, if coalesced, the same boundaries,
+    // so either side fits, and a null-aware side is the one to keep. An unknown kind gives none.
+    val candidatePartitioning = rightPartitioning match {
+      case _: NullAwareHashPartitioning | _: CoalescedNullAwareHashPartitioning => rightPartitioning
+      case _: HashPartitioning | _: CoalescedHashPartitioning => leftPartitioning
+      case _ => return Nil
+    }
+    val keyPairs = leftPartitioning.expressions.zip(rightPartitioning.expressions)
+    coalescedKeys(keyPairs).map { keys =>
+      candidatePartitioning.withNewChildren(keys).asInstanceOf[Partitioning]
+    }
+  }
+
+  /**
+   * The coalesced keys of `keyPairs` with every key left first, and with every key right first.
+   * For keys that pass `isNullOnNullPadding`, `Coalesce(l, r)` and `Coalesce(r, l)` agree on every
+   * output row: a matched row has equal keys, and an unmatched row has a NULL on the other side.
+   * The partitioning claim reports only these two uniform orders. A sort merge join can use
+   * the corresponding expressions as ordering alternatives at each key position without
+   * enumerating mixed orders.
+   *
+   * The attributes are nullable, as in `output`. A child's non-nullable attribute would let the
+   * optimizer simplify `coalesce(k, ...)` to `k` once the claim is recorded in a plan, such as a
+   * checkpointed `LogicalRDD`, though `k` is NULL on the rows padding its side.
+   */
+  protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
+    def nullable(e: Expression): Expression = e.transform {
+      case a: Attribute => a.withNullability(true)
+    }
+    val (leftFirst, rightFirst) = keyPairs.map { case (l, r) =>
+      val (nl, nr) = (nullable(l), nullable(r))
+      (Coalesce(Seq(nl, nr)), Coalesce(Seq(nr, nl)))
+    }.unzip
+    Seq(leftFirst, rightFirst)
+  }
+
+  /**
+   * Whether `e` is NULL whenever every attribute of `side` is NULL, as on the rows FULL OUTER
+   * pads with NULLs for that side. Conservative: an attribute of `side` is, so is a
+   * null-intolerant expression over at least one such child, and so is a `Coalesce` all of whose
+   * children are, such as the merged key of a lower FULL OUTER join. `coalesce(a.x, 0)` is not,
+   * since it is 0 on a padded row, so the coalesced key of an unmatched row of the other side
+   * would not necessarily preserve that row's partitioning or ordering.
+   */
+  protected def isNullOnNullPadding(e: Expression, side: AttributeSet): Boolean = e match {
+    case a: Attribute => side.contains(a)
+    case c: Coalesce => c.children.forall(isNullOnNullPadding(_, side))
+    case _ => e.nullIntolerant && e.children.exists(isNullOnNullPadding(_, side))
   }
 
   override def output: Seq[Attribute] = {

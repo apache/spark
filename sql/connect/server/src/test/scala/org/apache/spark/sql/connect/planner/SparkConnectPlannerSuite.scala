@@ -17,28 +17,37 @@
 
 package org.apache.spark.sql.connect.planner
 
+import java.io.ByteArrayInputStream
+
 import scala.jdk.CollectionConverters._
 
 import com.google.protobuf.{Any, ByteString, StringValue}
+import org.apache.arrow.vector.ipc.ArrowStreamReader
+import org.apache.arrow.vector.types.pojo.ArrowType
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, UnresolvedStar}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeProjection}
+import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
-import org.apache.spark.sql.catalyst.trees.TreePattern
+import org.apache.spark.sql.catalyst.streaming.{Unassigned, UserProvided}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
 import org.apache.spark.sql.execution.arrow.ArrowConverters
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -157,6 +166,71 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val res = transform(proto.Relation.newBuilder.setRead(readWithTable).build())
     assert(res !== null)
     assert(res.nodeName == "UnresolvedRelation")
+  }
+
+  test("streaming table source name") {
+    for {
+      isStreaming <- Seq(false, true)
+      sourceName <- Seq(None, Some("orders_source"))
+    } {
+      val table = proto.Read.NamedTable
+        .newBuilder()
+        .setUnparsedIdentifier("db.orders")
+        .putOptions("maxFilesPerTrigger", "1")
+      sourceName.foreach(table.setSourceName)
+      val read = proto.Read.newBuilder().setNamedTable(table).setIsStreaming(isStreaming)
+      val plan = transform(proto.Relation.newBuilder().setRead(read).build())
+      val relation = plan match {
+        case NamedStreamingRelation(child: UnresolvedRelation, UserProvided(name)) =>
+          assert(isStreaming && sourceName.contains(name))
+          child
+        case NamedStreamingRelation(child: UnresolvedRelation, Unassigned) =>
+          assert(isStreaming && sourceName.isEmpty)
+          child
+        case child: UnresolvedRelation =>
+          assert(!isStreaming)
+          child
+        case other => fail(s"Unexpected table read: $other")
+      }
+      assert(relation.multipartIdentifier == Seq("db", "orders"))
+      assert(relation.options.get("maxFilesPerTrigger") == "1")
+      assert(relation.isStreaming == isStreaming)
+    }
+  }
+
+  test("unnamed streaming table sources obey source naming enforcement") {
+    val read = proto.Read
+      .newBuilder()
+      .setNamedTable(proto.Read.NamedTable.newBuilder().setUnparsedIdentifier("db.orders"))
+      .setIsStreaming(true)
+    val plan = transform(proto.Relation.newBuilder().setRead(read).build())
+    withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> "true") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          NameStreamingSources(plan)
+        },
+        condition = "STREAMING_QUERY_EVOLUTION_ERROR.UNNAMED_STREAMING_SOURCES_WITH_ENFORCEMENT",
+        parameters = Map("sourceInfo" -> "Leaf position 0 - UnresolvedRelation"))
+    }
+  }
+
+  test("streaming table source names are validated") {
+    val table = proto.Read.NamedTable
+      .newBuilder()
+      .setUnparsedIdentifier("db.orders")
+      .setSourceName("orders-source")
+    val read = proto.Read.newBuilder().setNamedTable(table).setIsStreaming(true)
+    checkError(
+      exception = intercept[AnalysisException] {
+        transform(proto.Relation.newBuilder().setRead(read).build())
+      },
+      condition = "STREAMING_QUERY_EVOLUTION_ERROR.INVALID_SOURCE_NAME",
+      parameters = Map("sourceName" -> "orders-source"))
+
+    read.setNamedTable(table.setSourceName(""))
+    intercept[IllegalArgumentException] {
+      transform(proto.Relation.newBuilder().setRead(read).build())
+    }
   }
 
   test("Read with at syntax time travel") {
@@ -442,6 +516,169 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(res.nodeName == "Aggregate")
   }
 
+  // Builds a typed Scala UDF expression whose payload cannot be deserialized, optionally carrying
+  // a JVM origin whose head frame reports `fragment` as the API method name and whose next frame
+  // becomes the call site. `numArgs` controls how many `UnresolvedStar` arguments the UDF carries,
+  // matching the client encoding of each operation (1 for groupByKey/filter, 2 for Dataset.reduce's
+  // `udf(col("*"), col("*"))`).
+  private def malformedTypedScalaUdf(
+      includeOrigin: Boolean,
+      fragment: String,
+      numArgs: Int = 1): proto.Expression = {
+    val udf = proto.CommonInlineUserDefinedFunction
+      .newBuilder()
+      .setScalarScalaUdf(
+        proto.ScalarScalaUDF
+          .newBuilder()
+          .setPayload(ByteString.copyFromUtf8("invalid serialized function")))
+    (1 to numArgs).foreach { _ =>
+      udf.addArguments(
+        proto.Expression
+          .newBuilder()
+          .setUnresolvedStar(proto.Expression.UnresolvedStar.newBuilder()))
+    }
+    val expr = proto.Expression.newBuilder().setCommonInlineUserDefinedFunction(udf)
+    if (includeOrigin) {
+      expr.setCommon(
+        proto.ExpressionCommon
+          .newBuilder()
+          .setOrigin(
+            proto.Origin
+              .newBuilder()
+              .setJvmOrigin(
+                proto.JvmOrigin
+                  .newBuilder()
+                  .addStackTrace(
+                    proto.StackTraceElement
+                      .newBuilder()
+                      .setDeclaringClass("org.apache.spark.sql.Dataset")
+                      .setMethodName(fragment)
+                      .setFileName("Dataset.scala")
+                      .setLineNumber(1))
+                  .addStackTrace(proto.StackTraceElement
+                    .newBuilder()
+                    .setDeclaringClass("example.AggregationJob")
+                    .setMethodName("run")
+                    .setFileName("AggregationJob.scala")
+                    .setLineNumber(42)))))
+    }
+    expr.build()
+  }
+
+  private def rangeRelation: proto.Relation.Builder =
+    proto.Relation
+      .newBuilder()
+      .setRange(proto.Range.newBuilder().setStart(0).setEnd(1).setStep(1))
+
+  // name: test name; operation: the label expected in the failure message; fragment: the API
+  // method name reported by the origin's head frame; udfArgs: number of UnresolvedStar arguments
+  // in the client encoding; relation: wraps the typed UDF for the op.
+  private case class TypedUdfUnpackScenario(
+      name: String,
+      operation: String,
+      fragment: String,
+      udfArgs: Int,
+      relation: proto.Expression => proto.Relation)
+
+  private val typedUdfUnpackScenarios: Seq[TypedUdfUnpackScenario] = Seq(
+    TypedUdfUnpackScenario(
+      "groupByKey",
+      "Dataset.groupByKey",
+      "groupByKey",
+      1,
+      udf =>
+        proto.Relation
+          .newBuilder()
+          .setAggregate(
+            proto.Aggregate
+              .newBuilder()
+              .setInput(rangeRelation)
+              .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_GROUPBY)
+              .addGroupingExpressions(udf))
+          .build()),
+    TypedUdfUnpackScenario(
+      "filter",
+      "Dataset.filter",
+      "filter",
+      1,
+      udf =>
+        proto.Relation
+          .newBuilder()
+          .setFilter(
+            proto.Filter
+              .newBuilder()
+              .setInput(rangeRelation)
+              .setCondition(udf))
+          .build()),
+    // Mirrors Dataset.reduce: a GROUP_TYPE_GROUPBY aggregate whose only aggregate expression is the
+    // deprecated unresolved `reduce` function wrapping a two-argument scalar Scala UDF.
+    TypedUdfUnpackScenario(
+      "reduce",
+      "Dataset.reduce",
+      "reduce",
+      2,
+      udf =>
+        proto.Relation
+          .newBuilder()
+          .setAggregate(
+            proto.Aggregate
+              .newBuilder()
+              .setInput(rangeRelation)
+              .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_GROUPBY)
+              .addAggregateExpressions(
+                proto.Expression
+                  .newBuilder()
+                  .setUnresolvedFunction(proto.Expression.UnresolvedFunction
+                    .newBuilder()
+                    .setFunctionName("reduce")
+                    .addArguments(udf))))
+          .build()))
+
+  for {
+    scenario <- typedUdfUnpackScenarios
+    includeOrigin <- Seq(false, true)
+  } {
+    test(
+      s"${scenario.name} unpacking failure includes operation context " +
+        s"(origin=$includeOrigin)") {
+      val udf = malformedTypedScalaUdf(includeOrigin, scenario.fragment, scenario.udfArgs)
+      val originalOrigin = CurrentOrigin.get
+      val error = intercept[SparkException] {
+        transform(scenario.relation(udf))
+      }
+      assert(error.getCondition == "INTERNAL_ERROR")
+      assert(
+        error.getMessageParameters.get("message") ==
+          s"Failed to unpack scala udf for ${scenario.operation}.")
+      assert(error.getCause.isInstanceOf[java.io.StreamCorruptedException])
+      if (includeOrigin) {
+        assert(error.getQueryContext.length == 1)
+        assert(error.getQueryContext.head.fragment() == scenario.fragment)
+        assert(
+          error.getQueryContext.head.callSite() ==
+            "example.AggregationJob.run(AggregationJob.scala:42)")
+        assert(error.getMessage.contains("AggregationJob.scala:42"))
+      } else {
+        assert(error.getQueryContext.isEmpty)
+      }
+      assert(CurrentOrigin.get == originalOrigin)
+    }
+  }
+
+  test("Scala UDF unpacking without operation context preserves the existing message") {
+    val planner = new SparkConnectPlanner(SparkConnectTestUtils.createDummySessionHolder(spark))
+    val error = intercept[SparkException] {
+      planner.unpackScalaUDF[AnyRef](
+        proto.ScalarScalaUDF
+          .newBuilder()
+          .setPayload(ByteString.copyFromUtf8("invalid serialized function"))
+          .build())
+    }
+    assert(error.getMessageParameters.get("message") == "Failed to unpack scala udf.")
+    assert(error.getCause.isInstanceOf[java.io.StreamCorruptedException])
+    assert(error.getQueryContext.isEmpty)
+  }
+
   test("Test invalid deduplicate") {
     val deduplicate = proto.Deduplicate
       .newBuilder()
@@ -542,6 +779,120 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
       assert(i == array(i).getInt(0))
       assert(s"str-$i" == array(i).getString(1))
       assert(i == array(i).getStruct(2).getInt(0))
+    }
+  }
+
+  private val fileRows = Seq(
+    new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc"),
+    new FileRef("/data/b.txt", null, null, null, null),
+    null)
+
+  private def fileInternalRows(schema: StructType): Seq[InternalRow] = {
+    val toInternal = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
+    fileRows.map(f => UnsafeProjection.create(schema)(toInternal(f)).copy())
+  }
+
+  test("transform LocalRelation with FILE values") {
+    Seq(FileType(), FileType.external).foreach { ft =>
+      val schema = StructType(Seq(StructField("f", ft)))
+      val localRelation = createLocalRelationProto(schema, fileInternalRows(schema))
+      val df = Dataset.ofRows(spark, transform(localRelation))
+      assert(df.schema === schema)
+      assert(df.collect().map(_.getFile(0)).toSeq === fileRows)
+
+      // The requested schema may carry the same mode.
+      val withSchema = createLocalRelationProto(
+        DataTypeUtils.toAttributes(schema),
+        fileInternalRows(schema),
+        schema = Some(schema))
+      val df2 = Dataset.ofRows(spark, transform(withSchema))
+      assert(df2.schema === schema)
+      assert(df2.collect().map(_.getFile(0)).toSeq === fileRows)
+    }
+  }
+
+  test("the FILE mode of a LocalRelation comes from the Arrow data") {
+    // The Arrow layout carries the mode, so the schema read from it matches the schema the
+    // client requests. Without the mode in the Arrow data, a FILE of unknown mode would have to be
+    // converted to a FILE EXTERNAL, which analysis rejects.
+    val unknown = StructType(Seq(StructField("f", FileType())))
+    val external = StructType(Seq(StructField("f", FileType.external)))
+    val relation = createLocalRelationProto(
+      DataTypeUtils.toAttributes(unknown),
+      fileInternalRows(unknown),
+      schema = Some(external))
+    val e = intercept[AnalysisException](Dataset.ofRows(spark, transform(relation)))
+    assert(e.getCondition === "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
+  }
+
+  test("a LocalRelation with FILE values needs the FILE type flag") {
+    // A FILE at the top level and nested in a struct field, an array element and a map value.
+    val file = FileType.external
+    val schemas = Seq(
+      StructType(Seq(StructField("f", file))),
+      StructType(Seq(StructField("s", StructType(Seq(StructField("f", file)))))),
+      StructType(Seq(StructField("a", ArrayType(file)))),
+      StructType(Seq(StructField("m", MapType(StringType, file)))))
+    def nestedRows(schema: StructType): Seq[InternalRow] = {
+      val toInternal = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
+      val f = toInternal(fileRows.head).copy().getStruct(0, FileType.FIELDS.length)
+      val value: scala.Any = schema.head.dataType match {
+        case _: FileType => f
+        case _: StructType => new GenericInternalRow(Array[scala.Any](f))
+        case _: ArrayType => new GenericArrayData(Array[scala.Any](f, null))
+        case _: MapType =>
+          new ArrayBasedMapData(
+            new GenericArrayData(Array[scala.Any](UTF8String.fromString("k"))),
+            new GenericArrayData(Array[scala.Any](f)))
+      }
+      Seq(UnsafeProjection.create(schema)(new GenericInternalRow(Array[scala.Any](value))).copy())
+    }
+    schemas.foreach { schema =>
+      val relations = Seq(
+        createLocalRelationProto(schema, nestedRows(schema)),
+        createLocalRelationProto(
+          DataTypeUtils.toAttributes(schema),
+          nestedRows(schema),
+          schema = Some(schema)),
+        proto.Relation
+          .newBuilder()
+          .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
+          .build())
+      relations.foreach { relation =>
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+          checkError(
+            exception = intercept[AnalysisException](transform(relation)),
+            condition = "UNSUPPORTED_FILE_TYPE")
+        }
+        assert(Dataset.ofRows(spark, transform(relation)).schema === schema)
+      }
+    }
+  }
+
+  test("the Arrow batches of FILE values carry the FILE tags") {
+    val schema = StructType(Seq(StructField("f", FileType.external)))
+    val bytes = ArrowConverters
+      .toBatchWithSchemaIterator(
+        fileInternalRows(schema).iterator,
+        schema,
+        Long.MaxValue,
+        Long.MaxValue,
+        "UTC",
+        true,
+        false)
+      .next()
+    val reader = new ArrowStreamReader(new ByteArrayInputStream(bytes), ArrowUtils.rootAllocator)
+    try {
+      val field = reader.getVectorSchemaRoot.getSchema.findField("f")
+      assert(field.getType === ArrowType.Struct.INSTANCE)
+      assert(
+        field.getChildren.asScala.map(_.getName) ===
+          Seq("uri", "offset", "size", "content_type", "checksum", "inline"))
+      assert(
+        field.getChildren.get(0).getMetadata.asScala ===
+          Map("file" -> "true", "file_mode" -> "external"))
+    } finally {
+      reader.close()
     }
   }
 
@@ -1171,5 +1522,38 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(
       intercepted.getMessage.contains("No handler found for extension type: " +
         "type.googleapis.com/google.protobuf.StringValue"))
+  }
+
+  test("SPARK-62683: a Python data source keeps the lookup support that the client sends") {
+    def register(name: String, setFields: proto.PythonDataSource.Builder => Unit): Unit = {
+      val dataSource = proto.PythonDataSource
+        .newBuilder()
+        .setCommand(ByteString.EMPTY)
+        .setPythonVer("3")
+      setFields(dataSource)
+      transform(
+        proto.Command
+          .newBuilder()
+          .setRegisterDataSource(
+            proto.CommonInlineUserDefinedDataSource
+              .newBuilder()
+              .setName(name)
+              .setPythonDataSource(dataSource))
+          .build())
+    }
+    val manager = spark.sessionState.dataSourceManager
+
+    // A client that predates the lookup fields sets neither.
+    register("no_lookup_fields", _ => ())
+    val withoutFields = manager.lookupDataSource("no_lookup_fields")
+    assert(!withoutFields.implementsLookupReader && !withoutFields.implementsReader)
+
+    register("lookup_only", _.setImplementsLookupReader(true))
+    val lookupOnly = manager.lookupDataSource("lookup_only")
+    assert(lookupOnly.implementsLookupReader && !lookupOnly.implementsReader)
+
+    register("hint_mode", _.setImplementsLookupReader(true).setImplementsReader(true))
+    val hintMode = manager.lookupDataSource("hint_mode")
+    assert(hintMode.implementsLookupReader && hintMode.implementsReader)
   }
 }

@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions.ml;
 
+import java.util.HashSet;
+
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.catalyst.expressions.UnsafeArrayData;
@@ -27,6 +29,74 @@ public class MLExpressionUtils {
   private static final byte DENSE_VECTOR_TYPE = 1;
 
   private MLExpressionUtils() {}
+
+  public static ArrayData vectorToArray(InternalRow vector, boolean asFloat) {
+    boolean dense = vector.getByte(0) == DENSE_VECTOR_TYPE;
+    if (vector.isNullAt(3) || (!dense && (vector.isNullAt(1) || vector.isNullAt(2)))) {
+      return null;
+    }
+    ArrayData values = vector.getArray(3);
+    if (dense && !asFloat) {
+      return values;
+    }
+    ArrayData indices = null;
+    if (!dense) {
+      validateSparseVector(vector);
+      indices = vector.getArray(2);
+    }
+    int size = dense ? values.numElements() : vector.getInt(1);
+    if (asFloat) {
+      float[] result = new float[size];
+      for (int i = 0; i < values.numElements(); i++) {
+        result[dense ? i : indices.getInt(i)] = (float) values.getDouble(i);
+      }
+      return UnsafeArrayData.fromPrimitiveArray(result);
+    } else {
+      double[] result = new double[size];
+      for (int i = 0; i < values.numElements(); i++) {
+        result[indices.getInt(i)] = values.getDouble(i);
+      }
+      return UnsafeArrayData.fromPrimitiveArray(result);
+    }
+  }
+
+  public static void validateSparseVector(InternalRow vector) {
+    byte vectorType = vector.getByte(0);
+    if (vectorType != SPARSE_VECTOR_TYPE) {
+      throw new IllegalArgumentException("Unknown sparse vector type " + vectorType + ".");
+    }
+    int size = vector.getInt(1);
+    if (size < 0) {
+      throw new IllegalArgumentException("Sparse vector size must be nonnegative: " + size);
+    }
+    ArrayData indices = vector.getArray(2);
+    ArrayData values = vector.getArray(3);
+    if (indices.numElements() != values.numElements()) {
+      throw new IllegalArgumentException(
+        "Sparse vector indices and values must have equal lengths.");
+    }
+    boolean increasing = true;
+    int previous = -1;
+    for (int i = 0; i < indices.numElements(); i++) {
+      int index = indices.getInt(i);
+      if (index < 0 || index >= size) {
+        throw new IllegalArgumentException(
+          "Sparse vector index " + index + " is out of bounds for size " + size + ".");
+      }
+      increasing &= index > previous;
+      previous = index;
+    }
+    // Avoid allocating a set for the usual, strictly increasing representation.
+    if (!increasing) {
+      HashSet<Integer> seen = new HashSet<>();
+      for (int i = 0; i < indices.numElements(); i++) {
+        int index = indices.getInt(i);
+        if (!seen.add(index)) {
+          throw new IllegalArgumentException("Sparse vector has a repeated index: " + index);
+        }
+      }
+    }
+  }
 
   public static double dotProduct(InternalRow left, InternalRow right) {
     byte leftType = left.getByte(0);
@@ -52,6 +122,31 @@ public class MLExpressionUtils {
     }
   }
 
+  public static double dotProduct(
+      InternalRow left,
+      int rightSize,
+      int[] rightIndices,
+      double[] rightValues) {
+    byte leftType = left.getByte(0);
+    ArrayData leftValues = left.getArray(3);
+    int leftSize = vectorSize(left, leftType, leftValues);
+    if (leftSize != rightSize) {
+      throw new IllegalArgumentException(
+        "requirement failed: VectorDotProduct was given vectors with non-matching sizes:" +
+          " left.size = " + leftSize + ", right.size = " + rightSize);
+    }
+
+    if (leftType == DENSE_VECTOR_TYPE && rightIndices == null) {
+      return dotDenseDense(leftValues, rightValues);
+    } else if (leftType == SPARSE_VECTOR_TYPE && rightIndices == null) {
+      return dotSparseDense(left.getArray(2), leftValues, rightValues);
+    } else if (leftType == DENSE_VECTOR_TYPE) {
+      return dotSparseDense(rightIndices, rightValues, leftValues);
+    } else {
+      return dotSparseSparse(left.getArray(2), leftValues, rightIndices, rightValues);
+    }
+  }
+
   private static int vectorSize(InternalRow vector, byte vectorType, ArrayData values) {
     if (vectorType == SPARSE_VECTOR_TYPE) {
       return vector.getInt(1);
@@ -70,6 +165,14 @@ public class MLExpressionUtils {
     return sum;
   }
 
+  private static double dotDenseDense(ArrayData left, double[] right) {
+    double sum = 0.0;
+    for (int index = 0; index < right.length; index++) {
+      sum += left.getDouble(index) * right[index];
+    }
+    return sum;
+  }
+
   private static double dotSparseDense(
       ArrayData sparseIndices,
       ArrayData sparseValues,
@@ -78,6 +181,28 @@ public class MLExpressionUtils {
     for (int index = 0; index < sparseIndices.numElements(); index++) {
       sum += sparseValues.getDouble(index) *
         denseValues.getDouble(sparseIndices.getInt(index));
+    }
+    return sum;
+  }
+
+  private static double dotSparseDense(
+      ArrayData sparseIndices,
+      ArrayData sparseValues,
+      double[] denseValues) {
+    double sum = 0.0;
+    for (int index = 0; index < sparseIndices.numElements(); index++) {
+      sum += sparseValues.getDouble(index) * denseValues[sparseIndices.getInt(index)];
+    }
+    return sum;
+  }
+
+  private static double dotSparseDense(
+      int[] sparseIndices,
+      double[] sparseValues,
+      ArrayData denseValues) {
+    double sum = 0.0;
+    for (int index = 0; index < sparseIndices.length; index++) {
+      sum += sparseValues[index] * denseValues.getDouble(sparseIndices[index]);
     }
     return sum;
   }
@@ -99,6 +224,29 @@ public class MLExpressionUtils {
       }
       if (rightIndex < rightNumActives && rightIndices.getInt(rightIndex) == index) {
         sum += leftValues.getDouble(leftIndex) * rightValues.getDouble(rightIndex);
+        rightIndex++;
+      }
+      leftIndex++;
+    }
+    return sum;
+  }
+
+  private static double dotSparseSparse(
+      ArrayData leftIndices,
+      ArrayData leftValues,
+      int[] rightIndices,
+      double[] rightValues) {
+    double sum = 0.0;
+    int leftIndex = 0;
+    int rightIndex = 0;
+    int leftNumActives = leftIndices.numElements();
+    while (leftIndex < leftNumActives && rightIndex < rightIndices.length) {
+      int index = leftIndices.getInt(leftIndex);
+      while (rightIndex < rightIndices.length && rightIndices[rightIndex] < index) {
+        rightIndex++;
+      }
+      if (rightIndex < rightIndices.length && rightIndices[rightIndex] == index) {
+        sum += leftValues.getDouble(leftIndex) * rightValues[rightIndex];
         rightIndex++;
       }
       leftIndex++;

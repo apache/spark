@@ -44,12 +44,24 @@ object SchemaPruning extends SQLConfHelper {
     val mergedSchema = requestedRootFields
       .map { root: RootField => StructType(Array(root.field)) }
       .reduceLeft(_ merge _)
-    val mergedDataSchema =
-      StructType(schema.map(d => mergedSchema.find(m => resolver(m.name, d.name)).getOrElse(d)))
+    // Match by the exact name first. Fall back to the resolver only for a requested field that
+    // no field of the schema has the exact name of, as the schema may have fields whose names
+    // differ only by case.
+    val mergedByName = firstByName(mergedSchema)
+    val schemaNames = schema.fieldNames.toSet
+    val mergedDataSchema = StructType(schema.map { d =>
+      mergedByName.get(d.name).orElse {
+        mergedSchema.find(m => resolver(m.name, d.name) && !schemaNames.contains(m.name))
+      }.getOrElse(d)
+    })
     // Sort the fields of mergedDataSchema according to their order in dataSchema,
     // recursively. This makes mergedDataSchema a pruned schema of dataSchema
     sortLeftFieldsByRight(mergedDataSchema, schema).asInstanceOf[StructType]
   }
+
+  // Maps each exact field name to the first field with that name.
+  private def firstByName(struct: StructType): Map[String, StructField] =
+    struct.fields.reverseIterator.map(f => f.name -> f).toMap
 
   /**
    * Sorts the fields and descendant fields of structs in left according to their order in
@@ -76,10 +88,17 @@ object SchemaPruning extends SQLConfHelper {
 
         val leftStructHashMap =
           HashMap(leftStruct.map(f => formatFieldName(f.name)).zip(leftStruct): _*)
+        val leftStructByName = firstByName(leftStruct)
+        val rightFieldNames = rightStruct.fieldNames.toSet
         val sortedLeftFields = rightStruct.fieldNames.flatMap { fieldName =>
-          val formattedFieldName = formatFieldName(fieldName)
-          if (leftStructHashMap.contains(formattedFieldName)) {
-            val resolvedLeftStruct = leftStructHashMap(formattedFieldName)
+          // Prefer the exact name. A field of left whose name is the exact name of another field
+          // of right is not a match for this one.
+          val leftFieldOpt = leftStructByName.get(fieldName).orElse {
+            leftStructHashMap.get(formatFieldName(fieldName))
+              .filterNot(f => rightFieldNames.contains(f.name))
+          }
+          if (leftFieldOpt.isDefined) {
+            val resolvedLeftStruct = leftFieldOpt.get
             val leftFieldType = resolvedLeftStruct.dataType
             val rightFieldType = rightStruct(fieldName).dataType
             val sortedLeftFieldType = sortLeftFieldsByRight(leftFieldType, rightFieldType)
@@ -90,6 +109,8 @@ object SchemaPruning extends SQLConfHelper {
           }
         }
         StructType(sortedLeftFields)
+      // A FILE is not pruned: keep the FileType of the relation, with its mode.
+      case (_, rightFileType: FileType) => rightFileType
       case _ => left
     }
 
@@ -146,6 +167,9 @@ object SchemaPruning extends SQLConfHelper {
         getArrayHigherOrderFunctionRootFields(expr, argument, lambda)
       case ArrayForAll(argument, lambda: LambdaFunction) =>
         getArrayHigherOrderFunctionRootFields(expr, argument, lambda)
+      case ArrayAggregate(argument, zero, merge: LambdaFunction, finish) =>
+        getArrayHigherOrderFunctionRootFields(
+          expr, argument, merge, elementVariableIndex = 1, otherInputs = Seq(zero, finish))
       case att: Attribute =>
         RootField(StructField(att.name, att.dataType, att.nullable, att.metadata),
           derivedFromAtt = true) :: Nil
@@ -175,16 +199,19 @@ object SchemaPruning extends SQLConfHelper {
   private def getArrayHigherOrderFunctionRootFields(
       expr: Expression,
       argument: Expression,
-      lambda: LambdaFunction): Seq[RootField] = {
+      lambda: LambdaFunction,
+      elementVariableIndex: Int = 0,
+      otherInputs: Seq[Expression] = Seq.empty): Seq[RootField] = {
     // Field accesses through the lambda variable are not directly rooted at the input
     // attribute. Convert them into a projected type for the array argument so that
     // physical nested column pruning can see them.
-    val nestedRootFields = lambda.arguments.headOption.collect {
+    val nestedRootFields = lambda.arguments.lift(elementVariableIndex).collect {
       case elementVar: NamedLambdaVariable =>
         getArrayHigherOrderFunctionRootField(argument, lambda.function, elementVar)
     }.flatten.toSeq.map(field => RootField(field, derivedFromAtt = false))
     if (nestedRootFields.nonEmpty) {
       nestedRootFields ++ getRootFields(lambda.function) ++
+        otherInputs.flatMap(getRootFields) ++
         getArrayReturningHigherOrderFunctionRootFields(argument)
     } else {
       expr.children.flatMap(getRootFields)
@@ -316,6 +343,11 @@ object SchemaPruning extends SQLConfHelper {
             case schema: StructType if schema.length == 1 =>
               schema.head -> variable
           }
+        // A FILE is not pruned to the fields that are read: request the whole FileType, with
+        // its mode, as `SelectedField` does.
+        case getStructField: GetStructField
+            if getStructField.child.dataType.isInstanceOf[FileType] =>
+          selectField(getStructField.child, Some(getStructField.child.dataType))
         case getStructField: GetStructField =>
           val field = getStructField.childSchema(getStructField.ordinal)
           val newField = field.copy(dataType = dataTypeOpt.getOrElse(field.dataType))

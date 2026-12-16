@@ -22,19 +22,21 @@ import java.util.{HashMap, Map => JMap, OptionalLong}
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics}
-import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.plans.logical.{Histogram, HistogramBin}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Histogram, HistogramBin, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
-import org.apache.spark.sql.catalyst.trees.TreePattern
+import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
-import org.apache.spark.sql.connector.catalog.{Column, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
 import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{CharType, DataType, IntegerType, Metadata, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
@@ -171,6 +173,204 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       override def estimateSizeInBytes(): OptionalLong = sizeEstimate
     }
 
+  private def scanWithCorrelatedColumns(
+      rowCount: Option[BigInt] = Some(BigInt(1000)),
+      reportColumnStats: Boolean = true,
+      reflectsPushedFilters: Boolean = false,
+      estimateInferredFilters: Boolean = true): DataSourceV2ScanRelation = {
+    val output = Seq("i", "j").map(AttributeReference(_, IntegerType)())
+    val schema = output.toStructType
+    val colStats = if (reportColumnStats) {
+      Map(
+        "i" -> CatalogColumnStat(distinctCount = Some(1000), min = Some("0"),
+          max = Some("999"), nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)),
+        "j" -> CatalogColumnStat(distinctCount = Some(1000), min = Some("-999"),
+          max = Some("0"), nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))
+    } else {
+      Map.empty[String, CatalogColumnStat]
+    }
+    val scan = new Scan with SupportsReportStatistics {
+      override def readSchema(): StructType = schema
+
+      override def estimateStatistics(): V2Statistics = {
+        DataSourceV2Relation.v1StatsToV2Stats(
+          CatalogStatistics(sizeInBytes = 16000, rowCount = rowCount, colStats = colStats), schema)
+      }
+
+      override def reflectsFullyPushedDownFilters(): Boolean = reflectsPushedFilters
+
+      override def useInferredFilterEstimation(): Boolean = estimateInferredFilters
+    }
+    scanRel(output, scan)
+  }
+
+  test("inferred filters use the smaller estimate for fully pushed originals") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithCorrelatedColumns()
+      val Seq(i, j) = base.output
+      val inferred = LessThan(j, Literal(-899))
+      Seq(899 -> 101, 949 -> 51).foreach { case (threshold, expectedRows) =>
+        val original = GreaterThan(i, Literal(threshold))
+        val scan = base.copy(pushedFilters = Seq(original), inferredFilters = Seq(inferred))
+        val expected = Filter(original, base).stats
+
+        assert(scan.stats.rowCount.contains(BigInt(expectedRows)))
+        assert(scan.stats == expected,
+          "the selected estimate must retain its matching size and column statistics")
+      }
+    }
+  }
+
+  test("SPARK-60810: pushed and inferred filters on a read-side padded CHAR column") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val c = DataTypeUtils.toAttribute(CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+        StructType(Seq(StructField("c", CharType(5))))).head)
+      val schema = StructType(Seq(StructField("c", StringType)))
+      val scan = new Scan with SupportsReportStatistics {
+        override def readSchema(): StructType = schema
+        override def estimateStatistics(): V2Statistics = DataSourceV2Relation.v1StatsToV2Stats(
+          CatalogStatistics(sizeInBytes = 16000, rowCount = Some(BigInt(1000)), colStats = Map(
+            "c" -> CatalogColumnStat(distinctCount = Some(10), nullCount = Some(200),
+              avgLen = Some(5), maxLen = Some(5)))),
+          schema)
+        override def reflectsFullyPushedDownFilters(): Boolean = false
+        override def useInferredFilterEstimation(): Boolean = true
+      }
+      // Filters pushed into a scan compare the padding expression, like a Filter pushed below
+      // the padding Project. Of 1000 rows the equality keeps 100 and IS NOT NULL keeps 800, and
+      // the smaller estimate of the two groups wins; STARTSWITH cannot be estimated.
+      val padded = CharVarcharUtils.addPaddingForScan(c)
+      Seq(
+        EqualTo(padded, Literal("3    ")) -> 100,
+        StartsWith(padded, Literal("3")) -> 800).foreach { case (pushed, expectedRows) =>
+        val withFilters = scanRel(Seq(c), scan).copy(
+          pushedFilters = Seq(pushed), inferredFilters = Seq(IsNotNull(padded)))
+        assert(withFilters.stats.rowCount.contains(BigInt(expectedRows)), pushed)
+      }
+    }
+  }
+
+  test("inferred filters improve estimates for opaque original predicates") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithCorrelatedColumns()
+      val j = base.output(1)
+      val original = GreaterThan(UnaryMinus(j), Literal(899))
+      val inferred = LessThan(j, Literal(-899))
+      val expected = Filter(inferred, base).stats
+      assert(Filter(original, base).stats.rowCount.contains(BigInt(1000)))
+      assert(expected.rowCount.contains(BigInt(101)))
+
+      val pushed = base.copy(pushedFilters = Seq(original), inferredFilters = Seq(inferred))
+      val residual = Filter(original, base.copy(inferredFilters = Seq(inferred)))
+      assert(pushed.stats == expected)
+      assert(residual.stats == expected)
+    }
+  }
+
+  test("inferred filters require scan opt-in for separate estimation") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithCorrelatedColumns(estimateInferredFilters = false)
+      val j = base.output(1)
+      val original = GreaterThan(UnaryMinus(j), Literal(899))
+      val scan = base.copy(
+        pushedFilters = Seq(original),
+        inferredFilters = Seq(LessThan(j, Literal(-899))))
+
+      assert(scan.stats == base.stats)
+      assert(Filter(original, scan).stats == Filter(original, base).stats)
+    }
+  }
+
+  test("inferred filters are not estimated again by residual filters") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithCorrelatedColumns()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(i, Literal(899))
+      val scan = base.copy(inferredFilters = Seq(LessThan(j, Literal(-899))))
+      val expected = Filter(original, base).stats
+      // Populate the scan's stats cache before estimating its parent.
+      assert(scan.stats.rowCount.contains(BigInt(101)))
+      assert(Filter(original, scan).stats == expected)
+
+      val inner = Filter(GreaterThan(i, Literal(799)), scan)
+      assert(Filter(original, inner).stats.rowCount.contains(BigInt(101)))
+
+      val pushed = GreaterThan(i, Literal(949))
+      val mixed = Filter(original, scan.copy(pushedFilters = Seq(pushed)))
+      assert(mixed.stats.rowCount.contains(BigInt(51)),
+        "the original group must include fully pushed predicates as well as residuals")
+    }
+  }
+
+  test("inferred filter estimates include residuals through aliased projections") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithCorrelatedColumns()
+      val Seq(i, j) = base.output
+      val scan = base.copy(inferredFilters = Seq(LessThan(j, Literal(-899))))
+      val alias = Alias(i, "renamed")()
+      val projects = Seq(alias, j)
+      val plan = Filter(GreaterThan(alias.toAttribute, Literal(899)), Project(projects, scan))
+      val expected = Project(projects, Filter(GreaterThan(i, Literal(899)), base)).stats
+
+      assert(plan.stats.rowCount.contains(BigInt(101)))
+      assert(plan.stats == expected)
+      assert(plan.stats.attributeStats.contains(alias.toAttribute))
+      assert(!plan.stats.attributeStats.contains(i))
+    }
+  }
+
+  test("inferred filter estimates handle missing statistics and empty scans") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val noRows = scanWithCorrelatedColumns(rowCount = None)
+      val noRowsInferred = noRows.copy(
+        inferredFilters = Seq(LessThan(noRows.output(1), Literal(-899))))
+      assert(noRowsInferred.stats == noRows.stats)
+      val residual = GreaterThan(noRows.output.head, Literal(899))
+      assert(Filter(residual, noRowsInferred).stats == Filter(residual, noRows).stats)
+
+      val noColumns = scanWithCorrelatedColumns(reportColumnStats = false)
+      val noColumnsInferred = noColumns.copy(
+        inferredFilters = Seq(LessThan(noColumns.output(1), Literal(-899))))
+      assert(noColumnsInferred.stats == noColumns.stats)
+
+      val empty = scanWithCorrelatedColumns(rowCount = Some(BigInt(0)))
+      val emptyInferred = empty.copy(
+        inferredFilters = Seq(LessThan(empty.output(1), Literal(-899))))
+      assert(emptyInferred.stats.rowCount.contains(BigInt(0)))
+      assert(emptyInferred.stats.sizeInBytes == 1)
+      assert(emptyInferred.stats.attributeStats.isEmpty)
+    }
+  }
+
+  test("inferred filters preserve source-owned statistics and require CBO") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val exact = scanWithCorrelatedColumns(
+        rowCount = Some(BigInt(100)), reflectsPushedFilters = true)
+      val scan = exact.copy(
+        pushedFilters = Seq(GreaterThan(exact.output.head, Literal(899))),
+        inferredFilters = Seq(LessThan(exact.output(1), Literal(-899))))
+      assert(scan.stats == exact.stats)
+    }
+
+    Seq("true", "false").foreach { planStats =>
+      withSQLConf(SQLConf.CBO_ENABLED.key -> "false", SQLConf.PLAN_STATS_ENABLED.key -> planStats) {
+        val base = scanWithCorrelatedColumns()
+        val scan = base.copy(
+          pushedFilters = Seq(GreaterThan(base.output.head, Literal(899))),
+          inferredFilters = Seq(LessThan(base.output(1), Literal(-899))))
+        assert(scan.stats == base.stats)
+      }
+    }
+  }
+
+  test("SPARK-61870: a scan with only row-wise pushdowns reads the same rows again") {
+    val scan = scanRel(Seq(AttributeReference("id", IntegerType)()),
+      newStatsScan(v2Statistics(rows = OptionalLong.of(1L))))
+    assert(!scan.isRepeatableRead)
+    assert(scan.copy(onlyRowWisePushdowns = true).isRepeatableRead)
+    assert(scan.copy(repeatableRead = true).isRepeatableRead)
+  }
+
   test("DataSourceV2ScanRelation.computeStats uses non-empty scan stats with CBO") {
     val idAttr = AttributeReference("id", IntegerType)()
     val output = Seq(idAttr)
@@ -187,6 +387,32 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       assert(stats.attributeStats(idAttr).avgLen.contains(4L))
       assert(stats.sizeInBytes ===
         EstimationUtils.getOutputSize(output, BigInt(42), stats.attributeStats))
+    }
+  }
+
+  test("a scan that pads a CHAR column reports the padded length, whatever its read schema says") {
+    // The relation declares CHAR(10). The scan's attribute lacks the declared type, as it does when
+    // the scan's read schema reports STRING, but has the relation attribute's exprId.
+    val declared = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+      StructType(Seq(StructField("c", CharType(10))))).head
+    val relationAttr = AttributeReference("c", StringType, metadata = declared.metadata)()
+    val scanAttr = relationAttr.withMetadata(Metadata.empty)
+    val scan = newStatsScan(
+      v2Statistics(
+        rows = OptionalLong.of(2L),
+        colStats = v2ColumnStatsMap("c" -> v2ColumnStat(distinct = Some(2L), avg = Some(3L)))),
+      schema = StructType(Seq(StructField("c", StringType))))
+    def relation(mode: Option[CharVarcharReadMode]): DataSourceV2Relation =
+      DataSourceV2Relation(new FakeTableWithSchema(), Seq(relationAttr), None, None,
+        CaseInsensitiveStringMap.empty()).copy(charVarcharReadMode = mode)
+
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val padded = DataSourceV2ScanRelation(
+        relation(Some(CharVarcharReadMode.Padding)), scan, Seq(scanAttr)).computeStats()
+      val unpadded = DataSourceV2ScanRelation(
+        relation(None), scan, Seq(scanAttr)).computeStats()
+      assert(padded.attributeStats(scanAttr).avgLen.contains(10L))
+      assert(unpadded.attributeStats(scanAttr).avgLen.contains(3L))
     }
   }
 
@@ -561,6 +787,100 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     // ... but the column ID is preserved.
     assert(field.id.contains("1"))
     assert(field.metadata.contains(FIELD_ID_METADATA_KEY))
+  }
+
+  test("V2 relations capture the read policy at construction and retain it across copies") {
+    val schema = new StructType().add("c", CharType(2))
+    val table = new FakeTableWithSchema(schema)
+    val output = DataTypeUtils.toAttributes(
+      CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
+    val options = CaseInsensitiveStringMap.empty()
+    val inScan = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+    withSQLConf(inScan -> "true") {
+      val expected = CharVarcharReadPolicy.fromConf(SQLConf.get)
+      implicit val ambient: CharVarcharReadPolicy = expected.copy(inScan = false)
+      val raw = DataSourceV2Relation(table, output, None, None, options)
+      assert(raw.readPolicy == expected)
+
+      withSQLConf(inScan -> "false") {
+        val mode = Some(CharVarcharReadMode.Padding)
+        val read = raw.copy(charVarcharReadMode = mode)
+        val differentPolicy = DataSourceV2Relation(table, output, None, None, options, None,
+          mode)(ambient)
+        assert(read == differentPolicy)
+        assert(read.hashCode == differentPolicy.hashCode)
+        assert(read != raw)
+        Seq(read, read.newInstance(), read.clone(), read.canonicalized).foreach { plan =>
+          assert(plan.asInstanceOf[DataSourceV2Relation].readPolicy == expected)
+        }
+      }
+    }
+  }
+
+  test("canonical V2 reads distinguish only the declarations they normalize") {
+    val table = new FakeTableWithSchema()
+    def padded(a: DataType, b: DataType): DataSourceV2Relation = {
+      val schema = StructType(Seq(StructField("a", a), StructField("b", b)))
+      val output = DataTypeUtils.toAttributes(
+        CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
+      DataSourceV2Relation(table, output, None, None, CaseInsensitiveStringMap.empty())
+        .copy(charVarcharReadMode = Some(CharVarcharReadMode.Padding))
+    }
+
+    val read = padded(CharType(2), VarcharType(4))
+    val swapped = padded(VarcharType(4), CharType(2))
+    assert(!read.sameResult(swapped))
+    assert(!read.sameResult(padded(CharType(3), VarcharType(4))))
+    assert(read.sameResult(padded(CharType(2), VarcharType(5))))
+    assert(read.sameResult(read.newInstance()))
+    val a = read.output.head
+    val metadata = new MetadataBuilder().withMetadata(a.metadata)
+      .putString("comment", "code").build()
+    assert(read.sameResult(read.copy(output = Seq(a.withMetadata(metadata), read.output(1)))))
+    val raw = read.copy(charVarcharReadMode = None)
+    assert(raw.sameResult(swapped.copy(charVarcharReadMode = None)))
+
+    def nested(varcharWidth: Int): DataSourceV2Relation = {
+      val struct = new StructType().add("c", CharType(2)).add("v", VarcharType(varcharWidth))
+      padded(struct, StringType)
+    }
+    assert(nested(4).sameResult(nested(5)))
+    val check = Some(CharVarcharReadMode.Check)
+    assert(!nested(4).copy(charVarcharReadMode = check)
+      .sameResult(nested(5).copy(charVarcharReadMode = check)))
+
+    val scan = newStatsScan(v2Statistics())
+    def scanOf(r: DataSourceV2Relation, ordinal: Int): DataSourceV2ScanRelation =
+      DataSourceV2ScanRelation(r, scan, Seq(r.output(ordinal).withMetadata(Metadata.empty)))
+
+    assert(!scanOf(read, 0).sameResult(scanOf(swapped, 0)))
+    assert(!scanOf(read, 0).sameResult(scanOf(read, 1)))
+    assert(scanOf(read, 1).sameResult(scanOf(read.newInstance(), 1)))
+    assert(scanOf(read, 1).sameResult(scanOf(read, 1).canonicalized))
+  }
+
+  test("withMetadataColumns preserves tags") {
+    val table = new Table with SupportsMetadataColumns {
+      override def name(): String = "t"
+      override def columns(): Array[Column] = Array(Column.create("id", IntegerType))
+      override def metadataColumns(): Array[MetadataColumn] =
+        Array(new MetadataColumn {
+          override def name(): String = "index"
+          override def dataType(): DataType = IntegerType
+          override def isNullable(): Boolean = false
+        })
+      override def capabilities(): util.Set[TableCapability] =
+        util.Set.of[TableCapability]()
+    }
+    val relation =
+      DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+    val tag = TreeNodeTag[Unit]("metadata-columns-test")
+    relation.setTagValue(tag, ())
+
+    val relationWithMetadata = relation.withMetadataColumns()
+
+    assert(relationWithMetadata ne relation)
+    assert(relationWithMetadata.getTagValue(tag).contains(()))
   }
 
   test("nodePatterns declare the DSv2 relation identity tree patterns") {

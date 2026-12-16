@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.window
 
+import java.io.Closeable
 import java.util
 
 import org.apache.spark.SparkUnsupportedOperationException
@@ -24,7 +25,9 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate.NoOp
+import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
+import org.apache.spark.sql.types.DateType
 import org.apache.spark.util.ArrayImplicits._
 
 
@@ -62,6 +65,17 @@ abstract class WindowFunctionFrame {
    * This should be called after the current row is updated via `write`.
    */
   def currentUpperBound(): Int
+
+  /**
+   * Whether this frame produces correct results for a partition with more than `Int.MaxValue`
+   * rows. The window driver rejects such a partition unless every frame returns `true` (see
+   * `WindowEvaluatorFactoryBase.checkPartitionSizeLimit`).
+   *
+   * A frame may return `true` only if it does not read the `index` passed to `write` or the
+   * window bounds, which are `Int`s, and tracks any position within the partition as a `Long`.
+   * Defaults to `false`, so a new frame is rejected for such partitions until shown to be safe.
+   */
+  def supportsLargePartition: Boolean = false
 }
 
 object WindowFunctionFrame {
@@ -100,8 +114,11 @@ abstract class OffsetWindowFunctionFrameBase(
    */
   protected var inputIterator: Iterator[UnsafeRow] = _
 
-  /** Index of the input row currently used for output. */
-  protected var inputIndex = 0
+  /**
+   * Index of the input row currently used for output. This is a `Long` so that the frames that
+   * support partitions with more than `Int.MaxValue` rows do not overflow it.
+   */
+  protected var inputIndex: Long = 0
 
   /** Attributes of the input row currently used for output. */
   protected val inputAttrs = inputSchema.map(_.withNullability(true))
@@ -321,6 +338,10 @@ class FrameLessOffsetWindowFunctionFrame(
       inputIndex += 1
   }
 
+  // `write` ignores the driver row index and the cursor is a `Long`, so partitions with more
+  // than `Int.MaxValue` rows are supported.
+  override def supportsLargePartition: Boolean = true
+
   override def write(index: Int, current: InternalRow): Unit = {
     if (absOffset > input.length) {
       if (!onlyLiterals) {
@@ -370,6 +391,10 @@ class UnboundedOffsetWindowFunctionFrame(
     super.prepareForRespectNulls()
     projection(nextSelectedRow)
   }
+
+  // The result is computed once in `prepare`, whose cursor is a `Long`, and `write` ignores the
+  // driver row index, so partitions with more than `Int.MaxValue` rows are supported.
+  override def supportsLargePartition: Boolean = true
 
   override def write(index: Int, current: InternalRow): Unit = {
     // The results are the same for each row in the partition, and have been evaluated in prepare.
@@ -489,7 +514,10 @@ final class SlidingWindowFunctionFrame(
 
     // Only recalculate and update when the buffer changes.
     if (processor != null && bufferUpdated) {
-      processor.initialize(input.length)
+      // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
+      // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
+      // backstop that fails loudly rather than silently truncating if that guard is bypassed.
+      processor.initialize(Math.toIntExact(input.length))
       val iter = buffer.iterator()
       while (iter.hasNext) {
         processor.update(iter.next())
@@ -524,8 +552,12 @@ final class UnboundedWindowFunctionFrame(
 
   /** Prepare the frame for calculating a new partition. Process all rows eagerly. */
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
+    // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
+    // backstop that fails loudly rather than silently truncating if that guard is bypassed.
+    val numRows = Math.toIntExact(rows.length)
     if (processor != null) {
-      processor.initialize(rows.length)
+      processor.initialize(numRows)
       val iterator = rows.generateIterator()
       while (iterator.hasNext) {
         processor.update(iterator.next())
@@ -534,7 +566,7 @@ final class UnboundedWindowFunctionFrame(
       processor.evaluate(target)
     }
 
-    upperBound = rows.length
+    upperBound = numRows
   }
 
   /** Write the frame columns for the current row to the given target row. */
@@ -595,7 +627,10 @@ final class UnboundedPrecedingWindowFunctionFrame(
     }
 
     if (processor != null) {
-      processor.initialize(input.length)
+      // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
+      // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
+      // backstop that fails loudly rather than silently truncating if that guard is bypassed.
+      processor.initialize(Math.toIntExact(input.length))
     }
   }
 
@@ -679,7 +714,10 @@ final class UnboundedFollowingWindowFunctionFrame(
 
     // Only recalculate and update when the buffer changes.
     if (processor != null && bufferUpdated) {
-      processor.initialize(input.length)
+      // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
+      // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
+      // backstop that fails loudly rather than silently truncating if that guard is bypassed.
+      processor.initialize(Math.toIntExact(input.length))
       if (nextRow != null) {
         processor.update(nextRow)
       }
@@ -692,5 +730,207 @@ final class UnboundedFollowingWindowFunctionFrame(
 
   override def currentLowerBound(): Int = inputIndex
 
-  override def currentUpperBound(): Int = input.length
+  override def currentUpperBound(): Int = Math.toIntExact(input.length)
+}
+
+/**
+ * The frame of the INTERPOLATE window functions. It fills the NULL values of every INTERPOLATE
+ * function of a window, in the window order. The window operator reads each partition once and
+ * calls the frame for each row, and each INTERPOLATE_BFILL or INTERPOLATE_LINEAR function reads
+ * the partition once more with its own forward iterator, so a window with k BFILL or LINEAR
+ * functions reads each partition at most 1 + k times.
+ *
+ * A source is a row with a value and a non-NULL ORDER BY value. A NULL value gets the value of
+ * the nearest source before it in the window order for INTERPOLATE_FFILL, the value of the
+ * nearest source after it for INTERPOLATE_BFILL, and the value on the line between both for
+ * INTERPOLATE_LINEAR, see [[LinearInterpolation]]. It gets NULL when a source it needs does not
+ * exist. A row with a NULL ORDER BY value keeps its value. Each BFILL or LINEAR function has an
+ * iterator that only moves forward and finds the next source, so each row is read a fixed number
+ * of times, also when the buffer has spilled.
+ *
+ * @param target to write results to.
+ * @param ordinal the position in `target` of the result of the first function.
+ * @param functions the INTERPOLATE functions, with their ORDER BY expression.
+ * @param inputSchema required for creating a projection.
+ * @param newMutableProjection function used to create the projections.
+ */
+final class InterpolateWindowFunctionFrame(
+    target: InternalRow,
+    ordinal: Int,
+    functions: Array[InterpolateFunction],
+    inputSchema: Seq[Attribute],
+    newMutableProjection: (Seq[Expression], Seq[Attribute]) => MutableProjection)
+  extends WindowFunctionFrame {
+
+  private[this] val numFunctions = functions.length
+  private[this] val isBfill = functions.map(_.isInstanceOf[InterpolateBFill])
+  private[this] val isLinear = functions.map(_.isInstanceOf[InterpolateLinear])
+  private[this] val timeIsDate = functions.map(_.order.head.dataType == DateType)
+
+  // For each function, the value and whether the ORDER BY value is NULL. A LINEAR function also
+  // has the ORDER BY value.
+  private[this] def inputsOf(function: InterpolateFunction): Seq[Expression] = {
+    val fields = Seq(function.child, IsNull(function.order.head))
+    if (function.isInstanceOf[InterpolateLinear]) fields :+ function.order.head else fields
+  }
+  // The first field of each function in the row projection. An ahead projection holds one
+  // function, whose fields start at 0.
+  private[this] val rowStart = functions.map(inputsOf(_).length).scanLeft(0)(_ + _).init
+  /** The field that holds the value of the function whose fields start at `start`. */
+  private[this] def valueField(start: Int): Int = start
+  /** The field that says whether the ORDER BY value of that function is NULL. */
+  private[this] def orderIsNullField(start: Int): Int = start + 1
+  /** The field that holds the ORDER BY value of that function, for LINEAR only. */
+  private[this] def timeField(start: Int): Int = start + 2
+  private[this] def projection(fs: Seq[InterpolateFunction]): MutableProjection =
+    newMutableProjection(fs.flatMap(inputsOf), inputSchema)
+  private[this] val rowInputs = projection(functions.toImmutableArraySeq)
+  // Only BFILL and LINEAR functions read rows ahead, so only they get an ahead projection.
+  private[this] val aheadInputs = functions.map { function =>
+    if (function.isInstanceOf[InterpolateBFill] || function.isInstanceOf[InterpolateLinear]) {
+      projection(Seq(function))
+    } else {
+      null
+    }
+  }
+
+  /** Whether the row is a source of the function whose fields start at `start` in `row`. */
+  private[this] def isSource(row: InternalRow, start: Int): Boolean =
+    !row.isNullAt(valueField(start)) && !row.getBoolean(orderIsNullField(start))
+
+  /**
+   * The ORDER BY value of LINEAR function `i`, whose fields start at `start` in `row`, in days or
+   * microseconds.
+   */
+  private[this] def time(row: InternalRow, i: Int, start: Int): Long =
+    if (timeIsDate(i)) row.getInt(timeField(start)) else row.getLong(timeField(start))
+
+  /** Rows of the partition currently being processed. */
+  private[this] var input: ExternalAppendOnlyUnsafeRowArray = null
+
+  // For each FFILL or LINEAR function, the value and the time of the last source so far.
+  private[this] val previous = new Array[Any](numFunctions)
+  private[this] val previousTime = new Array[Long](numFunctions)
+
+  // For each BFILL or LINEAR function, the value and the time of the first source after the
+  // current row, the index of its row, and the iterator that found it.
+  private[this] val next = new Array[Any](numFunctions)
+  private[this] val nextTime = new Array[Long](numFunctions)
+  private[this] val nextSource = new Array[Int](numFunctions)
+  private[this] val aheadIterators = new Array[Iterator[UnsafeRow]](numFunctions)
+  private[this] val aheadIndex = new Array[Int](numFunctions)
+
+  override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    input = rows
+    var i = 0
+    while (i < numFunctions) {
+      previous(i) = null
+      next(i) = null
+      nextSource(i) = -1
+      aheadIndex(i) = 0
+      i += 1
+    }
+    // The last row of the previous partition closed its ahead iterators, unless the partition was
+    // left before its last row was written.
+    closeAheadIterators()
+  }
+
+  /**
+   * Closes the ahead iterators. An ahead iterator often stops before the end of its partition.
+   * When the partition has spilled, closing it releases its spill readers.
+   */
+  private[this] def closeAheadIterators(): Unit = {
+    var i = 0
+    while (i < numFunctions) {
+      aheadIterators(i) match {
+        case c: Closeable => c.close()
+        case _ =>
+      }
+      aheadIterators(i) = null
+      i += 1
+    }
+  }
+
+  /** Finds the first source of function `i` after the row at `index`, if not found yet. */
+  private[this] def findNext(i: Int, index: Int): Unit = {
+    if (nextSource(i) <= index) {
+      if (aheadIterators(i) == null) {
+        // No row up to the current one can be the next source, so the iterator starts after it.
+        aheadIterators(i) = input.generateIterator(startIndex = index + 1)
+        aheadIndex(i) = index + 1
+      }
+      val iterator = aheadIterators(i)
+      while (aheadIndex(i) <= index && iterator.hasNext) {
+        iterator.next()
+        aheadIndex(i) += 1
+      }
+      next(i) = null
+      nextSource(i) = Int.MaxValue
+      while (next(i) == null && iterator.hasNext) {
+        val inputs = aheadInputs(i)(iterator.next())
+        aheadIndex(i) += 1
+        if (isSource(inputs, 0)) {
+          next(i) = InternalRow.copyValue(inputs.get(valueField(0), functions(i).dataType))
+          if (isLinear(i)) {
+            nextTime(i) = time(inputs, i, 0)
+          }
+          nextSource(i) = aheadIndex(i) - 1
+        }
+      }
+    }
+  }
+
+  /** The LINEAR value of function `i` at `time`, or NULL when a side has no source. */
+  private[this] def line(i: Int, index: Int, time: Long): Any = {
+    if (previous(i) == null) {
+      null
+    } else {
+      findNext(i, index)
+      if (next(i) == null) {
+        null
+      } else {
+        // The helper orders the two sources by time, so a DESC window gets the same line.
+        LinearInterpolation.interpolate(functions(i).dataType, previous(i), previousTime(i),
+          next(i), nextTime(i), time)
+      }
+    }
+  }
+
+  override def write(index: Int, current: InternalRow): Unit = {
+    val inputs = rowInputs(current)
+    var i = 0
+    while (i < numFunctions) {
+      val start = rowStart(i)
+      val result = if (!inputs.isNullAt(valueField(start)) ||
+          inputs.getBoolean(orderIsNullField(start))) {
+        // A row with a value or with a NULL ORDER BY value keeps its value.
+        val value = inputs.get(valueField(start), functions(i).dataType)
+        if (!isBfill(i) && isSource(inputs, start)) {
+          previous(i) = InternalRow.copyValue(value)
+          if (isLinear(i)) {
+            previousTime(i) = time(inputs, i, start)
+          }
+        }
+        value
+      } else if (isBfill(i)) {
+        findNext(i, index)
+        next(i)
+      } else if (isLinear(i)) {
+        line(i, index, time(inputs, i, start))
+      } else {
+        previous(i)
+      }
+      target.update(ordinal + i, result)
+      i += 1
+    }
+    // After the last row of the partition, no ahead iterator is needed. Closing them here
+    // releases their spill readers before the window operator buffers the next partition.
+    if (index + 1L == input.length) {
+      closeAheadIterators()
+    }
+  }
+
+  override def currentLowerBound(): Int = throw SparkUnsupportedOperationException()
+
+  override def currentUpperBound(): Int = throw SparkUnsupportedOperationException()
 }
