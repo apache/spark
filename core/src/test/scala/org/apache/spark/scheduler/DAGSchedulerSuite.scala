@@ -54,7 +54,7 @@ import org.apache.spark.rpc.RpcTimeoutException
 import org.apache.spark.scheduler.SchedulingMode.SchedulingMode
 import org.apache.spark.scheduler.local.LocalSchedulerBackend
 import org.apache.spark.shuffle.{BaseShuffleHandle, FetchFailedException, MetadataFetchFailedException, ShuffleHandle}
-import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, BlockManagerMaster}
+import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, BlockManagerMaster, FallbackStorage}
 import org.apache.spark.util.{AccumulatorContext, AccumulatorV2, CallSite, Clock, LongAccumulator, SystemClock, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.Utils.createArray
@@ -2098,6 +2098,66 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
       null))
     // The SparkListener should not receive redundant failure events.
     assert(sparkListener.failedStages.size === 1)
+  }
+
+  test("SPARK-XXXXX: fetch failure from the fallback storage unregisters only the failed " +
+    "map output") {
+    val fallbackBmId = FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
+    val shuffleMapRdd = new MyRDD(sc, 3, Nil)
+    val shuffleDep = new ShuffleDependency(shuffleMapRdd, new HashPartitioner(2))
+    val shuffleId = shuffleDep.shuffleId
+    val reduceRdd = new MyRDD(sc, 2, List(shuffleDep), tracker = mapOutputTracker)
+    submit(reduceRdd, Array(0, 1))
+    complete(taskSets(0), Seq(
+      (Success, makeMapStatus("hostA", reduceRdd.partitions.length, mapTaskId = 0)),
+      (Success, makeMapStatus("hostA", reduceRdd.partitions.length, mapTaskId = 1)),
+      (Success, makeMapStatus("hostB", reduceRdd.partitions.length, mapTaskId = 2))))
+    Seq(0L, 1L).foreach(mapOutputTracker.updateMapOutput(shuffleId, _, fallbackBmId))
+
+    runEvent(makeCompletionEvent(
+      taskSets(1).tasks(0),
+      FetchFailed(fallbackBmId, shuffleId, 0L, 0, 0, "ignored"),
+      null))
+    val locations = mapOutputTracker.shuffleStatuses(shuffleId).mapStatuses.toSeq
+      .map(Option(_).map(_.location))
+    assert(locations === Seq(None, Some(fallbackBmId), Some(makeBlockManagerId("hostB"))))
+    verify(blockManagerMaster, never()).removeExecutorAsync(fallbackBmId.executorId)
+
+    scheduler.resubmitFailedStages()
+    assert(taskSets(2).stageId === 0)
+    assert(taskSets(2).tasks.map(_.partitionId).toSeq === Seq(0))
+    complete(taskSets(2), Seq(
+      (Success, makeMapStatus("hostB", reduceRdd.partitions.length, mapTaskId = 3))))
+    complete(taskSets(3), Seq((Success, 42), (Success, 43)))
+    assert(results === Map(0 -> 42, 1 -> 43))
+    assertDataStructuresEmpty()
+  }
+
+  test("SPARK-XXXXX: a pipelined group's fetch failure from the fallback storage unregisters " +
+    "only the failed map output") {
+    val fallbackBmId = FallbackStorage.FALLBACK_BLOCK_MANAGER_ID
+    val prefixDep = new ShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(3))
+    val prefixShuffleId = prefixDep.shuffleId
+    submit(new MyRDD(sc, 1, List(prefixDep), tracker = mapOutputTracker), Array(0))
+    complete(taskSets(0), Seq(
+      (Success, makeMapStatus("hostA", 3, mapTaskId = 0)),
+      (Success, makeMapStatus("hostA", 3, mapTaskId = 1))))
+    complete(taskSets(1), Seq((Success, 1)))
+    Seq(0L, 1L).foreach(mapOutputTracker.updateMapOutput(prefixShuffleId, _, fallbackBmId))
+    val taskSetsBefore = taskSets.size
+
+    val producerRdd = new MyRDD(sc, 3, List(prefixDep), tracker = mapOutputTracker)
+    val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+    submit(new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker), Array(0, 1))
+    assert(taskSets.size === taskSetsBefore + 2, "producer and consumer gang-submitted")
+
+    runEvent(makeCompletionEvent(taskSets(taskSetsBefore).tasks(0),
+      FetchFailed(fallbackBmId, prefixShuffleId, 0L, 0, 0, "ignored"), null))
+    assert(failure != null)
+    val locations = mapOutputTracker.shuffleStatuses(prefixShuffleId).mapStatuses.toSeq
+      .map(Option(_).map(_.location))
+    assert(locations === Seq(None, Some(fallbackBmId)))
+    verify(blockManagerMaster, never()).removeExecutorAsync(fallbackBmId.executorId)
   }
 
   test("Retry all the tasks on a resubmitted attempt of a barrier stage caused by FetchFailure") {

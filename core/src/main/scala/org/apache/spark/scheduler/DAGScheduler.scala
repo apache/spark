@@ -4225,6 +4225,11 @@ private[spark] class DAGScheduler(
           // proactive channel). Safe for the pipelined shuffle itself: it registers no map outputs
           // in the tracker, so this can only strip regular/durable outputs.
           unregisterOutputsOnFetchFailedExecutor(bmAddress, task, shuffleId, mapIndex)
+          if (bmAddress == FallbackStorage.FALLBACK_BLOCK_MANAGER_ID && !mapStage.isPipelined) {
+            // The fallback storage is not an executor, so the call above keeps its map outputs.
+            // Only the map output whose fetch failed is known to be broken.
+            mapOutputTracker.unregisterMapOutput(shuffleId, mapIndex, bmAddress)
+          }
           abortStage(failedStage,
             s"A pipelined group member failed with a fetch failure: $failureMessage", None)
         } else {
@@ -4921,6 +4926,9 @@ private[spark] class DAGScheduler(
    *
    * The failed shuffle is cleaned even if reliably stored, except on a merged-chunk failure at
    * the push merger (`mapIndex == -1`), which says nothing about the reliable map output.
+   *
+   * No-op for the fallback storage, whose block manager id is a placeholder and not an executor:
+   * a fetch failure from it is no evidence against the other map outputs stored there.
    */
   private def unregisterOutputsOnFetchFailedExecutor(
       bmAddress: BlockManagerId,
@@ -4928,7 +4936,7 @@ private[spark] class DAGScheduler(
       shuffleId: Int,
       mapIndex: Int): Unit = {
     // TODO: mark the executor as failed only if there were lots of fetch failures on it
-    if (bmAddress != null) {
+    if (bmAddress != null && bmAddress != FallbackStorage.FALLBACK_BLOCK_MANAGER_ID) {
       val isMergedChunkFailure = mapIndex == -1 &&
         bmAddress.executorId == BlockManagerId.SHUFFLE_MERGER_IDENTIFIER
       val failedShuffleId = if (isMergedChunkFailure) None else Some(shuffleId)
