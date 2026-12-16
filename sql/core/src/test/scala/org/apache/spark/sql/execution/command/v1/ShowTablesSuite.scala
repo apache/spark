@@ -160,8 +160,8 @@ class ShowTablesSuite extends ShowTablesSuiteBase with CommandSuiteBase {
       catalog: String,
       namespace: String,
       table: String): (String, Map[String, String]) = {
-    ("_LEGACY_ERROR_TEMP_1251",
-      Map("action" -> "SHOW TABLE EXTENDED", "tableName" -> table))
+    ("INVALID_PARTITION_OPERATION.PARTITION_METADATA_NOT_STORED",
+      Map("action" -> "SHOW TABLE EXTENDED", "tableName" -> s"`$catalog`.`$namespace`.`$table`"))
   }
 
   protected override def extendedPartExpectedResult: String =

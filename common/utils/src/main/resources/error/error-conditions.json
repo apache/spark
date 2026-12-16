@@ -1968,6 +1968,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "CREATE_TABLE_AS_SELECT_WITH_NON_EMPTY_LOCATION" : {
+    "message" : [
+      "CREATE TABLE AS SELECT cannot create a table at the non-empty location <location>. To allow overwriting the existing data at the location, set <config> to \"true\"."
+    ],
+    "sqlState" : "42K04"
+  },
   "CREATE_TABLE_COLUMN_DESCRIPTOR_DUPLICATE" : {
     "message" : [
       "CREATE TABLE column <columnName> specifies descriptor \"<optionName>\" more than once, which is invalid."
@@ -3342,6 +3348,12 @@
       "To mitigate this error divide the statement into multiple, less complex chunks."
     ],
     "sqlState" : "54001"
+  },
+  "FAILED_TO_TRUNCATE_TABLE" : {
+    "message" : [
+      "Failed to truncate the table <tableName> while removing the data at <path>."
+    ],
+    "sqlState" : "58030"
   },
   "FAILED_UPDATE_VIEW_SCHEMA" : {
     "message" : [
@@ -5856,9 +5868,19 @@
       "The partition command is invalid."
     ],
     "subClass" : {
+      "FILE_SOURCE_PARTITION_MANAGEMENT_DISABLED" : {
+        "message" : [
+          "<action> is not allowed on the table <tableName>, because file source partition management is disabled. Set <config> to \"true\" to enable it."
+        ]
+      },
       "PARTITION_MANAGEMENT_IS_UNSUPPORTED" : {
         "message" : [
           "Table <name> does not support partition management."
+        ]
+      },
+      "PARTITION_METADATA_NOT_STORED" : {
+        "message" : [
+          "<action> is not allowed on the table <tableName>, because its partition metadata is not stored in the Hive metastore. To import the partition metadata into the metastore, run MSCK REPAIR TABLE <tableName>."
         ]
       },
       "PARTITION_SCHEMA_IS_EMPTY" : {
@@ -10260,6 +10282,16 @@
           "<functionName> with AES-<mode> does not support initialization vectors (IVs)."
         ]
       },
+      "ALTER_TABLE_ADD_COLUMNS_FOR_DATA_SOURCE" : {
+        "message" : [
+          "ALTER TABLE ADD COLUMNS on the table <tableName> of the data source <provider>. Drop and re-create the table to add the new columns."
+        ]
+      },
+      "ALTER_TABLE_PARTITION_SERDE_FOR_DATASOURCE_TABLE" : {
+        "message" : [
+          "ALTER TABLE SET [SERDE | SERDEPROPERTIES] for a specific partition is not supported for table <tableName> created with the datasource API."
+        ]
+      },
       "ALTER_TABLE_SERDE_FOR_DATASOURCE_TABLE" : {
         "message" : [
           "ALTER TABLE SET SERDE is not supported for table <tableName> created with the datasource API. Consider using an external Hive table or updating the table properties with compatible options for your table format."
@@ -10460,6 +10492,11 @@
           "Cannot <operation> files with the Hive data source, which can only be used with tables."
         ]
       },
+      "HIVE_DATA_SOURCE_TEMP_VIEW" : {
+        "message" : [
+          "CREATE TEMPORARY VIEW USING the Hive data source, which can only be used with tables."
+        ]
+      },
       "HIVE_TABLE_TYPE" : {
         "message" : [
           "The <tableName> is hive <tableType>."
@@ -10555,6 +10592,11 @@
       "LITERAL_TYPE" : {
         "message" : [
           "Literal for '<value>' of <type>."
+        ]
+      },
+      "LOAD_DATA_INTO_DATASOURCE_TABLE" : {
+        "message" : [
+          "LOAD DATA into the table <tableName>, which was created with the datasource API. LOAD DATA supports only Hive tables."
         ]
       },
       "MATERIALIZED_CTE_ALWAYS_INLINED" : {
@@ -11848,96 +11890,6 @@
       "The list of partition columns with values in partition specification for table '<table>' in database '<database>' is not a prefix of the list of partition columns defined in the table schema. Expected a prefix of [<schemaColumns>], but got [<specColumns>]."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1239" : {
-    "message" : [
-      "Analyzing column statistics is not supported for column <name> of data type: <dataType>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1241" : {
-    "message" : [
-      "CREATE-TABLE-AS-SELECT cannot create table with location to a non-empty directory <tablePath>. To allow overwriting the existing non-empty directory, set '<config>' to true."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1246" : {
-    "message" : [
-      "Can't find column `<name>` given table data columns <fieldNames>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1247" : {
-    "message" : [
-      "Operation not allowed: ALTER TABLE SET [SERDE | SERDEPROPERTIES] for a specific partition is not supported for tables created with the datasource API."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1250" : {
-    "message" : [
-      "<action> is not allowed on <tableName> since filesource partition management is disabled (spark.sql.hive.manageFilesourcePartitions = false)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1251" : {
-    "message" : [
-      "<action> is not allowed on <tableName> since its partition metadata is not stored in the Hive metastore. To import this information into the metastore, run `msck repair table <tableName>`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1256" : {
-    "message" : [
-      "Cannot refresh built-in function <functionName>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1257" : {
-    "message" : [
-      "Cannot refresh temporary function <functionName>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1259" : {
-    "message" : [
-      "ALTER ADD COLUMNS does not support views. You must drop and re-create the views for adding the new columns. Views: <table>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1260" : {
-    "message" : [
-      "ALTER ADD COLUMNS does not support datasource table with type <tableType>. You must drop and re-create the table for adding the new columns. Tables: <table>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1261" : {
-    "message" : [
-      "LOAD DATA is not supported for datasource tables: <tableIdentWithDB>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1262" : {
-    "message" : [
-      "LOAD DATA target table <tableIdentWithDB> is partitioned, but no partition spec is provided."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1263" : {
-    "message" : [
-      "LOAD DATA target table <tableIdentWithDB> is partitioned, but number of columns in provided partition spec (<partitionSize>) do not match number of partitioned columns in table (<targetTableSize>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1264" : {
-    "message" : [
-      "LOAD DATA target table <tableIdentWithDB> is not partitioned, but a partition spec was provided."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1267" : {
-    "message" : [
-      "Operation not allowed: TRUNCATE TABLE ... PARTITION is not supported for tables that are not partitioned: <tableIdentWithDB>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1268" : {
-    "message" : [
-      "Failed to truncate table <tableIdentWithDB> when removing data of the path: <path>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1276" : {
-    "message" : [
-      "The logical plan that represents the view is not analyzed."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1280" : {
-    "message" : [
-      "It is not allowed to create a persisted view from the Dataset API."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1286" : {
     "message" : [
       "User-defined partition column <columnName> not found in the JDBC relation: <schema>."
@@ -11948,11 +11900,6 @@
       "Partition column type should be <numericType>, <dateType>, or <timestampType>, but <dataType> found."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1288" : {
-    "message" : [
-      "Table or view '<name>' already exists. SaveMode: ErrorIfExists."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1290" : {
     "message" : [
       "Text data source supports only a single column, and you have <schemaSize> columns."
@@ -11961,16 +11908,6 @@
   "_LEGACY_ERROR_TEMP_1291" : {
     "message" : [
       "Can't find required partition column <readField> in partition schema <partitionSchema>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1292" : {
-    "message" : [
-      "Temporary view '<tableIdent>' should not have specified a database."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1293" : {
-    "message" : [
-      "Hive data source can only be used with tables, you can't use it with CREATE TEMP VIEW USING."
     ]
   },
   "_LEGACY_ERROR_TEMP_1294" : {

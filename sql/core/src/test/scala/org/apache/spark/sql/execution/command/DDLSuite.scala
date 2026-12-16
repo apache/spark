@@ -337,6 +337,36 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
     testChangeColumn(isDatasourceTable = true)
   }
 
+  test("LOAD DATA into a data source table") {
+    withTable("t1") {
+      sql("CREATE TABLE t1 (c1 INT) USING parquet")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("LOAD DATA LOCAL INPATH '/path/to/data' INTO TABLE t1")
+        },
+        condition = "UNSUPPORTED_FEATURE.LOAD_DATA_INTO_DATASOURCE_TABLE",
+        sqlState = "0A000",
+        parameters = Map("tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`t1`"))
+    }
+  }
+
+  test("alter table: change a column that is not in the table") {
+    withTable("t1") {
+      sql("CREATE TABLE t1 (c1 INT, c2 STRING) USING parquet")
+      // The analyzer resolves the column of ALTER TABLE ... ALTER COLUMN, so the command reaches
+      // this check only if the table changed after the analysis.
+      checkError(
+        exception = intercept[AnalysisException] {
+          AlterTableChangeColumnCommand(
+            TableIdentifier("t1", Some("default")), "c3", StructField("c3", IntegerType))
+            .run(spark)
+        },
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        sqlState = "42703",
+        parameters = Map("objectName" -> "`c3`", "proposal" -> "`c1`, `c2`"))
+    }
+  }
+
   private def withEmptyDirInTablePath(dirName: String)(f : File => Unit): Unit = {
     val tableLoc =
       new File(spark.sessionState.catalog.defaultTablePath(TableIdentifier(dirName)))
@@ -2081,15 +2111,15 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
   test("alter datasource table add columns - text format not supported") {
     withTable("t1") {
       sql("CREATE TABLE t1 (c1 string) USING text")
-      checkErrorMatchPVals(
+      checkError(
         exception = intercept[AnalysisException] {
           sql("ALTER TABLE t1 ADD COLUMNS (c2 int)")
         },
-        condition = "_LEGACY_ERROR_TEMP_1260",
+        condition = "UNSUPPORTED_FEATURE.ALTER_TABLE_ADD_COLUMNS_FOR_DATA_SOURCE",
+        sqlState = "0A000",
         parameters = Map(
-          "tableType" -> ("org\\.apache\\.spark\\.sql\\.execution\\." +
-            "datasources\\.v2\\.text\\.TextDataSourceV2.*"),
-          "table" -> ".*t1.*")
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`t1`",
+          "provider" -> "'text'")
       )
     }
   }
@@ -2319,8 +2349,12 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
       exception = intercept[AnalysisException] {
         sql("REFRESH FUNCTION md5")
       },
-      condition = "_LEGACY_ERROR_TEMP_1256",
-      parameters = Map("functionName" -> "md5"),
+      condition = "FORBIDDEN_OPERATION",
+      sqlState = "42809",
+      parameters = Map(
+        "statement" -> "REFRESH",
+        "objectType" -> "FUNCTION",
+        "objectName" -> "`md5`"),
       context = ExpectedContext(fragment = "md5", start = 17, stop = 19))
     checkError(
       exception = intercept[AnalysisException] {
@@ -2335,8 +2369,12 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
         exception = intercept[AnalysisException] {
           sql("REFRESH FUNCTION func1")
         },
-        condition = "_LEGACY_ERROR_TEMP_1257",
-        parameters = Map("functionName" -> "func1"),
+        condition = "EXPECT_PERSISTENT_FUNCTION_NOT_TEMP",
+        sqlState = "42809",
+        parameters = Map(
+          "functionName" -> "`func1`",
+          "operation" -> "REFRESH FUNCTION",
+          "alternative" -> ""),
         context = ExpectedContext(
           fragment = "func1",
           start = 17,
@@ -2406,8 +2444,12 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
         exception = intercept[AnalysisException] {
           sql("REFRESH FUNCTION rand")
         },
-        condition = "_LEGACY_ERROR_TEMP_1256",
-        parameters = Map("functionName" -> "rand"),
+        condition = "FORBIDDEN_OPERATION",
+        sqlState = "42809",
+        parameters = Map(
+          "statement" -> "REFRESH",
+          "objectType" -> "FUNCTION",
+          "objectName" -> "`rand`"),
         context = ExpectedContext(fragment = "rand", start = 17, stop = 20)
       )
       assert(!spark.sessionState.catalog.isRegisteredFunction(rand))
