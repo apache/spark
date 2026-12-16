@@ -22,6 +22,7 @@ import java.util.Locale
 
 import org.apache.spark.sql.catalyst.expressions.If
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, PivotFirst}
+import org.apache.spark.sql.catalyst.plans.logical.Expand
 import org.apache.spark.sql.expressions.Aggregator
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -324,6 +325,40 @@ class DataFramePivotSuite extends SharedSparkSession {
     }
     checkAnswer(pivoted, Row(Seq(1.0), 1.0, 1.0, 1.0, 1L, 1L, 1.0, Seq(2.0), 2.0, 2.0, 2.0, 1L,
       1L, 2.0))
+  }
+
+  test("SPARK-62803: PIVOT evaluates an argument that can fail only on its pivot value's rows") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false") {
+      // The row of k = 3, which is not a pivot value, divides by zero.
+      val df = Seq((1, 4, 2, "x"), (2, 9, 3, "y"), (3, 1, 0, "z")).toDF("k", "a", "b", "s")
+      def pivoted(aggregates: String*): DataFrame =
+        df.groupBy().pivot("k", Seq(1, 2)).agg(expr(aggregates.head), aggregates.tail.map(expr): _*)
+      checkAnswer(pivoted("collect_list(DISTINCT a DIV b) RESPECT NULLS"), Row(Seq(2L), Seq(3L)))
+      checkAnswer(pivoted("count(DISTINCT a)", "collect_list(a DIV b) RESPECT NULLS"),
+        Row(1L, Seq(2L), 1L, Seq(3L)))
+      checkAnswer(pivoted("any_value(a DIV b)", "max(s)"), Row(2L, "x", 3L, "y"))
+      checkAnswer(pivoted("array_agg(DISTINCT a DIV b ORDER BY a DIV b)"), Row(Seq(2L), Seq(3L)))
+      checkAnswer(pivoted("listagg(DISTINCT a DIV b, ',') WITHIN GROUP (ORDER BY a DIV b)"),
+        Row("2", "3"))
+      // An argument that cannot fail is not wrapped.
+      pivotAggregates(pivoted("collect_list(a) RESPECT NULLS")).foreach { aggregate =>
+        assert(aggregate.filter.isDefined, aggregate)
+        assert(!aggregate.aggregateFunction.exists(_.isInstanceOf[If]), aggregate)
+      }
+    }
+  }
+
+  test("SPARK-62803: a declarative aggregate with a constant argument keeps the IF") {
+    // A FILTER would make the DISTINCT aggregate of a single pivot value plan an Expand.
+    val pivoted = Seq((1, 10, "x"), (1, 10, "y"), (1, 20, "z")).toDF("k", "a", "b").groupBy()
+      .pivot("k", Seq(1)).agg(expr("count(DISTINCT a, 1)"), expr("sort_array(collect_list(b))"))
+    assert(!usesPivotFirst(pivoted))
+    assert(pivotAggregates(pivoted).map(_.filter.isDefined) == Seq(false, false))
+    assert(pivoted.queryExecution.optimizedPlan.collectFirst { case e: Expand => e }.isEmpty)
+    checkAnswer(pivoted, Row(2L, Seq("x", "y", "z")))
   }
 
   test("pivot with timestamp and count should not print internal representation") {
