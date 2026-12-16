@@ -31,10 +31,10 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
-import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CURRENT_LIKE, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
@@ -216,6 +216,13 @@ class MicroBatchExecution(
     assert(queryExecutionThread eq Thread.currentThread,
       "logicalPlan must be initialized in QueryExecutionThread " +
         s"but the current thread was ${Thread.currentThread}")
+    val streamConf = sparkSessionForStream.sessionState.conf
+    // Restore the clock policy before startup checks or source planning can fold a conversion.
+    // A legacy checkpoint must retain its grouping keys and state schema.
+    initialLatestOffsetSeq.flatMap(_._2.metadataOpt).foreach { metadata =>
+      val entry = SQLConf.STREAMING_BATCH_TIME_CONVERSIONS_ENABLED
+      streamConf.setConfString(entry.key, OffsetSeqMetadata.readValue(metadata, entry))
+    }
     val nextSourceId = new AtomicLong(0L)
     val toExecutionRelationMap = MutableMap[StreamingRelation, StreamingExecutionRelation]()
     val v2ToExecutionRelationMap = MutableMap[StreamingRelationV2, StreamingExecutionRelation]()
@@ -246,7 +253,6 @@ class MicroBatchExecution(
     // (legacy) key order, so recompute the keys from the recipe carried on the resolved node using
     // the order pinned in the offset log (mirroring how `enforceNamed` is read above). For a new
     // query the offset log has no entry yet, so the session value is used and pinned at batch 0.
-    val streamConf = sparkSessionForStream.sessionState.conf
     applyJoinStateConfigGuardrails(streamConf)
     val orderDeterministically = initialLatestOffsetSeq.flatMap { case (_, offsetSeq) =>
       offsetSeq.metadataOpt.flatMap { metadata =>
@@ -1803,8 +1809,19 @@ object MicroBatchExecution {
    * A `CurrentBatchTimestamp` stays non-deterministic until the optimization of the micro-batch
    * ends, when it becomes a literal.
    */
-  private[sql] def withBatchTimestamp(plan: LogicalPlan, batchTimestampMs: Long): LogicalPlan =
-    plan.transformAllExpressionsWithPruning(_.containsPattern(CURRENT_LIKE)) {
+  private[sql] def withBatchTimestamp(plan: LogicalPlan, batchTimestampMs: Long): LogicalPlan = {
+    val bindConversions = SQLConf.get.getConf(SQLConf.STREAMING_BATCH_TIME_CONVERSIONS_ENABLED)
+    val rewritten = plan.transformAllExpressionsWithPruning(
+      bits => bits.containsPattern(CURRENT_LIKE) ||
+        (bindConversions && bits.containsPattern(PLAN_EXPRESSION))) {
+      case subquery: SubqueryExpression if bindConversions =>
+        // Static subqueries need the batch values but not the main plan's stateful-grouping
+        // barrier. In particular, a nondeterministic value is not legal in a subquery's sort.
+        val bound = withBatchTimestamp(subquery.plan, batchTimestampMs)
+        subquery.withNewPlan(bound.transformAllExpressionsWithPruning(
+          _.containsPattern(CURRENT_LIKE)) {
+          case timestamp: CurrentBatchTimestamp => timestamp.toLiteral
+        })
       case ct: CurrentTimestamp =>
         // CurrentTimestamp is not TimeZoneAwareExpression while CurrentBatchTimestamp is.
         // Without TimeZoneId, CurrentBatchTimestamp is unresolved. Here, we use an explicit
@@ -1823,6 +1840,8 @@ object MicroBatchExecution {
       case cd: CurrentDate =>
         CurrentBatchTimestamp(batchTimestampMs, cd.dataType, cd.timeZoneId)
     }
+    if (bindConversions) BatchTimeConversions(rewritten, batchTimestampMs) else rewritten
+  }
 
   /**
    * Default sink name used when sink evolution is disabled or no explicit name is provided.

@@ -38,6 +38,48 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
 class OffsetSeqLogSuite extends SharedSparkSession {
   import testImplicits._
 
+  test("old checkpoints retain planning-time datetime conversions") {
+    val entry = SQLConf.STREAMING_BATCH_TIME_CONVERSIONS_ENABLED
+    val metadatas = Seq(OffsetSeqMetadata(), OffsetSeqMetadataV2(0, 0, Map.empty))
+    metadatas.foreach { metadata =>
+      assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+      val restored = new SQLConf
+      val startup = new SQLConf
+      Seq(restored, startup).foreach(_.setConf(entry, true))
+      OffsetSeqMetadata.setSessionConf(metadata, restored)
+      OffsetSeqMetadata.setConfWithoutLogging(metadata, startup)
+      assert(!restored.getConf(entry))
+      assert(!startup.getConf(entry))
+    }
+  }
+
+  test("new checkpoints enable batch-time datetime conversions by default") {
+    val entry = SQLConf.STREAMING_BATCH_TIME_CONVERSIONS_ENABLED
+    val metadata = OffsetSeqMetadata(0, 0, spark.conf)
+    assert(metadata.conf.get(entry.key).contains("true"))
+  }
+
+  test("checkpoints pin batch-time datetime conversions across restarts") {
+    val entry = SQLConf.STREAMING_BATCH_TIME_CONVERSIONS_ENABLED
+    Seq(false, true).foreach { enabled =>
+      withSQLConf(entry.key -> enabled.toString,
+          SQLConf.STATEFUL_SHUFFLE_PARTITIONS_INTERNAL.key -> "1") {
+        val metadatas = Seq(
+          OffsetSeqMetadata(0, 0, spark.conf), OffsetSeqMetadataV2(0, 0, spark.conf))
+        metadatas.foreach { metadata =>
+          assert(metadata.conf.get(entry.key).contains(enabled.toString))
+          val restored = new SQLConf
+          val startup = new SQLConf
+          Seq(restored, startup).foreach(_.setConf(entry, !enabled))
+          OffsetSeqMetadata.setSessionConf(metadata, restored)
+          OffsetSeqMetadata.setConfWithoutLogging(metadata, startup)
+          assert(restored.getConf(entry) == enabled)
+          assert(startup.getConf(entry) == enabled)
+        }
+      }
+    }
+  }
+
   test("SPARK-60850: old checkpoints disable join event-time retention") {
     val entry = SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS
     val (_, offsets) = readFromResource("offset-log-version-2.1.0")

@@ -846,7 +846,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
    * @param input A trimmed string
    * @return Some special value in lower case or None.
    */
-  private def extractSpecialValue(input: String): Option[String] = {
+  private[sql] def extractSpecialValue(input: String): Option[String] = {
     def isValid(value: String, timeZoneId: String): Boolean = {
       // Special value can be without any time zone
       if (timeZoneId.isEmpty) return true
