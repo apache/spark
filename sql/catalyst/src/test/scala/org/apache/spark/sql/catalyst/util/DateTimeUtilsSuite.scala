@@ -1747,6 +1747,12 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     checkStringToTime("1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
+    // SPARK-52351: The T prefix is recognized after leading whitespace is trimmed.
+    checkStringToTime(" T1:02:3.04", Some(localTime(hour = 1, minute = 2, sec = 3, micros = 40000)))
+    checkStringToTime("\t T1:02:3.04\r", Some(localTime(hour = 1, minute = 2, sec = 3,
+      micros = 40000)))
+    checkStringToTime(" T1:02:03 PM", Some(localTime(hour = 13, minute = 2, sec = 3)))
+    checkStringToTime(" +T1:02:03", None)
 
     // Invalid 24-hour format tests (out of range).
     Seq("24:00:00", "25:00:00", "-1:00:00", "23:60:00", "23:00:60", "99:99:99").foreach {
