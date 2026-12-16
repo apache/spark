@@ -177,8 +177,8 @@ class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class PythonDataSourceLookupPlanningTests(unittest.TestCase):
     """
-    Tests of the driver-side lookup planning workers, run without a Spark session: the lookup
-    support of a class, from `data_source_lookup_support`, and the lookup planning of
+    Tests of the driver-side lookup planning, run without a Spark session: the lookup support of a
+    class, which registration reads with `_lookup_support`, and the lookup planning of
     `plan_data_source_lookup`.
     """
 
@@ -187,22 +187,6 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
         from pyspark.serializers import write_with_length
 
         write_with_length(value.encode("utf-8"), infile)
-
-    def _lookup_support(self, data_source_cls):
-        """Runs `data_source_lookup_support` and returns its (lookupReader, reader) flags."""
-        from pyspark.serializers import CloudPickleSerializer, read_int
-
-        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
-            from pyspark.sql.worker import data_source_lookup_support
-
-        infile = io.BytesIO()
-        CloudPickleSerializer()._write_with_length(data_source_cls, infile)
-        infile.seek(0)
-        outfile = io.BytesIO()
-        data_source_lookup_support._main(infile, outfile)
-
-        outfile.seek(0)
-        return read_int(outfile), read_int(outfile)
 
     def _run_planner(self, reader, candidates, filters=(), filter_pushdown=True, outfile=None):
         """
@@ -332,7 +316,7 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
             def name(cls):
                 return "inherited_hint_mode"
 
-        # No data source is created, so none of its code runs.
+        # No data source is created and name() is not called, so none of its code runs.
         class FailingDataSource(LookupOnlyDataSource):
             def __init__(self, options):
                 raise AssertionError("a data source was created")
@@ -341,16 +325,20 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
             def name(cls):
                 raise AssertionError("name() was called")
 
+        from pyspark.sql.datasource import _lookup_support
+
         for data_source_cls, flags in [
-            (PlainDataSource, (0, 1)),
-            (HintModeDataSource, (1, 1)),
-            (LookupOnlyDataSource, (1, 0)),
-            (WriteOnlyDataSource, (0, 0)),
-            (InheritedHintModeDataSource, (1, 1)),
-            (FailingDataSource, (1, 0)),
+            (PlainDataSource, (False, True)),
+            (HintModeDataSource, (True, True)),
+            (LookupOnlyDataSource, (True, False)),
+            (WriteOnlyDataSource, (False, False)),
+            (InheritedHintModeDataSource, (True, True)),
+            (FailingDataSource, (True, False)),
+            # Spark reports a class that is not a DataSource when it creates the data source.
+            (object, (False, False)),
         ]:
             with self.subTest(data_source=data_source_cls.__name__):
-                self.assertEqual(self._lookup_support(data_source_cls), flags)
+                self.assertEqual(_lookup_support(data_source_cls), flags)
 
     def test_plan_lookup_decodes_every_candidate_shape(self):
         from pyspark.sql.datasource import LookupParameter

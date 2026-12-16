@@ -1212,12 +1212,12 @@ class Git:
     DryRunGit() for a dry run.
     """
 
-    def run(self, cmd):
+    def run(self, cmd, env=None):
         print(cmd)
         if isinstance(cmd, list):
-            return subprocess.check_output(cmd).decode("utf-8")
+            return subprocess.check_output(cmd, env=env).decode("utf-8")
         else:
-            return subprocess.check_output(cmd.split(" ")).decode("utf-8")
+            return subprocess.check_output(cmd.split(" "), env=env).decode("utf-8")
 
     def push(self, remote, local_ref, remote_ref, force=False):
         """Only a forced push sends a "+" refspec.
@@ -2920,8 +2920,10 @@ def _do_cherry_pick(pr_num, merge_hash, pick_ref, title="", pending_sibling=None
         msg = "Okay, please fix any conflicts and 'git add' conflicting files... Finished?"
         continue_maybe(msg, True)
         if git.run("git rev-parse HEAD").strip() == pick_head:
-            # Important to use `scissors` and `--edit` otherwise git will strip lines starting
-            # with `#` when calling `--continue`. See: https://github.com/apache/spark/pull/58214
+            # `--edit` is required: `--no-edit` forces `--cleanup=strip`, and `scissors` only
+            # applies with an editor, so lines starting with `#` would be lost. GIT_EDITOR=:
+            # (git's no-op editor) keeps the message as-is; stdout is captured, so a terminal
+            # editor can't draw.
             git.run(
                 [
                     "git",
@@ -2930,7 +2932,8 @@ def _do_cherry_pick(pr_num, merge_hash, pick_ref, title="", pending_sibling=None
                     "cherry-pick",
                     "--continue",
                     "--edit",
-                ]
+                ],
+                env=dict(os.environ, GIT_EDITOR=":"),
             )
         else:
             print("Cherry-pick already completed manually; continuing with the backport.")
@@ -3506,22 +3509,29 @@ def format_jira_verification(
     resolution=None,
     use_color=False,
     is_followup=False,
+    is_wrapped=False,
 ):
     """Render the JIRA-vs-PR match block shown before merging.
 
     Places the PR title next to the linked ticket's summary so the committer can
     eyeball whether they match, flags a ticket that is already Resolved/Closed
-    (a fresh merge should target an open ticket), and scores how much the PR title
-    and the JIRA summary overlap -- a low score suggests the wrong ticket. Pure
-    formatting so it is covered by the inline doctests. ``use_color`` wraps the
-    warnings in the same red as ``print_error``; it is left off in the doctests so
-    the expected output stays plain text.
+    (a fresh merge should target an open ticket; see ``is_wrapped`` for the exception),
+    and scores how much the PR title and the JIRA summary overlap -- a low score
+    suggests the wrong ticket. Pure formatting so it is covered by the inline doctests.
+    ``use_color`` wraps the warnings in the same red as ``print_error``; it is left off
+    in the doctests so the expected output stays plain text.
 
     ``is_followup`` suppresses the low-similarity warning: a [FOLLOWUP] PR title
     describes the fix it adds, not the original ticket, so it legitimately scores
     low against the JIRA summary. The score is still shown for reference, but with
     a note instead of a warning so the expected divergence isn't flagged as a
-    likely wrong ticket. The Resolved/Closed warning still applies.
+    likely wrong ticket. ``is_followup`` does not change the Resolved/Closed warning.
+
+    ``is_wrapped`` drops the Resolved/Closed warning for a ticket resolved as Fixed. A
+    ``Revert "..."`` / ``Reapply "..."`` title, in either direction, follows a change that
+    already fixed its ticket, and a revert only offers to reopen it, with No as the default,
+    so the ticket is normally still resolved as Fixed. Any other resolution is still warned
+    about, because neither JIRA path updates such a ticket (see :func:`get_jira_issue`).
 
     >>> print(format_jira_verification(
     ...     42,
@@ -3570,10 +3580,47 @@ def format_jira_verification(
       Status:  In Progress
       Type:    Bug
       Match:   0.00   (FOLLOWUP: title intentionally differs, not checked)
+
+    With ``is_wrapped``, a ticket resolved as Fixed is not warned about; another
+    resolution, or a status other than Resolved/Closed, is shown as before; without
+    ``is_wrapped``, a ticket resolved as Fixed is still warned about:
+
+    >>> def status_line(status, resolution, is_wrapped=True):
+    ...     return format_jira_verification(
+    ...         42, 'Revert "[SPARK-1][SQL] Add a cache"', "SPARK-1", "Add a cache",
+    ...         status, "Bug", resolution=resolution, is_wrapped=is_wrapped,
+    ...     ).splitlines()[3]
+    >>> for status, resolution in (("Resolved", "Fixed"), ("Closed", "Fixed"),
+    ...                            ("Resolved", "Duplicate"), ("Closed", None),
+    ...                            ("Reopened", None)):
+    ...     print(status_line(status, resolution))
+      Status:  Resolved (Fixed)
+      Status:  Closed (Fixed)
+      Status:  Resolved (Duplicate)   <-- WARNING: already Resolved/Closed
+      Status:  Closed   <-- WARNING: already Resolved/Closed
+      Status:  Reopened
+    >>> print(status_line("Resolved", "Fixed", is_wrapped=False))
+      Status:  Resolved (Fixed)   <-- WARNING: already Resolved/Closed
+
+    Both flags together drop both warnings, but check_linked_jira_issues() never passes
+    both: for a follow-up inside the wrappers it passes ``is_wrapped=False``, so the
+    Resolved/Closed warning stays, as for a plain follow-up (see
+    ``CheckLinkedJiraIssuesTests`` in ``dev/prmerge/tests/test_jira_flow.py``):
+
+    >>> print(format_jira_verification(
+    ...     42, 'Revert "[SPARK-1][SQL][FOLLOWUP] Fix a typo"', "SPARK-1", "Add a cache",
+    ...     "Resolved", "Bug", resolution="Fixed", is_followup=True, is_wrapped=True,
+    ... ))
+    === Verify JIRA matches PR #42 ===
+    PR title:  Revert "[SPARK-1][SQL][FOLLOWUP] Fix a typo"
+    JIRA SPARK-1: Add a cache
+      Status:  Resolved (Fixed)
+      Type:    Bug
+      Match:   0.00   (FOLLOWUP: title intentionally differs, not checked)
     """
     status_warning = ""
     resolution_suffix = " (%s)" % resolution if resolution else ""
-    if status in ("Resolved", "Closed"):
+    if status in ("Resolved", "Closed") and not (is_wrapped and resolution == "Fixed"):
         status_warning = "   <-- WARNING: already Resolved/Closed"
         if use_color:
             status_warning = red(status_warning)
@@ -3662,11 +3709,17 @@ def check_linked_jira_issues(pr_num, title):
     # reference the wrong ticket -- e.g. mistaking a GitHub PR number in the body
     # ("Closes #NNNNN") for a SPARK JIRA id -- which resolves an unrelated ticket on merge.
     # Show the PR title next to each ticket's summary, warn when a ticket is already
-    # Resolved/Closed (a fresh merge should target an open one), and require confirmation.
+    # Resolved/Closed (a fresh merge should target an open one; see below for the exception),
+    # and require confirmation.
     # For [FOLLOWUP] PRs the title describes the follow-up fix rather than the ticket, so
     # its low similarity to the JIRA summary is expected and the warning is suppressed.
     # The tag is read inside Revert/Reapply wrappers too.
     is_followup = "FOLLOWUP" in leading_title_tags(title)
+    # A Revert/Reapply title normally targets a ticket resolved as Fixed, so that one is
+    # not warned about (see format_jira_verification). A follow-up inside the wrappers is
+    # still warned about, as a plain follow-up is: its similarity check is skipped, so the
+    # status warning is left to prompt a look at the ticket.
+    is_wrapped = bool(_unwrap_wrappers(title)[1]) and not is_followup
     for jira_id, issue in linked_issues:
         print()
         print(
@@ -3682,6 +3735,7 @@ def check_linked_jira_issues(pr_num, title):
                 ),
                 use_color=True,
                 is_followup=is_followup,
+                is_wrapped=is_wrapped,
             )
         )
         if get_input("Does %s match this PR? (y/N): " % jira_id, ["y", "n", ""]) != "y":
@@ -4054,7 +4108,7 @@ def remove_jira_fix_versions(issue, merge_branches):
     )
     for warning in warnings:
         print_error(warning)
-    print("Revert merged into: %s" % ", ".join(merge_branches))
+    print("Revert merged into: %s" % _joined(merge_branches))
     print("JIRA issue %s has fix version(s): %s" % (issue.key, existing_names))
     print("Available unreleased fix version(s) to remove: %s" % sorted(available_names))
     while True:
@@ -4316,31 +4370,75 @@ def jira_action(title: str) -> tuple[str, list[str]]:
     return ("revert" if _is_net_revert(_unwrap_wrappers(title)[1]) else "resolve"), jira_ids
 
 
-def update_jira_for_pr(pr_num, title, merge_branches):
+def update_jira_for_pr(pr_num, title, merge_branches, pr_title=None):
     """Resolve or revert the JIRA ticket(s) of a merged ``title``.
 
-    Everything is read from ``title``: :func:`jira_action` decides whether JIRA is skipped
-    and otherwise whether the ticket(s) are reverted, which removes fix versions, or
-    resolved, and the component tags of a resolved title are reconciled with an unresolved
-    ticket. On a merge, ``title`` is the result of :func:`prepare_merge_title`, which wrote
-    the normalized components into it. On a backport, it is the merge commit subject (see
+    When JIRA is reachable, everything is read from ``title``: :func:`jira_action` decides
+    whether JIRA is skipped and otherwise whether the ticket(s) are resolved or reverted (a
+    revert offers to remove unreleased fix versions and to reopen a resolved ticket), and the
+    component tags of a resolved title are reconciled with an unresolved ticket. On a merge,
+    ``title`` is the result of :func:`prepare_merge_title`, which wrote the normalized
+    components into it. On a backport, it is the merge commit subject (see
     :func:`committed_title`), which an older version of this script may have committed;
-    the current PR title as is, apart from surrounding whitespace, if the committer chose
-    it (see :func:`jira_title_for_backport`); or the prepared PR title when the commit has
-    no merge footer of the PR (see :func:`title_for_run`). So the components are
-    normalized again here. The components of a Revert/Reapply title, or of a title that
+    the current PR title as is, apart from surrounding whitespace, if the committer chose it
+    (see :func:`jira_title_for_backport`); or the prepared PR title when the commit has no
+    merge footer of the PR (see :func:`title_for_run`). So the components are normalized
+    again here. The components of a Revert/Reapply title, or of a title that
     :meth:`Title.parse` rejects, are not reconciled.
+
+    When JIRA is disabled for this run, nothing is updated, and the message names
+    ``merge_branches``, the branches the change or the revert landed on (``main()``'s
+    ``picks.landed``; see :class:`_PickLedger`), and asks to
+    reconcile manually what the update would have done (see :func:`describe_jira_action`),
+    except for a title with skip tags, which leaves nothing to reconcile, as
+    :func:`jira_update_summary` says before the push. On a backport
+    of a commit with the PR's merge footer, ``main()`` passes the current PR title as
+    ``pr_title``; when it would update JIRA differently, :func:`jira_title_for_backport` has
+    just shown both titles, and the message refers to them instead.
     """
+    action, detail = jira_action(title)
     if jira_disabled:
-        # JIRA was disabled at startup (unreachable); nothing to update.
+        # JIRA was disabled at startup (unreachable); nothing to update. The disabled message
+        # comes first even for a title with skip tags, so the committer is told that JIRA was
+        # disabled.
+        # merge_branches is main()'s picks.landed (see _PickLedger): the target branch; on a
+        # backport, or on a merge of a backport PR, also the release branches with the merge
+        # footer of the PR (of its original PR, for a backport PR); and the release branches
+        # a pick of this run was pushed to directly (see _landed). A branch with only a
+        # backport PR is not among them. Which fix versions they call for is left to the committer:
+        # the JIRA update would only propose them, from JIRA's unreleased versions and the fix
+        # versions the ticket records, neither of which is known with JIRA disabled.
+        branches = _joined(merge_branches)
+        if titles_differ_for_jira(title, pr_title):
+            # Either title may apply, so the message names neither direction, nor what landed:
+            # "the change" is the resolve direction below, and "the PR" would be wrong for a
+            # backport of a merged backport PR, whose footer branches hold its original PR.
+            todo = (
+                "Landed on: %s. Reconcile JIRA manually for the title that applies, "
+                "shown above." % branches
+            )
+        elif action == "skip":
+            todo = "JIRA would be skipped anyway, as the title %s has %s." % (
+                title.strip(),
+                _bracketed(detail),
+            )
+        else:
+            # "The revert" names what "the revert's branches" in describe_jira_action()'s
+            # text refers to.
+            todo = (
+                "The %s landed on %s. Reconcile manually what the JIRA update would have "
+                "done: %s. %s."
+                % (
+                    "revert" if action == "revert" else "change",
+                    branches,
+                    describe_jira_action(action, detail, disabled=True),
+                    _left_as_is(disabled=True, sentence=True),
+                )
+            )
         print()
-        print_error(
-            f"JIRA is disabled; skipping JIRA update for PR #{pr_num}. "
-            f"Reconcile the ticket(s) manually."
-        )
+        print_error(f"JIRA is disabled; skipping JIRA update for PR #{pr_num}. {todo}")
         return
 
-    action, detail = jira_action(title)
     if action == "skip":
         print()
         print_error(
@@ -4382,6 +4480,84 @@ def _bracketed(tags):
     return ", ".join("[%s]" % tag for tag in tags)
 
 
+def _joined(items: list[str]) -> str:
+    """Join ``items`` for a message: ``a``, ``a and b``, ``a, b and c``.
+
+    >>> [_joined(items) for items in ([], ["a"], ["a", "b"], ["a", "b", "c"])]
+    ['', 'a', 'a and b', 'a, b and c']
+    """
+    if len(items) < 2:
+        return "".join(items)
+    return "%s and %s" % (", ".join(items[:-1]), items[-1])
+
+
+def _left_as_is(disabled: bool = False, sentence: bool = False) -> str:
+    """Say that a ticket resolved other than as Fixed is not updated (see get_jira_issue).
+
+    ``sentence`` starts it with a capital letter, without lowering ``Fixed``.
+
+    >>> print(_left_as_is())
+    a ticket resolved other than as Fixed is left as is
+    >>> print(_left_as_is(disabled=True))
+    a ticket resolved other than as Fixed would be left as is
+    >>> print(_left_as_is(sentence=True))
+    A ticket resolved other than as Fixed is left as is
+    """
+    text = "a ticket resolved other than as Fixed %s left as is" % (
+        "would be" if disabled else "is"
+    )
+    return text[0].upper() + text[1:] if sentence else text
+
+
+def describe_jira_action(action: str, detail: list[str], disabled: bool = False) -> str:
+    """Say what :func:`update_jira_for_pr` does for an ``(action, detail)`` of :func:`jira_action`.
+
+    The verbs follow the JIRA paths: a resolve of a ticket that is already resolved as
+    Fixed offers to add fix versions, adding none by default, and may offer to correct the
+    Affects Version/s (see :func:`resolve_jira_issue`), and a revert offers to remove
+    unreleased fix versions, by default those of the revert's branches (see
+    :func:`remove_jira_fix_versions`), then to reopen a resolved ticket (see
+    :func:`revert_jira_issue`). With no leading id, the ticket is entered at a prompt;
+    ``disabled`` says that JIRA is disabled for this run, so that no prompt comes, and the
+    ticket is named without it, as the ticket of the change, or of the reverted change, if
+    any: the title may still name it elsewhere, e.g. after another tag or inside a
+    misspelled wrapper.
+
+    >>> describe_jira_action("resolve", ["SPARK-1"])
+    'resolve SPARK-1, or offer to add fix versions to it'
+    >>> describe_jira_action("revert", ["SPARK-1", "SPARK-2"])  # doctest: +NORMALIZE_WHITESPACE
+    "offer to remove the unreleased fix versions of the revert's branches from SPARK-1 and
+    SPARK-2, and to reopen them if resolved"
+    >>> describe_jira_action("resolve", ["SPARK-1", "SPARK-2", "SPARK-3"])
+    'resolve SPARK-1, SPARK-2 and SPARK-3, or offer to add fix versions to them'
+    >>> describe_jira_action("resolve", [])
+    'resolve a ticket entered at the prompt, or offer to add fix versions to it'
+    >>> describe_jira_action("resolve", [], disabled=True)
+    "resolve the change's ticket, if any, or offer to add fix versions to it"
+    >>> describe_jira_action("skip", ["MINOR"])
+    'skip JIRA ([MINOR])'
+    """
+    if action == "skip":
+        return "skip JIRA (%s)" % _bracketed(detail)
+    if detail:
+        ids = _joined(detail)
+    elif not disabled:
+        ids = "a ticket entered at the prompt"
+    else:
+        ids = (
+            "the reverted change's ticket, if any"
+            if action == "revert"
+            else "the change's ticket, if any"
+        )
+    them = "them" if len(detail) > 1 else "it"
+    if action == "revert":
+        return (
+            "offer to remove the unreleased fix versions of the revert's branches "
+            "from %s, and to reopen %s if resolved" % (ids, them)
+        )
+    return "resolve %s, or offer to add fix versions to %s" % (ids, them)
+
+
 def committed_title_notice(subject: str, pr_title: str) -> Optional[str]:
     """Say that ``subject`` and ``pr_title`` would update JIRA differently, or return None.
 
@@ -4391,15 +4567,25 @@ def committed_title_notice(subject: str, pr_title: str) -> Optional[str]:
     A resolve of a ticket that is already resolved as Fixed offers to add fix versions, and
     may offer to correct the Affects Version/s, without reconciling components (see
     :func:`resolve_jira_issue`); a ticket resolved other than as Fixed is left as is (see
-    :func:`get_jira_issue`).
+    :func:`get_jira_issue`). The caveat ends with "either way" only when both titles would
+    update a ticket.
 
-    >>> print(committed_title_notice(
+    The notice is shown below with long lines wrapped at 88 columns, keeping their indent:
+
+    >>> import textwrap
+    >>> def show(notice):
+    ...     for line in notice.splitlines():
+    ...         indent = " " * (len(line) - len(line.lstrip()))
+    ...         print(textwrap.fill(line, 88, subsequent_indent=indent + "   ",
+    ...                             break_on_hyphens=False))
+    >>> show(committed_title_notice(
     ...     'Revert "Revert "[SPARK-1][SQL] Fix""', ' Revert "[SPARK-1][SQL] Fix" '))
     The merge commit subject and the current PR title would update JIRA differently:
       merge commit subject: Revert "Revert "[SPARK-1][SQL] Fix""
-        -> resolve SPARK-1, or add fix versions to it
+        -> resolve SPARK-1, or offer to add fix versions to it
       current PR title:     Revert "[SPARK-1][SQL] Fix"
-        -> offer to remove fix versions from SPARK-1, and to reopen it if resolved
+        -> offer to remove the unreleased fix versions of the revert's branches from
+           SPARK-1, and to reopen it if resolved
     A ticket resolved other than as Fixed is left as is either way.
     >>> print(committed_title_notice(
     ...     "[SPARK-1][SQL][FOLLOWUP] Fix", "  [SPARK-2][SPARK-3][SQL] Fix  "))
@@ -4407,10 +4593,29 @@ def committed_title_notice(subject: str, pr_title: str) -> Optional[str]:
       merge commit subject: [SPARK-1][SQL][FOLLOWUP] Fix
         -> skip JIRA ([FOLLOWUP])
       current PR title:     [SPARK-2][SPARK-3][SQL] Fix
-        -> resolve SPARK-2 and SPARK-3, or add fix versions to them
-    A ticket resolved other than as Fixed is left as is either way.
+        -> resolve SPARK-2 and SPARK-3, or offer to add fix versions to them
+    A ticket resolved other than as Fixed is left as is.
     >>> print(committed_title_notice("[SPARK-1][SQL] Fix", "Fix").splitlines()[-2])
-        -> resolve a ticket entered at the prompt, or add fix versions to it
+        -> resolve a ticket entered at the prompt, or offer to add fix versions to it
+
+    With JIRA disabled for this run, :func:`jira_title_for_backport` prints the notice
+    without the question, so it still says what each title would do, except that a title
+    with no leading id names the ticket without the prompt that will not come, and the
+    caveat says "would be":
+
+    >>> from unittest.mock import patch
+    >>> enabled = committed_title_notice("[SPARK-1][SQL][FOLLOWUP] Fix", "[SPARK-1][SQL] Fix")
+    >>> with patch.dict(committed_title_notice.__globals__, jira_disabled=True):
+    ...     disabled = committed_title_notice("[SPARK-1][SQL][FOLLOWUP] Fix", "[SPARK-1][SQL] Fix")
+    ...     no_id = committed_title_notice("[SPARK-1][SQL] Fix", "Fix")
+    >>> disabled.splitlines()[:-1] == enabled.splitlines()[:-1]
+    True
+    >>> print(disabled.splitlines()[-1])
+    A ticket resolved other than as Fixed would be left as is.
+    >>> print(no_id.splitlines()[-2])
+        -> resolve the change's ticket, if any, or offer to add fix versions to it
+    >>> print(no_id.splitlines()[-1])
+    A ticket resolved other than as Fixed would be left as is either way.
 
     Titles that update the same tickets in the same direction, or that both skip JIRA, are
     not reported, whatever their components, text, case, or whitespace:
@@ -4436,31 +4641,206 @@ def committed_title_notice(subject: str, pr_title: str) -> Optional[str]:
         action, detail = action_detail
         return "skip" if action == "skip" else (action, sorted(detail))
 
-    def described(action_detail):
-        action, detail = action_detail
-        if action == "skip":
-            return "skip JIRA (%s)" % _bracketed(detail)
-        ids = " and ".join(detail) or "a ticket entered at the prompt"
-        them = "them" if len(detail) > 1 else "it"
-        if action == "revert":
-            return "offer to remove fix versions from %s, and to reopen %s if resolved" % (
-                ids,
-                them,
-            )
-        return "resolve %s, or add fix versions to %s" % (ids, them)
-
     if compared(subject_action) == compared(pr_title_action):
         return None
+    # The caveat is about the tickets that would be updated, so "either way" only when both are.
+    both_update = subject_action[0] != "skip" and pr_title_action[0] != "skip"
     return "\n".join(
         [
             "The merge commit subject and the current PR title would update JIRA differently:",
             "  merge commit subject: %s" % subject,
-            "    -> %s" % described(subject_action),
+            "    -> %s" % describe_jira_action(*subject_action, disabled=jira_disabled),
             "  current PR title:     %s" % pr_title,
-            "    -> %s" % described(pr_title_action),
-            "A ticket resolved other than as Fixed is left as is either way.",
+            "    -> %s" % describe_jira_action(*pr_title_action, disabled=jira_disabled),
+            "%s%s."
+            % (_left_as_is(jira_disabled, sentence=True), " either way" if both_update else ""),
         ]
     )
+
+
+def titles_differ_for_jira(title: str, pr_title: Optional[str]) -> bool:
+    """Return whether :func:`jira_title_for_backport` shows ``title`` and ``pr_title``.
+
+    ``pr_title`` is the current PR title on a backport of a commit with the PR's merge
+    footer, and None otherwise; the notice is shown when the two would update JIRA
+    differently (see :func:`committed_title_notice`).
+
+    >>> titles_differ_for_jira("[SPARK-1][SQL] Fix", None)
+    False
+    >>> titles_differ_for_jira("[SPARK-1][SQL] Fix", " [SPARK-1][CORE] Fixed ")
+    False
+    >>> titles_differ_for_jira("[SPARK-1][SQL] Fix", "[SPARK-2][SQL] Fix")
+    True
+    """
+    return pr_title is not None and committed_title_notice(title, pr_title) is not None
+
+
+def jira_update_summary(title: str, pr_title: Optional[str] = None, *, merging: bool) -> str:
+    """Say, before anything is pushed, what the JIRA update at the end of the run will do.
+
+    ``main()`` prints this before anything is pushed: on a merge (``merging=True``) before
+    the push, for the title it commits, and on a backport (``merging=False``) before the
+    cherry-picks, for the title the JIRA update reads (see :func:`title_for_run`). It reads
+    ``title`` with :func:`jira_action`, as :func:`update_jira_for_pr` does at the end;
+    both calls see the same title, so they agree. The one exception is a backport of a
+    commit with the PR's merge footer, which passes the current PR title as ``pr_title``:
+    when that would update JIRA differently, :func:`jira_title_for_backport` asks right
+    before the JIRA update whether to read it instead, and this says so.
+
+    When JIRA is disabled for this run, nothing is updated or asked, and this says so:
+
+    - on a backport where :func:`jira_title_for_backport` would ask, that it will show both
+      titles at the end of the run, each with what it would do, so that the committer
+      reconciles JIRA manually for the one that applies;
+    - for a title with skip tags, the tags, as when JIRA is enabled, since there is nothing
+      to reconcile;
+    - otherwise, to reconcile manually what the JIRA update would do, in the words used
+      when JIRA is enabled, except that no prompt is mentioned, with the caveat about other
+      resolutions. On a merge, the update comes only once the change is pushed, since
+      declining to merge ends the run first; on a backport, the change is already on the
+      target branch, and the update comes after the cherry-picks, also when a pick only
+      opens a backport PR or aborts the run, or when there is nothing to pick.
+
+    ``merging`` has no default, so that no caller gets the merge wording on a backport.
+
+    The line is shown below split at each ``; ``, with long parts wrapped:
+
+    >>> import textwrap
+    >>> from unittest.mock import patch
+    >>> def summary(title, pr_title=None, disabled=False, merging=None):
+    ...     # Only a backport passes the current PR title.
+    ...     merging = pr_title is None if merging is None else merging
+    ...     with patch.dict(jira_update_summary.__globals__, jira_disabled=disabled):
+    ...         line = jira_update_summary(title, pr_title, merging=merging)
+    ...     assert "\\n" not in line
+    ...     for part in line.split("; "):
+    ...         print(textwrap.fill(part, 88, subsequent_indent="  ", break_on_hyphens=False))
+    >>> summary("[SPARK-1][SQL] Fix")
+    resolve SPARK-1, or offer to add fix versions to it
+    a ticket resolved other than as Fixed is left as is
+    >>> summary('Revert "[SPARK-1][SQL] Fix"')
+    offer to remove the unreleased fix versions of the revert's branches from SPARK-1, and
+      to reopen it if resolved
+    a ticket resolved other than as Fixed is left as is
+    >>> summary("[MINOR][SQL] Fix")
+    skip JIRA ([MINOR])
+    >>> summary("[SPARK-1][SPARK-2][SQL] Fix", disabled=True)
+    JIRA is disabled for this run
+    at the end of the run, once the change is pushed, reconcile manually what the JIRA
+      update would do: resolve SPARK-1 and SPARK-2, or offer to add fix versions to them
+    a ticket resolved other than as Fixed would be left as is
+    >>> summary("Fix", disabled=True)
+    JIRA is disabled for this run
+    at the end of the run, once the change is pushed, reconcile manually what the JIRA
+      update would do: resolve the change's ticket, if any, or offer to add fix versions to
+      it
+    a ticket resolved other than as Fixed would be left as is
+    >>> summary('Revert "[SPARK-1][SQL] Fix"', disabled=True)
+    JIRA is disabled for this run
+    at the end of the run, once the change is pushed, reconcile manually what the JIRA
+      update would do: offer to remove the unreleased fix versions of the revert's branches
+      from SPARK-1, and to reopen it if resolved
+    a ticket resolved other than as Fixed would be left as is
+    >>> summary('Revert "Fix"', disabled=True)
+    JIRA is disabled for this run
+    at the end of the run, once the change is pushed, reconcile manually what the JIRA
+      update would do: offer to remove the unreleased fix versions of the revert's branches
+      from the reverted change's ticket, if any, and to reopen it if resolved
+    a ticket resolved other than as Fixed would be left as is
+    >>> summary("[SPARK-1][SQL][FOLLOWUP] Fix", disabled=True)
+    skip JIRA ([FOLLOWUP])
+    JIRA is also disabled for this run
+
+    On a backport, the change is already on the target branch, and the update comes after
+    the cherry-picks however they end:
+
+    >>> summary("[SPARK-1][SQL] Fix", disabled=True, merging=False)
+    JIRA is disabled for this run
+    at the end of the run, after the cherry-picks, reconcile manually what the JIRA update
+      would do: resolve SPARK-1, or offer to add fix versions to it
+    a ticket resolved other than as Fixed would be left as is
+
+    On a backport, a current PR title that would update JIRA the same way is not mentioned,
+    while one that would not is, and the caveat about other resolutions is given once for
+    both titles:
+
+    >>> summary("[SPARK-1][SQL] Fix", " [SPARK-1][CORE] Fixed ")
+    resolve SPARK-1, or offer to add fix versions to it
+    a ticket resolved other than as Fixed is left as is
+    >>> summary("[SPARK-1][SQL] Fix", "[SPARK-2][SQL] Fix")
+    resolve SPARK-1, or offer to add fix versions to it
+    before the JIRA update, you will be asked whether to update JIRA from the current PR
+      title instead, which would resolve SPARK-2, or offer to add fix versions to it
+    a ticket resolved other than as Fixed is left as is
+    >>> summary("[MINOR][SQL] Fix", "[SPARK-2][SQL] Fix")
+    skip JIRA ([MINOR])
+    before the JIRA update, you will be asked whether to update JIRA from the current PR
+      title instead, which would resolve SPARK-2, or offer to add fix versions to it
+    a ticket resolved other than as Fixed is left as is
+    >>> summary("[SPARK-1][SQL] Fix", "[SPARK-1][SQL][FOLLOWUP] Fix")
+    resolve SPARK-1, or offer to add fix versions to it
+    before the JIRA update, you will be asked whether to update JIRA from the current PR
+      title instead, which would skip JIRA ([FOLLOWUP])
+    a ticket resolved other than as Fixed is left as is
+
+    With JIRA disabled, a current PR title that would update JIRA the same way is not
+    mentioned either, while for one that would not, the line defers to the notice shown at
+    the end of the run, which gives the caveat:
+
+    >>> summary("[SPARK-1][SQL] Fix", " [SPARK-1][CORE] Fixed ", disabled=True)
+    JIRA is disabled for this run
+    at the end of the run, after the cherry-picks, reconcile manually what the JIRA update
+      would do: resolve SPARK-1, or offer to add fix versions to it
+    a ticket resolved other than as Fixed would be left as is
+    >>> summary("[SPARK-1][SQL] Fix", "[SPARK-2][SQL] Fix", disabled=True)
+    JIRA is disabled for this run
+    at the end of the run, the merge commit subject and the current PR title will be shown
+      with what each would do, without a question
+    then reconcile JIRA manually for the one that applies
+    >>> summary("[MINOR][SQL] Fix", "[SPARK-2][SQL] Fix", disabled=True)
+    JIRA is disabled for this run
+    at the end of the run, the merge commit subject and the current PR title will be shown
+      with what each would do, without a question
+    then reconcile JIRA manually for the one that applies
+    """
+    action, detail = jira_action(title)
+    # What the current PR title would do, when jira_title_for_backport() will show it.
+    pr_title_action = None
+    # The None check is repeated only so that type checkers know pr_title is a str.
+    if pr_title is not None and titles_differ_for_jira(title, pr_title):
+        pr_title_action = jira_action(pr_title.strip())
+    if jira_disabled:
+        if pr_title_action is not None:
+            return (
+                "JIRA is disabled for this run; at the end of the run, the merge commit subject "
+                "and the current PR title will be shown with what each would do, without a "
+                "question; then reconcile JIRA manually for the one that applies"
+            )
+        if action == "skip":
+            return "%s; JIRA is also disabled for this run" % describe_jira_action(action, detail)
+        return (
+            "JIRA is disabled for this run; at the end of the run, %s, "
+            "reconcile manually what the JIRA update would do: "
+            "%s; %s"
+            % (
+                "once the change is pushed" if merging else "after the cherry-picks",
+                describe_jira_action(action, detail, disabled=True),
+                _left_as_is(disabled=True),
+            )
+        )
+
+    line = describe_jira_action(action, detail)
+    # The caveat is given once, when either title updates a ticket.
+    updates_ticket = action != "skip"
+    if pr_title_action is not None:
+        line += (
+            "; before the JIRA update, you will be asked whether to update JIRA from the "
+            "current PR title instead, which would %s" % describe_jira_action(*pr_title_action)
+        )
+        updates_ticket = updates_ticket or pr_title_action[0] != "skip"
+    if updates_ticket:
+        line += "; %s" % _left_as_is()
+    return line
 
 
 def jira_title_for_backport(subject: str, pr_title: str) -> str:
@@ -4475,7 +4855,7 @@ def jira_title_for_backport(subject: str, pr_title: str) -> str:
     surrounding whitespace: it is not prepared, so no component is asked for, and it is not
     checked with :func:`check_wrapped_title`; the notice has shown what it would do. When
     JIRA is disabled, the notice is printed without the question, so the committer knows
-    which title to reconcile by hand. In every other case ``subject`` is returned silently.
+    which title to reconcile manually. In every other case ``subject`` is returned silently.
 
     >>> from unittest.mock import Mock, patch
     >>> def choose(answer, pr_title, disabled=False):
@@ -4503,8 +4883,22 @@ def jira_title_for_backport(subject: str, pr_title: str) -> str:
     <BLANKLINE>
     The merge commit subject ...
     ('[SPARK-1][SQL] Fix', False)
+
+    With JIRA disabled, the whole notice is printed, as committed_title_notice() gives it:
+
+    >>> said = []
+    >>> with patch.dict(jira_title_for_backport.__globals__, print_error=said.append,
+    ...                 jira_disabled=True):
+    ...     print(jira_title_for_backport("[SPARK-1][SQL] Fix", "Fix"))
+    ...     said == [committed_title_notice("[SPARK-1][SQL] Fix", "Fix")]
+    <BLANKLINE>
+    [SPARK-1][SQL] Fix
+    True
     """
     notice = committed_title_notice(subject, pr_title)
+    # The same condition as titles_differ_for_jira(), which the line printed before the
+    # cherry-picks and the message of a disabled JIRA update use to tell whether this notice
+    # is shown.
     if notice is None:
         return subject
     print()
@@ -4520,14 +4914,15 @@ def jira_title_for_backport(subject: str, pr_title: str) -> str:
 def jira_ids_to_verify(title):
     """Leading JIRA ids of the PR title, for check_linked_jira_issues().
 
-    Empty -- after a printed reminder to reconcile by hand -- when JIRA was disabled for this
-    run, so both checks are skipped instead of failing on asf_jira being None.
+    Empty -- after a printed reminder to confirm the ticket(s) manually -- when JIRA was
+    disabled for this run, so both checks are skipped instead of failing on asf_jira being
+    None.
     """
     jira_ids = leading_jira_ids(title)
     if jira_disabled:
         print_error(
             f"JIRA is disabled; skipping the Epic/Umbrella check and ticket verification. "
-            f"Confirm {', '.join(jira_ids) or 'the linked ticket(s)'} manually."
+            f"Confirm {_joined(jira_ids) or 'the linked ticket(s)'} manually."
         )
         return []
     return jira_ids
@@ -4835,12 +5230,12 @@ def _unwrap_wrappers(title: str) -> tuple[str, list[str]]:
 def _is_net_revert(words: list[str]) -> bool:
     """Whether the wrapper words from :func:`_unwrap_wrappers` net to a revert.
 
-    A net revert takes the revert path of :func:`update_jira_for_pr`, which removes fix
-    versions instead of resolving. The direction is decided by all the wrappers (see
-    :func:`_unwrap_wrappers`), not only the outermost one: each ``Revert`` flips it, while
-    a ``Reapply``, which git uses for a revert of a revert, flips it twice and so leaves
-    it unchanged. So the title is a revert when it has an odd number of ``Revert``
-    wrappers.
+    A net revert takes the revert path of :func:`update_jira_for_pr`, which offers to remove
+    unreleased fix versions instead of resolving. The direction is decided by all the
+    wrappers (see :func:`_unwrap_wrappers`), not only the outermost one: each ``Revert``
+    flips it, while a ``Reapply``, which git uses for a revert of a revert, flips it twice
+    and so leaves it unchanged. So the title is a revert when it has an odd number of
+    ``Revert`` wrappers.
 
     >>> for t in ('[SPARK-1234][SQL] Fix',
     ...           'Revert "[SPARK-1234][SQL] Fix"',
@@ -5107,16 +5502,19 @@ def check_wrapped_title(title: str) -> None:
         keep = 'If the subject only quotes something, as in Rename "jobs" to ... or "launch" ...'
     else:
         return
-    if _is_net_revert(words):
-        direction = "a revert, which offers to remove fix versions"
-    else:
-        direction = "a re-land, which resolves the ticket or adds fix versions"
+    direction = "a revert" if _is_net_revert(words) else "a re-land"
     if jira_disabled:
-        update = "JIRA update (disabled for this run): would be %s" % direction
-        after = "reconcile the ticket by hand after the merge"
+        update = "JIRA update (disabled for this run): would be %s, which would %s" % (
+            direction,
+            describe_jira_action(*jira_action(title), disabled=True),
+        )
+        after = "reconcile the ticket manually at the end of the run"
     else:
-        update = "JIRA update: %s" % direction
-        after = "enter the JIRA id at the prompt after the merge, or leave it blank to skip"
+        update = "JIRA update: %s, which will %s" % (
+            direction,
+            describe_jira_action(*jira_action(title)),
+        )
+        after = "at the end of the run, enter the JIRA id at that prompt or leave it blank to skip"
     print_error(
         "\n".join(
             [
@@ -5209,7 +5607,8 @@ def initialize_jira():
     # A successful merge should resolve its ticket, so JIRA access is normally mandatory and we
     # bail out early -- before any git work -- on a missing library or credentials. But the ASF
     # JIRA instance is not always up; probe it first and, if it is unreachable or too slow, disable
-    # JIRA for this run (asf_jira stays None) and let the merge proceed, reconciling by hand later.
+    # JIRA for this run (asf_jira stays None) and let the run proceed, reconciling it manually
+    # later.
     global asf_jira, jira_disabled
     asf_jira = None
     jira_disabled = False
@@ -5220,7 +5619,8 @@ def initialize_jira():
         jira_disabled = True
         print_error(
             f"JIRA is unreachable or unhealthy ({reason}); disabling all JIRA steps for this "
-            f"merge. Resolve the associated ticket(s) manually."
+            f"run. What to reconcile manually, if anything, is shown before anything is pushed "
+            f"and at the end of the run."
         )
         return
 
@@ -5453,6 +5853,10 @@ def main():
         # and whose number _land_via_fork names its branches after.
         original = merge_footer_pr(message) or pr_num
         picks = _seed_picks(original, target_ref, branch_names)
+        # The current PR title, which the JIRA update may read instead of the committed subject.
+        backport_pr_title = pr["title"] if subject is not None else None
+        jira_line = jira_update_summary(title, backport_pr_title, merging=False)
+        print("JIRA after the backport: %s" % jira_line)
         # Loop so one invocation can reach several maintenance branches, as the merge path does.
         try:
             while True:
@@ -5488,7 +5892,7 @@ def main():
             # Reconcile JIRA with every branch that contains the merge or revert.
             if subject is not None:
                 title = jira_title_for_backport(subject, pr["title"])
-            update_jira_for_pr(pr_num, title, picks.landed)
+            update_jira_for_pr(pr_num, title, picks.landed, backport_pr_title)
         sys.exit(0)
 
     # Fetch PR author's GitHub profile and PR commits for commit attribution
@@ -5532,6 +5936,7 @@ def main():
 
     print("\n=== Pull Request #%s ===" % pr_num)
     print("title\t%s\nsource\t%s\ntarget\t%s\nurl\t%s" % (title, pr_repo_desc, target_ref, url))
+    print("jira\t%s" % jira_update_summary(title, merging=True))
     continue_maybe("Proceed with merging pull request #%s?" % pr_num)
 
     merge_hash = merge_pr(pr_num, target_ref, title, body, pr_repo_desc, pr_author, co_authors)
