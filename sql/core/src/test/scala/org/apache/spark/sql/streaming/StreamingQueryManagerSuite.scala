@@ -225,7 +225,8 @@ class StreamingQueryManagerSuite extends StreamTest {
               if (checkpointVersion == "2") {
                 // Contains is total, so it moves below the join while rand stays above it.
                 assert(filters.exists(filter => filter.child.isInstanceOf[Join] &&
-                  !filter.condition.exists(_.isInstanceOf[RLike])))
+                  !filter.condition.exists(_.isInstanceOf[RLike]) &&
+                  !filter.condition.exists(_.isInstanceOf[Contains])))
                 assert(filters.exists(filter =>
                   filter.condition.exists(_.isInstanceOf[Contains]) &&
                     !filter.condition.exists(_.isInstanceOf[RLike])))
@@ -271,7 +272,7 @@ class StreamingQueryManagerSuite extends StreamTest {
         withTempDir { checkpointDir =>
           val left = MemoryStream[(Int, String)]
           val right = MemoryStream[(Int, String)]
-          // Alternation exposes the loss of null-intolerance at the rewritten Or.
+          // The alternation verifies that the rewrite retains RLIKE's inferred IsNotNull.
           val df = left.toDF().toDF("key", "leftText")
             .join(right.toDF().toDF("key", "rightText"), "key")
             .where($"leftText".rlike("foo|bar"))
@@ -282,12 +283,11 @@ class StreamingQueryManagerSuite extends StreamTest {
             AssertOnQuery { query =>
               val plan = query.lastExecution.optimizedPlan
               if (checkpointVersion == "2") {
-                // Or is not null-intolerant, so no separate IsNotNull is inferred.
                 assert(plan.exists {
                   case Filter(condition, _) =>
                     condition.exists(_.isInstanceOf[Contains]) &&
                       !condition.exists(_.isInstanceOf[RLike]) &&
-                      !condition.exists(_.isInstanceOf[IsNotNull])
+                      condition.exists(_.isInstanceOf[IsNotNull])
                   case _ => false
                 })
               } else {

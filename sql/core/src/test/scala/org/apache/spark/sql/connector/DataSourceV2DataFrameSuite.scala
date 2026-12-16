@@ -1695,11 +1695,12 @@ class DataSourceV2DataFrameSuite
       withSQLConf(SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true") {
         val enabled = query
         assert(pushedFilters(enabled).toSet == Set(
+          IsNotNull("value"),
           Or(StringContains("value", "foo"), StringContains("value", "bar"))))
-        assert(residualConditions(enabled).exists {
+        assert(residualConditions(enabled).exists(_.exists {
           case CatalystOr(_: Contains, _: Contains) => true
           case _ => false
-        })
+        }))
         checkAnswer(enabled, Seq(Row(1), Row(2)))
       }
     }

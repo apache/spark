@@ -139,6 +139,24 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     }
   }
 
+  test("filter: intersect IsNotNull constraints from balanced OR branches") {
+    val condition = ($"a" > 0 || $"a" < $"b") ||
+      ($"a" === $"b" || $"a" > $"b")
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("filter: do not infer IsNotNull from different OR inputs") {
+    val query = testRelation.where($"a" > 0 || $"b" > 0).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
+  }
+
+  test("filter: do not infer IsNotNull through an OR TRUE branch") {
+    val query = testRelation.where($"a" > 0 || Literal(true)).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
+  }
+
   test("single inner join: filter out values on either side on equi-join keys") {
     val x = testRelation.subquery("x")
     val y = testRelation.subquery("y")
