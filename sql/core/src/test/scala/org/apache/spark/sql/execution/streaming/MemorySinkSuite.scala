@@ -270,7 +270,7 @@ class MemorySinkSuite extends StreamTest with BeforeAndAfter {
       },
       condition = "MEMORY_SINK_QUERY_NAME_MISSING",
       sqlState = "42601",
-      parameters = Map.empty)
+      parameters = Map.empty[String, String])
   }
 
   test("error if attempting to resume specific checkpoint") {

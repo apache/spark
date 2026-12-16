@@ -182,7 +182,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val existingV1Provider = fallBackV2ToV1(existingProvider)
       if (existingV1Provider != fallBackV2ToV1(specifiedProvider)) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
-          tableIdentWithDB, existingTable.provider.get, tableDesc.provider.get)
+          tableIdentWithDB.nameParts, existingTable.provider.get, tableDesc.provider.get)
       }
       tableDesc.storage.locationUri match {
         case Some(location) if location.getPath != existingTable.location.getPath =>
@@ -214,7 +214,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
         tableName, tableCols, tableDesc.partitionColumnNames, resolver)
       if (specifiedPartCols != existingTable.partitionColumnNames) {
         throw QueryCompilationErrors.mismatchedTablePartitionColumnError(
-          tableIdentWithDB, specifiedPartCols, existingTable.partitionColumnNames)
+          tableIdentWithDB.nameParts, specifiedPartCols, existingTable.partitionColumnNames)
       }
 
       // Check if the specified bucketing match the existing table.

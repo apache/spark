@@ -718,7 +718,7 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
           parameters = Map(
             "tableName" -> "`spark_catalog`.`default`.`t`",
             "tableColumns" -> "`i`, `d`",
-            "dataColumns" -> "`1`, `2`.`0`, `3`"))
+            "dataColumns" -> "`1`, `2.0`, `3`"))
 
         // Insert into table successfully.
         sql("insert into t select 1, 2.0D")

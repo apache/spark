@@ -586,14 +586,19 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
-  test("CreateTable/ReplaceTable: PARTITIONED BY needs a schema") {
-    Seq("CREATE", "REPLACE").foreach { action =>
-      checkError(
-        exception = analysisException(
-          s"$action TABLE table_name USING $v2Format PARTITIONED BY (id)"),
-        condition = "SPECIFY_PARTITION_IS_NOT_ALLOWED",
-        sqlState = "42601",
-        parameters = Map.empty)
+  test("CreateTable/ReplaceTable: PARTITIONED BY, CLUSTERED BY and CLUSTER BY need a schema") {
+    Seq(
+      "PARTITIONED BY (id)" -> "SPECIFY_PARTITION_IS_NOT_ALLOWED",
+      "CLUSTERED BY (id) INTO 4 BUCKETS" -> "SPECIFY_BUCKETING_IS_NOT_ALLOWED",
+      "CLUSTER BY (id)" -> "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED"
+    ).foreach { case (clause, condition) =>
+      Seq("CREATE", "REPLACE").foreach { action =>
+        checkError(
+          exception = analysisException(s"$action TABLE table_name USING $v2Format $clause"),
+          condition = condition,
+          sqlState = "42601",
+          parameters = Map.empty[String, String])
+      }
     }
   }
 

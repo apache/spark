@@ -463,8 +463,6 @@ class DataStreamReader(OptionUtils):
     def changes(self, tableName: str) -> "DataFrame":
         if self._schema:
             raise AnalysisException(
-                "`changes` does not support a user-specified schema. "
-                "Remove the call of schema() from the reader.",
                 errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
                 messageParameters={"operation": "changes"},
             )

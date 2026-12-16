@@ -199,12 +199,12 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
 
     def writeToV1Table(table: CatalogTable): StreamingQuery = {
       if (table.isViewLike) {
-        throw QueryCompilationErrors.writeIntoViewNotAllowedError(table.identifier)
+        throw QueryCompilationErrors.writeIntoViewNotAllowedError(table.fullIdent)
       }
       require(table.provider.isDefined)
       if (source != table.provider.get) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
-          table.identifier, table.provider.get, source)
+          table.fullIdent, table.provider.get, source)
       }
       // Like a batch append, the specified partitioning should match that of the table. An empty
       // `partitionBy()` is the same as no `partitionBy`, which is all Spark Connect can send.
@@ -214,7 +214,7 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
           table.qualifiedName, table.schema.map(_.name), cols, resolver)
         if (specifiedPartCols != table.partitionColumnNames) {
           throw QueryCompilationErrors.mismatchedTablePartitionColumnError(
-            table.identifier, specifiedPartCols, table.partitionColumnNames)
+            table.fullIdent, specifiedPartCols, table.partitionColumnNames)
         }
       }
       format(table.provider.get).startInternal(

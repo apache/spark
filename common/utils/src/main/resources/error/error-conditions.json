@@ -8364,6 +8364,12 @@
     ],
     "sqlState" : "42601"
   },
+  "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED" : {
+    "message" : [
+      "A CREATE TABLE without explicit column list cannot specify CLUSTER BY. Please use the form with explicit column list and specify CLUSTER BY."
+    ],
+    "sqlState" : "42601"
+  },
   "SPECIFY_CLUSTER_BY_WITH_BUCKETING_IS_NOT_ALLOWED" : {
     "message" : [
       "Cannot specify both CLUSTER BY and CLUSTERED BY INTO BUCKETS."

@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, FileTypeColumnUsage, ParseMode}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, SortedBucketTransform, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.LEGACY_CTE_PRECEDENCE_POLICY
@@ -929,15 +930,15 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def writeIntoViewNotAllowedError(identifier: TableIdentifier, t: TreeNode[_]): Throwable = {
-    writeIntoViewNotAllowedError(identifier, t.origin)
+    writeIntoViewNotAllowedError(identifier.nameParts, t.origin)
   }
 
   def writeIntoViewNotAllowedError(
-      identifier: TableIdentifier,
+      nameParts: Seq[String],
       origin: Origin = Origin()): Throwable = {
     new AnalysisException(
       errorClass = "VIEW_WRITE_NOT_ALLOWED",
-      messageParameters = Map("name" -> toSQLId(identifier.nameParts)),
+      messageParameters = Map("name" -> toSQLId(nameParts)),
       origin = origin)
   }
 
@@ -2417,13 +2418,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def mismatchedTableFormatError(
-      identifier: TableIdentifier,
+      tableNameParts: Seq[String],
       existingFormat: String,
       specifiedFormat: String): Throwable = {
     new AnalysisException(
       errorClass = "TABLE_FORMAT_MISMATCH",
       messageParameters = Map(
-        "tableName" -> toSQLId(identifier.nameParts),
+        "tableName" -> toSQLId(tableNameParts),
         "specifiedFormat" -> toSQLValue(specifiedFormat),
         "existingFormat" -> toSQLValue(existingFormat)))
   }
@@ -2462,13 +2463,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def mismatchedTablePartitionColumnError(
-      identifier: TableIdentifier,
+      tableNameParts: Seq[String],
       specifiedPartCols: Seq[String],
       existingPartCols: Seq[String]): Throwable = {
     new AnalysisException(
       errorClass = "PARTITION_COLUMNS_MISMATCH",
       messageParameters = Map(
-        "tableName" -> toSQLId(identifier.nameParts),
+        "tableName" -> toSQLId(tableNameParts),
         "specifiedPartitionColumns" -> specifiedPartCols.map(c => toSQLId(Seq(c))).mkString(", "),
         "existingPartitionColumns" -> existingPartCols.map(c => toSQLId(Seq(c))).mkString(", ")))
   }
@@ -2520,10 +2521,20 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "existingClusteringString" -> existingClusteringString))
   }
 
-  def specifyPartitionNotAllowedWhenTableSchemaNotDefinedError(): Throwable = {
-    new AnalysisException(
-      errorClass = "SPECIFY_PARTITION_IS_NOT_ALLOWED",
-      messageParameters = Map.empty)
+  def specifyPartitionNotAllowedWhenTableSchemaNotDefinedError(
+      partitioning: Seq[Transform]): Throwable = {
+    // A v2 CREATE TABLE keeps the CLUSTERED BY and CLUSTER BY clauses in its partitioning too.
+    val errorClass = if (partitioning.exists {
+        case _: BucketTransform | _: SortedBucketTransform => true
+        case _ => false
+      }) {
+      "SPECIFY_BUCKETING_IS_NOT_ALLOWED"
+    } else if (partitioning.exists(_.isInstanceOf[ClusterByTransform])) {
+      "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED"
+    } else {
+      "SPECIFY_PARTITION_IS_NOT_ALLOWED"
+    }
+    new AnalysisException(errorClass = errorClass, messageParameters = Map.empty)
   }
 
   def specifyWriteOrderingNotAllowedWhenTableSchemaNotDefinedError(origin: Origin): Throwable = {
@@ -3084,8 +3095,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       errorClass = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
       messageParameters = Map(
         "tableName" -> toSQLId(tableName),
-        "tableColumns" -> expected.map(c => toSQLId(c)).mkString(", "),
-        "dataColumns" -> queryOutput.map(c => toSQLId(c.name)).mkString(", ")))
+        "tableColumns" -> expected.map(c => toSQLId(Seq(c))).mkString(", "),
+        "dataColumns" -> queryOutput.map(c => toSQLId(Seq(c.name))).mkString(", ")))
   }
 
   def cannotWriteNotEnoughColumnsToTableError(
@@ -3096,8 +3107,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       errorClass = "INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS",
       messageParameters = Map(
         "tableName" -> toSQLId(tableName),
-        "tableColumns" -> expected.map(c => toSQLId(c)).mkString(", "),
-        "dataColumns" -> queryOutput.map(c => toSQLId(c.name)).mkString(", ")))
+        "tableColumns" -> expected.map(c => toSQLId(Seq(c))).mkString(", "),
+        "dataColumns" -> queryOutput.map(c => toSQLId(Seq(c.name))).mkString(", ")))
   }
 
   def incompatibleDataToTableCannotFindDataError(

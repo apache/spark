@@ -1193,6 +1193,22 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
     }
   }
 
+  test("saveAsTable: column count mismatch with a column name that has a backtick") {
+    withTable("t") {
+      Seq(1).toDF("i").write.format("parquet").saveAsTable("t")
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq((1, 2)).toDF("i", "a`b").write.format("parquet").mode("append").saveAsTable("t")
+        },
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
+        sqlState = "21S01",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "tableColumns" -> "`i`",
+          "dataColumns" -> "`i`, `a``b`"))
+    }
+  }
+
   test("saveAsTable: append into a view") {
     withView("v") {
       sql("CREATE VIEW v AS SELECT 1 AS i, 'a' AS j")
