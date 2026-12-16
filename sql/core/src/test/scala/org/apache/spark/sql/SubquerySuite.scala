@@ -3018,8 +3018,11 @@ class SubquerySuite extends SharedSparkSession
 
   test("SPARK-62946: resolve outer references of a subquery in an ORDER BY aggregate against " +
       "the input of the aggregate") {
-    // The single-pass resolver does not resolve these outer references yet.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    // The single-pass resolver does not resolve these outer references the way the fixed-point
+    // analyzer does yet.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       withTempView("orders", "fx") {
         sql("CREATE TEMPORARY VIEW orders(store, region, qty) AS VALUES " +
           "(1, 'eu', 2), (1, 'us', 3), (2, 'eu', 5), (2, NULL, 1)")

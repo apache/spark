@@ -3,7 +3,9 @@
 -- whose outer references name input columns of the aggregation that are not in the SELECT list.
 
 -- The single-pass resolver does not resolve all outer references to the input of an aggregation
--- in HAVING or ORDER BY yet.
+-- in HAVING or ORDER BY the way the fixed-point analyzer does yet, so these cases run with the
+-- fixed-point analyzer only.
+--SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
 --SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=false
 
 CREATE TEMPORARY VIEW orders(id, store, region, qty, amount) AS VALUES
