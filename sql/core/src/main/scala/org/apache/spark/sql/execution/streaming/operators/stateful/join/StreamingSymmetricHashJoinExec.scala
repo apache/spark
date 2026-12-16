@@ -26,16 +26,15 @@ import org.apache.spark.internal.LogKeys.{EXPR, JOIN_SIDE, JOIN_TYPE, KEY}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{CutoffConjuncts, JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
+import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BoundReference, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.streaming.operators.stateful.{SchemaValidationUtils, StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorStateInfo, StatefulOperatorsUtils, StatefulOpStateStoreCheckpointInfo, StateStoreWriter, WatermarkSupport}
@@ -391,31 +390,6 @@ case class StreamingSymmetricHashJoinExec(
       val input = inputsOf(side)._1
       if (input.exists(_.metadata.contains(EventTimeWatermark.delayKey))) {
         stateEviction(side, evictionRules) match {
-          // Earlier versions took every conjunct, so the analysis accepts an input that the
-          // condition bounds only through conjuncts whose cutoff does not rise with the other
-          // input's watermark. With the rules of this run, no conjunct gives it a cutoff, also
-          // over the whole input, so the join never emits its unmatched rows, and an input whose
-          // unmatched rows the join does not emit is never evicted.
-          case JoinStateEviction.NotEvicted if boundedOnlyWithoutRisingCutoff(side) =>
-            if (emitsUnmatchedRows(side)) {
-              throw new AnalysisException(
-                errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.NON_RISING_BOUND",
-                messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
-            }
-            // The conjuncts refer to a watermarked column of each input, so both exist.
-            val (input, other) = inputsOf(side)
-            def eventTime(attrs: Seq[Attribute]): String = attrs
-              .find(_.metadata.contains(EventTimeWatermark.delayKey))
-              .map(a => toSQLId(Seq(a.name))).getOrElse("the event time")
-            val example = s"${eventTime(input)} >= ${eventTime(other)} - INTERVAL 10 MINUTES"
-            logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
-              log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
-              log"without limit: its join condition bounds it only through conditions whose " +
-              log"cutoff does not rise with the other input's watermark, such as a sum of both " +
-              log"event times compared with a constant. Add a condition that bounds its event " +
-              log"time from below by the other input's event time, such as " +
-              log"${MDC(EXPR, example)}, where the interval is how far the event time of a " +
-              log"matching row of the other input can be ahead.")
           // Only the cutoff solved over the whole input can evict it, through another column.
           // An input that the condition does not bound at all is not evicted either, which the
           // analysis accepts for one input of a full outer join, so it gets neither case.
@@ -436,6 +410,36 @@ case class StreamingSymmetricHashJoinExec(
               log"TIMESTAMP column of it, by the other input's watermark, for example a column " +
               log"that `timestamp_seconds` computes before the join, or use `try_cast` for a " +
               log"cast that can fail.")
+          // Earlier versions took every conjunct, so the analysis accepts an input that the
+          // condition bounds only through conjuncts whose cutoff does not rise with the other
+          // input's watermark. With the rules of this run, no conjunct gives it a cutoff, also
+          // over the whole input, so the join never emits its unmatched rows, and an input whose
+          // unmatched rows the join does not emit is never evicted. The case above already took
+          // an input that a cutoff that rises evicts through another column. A run that keeps the
+          // any-sign cutoffs, as a restored checkpoint or the legacy mode does, evicts such an
+          // input by those cutoffs, so it gets no warning here although its state grows the same.
+          case JoinStateEviction.NotEvicted
+              if stateEviction(side, evictionRules.copy(
+                wholeInputFallback = true, anySignCutoffs = true)) !=
+                JoinStateEviction.NotEvicted =>
+            if (emitsUnmatchedRows(side)) {
+              throw new AnalysisException(
+                errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.NON_RISING_BOUND",
+                messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
+            }
+            // The example names the event time of each input by its side, as the columns of the
+            // inputs can share a name.
+            val other = if (side == LeftSide) RightSide else LeftSide
+            val example = s"${side}Time >= ${other}Time - INTERVAL 10 MINUTES"
+            logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+              log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
+              log"without limit: its join condition bounds it only through conditions whose " +
+              log"cutoff does not rise with the other input's watermark, such as a sum of both " +
+              log"event times compared with a constant. Add a condition that bounds its event " +
+              log"time from below by the other input's event time, such as " +
+              log"${MDC(EXPR, example)}, where `leftTime` and `rightTime` stand for the event " +
+              log"times of the left and right input, and the interval is how far the event " +
+              log"time of a matching row of the other input can be ahead.")
           // A restored checkpoint evicts by the event time with the cutoff solved over the whole
           // input. That cutoff is at or below the event time's own one when the condition bounds
           // the event time, so only an input that a new checkpoint evicts otherwise can miss
@@ -500,18 +504,6 @@ case class StreamingSymmetricHashJoinExec(
             log"input's watermark bounds.")
         }
     }
-  }
-
-  // Whether the condition bounds the input only through conjuncts whose cutoff does not rise with
-  // the other input's watermark: some conjunct gives the input a cutoff when every sign counts, as
-  // in earlier versions, but none does with the rules of this run.
-  private def boundedOnlyWithoutRisingCutoff(side: JoinSide): Boolean = {
-    val (input, other) = inputsOf(side)
-    def hasCutoff(conjuncts: CutoffConjuncts): Boolean =
-      StreamingJoinHelper.getStateValueWatermark(AttributeSet(input), AttributeSet(other),
-        condition.full, Some(0L), evictionRules.inexactTermsAsExact,
-        evictionRules.seesThroughUnixTimeFunctions, conjuncts).isDefined
-    !hasCutoff(evictionRules.cutoffConjuncts) && hasCutoff(CutoffConjuncts.AnySign)
   }
 
   /**
