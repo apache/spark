@@ -40,6 +40,41 @@ struct<>
 
 
 -- !query
+CREATE VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
+  array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
+  array(named_struct('n', array(named_struct('a', id)), 'c', CAST(NULL AS BIGINT)))) AS arr
+  FROM range(0, 6)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SELECT * FROM t1, LATERAL (SELECT c1)
 -- !query schema
 struct<c1:int,c2:int,c1:int>
@@ -1783,6 +1818,138 @@ struct<id:int,m:map<string,int>,k:string,v:int>
 
 
 -- !query
+SELECT id, x.* FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x WHERE x.n IS NULL
+-- !query schema
+struct<id:bigint,k:string,n:struct<a:bigint>>
+-- !query output
+0	NULL	NULL
+3	NULL	NULL
+
+
+-- !query
+SELECT id, x.n IS NULL AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x
+-- !query schema
+struct<id:bigint,b:boolean>
+-- !query output
+0	true
+1	false
+2	false
+3	true
+4	false
+5	false
+
+
+-- !query
+SELECT id, x.n.a IS NULL AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x
+-- !query schema
+struct<id:bigint,b:boolean>
+-- !query output
+0	true
+1	false
+2	false
+3	true
+4	false
+5	false
+
+
+-- !query
+SELECT id, coalesce(x.n.a, -1) AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x
+-- !query schema
+struct<id:bigint,b:bigint>
+-- !query output
+0	-1
+1	1
+2	2
+3	-1
+4	4
+5	5
+
+
+-- !query
+SELECT id, x.n IS NULL AS b, coalesce(size(x.n), -1) AS s
+  FROM tqa LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x
+-- !query schema
+struct<id:bigint,b:boolean,s:int>
+-- !query output
+0	true	-1
+1	false	1
+2	false	1
+3	true	-1
+4	false	1
+5	false	1
+
+
+-- !query
+SELECT id, x.* FROM tu LEFT JOIN LATERAL (SELECT 'x' AS k, v FROM UNNEST(arr) AS u(v)) x
+-- !query schema
+struct<id:bigint,k:string,v:bigint>
+-- !query output
+0	NULL	NULL
+1	x	1
+1	x	2
+2	x	2
+2	x	3
+3	NULL	NULL
+4	x	4
+4	x	5
+5	x	5
+5	x	6
+
+
+-- !query
+SELECT id, x.* FROM tu LEFT JOIN LATERAL (SELECT coalesce(v, 0) AS w FROM UNNEST(arr) AS u(v)) x
+-- !query schema
+struct<id:bigint,w:bigint>
+-- !query output
+0	NULL
+1	1
+1	2
+2	2
+2	3
+3	NULL
+4	4
+4	5
+5	5
+5	6
+
+
+-- !query
+SELECT id, x.* FROM tu
+  LEFT JOIN LATERAL (SELECT 'x' AS k, v, o FROM UNNEST(arr) WITH ORDINALITY AS u(v, o)) x
+-- !query schema
+struct<id:bigint,k:string,v:bigint,o:bigint>
+-- !query output
+0	NULL	NULL	NULL
+1	x	1	1
+1	x	2	2
+2	x	2	1
+2	x	3	2
+3	NULL	NULL	NULL
+4	x	4	1
+4	x	5	2
+5	x	5	1
+5	x	6	2
+
+
+-- !query
+SELECT id, x.* FROM tun
+  LEFT JOIN LATERAL (SELECT coalesce(v, -1) AS w, 'x' AS k FROM UNNEST(arr) AS u(v)) x
+-- !query schema
+struct<id:bigint,w:bigint,k:string>
+-- !query output
+0	NULL	NULL
+1	-1	x
+1	1	x
+2	-1	x
+2	2	x
+3	NULL	NULL
+4	-1	x
+4	4	x
+5	-1	x
+5	5	x
+
+
+-- !query
 SET spark.sql.optimizer.decorrelateInnerQuery.enabled=false
 -- !query schema
 struct<key:string,value:string>
@@ -2461,6 +2628,38 @@ struct<>
 
 -- !query
 DROP VIEW tm
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW tq
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW tqa
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW tu
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP VIEW tun
 -- !query schema
 struct<>
 -- !query output
