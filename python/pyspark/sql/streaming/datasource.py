@@ -230,7 +230,8 @@ class SupportsRealTimeMode(ABC):
 
     def mergeOffsets(self, offsets: Sequence[dict]) -> dict:
         """
-        Combine partition progress into the stream offset for the next trigger interval.
+        Combine the offsets reported by partitions into a dictionary used to start the next
+        trigger interval.
 
         Parameters
         ----------
@@ -250,8 +251,10 @@ class SupportsRealTimeMode(ABC):
         Returns
         -------
         dict
-            The combined stream offset. The default implementation returns the reported
-            offsets using partition indices converted to strings as keys.
+            A dictionary of offsets used to start the next trigger interval and recover the
+            query from its checkpoint. If you do not override this method, it maps each
+            partition number to its reported offset, for example ``{"0": 15, "1": 25}``.
+            Partition numbers are stored as strings.
 
         Notes
         -----
