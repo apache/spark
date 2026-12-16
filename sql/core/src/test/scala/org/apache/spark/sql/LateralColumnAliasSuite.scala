@@ -825,6 +825,55 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     assert(e.getCondition == "INVALID_WHERE_CONDITION")
   }
 
+  test("Outer aggregates in a HAVING subquery with the outer reference updates over Projects " +
+    "disabled") {
+    // With the configuration off, the analyzer handles HAVING subqueries as in earlier releases:
+    // the lateral alias query keeps max(outer(sales.v)), the written-out GROUP BY dept * 10
+    // query keeps the outer attribute dept, which the Aggregate does not output, and a HAVING
+    // Filter directly over the Aggregate still points an outer aggregate at its output.
+    withTempView("sales", "thresholds", "t") {
+      sql("CREATE TEMPORARY VIEW sales AS SELECT * FROM VALUES ('a', 1), ('a', 5), ('b', 2), " +
+        "('b', 3), ('c', 7) AS sales(k, v)")
+      sql("CREATE TEMPORARY VIEW thresholds AS " +
+        "SELECT * FROM VALUES (4), (2), (6) AS thresholds(th)")
+      sql("CREATE TEMPORARY VIEW t AS SELECT * FROM VALUES (1, 10), (1, 20), (2, 30), (3, 40) " +
+        "AS t(dept, v)")
+      val lateralAlias = "SELECT k, count(*) AS cnt, cnt > 1 AS multi FROM sales GROUP BY k " +
+        "HAVING EXISTS (SELECT 1 FROM thresholds WHERE thresholds.th <= max(sales.v))"
+      val writtenOut = "SELECT dept * 10 AS d10, count(*) AS cnt FROM t GROUP BY dept * 10 " +
+        "HAVING EXISTS (SELECT 1 FROM VALUES (10), (20) AS s(x) WHERE s.x = t.dept * 10)"
+      val direct = "SELECT dept FROM t GROUP BY dept " +
+        "HAVING EXISTS (SELECT 1 FROM VALUES (15), (35) AS s(x) WHERE s.x > max(t.v))"
+      // The single-pass analyzer does not resolve the first two queries.
+      withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        checkAnswer(sql(lateralAlias),
+          Row("a", 2, true) :: Row("b", 2, true) :: Row("c", 1, false) :: Nil)
+        checkAnswer(sql(writtenOut), Row(10, 2) :: Row(20, 1) :: Nil)
+        val directPlan = sql(direct).queryExecution.analyzed
+        withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "false") {
+          val lateralAliasError = intercept[AnalysisException](sql(lateralAlias))
+          assert(lateralAliasError.getCondition === "INVALID_WHERE_CONDITION")
+          assert(lateralAliasError.getMessageParameters.get("expressionList") ===
+            "max(outer(sales.v))")
+          val writtenOutError = intercept[AnalysisException](sql(writtenOut))
+          assert(writtenOutError.getCondition ===
+            "MISSING_ATTRIBUTES.RESOLVED_ATTRIBUTE_MISSING_FROM_INPUT")
+          val directDf = sql(direct)
+          checkAnswer(directDf, Row(1) :: Row(2) :: Nil)
+          val (exists, aggregate) = directDf.queryExecution.analyzed.collectFirst {
+            case Filter(e: Exists, a: Aggregate) => (e, a)
+          }.get
+          assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
+          assert(exists.outerAttrs.forall {
+            case a: Attribute => aggregate.outputSet.contains(a)
+            case _ => false
+          })
+          comparePlans(directDf.queryExecution.analyzed, directPlan, checkAnalysis = false)
+        }
+      }
+    }
+  }
+
   test("Outer reference to a grouping expression in a HAVING subquery with lateral column " +
     "aliases") {
     // The outer reference `employee.dept * 10` equals the grouping expression that d10 carries
@@ -913,6 +962,25 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
           s"$multi AS multi FROM $testTable GROUP BY dept * 10 HAVING cnt > 100 OR $exists)")
         checkAnswer(overUncarried, Row(2) :: Row(2) :: Nil)
         assert(outerAttrNames(overUncarried) === Seq("d10"))
+      }
+      // Next to an outer aggregate, the written-out form points both references at outputs of
+      // the Aggregate and records them as the outer attributes.
+      val writtenOutNextToOuterAggregate = sql(s"SELECT dept * 10 AS d10, count(*) AS cnt " +
+        s"FROM $testTable GROUP BY dept * 10 HAVING EXISTS (SELECT 1 FROM VALUES (10, 1200), " +
+        s"(20, 1200) AS s(x, y) WHERE s.x = $testTable.dept * 10 AND s.y < max($testTable.bonus))")
+      checkAnswer(writtenOutNextToOuterAggregate, Row(20, 2) :: Nil)
+      assert(outerAttrNames(writtenOutNextToOuterAggregate) === Seq("d10", "max(bonus)"))
+      // count(*) without outer columns is an aggregate of the subquery, which its WHERE clause
+      // cannot hold, even though the SELECT list computes the same expression as c, in the
+      // written-out form as in the lateral alias form.
+      Seq("", ", c > 1 AS big").foreach { lateralAlias =>
+        val e = intercept[AnalysisException] {
+          sql(s"SELECT dept * 10 AS d10, count(*) + dept * 10 AS c$lateralAlias " +
+            s"FROM $testTable GROUP BY dept * 10 HAVING EXISTS (SELECT 1 FROM VALUES (100) " +
+            s"AS s(x) WHERE s.x < count(*) + $testTable.dept * 10)")
+        }
+        assert(e.getCondition === "INVALID_WHERE_CONDITION")
+        assert(e.getMessageParameters.get("expressionList") === "count(1)")
       }
     }
     // When the SELECT list renames dept, the Project directly under the HAVING Filter does not

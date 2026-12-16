@@ -4860,22 +4860,26 @@ object ResolveExpressionsWithNamePlaceholders extends Rule[LogicalPlan] {
  *             +- Project [_1#223 AS a#226, _2#224 AS b#227]
  *                +- LocalRelation [_1#223, _2#224]
  *
- * For a Filter directly over an Aggregate, an updated subquery expression keeps its outer
- * attributes unless they read a column that the Aggregate does not output, such as dept after
- * `outer(dept) * 10` is updated under GROUP BY dept * 10, which the Filter cannot evaluate. Then
- * the rule records the outer references of the updated subquery plan as the outer attributes.
- *
  * [[ResolveLateralColumnAliasReference]] and `ResolveSQLFunctions` can rewrite the Aggregate under
  * a HAVING Filter into a chain of Projects over the Aggregate, and a DataFrame can filter a select
  * of an aggregation. For such a chain, this rule updates the outer references that the Projects
  * cannot evaluate, such as aggregates of the outer query and renamed grouping columns, to point to
- * the outputs of the Projects that carry the outputs of the Aggregate, and records the updated
- * outer references as the outer attributes of the subquery expressions. Only for such a chain,
- * the rule does not compare an expression that holds an aggregate without outer references, such
- * as count(1) in `count(1) + outer(k)`, with those outputs, because that aggregate belongs to the
- * subquery, but it still updates the outer references inside the expression. For a Filter
- * directly over an Aggregate, the rule compares such an expression too, so it can point the
- * expression at an output of the Aggregate that computes an equal expression.
+ * the outputs of the Projects that carry the outputs of the Aggregate.
+ *
+ * An updated subquery expression gets the outer references of its updated plan as its outer
+ * attributes. An aggregate without outer references, such as count(1) in `count(1) + outer(k)`,
+ * belongs to the subquery, so an expression that holds one is not pointed at an output of the
+ * outer Aggregate, even an equal one, though the outer references inside it are still updated.
+ * Only for backward compatibility, a subquery expression of a Filter directly over an Aggregate
+ * whose outer attributes are all outputs of the Aggregate is updated in the legacy way: it keeps
+ * its outer attributes, and an expression that holds such an aggregate is still compared with the
+ * outputs of the Aggregate, so that the queries that this case accepts keep their plans and
+ * results. The outer attributes of the other subquery expressions of such a Filter read a column
+ * that the Aggregate does not output, such as dept after `outer(dept) * 10` is updated under
+ * GROUP BY dept * 10, which the Filter cannot evaluate.
+ *
+ * With `spark.sql.analyzer.updateOuterReferencesOverProjects.enabled` off, the rule handles only
+ * a Filter directly over an Aggregate, and every subquery expression in the legacy way.
  */
 object UpdateOuterReferences extends Rule[LogicalPlan] {
   private def updateOuterReferenceInSubquery(
@@ -4898,29 +4902,35 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
    * Updates the outer references of the subqueries in `filter` that are semantically equal to an
    * expression in `refExprs` to point to the attribute paired with that expression. Only the
    * correlated subquery expressions for which `canChange` holds are updated, and `refExprs` is
-   * evaluated at most once, and only for such a subquery expression. Only the expressions of their
-   * plans for which `canMatch` holds are compared with `refExprs`. A subquery expression whose
-   * plan changes and for which `updateOuterAttrs` holds also gets the outer references of its new
-   * plan as outer attributes, so that the operators above it keep the attributes it references.
+   * evaluated at most once, and only for such a subquery expression. A subquery expression for
+   * which `legacy` holds is updated in the legacy way, which keeps its outer attributes and
+   * compares every expression of its plan with `refExprs`. For another one, an expression that
+   * holds an aggregate without outer references is not compared, though its children are, and if
+   * its plan changes, it gets the outer references of its new plan as outer attributes, so that
+   * the operators above it keep the attributes it references.
    */
   private def updateOuterReferences(
       filter: Filter,
       refExprs: => Seq[(Expression, Attribute)],
-      updateOuterAttrs: SubqueryExpression => Boolean,
-      canChange: SubqueryExpression => Boolean = _ => true,
-      canMatch: Expression => Boolean = _ => true): LogicalPlan = {
+      legacy: SubqueryExpression => Boolean,
+      canChange: SubqueryExpression => Boolean = _ => true): LogicalPlan = {
     lazy val outerRefExprs = refExprs
     filter.transformExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION), ruleId) {
       case s: SubqueryExpression if s.children.nonEmpty && canChange(s) =>
         // Update the subquery plan to record the OuterReference to point to outer query plan.
-        val newPlan = updateOuterReferenceInSubquery(s.plan, outerRefExprs, canMatch)
-        // The plan is the same instance if no outer reference changes.
-        if ((newPlan ne s.plan) && updateOuterAttrs(s)) {
-          // The plan does not hold the references to outer scopes, so keep them.
-          s.withNewPlan(newPlan).withNewOuterAttrs(
-            SubExprUtils.getOuterReferences(newPlan) ++ s.getOuterScopeAttrs)
+        if (legacy(s)) {
+          s.withNewPlan(updateOuterReferenceInSubquery(s.plan, outerRefExprs, _ => true))
         } else {
-          s.withNewPlan(newPlan)
+          val newPlan =
+            updateOuterReferenceInSubquery(s.plan, outerRefExprs, e => !holdsLocalAggregate(e))
+          // The plan is the same instance if no outer reference changes.
+          if (newPlan ne s.plan) {
+            // The plan does not hold the references to outer scopes, so keep them.
+            s.withNewPlan(newPlan).withNewOuterAttrs(
+              SubExprUtils.getOuterReferences(newPlan) ++ s.getOuterScopeAttrs)
+          } else {
+            s.withNewPlan(newPlan)
+          }
         }
     }
   }
@@ -4978,9 +4988,11 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
 
   /**
    * Whether `e` holds an aggregate without outer references, such as count(1) in
-   * `count(1) + outer(k)`. Such an aggregate belongs to the subquery, so `e` must not be pointed
-   * at an output of the outer Aggregate, even an equal one. Tests the nodes of `e` rather than its
-   * pattern bits, which also hold the bits of the plans of nested subqueries.
+   * `count(1) + outer(k)`. Such an aggregate belongs to the subquery, so `e` is not pointed at an
+   * output of the outer Aggregate, even an equal one, except, only for backward compatibility, in a
+   * subquery expression of a Filter directly over an Aggregate whose outer attributes are all
+   * outputs of the Aggregate. Tests the nodes of `e` rather than its pattern bits, which also hold
+   * the bits of the plans of nested subqueries.
    */
   private def holdsLocalAggregate(e: Expression): Boolean = e.exists {
     case a: AggregateExpression => !containsOuter(a)
@@ -5011,18 +5023,19 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = {
+    val overProjects = conf.getConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED)
     plan.resolveOperatorsWithPruning(
       _.containsAllPatterns(PLAN_EXPRESSION, FILTER, AGGREGATE), ruleId) {
       case f @ Filter(_, a: Aggregate) if f.resolved =>
-        // Collect the aliases from output of aggregate. Keep the outer attributes of an updated
-        // subquery expression unless they read a column that the Aggregate does not output.
+        // Collect the aliases from output of aggregate. A subquery expression whose outer
+        // attributes are all outputs of the Aggregate is updated in the legacy way.
         updateOuterReferences(f, a.aggregateExpressions.collect {
           case alias: Alias => (alias.child, alias.toAttribute)
-        }, updateOuterAttrs = s => !s.references.subsetOf(a.outputSet))
+        }, legacy = s => !overProjects || s.references.subsetOf(a.outputSet))
       // A subquery expression carries the pattern bits of its plan, so a condition without
       // OUTER_REFERENCE has no correlated subquery to update.
-      case f @ Filter(cond, p: Project)
-          if f.resolved && cond.containsPattern(OUTER_REFERENCE) && endsAtAggregate(p) =>
+      case f @ Filter(cond, p: Project) if overProjects && f.resolved &&
+          cond.containsPattern(OUTER_REFERENCE) && endsAtAggregate(p) =>
         // Keep the outer references that the child of the Filter can evaluate as written, which
         // the pairs of `chainPairs` do not match. A subquery that has only valid outer references
         // cannot change, so it is skipped before the pairs are built, and an expression that holds
@@ -5030,9 +5043,8 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
         updateOuterReferences(
           f,
           chainPairs(p),
-          updateOuterAttrs = _ => true,
-          canChange = s => !hasOnlyValidOuterReferences(s, p.outputSet),
-          canMatch = e => !holdsLocalAggregate(e))
+          legacy = _ => false,
+          canChange = s => !hasOnlyValidOuterReferences(s, p.outputSet))
     }
   }
 }
