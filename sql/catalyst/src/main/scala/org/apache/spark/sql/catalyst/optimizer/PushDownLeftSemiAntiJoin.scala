@@ -89,8 +89,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // plan with the number of joins it was written with. Each of those joins reads its own copy
     // of the right input. A new query pushes a left semi join down, so that each join judges its
     // Union child's rows by that child's own watermark, as Spark 4.3 does (SPARK-62903). The
-    // streaming query decides once, when it first starts, whether every copy of the right input
-    // gives the same rows (see [[hasStatefulLeftSemiJoinWithUnsafeRightCopies]]), and the
+    // streaming query decides once, when it first starts, whether the copies of the right input
+    // give the same rows (see [[hasStatefulLeftSemiJoinWithUnsafeRightCopies]]), and the
     // checkpoint records the decision in the conf. This rule follows the conf only: the plan of
     // a micro-batch holds the batch timestamp, the batch of each source and, for a source without
     // data, an empty relation in place of the operators above it, so a decision made here could
@@ -126,15 +126,17 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether every copy of `plan` is guaranteed to give the same rows, so that each join of a
-   * stream-stream left semi join split per Union child can read its own copy of `plan` as the
-   * right input. This holds for operators that compute their output rows from the same input rows
-   * with deterministic expressions, or that have no single correct answer:
+   * Whether the copies of `plan` give the same rows, so that each join of a stream-stream left
+   * semi join split per Union child can read its own copy of `plan` as the right input. The
+   * copies can give different rows only in cases where Spark 4.3, which splits every such join,
+   * does too, and where each copy still gives a valid answer: a limit or a sample, a
+   * deduplication on some of the columns (which of several rows with a key it keeps), and a
+   * static input that is not repeatable (a table that changes between two reads, or a source
+   * that gives other rows on each scan). Otherwise the check holds for operators that compute
+   * their output rows from the same input rows with deterministic expressions:
    *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, sorts,
    *    `Distinct`, `Intersect`, `Except`, limits, samples, and the aliases, views and hints that
-   *    analysis leaves. A limit and a sample have no single correct answer, and nothing fixes
-   *    which rows a copy keeps, as for a deduplication on some of the columns: each copy gives a
-   *    valid answer for its input, as in Spark 4.3;
+   *    analysis leaves;
    *  - stateful operators that build the same state from the same rows in the same micro-batches:
    *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`) and joins;
    *  - streaming sources, and static leaves: in-memory relations and tables, as Spark 4.3 reads

@@ -580,7 +580,8 @@ class MicroBatchExecution(
 
   /**
    * A new query splits a stream-stream left semi join over a streaming Union per Union child only
-   * when every copy of the join's right input gives the same rows (SPARK-62903). The query
+   * when the copies of the join's right input give the same rows, apart from the cases that
+   * `copiesGiveSameRows` lists (SPARK-62903). The query
    * decides it once, from its analyzed plan, before the offset log records
    * `canPushStatefulLeftSemiJoinThroughStreamingUnion`: in a micro-batch in which a source has no
    * data, the optimizer can remove operators of the right input before it splits the join, so a

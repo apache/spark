@@ -104,16 +104,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   different keys, each join scans it, and the right input's `numInputRows` counts its rows once
   per join. The joined rows are not affected.
   - Each join reads its own copy of the right input, so the query plans one join per union input
-    only when every copy is guaranteed to give the same rows. The right input can then hold
-    projections, filters, watermarks, unions, repartitions, sorts, `distinct`, `explode` and
-    other generators, time windows, views and hints, with deterministic expressions, over
+    only when the copies give the same rows, or differ only in the ways listed below, in which
+    Spark 4.3 also lets them differ. The right input can then hold projections, filters,
+    watermarks, unions, repartitions, sorts, `distinct`, `explode` and other generators, time windows, views and hints, with deterministic expressions, over
     streaming sources or batch data (in-memory data, files and tables, read by each join, as in
     Spark 4.3). It can also hold `dropDuplicates` and `dropDuplicatesWithinWatermark`, and a join
     of streams or of a stream with a batch input: each join keeps its own copy of the state, so
     the state is as large as one copy times the number of union inputs. It can also hold a limit
     or a sample. When a deduplication uses only some of the columns and several rows with a key
     differ in the other columns, or a limit or sample keeps some of the rows, the copies can keep
-    different rows, as in Spark 4.3. The current time and date, such as
+    different rows, as in Spark 4.3. The same holds when a table changes between the reads of
+    two joins, or a source gives other rows on each scan. The current time and date, such as
     `current_timestamp()` and `current_date()`, count as deterministic, since every copy reads
     the timestamp of the micro-batch. A right input with an aggregation, a window, an
     operator that runs user code, such as a typed `map` or `mapInPandas`, or a non-deterministic
