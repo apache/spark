@@ -463,15 +463,18 @@ class SparkEnv (
   }
 
   /**
-   * SPARK-61998: Stops the Python worker factories of the session with the given UUID, which has
-   * ended, and forgets them. These are the factories whose workers' environment carries the UUID
+   * SPARK-61998: Stops the Python worker factories of the session with the given UUID and forgets
+   * them. These are the factories whose workers' environment carries the UUID
    * as `SPARK_JOB_ARTIFACT_UUID`, which workers started under the session's artifact state do,
    * or as `PYSPARK_SPARK_SESSION_UUID`, which the SQL runners set with worker logging, so that
    * with worker logging a session gets factories of its own even where its workers start
    * without its artifact state. A factory with a worker in use stops when the last of them comes
-   * back, and is kept until then so that the worker can come back to it; a new worker for the
-   * session cancels that. Does nothing for the "default" UUID, whose factories are shared by the
-   * Python workers started without a session's artifact state.
+   * back, and is kept until then so that the worker can come back to it. A worker requested for
+   * that factory's environment after this call comes from it and cancels its stop; a later
+   * worker of the session that finds no running factory for its environment, as after this call
+   * stopped it, starts a new factory, which this call does not stop. Does nothing for the
+   * "default" UUID, whose factories are shared by the Python workers started without a session's
+   * artifact state.
    */
   private[spark] def releasePythonWorkers(sessionUUID: String): Unit = {
     if (sessionUUID != "default") {
@@ -485,7 +488,11 @@ class SparkEnv (
     }
   }
 
-  /** The Python worker factories that [[releasePythonWorkers]] stops for a UUID. For tests. */
+  /**
+   * The Python worker factories whose workers' environment carries the given UUID as
+   * `SPARK_JOB_ARTIFACT_UUID` or `PYSPARK_SPARK_SESSION_UUID`. [[releasePythonWorkers]] requests
+   * the stop of these for any UUID other than "default", for which it requests none. For tests.
+   */
   private[spark] def pythonWorkerFactories(
       sessionUUID: String): Seq[PythonWorkerFactory] = synchronized {
     pythonWorkers.collect {

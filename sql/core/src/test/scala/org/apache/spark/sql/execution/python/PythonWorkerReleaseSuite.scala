@@ -27,7 +27,7 @@ import org.apache.spark.sql.types.LongType
 
 /**
  * SPARK-61998: The Python worker factories of a session stop when the session ends, also when
- * its tasks do not reuse their workers and so close them instead of giving them back.
+ * its tasks do not reuse their workers and so close them instead of releasing them for reuse.
  */
 class PythonWorkerReleaseSuite extends QueryTest with SharedSparkSession {
   import IntegratedUDFTestUtils._

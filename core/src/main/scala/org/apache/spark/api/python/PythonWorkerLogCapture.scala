@@ -23,11 +23,13 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkEnv
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.storage.{PythonWorkerLogBlockIdGenerator, PythonWorkerLogLine, RollingLogWriter}
+import org.apache.spark.util.{Clock, SystemClock}
 
 /**
  * Manages Python UDF log capture and routing to per-worker log writers.
@@ -38,10 +40,18 @@ import org.apache.spark.storage.{PythonWorkerLogBlockIdGenerator, PythonWorkerLo
  */
 private[python] class PythonWorkerLogCapture(
     sessionId: String,
-    logMarker: String = "PYTHON_WORKER_LOGGING") extends Logging {
+    logMarker: String = "PYTHON_WORKER_LOGGING",
+    clock: Clock = new SystemClock()) extends Logging {
 
   // Map to track per-worker log writers: workerId(PID) -> (writer, sequenceId)
   private val workerLogWriters = new ConcurrentHashMap[String, (RollingLogWriter, AtomicLong)]()
+
+  // The block ID generator of each worker, guarded by this object's lock. Every writer that takes
+  // a worker's lines until its end marker names its blocks with the worker's one generator, also
+  // after [[closeAllWriters]] detaches the worker's writer, so that no two of these blocks get
+  // the same ID: BlockManager keeps only the first block saved under an ID.
+  private val workerLogBlockIdGenerators =
+    mutable.HashMap.empty[String, PythonWorkerLogBlockIdGenerator]
 
   /**
    * Creates an InputStream wrapper that captures Python UDF logs from the given stream.
@@ -54,30 +64,28 @@ private[python] class PythonWorkerLogCapture(
   }
 
   /**
-   * Removes and closes the log writer for a specific worker.
+   * Removes and closes the log writer for a specific worker, at its end marker. The writer is
+   * closed after this object's lock is released, so that other workers' lines do not wait for its
+   * block to be saved.
    *
    * @param workerId The worker ID (typically PID as string)
    */
-  def removeAndCloseWorkerLogWriter(workerId: String): Unit = synchronized {
-    Option(workerLogWriters.remove(workerId)).foreach { case (writer, _) =>
-      try {
-        writer.close()
-      } catch {
-        case e: Exception =>
-          logWarning(
-            log"Failed to close log writer for worker ${MDC(LogKeys.PYTHON_WORKER_ID, workerId)}",
-            e)
-      }
+  def removeAndCloseWorkerLogWriter(workerId: String): Unit = {
+    val writer = synchronized {
+      workerLogBlockIdGenerators.remove(workerId)
+      Option(workerLogWriters.remove(workerId))
     }
+    writer.foreach { case (w, _) => closeWriter(workerId, w) }
   }
 
   /**
    * Closes all active worker log writers. Stopping a factory calls this while its stdout reader
-   * may still be processing a worker's last lines, so writing a line, closing one worker's writer
+   * may still be processing a worker's last lines, so writing a line, removing one worker's writer
    * and taking the writers to close hold this object's lock: a writer is never used by two
    * threads at once, and a line processed after the close goes into a new writer, which the
-   * worker's end marker or the end of the stream closes. The writers are closed after the lock is
-   * released, so that the reader does not wait for them to be saved.
+   * worker's end marker or the end of the stream closes, and which names its block with the same
+   * generator as the detached writer. The writers are closed after the lock is released, so that
+   * the reader does not wait for them to be saved.
    */
   def closeAllWriters(): Unit = {
     val writers = synchronized {
@@ -85,29 +93,31 @@ private[python] class PythonWorkerLogCapture(
       workerLogWriters.clear()
       all
     }
-    writers.foreach { case (workerId, (writer, _)) =>
-      try {
-        writer.close()
-      } catch {
-        case e: Exception =>
-          logWarning(
-            log"Failed to close log writer for worker ${MDC(LogKeys.PYTHON_WORKER_ID, workerId)}",
-            e)
-      }
+    writers.foreach { case (workerId, (writer, _)) => closeWriter(workerId, writer) }
+  }
+
+  private def closeWriter(workerId: String, writer: RollingLogWriter): Unit = {
+    try {
+      writer.close()
+    } catch {
+      case e: Exception =>
+        logWarning(
+          log"Failed to close log writer for worker ${MDC(LogKeys.PYTHON_WORKER_ID, workerId)}",
+          e)
     }
   }
 
   /**
-   * Gets or creates a log writer for the specified worker.
+   * Gets or creates a log writer for the specified worker. Called with this object's lock held.
    *
    * @param workerId Unique identifier for the worker (typically PID)
    * @return Tuple of (RollingLogWriter, AtomicLong sequence counter)
    */
   private def getOrCreateLogWriter(workerId: String): (RollingLogWriter, AtomicLong) = {
     workerLogWriters.computeIfAbsent(workerId, _ => {
-      val logWriter = SparkEnv.get.blockManager.getRollingLogWriter(
-        new PythonWorkerLogBlockIdGenerator(sessionId, workerId)
-      )
+      val blockIdGenerator = workerLogBlockIdGenerators.getOrElseUpdate(
+        workerId, new PythonWorkerLogBlockIdGenerator(sessionId, workerId))
+      val logWriter = SparkEnv.get.blockManager.getRollingLogWriter(blockIdGenerator)
       (logWriter, new AtomicLong())
     })
   }
@@ -131,13 +141,13 @@ private[python] class PythonWorkerLogCapture(
         val json = parts(2)
 
         try {
-          synchronized {
-            if (json.isEmpty) {
-              removeAndCloseWorkerLogWriter(workerId)
-            } else {
+          if (json.isEmpty) {
+            removeAndCloseWorkerLogWriter(workerId)
+          } else {
+            synchronized {
               val (writer, seqId) = getOrCreateLogWriter(workerId)
               writer.writeLog(
-                PythonWorkerLogLine(System.currentTimeMillis(), seqId.getAndIncrement(), json)
+                PythonWorkerLogLine(clock.getTimeMillis(), seqId.getAndIncrement(), json)
               )
             }
           }
