@@ -871,7 +871,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     // The operands of an OR in an OR, or of an AND in an AND, are taken as one list, so that
     // `a OR b OR c` gives the same as `a OR (b OR c)`, and each is checked once.
     val operands = operandsOf(e).toIndexedSeq
-    // TODO(SPARK-xxxxx): An operand that reads a column that can fail under an operator that is
+    // TODO(SPARK-63015): An operand that reads a column that can fail under an operator that is
     // not total, but gives the same with either zero, e.g. `CAST(dd AS INT) = 5` in ANSI mode,
     // still stops the operands inside the operands after it, and in a COALESCE the operands
     // after it, from ending their operator, e.g. `id > 0` in
