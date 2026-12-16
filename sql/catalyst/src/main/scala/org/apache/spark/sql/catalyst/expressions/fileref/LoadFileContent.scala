@@ -133,7 +133,9 @@ case class LoadFileContent(
     copy(child = newChild)
 
   // The storage lives as long as the task that first reads, as an expression is copied for each
-  // task. The maximum size is read there too, so that it follows the configuration of the task.
+  // task, and is closed when that task completes. A storage created outside a task, for a read
+  // that the driver evaluates while a query runs, is never closed. The maximum size is read there
+  // too, so that it follows the configuration of the task.
   @transient private lazy val storage: FileStorageInterface = {
     if (hadoopConf.isEmpty && Utils.isTesting && TaskContext.get() != null) {
       // The analyzer binds the configuration, so that a task never has to guess it.

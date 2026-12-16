@@ -276,6 +276,38 @@ class LoadFileContentSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("TRY_CAST does not turn a missing file into NULL when the read was interrupted") {
+    // The two tests above end in FAILED_TO_READ_FILE, which TRY_CAST never turns into NULL for
+    // their causes. Here the lookup of the status reports the file missing, an error that TRY_CAST
+    // turns into NULL without an interrupt, so only the interrupt check keeps the error.
+    withFile(digits) { uri =>
+      withSQLConf(
+        "spark.hadoop.fs.file.impl" ->
+          classOf[LoadFileContentSuite.FlagInterruptingStatusFileSystem].getName,
+        "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
+        assert(TaskContext.get() == null)
+        try {
+          val e = intercept[SparkRuntimeException](load(false).eval(input(fileRow(uri))))
+          assert(e.getCondition === "LOAD_FILE_ERROR.FILE_NOT_EXISTS")
+          assert(Thread.currentThread().isInterrupted, "The interrupt flag must stay set.")
+        } finally {
+          Thread.interrupted()
+        }
+      }
+      // An interrupt among the causes keeps the error too, without the interrupt flag.
+      withSQLConf(
+        "spark.hadoop.fs.file.impl" ->
+          classOf[LoadFileContentSuite.InterruptedStatusFileSystem].getName,
+        "spark.hadoop.fs.file.impl.disable.cache" -> "true") {
+        Seq(true, false).foreach { failOnError =>
+          val e = intercept[SparkRuntimeException](load(failOnError).eval(input(fileRow(uri))))
+          assert(e.getCondition === "LOAD_FILE_ERROR.FILE_NOT_EXISTS", s"$failOnError")
+          assert(!Thread.currentThread().isInterrupted)
+        }
+      }
+    }
+  }
+
   test("TRY_CAST does not turn a read on an interrupted thread into NULL, outside a task too") {
     withFile(digits) { uri =>
       withSQLConf(
@@ -338,6 +370,26 @@ object LoadFileContentSuite {
     override def open(path: Path, bufferSize: Int): FSDataInputStream = {
       Thread.currentThread().interrupt()
       throw new InterruptedIOException("interrupted")
+    }
+  }
+
+  /**
+   * A local file system whose lookup of a status sets the interrupt flag of the thread and
+   * reports the file missing.
+   */
+  class FlagInterruptingStatusFileSystem extends RawLocalFileSystem {
+    override def getFileStatus(path: Path): FileStatus = {
+      Thread.currentThread().interrupt()
+      throw new FileNotFoundException(s"$path")
+    }
+  }
+
+  /** A local file system whose lookup of a status reports the file missing after an interrupt. */
+  class InterruptedStatusFileSystem extends RawLocalFileSystem {
+    override def getFileStatus(path: Path): FileStatus = {
+      val e = new FileNotFoundException(s"$path")
+      e.initCause(new ClosedByInterruptException())
+      throw e
     }
   }
 

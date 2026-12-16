@@ -913,8 +913,10 @@ object SQLConf {
         "a FILE value to BINARY or STRING, including string(f) and binary(f), reads the file " +
         "where the expression is evaluated: " +
         "in the tasks, or on the driver for the operators that evaluate expressions there " +
-        "while a query runs, such as the projection of a top-N collect; a top-N collect whose " +
-        "sort order reads a file compares and projects its rows in tasks. TRY_CAST returns " +
+        "while a query runs, such as the projection of a top-N collect and the build keys of " +
+        "a broadcast hash join, which the driver evaluates one build row after another; a " +
+        "top-N collect whose sort order reads a file compares and projects its rows in tasks. " +
+        "TRY_CAST returns " +
         "NULL for an invalid value or range, a missing file, a short read, a read above " +
         "spark.sql.fileType.maxBytesToRead, a read that the file system rejects with an " +
         "access-denied error, or a directory. Other I/O failures fail the task so it can be " +

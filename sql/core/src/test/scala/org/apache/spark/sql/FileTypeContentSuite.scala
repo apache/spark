@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.FileScan
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
-import org.apache.spark.sql.functions.{call_function, col}
+import org.apache.spark.sql.functions.{call_function, col, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{StreamTest, Trigger}
 import org.apache.spark.sql.types._
@@ -737,6 +737,30 @@ class FileTypeContentSuite extends StreamTest with AdaptiveSparkPlanHelper {
             }
           }
         }
+      }
+    }
+  }
+
+  test("crosstab over a FILE column fails at analysis without reading a file") {
+    withTempDir { dir =>
+      val missing = new File(dir, "missing.txt").toURI.toString
+      val x = writeFile(dir, "x.txt", utf8("x"))
+      withFilesView(1 -> ref(missing)) {
+        val df = spark.table("files").withColumn("label", lit("a"))
+        // crosstab casts its columns itself, so a FILE column fails as on a type without a cast
+        // to STRING, whichever of the two columns it is.
+        Seq(("f", "label"), ("label", "f")).foreach { case (c1, c2) =>
+          val e = intercept[AnalysisException](df.stat.crosstab(c1, c2).collect())
+          assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", s"$c1, $c2")
+        }
+        // The other columns of a DataFrame that holds a FILE column are counted as before.
+        checkAnswer(df.stat.crosstab("id", "label"), Row("1", 1L))
+      }
+      // A cast that the caller writes reads the file, also in crosstab.
+      withFilesView(1 -> ref(x)) {
+        val df = spark.table("files")
+          .withColumn("s", col("f").cast("string")).withColumn("label", lit("a"))
+        checkAnswer(df.stat.crosstab("s", "label"), Row("x", 1L))
       }
     }
   }

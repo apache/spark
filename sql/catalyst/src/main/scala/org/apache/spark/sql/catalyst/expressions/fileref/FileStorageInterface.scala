@@ -53,8 +53,10 @@ object FileByteRequest {
  * [[FileContentReader]] decides which bytes a value stands for and asks this interface for the
  * ones that live in storage.
  *
- * An instance is not thread safe. The caller that creates it closes it, as
- * [[LoadFileContent]] does at the end of its task.
+ * An instance is not thread safe. [[LoadFileContent]] closes an instance that it creates in a task
+ * when the task completes, and never closes one that it creates outside a task, for a read that
+ * the driver evaluates while a query runs, so an implementation must not depend on close() to
+ * release what it holds.
  */
 trait FileStorageInterface extends Closeable {
 

@@ -26,9 +26,12 @@ import org.apache.spark.util.SerializableConfiguration
 
 /**
  * Gives the [[LoadFileContent]] expressions of a plan the Hadoop configuration of the session, in
- * a broadcast, so that a task reads a file with the same file system settings and credentials as
- * a scan of a table does, including the ones that are not Spark configuration. One broadcast
- * serves the expressions of one analysis run. A subquery or view that the analyzer analyzes on its
+ * a broadcast, so that a task reads a file with the file system settings and credentials of the
+ * session, including the ones that are not Spark configuration. A scan of a file source also
+ * applies the options of its read or table, such as an `fs.s3a.endpoint` given with
+ * `DataFrameReader.option`, to the Hadoop configuration it reads with; the read of a FILE value
+ * does not, also when the value comes from that scan. One broadcast serves the expressions of one
+ * analysis run. A subquery or view that the analyzer analyzes on its
  * own gets its own, and so does each analysis of a plan, also one that only asks for the schema or
  * explains the plan. Expressions that already have a configuration keep it.
  *
