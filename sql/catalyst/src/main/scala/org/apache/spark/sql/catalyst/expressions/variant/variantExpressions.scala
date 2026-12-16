@@ -872,10 +872,13 @@ case object VariantGet {
       case _: AtomicType =>
         val (value, valueType): (Any, DataType) = variantType match {
           case Type.OBJECT | Type.ARRAY =>
-            return if (dataType.isInstanceOf[StringType]) {
-              toJsonUTF8String(v, castArgs)
-            } else {
-              invalidCast()
+            dataType match {
+              case st: StringType if !StringHelper.isPlainString(st) =>
+                (toJsonUTF8String(v, castArgs), StringType)
+              case _: StringType =>
+                return toJsonUTF8String(v, castArgs)
+              case _ =>
+                return invalidCast()
             }
           case Type.BOOLEAN => (v.getBoolean, BooleanType)
           case Type.LONG => (v.getLong, LongType)
@@ -928,7 +931,7 @@ case object VariantGet {
         } else {
           invalidCast()
         }
-      case MapType(_: StringType, valueType, _) =>
+      case MapType(kt: StringType, valueType, _) if StringHelper.isPlainString(kt) =>
         if (variantType == Type.OBJECT) {
           val size = v.objectSize()
           val keyArray = new Array[Any](size)
