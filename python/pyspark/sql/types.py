@@ -2080,8 +2080,6 @@ class StructType(DataType):
 
         if isinstance(obj, VariantVal):
             raise PySparkValueError("Rows cannot be of type VariantVal")
-        if isinstance(obj, FileRef):
-            raise PySparkValueError("Rows cannot be of type FileRef")
 
         if self._needSerializeAnyField:
             # Only calling toInternal function for fields that need conversion
@@ -2096,6 +2094,8 @@ class StructType(DataType):
                     for f, v, c in zip(self.fields, obj, self._needConversion)
                 )
             elif hasattr(obj, "__dict__"):
+                if isinstance(obj, FileRef):
+                    raise PySparkValueError("Rows cannot be of type FileRef")
                 d = obj.__dict__
                 return tuple(
                     f.toInternal(d.get(n)) if c else d.get(n)
@@ -2112,6 +2112,8 @@ class StructType(DataType):
             elif isinstance(obj, (list, tuple)):
                 return tuple(obj)
             elif hasattr(obj, "__dict__"):
+                if isinstance(obj, FileRef):
+                    raise PySparkValueError("Rows cannot be of type FileRef")
                 d = obj.__dict__
                 return tuple(d.get(n) for n in self.names)
             else:
@@ -2564,9 +2566,12 @@ class FileRef:
         The opaque URI to the file, or ``None`` when the value does not name one. A valid FILE
         value without a ``uri`` stores its bytes inline. A value with neither a ``uri`` nor
         inline bytes is rejected with ``MALFORMED_FILE_REF.EMPTY_VALUE`` where Spark converts a
-        pickled Python value: rows and RDDs passed to ``createDataFrame`` on classic PySpark
-        and the results of Python UDFs and UDTFs that do not use Arrow. The Arrow paths do not
-        check it yet.
+        pickled Python value: rows and RDDs passed to ``createDataFrame`` on classic PySpark, a
+        pandas DataFrame passed to it without Arrow (with
+        ``spark.sql.execution.arrow.pyspark.enabled`` off, or after the Arrow attempt falls
+        back), and the results of Python UDFs and UDTFs that do not use Arrow, except a Python
+        UDF called inside the lambda of a higher-order function, which Spark evaluates through
+        Arrow. The Arrow paths do not check it yet.
     offset : int, optional
         The start of the referenced byte range.
     size : int, optional
@@ -3498,6 +3503,8 @@ def _infer_type(
             )
     elif isinstance(obj, VariantVal):
         return VariantType()
+    elif isinstance(obj, FileRef):
+        return FileType()
     else:
         try:
             return _infer_schema(

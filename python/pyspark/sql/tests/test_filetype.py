@@ -305,6 +305,51 @@ class FileRefTests(PySparkErrorTestUtils, unittest.TestCase):
             self.assertEqual(loaded, ref)
             self.assertEqual(loaded._inline, b"inline")
 
+    def test_struct_to_internal_rejects_bare_file_ref(self):
+        ref = FileRef("s3://bucket/a.pdf")
+        # A struct whose fields need conversion, and one whose fields do not.
+        for schema in (
+            StructType([StructField("f", FileType())]),
+            StructType([StructField("uri", StringType())]),
+        ):
+            with self.assertRaisesRegex(PySparkValueError, "Rows cannot be of type FileRef"):
+                schema.toInternal(ref)
+        self.assertEqual(
+            StructType([StructField("uri", StringType())]).toInternal(Row(uri="a")), ("a",)
+        )
+
+    def test_infer_file_type(self):
+        from pyspark.sql.types import _infer_schema, _infer_type
+
+        ref = FileRef("s3://bucket/a.pdf")
+        self.assertEqual(_infer_type(ref), FileType())
+        self.assertEqual(_infer_type([ref]), ArrayType(FileType()))
+        self.assertEqual(_infer_schema((1, ref), names=["id", "f"])["f"].dataType, FileType())
+
+    @unittest.skipIf(not have_pandas, pandas_requirement_message)
+    def test_first_present_position_caps_the_slice(self):
+        import numpy as np
+        import pandas as pd
+
+        from pyspark.sql.pandas.types import _FIRST_PRESENT_MAX_SLICE, _first_present_position
+
+        checked = []
+
+        def is_present(values):
+            checked.append(len(values))
+            return ~pd.isna(values)
+
+        n, first = 1_000_000, 349_526
+        values = np.array([None] * first + ["x"] * (n - first), dtype=object)
+        self.assertEqual(_first_present_position(is_present, values), first)
+        self.assertLess(sum(checked), first + _FIRST_PRESENT_MAX_SLICE)
+        for case in ([], [None, None], ["x"], [None, "x"], [None] * 100 + ["x"]):
+            values = np.array(case, dtype=object)
+            expected = next((i for i, v in enumerate(case) if v is not None), None)
+            checked.clear()
+            self.assertEqual(_first_present_position(is_present, values), expected)
+        self.assertEqual(checked, [1, 4, 16, 64, 16])
+
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class FileTypeArrowTypeTests(PySparkErrorTestUtils, unittest.TestCase):
@@ -1377,6 +1422,38 @@ class FileTypeValueTestsMixin:
             schema = StructType([StructField("f", FileType())])
             self._assert_file_type_unsupported(lambda: df.mapInPandas(map_func, schema).collect())
 
+    def test_create_dataframe_infers_file_values_without_a_schema(self):
+        ref = FileRef("s3://bucket/a.pdf", 0, 10, "text/plain", "e")
+        with self.sql_conf(FILE_CONF):
+            df = self.spark.createDataFrame([(1, ref), (2, None)], ["id", "f"])
+            self.assertEqual(df.schema["f"].dataType, FileType())
+            self.assertEqual([r.f for r in df.orderBy("id").collect()], [ref, None])
+        with self.sql_conf({"spark.sql.fileType.enabled": "false"}):
+            self._assert_file_type_unsupported(
+                lambda: self.spark.createDataFrame([(1, ref)], ["id", "f"]).collect()
+            )
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_create_dataframe_from_pandas_infers_file_values_with_and_without_arrow(self):
+        import pandas as pd
+
+        ref = FileRef("s3://bucket/a.pdf", 0, 10, "text/plain", "e")
+        pdf = pd.DataFrame({"id": [1, 2], "f": [ref, None]})
+        for arrow in ("true", "false"):
+            with self.sql_conf(
+                {
+                    **FILE_CONF,
+                    "spark.sql.execution.arrow.pyspark.enabled": arrow,
+                    "spark.sql.execution.arrow.pyspark.fallback.enabled": "false",
+                }
+            ):
+                df = self.spark.createDataFrame(pdf)
+                self.assertEqual(df.schema["f"].dataType, FileType(), arrow)
+                self.assertEqual([r.f for r in df.orderBy("id").collect()], [ref, None], arrow)
+
     def test_bare_file_ref_row_is_rejected(self):
         from pyspark.sql.functions import udtf
 
@@ -1396,6 +1473,22 @@ class FileTypeValueTestsMixin:
 
 
 class FileTypeTests(FileTypeValueTestsMixin, ReusedSQLTestCase):
+    def test_python_function_file_check_uses_the_analyzing_session(self):
+        # The FILE check on the declared type of a Python function runs when the query is
+        # analyzed, under the session that owns it, not when the function call is built.
+        from pyspark.sql.functions import udf
+
+        ref = FileRef("s3://bucket/a.pdf")
+        file_udf = udf(lambda _: ref, FileType())
+        other = self.spark.newSession()
+        other.conf.set("spark.sql.fileType.enabled", "false")
+        with self.sql_conf(FILE_CONF):
+            column = file_udf("id")
+            self.assertEqual(self.spark.range(1).select(column).first()[0], ref)
+            with self.assertRaises(Exception) as ctx:
+                other.range(1).select(column).collect()
+            self.assertIn("UNSUPPORTED_FILE_TYPE", str(ctx.exception))
+
     def test_bare_file_ref_with_file_schema_is_wrapped(self):
         # With a FILE type rather than a struct as the schema, classic createDataFrame wraps each
         # value into a one-field row, so a bare FileRef is a value here, not a row.

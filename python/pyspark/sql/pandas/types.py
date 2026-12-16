@@ -124,11 +124,16 @@ def _file_ref_dict(value: FileRef) -> Dict[str, Any]:
     }
 
 
+_FIRST_PRESENT_MAX_SLICE = 1 << 14
+
+
 def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Optional[int]:
     """
     The position of the first entry of ``values`` for which the vectorized ``is_present``
-    returns True, or None. It checks slices of growing size, so a column whose first entry is
-    present costs one lookup, and leading missing entries are skipped in C, not in Python.
+    returns True, or None. It checks slices that grow fourfold up to
+    ``_FIRST_PRESENT_MAX_SLICE`` entries, so a column whose first entry is present costs one
+    lookup, leading missing entries are skipped in C, not in Python, and fewer than that many
+    entries past the first present one are checked.
     """
     n = len(values)
     start, size = 0, 1
@@ -137,7 +142,7 @@ def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Op
         if present.any():
             return start + int(present.argmax())
         start += size
-        size *= 4
+        size = min(size * 4, _FIRST_PRESENT_MAX_SLICE)
     return None
 
 
@@ -150,8 +155,8 @@ def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
     used because the labels of a frame need not be unique or strings.
 
     Cost: on a frame without FileRef values, each object column is read up to its first present
-    value, so an all-missing column is read in full, in vectorized slices of growing size (about
-    7 ns per leading missing row). Only detecting FileRef columns after PyArrow's own inference
+    value, so an all-missing column is read in full, in vectorized slices that grow up to
+    ``_FIRST_PRESENT_MAX_SLICE`` entries (about 7 ns per leading missing row). Only detecting FileRef columns after PyArrow's own inference
     rejects the frame or a column would avoid that read, at the cost of handling that failure and
     inferring again. The read is accepted.
     """

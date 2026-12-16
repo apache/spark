@@ -72,8 +72,6 @@ case class UserDefinedPythonFunction(
       throw QueryCompilationErrors.charVarcharNotSupportedInPython(
         "Python UDAF buffer schemas", bufferType.catalogString)
     }
-    TypeUtils.failIfFileTypeDisabled(dataType, SQLConf.get)
-    if (bufferType != null) TypeUtils.failIfFileTypeDisabled(bufferType, SQLConf.get)
     if (pythonEvalType == PythonEvalType.SQL_BATCHED_UDF
         || pythonEvalType ==PythonEvalType.SQL_ARROW_BATCHED_UDF
         || pythonEvalType == PythonEvalType.SQL_SCALAR_PANDAS_UDF
@@ -252,7 +250,6 @@ case class UserDefinedPythonTableFunction(
         throw QueryCompilationErrors.charVarcharNotSupportedInPython(
           "Python UDTF return types", rt.catalogString)
       }
-      TypeUtils.failIfFileTypeDisabled(rt, SQLConf.get)
     }
 
     // Check which argument is a table argument here since it will be replaced with

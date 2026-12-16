@@ -1271,9 +1271,13 @@ class SparkSession(SparkConversionMixin):
         if not isinstance(data, list):
             data = list(data)
 
-        if any(isinstance(d, VariantVal) for d in data):
-            raise PySparkValueError("Rows cannot be of type VariantVal")
-        if any(isinstance(d, FileRef) for d in data):
+        has_file_ref = False
+        for d in data:
+            if isinstance(d, VariantVal):
+                raise PySparkValueError("Rows cannot be of type VariantVal")
+            if isinstance(d, FileRef):
+                has_file_ref = True
+        if has_file_ref:
             raise PySparkValueError("Rows cannot be of type FileRef")
 
         tupled_data: Iterable[Tuple]
