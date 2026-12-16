@@ -544,9 +544,11 @@ object ValidateSubqueryExpression
           failOnInvalidOuterReference(p)
           checkPlan(p.child, aggregated, canContainOuter)
 
-        case m: ResolvedMetricView =>
+        // ResolveMetricView puts stored dimensions in this Project; they must stay local.
+        case m @ ResolvedMetricView(_, projection: Project) =>
           failOnInvalidOuterReference(m)
-          checkPlan(m.child, aggregated, canContainOuter)
+          failOnOuterReferenceInPlan(projection)
+          checkPlan(projection, aggregated, canContainOuter)
 
         case s: Sort =>
           failOnInvalidOuterReference(s)
