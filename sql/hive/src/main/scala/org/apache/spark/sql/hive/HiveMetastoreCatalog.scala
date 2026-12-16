@@ -285,6 +285,8 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
           val fsRelation = HadoopFsRelation(
             location = fileIndex,
             partitionSchema = partitionSchema,
+            // The nested fields are nullable, as in the Hive relation and in the conversion of a
+            // table without partitions. The top-level fields follow convertMetastoreAsNullable.
             dataSchema = StructType(updatedTable.dataSchema.map(f =>
               f.copy(dataType = f.dataType.asNullable))),
             bucketSpec = hiveBucketSpec,
