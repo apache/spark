@@ -726,7 +726,9 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("VECTOR DDL with a parameter marker as the dimension fails with DIMENSION") {
-    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
       Seq("?", ":d").foreach { marker =>
         val declaration = s"VECTOR($marker, FLOAT)"
         val ddl = s"STRUCT<v: $declaration>"
@@ -771,7 +773,8 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
 
   test("VECTOR DDL with misplaced or missing parameters is a syntax error") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
-      // The grammar requires a non-negative integer dimension first, then the coordinate type.
+      // The dimension precedes the coordinate type. It can be an unsigned integer literal
+      // or a parameter marker unless spark.sql.legacy.parameterSubstitution.constantsOnly is true.
       Seq("VECTOR(-1, FLOAT)", "VECTOR(FLOAT, 3)", "VECTOR()").foreach { ddl =>
         checkVectorSyntaxError(ddl, "'('")
       }

@@ -170,7 +170,10 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
 
   test("failUnsupportedDataType reports a disabled FILE before a disabled VECTOR") {
     val vector = VectorDataType(FloatType, 3)
-    val both = new StructType().add("f", FileType()).add("v", ArrayType(vector))
+    // Visit VECTOR first to check that FILE still takes precedence when both are disabled.
+    val both = new StructType()
+      .add("v", MapType(StringType, ArrayType(vector)))
+      .add("f", FileType())
     val vectorOnly = new StructType().add("i", IntegerType).add("v", ArrayType(vector))
     def checkVectorDisabled(dt: DataType): Unit = {
       checkError(

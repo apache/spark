@@ -17,18 +17,21 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.SparkException
+import java.util.Collections
+
+import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.analysis.CreateTableValidation
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, ReplaceColumns}
+import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, LocalRelation, ReplaceColumns}
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{lit, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, FloatType, IntegerType, StructType, VectorDataType}
+import org.apache.spark.sql.types._
+import org.apache.spark.util.Utils
 
 class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryErrorsBase {
   import testImplicits._
@@ -61,6 +64,58 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
       withTempDir { path =>
         checkVectorDisabled(spark.read.schema(schema).json(path.getPath).queryExecution.analyzed)
       }
+    }
+  }
+
+  test("local rows cannot supply non-null VECTOR values, including in nested types") {
+    val vector = VectorDataType(FloatType, 3)
+    val value = Array(1f, 2f, 3f, 4f, 5f)
+    def frame(dt: DataType, field: Any): DataFrame = {
+      spark.createDataFrame(Collections.singletonList(Row(field)), new StructType().add("v", dt))
+    }
+
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkVectorDisabled(frame(vector, value))
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq(
+        vector -> value,
+        ArrayType(vector) -> Seq(value),
+        MapType(StringType, vector) -> Map("key" -> value),
+        new StructType().add("nested", vector) -> Row(value)
+      ).foreach { case (dt, field) =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException](frame(dt, field)),
+          condition = "INVALID_EXTERNAL_VALUE",
+          sqlState = "42K0N",
+          parameters = Map(
+            "other" -> value.toString,
+            "otherClass" -> "float[]",
+            "dataType" -> vector.sql))
+      }
+      val df = frame(vector, null)
+      val rows = df.queryExecution.analyzed.asInstanceOf[LocalRelation].data
+      assert(rows.size == 1 && rows.head.isNullAt(0))
+      // Restore ConvertToLocalRelation so the cast runs locally, before an unsafe row is needed.
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+        checkAnswer(df.select($"v".cast(StringType)), Row(null))
+      }
+    }
+  }
+
+  test("an untyped UDF cannot pass a non-null VECTOR result through a cast to STRING") {
+    def query(result: Array[Float]): DataFrame = {
+      val asVector = udf(new UDF1[java.lang.Long, Array[Float]] {
+        override def call(value: java.lang.Long): Array[Float] = result
+      }, VectorDataType(FloatType, 3))
+      spark.range(1).select(asVector($"id").cast(StringType))
+    }
+
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val error = intercept[Exception](query(Array(1f, 2f, 3f)).collect())
+      val cause = Utils.getRootCause(error).asInstanceOf[SparkIllegalArgumentException]
+      assert(cause.getCondition == "INVALID_EXTERNAL_VALUE")
+      checkAnswer(query(null), Row(null))
     }
   }
 

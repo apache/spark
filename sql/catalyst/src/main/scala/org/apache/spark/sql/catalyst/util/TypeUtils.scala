@@ -178,13 +178,14 @@ object TypeUtils extends QueryErrorsBase {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
     val fileTypeDisabled = !conf.isFileTypeEnabled
-    val vectorTypeDisabled = !conf.isVectorTypeEnabled
+    // When FILE is disabled, use its traversal to check VECTOR without reading the VECTOR
+    // setting for schemas that don't contain it.
     def isDisabledFileOrVector(t: DataType): Boolean = t match {
       case _: FileType => fileTypeDisabled
-      case _: VectorDataType => vectorTypeDisabled
+      case _: VectorDataType => !conf.isVectorTypeEnabled
       case _ => false
     }
-    if ((fileTypeDisabled || vectorTypeDisabled) &&
+    if ((fileTypeDisabled || !conf.isVectorTypeEnabled) &&
         dataType.existsRecursively(isDisabledFileOrVector)) {
       if (fileTypeDisabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
         throw QueryCompilationErrors.unsupportedFileTypeError()
