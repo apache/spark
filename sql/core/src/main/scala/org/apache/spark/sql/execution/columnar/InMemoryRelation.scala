@@ -17,10 +17,14 @@
 
 package org.apache.spark.sql.execution.columnar
 
+import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
+
 import com.esotericsoftware.kryo.{DefaultSerializer, Kryo, Serializer => KryoSerializer}
 import com.esotericsoftware.kryo.io.{Input => KryoInput, Output => KryoOutput}
 
 import org.apache.spark.{SparkException, TaskContext}
+import org.apache.spark.internal.Logging
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.rdd.{DeterministicLevel, RDD}
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
@@ -307,32 +311,46 @@ case class CachedRDDBuilder(
   }
 
   def cachedColumnBuffers: RDD[CachedBatch] = {
-    val buffers = synchronized {
-      if (_cachedColumnBuffers == null) {
-        buildBuffers().map { built =>
-          _cachedColumnBuffers = built
-          built
+    val nesting = CachedRDDBuilder.buildNesting.get()
+    val outermost = nesting.depth == 0
+    try {
+      nesting.depth += 1
+      val buffers = try {
+        synchronized {
+          if (_cachedColumnBuffers == null) {
+            buildBuffers().map { built =>
+              _cachedColumnBuffers = built
+              built
+            }
+          } else {
+            scala.util.Right(_cachedColumnBuffers)
+          }
         }
-      } else {
-        scala.util.Right(_cachedColumnBuffers)
+      } finally {
+        nesting.depth -= 1
       }
-    }
-    buffers match {
-      case scala.util.Right(built) => built
-      case scala.util.Left(e) =>
-        // SPARK-49982: during RDD execution, AQE will execute all stages except ResultStage. If any
-        // failure happen, the failure will be cached and the next SQL cache caller will hit the
-        // negative cache. Therefore we need to recache the plan.
-        // This runs after this builder's lock is released: re-caching takes the cache manager's
-        // lock and the locks of the dependents, and a dependent's build holds its own lock while
-        // it waits for this builder's lock. It may still run on the thread of a subquery that a
-        // dependent's build is waiting for. Re-caching a dependent that reads this plan only
-        // inside a subquery would wait for that dependent's lock and deadlock. Such a dependent
-        // is re-planned when its own adaptive build fails; a non-adaptive one is not re-planned
-        // by this path.
-        val session = cachedPlan.session
-        session.sharedState.cacheManager.recacheByPlanOutsideSubqueries(session, logicalPlan)
-        throw e
+      buffers match {
+        case scala.util.Right(built) => built
+        case scala.util.Left(e) =>
+          // SPARK-49982: during RDD execution, AQE will execute all stages except ResultStage. If
+          // any failure happen, the failure will be cached and the next SQL cache caller will hit
+          // the negative cache. Therefore we need to recache the plan.
+          // Re-caching takes the cache manager's lock and the locks of the dependents, and a
+          // dependent's build holds its own lock while it waits for the lock of a cache it reads.
+          // So the re-cache runs once the outermost build on this thread has released its lock:
+          // this build may run nested inside the build of a dependent that reads this plan.
+          // It may still run on the thread of a subquery that a dependent's build is waiting for.
+          // Re-caching a dependent that reads this plan only inside a subquery would wait for that
+          // dependent's lock and deadlock. Such a dependent is re-planned when its own adaptive
+          // build fails; a non-adaptive one is not re-planned by this path.
+          nesting.deferRecache { () =>
+            val session = cachedPlan.session
+            session.sharedState.cacheManager.recacheByPlanOutsideSubqueries(session, logicalPlan)
+          }
+          throw e
+      }
+    } finally {
+      if (outermost) nesting.runDeferredRecaches()
     }
   }
 
@@ -491,6 +509,42 @@ case class CachedRDDBuilder(
       InMemoryRelation.hasRepeatablePhysicalPlan(cachedPlan)
     cached
   }
+}
+
+private[sql] object CachedRDDBuilder extends Logging {
+
+  /**
+   * The `cachedColumnBuffers` calls running on one thread, and the re-caches of the failed
+   * adaptive builds among them. A build runs the builds of the caches it reads on its own thread
+   * while it holds its lock, and a re-cache takes the locks of the dependent caches. So the
+   * re-caches wait until the outermost call on the thread has released its lock.
+   */
+  private class BuildNesting {
+    var depth = 0
+    private val deferredRecaches = new ArrayBuffer[() => Unit]
+
+    def deferRecache(recache: () => Unit): Unit = deferredRecaches += recache
+
+    /**
+     * Runs the deferred re-caches. A failing re-cache is logged, so that it neither hides the
+     * failure of the build nor stops the other re-caches.
+     */
+    def runDeferredRecaches(): Unit = {
+      while (deferredRecaches.nonEmpty) {
+        val recaches = deferredRecaches.toList
+        deferredRecaches.clear()
+        recaches.foreach { recache =>
+          try {
+            recache()
+          } catch {
+            case NonFatal(e) => logWarning("Failed to re-cache a failed adaptive cache build.", e)
+          }
+        }
+      }
+    }
+  }
+
+  private val buildNesting = ThreadLocal.withInitial[BuildNesting](() => new BuildNesting)
 }
 
 object InMemoryRelation extends PredicateHelper {

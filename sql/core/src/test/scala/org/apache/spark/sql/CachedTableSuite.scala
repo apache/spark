@@ -2246,6 +2246,35 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-63477: a failing nested adaptive cache build does not deadlock with the build " +
+    "of a dependent's dependent") {
+    withBlockingAdaptiveCache { (failing, _) =>
+      val dependent = failing.groupBy($"key1").count()
+      dependent.cache()
+      val secondDependent = dependent.groupBy($"count").count()
+      secondDependent.cache()
+      val dependentBuilder = spark.sharedState.cacheManager.lookupCachedData(dependent).get
+        .cachedRepresentation.cacheBuilder
+      // The dependent's build runs the build of `failing` on the same thread, so the thread holds
+      // the dependent's lock while the build of `failing` runs.
+      val build = Future(dependent.collect())(ExecutionContext.global)
+      assert(BlockingCacheBuild.started.await(1, TimeUnit.MINUTES))
+      // The second dependent's build holds its own lock and waits for the dependent's lock.
+      val secondBuild = Future(secondDependent.collect())(ExecutionContext.global)
+      waitUntilBlockedOn(dependentBuilder)
+      // The failed build of `failing` re-caches the second dependent, which needs the second
+      // dependent's lock.
+      BlockingCacheBuild.release.countDown()
+      Seq(build, secondBuild).foreach { f =>
+        val error = intercept[Throwable](ThreadUtils.awaitResult(f, 2.minutes))
+        assert(!error.isInstanceOf[TimeoutException], "a cache build hung")
+      }
+      BlockingCacheBuild.fail = false
+      // A new query, since `secondDependent` keeps the plan it ran with.
+      checkAnswer(dependent.groupBy($"count").count(), Row(1L, 512L))
+    }
+  }
+
   test("SPARK-52684: Atomicity of cache table on error") {
     withTempView("SPARK_52684") {
       intercept[SparkRuntimeException] {
