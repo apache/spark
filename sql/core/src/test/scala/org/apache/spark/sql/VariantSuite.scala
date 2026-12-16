@@ -1255,6 +1255,18 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
       checkAnswer(
         numbers.selectExpr(sorted("collect_set(v)", "schema_of_variant")),
         Row(Seq("BIGINT", "BIGINT")))
+      // Mixing a comparing DISTINCT aggregate with another DISTINCT on the same input must keep
+      // a single distinct group through physical planning. Use a coalesced RDD so the plan does
+      // not shuffle on Variant before hash support is enabled.
+      val singlePartitionNumbers = spark.sparkContext
+        .parallelize(Seq("1", "1.0", "1.00", "2", "2"))
+        .toDF("json")
+        .selectExpr("parse_json(json) AS v")
+        .coalesce(1)
+      checkAnswer(
+        singlePartitionNumbers.selectExpr(
+          "size(collect_union(DISTINCT array(v)))", "count(DISTINCT array(v))"),
+        Row(2, 2))
       // An aggregate that does not compare its inputs keeps every value as it was written.
       checkAnswer(
         numbers.selectExpr(sorted("collect_list(v)", "schema_of_variant")),

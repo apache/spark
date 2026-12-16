@@ -85,11 +85,13 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
     if (!conf.insertVariantCanonicalizationEnabled) {
       return plan
     }
-    // Each operator is rewritten after the operators below it: first the arguments of its
-    // aggregate functions, then its keys. An argument that reads a key which an Aggregate below
-    // has canonicalized is then known to be canonical, and is not canonicalized a second time.
+    // Each operator is rewritten after the operators below it: first its keys, then the arguments
+    // of its aggregate functions. Running keys first keeps every DISTINCT aggregate on the same
+    // canonicalized attribute, so a comparing DISTINCT aggregate does not split a single distinct
+    // group into two. An argument that reads a key canonicalized here or by an Aggregate below is
+    // then known to be canonical, and is not canonicalized a second time.
     plan.transformUpWithPruning(_.containsAnyPattern(AGGREGATE, AGGREGATE_EXPRESSION)) {
-      case node => canonicalizeKeys(canonicalizeComparedArguments(node))
+      case node => canonicalizeComparedArguments(canonicalizeKeys(node))
     }
   }
 
@@ -121,7 +123,14 @@ object InsertVariantCanonicalizationInAggregate extends Rule[LogicalPlan] {
         if (canonical eq function) {
           ae
         } else {
-          ae.copy(aggregateFunction = canonical.asInstanceOf[AggregateFunction])
+          // Canonicalizing a foldable array for collect_union wraps it in ArrayTransform, which
+          // is not foldable. Keeping DISTINCT set would create a new distinct group after
+          // RewriteDistinctAggregates has already run. CollectUnion deduplicates into a set, so
+          // DISTINCT on a constant array is a no-op.
+          val clearDistinct = ae.isDistinct && function.children.forall(_.foldable)
+          ae.copy(
+            aggregateFunction = canonical.asInstanceOf[AggregateFunction],
+            isDistinct = ae.isDistinct && !clearDistinct)
         }
     }
   }

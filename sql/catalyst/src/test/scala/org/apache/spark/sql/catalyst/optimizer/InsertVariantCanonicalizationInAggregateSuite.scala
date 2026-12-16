@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, CollectList, CollectSet, CollectUnion, Count, HyperLogLogPlusPlus, Mode, PandasMode}
-import org.apache.spark.sql.catalyst.expressions.variant.{CanonicalizeVariant, IsValidVariant, ParseJson, VariantGet}
+import org.apache.spark.sql.catalyst.expressions.variant.{CanonicalizeVariant, IsValidVariant, ParseJson, SchemaOfVariant, VariantGet}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -705,6 +705,81 @@ class InsertVariantCanonicalizationInAggregateSuite extends VariantCanonicalizat
 
     plans.foreach { plan =>
       assert(canonicalizations(SimpleTestOptimizer.execute(plan)).isEmpty)
+    }
+  }
+
+  test("share one distinct group between a comparing DISTINCT aggregate and another DISTINCT") {
+    val cases = Seq(
+      Aggregate(
+        Nil,
+        Seq(
+          CollectUnion(variantArray).toAggregateExpression(isDistinct = true).as("union"),
+          countDistinct(variantArray).as("count")),
+        functionInput),
+      Aggregate(
+        Nil,
+        Seq(
+          HyperLogLogPlusPlus(variantAttribute)
+            .toAggregateExpression(isDistinct = true).as("approx"),
+          countDistinct(variantAttribute).as("count")),
+        functionInput))
+
+    cases.foreach { plan =>
+      val rewritten = InsertVariantCanonicalizationInAggregate(plan).asInstanceOf[Aggregate]
+      assertReferencesResolved(rewritten)
+      val distinctAliases = aliasesNamed(rewritten, distinctAliasName)
+      assert(distinctAliases.size == 1)
+      val distinctAttr = distinctAliases.head.toAttribute
+      assert(distinctArguments(rewritten) == Seq(distinctAttr, distinctAttr))
+      assert(canonicalizations(rewritten).size == 1)
+    }
+  }
+
+  test("clear DISTINCT on collect_union over a constant array next to another DISTINCT") {
+    val constantArray = CreateArray(Seq(
+      Literal(variant("1"), VariantType), Literal(variant("1.0"), VariantType)))
+    val plan = Aggregate(
+      Nil,
+      Seq(
+        CollectUnion(constantArray).toAggregateExpression(isDistinct = true).as("union"),
+        countDistinct(variantAttribute).as("count")),
+      input)
+    val rewritten = InsertVariantCanonicalizationInAggregate(plan).asInstanceOf[Aggregate]
+
+    assertReferencesResolved(rewritten)
+    val distinctAliases = aliasesNamed(rewritten, distinctAliasName)
+    assert(distinctAliases.size == 1)
+    assert(distinctArguments(rewritten) == Seq(distinctAliases.head.toAttribute))
+    val unionExpr = aggregateExpressions(rewritten)
+      .find(_.aggregateFunction.isInstanceOf[CollectUnion]).get
+    assert(!unionExpr.isDistinct)
+    assert(isCanonicalized(unionExpr.aggregateFunction.children.head))
+  }
+
+  test("keep a raw-Variant predicate above an Aggregate while still pushing canonical ones") {
+    val relation = LocalRelation(input.output, rows)
+    val agg = Aggregate(
+      Seq(variantAttribute),
+      Seq(variantAttribute, count(intAttribute).as("count")),
+      relation)
+
+    // schema_of_variant(v) reads the raw encoding and must not be pushed below grouping.
+    val rawPredicate = EqualTo(SchemaOfVariant(variantAttribute), Literal("DECIMAL(1,0)"))
+    val rawOptimized = optimize(Filter(rawPredicate, agg))
+    rawOptimized match {
+      case Filter(EqualTo(_, Literal(expected, StringType)), _: Aggregate)
+          if expected.toString == "DECIMAL(1,0)" =>
+      case other => fail(s"Expected raw Variant predicate to stay above Aggregate:\n$other")
+    }
+
+    // Null checks and canonicalized equalities produce the same result before and after grouping.
+    Seq(
+      IsNotNull(variantAttribute),
+      EqualTo(variantAttribute, Literal(variant("1.0"), VariantType))
+    ).foreach { pushable =>
+      val optimized = optimize(Filter(pushable, agg))
+      assert(optimized.isInstanceOf[Aggregate],
+        s"Expected pushable predicate to move below Aggregate:\n$optimized")
     }
   }
 }
