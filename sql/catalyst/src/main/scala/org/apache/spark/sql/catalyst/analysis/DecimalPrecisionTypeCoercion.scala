@@ -29,7 +29,10 @@ import org.apache.spark.sql.types.{ByteType, DataType, Decimal, DecimalExpressio
 
 /**
  * Type coercion helper that matches against [[BinaryComparison]] and [[BinaryOperator]]
- * expression in order to type coerce children to common precision.
+ * expressions in order to type coerce children to common precision. When the common decimal type
+ * of the operands would round one of them, it rewrites comparisons, IN lists, single-column IN
+ * subqueries and map_contains_key to compare the original values exactly, apart from the cases
+ * the rewrites below leave on the rounding comparison, such as nondeterministic operands.
  */
 object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
   import scala.math.max
@@ -140,7 +143,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
 
   private def isFloat(t: DataType): Boolean = t == FloatType || t == DoubleType
 
-  /** Decimal precision promotion for  binary comparison. */
+  /** Decimal precision promotion for binary comparison and map_contains_key. */
   private val decimalAndDecimal: PartialFunction[Expression, Expression] = {
     case ExactMapContainsKey(exact) => exact
     case b @ BinaryComparison(e1 @ DecimalExpression(p1, s1), e2 @ DecimalExpression(p2, s2))
@@ -169,8 +172,12 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    * `<` relaxed to `<=` and `>` to `>=`. Whenever the exact comparison holds, so does the cast one,
    * as `a` rounds to a neighboring value with `s` fraction digits, so the result does not change.
    * It keeps the plans of the rounding comparison: one equi-join key for an equality, the
-   * constraints inferred across it, and the predicates pushed down to data sources. The cast
-   * cannot overflow, as `a` has fewer integral digits than the common type.
+   * constraints inferred across it, and the predicates pushed down to data sources. Two forms do
+   * not keep it: an equality with an outer reference compares both bounds with its own operator,
+   * such as `floor(a, s) = b AND ceil(a, s) = b`, so that a correlated subquery can pull it up over
+   * an aggregate, and an inequality whose operand holds a subquery compares only the bound, so
+   * that the subquery is read once. The cast cannot overflow, as `a` has fewer integral digits
+   * than the common type.
    */
   private def exactComparison(b: BinaryComparison, commonType: DecimalType): Expression = {
     val leftIsRounded = roundsOperand(Seq(b.left.dataType), commonType)
@@ -200,7 +207,8 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
       case _ => compareBound(ceiling = leftIsRounded)
     }
     if (correlatedEquality || b.children.exists(SubqueryExpression.hasSubquery)) {
-      // An inequality reads an operand that holds a subquery once.
+      // A correlated equality compares both bounds by equality, and an inequality reads an
+      // operand that holds a subquery once, so neither keeps the cast comparison.
       exact
     } else {
       val Seq(castLeft, castRight) = b.children.map(castIfNeeded(_, commonType))
@@ -216,10 +224,14 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
   /**
    * Rewrites `v IN (e1, e2, ...)` to compare exactly if the common type DECIMAL(p, s) of the IN
    * would round an operand, keeping the NULL semantics of IN:
-   *  - If it rounds only `v`: `CAST(v AS DECIMAL(p, s)) IN (e1, e2, ...) AND (floor(v, s) <=>
-   *    ceil(v, s) OR x)`, where `x` is NULL if an item is NULL and false otherwise. When the floor
-   *    and the ceiling are equal, `v` is NULL or exact in the common type, so the cast IN is
-   *    the exact answer; otherwise `v` has more than `s` fraction digits and equals no item.
+   *  - If it rounds only `v` and the items are foldable: `CAST(v AS DECIMAL(p, s)) IN (e1, e2,
+   *    ...) AND (floor(v, s) <=> ceil(v, s) OR x)`, where `x` is NULL if an item is NULL and false
+   *    otherwise. When the floor and the ceiling are equal, `v` is NULL or exact in the common
+   *    type, so the cast IN is the exact answer; otherwise `v` has more than `s` fraction digits
+   *    and equals no item. The items must be foldable because the optimizer folds `x` to false for
+   *    NOT NULL items, leaving a check of `v` alone: in a stream-stream join whose condition holds
+   *    an IN between its sides, that check would become a filter of one side, which the join
+   *    does not apply to the rows it stored before a restart.
    *  - If it rounds only literal items: `v IN (...)` of the other items and of the literals with
    *    at most `s` fraction digits, which are the only ones that `v` can equal. The IN is ORed
    *    with a no-match term for each literal it drops, which keeps the NULL semantics if
@@ -237,7 +249,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
           val value = asDecimal(in.value, commonType)
           val list = in.list.map(asDecimal(_, commonType))
           val roundedItems = list.filter(item => roundsOperand(Seq(item.dataType), commonType))
-          val exact = if (roundedItems.isEmpty) {
+          val exact = if (roundedItems.isEmpty && list.forall(_.foldable)) {
             val scale = Literal(commonType.scale)
             val floor = Cast(ExactDecimalBound(value, scale, ceiling = false), commonType)
             val ceil = Cast(ExactDecimalBound(value, scale, ceiling = true), commonType)
@@ -245,7 +257,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             // Only a NULL item makes an IN that matches no item NULL.
             val noMatch = buildBalancedPredicate(items.map(noMatchUnlessNull), Or)
             And(In(Cast(value, commonType), items), Or(EqualNullSafe(floor, ceil), noMatch))
-          } else if (!roundsOperand(Seq(value.dataType), commonType) &&
+          } else if (roundedItems.nonEmpty && !roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
             // The cast of a literal with at most `s` fraction digits is exact.
             val (keptItems, droppedItems) = list.partition {

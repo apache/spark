@@ -175,7 +175,8 @@ trait PredicateHelper extends AliasHelper with Logging {
   protected def buildBalancedPredicate(
       expressions: Seq[Expression], op: (Expression, Expression) => Expression): Expression = {
     assert(expressions.nonEmpty)
-    var currentResult = expressions
+    // Indexing a linear sequence, such as a List, would make each pass quadratic.
+    var currentResult: IndexedSeq[Expression] = expressions.toIndexedSeq
     while (currentResult.size != 1) {
       var i = 0
       val nextResult = new Array[Expression](currentResult.size / 2 + currentResult.size % 2)

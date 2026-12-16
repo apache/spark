@@ -3584,8 +3584,13 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           "map_contains_key(map(1L, 1), CAST(9300000000000000000 AS DECIMAL(38, 19))), " +
           "map_contains_key(map(CAST(1 AS DECIMAL(38, 20)), 1), -9223372036854775808L), " +
           "map_contains_key(map(CAST(-9223372036854775808 AS DECIMAL(38, 19)), 1), " +
-          "-9223372036854775808L)"),
-        Row(false, false, false, true, false, false, true))
+          "-9223372036854775808L), " +
+          "map_contains_key(map(-9223372036854775808L, 1), " +
+          "CAST(-9223372036854775808 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(9223372036854775807L, 1), " +
+          "CAST(9223372036854775807 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(1L, 1), CAST(-9300000000000000000 AS DECIMAL(38, 19)))"),
+        Row(false, false, false, true, false, false, true, true, true, false))
       checkAnswer(sql("SELECT map_contains_key(map(CAST(id AS DECIMAL(38, 6)), 1), " +
         "CAST(id AS DECIMAL(38, 3))) FROM range(3)"), Seq.fill(3)(Row(true)))
 
@@ -3684,26 +3689,32 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         checkAnswer(spark.table("t").select(col("b").isin(typedNull),
           !col("b").isin(lit(BigDecimal("1.0005")), typedNull)), Seq.fill(4)(Row(null, null)))
 
-        // An IN that rounds only the value reads the floor of the value once, with no With and
-        // whatever spark.sql.alwaysInlineCommonExpr is, in a projection and in a filter.
+        // An IN that rounds only the value, of constant items, reads the floor of the value once,
+        // with no With and whatever spark.sql.alwaysInlineCommonExpr is, in a projection and in
+        // a filter.
         def floors(df: DataFrame): Seq[Expression] =
           df.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
             case f @ ExactDecimalBound(_, _, false) => f
           }))
         Seq("true", "false").foreach { alwaysInline =>
           withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
-            val in = sql("SELECT id, a IN (b, 1.5) FROM t")
-            checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, null)))
+            val constants = "(CAST(1.001 AS DECIMAL(38, 3)), 1.5)"
+            val in = sql(s"SELECT id, a IN $constants FROM t")
+            checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, false)))
             assert(!in.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
               case _: With => true
               case _ => false
             })))
             assert(floors(in).length == 1, in.queryExecution.optimizedPlan)
-            val filtered = sql("SELECT id FROM t WHERE a IN (b, 1.5)")
+            val filtered = sql(s"SELECT id FROM t WHERE a IN $constants")
             checkAnswer(filtered, Row(1))
             assert(floors(filtered).length == 1, filtered.queryExecution.optimizedPlan)
           }
         }
+        // With a column item, it compares the value with each item exactly.
+        checkAnswer(sql("SELECT id, a IN (b, 1.5), a NOT IN (b, 1.5) FROM t"),
+          Seq(Row(0, false, true), Row(1, true, false), Row(2, null, null),
+            Row(3, null, null)))
         // A correlated subquery keeps an IN of an outer column among its predicates, so that
         // decorrelation pulls it up into the join, with or without the decorrelation framework.
         Seq("true", "false").foreach { decorrelate =>

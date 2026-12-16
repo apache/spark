@@ -1613,6 +1613,41 @@ abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
     }
   }
 
+  test("SPARK-62676: an exact decimal IN between join sides restarts from a rounding " +
+      "join's checkpoint") {
+    // The exact check of an IN whose value alone is rounded refers to the items of the other
+    // side, so it applies to the rows stored before the restart even for NOT NULL items.
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      withTempDir { checkpointDir =>
+        val leftInput = MemoryStream[(Int, Int, String)]
+        val rightInput = MemoryStream[(Int, Int, String, String)]
+        val left = leftInput.toDF()
+          .select($"_1".as("lk"), $"_2".as("lid"), $"_3".cast("decimal(38,6)").as("a"))
+        def notNull(column: Column): Column =
+          coalesce(column.cast("decimal(38,3)"), lit(0).cast("decimal(38,3)"))
+        val right = rightInput.toDF().select($"_1".as("rk"), $"_2".as("rid"),
+          notNull($"_3").as("b"), notNull($"_4").as("c"))
+        def joined(value: Column): DataFrame =
+          left.join(right, left("lk") === right("rk") && value.isin(right("b"), right("c")))
+            .select($"lid", $"rid")
+
+        testStream(joined(left("a").cast("decimal(38,3)")))(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          AddData(leftInput, (1, 1, "1.0005")),
+          CheckAnswer(),
+          StopStream)
+        testStream(joined(left("a")))(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          // The rounding IN would join the stored 1.0005 with 1.001.
+          AddData(rightInput, (1, 2, "1.001", "2")),
+          CheckNewAnswer(),
+          AddData(leftInput, (1, 3, "1.001")),
+          CheckNewAnswer((3, 2)),
+          StopStream)
+      }
+    }
+  }
+
   testWithAppendAndUpdate("stream stream inner join on windows - with watermark") { outputMode =>
     val input1 = MemoryStream[Int]
     val input2 = MemoryStream[Int]

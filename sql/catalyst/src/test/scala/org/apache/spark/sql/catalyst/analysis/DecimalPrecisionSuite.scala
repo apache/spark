@@ -173,18 +173,24 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
         assert(evaluate(Some("1.001000"), Some("1.001")) == true)
       case other => fail(s"<=> was not rewritten to compare exactly: $other")
     }
-    // IN keeps an IN when it rounds only the value or only literal items.
-    val items = Seq(c, Cast(d, DecimalType(38, 3)))
+    // IN keeps an IN when it rounds only the value, of foldable items, or only literal items.
+    def decimal(value: String): Literal = Literal(BigDecimal(value))
+    val constant = Cast(decimal("1.001"), DecimalType(38, 3))
+    val constantItems = Seq(constant, Cast(decimal("1.5"), DecimalType(38, 3)))
     // The value-rounded IN reads the floor once, so it needs no With, whatever
     // spark.sql.alwaysInlineCommonExpr is.
     Seq("true", "false").foreach { alwaysInline =>
       withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
-        checkExact(In(a, Seq(c, d)), And(In(castA, items),
-          Or(EqualNullSafe(floorA, ceilA),
-            Or(LessThan(items(0), items(0)), LessThan(items(1), items(1))))))
+        checkExact(In(a, Seq(constant, decimal("1.5"))), And(In(castA, constantItems),
+          Or(EqualNullSafe(floorA, ceilA), Or(LessThan(constantItems(0), constantItems(0)),
+            LessThan(constantItems(1), constantItems(1))))))
       }
     }
-    def decimal(value: String): Literal = Literal(BigDecimal(value))
+    // A value-rounded IN with a column item compares the value with each item exactly, so that
+    // every exact check refers to the items too.
+    checkExact(In(a, Seq(c, d)), And(In(castA, Seq(c, Cast(d, DecimalType(38, 3)))),
+      Or(And(EqualTo(castA, c), equalBounds(floorA, ceilA, c)),
+        EqualTo(a, Cast(d, DecimalType(38, 6))))))
     // The literals that cannot equal the value are dropped, each leaving a no-match term.
     checkExact(In(c, Seq(decimal("1.0005"), decimal("1.5"), decimal("2.0000"))),
       Or(In(c, Seq(Cast(decimal("1.5"), DecimalType(38, 3)),
