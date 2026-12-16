@@ -116,9 +116,12 @@ class UuidTypeSuite extends SparkFunSuite with SQLHelper {
           if (enabled.toBoolean) {
             assert(CatalystSqlParser.parseDataType(ddl).existsRecursively(_ == UuidType))
           } else {
-            intercept[ParseException] {
-              CatalystSqlParser.parseDataType(ddl)
-            }
+            checkError(
+              exception = intercept[ParseException] {
+                CatalystSqlParser.parseDataType(ddl)
+              },
+              condition = "UNSUPPORTED_UUID_TYPE",
+              parameters = Map.empty)
           }
         }
       }

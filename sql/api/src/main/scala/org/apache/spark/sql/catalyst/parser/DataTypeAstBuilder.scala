@@ -450,7 +450,7 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
         case VARIANT => VariantType
         case UUID =>
           if (!SqlApiConf.get.isUuidTypeEnabled) {
-            throw QueryParsingErrors.dataTypeUnsupportedError("UUID", ctx)
+            throw QueryParsingErrors.unsupportedUuidTypeError(ctx)
           }
           UuidType
       }

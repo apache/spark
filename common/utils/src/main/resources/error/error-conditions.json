@@ -11441,7 +11441,7 @@
   },
   "UNSUPPORTED_UUID_TYPE" : {
     "message" : [
-      "The data type UUID is not supported. Set spark.sql.uuidType.enabled to true to enable preview UUID schema definitions."
+      "The data type UUID is not supported."
     ],
     "sqlState" : "0A000"
   },

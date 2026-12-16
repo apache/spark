@@ -46,6 +46,7 @@ private[parser] object ParseSqlCursors {
   private val cursorSyntaxTag = TreeNodeTag[CursorSyntax]("parseSqlCursorSyntax")
 
   class BatchParser extends SparkSqlParser {
+    // A wildcard import would bring SqlBaseParser.UUID into scope alongside java.util.UUID.
     import SqlBaseParser.{
       FunctionCallContext, FunctionNameContext, IdentifierLiteralContext,
       IdentifierReferenceContext, IntervalContext, ParameterIntegerValueContext,

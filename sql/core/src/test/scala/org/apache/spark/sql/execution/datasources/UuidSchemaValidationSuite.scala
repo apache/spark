@@ -21,10 +21,14 @@ import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType,
   CatalogUtils}
+import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
+import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
 
@@ -64,6 +68,47 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
           "columnName" -> "`id`",
           "columnType" -> "\"ARRAY<UUID>\"",
           "format" -> "JSON"))
+    }
+  }
+
+  test("SPARK-62609: V1 CREATE TABLE rejects a UUID data column before catalog registration") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+      withTable("t") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("CREATE TABLE t (id BIGINT, u UUID) USING parquet")
+          },
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`u`",
+            "columnType" -> "\"UUID\"",
+            "format" -> "Parquet"))
+        assert(!spark.catalog.tableExists("t"))
+      }
+    }
+  }
+
+  test("SPARK-62609: V2 Parquet batch writes reject UUID data columns") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        // DataFrameWriter falls back to V1 for file sources, so use the V2 write builder directly.
+        val schema = new StructType().add("u", UuidType)
+        val options = CaseInsensitiveStringMap.empty()
+        val table = ParquetTable("t", spark, options, Seq(dir.getCanonicalPath), Some(schema),
+          classOf[ParquetFileFormat])
+        val info = LogicalWriteInfoImpl("query-id", schema, options)
+        val write = table.newWriteBuilder(info).build()
+        checkError(
+          exception = intercept[AnalysisException](write.toBatch()),
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`u`",
+            "columnType" -> "\"UUID\"",
+            "format" -> "Parquet"))
+        assert(!dir.exists())
+      }
     }
   }
 
