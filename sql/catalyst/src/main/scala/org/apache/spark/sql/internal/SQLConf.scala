@@ -2354,7 +2354,7 @@ object SQLConf {
         "later read as a single line referring back to it. Otherwise the cached plan is shown " +
         "in full at every read, which makes the plan string grow exponentially when caches " +
         "nest and each one reads the previous one more than once.")
-      .version("4.0.6")
+      .version("4.0.7")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
