@@ -138,13 +138,16 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    `Distinct`, `Intersect`, `Except`, limits, samples, and the aliases, views and hints that
    *    analysis leaves;
    *  - stateful operators that build the same state from the same rows in the same micro-batches:
-   *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`) and joins;
+   *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`), joins and
+   *    aggregations. An aggregate function that depends on the order of its input rows, such as
+   *    a sum of doubles, `first` or `collect_list`, can give different values in two copies, as
+   *    in Spark 4.3;
    *  - streaming sources, and static leaves: in-memory relations and tables, as Spark 4.3 reads
    *    them in each copy.
-   * Every other operator fails the check, among them aggregations, windows, and object and
-   * Python operators that run user code, and so do non-deterministic expressions in
-   * `plan`, and a CTE reference that the optimizer does not inline. The current time and date
-   * are the same in every copy, see [[sameInEveryCopy]].
+   * Every other operator fails the check, among them windows, and object and Python operators
+   * that run user code, and so do non-deterministic expressions in `plan`, and a CTE reference
+   * that the optimizer does not inline. The current time and date are the same in every copy, see
+   * [[sameInEveryCopy]].
    */
   def copiesGiveSameRows(plan: LogicalPlan): Boolean = !plan.exists {
     case _: CTERelationRef => true
@@ -153,7 +156,7 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
         _: Generate | _: RepartitionOperation | _: RebalancePartitions | _: SubqueryAlias |
         _: View | _: ResolvedHint | _: Deduplicate | _: DeduplicateWithinWatermark | _: Join |
         _: Sort | _: Distinct | _: Intersect | _: Except | _: Sample | _: GlobalLimit |
-        _: LocalLimit) =>
+        _: LocalLimit | _: Aggregate) =>
       !p.expressions.forall(sameInEveryCopy)
     case _ => true
   }

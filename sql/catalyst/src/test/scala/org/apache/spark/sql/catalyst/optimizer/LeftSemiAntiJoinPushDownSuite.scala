@@ -385,16 +385,18 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       streamingRight.join(staticTable, condition = Some(streamingRight.output.head === $"g")),
       // A stream-stream join owns its state, and builds the same state in every copy.
       streamingRight.join(LocalRelation(Seq($"f".int), isStreaming = true),
-        condition = Some(streamingRight.output.head === $"f")))
-    val differentRows = Seq(
-      streamingRight.where(Rand(Literal(1L)) > 0.5),
-      streamingRight.select($"d", (Rand(Literal(1L)) > 0.5).as("p")),
-      // Aggregations: Spark 4.3 gives rows of one input only, in a probe.
+        condition = Some(streamingRight.output.head === $"f")),
+      // An aggregation builds the same state from the same rows, as in Spark 4.3.
       streamingRight.groupBy($"d")(count($"d").as("c")),
-      streamingDoubles.groupBy($"k")(sum($"x").as("s")),
+      streamingDoubles.groupBy($"k")(sum($"x").as("s"), min($"x").as("lo")),
+      // Aggregate functions that depend on the order of their rows can differ in two copies, as
+      // in Spark 4.3.
       streamingRight.groupBy($"d")($"d",
         Alias(First($"d", ignoreNulls = false).toAggregateExpression(), "f")()),
       streamingRight.groupBy($"d")($"d", Alias(CollectList($"d").toAggregateExpression(), "l")()))
+    val differentRows = Seq(
+      streamingRight.where(Rand(Literal(1L)) > 0.5),
+      streamingRight.select($"d", (Rand(Literal(1L)) > 0.5).as("p")))
     sameRows.foreach { right =>
       assert(PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
     }

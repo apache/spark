@@ -522,20 +522,30 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet))
   }
 
-  test("an aggregation on the right input keeps one join") {
-    // An aggregation in Append mode emits a group when the watermark passes it, so its rows are
-    // late for the join: with one copy for each union input, Spark 4.3 matched the rows of one
-    // input only (a probe: 100 of 100 keys for the first input, none for the second), and no
-    // function of the aggregation changed that.
-    Seq(count(lit(1)), sum($"rk".cast("double")), first($"rk")).foreach { aggregate =>
-      val query = (in: Inputs) => in("a").union(in("b"))
-        .join(in("r").groupBy($"rk", $"rt").agg(aggregate.as("x")),
-          expr("k = rk AND rt < t2"), "left_semi")
-        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-      val result = newQuery(query, allBatches)
-      assert(result.joinsPerBatch.forall(_ == 1), (aggregate, result.joinsPerBatch))
-      assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, allBatches).toSet))
-    }
+  test("an aggregation on the right input keeps the split, as in Spark 4.3") {
+    // With one join, a left semi join over inputs that watermark different columns drops the
+    // second input's on-time rows, also when the right input is an aggregation. Each copy of the
+    // aggregation owns its state: 2 joins and 2 aggregations in a micro-batch.
+    val query = (in: Inputs) => in("a").union(in("b"))
+      .join(in("r").groupBy($"rk", $"rt").agg(count(lit(1)).as("n"), min($"rk").as("lo")),
+        expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val result = newQuery(query, allBatches)
+    assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
+    assert(result.statefulPerBatch.forall(_ == 4), result.statefulPerBatch)
+    assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, allBatches).toSet))
+    // An aggregation of doubles, or first(), which can differ between two copies, is split too,
+    // as in Spark 4.3.
+    val doubles = (in: Inputs) => in("a").union(in("b"))
+      .join(in("r").groupBy($"rk", $"rt").agg(sum($"rk".cast("double")).as("s")),
+        expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    assert(newQuery(doubles, allBatches).joinsPerBatch.forall(_ == 2))
+    val firstQuery = (in: Inputs) => in("a").union(in("b"))
+      .join(in("r").groupBy($"rk", $"rt").agg(first($"rk").as("f")),
+        expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    assert(newQuery(firstQuery, allBatches).joinsPerBatch.forall(_ == 2))
   }
 
   test("non-deterministic expressions on the right input keep one join") {
