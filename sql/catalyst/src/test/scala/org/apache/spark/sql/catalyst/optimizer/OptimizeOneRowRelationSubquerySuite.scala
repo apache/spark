@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CleanupAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Coalesce, Explode, Expression, GeneratedRowMarker, Generator, GetStructField, If, Inline, IsNotNull, JsonTuple, Literal, PosExplode, ScalarSubquery, Stack, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Coalesce, Explode, Expression, GeneratedRowMarker, Generator, GetStructField, If, Inline, IsNotNull, JsonTuple, Literal, PosExplode, ScalarSubquery, Stack, UnaryExpression, Unnest}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExplode
 import org.apache.spark.sql.catalyst.plans._
@@ -271,6 +271,27 @@ class OptimizeOneRowRelationSubquerySuite extends PlanTest {
     }
   }
 
+  test("SPARK-60564: the ordinality of unnest marks its rows") {
+    // SELECT * FROM t3 LEFT JOIN LATERAL (SELECT coalesce(col, 0) AS v FROM UNNEST(arr)), whose
+    // elements can be NULL, so the unnest gets an ordinality to mark its rows
+    Seq(false, true).foreach { withOrdinality =>
+      val query = t3.lateralJoin(
+        t0.generate(Unnest(Seq($"arr"), withOrdinality)).select(Coalesce(Seq($"col", 0)).as("v")),
+        LeftOuter, None)
+      val optimized = Optimize.execute(query.analyze)
+      val generate = optimized.collectFirst { case g: Generate => g }.get
+      assert(generate.outer)
+      assert(generate.generator.asInstanceOf[Unnest].withOrdinality)
+      assert(generate.generatorOutput.map(_.name) == Seq("col", "ordinality"))
+      optimized.asInstanceOf[Project].projectList.last match {
+        case Alias(If(IsNotNull(m: Attribute), _, Literal(null, _)), "v") =>
+          assert(m.exprId == generate.generatorOutput.last.exprId)
+          assert(m.nullable)
+        case o => fail(s"Unexpected expression: $o")
+      }
+    }
+  }
+
   test("SPARK-60564: stack and json_tuple return a row for every input row") {
     // A left outer lateral join over them is an inner one, so the Generate stays inner and
     // unmarked, as before.
@@ -329,6 +350,23 @@ class OptimizeOneRowRelationSubquerySuite extends PlanTest {
         assert(m.exprId == pos.exprId)
       case o => fail(s"Unexpected expression: $o")
     }
+  }
+
+  test("SPARK-60564: the struct fields an inline's posexplode extracts are nullable") {
+    // SELECT * FROM t5 LEFT JOIN LATERAL (SELECT 'k' AS k, n FROM INLINE(s)), where the elements
+    // and the field n can't be NULL and n has a struct in its type, so n can't mark the rows.
+    val element = new StructType()
+      .add("n", new StructType().add("a", IntegerType, nullable = false), nullable = false)
+      .add("c", IntegerType)
+    val t5 = LocalRelation($"a".int, $"s".array(ArrayType(element, containsNull = false)))
+    val query = t5.lateralJoin(
+      t0.generate(Inline($"s")).select(Literal("k").as("k"), $"n"), LeftOuter, None)
+    val optimized = Optimize.execute(query.analyze)
+    val generate = optimized.collectFirst { case g: Generate => g }.get
+    assert(generate.generator.isInstanceOf[PosExplode])
+    val fields = optimized.asInstanceOf[Project].child.asInstanceOf[Project]
+    // n is NULL on the row the outer Generate adds, so the Project outputs it as nullable
+    assert(fields.output.find(_.name == "n").get.nullable)
   }
 
   test("SPARK-60564: the position of variant_explode marks its rows") {

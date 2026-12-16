@@ -5,6 +5,13 @@ CREATE VIEW t2(c1, c2) AS VALUES (0, 2), (0, 3);
 CREATE VIEW t3(c1, c2) AS VALUES (0, ARRAY(0, 1)), (1, ARRAY(2)), (2, ARRAY()), (null, ARRAY(4));
 CREATE VIEW t4(c1, c2) AS VALUES (0, 1), (0, 2), (1, 1), (1, 3);
 CREATE VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP());
+CREATE VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
+  array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6);
+CREATE VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
+  array(named_struct('n', array(named_struct('a', id)), 'c', CAST(NULL AS BIGINT)))) AS arr
+  FROM range(0, 6);
+CREATE VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6);
+CREATE VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6);
 
 -- lateral join with single column select
 SELECT * FROM t1, LATERAL (SELECT c1);
@@ -491,6 +498,18 @@ SELECT * FROM VALUES (1, '{"a": 1}'), (2, CAST(NULL AS STRING)), (3, '[1]') AS t
 SELECT * FROM VALUES (1, '{"a": 1}'), (2, '{}'), (3, CAST(NULL AS STRING)) AS t(id, j)
   LEFT JOIN LATERAL (SELECT 'k' AS k, key FROM VARIANT_EXPLODE(parse_json(t.j)));
 SELECT * FROM tm LEFT JOIN LATERAL EXPLODE(m) t(k, v) WHERE k IS NULL;
+SELECT id, x.* FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x WHERE x.n IS NULL;
+SELECT id, x.n IS NULL AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, x.n.a IS NULL AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, coalesce(x.n.a, -1) AS b FROM tq LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, x.n IS NULL AS b, coalesce(size(x.n), -1) AS s
+  FROM tqa LEFT JOIN LATERAL (SELECT 'x' AS k, n FROM INLINE(arr)) x;
+SELECT id, x.* FROM tu LEFT JOIN LATERAL (SELECT 'x' AS k, v FROM UNNEST(arr) AS u(v)) x;
+SELECT id, x.* FROM tu LEFT JOIN LATERAL (SELECT coalesce(v, 0) AS w FROM UNNEST(arr) AS u(v)) x;
+SELECT id, x.* FROM tu
+  LEFT JOIN LATERAL (SELECT 'x' AS k, v, o FROM UNNEST(arr) WITH ORDINALITY AS u(v, o)) x;
+SELECT id, x.* FROM tun
+  LEFT JOIN LATERAL (SELECT coalesce(v, -1) AS w, 'x' AS k FROM UNNEST(arr) AS u(v)) x;
 SET spark.sql.optimizer.decorrelateInnerQuery.enabled=false;
 SELECT * FROM t3 LEFT JOIN LATERAL EXPLODE(c2);
 RESET spark.sql.optimizer.decorrelateInnerQuery.enabled;
@@ -660,3 +679,7 @@ DROP VIEW t2;
 DROP VIEW t3;
 DROP VIEW t4;
 DROP VIEW tm;
+DROP VIEW tq;
+DROP VIEW tqa;
+DROP VIEW tu;
+DROP VIEW tun;
