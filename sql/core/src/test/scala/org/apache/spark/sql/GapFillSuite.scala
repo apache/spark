@@ -1419,6 +1419,30 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("FFILL with bins of a day fills the row added at a local midnight") {
+    // The window frame and the generator both find the rows added after a row, on the grid of the
+    // session time zone. The first row is at a bin start, so no row is added before it, and the
+    // row added at midnight of 2026-07-02 takes the value of the row at 23:30. On a UTC grid, no
+    // bin would start between the rows at 23:30 and 00:30.
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+      val query = "SELECT CAST(ts AS STRING), v, is_generated FROM VALUES " +
+        "(TIMESTAMP '2026-07-01 00:00:00', 0), (TIMESTAMP '2026-07-01 23:30:00', 1), " +
+        "(TIMESTAMP '2026-07-02 00:30:00', 2) AS t(ts, v) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 DAY FILL (v FFILL) IS_GENERATED)"
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          checkAnswer(sql(query), Seq(
+            Row("2026-07-01 00:00:00", 0, false),
+            Row("2026-07-01 23:30:00", 1, false),
+            Row("2026-07-02 00:00:00", 1, true),
+            Row("2026-07-02 00:30:00", 2, false)))
+        }
+      }
+    }
+  }
+
   test("each FFILL column takes the last non-NULL value of its own column") {
     withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
       // i is NULL at 00:30 and s is not, so the row added at 00:45 takes i from 00:00 and s from
@@ -1744,6 +1768,12 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       checkOverflow("SELECT * FROM VALUES ('p', timestamp_micros(-9223372036854775807)) " +
         "AS t(p, ts) GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
         "RANGE BETWEEN TIMESTAMP '2026-01-01 00:00:00' AND TIMESTAMP '2026-01-01 01:00:00')")
+      // The same time with FFILL and no RANGE BETWEEN. The window frame, which runs before the
+      // generator, catches the overflow when it looks for the rows added before the time, so the
+      // generator raises it with the query context.
+      checkOverflow("SELECT * FROM VALUES ('p', timestamp_micros(-9223372036854775807), 1) " +
+        "AS t(p, ts, v) GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+        "FILL (v FFILL))")
       // A bin start that is computed but not output, such as the next one after the range end.
       checkAnswer(
         sql(s"SELECT * FROM (${input(lastDay)}) GAP FILL (PARTITION BY p ORDER BY ts " +

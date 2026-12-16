@@ -630,8 +630,8 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
       if (generator.outputBinStart) row.setNullAt(binStartIndex)
     } else {
       row.update(TIME_FIELD, timeValue(time))
-      // The bin of every time is computed, so a time whose bin does not fit in a long raises as
-      // TIME_BUCKET does, also when no bin start is output.
+      // The bin of every time is computed, so a time whose bin does not fit in a long raises
+      // DATETIME_OVERFLOW, also when no bin start is output. TIME_BUCKET fails on such a time too.
       val timeBin = bins.binOf(time)
       if (generator.outputBinStart) {
         row.update(binStartIndex, timeValue(bins.checkBinStartYear(timeBin._2)))
