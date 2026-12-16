@@ -562,6 +562,12 @@
     ],
     "sqlState" : "22001"
   },
+  "BOUND_FUNCTION_INPUT_TYPES_MISMATCH" : {
+    "message" : [
+      "The implementation of the function <functionName> is invalid: binding it to <actualNum> argument(s) returned a function that declares <expectedNum> input type(s). The bound function must declare one input type for each argument."
+    ],
+    "sqlState" : "38000"
+  },
   "BUCKET_COLUMN_IN_PARTITION_COLUMNS" : {
     "message" : [
       "Bucketing column <bucketColumn> should not be part of partition columns <partitionColumns>."
@@ -2880,6 +2886,12 @@
       "Failed to parse an empty string for data type <dataType>."
     ],
     "sqlState" : "42604"
+  },
+  "EMPTY_MULTIPART_IDENTIFIER" : {
+    "message" : [
+      "The name is empty. A multi-part name must have at least one name part after its catalog name."
+    ],
+    "sqlState" : "42601"
   },
   "EMPTY_PARTITION_COLUMN_NAME" : {
     "message" : [
@@ -6450,9 +6462,15 @@
   },
   "INVALID_TIME_WINDOW_ARGUMENT" : {
     "message" : [
-      "The duration and start time arguments of `window` must be INT, BIGINT or STRING literals, such as '10 minutes', but got <argument>."
+      "The window duration, slide duration and start time of `window` must be INT, BIGINT or STRING literals, such as '10 minutes', but got <argument>, which is not a literal."
     ],
     "sqlState" : "42K08"
+  },
+  "INVALID_TIME_WINDOW_ARGUMENT_TYPE" : {
+    "message" : [
+      "The window duration, slide duration and start time of `window` must be INT, BIGINT or STRING literals, such as '10 minutes', but got <argument> of the type <argumentType>."
+    ],
+    "sqlState" : "42K09"
   },
   "INVALID_TYPED_LITERAL" : {
     "message" : [

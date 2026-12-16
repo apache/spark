@@ -291,6 +291,13 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
 
     val inputTypesLength = bound.inputTypes().length
     if (inputTypesLength != arguments.length) {
+      if (bound eq unbound) {
+        // A function that binds to itself, such as a `SimpleFunction`, declares its signature with
+        // `inputTypes()`, so the call passes the wrong number of arguments. Otherwise `bind`
+        // accepted the arguments and returned a function that does not match them.
+        throw QueryCompilationErrors.wrongNumArgsError(
+          quotedName(bound.name()), Seq(inputTypesLength), arguments.length)
+      }
       throw QueryCompilationErrors.v2FunctionInvalidInputTypeLengthError(
         quotedName(bound.name()), arguments.length, inputTypesLength)
     }

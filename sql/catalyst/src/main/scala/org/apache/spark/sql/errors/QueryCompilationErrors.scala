@@ -2900,7 +2900,9 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def emptyMultipartIdentifierError(): Throwable = {
-    SparkException.internalError("Multi-part identifier cannot be empty.")
+    new AnalysisException(
+      errorClass = "EMPTY_MULTIPART_IDENTIFIER",
+      messageParameters = Map.empty)
   }
 
   def cannotOperateOnHiveDataSourceFilesError(operation: String): Throwable = {
@@ -3067,12 +3069,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       argsLength: Int,
       inputTypesLength: Int): Throwable = {
     new AnalysisException(
-      errorClass = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      errorClass = "BOUND_FUNCTION_INPUT_TYPES_MISMATCH",
       messageParameters = Map(
         "functionName" -> quotedFunctionName,
-        "expectedNum" -> inputTypesLength.toString,
         "actualNum" -> argsLength.toString,
-        "docroot" -> sqlFunctionsDocumentationRoot))
+        "expectedNum" -> inputTypesLength.toString))
   }
 
   def cannotResolveColumnNameAmongAttributesError(
@@ -3276,6 +3277,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "INVALID_TIME_WINDOW_ARGUMENT",
       messageParameters = Map("argument" -> toSQLExpr(argument)))
+  }
+
+  def invalidLiteralTypeForWindowDurationError(argument: Literal): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_TIME_WINDOW_ARGUMENT_TYPE",
+      messageParameters = Map(
+        "argument" -> toSQLExpr(argument),
+        "argumentType" -> toSQLType(argument.dataType)))
   }
 
   def invalidMetricViewYamlError(message: String, cause: Throwable): Throwable = {

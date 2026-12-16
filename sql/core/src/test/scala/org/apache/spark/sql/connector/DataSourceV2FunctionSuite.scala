@@ -31,7 +31,6 @@ import org.apache.spark.sql.catalyst.expressions.{BoundReference, TransformExpre
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode.{FALLBACK, NO_CODEGEN}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryCatalog, SupportsNamespaces}
 import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, _}
-import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.ProjectExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -500,13 +499,12 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenBadInputTypes))
     checkError(
       exception = intercept[AnalysisException](sql("SELECT testcat.ns.strlen('abc')").collect()),
-      condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = "42605",
+      condition = "BOUND_FUNCTION_INPUT_TYPES_MISMATCH",
+      sqlState = "38000",
       parameters = Map(
         "functionName" -> "`strlen_bad_input_types`",
-        "expectedNum" -> "2",
         "actualNum" -> "1",
-        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
+        "expectedNum" -> "2"
       ),
       context = ExpectedContext(
         fragment = "testcat.ns.strlen('abc')",

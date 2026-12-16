@@ -215,6 +215,8 @@ object TimeWindow {
     case NonNullLiteral(s, _: StringType) => getIntervalInMicroSeconds(s.toString)
     case IntegerLiteral(i) => i.toLong
     case NonNullLiteral(l, LongType) => l.toString.toLong
+    case literal: Literal =>
+      throw QueryCompilationErrors.invalidLiteralTypeForWindowDurationError(literal)
     case _ => throw QueryCompilationErrors.invalidLiteralForWindowDurationError(expr)
   }
 
