@@ -101,7 +101,7 @@ abstract class Collect[T <: Growable[Any] with Iterable[Any]] extends TypedImper
  *
  * Without an ordering, or if the only order expression is [[child]] itself, the buffer holds the
  * collected values. Otherwise each buffer element is a struct of the collected value followed by
- * the values of the order expressions, and [[sortBuffer]] drops the order values after sorting.
+ * the values of the order expressions, and [[sortedValues]] drops the order values after sorting.
  */
 trait CollectWithOrdering
   extends Collect[mutable.ArrayBuffer[Any]]
@@ -167,32 +167,28 @@ trait CollectWithOrdering
     orderExpressions.map(_.child).toArray
 
   /**
-   * Sorts the buffer by [[orderExpressions]]. The format of the buffer is determined by
-   * [[needSaveOrderValue]].
-   *
-   * @return the buffer as is if there is no ordering, otherwise the sorted collected values
+   * @return the collected values in a new array, sorted by [[orderExpressions]] if there are any
    */
-  protected def sortBuffer(buffer: mutable.ArrayBuffer[Any]): mutable.ArrayBuffer[Any] = {
-    if (!orderingFilled) {
-      // without order return as is.
-      return buffer
+  protected def sortedValues(buffer: mutable.ArrayBuffer[Any]): Array[Any] = {
+    val values = buffer.toArray
+    if (orderingFilled) {
+      // A stable sort in place, as `sorted` does.
+      val objects = values.asInstanceOf[Array[AnyRef]]
+      if (!needSaveOrderValue) {
+        val ordering = valueOrdering(orderExpressions.head)
+        java.util.Arrays.sort(objects, ordering.asInstanceOf[Ordering[AnyRef]])
+      } else {
+        // Each element is [childValue, orderValue0, orderValue1, ...]: sort by the order values,
+        // then keep the child values.
+        java.util.Arrays.sort(objects, bufferOrdering.asInstanceOf[Ordering[AnyRef]])
+        var i = 0
+        while (i < values.length) {
+          values(i) = values(i).asInstanceOf[InternalRow].get(0, child.dataType)
+          i += 1
+        }
+      }
     }
-    if (!needSaveOrderValue) {
-      // Here the buffer has structure [childValue0, childValue1, ...]
-      // and we want to sort it by childValues
-      buffer.sorted(valueOrdering(orderExpressions.head))
-    } else {
-      // Here the buffer has structure
-      // [[childValue, orderValue0, orderValue1, ...],
-      //  [childValue, orderValue0, orderValue1, ...],
-      //  ...]
-      // and we want to sort it by tuples (orderValue0, orderValue1, ...)
-      buffer
-        .asInstanceOf[mutable.ArrayBuffer[InternalRow]]
-        .sorted(bufferOrdering)
-        // drop orderValues after sort
-        .map(_.get(0, child.dataType))
-    }
+    values
   }
 
   /**
@@ -389,7 +385,7 @@ case class CollectList(
   override def prettyName: String = "collect_list"
 
   override def eval(buffer: mutable.ArrayBuffer[Any]): Any = {
-    new GenericArrayData(sortBuffer(buffer).toArray)
+    new GenericArrayData(sortedValues(buffer))
   }
 
   override def toString: String = {
@@ -1050,14 +1046,14 @@ case class ListAgg(
 
   override def eval(buffer: mutable.ArrayBuffer[Any]): Any = {
     if (buffer.nonEmpty) {
-      val sortedBufferWithoutNulls = sortBuffer(buffer)
-      concatSkippingNulls(sortedBufferWithoutNulls)
+      concatSkippingNulls(
+        if (orderingFilled) mutable.ArraySeq.make(sortedValues(buffer)) else buffer)
     } else {
       null
     }
   }
 
-  private[this] def concatSkippingNulls(buffer: mutable.ArrayBuffer[Any]): Any = {
+  private[this] def concatSkippingNulls(buffer: collection.Seq[Any]): Any = {
     getDelimiterValue match {
       case Right(delimiterValue: Array[Byte]) =>
         val inputs = buffer.filter(_ != null).map(_.asInstanceOf[Array[Byte]])

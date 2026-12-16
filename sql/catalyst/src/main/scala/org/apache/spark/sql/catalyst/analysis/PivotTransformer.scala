@@ -28,10 +28,12 @@ import org.apache.spark.sql.catalyst.expressions.{
   EmptyRow,
   EqualNullSafe,
   Expression,
+  ExprUtils,
   ExtractValue,
   If,
   Literal,
   NamedExpression,
+  SortOrder,
   UserDefinedExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
@@ -41,6 +43,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{
   ApproximatePercentile,
   CollectList,
   CollectSet,
+  DeclarativeAggregate,
   First,
   Last,
   ListAgg,
@@ -174,8 +177,9 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
                 aggregateExpression.copy(
                   // One copy per pivot value: a declarative aggregate's buffer is tied to its
                   // instance.
-                  aggregateFunction =
+                  aggregateFunction = guardArguments(
                     aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
+                    condition),
                   filter = Some(aggregateExpression.filter.map(And(_, condition))
                     .getOrElse(condition)))
               // Already restricted by the FILTER added above.
@@ -241,7 +245,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
    * listagg, an ordered collect_list or histogram_numeric(v, 2). It also passes a NULL for each
    * row of another pivot value to aggregates that keep NULLs, such as collect_list with RESPECT
    * NULLS, any_value, and user-defined and V2 aggregates; the legacy setting keeps the If for
-   * those.
+   * those. Declarative aggregates keep the If: none needs a constant to stay foldable, and a
+   * FILTER would make a DISTINCT one with a single pivot value plan an Expand.
    */
   private def isRestrictedByFilter(aggregateFunction: AggregateFunction): Boolean = {
     def restrictsNulls: Boolean =
@@ -258,8 +263,36 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       case _: First | _: Last | _: ApproximatePercentile => false
       // The legacy setting restores the If for these, whatever their arguments.
       case _: UserDefinedExpression | _: V2Aggregator[_, _] => restrictsNulls
+      case _: DeclarativeAggregate => false
       case _ => hasConstantBesideInput
     }
+  }
+
+  /**
+   * Wraps the arguments and ORDER BY keys of `function` that can fail or are not deterministic in
+   * `If(condition, argument, NULL)`, as the If alone did: some plans evaluate them outside the
+   * FILTER, such as the Expand of a DISTINCT aggregate. A cast of the only ORDER BY key gets the
+   * If inside it, as the key does, so that listagg's DISTINCT check still sees a cast of the key.
+   */
+  private def guardArguments(
+      function: AggregateFunction,
+      condition: Expression): AggregateFunction = {
+    def isSafe(e: Expression): Boolean = e.foldable || ExprUtils.canEvaluateUnconditionally(e)
+    def guard(e: Expression): Expression = If(condition, e, Literal.create(null, e.dataType))
+    val castKey = function.children.collect { case order: SortOrder => order.child } match {
+      case Seq(key) => function.children.collectFirst {
+        case cast: Cast if cast.child.semanticEquals(key) && !(isSafe(cast) && isSafe(key)) => key
+      }
+      case _ => None
+    }
+    def isCastKey(e: Expression): Boolean = castKey.exists(_.semanticEquals(e))
+    function.withNewChildren(function.children.map {
+      case order: SortOrder if isCastKey(order.child) || !isSafe(order.child) =>
+        order.copy(child = guard(order.child))
+      case cast: Cast if isCastKey(cast.child) => cast.copy(child = guard(cast.child))
+      case child if child.isInstanceOf[SortOrder] || isSafe(child) => child
+      case child => guard(child)
+    }).asInstanceOf[AggregateFunction]
   }
 
   /** Returns the condition that the pivot column has the pivot value `value`. */
