@@ -8828,9 +8828,10 @@ object SQLConf {
         "These checks and casts of variants to strings raise JSON_TEXT_SIZE_LIMIT_EXCEEDED " +
         "when the text exceeds the JVM array size limit. Casts of arrays, structs and maps " +
         "check individual variants this way and keep their existing combined size limit. " +
-        "JSON generators also check each variant against Int.MaxValue characters. The combined " +
-        "output of classic Dataset.toJSON, the spark-sql CLI and the Thrift server can still " +
-        "cause an OutOfMemoryError. Spark Connect Dataset.toJSON uses to_json. " +
+        "JSON generators also check each variant against Int.MaxValue characters. " +
+        "Classic Dataset.toJSON, the spark-sql CLI and the Thrift server can still throw an " +
+        "OutOfMemoryError when rendering a single variant or a whole row. Spark Connect " +
+        "Dataset.toJSON uses to_json. " +
         "Between rows, to_json keeps up to 32768 characters of buffer (about 132 KiB including " +
         "byte buffers), and the JSON_ARRAY result keeps up to 32768 characters (64 KiB). " +
         "JSON_OBJECT and JSON_ARRAY elements containing variants can reuse larger buffers " +
