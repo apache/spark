@@ -256,6 +256,11 @@ object UnsupportedOperationChecker extends Logging {
         val keepsRunning = "The query keeps running, as it restarted from a checkpoint written " +
           "before Spark checked for this. To fix it, change the query as described and start it " +
           "from a new checkpoint location."
+        // TODO(SPARK-61988): The advice follows the rules that the checkpoint restores, which can
+        //  give no cutoff through unix time functions or take conjuncts of any sign. For an input
+        //  that a new checkpoint would evict by the rules of this version, it asks for a change
+        //  that a new checkpoint alone makes. Fixing it needs a second set of rules here, for a
+        //  remedy that only changes the text of this warning.
         logWarning(log"${MDC(ANALYSIS_ERROR, e.message)} ${MDC(MESSAGE, keepsRunning)};\n" +
           log"${MDC(QUERY_PLAN, plan)}", e)
     }
@@ -1156,6 +1161,8 @@ object UnsupportedOperationChecker extends Logging {
           case e: AnalysisException if !failWhenDetected =>
             // The join's state stores its rows by the values of its keys, so a query changed as
             // the message says matches stored rows only from a new checkpoint.
+            // TODO(SPARK-61988): The advice follows the rules that the checkpoint restores, as
+            //  that of the join output watermark check does, see there.
             logWarning(log"${MDC(ANALYSIS_ERROR, e.message)} The query keeps running as in " +
               log"earlier versions. Changing the join as described changes how it stores and " +
               log"matches its state, so start the changed query from a new checkpoint.;\n" +
