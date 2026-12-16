@@ -227,6 +227,67 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
       }
     }
   }
+
+  test("SPARK-63060: GenerateUnsafeProjection keeps apart common subexpressions that are " +
+      "semantically equal but hash differently") {
+    val (one, two) = EqualButHashedApart.twoSums
+    val exprs = Seq(one, two, one, two)
+    EqualButHashedApart.checkTwoCommonSubexpressions(exprs)
+    val projection =
+      GenerateUnsafeProjection.generate(exprs, subexpressionEliminationEnabled = true)
+    assert(projection(InternalRow.empty).toSeq(exprs.map(_.dataType)) == Seq(11, 12, 11, 12))
+  }
+
+  test("SPARK-63060: whole-stage subexpression elimination keeps apart common subexpressions " +
+      "that are semantically equal but hash differently") {
+    val (one, two) = EqualButHashedApart.twoSums
+    val exprs = Seq(one, two, one, two)
+    EqualButHashedApart.checkTwoCommonSubexpressions(exprs)
+    val ctx = new CodegenContext
+    val states = ctx.subexpressionEliminationForWholeStageCodegen(exprs).states
+    // Only that the two get their own states; the values are checked in WholeStageCodegenSuite.
+    assert(states.size == 2)
+    assert(states(ExpressionEquals(one)).eval.value != states(ExpressionEquals(two)).eval.value)
+  }
+
+  test("SPARK-63060: GeneratePredicate keeps apart common subexpressions that are " +
+      "semantically equal but hash differently") {
+    val (one, two) = EqualButHashedApart.twoSums
+    // No conjunct repeats, so `one` and `two` are the only common subexpressions.
+    val cond = And(And(EqualTo(one, Literal(11)), EqualTo(two, Literal(12))),
+      And(GreaterThan(one, Literal(10)), GreaterThan(two, Literal(11))))
+    EqualButHashedApart.checkTwoCommonSubexpressions(Seq(cond))
+    Seq(true, false).foreach { useSubexprElimination =>
+      val instance = GeneratePredicate.generate(cond, useSubexprElimination)
+      instance.initialize(0)
+      assert(instance.eval(InternalRow.empty), s"useSubexprElimination = $useSubexprElimination")
+    }
+  }
+
+  test("SPARK-63060: GeneratePredicate does not evaluate a common subexpression before its " +
+      "first conjunct when another is semantically equal to it but hashes differently") {
+    val ansi = NumericEvalContext(EvalMode.ANSI)
+    val one = Add(EqualButHashedApart(1), Literal(10), ansi)
+    // Overflows.
+    val two = Add(EqualButHashedApart(Int.MaxValue), Literal(10), ansi)
+    assert(one.semanticEquals(two) && one.semanticHash() != two.semanticHash())
+    intercept[ArithmeticException](two.eval())
+    // `two` is referenced only after the first conjunct, which is FALSE, so it must not be
+    // evaluated. That conjunct references `one`, which `firstReferencingExpression` must not take
+    // for a reference to `two`, or a common subexpression that contains `one`, which
+    // `dependencies` must not take for one that depends on `two`.
+    Seq(one, Subtract(one, Literal(1), ansi)).foreach { first =>
+      val cond = And(And(EqualTo(first, Literal(0)), GreaterThan(two, Literal(0))),
+        And(GreaterThan(first, Literal(0)), GreaterThan(two, Literal(1))))
+      val equivalence = new EquivalentExpressions
+      equivalence.addExprTree(cond)
+      val common = equivalence.getAllExprStates(1).map(_.expr.semanticHash())
+      assert(common.contains(first.semanticHash()) && common.contains(two.semanticHash()))
+      val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
+      instance.initialize(0)
+      assert(!instance.eval(InternalRow.empty), first)
+    }
+  }
 }
 
 /**

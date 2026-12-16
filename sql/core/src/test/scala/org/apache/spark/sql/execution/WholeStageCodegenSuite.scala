@@ -35,11 +35,11 @@ import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.rdd.{MapPartitionsWithEvaluatorRDD, RDD}
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, TransformExpression, Unnest, With}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, Attribute, AttributeReference, Cast, CodegenObjectFactoryMode, EqualButHashedApart, EqualTo, EvalMode, Expression, GreaterThan, IsNotNull, Literal, NumericEvalContext, Subtract, TransformExpression, Unnest, With}
 import org.apache.spark.sql.catalyst.expressions.codegen.{ByteCodeStats, CodeAndComment, CodegenContext, CodeGenerator, ExprCode, ExprValue, GlobalValue, JavaCode, WholeStageSplit, WholeStageSplitKey}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSingle}
-import org.apache.spark.sql.catalyst.plans.logical.{Generate, MergeRows, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, MergeRows, Project}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Keep, Update}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic
@@ -4612,6 +4612,148 @@ class WholeStageCodegenSuite extends SharedSparkSession
             .where("x > (SELECT max(k) - 20 FROM u) AND y + 1 > 0 AND y + 1 < 100")
             .selectExpr("count(*)"),
           Row(10))
+      }
+    }
+  }
+
+  // `one` and `two` are `semanticEquals` but hash differently, as SPARK-62196 reports for a
+  // `Literal` of 0.0 and one of -0.0, and each is repeated, so each is a common subexpression and
+  // must be evaluated to its own value: by ProjectExec, FilterExec, HashAggregateExec and
+  // ExpandExec with whole-stage codegen, also when the common subexpressions are split into
+  // methods, and by the generated projections and predicate without it. The interpreted path is
+  // checked too.
+  private def exprColumn(e: Expression) = classic.ExpressionUtils.column(e)
+
+  Seq(
+    "whole-stage codegen" -> Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true"),
+    "whole-stage codegen, split" -> Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+      SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1"),
+    "codegen without whole-stage codegen" -> Seq(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString),
+    "interpreted" -> Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.NO_CODEGEN.toString)
+  ).foreach { case (mode, confs) =>
+    // Checks that the plan runs in the mode with `operator`, whose own expressions use each of the
+    // two at least twice: with whole-stage codegen or not (adaptive execution is off in this
+    // suite, so the plan is not wrapped), and, with it, that the common subexpressions are split
+    // into methods only in the split mode, and that the generated code evaluates each of the two
+    // only once, as `addExact(1, 10, ...)` (or `1 + 10` without ANSI mode) and the same for 2.
+    def checkMode(df: DataFrame, operator: SparkPlan => Boolean): Unit = {
+      val wholeStage = confs.contains(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true")
+      val plan = df.queryExecution.executedPlan
+      assert(plan.exists(_.isInstanceOf[WholeStageCodegenExec]) == wholeStage)
+      val node = plan.collectFirst { case p if operator(p) => p }
+      assert(node.isDefined, plan)
+      val values =
+        node.get.expressions.flatMap(_.collect { case e: EqualButHashedApart => e.value })
+      assert(values.count(_ == 1) >= 2 && values.count(_ == 2) >= 2, node.get)
+      if (wholeStage) {
+        val code = codegenString(plan)
+        val split = confs.exists(_._1 == SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key)
+        // The functions of the common subexpressions are named after the operator, e.g.
+        // `project_subExpr_0`.
+        val functions = """private void \w+_subExpr_\d+\(""".r
+        assert(functions.findFirstIn(code).isDefined == split)
+        Seq(1, 2).foreach { v =>
+          assert(s"""\\b$v(, | \\+ )10\\b""".r.findAllIn(code).length == 1, code)
+        }
+      }
+    }
+
+    test(s"SPARK-63060: a projection keeps apart common subexpressions that are semantically " +
+        s"equal but hash differently ($mode)") {
+      val (one, two) = EqualButHashedApart.twoSums
+      withSQLConf(confs: _*) {
+        val df = spark.range(1).select(exprColumn(one), exprColumn(two), exprColumn(one),
+          exprColumn(two))
+        checkAnswer(df, Row(11, 12, 11, 12))
+        checkMode(df, _.isInstanceOf[ProjectExec])
+      }
+    }
+
+    test(s"SPARK-63060: a filter keeps apart common subexpressions that are semantically " +
+        s"equal but hash differently ($mode)") {
+      val (one, two) = EqualButHashedApart.twoSums
+      withSQLConf(confs: _*) {
+        val df = spark.range(1).where(exprColumn(EqualTo(one, Literal(11))) &&
+          exprColumn(EqualTo(two, Literal(12))) && exprColumn(GreaterThan(one, Literal(10))) &&
+          exprColumn(GreaterThan(two, Literal(11)))).toDF()
+        checkAnswer(df, Row(0L))
+        checkMode(df, _.isInstanceOf[FilterExec])
+      }
+    }
+
+    test(s"SPARK-63060: a filter does not evaluate a common subexpression before its first " +
+        s"conjunct when another is semantically equal to it but hashes differently ($mode)") {
+      val ansi = NumericEvalContext(EvalMode.ANSI)
+      val one = Add(EqualButHashedApart(1), Literal(10), ansi)
+      // Overflows.
+      val two = Add(EqualButHashedApart(Int.MaxValue), Literal(10), ansi)
+      assert(one.semanticEquals(two) && one.semanticHash() != two.semanticHash())
+      withSQLConf(confs: _*) {
+        val e = intercept[Exception](
+          spark.range(1).where(exprColumn(GreaterThan(two, Literal(0)))).collect())
+        assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+          .exists(_.isInstanceOf[SparkArithmeticException]), e)
+      }
+      // `two` is referenced only after the first conjunct, which is FALSE and references `one`,
+      // or a common subexpression that contains `one` (a `Subtract`, which the optimizer does
+      // not fold into `one` as it does an `Add`), so `two` must not be evaluated.
+      Seq(one, Subtract(one, Literal(1), ansi)).foreach { first =>
+        withSQLConf(confs: _*) {
+          val df = spark.range(1).where(exprColumn(EqualTo(first, Literal(0))) &&
+            exprColumn(GreaterThan(two, Literal(0))) &&
+            exprColumn(GreaterThan(first, Literal(0))) &&
+            exprColumn(GreaterThan(two, Literal(1)))).toDF()
+          checkAnswer(df, Seq.empty)
+          val cond = df.queryExecution.executedPlan.collectFirst { case f: FilterExec => f }.get
+            .condition
+          assert(cond.exists(_.semanticHash() == first.semanticHash()) &&
+            cond.exists(_.semanticHash() == two.semanticHash()), cond)
+        }
+      }
+    }
+
+    test(s"SPARK-63060: an aggregate keeps apart common subexpressions that are semantically " +
+        s"equal but hash differently ($mode)") {
+      val (one, two) = EqualButHashedApart.twoSums
+      withSQLConf(confs: _*) {
+        val df = spark.range(1).agg(max(exprColumn(one)), min(exprColumn(one)),
+          max(exprColumn(two)), min(exprColumn(two)))
+        checkAnswer(df, Row(11, 11, 12, 12))
+        checkMode(df, _.isInstanceOf[HashAggregateExec])
+      }
+    }
+
+    test(s"SPARK-63060: a grouped aggregate keeps apart common subexpressions that are " +
+        s"semantically equal but hash differently ($mode)") {
+      val (one, two) = EqualButHashedApart.twoSums
+      withSQLConf(confs: _*) {
+        // Grouped by `id`, which `range` is sorted by, the aggregate would be a SortAggregateExec.
+        val df = spark.range(1).groupBy((col("id") % 2).as("k")).agg(max(exprColumn(one)),
+          min(exprColumn(one)), max(exprColumn(two)), min(exprColumn(two)))
+        checkAnswer(df, Row(0L, 11, 11, 12, 12))
+        checkMode(df, _.isInstanceOf[HashAggregateExec])
+      }
+    }
+
+    test(s"SPARK-63060: an expand keeps apart common subexpressions that are semantically " +
+        s"equal but hash differently ($mode)") {
+      val (one, two) = EqualButHashedApart.twoSums
+      withSQLConf(confs: _*) {
+        // Each of the first four columns has the same expression in both projections: ExpandExec
+        // finds the columns that have the same value in every projection with a `Set` of their
+        // expressions, not of `ExpressionEquals`, which for up to four projections compares them
+        // with `equals` alone, so it would take `one` for `two` in a column that has both, which
+        // this change does not fix.
+        val output = Seq("a", "b", "c", "d").map(AttributeReference(_, IntegerType)()) :+
+          AttributeReference("g", LongType)()
+        val expand = Expand(Seq(Seq(one, two, one, two, Literal(0L)),
+          Seq(one, two, one, two, Literal(1L))), output, spark.range(1).queryExecution.analyzed)
+        val df = classic.Dataset.ofRows(spark, expand)
+        checkAnswer(df, Seq(Row(11, 12, 11, 12, 0L), Row(11, 12, 11, 12, 1L)))
+        checkMode(df, _.isInstanceOf[ExpandExec])
       }
     }
   }

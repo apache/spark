@@ -331,9 +331,20 @@ case class ExpressionEquals(e: Expression) {
   def height: Int = e.height
 
   override def equals(o: Any): Boolean = o match {
-    // Equality needs both checks (semantically equal exprs can still differ in `height`); test
-    // the cheap `height` first so it short-circuits the recursive `semanticEquals`.
-    case other: ExpressionEquals => height == other.height && e.semanticEquals(other.e)
+    // Equality needs `height`, `semanticHash` and `semanticEquals`. Semantically equal exprs can
+    // still differ in `height`, and in `semanticHash` when the `equals` and `hashCode` of some
+    // expression in them disagree, as SPARK-62196 reports for a `Literal` of 0.0 and one of -0.0.
+    // Comparing `semanticHash` keeps `equals` consistent with `hashCode`, so that a lookup that
+    // compares keys with `equals` alone (a small immutable `Map`, `==`) finds the same entries as
+    // a hash-based one. The checks go from cheap to expensive, so that they short-circuit the
+    // recursive `semanticEquals`: `height`, then the `deterministic` checks that `semanticEquals`
+    // starts with, so that `equals` does not canonicalize a non-deterministic expression, which
+    // is equal to none, then `semanticHash`, which is the hash code of the `canonicalized` that
+    // `semanticEquals` needs unless an expression overrides it (as `AttributeReference` does with
+    // its `exprId`), and which `TreeNode` caches unless an expression overrides `hashCode`.
+    case other: ExpressionEquals =>
+      height == other.height && e.deterministic && other.e.deterministic &&
+        e.semanticHash() == other.e.semanticHash() && e.semanticEquals(other.e)
     case _ => false
   }
 

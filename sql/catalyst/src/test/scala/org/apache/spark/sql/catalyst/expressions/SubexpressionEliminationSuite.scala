@@ -18,12 +18,14 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.Properties
 
+import scala.collection.mutable
+
 import org.apache.spark.{SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, ObjectType}
+import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, LongType, ObjectType}
 
 class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("Semantic equals and hash") {
@@ -896,6 +898,36 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
       val expected = java.util.Objects.hash(e.semanticHash(): Integer, wrapper.height: Integer)
       assert(wrapper.hashCode == expected, s"hashCode mismatch for $e")
     }
+  }
+
+  test("SPARK-63060: ExpressionEquals keys that are semantically equal but hash differently " +
+      "are not equal") {
+    val (one, two) = EqualButHashedApart.twoSums
+    assert(ExpressionEquals(one) != ExpressionEquals(two))
+    // Keys that hash the same are still equal, also when they differ cosmetically.
+    assert(ExpressionEquals(one) == ExpressionEquals(Add(EqualButHashedApart(1), Literal(10))))
+    assert(ExpressionEquals(one) == ExpressionEquals(Add(Literal(10), EqualButHashedApart(1))))
+    val a = AttributeReference("a", IntegerType)()
+    assert(ExpressionEquals(Add(a, Literal(1))) ==
+      ExpressionEquals(Add(Literal(1), a.withName("A"))))
+    // Keys that hash the same but are not `semanticEquals` are still different: `l + 0L` and
+    // `l + -1L`, which hash the same because `0L` and `-1L` do, and two copies of a
+    // non-deterministic expression.
+    val l = AttributeReference("l", LongType)()
+    val (zero, minusOne) = (Add(l, Literal(0L)), Add(l, Literal(-1L)))
+    assert(zero.semanticHash() == minusOne.semanticHash())
+    assert(ExpressionEquals(zero) != ExpressionEquals(minusOne))
+    val random = Add(a, Rand(Literal(1L)))
+    assert(random.semanticHash() == Add(a, Rand(Literal(1L))).semanticHash())
+    assert(ExpressionEquals(random) != ExpressionEquals(Add(a, Rand(Literal(1L)))))
+    // A small immutable `Map` compares keys with `equals` alone, a `HashMap` by hash first; both
+    // keep the two apart.
+    val small = Map(ExpressionEquals(one) -> 1, ExpressionEquals(two) -> 2)
+    assert(small.size == 2)
+    assert(small(ExpressionEquals(one)) == 1 && small(ExpressionEquals(two)) == 2)
+    assert(mutable.HashMap(ExpressionEquals(one) -> 1, ExpressionEquals(two) -> 2).size == 2)
+
+    EqualButHashedApart.checkTwoCommonSubexpressions(Seq(one, one, two, two))
   }
 }
 
