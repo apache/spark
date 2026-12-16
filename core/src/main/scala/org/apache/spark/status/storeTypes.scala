@@ -419,7 +419,11 @@ private[spark] class TaskDataWrapper(
   }
 
   @JsonIgnore @KVIndex(value = TaskIndexNames.ERROR, parent = TaskIndexNames.STAGE)
-  private def error: String = if (errorMessage.isDefined) errorMessage.get else ""
+  private def error: String = {
+    // NUL separates disk store keys. Escape both NUL and SOH in the index only, mapping
+    // them to ordered pairs below U+0002 so prefixes and distinct errors still sort correctly.
+    errorMessage.getOrElse("").replace("\u0001", "\u0001\u0002").replace("\u0000", "\u0001\u0001")
+  }
 
   @JsonIgnore @KVIndex(value = TaskIndexNames.COMPLETION_TIME, parent = TaskIndexNames.STAGE)
   private def completionTime: Long = launchTime + duration

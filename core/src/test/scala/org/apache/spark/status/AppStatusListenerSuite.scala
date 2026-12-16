@@ -1385,6 +1385,31 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     assert(appStore.asOption(appStore.lastStageAttempt(3)) === None)
   }
 
+  test("SPARK-60536: preserve and sort task errors containing NUL") {
+    val listener = new AppStatusListener(store, conf, true)
+    val appStore = new AppStatusStore(store)
+    listener.onExecutorAdded(createExecutorAddedEvent(1))
+    listener.onStageSubmitted(createStageSubmittedEvent(1))
+
+    // TaskKilled lets us supply the exact error text without a stack trace.
+    val errors = Seq("a\u0001", "a\u0000z", "a", "a\u0002", "a\u0000\u0000", "a\u0000")
+    createTasks(errors.size, Array("1")).zip(errors).foreach { case (task, error) =>
+      listener.onTaskStart(SparkListenerTaskStart(1, 0, task))
+      time += 1
+      task.markFinished(TaskState.KILLED, time)
+      listener.onTaskEnd(SparkListenerTaskEnd(
+        1, 0, "taskType", TaskKilled(error), task, new ExecutorMetrics, null))
+    }
+
+    assert(appStore.executorSummary("1").activeTasks == 0)
+    def sortedErrors(ascending: Boolean): Seq[String] = {
+      appStore.taskList(1, 0, 0, errors.size, Some(TaskIndexNames.ERROR), ascending)
+        .flatMap(_.errorMessage)
+    }
+    assert(sortedErrors(ascending = true) == errors.sorted)
+    assert(sortedErrors(ascending = false) == errors.sorted.reverse)
+  }
+
   test("SPARK-24415: update metrics for tasks that finish late") {
     val listener = new AppStatusListener(store, conf, true)
 
