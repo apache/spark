@@ -8238,12 +8238,6 @@
     ],
     "sqlState" : "42704"
   },
-  "SECOND_FUNCTION_ARGUMENT_NOT_BOOLEAN_LITERAL" : {
-    "message" : [
-      "The second argument of <functionName> must be a BOOLEAN literal, but got <argument>."
-    ],
-    "sqlState" : "42K08"
-  },
   "SECOND_FUNCTION_ARGUMENT_NOT_INTEGER" : {
     "message" : [
       "The second argument of <functionName> function needs to be an integer."

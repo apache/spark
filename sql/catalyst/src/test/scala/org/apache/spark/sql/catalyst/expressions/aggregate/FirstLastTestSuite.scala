@@ -117,9 +117,12 @@ class FirstLastTestSuite extends SparkFunSuite {
         case (ignoreNulls, argument) =>
           checkError(
             exception = intercept[AnalysisException](create(ignoreNulls)),
-            condition = "SECOND_FUNCTION_ARGUMENT_NOT_BOOLEAN_LITERAL",
-            sqlState = "42K08",
-            parameters = Map("functionName" -> s"`$functionName`", "argument" -> argument))
+            condition = "INVALID_PARAMETER_VALUE.BOOLEAN",
+            sqlState = "22023",
+            parameters = Map(
+              "functionName" -> s"`$functionName`",
+              "parameter" -> "`ignoreNulls`",
+              "invalidValue" -> argument))
       }
     }
   }

@@ -3300,15 +3300,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("field" -> toSQLId(field), "count" -> numberOfAppearance.toString))
   }
 
-  def secondArgumentInFunctionIsNotBooleanLiteralError(
-      funcName: String, argument: Expression): Throwable = {
-    new AnalysisException(
-      errorClass = "SECOND_FUNCTION_ARGUMENT_NOT_BOOLEAN_LITERAL",
-      messageParameters = Map(
-        "functionName" -> toSQLId(funcName),
-        "argument" -> toSQLExpr(argument)))
-  }
-
   def joinConditionMissingOrTrivialError(
       join: Join, left: LogicalPlan, right: LogicalPlan): Throwable = {
     new AnalysisException(
