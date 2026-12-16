@@ -1237,8 +1237,8 @@ object OptimizeOneRowRelationSubquery extends Rule[LogicalPlan] {
             // map. Its type must have no struct: the marker references the whole column, which
             // would keep nested column pruning from extracting its fields below the Generate.
             // Without such a column, an explode becomes a posexplode, and an inline a posexplode
-            // whose struct fields a Project extracts. Other generators, such as UDTFs, whose
-            // declared nullability their code may not keep, are wrapped in GeneratedRowMarker.
+            // whose struct fields a Project extracts. Other generators, such as UDTFs and unnest,
+            // are not in this list and are wrapped in GeneratedRowMarker.
             // The marker is referenced as nullable, as it is NULL on that row.
             val notNullable = newGenerator match {
               case _: Explode | _: PosExplode | _: Inline | _: VariantExplode =>
