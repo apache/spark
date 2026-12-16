@@ -1,0 +1,36 @@
+================================================================================================
+JacksonGenerator with 42
+================================================================================================
+
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+JacksonGenerator with 42:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
+------------------------------------------------------------------------------------------------------------------------
+incremental = false                                  16             17           1         12.2          81.9       1.0X
+incremental = true                                   15             15           0         13.2          75.6       0.9X
+
+
+================================================================================================
+JacksonGenerator with 1.5
+================================================================================================
+
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+JacksonGenerator with 1.5:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
+------------------------------------------------------------------------------------------------------------------------
+incremental = false                                  21             22           1          9.5         105.2       1.0X
+incremental = true                                   20             21           1         10.0          99.9       0.9X
+
+
+================================================================================================
+JSON_ARRAY of three scalar variants
+================================================================================================
+
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+JSON_ARRAY of three scalar variants:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
+------------------------------------------------------------------------------------------------------------------------
+incremental = false                                  51             52           1          3.9         253.4       1.0X
+incremental = true                                   43             43           1          4.7         214.1       0.8X
+
+
