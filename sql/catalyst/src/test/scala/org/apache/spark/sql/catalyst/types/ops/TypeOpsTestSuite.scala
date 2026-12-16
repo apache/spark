@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.catalyst.types.ops
 
-import java.time.{Instant, LocalDateTime, LocalTime, ZoneOffset}
+import java.time.{Instant, LocalDateTime, LocalTime}
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
+import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalLongType, PhysicalTimestampLTZNanosType, PhysicalTimestampNTZNanosType}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType}
 import org.apache.spark.unsafe.types.TimestampNanosVal
 
-class TypeOpsTestSuite extends SparkFunSuite {
+class TypeOpsTestSuite extends SparkFunSuite with SQLHelper {
 
   private final class Sample(
       val dataType: DataType,
@@ -71,10 +73,12 @@ class TypeOpsTestSuite extends SparkFunSuite {
     }
 
     test(s"${dataType.sql}: internal value formatting") {
-      val apiOps = TypeApiOps(dataType, ZoneOffset.UTC).getOrElse {
-        fail(s"No TypeApiOps registered for ${dataType.sql}")
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val ops = TypeOps(dataType).getOrElse {
+          fail(s"No TypeOps registered for ${dataType.sql}")
+        }
+        assert(ops.format(sample.internal) === sample.formatted)
       }
-      assert(apiOps.format(sample.internal) === sample.formatted)
     }
   }
 }
