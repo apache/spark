@@ -34,7 +34,8 @@ import org.apache.spark.sql.internal.SQLConf
  */
 object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
 
-  // CTE_id - (CTE_definition, precedence, predicates_to_push_down, attributes_to_prune)
+  // Maps each CTE ID to its first registered definition and the state shared by copies with
+  // matching output attribute IDs: (definition, precedence, predicates, attributes_to_prune).
   private type CTEMap = mutable.HashMap[Long, (CTERelationDef, Int, Seq[Expression], AttributeSet)]
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -64,6 +65,8 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
    * For the same CTE definition, if any of its references does not have pushable predicates, the
    * combined predicate will be a TRUE literal, which means there will be no predicate push-down
    * for that definition at all, including for its other references.
+   * `duplicated` records IDs whose definitions have different output attribute IDs; pushdown and
+   * pruning are skipped for those IDs.
    */
   private def gatherPredicatesAndAttributes(
       plan: LogicalPlan, cteMap: CTEMap, duplicated: mutable.Set[Long]): Unit = {
@@ -79,13 +82,6 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
                 duplicated += cteDef.id
               }
             case None =>
-              // The precedence is the visiting order across all scopes, not the index within
-              // this WithCTE: a definition visited later is either a later sibling (a real
-              // forward reference) or lives in a nested scope, and an earlier definition
-              // cannot see either. (A definition nested in an earlier sibling sorts lower
-              // yet is also invisible, but no reference site can see both it and the
-              // current definition, so that case never reaches the guard.)
-
               // Seed retained attributes with the forced-partitioning keys (if any) so column
               // pruning never drops a partition key the pinned repartition depends on, even when
               // no reference projects it. Only a pin that `ReplaceCTERefWithRepartition` honors,
@@ -97,6 +93,13 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
                   AttributeSet(h.expressions.flatMap(_.references))
                 case _ => AttributeSet.empty
               }
+
+              // The precedence is the visiting order across all scopes, not the index within
+              // this WithCTE: a definition visited later is either a later sibling (a real
+              // forward reference) or lives in a nested scope, and an earlier definition
+              // cannot see either. (A definition nested in an earlier sibling sorts lower
+              // yet is also invisible, but no reference site can see both it and the
+              // current definition, so that case never reaches the guard.)
               cteMap.put(cteDef.id, (cteDef, cteMap.size, Seq.empty, forcedAttrs))
           }
         }
@@ -116,9 +119,14 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
             case s: SubqueryExpression =>
               // Definitions local to the subquery are not exempt: copying them into a definition
               // too would multiply nested WithCTE plans while the reference keeps its predicate.
+              // Derive locality from the subquery because another copy may have already
+              // registered the same ID.
+              val localIds = s.plan.collectWithSubqueries {
+                case d: CTERelationDef => d.id
+              }.toSet
               s.plan.collectFirstWithSubqueries {
-                case r: CTERelationRef if !cteMap.contains(r.cteId) ||
-                    cteMap(r.cteId)._2 >= precedence => r
+                case r: CTERelationRef if localIds.contains(r.cteId) ||
+                    !cteMap.contains(r.cteId) || cteMap(r.cteId)._2 >= precedence => r
               }.nonEmpty
             case _ => false
           }.isEmpty), attrMapping).filter(_.references.forall(cteDef.outputSet.contains))

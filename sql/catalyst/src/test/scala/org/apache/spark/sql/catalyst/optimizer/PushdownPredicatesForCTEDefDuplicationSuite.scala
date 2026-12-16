@@ -17,18 +17,20 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
-import org.apache.spark.sql.catalyst.expressions.{GreaterThan, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference}
+import org.apache.spark.sql.catalyst.expressions.{GreaterThan, Literal, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Min
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Filter}
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, CTERelationDef, CTERelationRef}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.{Union, WithCTE}
 import org.apache.spark.sql.types.LongType
 
 /**
- * Tests for distinct CTE definitions that share an ID after InlineCTE copies an enclosing
- * definition. Attribute deduplication gives the copies different expression IDs, so predicate
- * pushdown and column pruning state gathered for one copy cannot be applied to the other.
+ * Tests for distinct CTE definitions that share an ID after plan copying. Attribute
+ * deduplication can give the copies different expression IDs, whose pushdown and pruning state
+ * must remain independent. Copies with matching attributes share state and must retain the
+ * first registration's precedence.
  */
 class PushdownPredicatesForCTEDefDuplicationSuite extends PlanTest {
 
@@ -55,6 +57,28 @@ class PushdownPredicatesForCTEDefDuplicationSuite extends PlanTest {
     }
 
     comparePlans(plan, PushdownPredicatesAndPruneColumnsForCTEDef.apply(plan))
+  }
+
+  test("SPARK-61957: same-attribute copies keep sibling precedence") {
+    // Each definition must retain its first-visit precedence across the copied WithCTE. Otherwise
+    // the second copy's c2 rejects its predicate over its earlier sibling c1.
+    val a = AttributeReference("a", LongType, nullable = false)()
+    val b = AttributeReference("b", LongType, nullable = false)()
+    val c1 = CTERelationDef(LocalRelation(a), 1L, materialized = Some(true))
+    val c2 = CTERelationDef(LocalRelation(b), 2L, materialized = Some(true))
+    val c1Ref = CTERelationRef(1L, true, Seq(a.newInstance()), false)
+    val minC1 = Aggregate(Nil,
+      Seq(Alias(Min(c1Ref.output.head).toAggregateExpression(), "m")()), c1Ref)
+    val c2Ref = CTERelationRef(2L, true, Seq(b.newInstance()), false)
+    val copy = WithCTE(
+      Filter(GreaterThan(c2Ref.output.head, ScalarSubquery(minC1)), c2Ref), Seq(c1, c2))
+
+    val optimized = PushdownPredicatesAndPruneColumnsForCTEDef.apply(Union(copy, copy))
+
+    val c2Defs = optimized.collect { case w: WithCTE => w.cteDefs.filter(_.id == 2L) }.flatten
+    assert(c2Defs.length == 2)
+    assert(c2Defs.forall(_.child.isInstanceOf[Filter]),
+      s"Both c2 copies should accept the sibling predicate: $optimized")
   }
 
   /**

@@ -33,8 +33,8 @@ abstract class CTEInlineSuiteBase
 
   import testImplicits._
 
-  // ReplaceCTERefWithRepartition has replaced each materialized CTE definition with its body
-  // under a RepartitionOperation by the time optimizedPlan is available.
+  // ReplaceCTERefWithRepartition has replaced each non-inlined CTE reference with its definition's
+  // body under a RepartitionOperation by the time optimizedPlan is available.
   private def cteDefBodiesWithSubquery(df: DataFrame): Seq[RepartitionOperation] = {
     df.queryExecution.optimizedPlan.collectWithSubqueries {
       case r: RepartitionOperation
@@ -1270,14 +1270,13 @@ abstract class CTEInlineSuiteBase
     }
   }
 
-  test("SPARK-61957: repeated WithCTE traversal preserves sibling predicate pushdown") {
+  test("SPARK-61957: CTE predicate pushdown respects nested sibling scopes") {
     withTempView("t2", "small") {
       spark.range(100).createOrReplaceTempView("t2")
       spark.range(5).createOrReplaceTempView("small")
 
-      // The outer reference's subqueriesAll and the recursive subquery traversal both visit
-      // the nested WithCTE. Its definitions must retain their first-visit order so that c2
-      // can accept a predicate referring to its earlier sibling c1.
+      // c2 takes a predicate over its earlier sibling c1, but x does not take one that carries
+      // the local c1/c2 definitions.
       val df = sql(
         """with x as materialized (select id from t2)
           |select count(*) from x
@@ -1288,11 +1287,35 @@ abstract class CTEInlineSuiteBase
           |""".stripMargin)
       checkAnswer(df, Row(100))
 
-      // Only c2 absorbs a subquery predicate. The predicate on x carries the local c1/c2
-      // definitions, so it stays at x's reference rather than being copied into x as well.
       val defsWithSubquery = cteDefBodiesWithSubquery(df)
       assert(defsWithSubquery.length == 1,
         s"Expected only c2 to absorb a subquery predicate: $defsWithSubquery")
+    }
+  }
+
+  test("SPARK-61957: reused local CTE does not duplicate a subquery predicate") {
+    withTempView("t2", "small", "cv") {
+      spark.range(100).selectExpr("id", "id % 10 as k").createOrReplaceTempView("t2")
+      spark.range(5).createOrReplaceTempView("small")
+      sql("with c as materialized (select id from small) select id from c")
+        .createOrReplaceTempView("cv")
+
+      // Gathering u0 registers the first cv occurrence. The predicate on u uses a second
+      // occurrence with the same CTE ID; its local definition must still keep the predicate at
+      // the reference instead of copying the nested WITH into u.
+      val df = sql(
+        """with u0 as materialized (select id from t2 where id >= (select min(id) from cv)),
+          |     u as materialized (select id, k from t2 where k < 6)
+          |select count(*) as result from u where id > (select min(id) from cv)
+          |union all select count(*) as result from u0
+          |""".stripMargin)
+      checkAnswer(df.sort("result"), Seq(Row(59L), Row(100L)))
+
+      // Only u0 has a scalar subquery in its original definition. The predicate on u must not
+      // make it a second CTE definition with a subquery.
+      val defsWithSubquery = cteDefBodiesWithSubquery(df)
+      assert(defsWithSubquery.length == 1,
+        s"Only u0 should retain a subquery in its definition: $defsWithSubquery")
     }
   }
 
