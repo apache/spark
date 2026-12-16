@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.parser
 
-import org.antlr.v4.runtime.{CommonToken, ParserRuleContext}
+import org.antlr.v4.runtime.{CharStreams, CommonToken, CommonTokenStream, ParserRuleContext}
 import org.antlr.v4.runtime.tree.TerminalNodeImpl
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkIllegalArgumentException}
@@ -805,6 +805,19 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
           sqlState = "42601",
           parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
       }
+    }
+  }
+
+  test("a configured parser keeps its VECTOR setting when the session setting changes") {
+    val ddl = "VECTOR(3, FLOAT)"
+    val tokens = new CommonTokenStream(new SqlBaseLexer(CharStreams.fromString(ddl)))
+    val parser = new SqlBaseParser(tokens)
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      AbstractParser.configureParser(parser, ddl, tokens, SQLConf.get)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val parsed = CatalystSqlParser.astBuilder.visitSingleDataType(parser.singleDataType())
+      assert(parsed === VectorDataType(FloatType, 3))
     }
   }
 

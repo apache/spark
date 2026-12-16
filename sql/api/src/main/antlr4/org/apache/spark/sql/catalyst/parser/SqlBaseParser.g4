@@ -65,12 +65,10 @@ options { tokenVocab = SqlBaseLexer; }
    */
   public boolean file_type_enabled = false;
 
-  /** When its VECTOR setting is true, recognize the VECTOR data type. */
-  public org.apache.spark.sql.internal.SqlApiConf vector_type_conf = null;
-
-  public boolean isVectorTypeEnabled() {
-    return vector_type_conf != null && vector_type_conf.isVectorTypeEnabled();
-  }
+  /**
+   * When true, the parser recognizes VECTOR in SQL type declarations.
+   */
+  public boolean vector_type_enabled = false;
 
   /**
    * When true, optional references (`x?`) are enabled: the parser gets a
@@ -2104,7 +2102,7 @@ dataType
     : complex=ARRAY (LT dataType GT)?                           #complexDataType
     | complex=MAP (LT dataType COMMA dataType GT)?              #complexDataType
     | complex=STRUCT ((LT complexColTypeList? GT) | NEQ {((SqlBaseLexer) getTokenStream().getTokenSource()).decComplexTypeLevelCounter();})?       #complexDataType
-    | {isVectorTypeEnabled()}? VECTOR LEFT_PAREN dimension=integerValue COMMA
+    | {vector_type_enabled}? VECTOR LEFT_PAREN dimension=integerValue COMMA
         elementType=dataType RIGHT_PAREN                        #vectorDataType
     | primitiveType                                             #primitiveDataType
     ;
