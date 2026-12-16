@@ -62,6 +62,8 @@ object TimeWindowing extends Rule[LogicalPlan] {
    */
   def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
     _.containsPattern(TIME_WINDOW), ruleId) {
+    // COLUMNS must match the child's output before the window column is added to it.
+    case p: LogicalPlan if ResolveColumnsExpression.hasPendingColumns(p) => p
     case p: LogicalPlan if p.children.size == 1 =>
       val child = p.children.head
       val windowExpressions =
@@ -113,6 +115,8 @@ object SessionWindowing extends Rule[LogicalPlan] {
    */
   def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
     _.containsPattern(SESSION_WINDOW), ruleId) {
+    // COLUMNS must match the child's output before the window column is added to it.
+    case p: LogicalPlan if ResolveColumnsExpression.hasPendingColumns(p) => p
     case p: LogicalPlan if p.children.size == 1 =>
       val child = p.children.head
       val sessionExpressions =
@@ -160,6 +164,8 @@ object SessionWindowing extends Rule[LogicalPlan] {
 object ResolveWindowTime extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
     _.containsPattern(WINDOW_TIME), ruleId) {
+    // COLUMNS must match the child's output before the window column is added to it.
+    case p: LogicalPlan if ResolveColumnsExpression.hasPendingColumns(p) => p
     case p: LogicalPlan if p.children.size == 1 =>
       val child = p.children.head
       val windowTimeExpressions =

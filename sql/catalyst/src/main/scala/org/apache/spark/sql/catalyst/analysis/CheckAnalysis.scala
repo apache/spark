@@ -665,6 +665,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               throw QueryCompilationErrors.invalidStarUsageError(operator.nodeName, Seq(s))
             }
 
+          // `ResolveColumnsExpression` expands COLUMNS only in the select list and WHERE.
+          case c: UnresolvedColumns =>
+            throw QueryCompilationErrors.columnsExpressionUnsupportedClauseError(c)
+
           // Should be before `e.checkInputDataTypes()` to produce the correct error for unknown
           // window expressions nested inside other expressions
           case UnresolvedWindowExpression(_, WindowSpecReference(windowName)) =>

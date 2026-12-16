@@ -126,6 +126,7 @@ object TreePattern extends Enumeration  {
   val UNRESOLVED_ALIAS: Value = Value
   val UNRESOLVED_ATTRIBUTE: Value = Value
   val UNRESOLVED_COLLATION: Value = Value
+  val UNRESOLVED_COLUMNS: Value = Value
   val UNRESOLVED_CURSOR: Value = Value
   val UNRESOLVED_DESERIALIZER: Value = Value
   val UNRESOLVED_DF_STAR: Value = Value

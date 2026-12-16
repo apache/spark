@@ -57,4 +57,11 @@ class StarTreePatternSuite extends SparkFunSuite {
   test("UnresolvedDataFrameStar declares UNRESOLVED_DF_STAR") {
     assert(UnresolvedDataFrameStar(1L).containsPattern(UNRESOLVED_DF_STAR))
   }
+
+  test("UnresolvedColumns declares UNRESOLVED_COLUMNS and hides its star") {
+    val node = UnresolvedColumns(Some(UnresolvedStar(None)), None)
+    assert(node.containsPattern(UNRESOLVED_COLUMNS))
+    assert(!node.containsPattern(UNRESOLVED_STAR))
+    assert(!node.exists(_.isInstanceOf[Star]))
+  }
 }

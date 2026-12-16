@@ -944,6 +944,7 @@ class Analyzer(
       ResolveCollationName ::
       ResolveSchemaEvolution ::
       ValidateEventTimeWatermarkColumn ::
+      ResolveColumnsExpression ::
       new ResolveReferences(catalogManager) ::
       // Please do not insert any other rules in between. See the TODO comments in rule
       // ResolveLateralColumnAliasReference for more details.
@@ -3730,8 +3731,10 @@ class Analyzer(
         // first for replacing `Project` with `Aggregate`.
         p
 
-      // The star will be expanded differently if we insert `Generate` under `Project` too early.
-      case p @ Project(projectList, child) if !projectList.exists(_.exists(_.isInstanceOf[Star])) =>
+      // A star or COLUMNS will be expanded differently if we insert `Generate` under `Project`
+      // too early.
+      case p @ Project(projectList, child) if !projectList.exists(_.exists(_.isInstanceOf[Star])) &&
+          !ResolveColumnsExpression.hasPendingColumns(p) =>
         val (resolvedGenerator, newProjectList) = projectList
           .map(trimNonTopLevelAliases)
           .foldLeft((None: Option[Generate], Nil: Seq[NamedExpression])) { (res, e) =>
@@ -4128,7 +4131,7 @@ class Analyzer(
       case p => p.transformExpressionsUpWithPruning(
         _.containsPattern(EXPRESSION_WITH_RANDOM_SEED), ruleId) {
         case e: ExpressionWithRandomSeed if e.seedExpression == UnresolvedSeed =>
-          e.withNewSeed(random.nextLong())
+          ExpressionWithRandomSeed.withAutoSeed(e, random.nextLong())
       }
     }
   }

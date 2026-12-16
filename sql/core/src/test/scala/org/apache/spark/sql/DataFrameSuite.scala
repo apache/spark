@@ -32,7 +32,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, EqualTo, ExpressionSet, ExpressionWithRandomSeed, GreaterThan, Literal, PythonUDF, ScalarSubquery}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NullPropagation}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, OneRowRelation, Project}
@@ -324,6 +324,42 @@ class DataFrameSuite extends SharedSparkSession
       exception = intercept[AnalysisException](df.selectExpr("id?")),
       condition = "PARSE_SYNTAX_ERROR",
       parameters = Map("error" -> "'?'", "hint" -> ": extra input '?'"))
+  }
+
+  test("selectExpr, expr, and filter with COLUMNS expressions") {
+    val df = Seq((1, 10, 20), (2, -5, 30)).toDF("id", "p_a", "p_b")
+    val maxes = df.selectExpr("max(COLUMNS('p_.*'))")
+    assert(maxes.columns === Array("max(p_a)", "max(p_b)"))
+    checkAnswer(maxes, Row(10, 30) :: Nil)
+    checkAnswer(df.select(expr("COLUMNS(c -> c != 'id') * 2")), Row(20, 40) :: Row(-10, 60) :: Nil)
+    checkAnswer(df.where("COLUMNS('p_.*') > 0").select("id"), Row(1) :: Nil)
+    withSQLConf(SQLConf.COLUMNS_EXPRESSION_ENABLED.key -> "false") {
+      val e = intercept[AnalysisException](df.selectExpr("COLUMNS('p_.*')"))
+      assert(e.getCondition == "UNRESOLVED_ROUTINE", e.getMessage)
+    }
+  }
+
+  test("COLUMNS gives each expanded copy its own random seed") {
+    withTempView("sensors") {
+      Seq((1, 10.0, 20.0, 30.0)).toDF("id", "temp_a", "temp_b", "temp_c")
+        .createOrReplaceTempView("sensors")
+      def seeds(query: String) = sql(query).queryExecution.analyzed
+        .flatMap(_.expressions).flatMap(_.collect {
+          case e: ExpressionWithRandomSeed => e.seedExpression
+        })
+      Seq(
+        "SELECT COLUMNS(c -> c LIKE 'temp%') + rand() FROM sensors",
+        "SELECT COLUMNS('temp_.*') + rand() FROM sensors WHERE id > 0",
+        "SELECT * FROM sensors WHERE COLUMNS(c -> c LIKE 'temp%') > rand()",
+        "SELECT concat(COLUMNS(c -> c LIKE 'temp%'), uuid()) FROM sensors"
+      ).foreach { query =>
+        val s = seeds(query)
+        assert(s.size == 3 && s.distinct.size == 3, query)
+      }
+      // A seed the user wrote is kept in every copy.
+      assert(seeds("SELECT COLUMNS('temp_.*') + rand(42) FROM sensors") ===
+        Seq.fill(3)(Literal(42)))
+    }
   }
 
   test("filterExpr") {

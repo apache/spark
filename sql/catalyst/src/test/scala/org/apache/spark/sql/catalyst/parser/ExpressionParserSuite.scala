@@ -481,6 +481,55 @@ class ExpressionParserSuite extends AnalysisTest {
       Seq(lv(Symbol("x")), lv(Symbol("y")))))
   }
 
+  test("COLUMNS expressions") {
+    assertEqual("COLUMNS(*)", UnresolvedColumns(Some(UnresolvedStar(None)), None))
+    assertEqual("columns(t.*)", UnresolvedColumns(Some(UnresolvedStar(Some(Seq("t")))), None))
+    assertEqual("COLUMNS(* EXCEPT (a, b.c))", UnresolvedColumns(
+      Some(UnresolvedStarExceptOrReplace(None, Seq(Seq("a"), Seq("b", "c")), None)), None))
+    assertEqual("COLUMNS('a.*')", UnresolvedColumns(None, Some(Literal("a.*"))))
+    assertEqual("max(COLUMNS('a.*')) + 1",
+      $"max".function(UnresolvedColumns(None, Some(Literal("a.*")))) + 1)
+    // The lambda parameter is bound as the STRING column name.
+    defaultParser.parseExpression("COLUMNS(c -> c LIKE 'a%')") match {
+      case UnresolvedColumns(None, Some(LambdaFunction(Like(v, Literal(_, _), _),
+          Seq(NamedLambdaVariable("c", StringType, false, _, _)), false))) =>
+        assert(v == UnresolvedNamedLambdaVariable(Seq("c")))
+      case other => fail(s"Unexpected expression: $other")
+    }
+
+    // A quoted or qualified name, or another argument list, is a function call.
+    assertEqual("`columns`(*)", $"columns".function(star()))
+    assertEqual("db.columns(*)",
+      UnresolvedFunction(Seq("db", "columns"), Seq(star()), isDistinct = false))
+    assertEqual("columns(a, b)", $"columns".function($"a", $"b"))
+    assertEqual("columns(DISTINCT a)", $"columns".distinctFunction($"a"))
+    assertEqual("columns(a) OVER (PARTITION BY b)", WindowExpression(
+      $"columns".function($"a"), WindowSpecDefinition(Seq($"b"), Seq.empty, UnspecifiedFrame)))
+    assertEqual("columns(a) FILTER (WHERE b > 0)",
+      UnresolvedFunction(Seq("columns"), Seq($"a"), isDistinct = false, filter = Some($"b" > 0)))
+    assertEqual("columns(a) WITHIN GROUP (ORDER BY b)", UnresolvedFunction(
+      Seq("columns"), Seq($"a"), isDistinct = false, orderingWithinGroup = Seq($"b".asc)))
+    assertEqual("columns(a) IGNORE NULLS",
+      UnresolvedFunction(Seq("columns"), Seq($"a"), isDistinct = false, ignoreNulls = Some(true)))
+    withSQLConf(SQLConf.ALLOW_NAMED_FUNCTION_ARGUMENTS.key -> "true") {
+      assertEqual("columns(x => a)", $"columns".function(NamedArgumentExpression("x", $"a")))
+    }
+    withSQLConf(SQLConf.COLUMNS_EXPRESSION_ENABLED.key -> "false") {
+      assertEqual("COLUMNS(*)", $"COLUMNS".function(star()))
+    }
+
+    checkError(
+      exception = parseException("COLUMNS((a, b) -> a = b)"),
+      condition = "INVALID_COLUMNS_EXPRESSION.INVALID_ARGUMENT",
+      parameters = Map("argument" -> "\"(a, b) -> a = b\""),
+      context = ExpectedContext(fragment = "COLUMNS((a, b) -> a = b)", start = 0, stop = 23))
+    checkError(
+      exception = parseException("COLUMNS(COLUMNS(*))"),
+      condition = "INVALID_COLUMNS_EXPRESSION.INVALID_ARGUMENT",
+      parameters = Map("argument" -> "\"COLUMNS(*)\""),
+      context = ExpectedContext(fragment = "COLUMNS(COLUMNS(*))", start = 0, stop = 18))
+  }
+
   test("window function expressions") {
     val func = $"foo".function(star())
     def windowed(

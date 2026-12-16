@@ -6351,6 +6351,16 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
+  val COLUMNS_EXPRESSION_ENABLED = buildConf("spark.sql.parser.columnsExpression.enabled")
+    .internal()
+    .doc("When true, an unquoted and unqualified COLUMNS(...) call with one argument is a " +
+      "COLUMNS expression, which repeats its select item or top-level WHERE conjunct for each " +
+      "matching column. When false, it calls a function named columns.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.SESSION)
+    .booleanConf
+    .createWithDefault(true)
+
   val SINGLE_CHARACTER_PIPE_OPERATOR_ENABLED =
     buildConf("spark.sql.parser.singleCharacterPipeOperator.enabled")
     .doc("When true, the single character pipe token '|' can be used as an alternative to '|>' " +

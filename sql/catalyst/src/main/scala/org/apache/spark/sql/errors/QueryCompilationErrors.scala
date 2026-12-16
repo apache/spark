@@ -24,7 +24,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkIllegalArgumentException, SparkThrowable, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, FunctionIdentifier, InternalRow, QualifiedTableName, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedPlanId, UnresolvedRegex}
+import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedColumns, UnresolvedPlanId, UnresolvedRegex}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, InvalidUDFClassException}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateMap, CreateStruct, Expression, GroupingID, Literal, NamedExpression, SortOrder, SpecifiedWindowFrame, UnaryMinus, WindowFrame, WindowFunction, WindowSpecDefinition}
@@ -1027,6 +1027,67 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "INVALID_USAGE_OF_STAR_OR_REGEX",
       messageParameters = Map("elem" -> elem, "prettyName" -> prettyName))
+  }
+
+  // The COLUMNS errors quote `sql`, which keeps the quotes of a regular expression literal.
+  def columnsExpressionWithAliasError(expr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.ALIAS",
+      messageParameters = Map("expr" -> quoteByDefault(expr.sql)),
+      origin = expr.origin)
+  }
+
+  def columnsExpressionDifferentColumnsError(expr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.DIFFERENT_COLUMNS",
+      messageParameters = Map("expr" -> quoteByDefault(expr.sql)),
+      origin = expr.origin)
+  }
+
+  def columnsExpressionWithGroupByOrdinalError(columns: UnresolvedColumns): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.GROUP_BY_ORDINAL",
+      messageParameters = Map.empty,
+      origin = columns.origin)
+  }
+
+  def invalidColumnsExpressionArgumentError(
+      columns: UnresolvedColumns,
+      argument: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.INVALID_ARGUMENT",
+      messageParameters = Map("argument" -> quoteByDefault(argument.sql)),
+      origin = columns.origin)
+  }
+
+  def invalidColumnsExpressionLambdaError(columns: UnresolvedColumns): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.INVALID_LAMBDA_FUNCTION",
+      messageParameters = Map("columns" -> quoteByDefault(columns.sql)),
+      origin = columns.origin)
+  }
+
+  def invalidColumnsExpressionRegexError(
+      columns: UnresolvedColumns,
+      pattern: String): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.INVALID_REGEX",
+      messageParameters = Map("pattern" -> toSQLValue(pattern, StringType)),
+      origin = columns.origin)
+  }
+
+  def columnsExpressionNoMatchingColumnsError(columns: UnresolvedColumns): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.NO_MATCHING_COLUMNS",
+      messageParameters = Map("columns" -> quoteByDefault(columns.sql)),
+      origin = columns.origin)
+  }
+
+  def columnsExpressionUnsupportedClauseError(columns: UnresolvedColumns): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_COLUMNS_EXPRESSION.UNSUPPORTED_CLAUSE",
+      messageParameters = Map("columns" -> quoteByDefault(columns.sql)),
+      origin = columns.origin)
   }
 
   def singleTableStarInCountNotAllowedError(targetString: String): Throwable = {
