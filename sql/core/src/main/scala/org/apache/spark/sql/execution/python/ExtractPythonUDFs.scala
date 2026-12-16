@@ -340,8 +340,10 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       plan
     } else {
       val attributeMap = mutable.HashMap[PythonUDF, Expression]()
+      // The results of the UDFs under each child, because a UDF with no input is under each.
+      val childAttributeMaps = plan.children.map(_ => mutable.HashMap[PythonUDF, Expression]())
       // Rewrite the child that has the input required for the UDF
-      val newChildren = plan.children.map { child =>
+      val newChildren = plan.children.zipWithIndex.map { case (child, childIndex) =>
         // Pick the UDF we are going to evaluate
         val validUdfs = udfs.filter { udf =>
           // Check to make sure that the UDF can be evaluated with only the input of this child.
@@ -389,7 +391,9 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
               throw SparkException.internalError("Unexpected UDF evalType")
           }
 
-          attributeMap ++= validUdfs.map(canonicalizeDeterministic).zip(resultAttrs)
+          val results = validUdfs.map(canonicalizeDeterministic).zip(resultAttrs)
+          attributeMap ++= results
+          childAttributeMaps(childIndex) ++= results
           evaluation
         } else {
           child
@@ -402,9 +406,19 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
           s"Invalid PythonUDF $udf, requires attributes from more than one child.")
       }
 
-      val rewritten = plan.withNewChildren(newChildren).transformExpressions {
-        case p: PythonUDF => attributeMap.getOrElse(canonicalizeDeterministic(p), p)
+      // The outermost reader of results of this pass is evaluated later, under the last child that
+      // has its input. It and the UDFs in it read the results there; others read the last child's.
+      def rewrite(e: Expression, readerChild: Int): Expression = e match {
+        case p: PythonUDF if attributeMap.contains(canonicalizeDeterministic(p)) =>
+          val key = canonicalizeDeterministic(p)
+          childAttributeMaps.lift(readerChild).flatMap(_.get(key)).getOrElse(attributeMap(key))
+        case p: PythonUDF if readerChild < 0 =>
+          val child = plan.children.lastIndexWhere(c => p.references.subsetOf(c.outputSet))
+          p.mapChildren(rewrite(_, child))
+        case _ => e.mapChildren(rewrite(_, readerChild))
       }
+      val rewritten =
+        plan.withNewChildren(newChildren).mapExpressions(rewrite(_, readerChild = -1))
 
       // extract remaining python UDFs recursively
       val newPlan = extract(rewritten)
