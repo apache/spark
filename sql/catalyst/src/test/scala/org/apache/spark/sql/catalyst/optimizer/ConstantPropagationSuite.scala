@@ -379,6 +379,14 @@ class ConstantPropagationSuite extends PlanTest {
           If(columnA > 3, Literal(null, BooleanType), Literal(true)), Literal(true),
           tenDividedBy(columnC) > 1.0)), Literal(true)))
 
+      // A FALSE operand of an AND also decides it after another one: `10 / b > 1 AND 5 < 3` is
+      // FALSE where the division does not fail, which ends the COALESCE.
+      val andEnds = EqualNullSafe(Coalesce(Seq(tenDividedBy(columnB) > 1.0 && columnA < 3,
+        tenDividedBy(columnC) > 1.0)), Literal(false))
+      checkOrdered(testRelation, andEnds && columnA === 5, EqualNullSafe(
+        Coalesce(Seq(Literal(false), tenDividedBy(columnC) > 1.0)), Literal(false)) &&
+        columnA === 5)
+
       // An operand that becomes NULL ends none of them, so it keeps `a`, and the equality goes
       // first. So does an operator with an operand that ends it, inside an operand that does not
       // end another one.
