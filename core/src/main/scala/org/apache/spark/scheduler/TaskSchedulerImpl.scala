@@ -124,6 +124,7 @@ private[spark] class TaskSchedulerImpl(
   // TaskSetManagers are not thread safe, so any access to one should be synchronized
   // on this class.  Protected by `this`
   private val taskSetsByStageIdAndAttempt = new HashMap[Int, HashMap[Int, TaskSetManager]]
+  private val pipelinedStagesLostExecutor = new HashSet[Int]
 
   // keyed by taskset
   // value is true if the task set has not rejected any resources due to locality
@@ -172,10 +173,11 @@ private[spark] class TaskSchedulerImpl(
    * free after accounting for everything else in the SAME resource profile, so it excludes the
    * group's own members (whose tasks would otherwise be charged against the group's own admission).
    *
-   * Computed from the TaskSetManagers so it is resource-profile-scoped, skips zombie (superseded)
-   * attempts so a retried stage is not double-counted, and is taken under a single lock so the
-   * count is one consistent snapshot (the per-profile total, the excluded members and the set of
-   * decommissioning executors are read together).
+   * Computed from the TaskSetManagers so it is resource-profile-scoped, skips a zombie
+   * (superseded or cancelled) attempt's unlaunched tasks so a retried stage is not double-counted
+   * while still charging any zombie tasks that remain actively running on alive executors, and is
+   * taken under a single lock so the count is one consistent snapshot (the per-profile total, the
+   * excluded members and the set of decommissioning executors are read together).
    *
    * A task that is running on a decommissioning executor is not counted. That executor no longer
    * accepts tasks, so the scheduler backend leaves its slots out of the capacity that this count
@@ -198,14 +200,19 @@ private[spark] class TaskSchedulerImpl(
         Iterator.empty
       } else {
         attempts.valuesIterator
-          // Skip zombie attempts (superseded by a retry/kill): a stage can have both a zombie and a
-          // live attempt in this map at once, and the live attempt already re-runs the zombie's
-          // outstanding tasks -- counting both would double-count that stage's demand. Matches the
-          // !isZombie filtering used elsewhere on this map.
-          .filter(tsm => !tsm.isZombie && tsm.taskSet.resourceProfileId == resourceProfileId)
+          .filter(_.taskSet.resourceProfileId == resourceProfileId)
           .map { tsm =>
-            math.max(0,
-              tsm.numTasks - tsm.tasksSuccessful - tsm.unfinishedTasksRunningOn(draining))
+            if (tsm.isZombie) {
+              // Skip a zombie attempt's unlaunched tasks (a live retry, if any, already accounts
+              // for them, and a cancelled attempt will never launch them), but still charge tasks
+              // of a zombie attempt that remain actively running on alive, non-decommissioning
+              // executors (e.g. a cancelled task that ignored kill and still occupies a slot).
+              tsm.runningTasksOnAlive(isExecutorAlive)
+            } else {
+              math.max(0,
+                tsm.numTasks - tsm.tasksSuccessful - tsm.unfinishedTasksRunningOn(draining)) +
+                tsm.succeededTasksRunningOnAlive(isExecutorAlive)
+            }
           }
       }
     }.sum
@@ -331,6 +338,7 @@ private[spark] class TaskSchedulerImpl(
     this.synchronized {
       val manager = createTaskSetManager(taskSet, maxTaskFailures)
       val stage = taskSet.stageId
+      pipelinedStagesLostExecutor -= stage
       val stageTaskSets =
         taskSetsByStageIdAndAttempt.getOrElseUpdate(stage, new HashMap[Int, TaskSetManager])
 
@@ -1212,6 +1220,17 @@ private[spark] class TaskSchedulerImpl(
     if (reason != LossReasonPending) {
       executorIdToHost -= executorId
       rootPool.executorLost(executorId, host, reason)
+    } else {
+      // A pipelined task set caps attempts at 1 and aborts on any executor loss regardless of
+      // exitCausedByApp, so fail its tasks immediately instead of waiting for the loss reason
+      // while surviving peers fail on broken streaming connections. Snapshot first because
+      // executorLost -> abort -> taskSetFinished can remove entries from
+      // taskSetsByStageIdAndAttempt.
+      val livePipelined = taskSetsByStageIdAndAttempt.valuesIterator
+        .flatMap(_.valuesIterator)
+        .filter(tsm => !tsm.isZombie && tsm.taskSet.isPipelined)
+        .toSeq
+      livePipelined.foreach(_.executorLost(executorId, host, reason))
     }
     healthTrackerOpt.foreach(_.handleRemovedExecutor(executorId))
   }
@@ -1236,6 +1255,37 @@ private[spark] class TaskSchedulerImpl(
 
   def isExecutorAlive(execId: String): Boolean = synchronized {
     executorIdToRunningTaskIds.contains(execId) && !isExecutorDecommissioned(execId)
+  }
+
+  private[scheduler] def recordPipelinedStageExecutorLoss(stageId: Int): Unit = synchronized {
+    pipelinedStagesLostExecutor += stageId
+  }
+
+  private[scheduler] def clearPipelinedStageExecutorLoss(stageId: Int): Unit = synchronized {
+    pipelinedStagesLostExecutor -= stageId
+  }
+
+  /**
+   * Whether any non-driver executor with a currently running task in `stageIds` is no longer
+   * active (or a pipelined stage in `stageIds` already aborted on executor loss before its
+   * TaskSetManager was retired). Executors whose tasks in `stageIds` already finished before the
+   * loss are ignored so an unrelated subsequent task failure is not misattributed to executor loss.
+   */
+  private[scheduler] def hasLostExecutorWithLiveTask(
+      stageIds: scala.collection.Set[Int]): Boolean = synchronized {
+    stageIds.exists { stageId =>
+      pipelinedStagesLostExecutor.contains(stageId) ||
+        taskSetsByStageIdAndAttempt.get(stageId).exists(_.values.exists { tsm =>
+          tsm.executorIdToTaskIds.exists { case (execId, taskIds) =>
+            !SparkContext.isDriver(execId) &&
+              (!isExecutorAlive(execId) || (backend match {
+                case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
+                case _ => false
+              })) &&
+              taskIds.iterator.exists(tid => tsm.taskInfos.get(tid).exists(_.running))
+          }
+        })
+    }
   }
 
   def isExecutorBusy(execId: String): Boolean = synchronized {
