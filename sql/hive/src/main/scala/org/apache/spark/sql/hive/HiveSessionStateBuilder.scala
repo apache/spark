@@ -24,19 +24,7 @@ import scala.util.control.NonFatal
 import org.apache.hadoop.hive.ql.exec.{UDAF, UDF}
 import org.apache.hadoop.hive.ql.udf.generic.{AbstractGenericUDAFResolver, GenericUDF, GenericUDTF}
 
-import org.apache.spark.sql.catalyst.analysis.{
-  Analyzer,
-  CheckExternalLookupJoin,
-  CheckProcedureArguments,
-  EvalSubqueriesForTimeTravel,
-  ReplaceCharWithVarchar,
-  ResolveDataSource,
-  ResolveEventTimeWatermark,
-  ResolveExecuteImmediate,
-  ResolveMetricView,
-  ResolveSessionCatalog,
-  ResolveTranspose
-}
+import org.apache.spark.sql.catalyst.analysis.{Analyzer, CheckExternalLookupJoin, CheckProcedureArguments, EvalSubqueriesForTimeTravel, InvokeProcedures, ReplaceCharWithVarchar, ResolveDataSource, ResolveEventTimeWatermark, ResolveExecuteImmediate, ResolveMetricView, ResolveSessionCatalog, ResolveTranspose}
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverExtension
 import org.apache.spark.sql.catalyst.catalog.{ExternalCatalogWithListener, InvalidUDFClassException}
 import org.apache.spark.sql.catalyst.expressions.{Expression, ExtractSemiStructuredFields}
@@ -148,6 +136,7 @@ class HiveSessionStateBuilder(
         new DetermineTableStats(session) +:
         new ResolveTranspose(session) +:
         ResolveMetricView(session) +:
+        new InvokeProcedures(session) +:
         ResolveExecuteImmediate(session, catalogManager) +:
         ExtractSemiStructuredFields +:
         ResolveEventTimeWatermark +:

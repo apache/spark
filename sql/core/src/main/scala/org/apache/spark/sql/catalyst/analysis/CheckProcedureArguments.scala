@@ -32,9 +32,12 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  *  - Its optimized arguments must fold. A CALL analyzed only to be explained or validated, under
  *    `CallAnalysis.withoutExecution`, will not run, so this is not checked there, as for
  *    `EXPLAIN CALL`.
+ *
+ * With the legacy config `spark.sql.legacy.runCallDuringAnalysis`, `InvokeProcedures` runs a CALL
+ * during analysis and checks its arguments, so this checks nothing.
  */
 class CheckProcedureArguments(session: SparkSession) extends (LogicalPlan => Unit) {
-  override def apply(plan: LogicalPlan): Unit = check(plan)
+  override def apply(plan: LogicalPlan): Unit = if (!InvokeProcedures.enabled) check(plan)
 
   // An analyzed operator and its descendants were checked when they were analyzed. The children of
   // an operator that is not analyzed yet are tested even when analyzed themselves, which a CALL

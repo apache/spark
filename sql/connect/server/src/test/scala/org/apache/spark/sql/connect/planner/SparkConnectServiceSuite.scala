@@ -58,6 +58,7 @@ import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteS
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog, InMemoryPartitionTableCatalog}
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -1612,6 +1613,28 @@ class SparkConnectServiceSuite
             handler.process(unpersistRequest(relation), holder)
           }
         }
+      }
+    }
+  }
+
+  test("legacy: persist and a nested CALL run the procedure during analysis") {
+    withCountingProcedure(spark) {
+      withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val holder = sparkSessionHolder
+        val relation = sqlRelation(countingCallSql)
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        try {
+          handler.process(persistRequest(relation), holder)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          assert(CountingProcedure.invocations.get() == 1)
+        } finally {
+          // As on master, unpersisting analyzes the relation again, which runs the CALL again.
+          handler.process(unpersistRequest(relation), holder)
+        }
+        CountingProcedure.invocations.set(0)
+        assert(analyzeSchema(limitOf(sqlRelation(countingCallSql))) == countingSchema)
+        assert(CountingProcedure.invocations.get() == 1)
       }
     }
   }

@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.analysis.{ResolvedBoundProcedure, ResolvedP
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.logical.{
   Call,
+  CommandResult,
   Limit,
   LocalRelation,
   LogicalPlan,
@@ -1045,6 +1046,96 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     assert(InvocationCounter.count == 1)
     assert(Seq.fill(3)(qe.toString).distinct == before.distinct)
     assert(InvocationCounter.count == 1)
+  }
+
+  test("legacy: a CALL runs during analysis and its result is reused") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      // The analysis replaces the CALL with its result, even when the plan is not executed.
+      val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+      val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+      assert(qe.analyzed.isInstanceOf[CommandResult])
+      assert(qe.analyzed.schema.fieldNames === Array("count"))
+      assert(InvocationCounter.count == 1)
+
+      InvocationCounter.reset()
+      val df = sql("CALL cat.ns.counter()")
+      assert(InvocationCounter.count == 1)
+      assert(df.queryExecution.analyzed.isInstanceOf[CommandResult])
+      assert(df.schema.fieldNames === Array("count"))
+      checkAnswer(df, Row(1) :: Nil)
+      checkAnswer(df, Row(1) :: Nil)
+      checkAnswer(df.filter("count = 1"), Row(1) :: Nil)
+      assert(df.sameSemantics(df))
+      df.explain("extended")
+      assert(InvocationCounter.count == 1)
+    }
+  }
+
+  test("legacy: EXPLAIN and parse_sql ANALYZE do not invoke a CALL") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(
+        SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true",
+        SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      InvocationCounter.reset()
+      Seq("CALL cat.ns.counter()", "EXECUTE IMMEDIATE 'CALL cat.ns.counter()'").foreach { text =>
+        val output = sql(s"EXPLAIN EXTENDED $text").collect().map(_.getString(0)).mkString("\n")
+        assert(output.contains("cat.ns.counter"), output)
+        assert(!output.contains("Error occurred during query planning"), output)
+      }
+      Seq("CALL cat.ns.counter()", "EXECUTE IMMEDIATE ''CALL cat.ns.counter()''").foreach {
+        statement =>
+          val parsed = sql(s"SELECT parse_sql('$statement', 'ANALYZE')").head().getString(0)
+          assert(parsed.contains("\"analyze_success\":true"), parsed)
+      }
+      assert(InvocationCounter.count == 0)
+    }
+  }
+
+  test("legacy: invalid CALL arguments do not invoke the procedure") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter_arg"),
+      UnboundParameterizedCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("CALL cat.ns.counter_arg(CAST(rand() * 10 AS INT))")
+        },
+        condition = "NON_FOLDABLE_ARGUMENT",
+        parameters = Map(
+          "funcName" -> toSQLId("counter_arg"),
+          "paramName" -> toSQLId("x"),
+          "paramType" -> toSQLType("INT")))
+      assert(InvocationCounter.count == 0)
+    }
+  }
+
+  test("legacy: a CALL under another operator runs during analysis") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      val call = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+      checkAnswer(Dataset.ofRows(spark, Limit(Literal(1), call)), Row(1) :: Nil)
+      assert(InvocationCounter.count == 1)
+    }
+  }
+
+  test("legacy: EXECUTE IMMEDIATE runs a CALL during analysis") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      val df = sql("EXECUTE IMMEDIATE 'CALL cat.ns.counter()'")
+      assert(InvocationCounter.count == 1)
+      checkAnswer(df, Row(1) :: Nil)
+      assert(InvocationCounter.count == 1)
+      withSessionVariable("legacy_call_into_v") {
+        sql("DECLARE legacy_call_into_v INT")
+        sql("EXECUTE IMMEDIATE 'CALL cat.ns.counter()' INTO legacy_call_into_v")
+        checkAnswer(sql("SELECT legacy_call_into_v"), Row(2) :: Nil)
+      }
+      assert(InvocationCounter.count == 2)
+    }
   }
 
   test("jobs that a procedure submits are recorded under the CALL's SQL execution") {

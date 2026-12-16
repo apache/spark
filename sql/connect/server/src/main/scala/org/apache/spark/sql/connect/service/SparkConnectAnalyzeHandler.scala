@@ -28,7 +28,7 @@ import org.apache.spark.connect.proto
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, UnresolvedExecuteImmediate}
+import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, InvokeProcedures, UnresolvedExecuteImmediate}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Literal, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, LogicalPlan, OneRowRelation, Project, SingleStatement, SubqueryAlias, UnresolvedWith}
@@ -302,12 +302,14 @@ private[connect] class SparkConnectAnalyzeHandler(
         // runs the eager SQL of a SQL-with-references relation wherever it is nested, and caches
         // the unexecuted plan of any other SQL relation. A statement that cannot be parsed or
         // analyzed here fails the request, so the relation is not transformed while a CALL
-        // cannot be ruled out.
-        val mustReject = existsSqlRelation(relation, mutable.HashSet.empty[proto.SQL]) { sql =>
-          mayRunCall(
-            planner.transformRelationWithoutSqlExecution(
-              proto.Relation.newBuilder().setSql(sql).build()))
-        }
+        // cannot be ruled out. With the legacy config, the analysis runs a CALL and caches its
+        // result, as for the result of `spark.sql("CALL ...")`.
+        val mustReject = !InvokeProcedures.enabled &&
+          existsSqlRelation(relation, mutable.HashSet.empty[proto.SQL]) { sql =>
+            mayRunCall(
+              planner.transformRelationWithoutSqlExecution(
+                proto.Relation.newBuilder().setSql(sql).build()))
+          }
         if (mustReject) {
           // A CALL has no output schema until it runs, so its unexecuted plan cannot be cached.
           throw new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
