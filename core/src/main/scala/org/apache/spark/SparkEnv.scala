@@ -265,6 +265,11 @@ class SparkEnv (
 
   private[spark] var driverTmpDir: Option[String] = None
 
+  // In local mode the driver and executor share the default SparkFiles directory. Hand off
+  // each completed download (URI, timestamp, isArchive) once, keyed by its destination.
+  private[spark] lazy val driverLocalFiles =
+    new concurrent.TrieMap[File, (String, Long, Boolean)]()
+
   // Whether globalPythonModulesDirectory was made, so that stop() does not make it.
   @volatile private var globalPythonModulesDirectoryMade = false
 
