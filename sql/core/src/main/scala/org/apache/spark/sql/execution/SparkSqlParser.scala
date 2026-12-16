@@ -157,6 +157,7 @@ class SparkSqlParser extends AbstractSqlParser {
           case NamedParameterContext(params) => params.nonEmpty
           case PositionalParameterContext(params) => params.nonEmpty
           case HybridParameterContext(args, _) => args.nonEmpty
+          case AnalyzeParameterContext(params, _) => params.args.nonEmpty
         }
 
         if (SQLConf.get.legacyParameterSubstitutionConstantsOnly) {

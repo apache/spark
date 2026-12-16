@@ -57,6 +57,15 @@ class ParametersSuite extends SharedSparkSession {
       Row(true))
   }
 
+  test("the last argument wins for a repeated parameter name") {
+    Seq(false, true).foreach { constantsOnly =>
+      withSQLConf(
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly.toString) {
+        checkAnswer(spark.sql("SELECT :p", Array(1, 2), Array("p", "p")), Row(2))
+      }
+    }
+  }
+
   test("bind positional parameters") {
     val sqlText =
       """
