@@ -7388,6 +7388,12 @@
     ],
     "sqlState" : "42000"
   },
+  "NON_PARTITION_COLUMN_IN_PARTITION_FILTER" : {
+    "message" : [
+      "Cannot filter the partitions of the table <tableName> by <predicates>, because the filter references columns that are not partition columns. A partition filter can only reference the partition columns <partitionColumns>."
+    ],
+    "sqlState" : "42K0E"
+  },
   "NON_TIME_WINDOW_NOT_SUPPORTED_IN_STREAMING" : {
     "message" : [
       "Window function is not supported in <windowFunc> (as column <columnName>) on streaming DataFrames/Datasets.",

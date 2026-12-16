@@ -3207,9 +3207,15 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def nonPartitionPruningPredicatesNotExpectedError(
+      table: CatalogTable,
       nonPartitionPruningPredicates: Seq[Expression]): Throwable = {
-    SparkException.internalError(
-      s"Expected only partition pruning predicates: $nonPartitionPruningPredicates.")
+    new AnalysisException(
+      errorClass = "NON_PARTITION_COLUMN_IN_PARTITION_FILTER",
+      messageParameters = Map(
+        "tableName" -> toSQLId(table.identifier.nameParts),
+        "predicates" -> nonPartitionPruningPredicates.map(toSQLExpr).mkString(", "),
+        "partitionColumns" -> table.partitionColumnNames.map(name => toSQLId(Seq(name)))
+          .mkString(", ")))
   }
 
   def columnNotDefinedInTableError(
