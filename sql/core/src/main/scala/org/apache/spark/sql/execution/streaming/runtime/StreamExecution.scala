@@ -851,9 +851,8 @@ object StreamExecution {
     classOf[InterruptedIOException].getName,
     classOf[ClosedByInterruptException].getName)
   val PROXY_ERROR = (
-    "py4j.protocol.Py4JJavaError: An error occurred while calling" +
-      // Unlike `(.|\r\n|\r|\n)*`, this class doesn't recurse per character, so it can't overflow.
-      s"([^\\u0085\\u2028\\u2029]*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
+    "(?s)py4j.protocol.Py4JJavaError: An error occurred while calling" +
+      s"(.*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
 
   def queryFailureCause(e: Throwable): Throwable = e match {
     // Unwrapped so that users keep getting the exception their foreach function threw.
