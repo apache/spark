@@ -792,9 +792,18 @@ class RocksDBStateStoreLockHardeningSuite extends SparkFunSuite
 
   test("SPARK-62909: StateStore.stop does not block a task upgrading its read store to a " +
     "write store") {
+    checkUnloadDoesNotBlockReadStoreUpgrade(StateStore.stop())
+  }
+
+  test("SPARK-62909: StateStore.unloadAll does not block a task upgrading its read store to a " +
+    "write store") {
+    checkUnloadDoesNotBlockReadStoreUpgrade(StateStore.unloadAll())
+  }
+
+  private def checkUnloadDoesNotBlockReadStoreUpgrade(unload: => Unit): Unit = {
     // A task of a query that is being stopped can still hold the stamp of its read store when it
-    // calls StateStore.getWriteStore, which takes the loadedProviders lock. StateStore.stop()
-    // must not hold that lock while closing the provider waits for the stamp.
+    // calls StateStore.getWriteStore, which takes the loadedProviders lock. StateStore must not
+    // hold that lock while closing the provider waits for the stamp.
     withSQLConf("spark.sql.streaming.stateStore.rocksdb.lockAcquireTimeoutMs" -> "10000") {
       val storeProviderId = StateStoreProviderId(
         StateStoreId(newDir(), Random.nextInt(), 0), UUID.randomUUID)
@@ -809,14 +818,14 @@ class RocksDBStateStoreLockHardeningSuite extends SparkFunSuite
       val readStore = StateStore.getReadOnly(storeProviderId, keySchema, valueSchema,
         encoderSpec, 1, None, None, useColumnFamilies = false, storeConf, hadoopConf)
 
-      @volatile var stopThread: Thread = null
-      val stopFuture = Future {
-        stopThread = Thread.currentThread()
-        StateStore.stop()
+      @volatile var unloadThread: Thread = null
+      val unloadFuture = Future {
+        unloadThread = Thread.currentThread()
+        unload
       }
-      // Wait until StateStore.stop() is closing the provider, that is, waiting for the stamp.
+      // Wait until StateStore is closing the provider, that is, waiting for the stamp.
       eventually(Timeout(timeout)) {
-        assert(stopThread != null && stopThread.getStackTrace.exists { e =>
+        assert(unloadThread != null && unloadThread.getStackTrace.exists { e =>
           e.getClassName == classOf[RocksDBStateMachine].getName && e.getMethodName == "close"
         })
       }
@@ -825,7 +834,7 @@ class RocksDBStateStoreLockHardeningSuite extends SparkFunSuite
         valueSchema, encoderSpec, 1, None, None, useColumnFamilies = false, storeConf, hadoopConf)
       put(writeStore, "a", 0, 2)
       assert(writeStore.commit() === 2)
-      awaitResult(stopFuture, timeout)
+      awaitResult(unloadFuture, timeout)
     }
   }
 
