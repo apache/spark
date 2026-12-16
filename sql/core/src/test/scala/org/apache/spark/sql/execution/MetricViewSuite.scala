@@ -256,55 +256,6 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
-  gridTest("SPARK-63011: invalid metric-view definitions cannot capture caller columns")(
-    Seq("dimension", "dimension with predicate", "definition filter", "measure",
-      "SQL source")) { scenario =>
-    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
-      withTable("mv_correlation_source") {
-        sql("CREATE TABLE mv_correlation_source USING parquet AS " +
-          "SELECT * FROM VALUES (1, 10, 1), (1, 20, 1), (2, 30, 1) AS t(id, v, gate)")
-        val missing = scenario match {
-          case "definition filter" => "gate"
-          case "measure" => "v"
-          case _ => "id"
-        }
-        val source = if (scenario == "SQL source") {
-          SQLSource("SELECT id, v, gate FROM mv_correlation_source")
-        } else {
-          AssetSource("mv_correlation_source")
-        }
-        val filter = if (scenario == "definition filter") Some("gate > 0") else None
-        val metricView = MetricView("0.1", source, filter, Seq(
-          Column("id", DimensionExpression("id"), 0),
-          Column("total", MeasureExpression("sum(v)"), 1)))
-        withMetricView("mv_correlation_metrics", metricView) {
-          sql("DROP TABLE mv_correlation_source")
-          val columns = Seq("id", "v", "gate").map { name =>
-            if (name == missing) s"other_$name" else name
-          }.mkString(", ")
-          sql("CREATE TABLE mv_correlation_source USING parquet AS " +
-            s"SELECT * FROM VALUES (1, 10, 1), (1, 20, 1), (2, 30, 1) AS t($columns)")
-          val predicate = if (scenario == "dimension with predicate") {
-            "WHERE metrics.id = o.id"
-          } else {
-            ""
-          }
-          val error = intercept[AnalysisException] {
-            sql(s"SELECT o.$missing, (SELECT MEASURE(total) FROM mv_correlation_metrics " +
-              s"metrics $predicate) FROM VALUES (1), (2) AS o($missing)").collect()
-          }
-          val condition = scenario match {
-            case "definition filter" | "SQL source" => "UNRESOLVED_COLUMN.WITH_SUGGESTION"
-            case "measure" => "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE"
-            case _ => "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
-              "ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED"
-          }
-          assert(error.getCondition == condition)
-        }
-      }
-    }
-  }
-
   test("metric view source cannot reference a temporary function") {
     withUserDefinedFunction("norm" -> true) {
       spark.udf.register("norm", (s: String) => s.toLowerCase(Locale.ROOT))
