@@ -1,0 +1,204 @@
+================================================================================================
+to_json of a named_struct of 64 fields
+================================================================================================
+
+largest method of the stages: 2264 bytes split as needed, 280 bytes split always, 2264 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+to_json of a named_struct of 64 fields:   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                    2601           2672          95          0.4        2601.4       1.0X
+not split                                          2476           2494          15          0.4        2475.6       1.1X
+not split again                                    2478           2499          19          0.4        2478.2       1.0X
+split as needed again                              2474           2498          30          0.4        2473.8       1.1X
+split always                                       2451           2474          35          0.4        2450.6       1.1X
+whole stage codegen off                            2503           2537          41          0.4        2502.9       1.0X
+
+
+================================================================================================
+to_json of a named_struct of 300 fields
+================================================================================================
+
+largest method of the stages: 280 bytes split as needed, 280 bytes split always, 11690 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+to_json of a named_struct of 300 fields:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                   11218          11283          61          0.1       11218.1       1.0X
+not split                                         30434          30460          30          0.0       30433.5       0.4X
+not split again                                   30383          30452          84          0.0       30382.5       0.4X
+split as needed again                             11150          11196          41          0.1       11150.3       1.0X
+split always                                      11153          11207          58          0.1       11152.5       1.0X
+whole stage codegen off                           11525          11606          53          0.1       11524.8       1.0X
+
+
+================================================================================================
+hash of 64 columns
+================================================================================================
+
+largest method of the stages: 1989 bytes split as needed, 280 bytes split always, 1989 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+hash of 64 columns:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                     496            500           2          2.0         496.2       1.0X
+not split                                           493            497           5          2.0         493.3       1.0X
+not split again                                     494            497           2          2.0         494.1       1.0X
+split as needed again                               493            497           5          2.0         493.4       1.0X
+split always                                        510            513           3          2.0         510.2       1.0X
+whole stage codegen off                             485            490           9          2.1         484.9       1.0X
+
+
+================================================================================================
+hash of 300 columns
+================================================================================================
+
+largest method of the stages: 280 bytes split as needed, 280 bytes split always, 10515 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+hash of 300 columns:                      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                    2230           2233           6          0.4        2229.7       1.0X
+not split                                         17474          17932         300          0.1       17474.4       0.1X
+not split again                                   17365          17782         242          0.1       17364.5       0.1X
+split as needed again                              2229           2236           7          0.4        2229.2       1.0X
+split always                                       2223           2228           5          0.4        2223.2       1.0X
+whole stage codegen off                            2157           2162           6          0.5        2157.4       1.0X
+
+
+================================================================================================
+xxhash64 of 64 columns
+================================================================================================
+
+largest method of the stages: 1990 bytes split as needed, 280 bytes split always, 1990 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+xxhash64 of 64 columns:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                     414            419           5          2.4         413.9       1.0X
+not split                                           417            419           1          2.4         416.5       1.0X
+not split again                                     415            421           6          2.4         414.8       1.0X
+split as needed again                               413            421           7          2.4         412.6       1.0X
+split always                                        412            416           4          2.4         411.5       1.0X
+whole stage codegen off                             405            410           4          2.5         404.8       1.0X
+
+
+================================================================================================
+xxhash64 of 300 columns
+================================================================================================
+
+largest method of the stages: 280 bytes split as needed, 280 bytes split always, 10516 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+xxhash64 of 300 columns:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                    1841           1845           4          0.5        1840.8       1.0X
+not split                                         17728          18038         229          0.1       17727.8       0.1X
+not split again                                   17816          18056         139          0.1       17815.6       0.1X
+split as needed again                              1841           1842           2          0.5        1840.7       1.0X
+split always                                       1830           1842           8          0.5        1830.0       1.0X
+whole stage codegen off                            1825           1832           6          0.5        1824.7       1.0X
+
+
+================================================================================================
+coalesce of 32 columns
+================================================================================================
+
+largest method of the stages: 3727 bytes split as needed, 280 bytes split always, 3727 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+coalesce of 32 columns:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                      57             59           3         17.5          57.1       1.0X
+not split                                            54             60           4         18.4          54.4       1.0X
+not split again                                      55             58           5         18.3          54.6       1.0X
+split as needed again                                54             56           2         18.4          54.3       1.1X
+split always                                         56             60           3         17.9          55.9       1.0X
+whole stage codegen off                              94             99           5         10.7          93.6       0.6X
+
+
+================================================================================================
+coalesce of 128 columns
+================================================================================================
+
+largest method of the stages: 280 bytes split as needed, 280 bytes split always, 17995 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+coalesce of 128 columns:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                     101            105           5          9.9         100.7       1.0X
+not split                                          4035           4093          71          0.2        4034.6       0.0X
+not split again                                    4047           4108          71          0.2        4047.2       0.0X
+split as needed again                               101            108           7          9.9         100.9       1.0X
+split always                                         90             98           6         11.2          89.7       1.1X
+whole stage codegen off                             262            273           8          3.8         262.4       0.4X
+
+
+================================================================================================
+coalesce of 512 columns
+================================================================================================
+
+largest method of the stages: 280 bytes split as needed, 280 bytes split always, a stage past 64KB, which falls back, not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+coalesce of 512 columns:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                     272            292          19          3.7         272.0       1.0X
+not split                                           805            810           4          1.2         805.1       0.3X
+not split again                                     848            855           8          1.2         848.2       0.3X
+split as needed again                               270            280          11          3.7         269.5       1.0X
+split always                                        230            234           5          4.4         229.8       1.2X
+whole stage codegen off                             802            809           8          1.2         802.0       0.3X
+
+
+================================================================================================
+na.drop over 32 columns
+================================================================================================
+
+largest method of the stages: 3895 bytes split as needed, 3337 bytes split always, 3895 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+na.drop over 32 columns:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                     386            390           4          2.6         386.2       1.0X
+not split                                           393            397           5          2.5         393.2       1.0X
+not split again                                     385            389           5          2.6         385.2       1.0X
+split as needed again                               386            389           2          2.6         386.2       1.0X
+split always                                        389            390           1          2.6         388.8       1.0X
+whole stage codegen off                             345            350           4          2.9         345.3       1.1X
+
+
+================================================================================================
+na.drop over 128 columns
+================================================================================================
+
+largest method of the stages: 494 bytes split as needed, 494 bytes split always, 14868 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+na.drop over 128 columns:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                    1106           1125          19          0.9        1105.8       1.0X
+not split                                         13588          13846         234          0.1       13587.8       0.1X
+not split again                                   13683          13928         248          0.1       13683.5       0.1X
+split as needed again                              1111           1114           2          0.9        1110.7       1.0X
+split always                                       1096           1108          14          0.9        1095.5       1.0X
+whole stage codegen off                            1393           1400           7          0.7        1392.7       0.8X
+
+
+================================================================================================
+hash of upper() of 100 Parquet columns, each read once
+================================================================================================
+
+largest method of the stages: 9409 bytes split as needed, 9409 bytes split always, 9409 bytes not split
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+hash of upper() of 100 Parquet columns, each read once:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+--------------------------------------------------------------------------------------------------------------------------------------
+split as needed                                                  6535           6576          47          0.0       26139.6       1.0X
+not split                                                        6504           6539          36          0.0       26016.6       1.0X
+not split again                                                  6526           6563          41          0.0       26102.4       1.0X
+split as needed again                                            6545           6576          30          0.0       26179.4       1.0X
+split always                                                     6501           6562          50          0.0       26004.9       1.0X
+whole stage codegen off                                          2946           3066          69          0.1       11782.2       2.2X
+
+
