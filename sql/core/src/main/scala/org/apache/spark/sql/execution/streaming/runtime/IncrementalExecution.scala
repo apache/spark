@@ -308,8 +308,23 @@ class IncrementalExecution(
             } else {
               None
             }
+            // The schema validation above reads the record at this batch, which an earlier attempt
+            // of the batch may have left, and a record that replaces it must list the schema
+            // files from there, or a later restart could find none that it can read.
+            val metadataOfSchemas = if (isFirstBatch && currentBatchId != 0 &&
+                ssw.replacesUncommittedOperatorMetadata) {
+              try {
+                OperatorStateMetadataReader.createReader(
+                  new Path(checkpointLocation, ssw.getStateInfo.operatorId.toString),
+                  hadoopConf, ssw.operatorStateMetadataVersion, currentBatchId).read()
+              } catch {
+                case _: Exception => oldMetadata
+              }
+            } else {
+              oldMetadata
+            }
             val stateSchemaList = ssw.stateSchemaList(schemaValidationResult,
-              oldMetadata)
+              metadataOfSchemas)
             val metadata = ssw.operatorStateMetadata(stateSchemaList)
             oldMetadata match {
               case Some(oldMetadata) =>

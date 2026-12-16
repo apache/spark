@@ -165,8 +165,10 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
       leftWatermark: Option[String],
       rightWatermark: Option[String],
       leftDelay: String = "10 seconds",
-      leftT1Name: String = "lt1"): DataFrame = {
-    var left = events.filter($"_1" === 0).select($"_2".as("lk"),
+      leftT1Name: String = "lt1",
+      longLeftKey: Boolean = false): DataFrame = {
+    var left = events.filter($"_1" === 0).select(
+      (if (longLeftKey) $"_2".cast("long") else $"_2").as("lk"),
       timestamp_seconds($"_3").as(leftT1Name), timestamp_seconds($"_4").as("lt2"),
       timestamp_seconds($"_5").as("lw"))
     var right = events.filter($"_1" === 1).select($"_2".as("rk"),
@@ -474,6 +476,58 @@ class StreamingJoinStateOrderChangeSuite extends StreamTest {
           StartStream(checkpointLocation = checkpoint.getCanonicalPath),
           AddData(src, r(5, 500)),
           expectOrderChange("left", eventTime("lt1", 2), eventTime("lt2", 3)))
+      }
+    }
+  }
+
+  // After the checkpoint moved, the schema files that the records list no longer resolve, so the
+  // first micro-batch of a run writes a new one, and its record lists it. A re-run of that batch,
+  // which never committed, replaces the record, and the replacing record must still list that
+  // file. Otherwise the next restart finds no schema file that it can read and runs unchecked,
+  // although the join key type changed.
+  test("state format 4: a re-run of a first micro-batch that never committed after the " +
+      "checkpoint moved keeps the schema files of its record") {
+    val s = movedToAnotherColumn
+    withSQLConf(stateFormat(4): _*) {
+      withTempDir { dir =>
+        val original = new File(dir, "original")
+        val moved = new File(dir, "moved")
+        val src = MemoryStream[Event]
+        def q(longKey: Boolean = false): DataFrame =
+          query(src.toDF(), s, Some("lt1"), Some("rt"), longLeftKey = longKey)
+        testStream(q())(
+          StartStream(checkpointLocation = original.getCanonicalPath) +:
+            addAll(src, s.run1) :+ CheckAnswer() :+ StopStream: _*)
+        Utils.copyDirectory(original, moved)
+        Utils.deleteRecursively(original)
+        // The first batch after the move writes its record, and never commits.
+        testStream(q())(
+          StartStream(checkpointLocation = moved.getCanonicalPath),
+          AddData(src, l(5, 500, 500)),
+          ProcessAllAvailable(),
+          StopStream)
+        val commits = new File(moved, "commits")
+        Seq("1", ".1.crc").foreach(name => assert(new File(commits, name).delete(), name))
+        // The unchanged query re-runs the batch and replaces the record.
+        testStream(q())(
+          StartStream(checkpointLocation = moved.getCanonicalPath),
+          ProcessAllAvailable(),
+          AssertOnQuery(_.lastProgress.batchId == 1),
+          StopStream)
+        // A change of the join key type is still found.
+        val e = intercept[Throwable] {
+          testStream(q(longKey = true))(
+            StartStream(checkpointLocation = moved.getCanonicalPath),
+            AddData(src, r(1, 1100)),
+            ProcessAllAvailable(),
+            StopStream)
+        }
+        val causes = Iterator.iterate(e)(_.getCause).takeWhile(_ != null).toSeq
+        assert(causes.exists {
+          case s: SparkUnsupportedOperationException =>
+            s.getCondition == "STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE"
+          case _ => false
+        }, causes.toString)
       }
     }
   }
