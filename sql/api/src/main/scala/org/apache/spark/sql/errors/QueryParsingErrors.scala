@@ -508,10 +508,7 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
   }
 
   def unsupportedUuidTypeError(ctx: PrimitiveDataTypeContext): Throwable = {
-    new ParseException(
-      errorClass = "UNSUPPORTED_UUID_TYPE",
-      messageParameters = Map.empty,
-      ctx)
+    new ParseException(errorClass = "UNSUPPORTED_UUID_TYPE", messageParameters = Map.empty, ctx)
   }
 
   def charVarcharTypeMissingLengthError(
