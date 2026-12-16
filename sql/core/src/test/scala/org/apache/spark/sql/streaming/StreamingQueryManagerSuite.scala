@@ -32,6 +32,7 @@ import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Dataset, Encoders}
+import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog,
@@ -198,6 +199,49 @@ class StreamingQueryManagerSuite extends StreamTest {
       assert(!run("a"))
       rewriteOffsetLogConf(checkpointDir)(_ - SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key)
       assert(run("b"))
+    }
+  }
+
+  test("SPARK-62638: stream-stream join keeps the rows of its state for old checkpoints") {
+    val left = MemoryStream[(Int, (Int, Int, Int))]
+    val right = MemoryStream[Int]
+    // SELECT * EXCEPT rebuilds `s` under a NULL guard above the join. Aliasing the NULL check
+    // of `s` below the join changes the rows that the join keeps in its state.
+    val result = left.toDF().select($"_1".as("id"), $"_2".as("s"))
+      .join(right.toDF().select($"value".as("rid")), $"id" === $"rid")
+      .selectExpr("* EXCEPT (s._3)")
+
+    // Returns whether the plan aliases the NULL check of `s`.
+    def run(checkpointDir: File, id: Int): Boolean = {
+      val query = result.writeStream
+        .format("noop")
+        .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        .start()
+      try {
+        left.addData((id, (1, 2, 3)))
+        right.addData(id)
+        query.processAllAvailable()
+        query.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution.optimizedPlan
+          .exists(_.expressions.exists(_.exists {
+            case a: Alias => a.name == "_present_s"
+            case _ => false
+          }))
+      } finally {
+        query.stop()
+      }
+    }
+
+    withTempDir { checkpointDir =>
+      assert(run(checkpointDir, 1))
+    }
+    withTempDir { checkpointDir =>
+      withSQLConf(SQLConf.NESTED_COLUMN_ALIASING_NULL_CHECKS.key -> "false") {
+        assert(!run(checkpointDir, 2))
+      }
+      // A checkpoint written before the config existed. The session value would change the
+      // state schema and fail the restart.
+      rewriteOffsetLogConf(checkpointDir)(_ - SQLConf.NESTED_COLUMN_ALIASING_NULL_CHECKS.key)
+      assert(!run(checkpointDir, 3))
     }
   }
 
