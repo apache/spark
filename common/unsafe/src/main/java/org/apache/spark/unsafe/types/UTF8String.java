@@ -284,6 +284,10 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * @param b The first byte of a code point
    */
   public static int numBytesForFirstByte(final byte b) {
+    if (b >= 0) {
+      // ASCII characters always occupy a single byte in UTF-8.
+      return 1;
+    }
     final int offset = b & 0xFF;
     byte numBytes = bytesOfCodePointInUTF8[offset];
     return (numBytes == 0) ? 1: numBytes; // Skip the first byte disallowed in UTF-8
@@ -752,6 +756,13 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     if (byteIndex < 0 || byteIndex >= numBytes) {
       return 0;
     }
+    return Platform.getByte(base, offset + byteIndex);
+  }
+
+  /**
+   * Returns the byte at `byteIndex`. Callers must ensure `0 <= byteIndex < numBytes`.
+   */
+  private byte getByteWithoutCheck(int byteIndex) {
     return Platform.getByte(base, offset + byteIndex);
   }
 
@@ -1309,20 +1320,21 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     int i = 0; // position in byte
     int c = 0; // position in character
     while (i < numBytes && c < start) {
-      i += numBytesForFirstByte(getByte(i));
+      i += numBytesForFirstByte(getByteWithoutCheck(i));
       c += 1;
     }
 
-    do {
-      if (i + v.numBytes > numBytes) {
-        return -1;
-      }
-      if (ByteArrayMethods.arrayEquals(base, offset + i, v.base, v.offset, v.numBytes)) {
+    byte first = v.getByteWithoutCheck(0);
+    int lastStart = numBytes - v.numBytes;
+    while (i <= lastStart) {
+      byte b = getByteWithoutCheck(i);
+      if (b == first &&
+          ByteArrayMethods.arrayEquals(base, offset + i, v.base, v.offset, v.numBytes)) {
         return c;
       }
-      i += numBytesForFirstByte(getByte(i));
+      i += numBytesForFirstByte(b);
       c += 1;
-    } while (i < numBytes);
+    }
 
     return -1;
   }
@@ -1361,7 +1373,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       byteIdx = 0; // position in byte
       charsToSkip = start - 1; // skip character count
       while (byteIdx < numBytes && charCount < charsToSkip) {
-        byteIdx += numBytesForFirstByte(getByte(byteIdx));
+        byteIdx += numBytesForFirstByte(getByteWithoutCheck(byteIdx));
         charCount += 1;
       }
     } else {
@@ -1377,32 +1389,35 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     // If start position is out of range, return -1 immediately
     if (charCount < charsToSkip) return -1;
 
+    byte first = pattern.getByteWithoutCheck(0);
+
     // For forward search, byteIdx is the starting byte offset of the current character,
     // and charCount tracks the 0-based character index of that character.
     // For backward search, byteIdx points to the starting byte of the current candidate match.
     if (start > 0) {
       // Search for the occurrence-th match, starting from the current byteIdx.
+      int lastStart = numBytes - pattern.numBytes;
       while (occurrence > 0) {
-        // If byteIdx equals numBytes, it indicates that we have
-        // reached the end of the string, yet we still enter the loop
-        // and return -1 when the 'not found' condition is met.
-        while (byteIdx <= numBytes) {
-          if (pattern.numBytes + byteIdx > numBytes) {
+        while (true) {
+          // byteIdx is the start of the next candidate character; if fewer than pattern.numBytes
+          // remain (for example after advancing past the last character), no further match exists.
+          if (byteIdx > lastStart) {
             return -1;
           }
-
-          if (ByteArrayMethods.arrayEquals(base, offset + byteIdx,
+          byte b = getByteWithoutCheck(byteIdx);
+          if (b == first &&
+              ByteArrayMethods.arrayEquals(base, offset + byteIdx,
                   pattern.base, pattern.offset, pattern.numBytes)) {
             break;
           }
-          byteIdx += numBytesForFirstByte(getByte(byteIdx));
+          byteIdx += numBytesForFirstByte(b);
           charCount += 1;
         }
 
         occurrence--;
         if (occurrence == 0) return charCount;
 
-        byteIdx += numBytesForFirstByte(getByte(byteIdx));
+        byteIdx += numBytesForFirstByte(first);
         charCount += 1;
       }
     } else {
@@ -1411,6 +1426,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
         while (byteIdx >= 0) {
           // Only attempt to match if there is enough room for the pattern.
           if (byteIdx + pattern.numBytes <= numBytes &&
+            getByteWithoutCheck(byteIdx) == first &&
             ByteArrayMethods.arrayEquals(base, offset + byteIdx, pattern.base, pattern.offset,
               pattern.numBytes)) {
             break;
@@ -1431,7 +1447,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   private int prevCharStart(int byteIdx) {
     byteIdx--;
     // Skip UTF-8 continuation bytes to reach the start of a character
-    while (byteIdx > 0 && (getByte(byteIdx) & 0xC0) == 0x80) {
+    while (byteIdx > 0 && (getByteWithoutCheck(byteIdx) & 0xC0) == 0x80) {
       byteIdx--;
     }
     return byteIdx;

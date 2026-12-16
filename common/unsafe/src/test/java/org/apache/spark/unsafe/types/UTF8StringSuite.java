@@ -422,6 +422,58 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void indexOfMalformedUtf8() {
+    UTF8String malformed = fromBytes(new byte[] {(byte) 0xC3, 0x41, 0x42});
+    assertEquals(-1, malformed.indexOf(fromString("AB"), 0));
+    assertEquals(0, malformed.indexOf(fromBytes(new byte[] {(byte) 0xC3, 0x41}), 0));
+    assertEquals(-1, malformed.indexOf(fromString("AB"), 1, 1));
+    assertEquals(1, malformed.indexOf(fromString("AB"), -1, 1));
+    // A stray invalid byte advances one byte, so the following match is a character boundary.
+    assertEquals(1, fromBytes(new byte[] {(byte) 0x80, 0x41, 0x42}).indexOf(fromString("AB"), 0));
+    // A truncated multi-byte leader advances by its declared width.
+    assertEquals(-1, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42}).indexOf(fromString("AB"), 0));
+    assertEquals(-1, fromBytes(new byte[] {(byte) 0xC3}).indexOf(fromString("AB"), 0));
+  }
+
+  @Test
+  public void indexOfFirstByteMatchesAndBoundaries() {
+    assertEquals(2, fromString("xaaab").indexOf(fromString("aab"), 0));
+    assertEquals(4, fromString("aaaaab").indexOf(fromString("ab"), 0));
+    assertEquals(-1, fromString("aaaaaa").indexOf(fromString("ab"), 0));
+    assertEquals(2, fromString("abc").indexOf(fromString("c"), 0));
+    assertEquals(-1, fromString("abc").indexOf(fromString("d"), 0));
+    assertEquals(3, fromString("abcabc").indexOf(fromString("abc"), 3));
+    assertEquals(-1, fromString("abcabc").indexOf(fromString("abc"), 4));
+    assertEquals(1, fromString("abcabc").indexOf(fromString("bc"), 1));
+    assertEquals(1, fromString("你好你好").indexOf(fromString("好你"), 0));
+    assertEquals(2, fromString("abc").indexOf(fromString("c"), 2));
+    assertEquals(-1, fromString("abc").indexOf(fromString("c"), 3));
+    assertEquals(-1, fromString("ab").indexOf(fromString("abc"), 0));
+  }
+
+  @Test
+  public void numBytesForFirstByteAcrossAllByteValues() {
+    for (int value = 0; value < 256; value++) {
+      int expected;
+      if (value < 0x80) {
+        expected = 1; // ASCII
+      } else if (value < 0xC2) {
+        expected = 1; // continuation or disallowed lead byte
+      } else if (value <= 0xDF) {
+        expected = 2;
+      } else if (value <= 0xEF) {
+        expected = 3;
+      } else if (value <= 0xF4) {
+        expected = 4;
+      } else {
+        expected = 1; // disallowed lead byte
+      }
+      assertEquals(expected, UTF8String.numBytesForFirstByte((byte) value),
+        "Unexpected width for byte 0x" + Integer.toHexString(value));
+    }
+  }
+
+  @Test
   public void substring_index() {
     assertEquals(fromString("www.apache.org"),
       fromString("www.apache.org").subStringIndex(fromString("."), 3));
