@@ -1175,20 +1175,25 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("a gap too long for a long is longer than any MAX GAP") {
-    withSQLConf(
-        SQLConf.GAP_FILL_ENABLED.key -> "true",
-        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      // The bins of both times fit in a long, but the gap between them does not.
-      def query(maxGap: String): String = "SELECT v, is_generated FROM VALUES " +
-        "(timestamp_micros(-9223372036000000000), 1), " +
-        "(timestamp_micros(9223372036000000000), 2) AS t(ts, v) " +
-        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
-        "RANGE BETWEEN TIMESTAMP '2026-01-01 00:00:00' AND TIMESTAMP '2026-01-01 01:00:00' " +
-        s"$maxGap IS_GENERATED)"
-      checkAnswer(sql(query("MAX GAP INTERVAL '106751991 04:00:54.775807' DAY TO SECOND")),
-        Seq(Row(1, false), Row(2, false)))
-      checkAnswer(sql(query("")),
-        Seq(Row(1, false), Row(2, false)) ++ Seq.fill(4)(Row(null, true)))
+    // The bins of both times fit in a long, also from the grid origin of America/Los_Angeles, 8
+    // hours after 1970-01-01 in UTC, but the gap between them does not. In UTC, MAX GAP is
+    // compared as exact time. In America/Los_Angeles, it is added on the calendar.
+    def query(maxGap: String): String = "SELECT v, is_generated FROM VALUES " +
+      "(timestamp_micros(-9223372000000000000), 1), " +
+      "(timestamp_micros(9223372000000000000), 2) AS t(ts, v) " +
+      "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+      "RANGE BETWEEN TIMESTAMP '2026-01-01 00:00:00' AND TIMESTAMP '2026-01-01 01:00:00' " +
+      s"$maxGap IS_GENERATED)"
+    Seq("UTC", "America/Los_Angeles").foreach { zone =>
+      withSQLConf(
+          SQLConf.GAP_FILL_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> zone) {
+        Seq("INTERVAL 1 DAY", "INTERVAL '106751991 04:00:54.775807' DAY TO SECOND").foreach {
+          maxGap => checkAnswer(sql(query(s"MAX GAP $maxGap")), Seq(Row(1, false), Row(2, false)))
+        }
+        checkAnswer(sql(query("")),
+          Seq(Row(1, false), Row(2, false)) ++ Seq.fill(4)(Row(null, true)))
+      }
     }
   }
 
@@ -1359,6 +1364,31 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row("2026-10-31 00:00:00", true),
           Row("2026-11-01 00:00:00", true),
           Row("2026-11-02 00:00:00", false)))
+      // And the gap to the range end.
+      def toRangeEnd(end: String): DataFrame =
+        sql("SELECT CAST(ts AS STRING) FROM VALUES (TIMESTAMP '2026-10-31 00:00:00') AS t(ts) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 DAY RANGE BETWEEN " +
+          s"TIMESTAMP '2026-10-31 00:00:00' AND TIMESTAMP '$end' MAX GAP INTERVAL 2 DAYS)")
+      checkAnswer(toRangeEnd("2026-11-02 00:00:00"),
+        Seq(Row("2026-10-31 00:00:00"), Row("2026-11-01 00:00:00")))
+      checkAnswer(toRangeEnd("2026-11-02 00:00:00.000001"), Row("2026-10-31 00:00:00"))
+      // A day added to a time keeps its local time and, in the repeated hour, its offset. So from
+      // the first 01:30 of 2026-11-01 one day is 25 hours, and from the second it is 24 hours. A
+      // day added to 02:30 on 2026-03-07 gets to 02:30, which the next day skips, so it moves on
+      // to 03:30 and is 24 hours too.
+      def filled(first: String, second: String): Boolean =
+        sql(s"SELECT count(*) FROM VALUES (TIMESTAMP '$first'), (TIMESTAMP '$second') AS t(ts) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 HOUR MAX GAP INTERVAL 1 DAY IS_GENERATED) " +
+          s"WHERE is_generated AND ts > TIMESTAMP '$first'").head().getLong(0) > 0
+      Seq(
+        ("2026-11-01 01:30:00-07:00", "2026-11-02 01:30:00", true),
+        ("2026-11-01 01:30:00-07:00", "2026-11-02 01:30:00.000001", false),
+        ("2026-11-01 01:30:00-08:00", "2026-11-02 01:30:00", true),
+        ("2026-11-01 01:30:00-08:00", "2026-11-02 01:30:00.000001", false),
+        ("2026-03-07 02:30:00", "2026-03-08 03:30:00", true),
+        ("2026-03-07 02:30:00", "2026-03-08 03:30:00.000001", false)).foreach {
+        case (first, second, expected) => assert(filled(first, second) == expected, (first, second))
+      }
       // A MAX GAP under a day is exact time. From 00:30 before the clocks move back to 01:30
       // after it is 2 hours, with the bin starts 01:00, 01:30 and again 01:00 between them.
       def subDay(maxGap: String): DataFrame =
