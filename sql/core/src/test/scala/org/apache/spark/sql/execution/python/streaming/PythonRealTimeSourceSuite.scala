@@ -44,7 +44,7 @@ import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpoin
 import org.apache.spark.sql.functions.broadcast
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
-import org.apache.spark.sql.streaming.{OutputMode, StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress, Trigger}
+import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress, Trigger}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.{ManualClock, UninterruptibleThread}
@@ -400,7 +400,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
         SQLConf.SHUFFLE_PARTITIONS.key -> "1",
         SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
-        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key -> "false") {
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          "false") {
         withTempDir { directory =>
           val checkpoint = new File(directory, "checkpoint").getCanonicalPath
           val seen = spark.sparkContext.collectionAccumulator[String]
@@ -892,9 +893,11 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val event = new AtomicReference[StreamingQueryListener.QueryTerminatedEvent]()
           val listener = new StreamingQueryListener {
             override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
-            override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {}
+            override def onQueryProgress(
+                event: StreamingQueryListener.QueryProgressEvent): Unit = {}
             override def onQueryTerminated(
-                terminated: StreamingQueryListener.QueryTerminatedEvent): Unit = event.set(terminated)
+                terminated: StreamingQueryListener.QueryTerminatedEvent): Unit =
+              event.set(terminated)
           }
           spark.streams.addListener(listener)
           val previousClock = LowLatencyClock.getClock
@@ -951,7 +954,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             }
             assert(event.get().errorClassOnException.contains(
               "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR"))
-            assert(event.get().exception.exists(_.contains("intentional live source commit failure")))
+            assert(event.get().exception.exists(
+              _.contains("intentional live source commit failure")))
             assert(uncaught.get() == null)
           } finally {
             try {
