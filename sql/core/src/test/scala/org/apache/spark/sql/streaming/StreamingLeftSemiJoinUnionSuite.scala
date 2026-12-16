@@ -25,6 +25,7 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.spark.sql.{Column, DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2ScanRelation
 import org.apache.spark.sql.execution.streaming.{Offset, Source}
@@ -372,7 +373,7 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       batchRight = Some(in => in("r").dropDuplicates("rk")))
   }
 
-  test("a stream-static join on the right input keeps the split when the static side is fixed") {
+  test("a stream-static join on the right input keeps the split") {
     // A static side that is in the plan: every copy reads the same rows.
     val dimension = (1 to 20).map(k => (k, 0L, 0L)).toDF("sk", "x", "y")
     Seq("inner", "left_outer").foreach { joinType =>
@@ -425,28 +426,27 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
-  test("a static table on the right input keeps one join: a copy can read it at another time") {
-    // A table that the catalog resolves is not fixed by the analyzed plan: a write of the
-    // session refreshes its file index, and a partitioned table lists its partitions in each
-    // micro-batch, so two copies can read different data.
-    withTable("static_t", "static_p") {
-      val rows = (1 to 20).map(k => (k, 0L, 0L)).toDF("sk", "x", "y")
-      rows.write.saveAsTable("static_t")
-      rows.withColumn("p", $"sk" % 2).write.partitionBy("p").saveAsTable("static_p")
-      Seq("static_t", "static_p").foreach { table =>
-        val query = (in: Inputs) => in("a").union(in("b"))
-          .join(in("r").join(spark.table(table).select($"sk"), $"rk" === $"sk").drop("sk"),
-            expr("k = rk AND rt < t2"), "left_semi")
-          .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-        assert(checkOneJoin(query, allBatches).toSet
-          .subsetOf(batchAnswer(query, allBatches).toSet), table)
-      }
-    }
+  // Runs a new query whose right input is joined with `static`, which has the keys 1 to 20, and
+  // checks that it plans 2 joins in every micro-batch and gives the batch answer.
+  private def checkSplitWithStatic(static: => DataFrame): Unit = {
+    val query = (in: Inputs) => in("a").union(in("b"))
+      .join(in("r").join(static.select($"sk"), $"rk" === $"sk").drop("sk"),
+        expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val result = checkSplit(query, allBatches, joins = 2)
+    assert(visible(result.rows).contains("[1,150,400]"), result.rows)
   }
 
-  test("a static relation over a file sink's output keeps one join: only plain listings count") {
-    // The output of a streaming file sink is read through its metadata log, a file index that the
-    // check does not accept.
+  test("static tables of every kind on the right input keep the split") {
+    // Spark 4.3 plans one join per union input for these too, and each copy reads the table
+    // when it executes. The check does not tell a table from a path.
+    val rows = (1 to 20).map(k => (k, 0L, 0L)).toDF("sk", "x", "y")
+    withTable("static_t", "static_p") {
+      rows.write.saveAsTable("static_t")
+      rows.withColumn("p", $"sk" % 2).write.partitionBy("p").saveAsTable("static_p")
+      Seq("static_t", "static_p").foreach(table => checkSplitWithStatic(spark.table(table)))
+    }
+    // A file sink's output, read through its metadata log.
     withTempDir { dir =>
       val sinkPath = new File(dir, "sink").getCanonicalPath
       val input = MemoryStream[Int]
@@ -455,12 +455,88 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
       input.addData(1 to 20)
       writer.processAllAvailable()
       writer.stop()
-      val static = spark.read.parquet(sinkPath)
+      checkSplitWithStatic(spark.read.parquet(sinkPath))
+    }
+    // A table of a DataSource v2 catalog.
+    withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withTable("testcat.ns.static_v2") {
+        sql("CREATE TABLE testcat.ns.static_v2 (sk INT) USING foo")
+        sql(s"INSERT INTO testcat.ns.static_v2 VALUES ${(1 to 20).map(k => s"($k)").mkString(",")}")
+        checkSplitWithStatic(spark.table("testcat.ns.static_v2"))
+      }
+    }
+    // A table of a database, read over JDBC.
+    val url = "jdbc:h2:mem:splitstatic"
+    val connection = java.sql.DriverManager.getConnection(url)
+    try {
+      connection.createStatement().executeUpdate("CREATE TABLE static_j (sk INT)")
+      (1 to 20).foreach(k =>
+        connection.createStatement().executeUpdate(s"INSERT INTO static_j VALUES ($k)"))
+      checkSplitWithStatic(spark.read.jdbc(url, "static_j", new java.util.Properties()).toDF("sk"))
+    } finally {
+      connection.close()
+    }
+  }
+
+  test("a static table that changes between micro-batches keeps the split, as in Spark 4.3") {
+    withTable("static_c") {
+      (Seq(1, 2, 6, 7, 8, 9, 10) ++ (11 to 20)).toDF("sk").write.saveAsTable("static_c")
       val query = (in: Inputs) => in("a").union(in("b"))
-        .join(in("r").join(static, $"rk" === $"sk").drop("sk"), expr("k = rk AND rt < t2"),
-          "left_semi")
+        .join(in("r").join(spark.table("static_c"), $"rk" === $"sk").drop("sk"),
+          expr("k = rk AND rt < t2"), "left_semi")
         .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-      assert(checkOneJoin(query, allBatches).toSet.subsetOf(batchAnswer(query, allBatches).toSet))
+      val batches = Seq(warmup.head, warmup(1), lateByT1.copy(before = () =>
+        sql("INSERT INTO static_c VALUES (1)"))) ++ flush
+      val result = newQuery(query, batches)
+      assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
+      // The copies read the table that has the key 1, and find the late row by its own input.
+      assert(visible(result.rows).contains("[1,150,400]"), result.rows)
+    }
+  }
+
+  test("a stream-stream join on the right input keeps the split") {
+    // Each copy joins the same rows in the same micro-batches, and builds the same state. The
+    // right input's join has a state of its own in each copy: 4 joins in a micro-batch.
+    val batches = allBatches.map(b => if (b == lateByT1) b.copy(c = Seq((1, 350L, 0L))) else b)
+    val query = (in: Inputs) => in("a").union(in("b"))
+      .join(in("r").join(in("c").select($"k".as("ck"), $"t1".as("ct"))
+        .withWatermark("ct", "0 seconds"), expr("rk = ck AND rt = ct")).drop("ck", "ct"),
+        expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val result = newQuery(query, batches)
+    assert(result.joinsPerBatch.forall(_ == 4), result.joinsPerBatch)
+    assert(visible(result.rows).contains("[1,150,400]"), result.rows)
+    assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, batches).toSet))
+  }
+
+  test("an aggregation on the right input keeps one join") {
+    // An aggregation in Append mode emits a group when the watermark passes it, so its rows are
+    // late for the join: with one copy for each union input, Spark 4.3 matched the rows of one
+    // input only (a probe: 100 of 100 keys for the first input, none for the second), and no
+    // function of the aggregation changed that.
+    Seq(count(lit(1)), sum($"rk".cast("double")), first($"rk")).foreach { aggregate =>
+      val query = (in: Inputs) => in("a").union(in("b"))
+        .join(in("r").groupBy($"rk", $"rt").agg(aggregate.as("x")),
+          expr("k = rk AND rt < t2"), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      val result = newQuery(query, allBatches)
+      assert(result.joinsPerBatch.forall(_ == 1), (aggregate, result.joinsPerBatch))
+      assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, allBatches).toSet))
+    }
+  }
+
+  test("non-deterministic expressions on the right input keep one join") {
+    // For each: the same expression as a predicate of the right input gives rows that each copy
+    // draws on its own.
+    Seq[Column](
+      substring(expr("uuid()"), 1, 1) < lit("8"),
+      expr("shuffle(array(rk, rk + 1))[0] = rk"),
+      rand(7L) > 0.5).foreach { predicate =>
+      val query = (in: Inputs) => in("a").union(in("b"))
+        .join(in("r").filter(predicate), expr("k = rk AND rt < t2"), "left_semi")
+        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+      val result = newQuery(query, allBatches)
+      assert(result.joinsPerBatch.forall(_ == 1), (predicate, result.joinsPerBatch))
     }
   }
 

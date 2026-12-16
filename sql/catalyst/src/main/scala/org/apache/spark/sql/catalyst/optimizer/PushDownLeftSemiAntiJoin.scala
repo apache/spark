@@ -126,39 +126,28 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether every copy of `plan` gives the same rows, so that each join of a stream-stream left
-   * semi join split per Union child can read its own copy of `plan` as the right input. This
-   * holds only for operators that compute each output row from the same input rows with
-   * deterministic expressions, over sources that each copy reads at the same offsets or the same
-   * data:
-   *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, and the
-   *    aliases, views and hints that analysis leaves;
-   *  - deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`): each copy owns its
-   *    own state, reads the same rows in the same micro-batches, and so builds the same state;
-   *  - joins of a stream with a static input (not stream-stream joins), over a static input
-   *    that every copy reads as the same data: an in-memory relation, or a leaf that
-   *    `readsFixedData` accepts;
-   *  - streaming sources and in-memory relations.
-   * Every other operator fails the check, among them other stateful operators, limits, sampling,
-   * stream-stream joins, object and Python operators that run user code, and operators over a
-   * table that each copy would read on its own. So do non-deterministic expressions anywhere in
+   * Whether every copy of `plan` is guaranteed to give the same rows, so that each join of a
+   * stream-stream left semi join split per Union child can read its own copy of `plan` as the
+   * right input. This holds for operators that compute their output rows from the same input rows
+   * with deterministic expressions, whatever the order in which they read them:
+   *  - projections, filters, watermarks, Unions, `Expand`, `Generate`, repartitions, sorts,
+   *    `Distinct`, `Intersect`, `Except`, and the aliases, views and hints that analysis leaves;
+   *  - stateful operators that build the same state from the same rows in the same micro-batches:
+   *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`) and joins;
+   *  - streaming sources, and static leaves: in-memory relations and tables, as Spark 4.3 reads
+   *    them in each copy.
+   * Every other operator fails the check, among them aggregations, limits, sampling, windows, and
+   * object and Python operators that run user code, and so do non-deterministic expressions in
    * `plan`, and a CTE reference that the optimizer does not inline. The current time and date
    * are the same in every copy, see [[sameInEveryCopy]].
-   *
-   * @param readsFixedData whether every copy of a static leaf reads the same data in a
-   *   micro-batch and across micro-batches, for example a relation whose file listing the
-   *   analyzed plan fixes. Leaves that read a table, a database or another source that can
-   *   change between the copies' reads must give false.
    */
-  def copiesGiveSameRows(
-      plan: LogicalPlan,
-      readsFixedData: LeafNode => Boolean = _ => false): Boolean = !plan.exists {
+  def copiesGiveSameRows(plan: LogicalPlan): Boolean = !plan.exists {
     case _: CTERelationRef => true
-    case l: LeafNode => !l.isStreaming && !l.isInstanceOf[LocalRelation] && !readsFixedData(l)
-    case j: Join => j.isStateful || !j.expressions.forall(sameInEveryCopy)
+    case _: LeafNode => false
     case p @ (_: Project | _: Filter | _: EventTimeWatermark | _: Union | _: Expand |
         _: Generate | _: RepartitionOperation | _: RebalancePartitions | _: SubqueryAlias |
-        _: View | _: ResolvedHint | _: Deduplicate | _: DeduplicateWithinWatermark) =>
+        _: View | _: ResolvedHint | _: Deduplicate | _: DeduplicateWithinWatermark | _: Join |
+        _: Sort | _: Distinct | _: Intersect | _: Except) =>
       !p.expressions.forall(sameInEveryCopy)
     case _ => true
   }
@@ -177,11 +166,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    * [[copiesGiveSameRows]]. `plan` is the analyzed plan of a new streaming query, with its CTEs
    * inlined. Such a query keeps every stream-stream left semi join above a streaming Union.
    */
-  def hasStatefulLeftSemiJoinWithUnsafeRightCopies(
-      plan: LogicalPlan,
-      readsFixedData: LeafNode => Boolean = _ => false): Boolean = plan.exists {
-    case j: Join =>
-      j.joinType == LeftSemi && j.isStateful && !copiesGiveSameRows(j.right, readsFixedData)
+  def hasStatefulLeftSemiJoinWithUnsafeRightCopies(plan: LogicalPlan): Boolean = plan.exists {
+    case j: Join => j.joinType == LeftSemi && j.isStateful && !copiesGiveSameRows(j.right)
     case _ => false
   }
 

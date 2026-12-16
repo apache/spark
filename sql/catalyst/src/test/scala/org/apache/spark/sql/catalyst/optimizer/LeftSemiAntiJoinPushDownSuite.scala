@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectList, First}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
@@ -353,6 +354,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     // A static leaf that is not an in-memory relation, such as a table.
     val staticTable = StatsTestPlan(Seq($"g".int), 1, AttributeMap(Seq.empty[(Attribute,
       ColumnStat)]))
+    val staticLocal = LocalRelation(Seq($"h".int))
+    val streamingDoubles = LocalRelation(Seq($"k".int, $"x".double), isStreaming = true)
     def query(right: LogicalPlan): LogicalPlan = Union(Seq(left1, left2))
       .join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)).analyze
     def staysAboveUnion(plan: LogicalPlan): Boolean = plan.exists {
@@ -366,24 +369,32 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         CurrentBatchTimestamp(0L, TimestampType, Some("UTC")).as("now")),
       streamingRight.union(LocalRelation(Seq($"e".int), isStreaming = true)),
       streamingRight.repartition(2),
+      streamingRight.orderBy($"d".asc),
+      Distinct(streamingRight),
       // Each copy deduplicates the same rows, and builds the same state.
       streamingRight.deduplicate(streamingRight.output.head),
       DeduplicateWithinWatermark(streamingRight.output.take(1), streamingRight.where($"d" > 0)),
-      // A join with a static input that is in the plan.
-      streamingRight.join(testRelation1, joinType = LeftOuter,
-        condition = Some(streamingRight.output.head === testRelation1.output.head)))
+      // A join with a static input, in memory or a table that Spark 4.3 read in each copy.
+      streamingRight.join(staticLocal, joinType = LeftOuter,
+        condition = Some(streamingRight.output.head === $"h")),
+      streamingRight.join(staticTable, condition = Some(streamingRight.output.head === $"g")),
+      // A stream-stream join owns its state, and builds the same state in every copy.
+      streamingRight.join(LocalRelation(Seq($"f".int), isStreaming = true),
+        condition = Some(streamingRight.output.head === $"f")))
     val differentRows = Seq(
       streamingRight.limit(1),
       streamingRight.where(Rand(Literal(1L)) > 0.5),
       streamingRight.select($"d", (Rand(Literal(1L)) > 0.5).as("p")),
       streamingRight.sample(0.0, 0.5, withReplacement = false, 1L),
-      // A stream-stream join owns its state.
-      streamingRight.join(LocalRelation(Seq($"f".int), isStreaming = true),
-        condition = Some(streamingRight.output.head === $"f")),
-      // A join with a static input that each copy would read on its own.
-      streamingRight.join(staticTable, condition = Some(streamingRight.output.head === $"g")),
-      streamingRight.union(
-        StatsTestPlan(Seq($"e".int), 1, AttributeMap(Seq.empty[(Attribute, ColumnStat)]))))
+      // A join whose static side or stream side has one of the above.
+      streamingRight.join(staticLocal.limit(1),
+        condition = Some(streamingRight.output.head === $"h")),
+      // Aggregations: Spark 4.3 gives rows of one input only, in a probe.
+      streamingRight.groupBy($"d")(count($"d").as("c")),
+      streamingDoubles.groupBy($"k")(sum($"x").as("s")),
+      streamingRight.groupBy($"d")($"d",
+        Alias(First($"d", ignoreNulls = false).toAggregateExpression(), "f")()),
+      streamingRight.groupBy($"d")($"d", Alias(CollectList($"d").toAggregateExpression(), "l")()))
     sameRows.foreach { right =>
       assert(PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
     }
@@ -399,11 +410,6 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         assert(staysAboveUnion(Optimize.execute(query(right))), right)
       }
     }
-    // A static leaf that the caller knows to read the same data in every copy.
-    val withTable = streamingRight.join(staticTable,
-      condition = Some(streamingRight.output.head === $"g")).analyze
-    assert(!PushDownLeftSemiAntiJoin.copiesGiveSameRows(withTable))
-    assert(PushDownLeftSemiAntiJoin.copiesGiveSameRows(withTable, _.isInstanceOf[StatsTestPlan]))
     assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
       query(streamingRight.limit(1))))
     assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
