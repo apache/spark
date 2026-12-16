@@ -25,7 +25,7 @@ import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkIllegalArgumentExc
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, FunctionIdentifier, InternalRow, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedPlanId, UnresolvedRegex}
-import org.apache.spark.sql.catalyst.catalog.{CatalogTable, InvalidUDFClassException}
+import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogTable, InvalidUDFClassException}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateMap, CreateStruct, Expression, GroupingID, Literal, NamedExpression, SortOrder, SpecifiedWindowFrame, UnaryMinus, WindowFrame, WindowFunction, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AnyValue
@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, FileTypeColumnUsage, ParseMode}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, SortedBucketTransform, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.LEGACY_CTE_PRECEDENCE_POLICY
@@ -929,10 +930,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def writeIntoViewNotAllowedError(identifier: TableIdentifier, t: TreeNode[_]): Throwable = {
+    writeIntoViewNotAllowedError(identifier.nameParts, t.origin)
+  }
+
+  def writeIntoViewNotAllowedError(
+      nameParts: Seq[String],
+      origin: Origin = Origin()): Throwable = {
     new AnalysisException(
       errorClass = "VIEW_WRITE_NOT_ALLOWED",
-      messageParameters = Map("name" -> toSQLId(identifier.nameParts)),
-      origin = t.origin)
+      messageParameters = Map("name" -> toSQLId(nameParts)),
+      origin = origin)
   }
 
   def writeIntoV1TableNotAllowedError(identifier: TableIdentifier, t: TreeNode[_]): Throwable = {
@@ -2368,20 +2375,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     )
   }
 
-  def saveDataIntoViewNotAllowedError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1158",
-      messageParameters = Map.empty)
-  }
-
   def mismatchedTableFormatError(
-      tableName: String, existingProvider: Class[_], specifiedProvider: Class[_]): Throwable = {
+      tableNameParts: Seq[String],
+      existingFormat: String,
+      specifiedFormat: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1159",
+      errorClass = "TABLE_FORMAT_MISMATCH",
       messageParameters = Map(
-        "tableName" -> tableName,
-        "existingProvider" -> existingProvider.getSimpleName,
-        "specifiedProvider" -> specifiedProvider.getSimpleName))
+        "tableName" -> toSQLId(tableNameParts),
+        "specifiedFormat" -> toSQLValue(specifiedFormat),
+        "existingFormat" -> toSQLValue(existingFormat)))
   }
 
   def mismatchedTableLocationError(
@@ -2389,35 +2392,36 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       existingTable: CatalogTable,
       tableDesc: CatalogTable): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1160",
+      errorClass = "TABLE_LOCATION_MISMATCH",
       messageParameters = Map(
-        "identifier" -> identifier.quotedString,
-        "existingTableLoc" -> existingTable.location.toString,
-        "tableDescLoc" -> tableDesc.location.toString))
+        "tableName" -> toSQLId(identifier.nameParts),
+        "specifiedLocation" -> toSQLValue(tableDesc.location.toString),
+        "existingLocation" -> toSQLValue(existingTable.location.toString)))
   }
 
   def mismatchedTableColumnNumberError(
-      tableName: String,
+      identifier: TableIdentifier,
       existingTable: CatalogTable,
       query: LogicalPlan): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1161",
-      messageParameters = Map(
-        "tableName" -> tableName,
-        "existingTableSchema" -> existingTable.schema.catalogString,
-        "querySchema" -> query.schema.catalogString))
+    // The append is a write into the existing table, so it reports the counts as INSERT does.
+    val tableColumns = existingTable.schema.map(_.name)
+    if (query.output.length > tableColumns.length) {
+      cannotWriteTooManyColumnsToTableError(identifier.quotedString, tableColumns, query.output)
+    } else {
+      cannotWriteNotEnoughColumnsToTableError(identifier.quotedString, tableColumns, query.output)
+    }
   }
 
   def mismatchedTablePartitionColumnError(
-      tableName: String,
+      tableNameParts: Seq[String],
       specifiedPartCols: Seq[String],
-      existingPartCols: String): Throwable = {
+      existingPartCols: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1163",
+      errorClass = "PARTITION_COLUMNS_MISMATCH",
       messageParameters = Map(
-        "tableName" -> tableName,
-        "specifiedPartCols" -> specifiedPartCols.mkString(", "),
-        "existingPartCols" -> existingPartCols))
+        "tableName" -> toSQLId(tableNameParts),
+        "specifiedPartitionColumns" -> specifiedPartCols.map(c => toSQLId(Seq(c))).mkString(", "),
+        "existingPartitionColumns" -> existingPartCols.map(c => toSQLId(Seq(c))).mkString(", ")))
   }
 
   def fileStreamSinkPartitioningMismatchError(
@@ -2433,15 +2437,26 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def mismatchedTableBucketingError(
-      tableName: String,
-      specifiedBucketString: String,
-      existingBucketString: String): Throwable = {
+      identifier: TableIdentifier,
+      specifiedBucketSpec: Option[BucketSpec],
+      existingBucketSpec: Option[BucketSpec]): Throwable = {
+    def toBucketingString(bucketSpec: Option[BucketSpec]): String = bucketSpec.map { spec =>
+      def toColumnList(names: Seq[String]): String =
+        names.map(name => toSQLId(Seq(name))).mkString("[", ", ", "]")
+      val sortColumns = if (spec.sortColumnNames.nonEmpty) {
+        s", sort columns: ${toColumnList(spec.sortColumnNames)}"
+      } else {
+        ""
+      }
+      s"${spec.numBuckets} buckets, bucket columns: ${toColumnList(spec.bucketColumnNames)}" +
+        sortColumns
+    }.getOrElse("not bucketed")
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1164",
+      errorClass = "BUCKETING_MISMATCH",
       messageParameters = Map(
-        "tableName" -> tableName,
-        "specifiedBucketString" -> specifiedBucketString,
-        "existingBucketString" -> existingBucketString))
+        "tableName" -> toSQLId(identifier.nameParts),
+        "specifiedBucketing" -> toBucketingString(specifiedBucketSpec),
+        "existingBucketing" -> toBucketingString(existingBucketSpec)))
   }
 
   def mismatchedTableClusteringError(
@@ -2456,10 +2471,20 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "existingClusteringString" -> existingClusteringString))
   }
 
-  def specifyPartitionNotAllowedWhenTableSchemaNotDefinedError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1165",
-      messageParameters = Map.empty)
+  def specifyPartitionNotAllowedWhenTableSchemaNotDefinedError(
+      partitioning: Seq[Transform]): Throwable = {
+    // A v2 CREATE TABLE keeps the CLUSTERED BY and CLUSTER BY clauses in its partitioning too.
+    val errorClass = if (partitioning.exists {
+        case _: BucketTransform | _: SortedBucketTransform => true
+        case _ => false
+      }) {
+      "SPECIFY_BUCKETING_IS_NOT_ALLOWED"
+    } else if (partitioning.exists(_.isInstanceOf[ClusterByTransform])) {
+      "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED"
+    } else {
+      "SPECIFY_PARTITION_IS_NOT_ALLOWED"
+    }
+    new AnalysisException(errorClass = errorClass, messageParameters = Map.empty)
   }
 
   def specifyWriteOrderingNotAllowedWhenTableSchemaNotDefinedError(origin: Origin): Throwable = {
@@ -2500,12 +2525,14 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       tableName: String,
       normalizedPartSpec: Map[String, Option[String]],
       partColNames: StructType): Throwable = {
+    // The keys of the normalized spec are partition columns of the table, so the spec lacks some.
+    val missingPartitionColumns = partColNames.fieldNames.filterNot(normalizedPartSpec.contains)
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1169",
+      errorClass = "INSERT_PARTITION_SPEC_INCOMPLETE",
       messageParameters = Map(
-        "tableName" -> tableName,
-        "normalizedPartSpec" -> normalizedPartSpec.keys.mkString(","),
-        "partColNames" -> partColNames.map(_.name).mkString(",")))
+        "tableName" -> toSQLId(tableName),
+        "missingPartitionColumns" ->
+          missingPartitionColumns.map(c => toSQLId(Seq(c))).mkString(", ")))
   }
 
   def ddlWithoutHiveSupportEnabledError(cmd: String): Throwable = {
@@ -2517,8 +2544,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def createTableColumnTypesOptionColumnNotFoundInSchemaError(
       col: String, schema: StructType): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1171",
-      messageParameters = Map("col" -> col, "schema" -> schema.catalogString))
+      errorClass = "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND",
+      messageParameters = Map(
+        "option" -> toDSOption("createTableColumnTypes"),
+        "columnName" -> toSQLId(Seq(col)),
+        "schema" -> toSQLType(schema)))
   }
 
   def invalidVariantMissingFieldError(field: String): Throwable = {
@@ -2740,10 +2770,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "referenceNames" -> candidates.map(toSQLId(_)).sorted.mkString("[", ", ", "]")))
   }
 
-  def cannotUseIntervalTypeInTableSchemaError(): Throwable = {
+  def cannotUseIntervalTypeInTableSchemaError(
+      columnName: Seq[String], dataType: DataType): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1183",
-      messageParameters = Map.empty)
+      errorClass = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+      messageParameters = Map(
+        "columnName" -> toSQLId(columnName),
+        "columnType" -> toSQLType(dataType)))
   }
 
   def missingCatalogFunctionsAbilityError(plugin: CatalogPlugin): Throwable = {
@@ -2854,16 +2887,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def cannotOperateOnHiveDataSourceFilesError(operation: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1187",
+      errorClass = "UNSUPPORTED_FEATURE.HIVE_DATA_SOURCE_FILES",
       messageParameters = Map("operation" -> operation))
   }
 
   def setPathOptionAndCallWithPathParameterError(method: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1188",
+      errorClass = "CONFLICTING_PATH_OPTION",
       messageParameters = Map(
         "method" -> method,
-        "config" -> SQLConf.LEGACY_PATH_OPTION_BEHAVIOR.key))
+        "config" -> toSQLConf(SQLConf.LEGACY_PATH_OPTION_BEHAVIOR.key)))
   }
 
   def invalidSqlPathSchemaReferenceError(qualifiedName: String): Throwable = {
@@ -2876,44 +2909,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     DataTypeErrors.userSpecifiedSchemaUnsupportedError(operation)
   }
 
-  def tempViewNotSupportStreamingWriteError(viewName: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1190",
-      messageParameters = Map("viewName" -> viewName))
-  }
-
-  def streamingIntoViewNotSupportedError(viewName: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1191",
-      messageParameters = Map("viewName" -> viewName))
-  }
-
-  def inputSourceDiffersFromDataSourceProviderError(
-      source: String, tableName: String, table: CatalogTable): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1192",
-      messageParameters = Map(
-        "source" -> source,
-        "tableName" -> tableName,
-        "provider" -> table.provider.get))
-  }
-
-  def tableNotSupportStreamingWriteError(tableName: String, t: Table): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1193",
-      messageParameters = Map("tableName" -> tableName, "t" -> t.toString))
-  }
-
   def queryNameNotSpecifiedForMemorySinkError(): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1194",
+      errorClass = "MEMORY_SINK_QUERY_NAME_MISSING",
       messageParameters = Map.empty)
   }
 
   def sourceNotSupportedWithContinuousTriggerError(source: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1195",
-      messageParameters = Map("source" -> source))
+      errorClass = "UNSUPPORTED_FEATURE.CONTINUOUS_TRIGGER_FOR_SINK",
+      messageParameters = Map("sink" -> source))
   }
 
   def unnamedStreamingSourcesWithEnforcementError(sourceInfo: String): Throwable = {
@@ -2955,11 +2960,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def columnNotFoundInExistingColumnsError(
       columnType: String, columnName: String, validColumnNames: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1196",
+      errorClass = "COLUMN_NOT_FOUND_IN_EXISTING_COLUMNS",
       messageParameters = Map(
         "columnType" -> columnType,
-        "columnName" -> columnName,
-        "validColumnNames" -> validColumnNames.mkString(", ")))
+        "columnName" -> toSQLId(Seq(columnName)),
+        "validColumnNames" -> validColumnNames.map(name => toSQLId(Seq(name))).mkString(", ")))
   }
 
   def mixedRefsInAggFunc(funcStr: String, origin: Origin): Throwable = {
@@ -3040,8 +3045,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       errorClass = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
       messageParameters = Map(
         "tableName" -> toSQLId(tableName),
-        "tableColumns" -> expected.map(c => toSQLId(c)).mkString(", "),
-        "dataColumns" -> queryOutput.map(c => toSQLId(c.name)).mkString(", ")))
+        "tableColumns" -> expected.map(c => toSQLId(Seq(c))).mkString(", "),
+        "dataColumns" -> queryOutput.map(c => toSQLId(Seq(c.name))).mkString(", ")))
   }
 
   def cannotWriteNotEnoughColumnsToTableError(
@@ -3052,8 +3057,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       errorClass = "INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS",
       messageParameters = Map(
         "tableName" -> toSQLId(tableName),
-        "tableColumns" -> expected.map(c => toSQLId(c)).mkString(", "),
-        "dataColumns" -> queryOutput.map(c => toSQLId(c.name)).mkString(", ")))
+        "tableColumns" -> expected.map(c => toSQLId(Seq(c))).mkString(", "),
+        "dataColumns" -> queryOutput.map(c => toSQLId(Seq(c.name))).mkString(", ")))
   }
 
   def incompatibleDataToTableCannotFindDataError(
