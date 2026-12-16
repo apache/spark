@@ -137,13 +137,21 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
     }
 
     val readers = group.map(_.outputPartitioning.numPartitions)
-    val source = stageWidth(group.head.child).getOrElse {
+    val source = boundary(group.head.child)
+    val width = stageWidth(source).getOrElse {
       logSkip("source stage partition count cannot be determined statically")
       return plan
     }
-    PipelinedShuffleEligibility.capacityRejectionReason(plan, source +: readers).foreach { r =>
+    PipelinedShuffleEligibility.capacityRejectionReason(plan, width +: readers).foreach { r =>
       logSkip(r)
       return plan
+    }
+    source match {
+      case f: FileSourceScanExec if f.bucketedScan && f.outputOrdering.nonEmpty =>
+        // An insert can refresh the index with a second sorted file in the same bucket.
+        f.setTagValue(FileSourceScanExec.ORDERED_BUCKETS,
+          FileSourceScanExec.OrderedBuckets(f.selectedPartitions))
+      case _ =>
     }
     group.foreach(s => s.setTagValue(candidate, s.id))
     PipelinedShuffleResultExec(plan, group.iterator.map(_.id).toSet)
@@ -167,9 +175,10 @@ private[sql] object DistributedPipelinedShuffle {
     case other => other
   }
 
-  private def stageWidth(plan: SparkPlan): Option[Int] = boundary(plan) match {
+  private def stageWidth(source: SparkPlan): Option[Int] = source match {
     case r: RangeExec => Some(r.outputPartitioning.numPartitions)
-    case f: FileSourceScanExec => f.staticNumPartitions
+    // Sizing must not cache a listing or set driver metrics on the scan that may run ordinarily.
+    case f: FileSourceScanExec => f.copy().staticNumPartitions
     case _ => None
   }
 
@@ -363,6 +372,10 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
       collectWithPlan(_.executeCollectIterator())
     }
   }
+
+  // Build the result RDD in the same scope that last-attempt metrics see after unwrapping.
+  override def executeTake(n: Int): Array[InternalRow] = regularPlan.executeTake(n)
+  override def executeTail(n: Int): Array[InternalRow] = regularPlan.executeTail(n)
 
   override def executeToIterator(): Iterator[InternalRow] = {
     logOrdinaryExecution("partition-at-a-time iterator consumer")
