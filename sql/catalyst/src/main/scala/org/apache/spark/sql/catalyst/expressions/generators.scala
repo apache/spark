@@ -450,9 +450,10 @@ case class GeneratorOuter(child: Generator) extends UnaryExpression with Generat
  * left outer lateral join over a generator whose rows no column marks, when the projection computes
  * values that are not NULL on that row or evaluates inputs that can fail on it, such as `coalesce`,
  * a literal, an outer column, a Python UDF or an expression with an input that can fail. The rows
- * of explode, posexplode, inline and variant_explode are marked by a column they declare not
- * nullable whose type has no struct, and an explode or inline without one becomes a posexplode,
- * whose position marks them. So only other generators, such as UDTFs and unnest, are wrapped.
+ * of explode, posexplode, inline, variant_explode and unnest are marked by a column they declare
+ * not nullable whose type has no struct. An explode or inline without one becomes a posexplode,
+ * whose position marks them, and an unnest without one an unnest with ordinality, whose
+ * ordinality marks them. So only other generators, such as UDTFs, are wrapped.
  */
 case class GeneratedRowMarker(child: Generator)
   extends UnaryExpression with Generator with CodegenFallback {

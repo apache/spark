@@ -1232,16 +1232,17 @@ object OptimizeOneRowRelationSubquery extends Rule[LogicalPlan] {
             // The rows the generator returns are marked by a column that is not NULL on them and
             // is NULL on the added row, so that the Generate keeps a generator that whole-stage
             // codegen and nested column pruning support: a column that explode, posexplode,
-            // inline or variant_explode, whose nullability Spark derives, declares not nullable,
-            // such as the position of posexplode and variant_explode or the key of explode over a
-            // map. Its type must have no struct: the marker references the whole column, which
-            // would keep nested column pruning from extracting its fields below the Generate.
-            // Without such a column, an explode becomes a posexplode, and an inline a posexplode
-            // whose struct fields a Project extracts. Other generators, such as UDTFs and unnest,
-            // are not in this list and are wrapped in GeneratedRowMarker.
+            // inline, variant_explode or unnest, whose nullability Spark derives, declares not
+            // nullable, such as the position of posexplode and variant_explode, the ordinality of
+            // unnest or the key of explode over a map. Its type must have no struct: the marker
+            // references the whole column, which would keep nested column pruning from extracting
+            // its fields below the Generate. Without such a column, an explode becomes a
+            // posexplode, an unnest an unnest with ordinality, and an inline a posexplode whose
+            // struct fields a Project extracts. Other generators, such as UDTFs, are not in this
+            // list and are wrapped in GeneratedRowMarker.
             // The marker is referenced as nullable, as it is NULL on that row.
             val notNullable = newGenerator match {
-              case _: Explode | _: PosExplode | _: Inline | _: VariantExplode =>
+              case _: Explode | _: PosExplode | _: Inline | _: VariantExplode | _: Unnest =>
                 g.generatorOutput.zip(newGenerator.elementSchema).collectFirst {
                   case (a, field) if !field.nullable &&
                       !field.dataType.existsRecursively(_.isInstanceOf[StructType]) => a
@@ -1256,15 +1257,24 @@ object OptimizeOneRowRelationSubquery extends Rule[LogicalPlan] {
                 val generate = g.copy(generator = PosExplode(e.child), outer = true,
                   generatorOutput = pos +: g.generatorOutput, child = left)
                 (generate, pos)
+              case (None, u: Unnest) =>
+                // Without a column that can't be NULL, the unnest has no ordinality yet
+                val ordinality = AttributeReference("ordinality", LongType, nullable = false)()
+                val generate = g.copy(generator = u.copy(withOrdinality = true), outer = true,
+                  generatorOutput = g.generatorOutput :+ ordinality, child = left)
+                (generate, ordinality)
               case (None, i: Inline) =>
                 val posExplode = PosExplode(i.child)
                 val Seq(pos, struct) = DataTypeUtils.toAttributes(posExplode.elementSchema)
                 val generate = g.copy(generator = posExplode, outer = true,
                   generatorOutput = Seq(pos, struct), child = left)
+                // The outer Generate outputs pos and the struct as nullable, so the Project must
+                // reference them as nullable too. Otherwise a field that can't be NULL in the
+                // struct would be output as not nullable, though it is NULL on the added row.
+                val nullableStruct = struct.withNullability(true)
                 val fields = g.generatorOutput.zipWithIndex.map { case (a, ordinal) =>
-                  Alias(GetStructField(struct, ordinal), a.name)(a.exprId, a.qualifier)
+                  Alias(GetStructField(nullableStruct, ordinal), a.name)(a.exprId, a.qualifier)
                 }
-                // The outer Generate outputs pos as nullable, so the Project must too
                 (Project(left.output ++ (pos.withNullability(true) +: fields), generate), pos)
               case _ =>
                 val m = AttributeReference(GeneratedRowMarker.columnName, BooleanType)()
