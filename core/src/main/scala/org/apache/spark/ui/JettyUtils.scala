@@ -571,10 +571,9 @@ private[spark] case class ServerInfo(
     compressionHandler.setHandler(handler)
     rootHandler.addHandler(compressionHandler)
 
-    if (!handler.isStarted()) {
-      handler.start()
-    }
     compressionHandler.start()
+    // Need to explicitly manage this bean so it's stopped automatically.
+    rootHandler.manage(compressionHandler)
   }
 
   def removeHandler(handler: ServletContextHandler): Unit = synchronized {

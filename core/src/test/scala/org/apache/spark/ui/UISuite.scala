@@ -638,6 +638,19 @@ class UISuite extends SparkFunSuite {
     assert(SparkUI.actionsViaGetEnabled(
       new SparkConf().set("spark.master", "local[*]").set(UI.UI_ACTIONS_VIA_GET_ENABLED, true)))
   }
+
+  test("SPARK-63036: ServerInfo.stop stops handlers added via addHandler") {
+    val (conf, securityMgr, sslOptions) = sslDisabledConf()
+    val serverInfo = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
+    val (_, ctx) = newContext("/test")
+    try {
+      serverInfo.addHandler(ctx, securityMgr)
+      assert(ctx.isStarted)
+    } finally {
+      stopServer(serverInfo)
+    }
+    assert(ctx.isStopped)
+  }
 }
 
 // Filter for testing; returns a configurable code for every request.
