@@ -811,6 +811,10 @@ private[spark] class StreamingShuffleOutputTrackerWorker(conf: SparkConf)
     var createdFuture: CompletableFuture[Option[VersionedShuffleLocationResponse]] = null
     val sharedFuture: CompletableFuture[Option[VersionedShuffleLocationResponse]] =
       snapshotCacheLock.synchronized {
+        // Serving from latestSnapshots assumes writer locations are write-once per
+        // (shuffleId, mapId): once a cached snapshot already contains all writers, a new reader
+        // stops polling without re-checking the driver for in-place mapId overwrites, which the
+        // scheduler does not perform without unregistering the shuffle.
         val cached = latestSnapshots.get(shuffleId)
         if (cached != null &&
             (cached.version > afterVersion ||

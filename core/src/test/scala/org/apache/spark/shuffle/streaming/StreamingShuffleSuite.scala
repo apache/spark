@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 import scala.language.reflectiveCalls
 import scala.reflect.ClassTag
 
-import io.netty.buffer.{ByteBuf, ByteBufOutputStream, PooledByteBufAllocator}
+import io.netty.buffer.{ByteBuf, ByteBufOutputStream, PooledByteBufAllocator, Unpooled}
 import io.netty.channel.embedded.EmbeddedChannel
 import io.netty.util.ResourceLeakDetector
 import io.netty.util.concurrent.{Future => NettyFuture}
@@ -43,16 +43,20 @@ import org.scalatestplus.mockito.MockitoSugar
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext.withSpark
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.config.{AUTH_SECRET, NETWORK_AUTH_ENABLED, SHUFFLE_MANAGER_INCREMENTAL, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, STREAMING_SHUFFLE_READER_MAX_MEMORY, STREAMING_SHUFFLE_WRITER_MAX_MEMORY}
+import org.apache.spark.internal.config.{AUTH_SECRET, NETWORK_AUTH_ENABLED, SASL_ENCRYPTION_ENABLED, SHUFFLE_MANAGER_INCREMENTAL, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_NETWORK_BUFFER_SIZE, STREAMING_SHUFFLE_READER_MAX_MEMORY, STREAMING_SHUFFLE_WRITER_MAX_MEMORY}
 import org.apache.spark.internal.config.Network.NETWORK_CRYPTO_ENABLED
 import org.apache.spark.memory.{TaskMemoryManager, TestMemoryManager}
 import org.apache.spark.metrics.MetricsSystem
+import org.apache.spark.network.TransportContext
 import org.apache.spark.network.buffer.{ManagedBuffer, NettyManagedBuffer}
 import org.apache.spark.network.client.{RpcResponseCallback, TransportClient, TransportClientBootstrap, TransportClientFactory, TransportResponseHandler}
+import org.apache.spark.network.crypto.{AuthClientBootstrap, AuthServerBootstrap}
 import org.apache.spark.network.protocol.{MessageEncoder, OneWayMessage}
-import org.apache.spark.network.server.TransportRequestHandler
+import org.apache.spark.network.sasl.SecretKeyHolder
+import org.apache.spark.network.server.{NoOpRpcHandler, RpcHandler, StreamManager, TransportRequestHandler}
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, StreamingShuffleMessageType, TerminationControlMessage}
 import org.apache.spark.network.ssl.SslSampleConfigs
+import org.apache.spark.network.util.{MapConfigProvider, TransportConf}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.MyRDD
 import org.apache.spark.serializer.JavaSerializerInstance
@@ -318,6 +322,23 @@ class StreamingShuffleSuite
         }
       UserGroupInformation.createUserForTesting("authTest", Array()).doAs(readAndWrite)
     }
+  }
+
+  test("read and write rows larger than SASL encryption block size") {
+    val conf = sparkConf.clone
+      .set(NETWORK_AUTH_ENABLED, true)
+      .set(AUTH_SECRET, "secret")
+      .set(NETWORK_CRYPTO_ENABLED, false)
+      .set(SASL_ENCRYPTION_ENABLED, true)
+    val largeRow = "x" * (128 * 1024)
+    val readAndWrite: PrivilegedExceptionAction[Unit] = () =>
+      withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+        val g = new ShuffleGroup[String](sc, 1, 1)
+        val write = g.write(0, Iterator(("k1", largeRow), ("k2", "small")))
+        await(g.read(0)._2) should be(Set(("k1", largeRow), ("k2", "small")))
+        await(write)
+      }
+    UserGroupInformation.createUserForTesting("saslLargeRowTest", Array()).doAs(readAndWrite)
   }
 
   test("shared reader client factory authenticates and transfers across multiple writers") {
@@ -647,6 +668,211 @@ class StreamingShuffleSuite
       assert(errors.getError().isDefined)
     } finally {
       channel.finishAndReleaseAll()
+    }
+  }
+
+  test("AES-GCM small one-way shuffle frames are compacted and quota tracks backing capacity") {
+    val gcmConf = new TransportConf(
+      "shuffle",
+      new MapConfigProvider(Map(
+        "spark.authenticate" -> "true",
+        "spark.network.crypto.enabled" -> "true",
+        "spark.network.crypto.cipher" -> "AES/GCM/NoPadding"
+      ).asJava))
+    val keyHolder = new SecretKeyHolder {
+      override def getSaslUser(appId: String): String = "app"
+      override def getSecretKey(appId: String): String = "secret"
+    }
+    val writerClients = new LinkedBlockingQueue[TransportClient]()
+    val serverRpcHandler = new RpcHandler {
+      override def receive(
+          client: TransportClient,
+          message: ByteBuffer,
+          callback: RpcResponseCallback): Unit = callback.onSuccess(ByteBuffer.allocate(0))
+      override def receiveOneWay(client: TransportClient, message: ManagedBuffer): Unit = {
+        writerClients.offer(client)
+      }
+      override def getStreamManager: StreamManager = null
+    }
+
+    def sendData(writerClient: TransportClient, seq: Long, payloadBytes: Int): Unit = {
+      val raw = Unpooled.buffer(payloadBytes)
+      var i = 0
+      while (i < payloadBytes) {
+        raw.writeByte(((seq + i) & 0xff).toByte)
+        i += 1
+      }
+      val dm = new DataMessage(0, 0, payloadBytes, raw, 0L)
+      raw.release()
+      dm.setSeqNum(seq)
+      val encoded = writerClient.getChannel.alloc().compositeBuffer().capacity(dm.headerLength())
+      try {
+        dm.encode(encoded)
+      } finally {
+        dm.release()
+      }
+      writerClient.send(encoded)
+    }
+
+    def sendTermination(writerClient: TransportClient, seq: Long): Unit = {
+      val term = new TerminationControlMessage(0, 0)
+      term.setSeqNum(seq)
+      val encoded = writerClient.getChannel.alloc().compositeBuffer().capacity(term.headerLength())
+      try {
+        term.encode(encoded)
+      } finally {
+        term.release()
+      }
+      writerClient.send(encoded)
+    }
+
+    val serverContext = new TransportContext(gcmConf, serverRpcHandler)
+    val server = serverContext.createServer(
+      java.util.List.of(new AuthServerBootstrap(gcmConf, keyHolder)))
+    val clientContext = new TransportContext(gcmConf, new NoOpRpcHandler(), false, true)
+    val clientFactory = clientContext.createClientFactory(
+      java.util.List.of(new AuthClientBootstrap(gcmConf, "app", keyHolder)))
+
+    val queue1 = new LinkedBlockingQueue[StreamingShuffleMessage]()
+    val errors1 = new ErrorNotifier
+    val termAck1 = new CountDownLatch(1)
+    val handler1 = new StreamingShuffleClientHandler(
+      0, 0, queue1, shuffleId, byteLimit = 256 * 1024, context = null, errorNotifier = errors1)
+    handler1.setOnTermAckResponseHandler(_ => termAck1.countDown())
+    var readerClient1: TransportClient = null
+
+    val queue2 = new LinkedBlockingQueue[StreamingShuffleMessage]()
+    val errors2 = new ErrorNotifier
+    val termAck2 = new CountDownLatch(1)
+    val handler2 = new StreamingShuffleClientHandler(
+      0, 0, queue2, shuffleId, byteLimit = 4096, context = null, errorNotifier = errors2)
+    handler2.setOnTermAckResponseHandler(_ => termAck2.countDown())
+    var readerClient2: TransportClient = null
+
+    try {
+      // 1,000 frames with 64-byte bodies (32-byte DataMessage header + 32-byte payload) over
+      // AES-GCM + TransportFrameDecoder: without compaction, each message holds two 32,752-byte
+      // GCM segment arrays (65,504,000 bytes total).
+      readerClient1 = clientFactory.createUnmanagedClient("127.0.0.1", server.getPort, handler1)
+      handler1.register(readerClient1)
+      val writerClient1 = writerClients.poll(10, TimeUnit.SECONDS)
+      writerClient1 should not be null
+
+      val numFrames = 1000
+      val payloadBytes = 32
+      for (seq <- 0 until numFrames) {
+        sendData(writerClient1, seq.toLong, payloadBytes)
+      }
+
+      eventually(Timeout(30.seconds)) {
+        queue1.size() should be(numFrames)
+      }
+      errors1.getError() shouldBe empty
+      readerClient1.getChannel.config.isAutoRead should be(true)
+
+      var totalBackingBytes = 0L
+      var totalArrayBytes = 0L
+      for (seq <- 0 until numFrames) {
+        val dm = queue1.remove().asInstanceOf[DataMessage]
+        try {
+          totalBackingBytes += StreamingShuffleClientHandler.backingCapacity(dm.data)
+          assert(dm.data.hasArray)
+          totalArrayBytes += dm.data.array().length
+          val records = dm.getRecordData()
+          records.readableBytes() should be(payloadBytes)
+          var i = 0
+          while (i < payloadBytes) {
+            records.readByte() should be(((seq + i) & 0xff).toByte)
+            i += 1
+          }
+        } finally {
+          dm.release()
+        }
+      }
+      totalBackingBytes should be(numFrames * 64L)
+      totalArrayBytes should be(numFrames * 64L)
+      sendTermination(writerClient1, numFrames.toLong)
+      eventually(Timeout(10.seconds)) {
+        queue1.size() should be(1)
+      }
+      queue1.remove().release()
+      assert(termAck1.await(10, TimeUnit.SECONDS))
+      errors1.getError() shouldBe empty
+
+      // Backpressure with a 4,096-byte quota: 32 compacted 64-byte frames keep autoRead enabled,
+      // 64 frames (4,096 bytes) exhaust the quota, and releasing them re-enables autoRead.
+      writerClients.clear()
+      readerClient2 = clientFactory.createUnmanagedClient("127.0.0.1", server.getPort, handler2)
+      handler2.register(readerClient2)
+      val writerClient2 = writerClients.poll(10, TimeUnit.SECONDS)
+      writerClient2 should not be null
+
+      for (seq <- 0 until 32) {
+        sendData(writerClient2, seq.toLong, payloadBytes)
+      }
+      eventually(Timeout(10.seconds)) {
+        queue2.size() should be(32)
+      }
+      readerClient2.getChannel.config.isAutoRead should be(true)
+
+      for (seq <- 32 until 64) {
+        sendData(writerClient2, seq.toLong, payloadBytes)
+      }
+      eventually(Timeout(10.seconds)) {
+        queue2.size() should be(64)
+        readerClient2.getChannel.config.isAutoRead should be(false)
+      }
+      while (!queue2.isEmpty) {
+        queue2.remove().release()
+      }
+      eventually(Timeout(10.seconds)) {
+        readerClient2.getChannel.config.isAutoRead should be(true)
+      }
+      sendTermination(writerClient2, 64L)
+      eventually(Timeout(10.seconds)) {
+        queue2.size() should be(1)
+      }
+      queue2.remove().release()
+      assert(termAck2.await(10, TimeUnit.SECONDS))
+      errors2.getError() shouldBe empty
+    } finally {
+      if (readerClient1 != null) readerClient1.close()
+      if (readerClient2 != null) readerClient2.close()
+      clientFactory.close()
+      clientContext.close()
+      server.close()
+      serverContext.close()
+    }
+
+    // Well-packed frames (backing <= 2x readable) stay zero-copy while charging full backing
+    // capacity to the quota.
+    val embeddedQueue = new LinkedBlockingQueue[StreamingShuffleMessage]()
+    val embeddedErrors = new ErrorNotifier
+    val embeddedHandler = new StreamingShuffleClientHandler(
+      0, 0, embeddedQueue, shuffleId, byteLimit = 30000,
+      context = null, errorNotifier = embeddedErrors)
+    val embeddedChannel = new EmbeddedChannel(MessageEncoder.INSTANCE)
+    val embeddedClient =
+      new TransportClient(embeddedChannel, new TransportResponseHandler(embeddedChannel))
+    val embeddedTransport =
+      new TransportRequestHandler(embeddedChannel, embeddedClient, embeddedHandler,
+        Long.MaxValue, null)
+    try {
+      embeddedHandler.channelActive(embeddedClient)
+      val frame = embeddedChannel.alloc().directBuffer(32768, 32768)
+      frame.writeInt(StreamingShuffleMessageType.DATA_MESSAGE_UNSAFE_ROW.id()).writeLong(0L)
+      frame.writeInt(0).writeInt(0).writeInt(24544).writeLong(0L)
+      frame.writeZero(24544)
+      embeddedTransport.handle(new OneWayMessage(new NettyManagedBuffer(frame)))
+
+      frame.refCnt() should be(1)
+      embeddedChannel.config.isAutoRead should be(false)
+      embeddedQueue.remove().release()
+      frame.refCnt() should be(0)
+      embeddedChannel.config.isAutoRead should be(true)
+      embeddedErrors.getError() shouldBe empty
+    } finally {
+      embeddedChannel.finishAndReleaseAll()
     }
   }
 

@@ -136,6 +136,7 @@ class SaslEncryption {
     private final ByteBuf buf;
     private final FileRegion region;
     private final int maxOutboundBlockSize;
+    private final long byteCount;
 
     /**
      * A channel used to buffer input data for encryption. The channel has an upper size bound
@@ -159,6 +160,7 @@ class SaslEncryption {
       this.buf = isByteBuf ? (ByteBuf) msg : null;
       this.region = isByteBuf ? null : (FileRegion) msg;
       this.maxOutboundBlockSize = maxOutboundBlockSize;
+      this.byteCount = isByteBuf ? buf.readableBytes() : region.count();
     }
 
     /**
@@ -172,7 +174,7 @@ class SaslEncryption {
      */
     @Override
     public long count() {
-      return isByteBuf ? buf.readableBytes() : region.count();
+      return byteCount;
     }
 
     @Override

@@ -569,9 +569,13 @@ class StreamingShuffleWriterSuite
         eventually(Timeout(5.seconds)) {
           writer.shards(0).lastSentSequenceNum.get() should be(1L)
           writer.shards(1).lastSentSequenceNum.get() should be(1L)
+          writeThread.getState should be(Thread.State.TIMED_WAITING)
         }
         writer.onTerminationAckReceived(0, 1L)
         writeDone.isDone should be(false)
+        eventually(Timeout(5.seconds)) {
+          writeThread.getState should be(Thread.State.TIMED_WAITING)
+        }
 
         writer.onTerminationAckReceived(1, 1L)
         writeDone.get(5, java.util.concurrent.TimeUnit.SECONDS)

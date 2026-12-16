@@ -30,7 +30,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -38,6 +40,7 @@ import javax.security.sasl.SaslException;
 
 import com.google.common.collect.ImmutableMap;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -239,6 +242,104 @@ public class SparkSaslSuite {
       verify(backend, times(8)).wrap(any(byte[].class), anyInt(), anyInt());
     } finally {
       file.delete();
+    }
+  }
+
+  @Test
+  public void testEncryptedByteBufChunking() throws Exception {
+    byte[] data = new byte[8 * 1024];
+    new Random(42).nextBytes(data);
+
+    SaslEncryptionBackend backend = mock(SaslEncryptionBackend.class);
+    when(backend.wrap(any(byte[].class), anyInt(), anyInt())).thenAnswer(invocation -> {
+      byte[] src = invocation.getArgument(0);
+      int offset = invocation.getArgument(1);
+      int len = invocation.getArgument(2);
+      return Arrays.copyOfRange(src, offset, offset + len);
+    });
+
+    ByteBuf msg = Unpooled.wrappedBuffer(data);
+    SaslEncryption.EncryptedMessage emsg =
+      new SaslEncryption.EncryptedMessage(backend, msg, data.length / 8);
+    try {
+      ByteArrayWritableChannel channel = new ByteArrayWritableChannel(data.length);
+      while (emsg.transferred() < emsg.count()) {
+        assertEquals(data.length, emsg.count());
+        channel.reset();
+        emsg.transferTo(channel, emsg.transferred());
+      }
+      assertEquals(data.length, emsg.transferred());
+      verify(backend, times(8)).wrap(any(byte[].class), anyInt(), anyInt());
+    } finally {
+      emsg.release();
+    }
+  }
+
+  @Test
+  public void testLargeByteBufOneWayEncryption() throws Exception {
+    // Default spark.network.sasl.maxEncryptedBlockSize is 64 KiB; send 128 KiB and 96 KiB
+    // ByteBuf-backed one-way messages in both directions so each body spans multiple SASL chunks.
+    byte[] payload1 = new byte[128 * 1024];
+    byte[] payload2 = new byte[96 * 1024];
+    Random rng = new Random(12345L);
+    rng.nextBytes(payload1);
+    rng.nextBytes(payload2);
+
+    BlockingQueue<byte[]> received = new LinkedBlockingQueue<>();
+    AtomicReference<Throwable> handlerError = new AtomicReference<>();
+    RpcHandler rpcHandler = new RpcHandler() {
+      @Override
+      public void receive(
+          TransportClient client,
+          ByteBuffer message,
+          RpcResponseCallback callback) {
+        // Trigger a server-to-client one-way bare ByteBuf write (matching StreamingShuffleWriter).
+        client.send(Unpooled.wrappedBuffer(payload1)).addListener(future -> {
+          if (future.isSuccess()) {
+            callback.onSuccess(ByteBuffer.allocate(0));
+          } else {
+            callback.onFailure(future.cause());
+          }
+        });
+      }
+
+      @Override
+      public void receiveOneWay(TransportClient client, ManagedBuffer message) {
+        try {
+          received.put(message.createInputStream().readAllBytes());
+        } catch (Exception e) {
+          handlerError.compareAndSet(null, e);
+        }
+      }
+
+      @Override
+      public void exceptionCaught(Throwable cause, TransportClient client) {
+        handlerError.compareAndSet(null, cause);
+      }
+
+      @Override
+      public StreamManager getStreamManager() {
+        return null;
+      }
+    };
+
+    try (SaslTestCtx ctx = new SaslTestCtx(rpcHandler, true, false)) {
+      ctx.client.send(Unpooled.wrappedBuffer(payload1)).get(10, TimeUnit.SECONDS);
+
+      CompositeByteBuf composite = Unpooled.compositeBuffer();
+      composite.addComponents(
+        true,
+        Unpooled.wrappedBuffer(payload2, 0, 32),
+        Unpooled.wrappedBuffer(payload2, 32, payload2.length - 32));
+      ctx.client.send(composite).get(10, TimeUnit.SECONDS);
+
+      assertArrayEquals(payload1, received.poll(10, TimeUnit.SECONDS));
+      assertArrayEquals(payload2, received.poll(10, TimeUnit.SECONDS));
+
+      // Also verify server-to-client >64 KiB bare ByteBuf over SASL encryption.
+      ctx.client.sendRpcSync(ByteBuffer.allocate(0), TimeUnit.SECONDS.toMillis(10));
+      assertArrayEquals(payload1, received.poll(10, TimeUnit.SECONDS));
+      assertNull(handlerError.get());
     }
   }
 
