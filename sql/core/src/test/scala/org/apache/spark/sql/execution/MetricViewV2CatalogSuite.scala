@@ -28,7 +28,7 @@ import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog,
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, Constants, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{Metadata, StringType}
+import org.apache.spark.sql.types.{IntegerType, Metadata, StringType}
 import org.apache.spark.tags.DataSourceV2Test
 
 /**
@@ -752,6 +752,26 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
           "GROUP BY region ORDER BY region"),
         sql(s"SELECT region, sum(count) FROM $fullSourceTableName " +
           "GROUP BY region ORDER BY region"))
+    }
+  }
+
+  test("SPARK-63014: v2 metric view compensates dimension and measure types") {
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true") {
+      withTestCatalogTables {
+        createMetricView(fullMetricViewName, MetricView(
+          "0.1", AssetSource(fullSourceTableName), None, Seq(
+            Column("key", DimensionExpression("count"), 0),
+            Column("peak", MeasureExpression("max(count)"), 1))))
+        sql(s"DROP TABLE $fullSourceTableName")
+        sql(s"CREATE TABLE $fullSourceTableName USING foo AS SELECT * FROM VALUES " +
+          "('region_1', 1L, 5.0D), ('region_2', 2L, 10.0D) AS t(region, count, price)")
+        val result = sql(s"SELECT key, MEASURE(peak) AS peak FROM $fullMetricViewName " +
+          "GROUP BY key")
+        assert(result.schema.map(_.dataType) == Seq(IntegerType, IntegerType))
+        checkAnswer(result, Seq(Row(1, 1), Row(2, 2)))
+      }
     }
   }
 
