@@ -573,13 +573,26 @@ class DataSourceV2SQLSuiteV1Filter
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id int, value interval) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`value`", "columnType" -> "\"INTERVAL\""))
 
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id array<interval>) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`id`", "columnType" -> "\"ARRAY<INTERVAL>\""))
+    }
+  }
+
+  test("CreateTable/ReplaceTable: PARTITIONED BY needs a schema") {
+    Seq("CREATE", "REPLACE").foreach { action =>
+      checkError(
+        exception = analysisException(
+          s"$action TABLE table_name USING $v2Format PARTITIONED BY (id)"),
+        condition = "SPECIFY_PARTITION_IS_NOT_ALLOWED",
+        sqlState = "42601",
         parameters = Map.empty)
     }
   }
@@ -590,14 +603,20 @@ class DataSourceV2SQLSuiteV1Filter
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select interval 1 day"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`INTERVAL '1 days'`",
+            "columnType" -> "\"INTERVAL\""))
 
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select array(interval 1 day)"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`array(INTERVAL '1 days')`",
+            "columnType" -> "\"ARRAY<INTERVAL>\""))
       }
     }
   }

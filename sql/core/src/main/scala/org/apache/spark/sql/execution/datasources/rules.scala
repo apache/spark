@@ -169,7 +169,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val existingTable = catalog.getTableMetadata(tableIdentWithDB)
 
       if (existingTable.isViewLike) {
-        throw QueryCompilationErrors.saveDataIntoViewNotAllowedError()
+        throw QueryCompilationErrors.writeIntoViewNotAllowedError(tableIdentWithDB, c)
       }
 
       // Check if the specified data source match the data source of the existing table.
@@ -182,7 +182,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val existingV1Provider = fallBackV2ToV1(existingProvider)
       if (existingV1Provider != fallBackV2ToV1(specifiedProvider)) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
-          tableName, existingProvider, specifiedProvider)
+          tableIdentWithDB, existingTable.provider.get, tableDesc.provider.get)
       }
       tableDesc.storage.locationUri match {
         case Some(location) if location.getPath != existingTable.location.getPath =>
@@ -193,7 +193,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
 
       if (query.schema.length != existingTable.schema.length) {
         throw QueryCompilationErrors.mismatchedTableColumnNumberError(
-          tableName, existingTable, query)
+          tableIdentWithDB, existingTable, query)
       }
 
       val resolver = conf.resolver
@@ -213,9 +213,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val specifiedPartCols = CatalogUtils.normalizePartCols(
         tableName, tableCols, tableDesc.partitionColumnNames, resolver)
       if (specifiedPartCols != existingTable.partitionColumnNames) {
-        val existingPartCols = existingTable.partitionColumnNames.mkString(", ")
         throw QueryCompilationErrors.mismatchedTablePartitionColumnError(
-          tableName, specifiedPartCols, existingPartCols)
+          tableIdentWithDB, specifiedPartCols, existingTable.partitionColumnNames)
       }
 
       // Check if the specified bucketing match the existing table.
@@ -223,12 +222,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
         CatalogUtils.normalizeBucketSpec(tableName, tableCols, bucketSpec, resolver)
       }
       if (specifiedBucketSpec != existingTable.bucketSpec) {
-        val specifiedBucketString =
-          specifiedBucketSpec.map(_.toString).getOrElse("not bucketed")
-        val existingBucketString =
-          existingTable.bucketSpec.map(_.toString).getOrElse("not bucketed")
         throw QueryCompilationErrors.mismatchedTableBucketingError(
-          tableName, specifiedBucketString, existingBucketString)
+          tableIdentWithDB, specifiedBucketSpec, existingTable.bucketSpec)
       }
 
       // Check if the specified clustering columns match the existing table.

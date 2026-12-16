@@ -570,6 +570,24 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("the PARTITION clause of an INSERT must specify every partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t (x INT, a INT, b INT) USING parquet PARTITIONED BY (a, b)")
+      Seq(
+        "INSERT INTO t PARTITION (a = 1) SELECT 1, 2" -> "`b`",
+        "INSERT OVERWRITE t PARTITION (b) SELECT 1, 2, 3" -> "`a`").foreach {
+        case (insert, missingPartitionColumns) =>
+          checkError(
+            exception = intercept[AnalysisException](sql(insert)),
+            condition = "INSERT_PARTITION_SPEC_INCOMPLETE",
+            sqlState = "42601",
+            parameters = Map(
+              "tableName" -> "`spark_catalog`.`default`.`t`",
+              "missingPartitionColumns" -> missingPartitionColumns))
+      }
+    }
+  }
+
   test("new partitions should be added to catalog after writing to catalog table") {
     val table = "partitioned_catalog_table"
     val tempTable = "partitioned_catalog_temp_table"
