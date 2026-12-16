@@ -46,7 +46,12 @@ private[parser] object ParseSqlCursors {
   private val cursorSyntaxTag = TreeNodeTag[CursorSyntax]("parseSqlCursorSyntax")
 
   class BatchParser extends SparkSqlParser {
-    import SqlBaseParser._
+    import SqlBaseParser.{
+      FunctionCallContext, FunctionNameContext, IdentifierLiteralContext,
+      IdentifierReferenceContext, IntervalContext, ParameterIntegerValueContext,
+      PrimitiveDataTypeContext, RULE_parameterMarker, SampleByBucketContext,
+      SampleByPercentileContext
+    }
 
     // The declaration and its enclosing blocks share this parsed node within one fromSql call.
     def cursorSyntax(d: DeclareCursor): CursorSyntax = d.getTagValue(cursorSyntaxTag).getOrElse {
