@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
+import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, BoundReference, CodegenObjectFactoryMode, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
@@ -50,6 +51,100 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
   }
 
   private def utf8(s: String): UTF8String = UTF8String.fromString(s)
+
+  test("SPARK-62436: parse nested CHAR annotations with special struct field names") {
+    val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+    // In catalogString the single key field "a:int,b" looks like two valid SQL fields.
+    val mapKey = StructType(Seq(StructField("a:int,b", CharType(5), nullable = false)))
+    val legacyKey = attr("k", mapKey)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(legacyKey.dataType, legacyKey.metadata) ===
+      mapKey)
+    val value = StructType(Seq(
+      StructField("`literal`", VarcharType(7), nullable = false).withComment("keep"),
+      StructField("a.b", DecimalType(9, 2)),
+      StructField("i`d", StringType)))
+    val declared = MapType(mapKey, ArrayType(value, containsNull = false),
+      valueContainsNull = false)
+    val field = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+      StructType(Seq(StructField("m", declared)))).head
+
+    // Keep the unquoted catalogString format (as Hive expects) and quote only when parsing.
+    assert(CharVarcharUtils.getRawTypeString(field.metadata) === Some(declared.catalogString))
+    val quoted = new MetadataBuilder()
+      .putString(key, "map<struct<`a:int,b`:char(5)>,array<struct<```literal```:varchar(7)," +
+        "`a.b`:decimal(9,2),`i``d`:string>>>")
+      .build()
+    Seq(field.metadata, quoted).foreach { md =>
+      assert(CharVarcharUtils.restoreCharVarcharTypes(field.dataType, md) === declared)
+      val schema = CharVarcharUtils.getRawSchema(StructType(Seq(field.copy(metadata = md))))
+      assert(DataType.equalsIgnoreNullability(schema.head.dataType, declared))
+      val attr = AttributeReference("m", field.dataType, metadata = md)()
+      val scan = CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Check, Seq(attr)).get
+      assert(DataType.equalsIgnoreNullability(scan.columns.head.rawType, declared))
+    }
+
+    // A changed physical nullability must not be hidden by either annotation format.
+    val nullable = field.dataType.asInstanceOf[MapType].copy(valueContainsNull = true)
+    Seq(field.metadata, quoted).foreach { md =>
+      assert(CharVarcharUtils.restoreCharVarcharTypes(nullable, md) ===
+        declared.copy(valueContainsNull = true))
+    }
+
+    // Collated CHAR/VARCHAR annotations restore only onto a STRING with the same collation.
+    val lcaseChar = CharType(5, "UTF8_LCASE")
+    val lcaseVarchar = VarcharType(3, "UTF8_LCASE")
+    val lcaseCharMd = new MetadataBuilder().putString(key, lcaseChar.catalogString).build()
+    val lcaseVarcharMd = new MetadataBuilder().putString(key, lcaseVarchar.catalogString).build()
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType("UTF8_LCASE"), lcaseCharMd) ===
+      lcaseChar)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType("UTF8_LCASE"), lcaseVarcharMd) ===
+      lcaseVarchar)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType, lcaseCharMd) === StringType)
+    assert(CharVarcharUtils.restoreCharVarcharTypes(StringType("UNICODE"), lcaseVarcharMd) ===
+      StringType("UNICODE"))
+
+    // Reserved SQL keyword struct field names must parse when ANSI reserved keywords are enforced.
+    val kwStruct = StructType(Seq(
+      StructField("select", CharType(5), nullable = false),
+      StructField("from", VarcharType(3))))
+    val kwField = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+      StructType(Seq(StructField("s", kwStruct)))).head
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
+      assert(DataType.equalsIgnoreNullability(
+        CharVarcharUtils.getRawType(kwField.dataType, kwField.metadata).get, kwStruct))
+      assert(CharVarcharUtils.restoreCharVarcharTypes(kwField.dataType, kwField.metadata) ===
+        kwStruct)
+    }
+
+    // getRawType(dataType, metadata) keeps UserDefinedType and TimestampType from the physical
+    // schema (matching parseDataType nullability), while rejecting mismatched UDT metadata.
+    val udtStruct = StructType(Seq(
+      StructField("u", new ExamplePointUDT(), nullable = false),
+      StructField("ts", TimestampType, nullable = false),
+      StructField("c", CharType(5), nullable = false).withComment("keep"),
+      StructField("a", ArrayType(VarcharType(3), containsNull = false)),
+      StructField("m", MapType(CharType(2), TimestampType, valueContainsNull = false))))
+    val udtField = CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(
+      StructType(Seq(StructField("s", udtStruct)))).head
+    withSQLConf(SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+      assert(DataType.equalsIgnoreNullability(
+        CharVarcharUtils.getRawType(udtField.dataType, udtField.metadata).get, udtStruct))
+      assert(DataType.equalsIgnoreNullability(
+        CharVarcharUtils.getRawSchema(StructType(Seq(udtField))).head.dataType, udtStruct))
+      assert(CharVarcharUtils.restoreCharVarcharTypes(udtField.dataType, udtField.metadata) ===
+        udtStruct)
+    }
+    val mismatchedUdt = AttributeReference(
+      "u",
+      new ExamplePointUDT(),
+      nullable = true,
+      attr("u", CharType(3)).metadata)()
+    intercept[SparkException] {
+      CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(mismatchedUdt))
+    }
+  }
 
   test("mode resolves from the configs the way ApplyCharTypePadding applies them") {
     import CharVarcharReadMode.{Check, Padding}
@@ -414,6 +509,55 @@ class CharVarcharReadNormalizationSuite extends SparkFunSuite with SQLHelper {
       intercept[SparkException] {
         CharVarcharReadNormalization.fromOutput(CharVarcharReadMode.Padding, Seq(column))
       }
+    }
+  }
+
+  test("SPARK-61579: a rebuilt struct keeps the nested NOT NULL that its input declares") {
+    // The raw type comes from the catalog string, so it is always all-nullable.
+    val rawType = StructType.fromDDL("c CHAR(2), z STRING, n STRUCT<c: CHAR(2), z: STRING>")
+    val inputType = StructType.fromDDL(
+      "c STRING, z STRING NOT NULL, n STRUCT<c: STRING, z: STRING NOT NULL> NOT NULL")
+    val input = BoundReference(0, inputType, nullable = true)
+    // stringLengthCheck reads these session configs when it builds its expression.
+    val exprs = withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> "false") {
+      Seq(
+        CharVarcharReadMode.Padding -> CharVarcharUtils.addPaddingForScan(
+          input, rawType, CharVarcharReadMode.Padding, firstClassTypes = false),
+        CharVarcharReadMode.Check -> CharVarcharUtils.addPaddingForScan(
+          input, rawType, CharVarcharReadMode.Check, firstClassTypes = false),
+        CharVarcharReadMode.Check -> CharVarcharUtils.stringLengthCheck(input, rawType))
+    }
+    Seq(CodegenObjectFactoryMode.CODEGEN_ONLY, CodegenObjectFactoryMode.NO_CODEGEN).foreach {
+      factoryMode =>
+        withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode.toString) {
+          exprs.foreach { case (mode, expr) =>
+            assert(expr.nullable)
+            assert(expr.dataType === inputType, expr)
+            val projection = UnsafeProjection.create(Seq(expr))
+            assert(projection(InternalRow(null)).isNullAt(0))
+            val row = projection(InternalRow(
+              InternalRow(utf8("a"), utf8("z"), InternalRow(utf8("b"), utf8("y")))))
+            val struct = row.getStruct(0, 3)
+            assert(struct.getUTF8String(0) === utf8("a "))
+            assert(struct.getUTF8String(1) === utf8("z"))
+            assert(struct.getStruct(2, 2).getUTF8String(0) === utf8("b "))
+            assert(struct.getStruct(2, 2).getUTF8String(1) === utf8("y"))
+            val overLength = InternalRow(
+              InternalRow(utf8("a"), utf8("z"), InternalRow(utf8("abc"), utf8("y"))))
+            if (mode == CharVarcharReadMode.Check) {
+              checkError(
+                exception = intercept[SparkRuntimeException](projection(overLength)),
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "2"))
+            } else {
+              assert(projection(overLength).getStruct(0, 3).getStruct(2, 2).getUTF8String(0) ===
+                utf8("abc"))
+            }
+          }
+        }
     }
   }
 

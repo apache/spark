@@ -21,10 +21,10 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{EqualTo, Literal, UnspecifiedFrame}
+import org.apache.spark.sql.catalyst.expressions.{EqualNullSafe, EqualTo, Literal, UnspecifiedFrame}
 import org.apache.spark.sql.catalyst.expressions.Literal.FalseLiteral
 import org.apache.spark.sql.catalyst.plans._
-import org.apache.spark.sql.catalyst.plans.logical.{Expand, Filter, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Expand, Filter, Join, LocalRelation, LogicalPlan, Project, Union}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -140,11 +140,11 @@ class PropagateEmptyRelationSuite extends PlanTest {
       (true, false, Inner, Some(LocalRelation($"a".int, $"b".int))),
       (true, false, Cross, Some(LocalRelation($"a".int, $"b".int))),
       (true, false, LeftOuter,
-        Some(Project(Seq($"a", Literal(null).cast(IntegerType).as("b")), testRelation1)
+        Some(Project(Seq($"a", Literal(null, IntegerType).as("b")), testRelation1)
           .analyze)),
       (true, false, RightOuter, Some(LocalRelation($"a".int, $"b".int))),
       (true, false, FullOuter,
-        Some(Project(Seq($"a", Literal(null).cast(IntegerType).as("b")), testRelation1)
+        Some(Project(Seq($"a", Literal(null, IntegerType).as("b")), testRelation1)
           .analyze)),
       (true, false, LeftAnti, Some(testRelation1)),
       (true, false, LeftSemi, Some(LocalRelation($"a".int))),
@@ -153,10 +153,10 @@ class PropagateEmptyRelationSuite extends PlanTest {
       (false, true, Cross, Some(LocalRelation($"a".int, $"b".int))),
       (false, true, LeftOuter, Some(LocalRelation($"a".int, $"b".int))),
       (false, true, RightOuter,
-        Some(Project(Seq(Literal(null).cast(IntegerType).as("a"), $"b"), testRelation2)
+        Some(Project(Seq(Literal(null, IntegerType).as("a"), $"b"), testRelation2)
           .analyze)),
       (false, true, FullOuter,
-        Some(Project(Seq(Literal(null).cast(IntegerType).as("a"), $"b"), testRelation2)
+        Some(Project(Seq(Literal(null, IntegerType).as("a"), $"b"), testRelation2)
           .analyze)),
       (false, true, LeftAnti, Some(LocalRelation($"a".int))),
       (false, true, LeftSemi, Some(LocalRelation($"a".int))),
@@ -186,12 +186,16 @@ class PropagateEmptyRelationSuite extends PlanTest {
       (Inner, Some(LocalRelation($"a".int, $"b".int))),
       (Cross, Some(LocalRelation($"a".int, $"b".int))),
       (LeftOuter,
-        Some(Project(Seq($"a", Literal(null).cast(IntegerType).as("b")), testRelation1)
+        Some(Project(Seq($"a", Literal(null, IntegerType).as("b")), testRelation1)
           .analyze)),
       (RightOuter,
-        Some(Project(Seq(Literal(null).cast(IntegerType).as("a"), $"b"), testRelation2)
+        Some(Project(Seq(Literal(null, IntegerType).as("a"), $"b"), testRelation2)
           .analyze)),
-      (FullOuter, None),
+      (FullOuter,
+        Some(Union(
+          Project(Seq($"a", Literal(null, IntegerType).as("b")), testRelation1),
+          Project(Seq(Literal(null, IntegerType).as("a"), $"b"), testRelation2))
+          .analyze)),
       (LeftAnti, Some(testRelation1)),
       (LeftSemi, Some(LocalRelation($"a".int)))
     )
@@ -202,6 +206,80 @@ class PropagateEmptyRelationSuite extends PlanTest {
       val correctAnswer =
         answer.getOrElse(OptimizeWithoutPropagateEmptyRelation.execute(query.analyze))
       comparePlans(optimized, correctAnswer)
+    }
+  }
+
+  test("SPARK-53618: null padding of an outer join keeps the qualifier and metadata") {
+    val plain = LocalRelation.fromExternalRows(
+      Seq($"a".int.notNull.withQualifier(Seq("t1"))), data = Seq(Row(1)))
+    val withMetadata = LocalRelation.fromExternalRows(
+      Seq($"c".int.notNull.withMetadata(metadata).withQualifier(Seq("t2"))), data = Seq(Row(1)))
+
+    for {
+      (left, right) <- Seq((plain, withMetadata), (withMetadata, plain))
+      joinType <- Seq(LeftOuter, RightOuter, FullOuter)
+      // An empty side and a false condition take different branches of the rule.
+      (emptyLeft, emptyRight, condition) <- Seq(
+        (false, false, Some(FalseLiteral)),
+        (true, false, None),
+        (false, true, None))
+    } {
+      val query = (if (emptyLeft) left.where(false) else left)
+        .join(if (emptyRight) right.where(false) else right, joinType, condition)
+        .analyze
+      val optimized = Optimize.execute(query)
+
+      assert(optimized.collectFirst { case j: Join => j }.isEmpty)
+      // Attribute equality covers name, data type, nullability, metadata, exprId and qualifier.
+      // For a full outer join with an empty side, the side that is kept is not padded and so
+      // keeps its own nullability, while the padded side is nullable.
+      val clue = s"$joinType, emptyLeft=$emptyLeft, emptyRight=$emptyRight, ${left.output}"
+      val expected = if (joinType == FullOuter && condition.isEmpty) {
+        val keptFromLeft = emptyRight
+        query.output.zip(left.output ++ right.output).zipWithIndex.map { case ((q, orig), i) =>
+          if ((i < left.output.size) == keptFromLeft) q.withNullability(orig.nullable) else q
+        }
+      } else {
+        query.output
+      }
+      assert(optimized.output === expected, clue)
+    }
+  }
+
+  test("SPARK-53618: full outer join with a false condition and a side repeating an " +
+    "attribute is not rewritten") {
+    Seq(
+      testRelation1.select($"a", $"a").join(testRelation2, FullOuter, Some(FalseLiteral)),
+      testRelation1.join(testRelation2.select($"b", $"b"), FullOuter, Some(FalseLiteral))
+    ).foreach { query =>
+      val optimized = Optimize.execute(query.analyze)
+      assert(optimized.collectFirst { case j: Join => j }.isDefined)
+      assert(optimized.collectFirst { case u: Union => u }.isEmpty)
+    }
+  }
+
+  test("SPARK-53618: null padding of an outer join adds one constraint per padded column") {
+    val left = LocalRelation.fromExternalRows(
+      Seq($"a".int, $"b".int, $"c".int), data = Seq(Row(1, 2, 3)))
+    val right = LocalRelation.fromExternalRows(
+      Seq($"d".int, $"e".int, $"f".int), data = Seq(Row(1, 2, 3)))
+
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+      Seq(
+        left.join(right, LeftOuter, Some(FalseLiteral)) -> 1,
+        left.join(right, RightOuter, Some(FalseLiteral)) -> 1,
+        left.join(right, FullOuter, Some(FalseLiteral)) -> 2,
+        left.where(false).join(right, RightOuter, None) -> 1,
+        left.join(right.where(false), LeftOuter, None) -> 1,
+        left.where(false).join(right, FullOuter, None) -> 1,
+        left.join(right.where(false), FullOuter, None) -> 1
+      ).foreach { case (query, numProjects) =>
+        val projects = Optimize.execute(query.analyze).collect { case p: Project => p }
+        assert(projects.size === numProjects)
+        projects.foreach { p =>
+          assert(p.constraints.count(_.isInstanceOf[EqualNullSafe]) === 3, p)
+        }
+      }
     }
   }
 

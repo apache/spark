@@ -1122,6 +1122,16 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("option" -> toDSOption("decompression"), "path" -> path))
   }
 
+  def archiveWithDataSourceV2UnsupportedError(
+      format: String, path: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
+      messageParameters = Map(
+        "path" -> path,
+        "format" -> format,
+        "config" -> toSQLConf(SQLConf.USE_V1_SOURCE_LIST.key)))
+  }
+
   def decompressionCodecWithLegacyLineReaderError(): SparkUnsupportedOperationException = {
     new SparkUnsupportedOperationException(
       errorClass = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_WITH_LEGACY_LINE_READER",
@@ -3729,6 +3739,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "walkedTypePath" -> walkedTypePath
       )
     )
+  }
+
+  def invalidNotNullPartitionValueError(columnName: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_NOT_NULL_PARTITION_VALUE",
+      messageParameters = Map("columnName" -> toSQLId(columnName)))
   }
 
   def invalidDatetimeUnitError(
