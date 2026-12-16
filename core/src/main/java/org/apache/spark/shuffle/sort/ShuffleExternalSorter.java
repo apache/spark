@@ -283,8 +283,7 @@ final class ShuffleExternalSorter extends MemoryConsumer implements ShuffleCheck
       //
       // Note that we intentionally ignore the value of `writeMetricsToUse.writeTime()` for the
       // shuffle write metrics: consistent with ExternalSorter, we do not count this IO towards
-      // shuffle write time. It is reported as `diskSpillWriteTime` instead (SPARK-62700, which
-      // tracks SPARK-3577), separately from writes to the final shuffle output.
+      // shuffle write time, and report it as `diskSpillWriteTime` instead.
 
       // This is guaranteed to be a ShuffleWriteMetrics based on the if check in the beginning
       // of this method.

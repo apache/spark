@@ -114,7 +114,7 @@ class TaskMetrics private[spark] () extends Serializable {
    * is not a measure of physical device service time.
    *
    * diskBytesSpilled also counts spill bytes reported by Python workers, which this time does
-   * not cover, so it can be less than the bytes in diskBytesSpilled.
+   * not cover.
    */
   def diskSpillWriteTime: Long = _diskSpillWriteTime.sum
 
