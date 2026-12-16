@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, FunctionIdentif
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedPlanId, UnresolvedRegex}
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, InvalidUDFClassException}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateMap, CreateStruct, Expression, GroupingID, NamedExpression, SortOrder, SpecifiedWindowFrame, WindowFrame, WindowFunction, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateMap, CreateStruct, Expression, GroupingID, Literal, NamedExpression, SortOrder, SpecifiedWindowFrame, UnaryMinus, WindowFrame, WindowFunction, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AnyValue
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InputParameter, Join, LogicalPlan, SerdeInfo, Window}
@@ -359,6 +359,134 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
+  def gapFillColumnsNotInInputError(clause: String, column: Attribute): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_COLUMNS_NOT_IN_INPUT",
+      messageParameters = Map(
+        "columnName" -> toSQLId(column.qualifier :+ column.name),
+        "clause" -> clause))
+  }
+
+  def gapFillRequiresTopLevelColumnError(column: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_REQUIRES_TOP_LEVEL_COLUMN",
+      messageParameters = Map("columnName" -> toSQLExpr(column)))
+  }
+
+  def gapFillTimeTypeMismatchError(columnName: String, columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_TIME_TYPE_MISMATCH",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
+  def gapFillInvalidPartitionColumnError(columnName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_PARTITION_COLUMN",
+      messageParameters = Map("columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillInvalidFillColumnError(columnName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_FILL_COLUMN",
+      messageParameters = Map("columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillDuplicateFillColumnError(columnName: String): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_DUPLICATE_FILL_COLUMN",
+      messageParameters = Map("columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillInvalidIntervalTypeError(clause: String, expr: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_INTERVAL_TYPE",
+      messageParameters = Map("clause" -> clause, "inputType" -> toSQLType(expr.dataType)))
+  }
+
+  def gapFillArgumentTypeMismatchError(
+      clause: String,
+      argType: DataType,
+      timeType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_ARGUMENT_TYPE_MISMATCH",
+      messageParameters = Map(
+        "clause" -> clause,
+        "argType" -> toSQLType(argType),
+        "timeType" -> toSQLType(timeType)))
+  }
+
+  def gapFillValueOutOfRangeError(
+      clause: String,
+      expr: Expression,
+      micros: Long,
+      maxMicros: Long): Throwable = {
+    val intervalType = DayTimeIntervalType()
+    new AnalysisException(
+      errorClass = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
+      messageParameters = Map(
+        "sqlExpr" -> toSQLExpr(expr),
+        "exprName" -> toSQLId(clause),
+        "valueRange" ->
+          s"(${toSQLValue(0L, intervalType)}, ${toSQLValue(maxMicros, intervalType)}]",
+        "currentValue" -> toSQLValue(micros, expr.dataType)))
+  }
+
+  def gapFillInvalidDateBinWidthError(micros: Long, dataType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_DATE_BIN_WIDTH",
+      messageParameters = Map("binWidth" -> toSQLValue(micros, dataType)))
+  }
+
+  def gapFillConstantTypeMismatchError(
+      valueType: DataType,
+      columnName: String,
+      columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_CONSTANT_TYPE_MISMATCH",
+      messageParameters = Map(
+        "valueType" -> toSQLType(valueType),
+        "columnType" -> toSQLType(columnType),
+        "columnName" -> toSQLId(Seq(columnName))))
+  }
+
+  def gapFillInvalidRangeError(rangeStart: Any, rangeEnd: Any, timeType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_INVALID_RANGE",
+      messageParameters = Map(
+        "rangeStart" -> toSQLValue(rangeStart, timeType),
+        "rangeEnd" -> toSQLValue(rangeEnd, timeType)))
+  }
+
+  def gapFillLinearTypeMismatchError(columnName: String, columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "GAP_FILL_LINEAR_TYPE_MISMATCH",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
+  def gapFillPartitionKeyTypeNotSupportedError(
+      columnName: String,
+      columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.GAP_FILL_PARTITION_KEY_TYPE",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
+  def gapFillTimestampNanosNotSupportedError(
+      columnName: String,
+      columnType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.GAP_FILL_TIMESTAMP_NANOS",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "columnType" -> toSQLType(columnType)))
+  }
+
   def interpolateFunctionNotSupportedError(funcName: String): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_FEATURE.INTERPOLATE_WINDOW_FUNCTION",
@@ -468,12 +596,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
-  def binByNonFoldableInputError(inputName: String, expr: Expression): Throwable = {
+  def nonFoldableClauseInputError(clause: String, expr: Expression): Throwable = {
     new AnalysisException(
       errorClass = "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
       messageParameters = Map(
         "sqlExpr" -> toSQLExpr(expr),
-        "inputName" -> toSQLId(inputName),
+        "inputName" -> toSQLId(clause),
         "inputType" -> toSQLType(expr.dataType),
         "inputExpr" -> toSQLExpr(expr)))
   }
@@ -729,12 +857,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       )
   }
 
-  def selectExprNotInGroupByError(expr: Expression, groupByAliases: Seq[Alias]): Throwable = {
+  def nonDeterministicGroupingSetExpressionError(expr: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1005",
-      messageParameters = Map(
-        "expr" -> expr.toString,
-        "groupByAliases" -> groupByAliases.toString()))
+      errorClass = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
+      messageParameters = Map("sqlExprs" -> toSQLExpr(expr)),
+      origin = expr.origin)
   }
 
   def groupingMustWithGroupingSetsOrCubeOrRollupError(): Throwable = {
@@ -749,10 +876,11 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
-  def aggregateExpressionRequiredForPivotError(sql: String): Throwable = {
+  def nonAggregatedColumnInPivotError(column: Attribute): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1006",
-      messageParameters = Map("sql" -> sql))
+      errorClass = "NON_AGGREGATED_COLUMN_IN_PIVOT",
+      messageParameters = Map("columnName" -> toSQLId(Seq(column.name))),
+      origin = column.origin)
   }
 
   def writeIntoTempViewNotAllowedError(quoted: String): Throwable = {
@@ -761,10 +889,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("name" -> quoted))
   }
 
-  def readNonStreamingTempViewError(quoted: String): Throwable = {
+  def readNonStreamingTempViewError(nameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1008",
-      messageParameters = Map("quoted" -> quoted))
+      errorClass = "CANNOT_READ_VIEW_AS_STREAM.BATCH_TEMP_VIEW",
+      messageParameters = Map("viewName" -> toSQLId(nameParts)))
   }
 
   def viewDepthExceedsMaxResolutionDepthError(
@@ -809,8 +937,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def writeIntoV1TableNotAllowedError(identifier: TableIdentifier, t: TreeNode[_]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1012",
-      messageParameters = Map("identifier" -> identifier.toString),
+      errorClass = "UNSUPPORTED_FEATURE.DATAFRAME_WRITER_V2_TO_V1_TABLE",
+      messageParameters = Map("tableName" -> toSQLId(identifier.nameParts)),
       origin = t.origin)
   }
 
@@ -872,10 +1000,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = t.origin)
   }
 
-  def permanentViewNotSupportedByStreamingReadingAPIError(quoted: String): Throwable = {
+  def permanentViewNotSupportedByStreamingReadingAPIError(nameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1018",
-      messageParameters = Map("quoted" -> quoted))
+      errorClass = "CANNOT_READ_VIEW_AS_STREAM.PERMANENT_VIEW",
+      messageParameters = Map("viewName" -> toSQLId(nameParts)))
   }
 
   def starNotAllowedWhenGroupByOrdinalPositionUsedError(): Throwable = {
@@ -1045,25 +1173,21 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("expression" -> expression))
   }
 
-  def windowFunctionInsideAggregateFunctionNotAllowedError(): Throwable = {
+  def windowFunctionInsideAggregateFunctionNotAllowedError(aggExpr: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1031",
-      messageParameters = Map.empty)
+      errorClass = "WINDOW_FUNCTION_IN_AGGREGATE_FUNCTION",
+      messageParameters = Map.empty,
+      origin = aggExpr.origin)
   }
 
   def expressionWithoutWindowExpressionError(expr: NamedExpression): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1032",
-      messageParameters = Map("expr" -> expr.toString))
+    SparkException.internalError(s"$expr does not contain a window expression.")
   }
 
   def expressionWithMultiWindowExpressionsError(
       expr: NamedExpression, distinctWindowSpec: Seq[WindowSpecDefinition]): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1033",
-      messageParameters = Map(
-        "expr" -> expr.toString,
-        "distinctWindowSpec" -> distinctWindowSpec.toString()))
+    SparkException.internalError(
+      s"$expr has multiple window specifications: ${distinctWindowSpec.mkString(", ")}.")
   }
 
   def windowFunctionNotAllowedError(clauseName: String): Throwable = {
@@ -1093,12 +1217,23 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def windowFrameNotMatchRequiredFrameError(
-      f: SpecifiedWindowFrame, required: WindowFrame): Throwable = {
+      wf: WindowFunction, f: SpecifiedWindowFrame): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1036",
+      errorClass = "INVALID_WINDOW_FRAME_FOR_FUNCTION.REQUIRED_FRAME_MISMATCH",
       messageParameters = Map(
-        "wf" -> f.toString,
-        "required" -> required.toString))
+        "funcName" -> toSQLId(wf.prettyName),
+        "requiredFrame" -> toSQLWindowFrame(wf.frame),
+        "windowFrame" -> toSQLWindowFrame(f)))
+  }
+
+  // A frame bound can be a negative literal, such as one from `Window.rowsBetween(-1, 1)`.
+  // `SpecifiedWindowFrame.sql` shows -1 as `-1 FOLLOWING`, so show it as `1 PRECEDING`, the way
+  // it is written in SQL.
+  private def toSQLWindowFrame(frame: WindowFrame): String = {
+    toSQLExpr(frame.transform {
+      case Literal(v: Int, IntegerType) if v < 0 && v != Int.MinValue => UnaryMinus(Literal(-v))
+      case Literal(v: Long, LongType) if v < 0 && v != Long.MinValue => UnaryMinus(Literal(-v))
+    })
   }
 
   def windowFunctionWithWindowFrameNotOrderedError(wf: WindowFunction): Throwable = {
@@ -1111,15 +1246,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def multiTimeWindowExpressionsNotSupportedError(t: TreeNode[_]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1039",
+      errorClass = "UNSUPPORTED_FEATURE.MULTIPLE_TIME_WINDOW_EXPRESSIONS",
       messageParameters = Map.empty,
       origin = t.origin)
   }
 
-  def sessionWindowGapDurationDataTypeError(dt: DataType): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1040",
-      messageParameters = Map("dt" -> dt.toString))
+  def sessionWindowGapDurationDataTypeError(gapDuration: Expression): Throwable = {
+    unexpectedInputDataTypeError("session_window", 2, CalendarIntervalType, gapDuration)
   }
 
   def duplicateAssignmentsError(nameList: String): Throwable = {
@@ -1254,31 +1387,30 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def alterV2TableSetLocationWithPartitionNotSupportedError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1045",
-      messageParameters = Map.empty)
+    notSupportedForV2TablesError("ALTER TABLE ... PARTITION ... SET LOCATION")
   }
 
-  def joinStrategyHintParameterNotSupportedError(unsupported: Expression): Throwable = {
+  def joinStrategyHintParameterNotSupportedError(
+      hintName: String, unsupported: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1046",
+      errorClass = "INVALID_HINT_PARAMETER.JOIN_STRATEGY_RELATION",
       messageParameters = Map(
-        "unsupported" -> toSQLExpr(unsupported),
-        "class" -> unsupported.getClass.toString))
+        "hintName" -> hintName,
+        "parameter" -> toSQLExpr(unsupported)))
   }
 
   def invalidHintParameterError(
       hintName: String, invalidParams: Seq[Expression]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1047",
+      errorClass = "INVALID_HINT_PARAMETER.PARTITIONING_EXPRESSION",
       messageParameters = Map(
         "hintName" -> hintName,
-        "invalidParams" -> invalidParams.map(toSQLExpr).mkString(", ")))
+        "parameters" -> invalidParams.map(toSQLExpr).mkString(", ")))
   }
 
   def invalidCoalesceHintParameterError(hintName: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1048",
+      errorClass = "INVALID_HINT_PARAMETER.COALESCE_PARTITION_NUMBER",
       messageParameters = Map("hintName" -> hintName))
   }
 
@@ -1291,10 +1423,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "advisoryPartitionSize" -> advisoryPartitionSize))
   }
 
-  def starExpandDataTypeNotSupportedError(attributes: Seq[String]): Throwable = {
+  def starExpandDataTypeNotSupportedError(
+      attribute: Seq[String], dataType: DataType): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1050",
-      messageParameters = Map("attributes" -> attributes.toString()))
+      errorClass = "STAR_EXPAND_NON_STRUCT_TYPE",
+      messageParameters = Map(
+        "attribute" -> toSQLId(attribute),
+        "dataType" -> toSQLType(dataType)))
   }
 
   def cannotResolveStarExpandGivenInputColumnsError(
@@ -1445,12 +1580,10 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("serdeInfo" -> serdeInfo.storedAs.get))
   }
 
-  def commandNotSupportNestedColumnError(command: String, quoted: String): Throwable = {
+  def describeNestedColumnNotSupportedError(columnNameParts: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1060",
-      messageParameters = Map(
-        "command" -> command,
-        "column" -> quoted))
+      errorClass = "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+      messageParameters = Map("columnName" -> toSQLId(columnNameParts)))
   }
 
   def renameTempViewToExistingViewError(newName: String): Throwable = {
@@ -1498,11 +1631,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def dropNonExistentColumnsNotSupportedError(
-      nonExistentColumnNames: Seq[String]): Throwable = {
+      tableName: TableIdentifier, nonExistentColumnNames: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1071",
+      errorClass = "UNSUPPORTED_FEATURE.DROP_COLUMNS_FROM_DATA_SCHEMA",
       messageParameters = Map(
-        "nonExistentColumnNames" -> nonExistentColumnNames.mkString("[", ",", "]")))
+        "tableName" -> toSQLId(tableName.nameParts),
+        "columnNames" -> nonExistentColumnNames.map(name => toSQLId(Seq(name))).mkString(", ")))
   }
 
   def cannotRetrieveTableOrViewNotInSameDatabaseError(
@@ -1699,9 +1833,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def dataTypeUnsupportedByClassError(x: DataType, className: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1098",
-      messageParameters = Map("x" -> x.toString, "className" -> className))
+    SparkException.internalError(s"Unexpected data type $x for $className.")
   }
 
   def parseModeUnsupportedError(funcName: String, mode: ParseMode): Throwable = {
@@ -1734,14 +1866,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def arrayComponentTypeUnsupportedError(clz: Class[_]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1103",
-      messageParameters = Map("clz" -> clz.toString))
+      errorClass = "UNSUPPORTED_FEATURE.LITERAL_ARRAY_ELEMENT_TYPE",
+      messageParameters = Map("elementClass" -> clz.toString))
   }
 
-  def secondArgumentNotDoubleLiteralError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1104",
-      messageParameters = Map.empty)
+  def secondArgumentNotDoubleLiteralError(
+      functionName: String, relativeSD: Expression): Throwable = {
+    invalidParameter("DOUBLE", functionName, "relativeSD", relativeSD)
   }
 
   def dataTypeUnsupportedByExtractValueError(
@@ -4385,6 +4516,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
+  def nonBooleanMergeCondition(cond: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
+      messageParameters = Map(
+        "sqlExpr" -> toSQLExpr(cond),
+        "filter" -> toSQLExpr(cond),
+        "type" -> toSQLType(cond.dataType)),
+      origin = cond.origin)
+  }
+
   def nonDeterministicMergeCondition(condName: String, cond: Expression): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_MERGE_CONDITION.NON_DETERMINISTIC",
@@ -5376,6 +5517,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty,
       origin = inlineTable.origin
     )
+  }
+
+  def subqueryInCallError(procedureName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL",
+      messageParameters = Map("procedureName" -> toSQLId(procedureName)),
+      origin = origin)
   }
 
   def ordinalOutOfBoundsError(

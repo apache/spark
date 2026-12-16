@@ -2008,7 +2008,7 @@ class DataSourceV2DataFrameSuite
     }
   }
 
-  test("refresh recreates a captured nested schema without nested pruning or filter pushdown") {
+  test("refresh recreates a captured nested schema with nested pruning but no filter pushdown") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
       sql(s"CREATE TABLE $t (id INT, person STRUCT<name: STRING, city: STRING>) USING foo")
@@ -2049,12 +2049,13 @@ class DataSourceV2DataFrameSuite
       assert(personFieldsRead(fresh) == Seq("name"))
       assert(filtersReachingSource(fresh).nonEmpty)
 
-      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))`, which
-      // the extraction, schema-pruning and pushdown rules cannot see through, so the captured plan
-      // reads the whole current struct and its predicate never reaches the source. Results stay
-      // correct, only wider than necessary. Tighten both assertions to match `fresh` once the
-      // projection uses an optimizer-friendly null-preserving form.
-      assert(personFieldsRead(captured) == Seq("age", "name", "city"))
+      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))` over
+      // `KnownNotNull(person)` field accesses. The field extraction folds through it to the plain
+      // `person.name`, so the captured plan prunes like `fresh`, but its predicate stays
+      // `if (isnull(person)) false else ...`, which pushdown cannot translate. Results stay
+      // correct. Tighten the second assertion to match `fresh` once the projection uses a
+      // null-preserving form that pushdown can see through.
+      assert(personFieldsRead(captured) == Seq("name"))
       assert(filtersReachingSource(captured).isEmpty)
     }
   }
