@@ -696,6 +696,11 @@ class XmlFunctionsSuite extends SharedSparkSession {
         parse("<ROW><_corrupt_record>zz</_corrupt_record></ROW>",
           "_corrupt_record STRING, kwh STRING, kwh STRING"),
         Row(null, null, null))
+      // Without a field of that name, the element goes to the wildcard column when there is one.
+      checkAnswer(
+        parse("<ROW><_corrupt_record>zz</_corrupt_record><kwh>10</kwh></ROW>",
+          "_corrupt_record STRING, kwh INT, xs_any STRING"),
+        Row(null, 10, "zz"))
     }
   }
 

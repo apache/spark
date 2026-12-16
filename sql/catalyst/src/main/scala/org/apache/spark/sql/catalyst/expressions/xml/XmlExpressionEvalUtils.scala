@@ -169,10 +169,7 @@ case class XmlToStructsEvaluator(
         val s = nullableSchema.asInstanceOf[StructType]
         val corruptName = parsedOptions.columnNameOfCorruptRecord
         ExprUtils.verifyColumnNameOfCorruptRecord(s, corruptName)
-        val raw =
-          if (s.getFieldIndex(corruptName).isEmpty) s
-          else StructType(s.filterNot(_.name == corruptName))
-        (s, raw, parsedOptions)
+        (s, StructType(s.filterNot(_.name == corruptName)), parsedOptions)
     }
 
     val rawParser = new StaxXmlParser(rawSchema, rawOptions)
