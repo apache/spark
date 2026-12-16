@@ -17,11 +17,14 @@
 
 package org.apache.spark.sql.streaming
 
+import java.sql.Timestamp
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset, SaveMode}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.Append
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorsUtils, StreamingDeduplicateWithinWatermarkExec}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions.{expr, lit, struct, timestamp_seconds, when, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
@@ -30,6 +33,26 @@ import org.apache.spark.tags.SlowSQLTest
 
 object StreamingDeduplicationWithinWatermarkSuite {
   @volatile var failBeforeCommit = false
+}
+
+// A struct without a field named end, which transformWithState can set as the event time column.
+case class EventTimeStructWithoutEnd(start: Timestamp, other: Timestamp)
+case class EventTimeStructWithoutEndRow(id: String, w: EventTimeStructWithoutEnd)
+
+// Emits w = (eventTime, eventTime + 10 seconds), or with a NULL second field if otherIsNull.
+class EventTimeStructWithoutEndProcessor
+  extends StatefulProcessor[String, (Timestamp, String, Boolean), EventTimeStructWithoutEndRow] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {}
+
+  override def handleInputRows(
+      key: String,
+      inputRows: Iterator[(Timestamp, String, Boolean)],
+      timerValues: TimerValues): Iterator[EventTimeStructWithoutEndRow] = {
+    inputRows.map { case (eventTime, id, otherIsNull) =>
+      val other = if (otherIsNull) null else new Timestamp(eventTime.getTime + 10000)
+      EventTimeStructWithoutEndRow(id, EventTimeStructWithoutEnd(eventTime, other))
+    }
+  }
 }
 
 @SlowSQLTest
@@ -679,6 +702,41 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
         AddData(input, ("n", t + 100, true)),
         CheckNewAnswer("n"),
         AddData(input, ("n", t + 101, true)),
+        CheckNewAnswer("n"))
+    }
+  }
+
+  // transformWithState can set a struct without a TIMESTAMP field named end as the event time
+  // column. Then the second field is read, and a NULL one reads as time 0, as a NULL timestamp
+  // does: the key expires at once, as it did before a NULL end of a window was kept. The test sets
+  // the RocksDB state store, as transformWithState needs it.
+  test("SPARK-62479: dropDuplicatesWithinWatermark reads a NULL second field of a struct " +
+      "without an end as time 0") {
+    withSQLConf(
+        SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true",
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName) {
+      val input = MemoryStream[(Timestamp, String, Boolean)]
+      val result = input.toDF()
+        .select($"_1".as("eventTime"), $"_2".as("id"), $"_3".as("otherIsNull"))
+        .withWatermark("eventTime", "10 seconds")
+        .as[(Timestamp, String, Boolean)]
+        .groupByKey(_._2)
+        .transformWithState[EventTimeStructWithoutEndRow](
+          new EventTimeStructWithoutEndProcessor, "w", OutputMode.Append())
+        .dropDuplicatesWithinWatermark("id")
+        .select($"id".as[String])
+      def at(seconds: Long): Timestamp = new Timestamp(seconds * 1000)
+      val t = 1700000000L
+      testStream(result, Append)(
+        AddData(input, (at(t + 100), "a", false)),
+        CheckNewAnswer("a"),
+        // The watermark is t + 90. The key of a NULL second field expires in the micro-batch
+        // that stores it, so each later duplicate comes out.
+        AddData(input, (at(t + 100), "n", true)),
+        CheckNewAnswer("n"),
+        AddData(input, (at(t + 101), "n", true)),
+        CheckNewAnswer("n"),
+        AddData(input, (at(t + 102), "n", true)),
         CheckNewAnswer("n"))
     }
   }

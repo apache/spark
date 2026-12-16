@@ -1720,17 +1720,25 @@ case class StreamingDeduplicateWithinWatermarkExec(
       case _: Attribute => row => row.getLong(eventTimeColOrdinal) + delayMicros
       case value =>
         val projection = UnsafeProjection.create(value :: Nil, child.output)
+        // Only a struct with a TIMESTAMP field named end reads that field as the end of a window.
+        // transformWithState can set any struct as the event time column, and then the second
+        // field is read.
+        val readsWindowEnd = WatermarkSupport.windowEndField(
+          eventTimeCol.dataType.asInstanceOf[StructType]).readsWindowEnd
         row => {
           val eventTime = projection(row)
           if (!eventTime.isNullAt(0)) {
             eventTime.getLong(0) + delayMicros
-          } else if (row.isNullAt(eventTimeColOrdinal)) {
-            // A NULL window reads as time 0, as a NULL timestamp does.
-            delayMicros
-          } else {
-            // A NULL end of a window never expires, as no watermark passes it. Stream-stream
-            // join state keeps a row with a NULL end in the same way.
+          } else if (readsWindowEnd && !row.isNullAt(eventTimeColOrdinal)) {
+            // A NULL end of a window never expires, so duplicates of its key are dropped, as
+            // dropDuplicates does in a batch.
             Long.MaxValue
+          } else {
+            // Every other NULL keeps its earlier behavior, as a NULL timestamp does: the key
+            // reads as time 0 and expires at once. This covers a NULL window and a NULL field
+            // of a struct whose end is not read. Stream-stream join state format 4 differs: it
+            // keeps a NULL window (Long.MaxValue), and reads that NULL field as time 0.
+            delayMicros
           }
         }
     }
