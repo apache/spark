@@ -23,7 +23,7 @@ import java.util.{HashMap, Map => JMap, OptionalLong}
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics}
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, NullPropagation}
+import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, NullPropagation, PruneFilters}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Filter, Histogram, HistogramBin, Project, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
@@ -441,6 +441,8 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
         inferredFilters = Seq(InferredFilter(IsNotNull(output.last), Seq(original))))
       val folded = ConstantFolding(NullPropagation(scan)).asInstanceOf[DataSourceV2ScanRelation]
       assert(folded.inferredFilters == Seq(InferredFilter(Literal.TrueLiteral, Seq(original))))
+      val filter = Filter(folded.inferredFilters.head, folded)
+      assert(PruneFilters(PruneFilters(filter)) eq folded)
       assert(folded.canonicalized.asInstanceOf[DataSourceV2ScanRelation].inferredFilters.nonEmpty)
       assert(folded.stats.rowCount.nonEmpty)
     }

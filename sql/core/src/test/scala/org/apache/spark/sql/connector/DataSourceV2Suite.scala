@@ -1887,6 +1887,34 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
+  gridTest("literal inferred filters prune lateral scans")(Seq(false, true)) { adaptive =>
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.CBO_ENABLED.key -> "false") {
+      withTempView("inferred_lateral_source", "inferred_lateral_outer") {
+        spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+          .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+            CatalystFilterScanBuilder.NEGATE_I_TO_J)
+          .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+          .load().createOrReplaceTempView("inferred_lateral_source")
+        spark.range(20).selectExpr("CAST(-id AS INT) AS k")
+          .createOrReplaceTempView("inferred_lateral_outer")
+        Seq(
+          "SELECT * FROM inferred_lateral_outer o, LATERAL " +
+            "(SELECT * FROM inferred_lateral_source t WHERE t.i > 7 AND t.j = 3) s",
+          "SELECT * FROM inferred_lateral_outer o, LATERAL " +
+            "(SELECT * FROM inferred_lateral_source t WHERE t.i > 7 AND t.j = o.k) s " +
+            "WHERE o.k = 3").foreach { statement =>
+          val query = sql(statement)
+          checkAnswer(query, Nil)
+          val optimized = query.queryExecution.optimizedPlan
+          assert(!optimized.exists(_.isInstanceOf[DataSourceV2ScanRelation]), optimized)
+        }
+      }
+    }
+  }
+
   test("inferred filters use separate estimates only when the scan opts in") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
       Seq(false, true).foreach { keepResiduals =>
