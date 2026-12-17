@@ -2233,13 +2233,17 @@ class HiveDDLSuite
 
       Seq(4 -> "d").toDF("i", "j").write.saveAsTable("t1")
 
-      val e = intercept[AnalysisException] {
-        Seq(5 -> "e").toDF("i", "j")
-          .write.format("hive").mode("append").saveAsTable("t1")
-      }
-      assert(e.message.contains(
-        s"The format of the existing table $SESSION_CATALOG_NAME.default.t1 is "))
-      assert(e.message.contains("It doesn't match the specified format `HiveFileFormat`."))
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(5 -> "e").toDF("i", "j")
+            .write.format("hive").mode("append").saveAsTable("t1")
+        },
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
+        parameters = Map(
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`t1`",
+          "specifiedFormat" -> "'hive'",
+          "existingFormat" -> s"'${spark.sessionState.conf.defaultDataSourceName}'"))
     }
   }
 
@@ -2261,26 +2265,27 @@ class HiveDDLSuite
 
   test("read/write files with hive data source is not allowed") {
     withTempDir { dir =>
-      val e = intercept[AnalysisException] {
+      def checkHiveDataSourceFilesError(operation: String)(f: => Any): Unit = {
+        checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "UNSUPPORTED_FEATURE.HIVE_DATA_SOURCE_FILES",
+          sqlState = "0A000",
+          parameters = Map("operation" -> operation))
+      }
+
+      checkHiveDataSourceFilesError("read") {
         spark.read.format("hive").load(dir.getAbsolutePath)
       }
-      assert(e.message.contains("Hive data source can only be used with tables"))
-
-      val e2 = intercept[AnalysisException] {
+      checkHiveDataSourceFilesError("write") {
         Seq(1 -> "a").toDF("i", "j").write.format("hive").save(dir.getAbsolutePath)
       }
-      assert(e2.message.contains("Hive data source can only be used with tables"))
-
-      val e3 = intercept[AnalysisException] {
+      checkHiveDataSourceFilesError("read") {
         spark.readStream.format("hive").load(dir.getAbsolutePath)
       }
-      assert(e3.message.contains("Hive data source can only be used with tables"))
-
-      val e4 = intercept[AnalysisException] {
+      checkHiveDataSourceFilesError("write") {
         spark.readStream.schema(new StructType()).parquet(dir.getAbsolutePath)
           .writeStream.format("hive").start(dir.getAbsolutePath)
       }
-      assert(e4.message.contains("Hive data source can only be used with tables"))
     }
   }
 
@@ -3539,10 +3544,14 @@ class HiveDDLSuite
   }
 
   test("SPARK-47101: comma is allowed in column name") {
-    val tbl = "t1"
-    withTable(tbl) {
-      sql("CREATE TABLE t1 STORED AS parquet SELECT id as `a,b` FROM range(1)")
-      checkAnswer(sql("SELECT * FROM t1"), Row(0))
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val tbl = "t1"
+      withTable(tbl) {
+        sql("CREATE TABLE t1 STORED AS parquet SELECT id as `a,b` FROM range(1)")
+        checkAnswer(sql("SELECT * FROM t1"), Row(0))
+      }
     }
   }
 

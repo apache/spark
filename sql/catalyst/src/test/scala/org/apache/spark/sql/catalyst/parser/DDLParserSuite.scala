@@ -282,6 +282,20 @@ class DDLParserSuite extends AnalysisTest {
     }
   }
 
+  test("CLUSTERED BY reports overflow in the number of buckets") {
+    val buckets = "CLUSTERED BY (a) INTO 2147483648 BUCKETS"
+    checkError(
+      exception = parseException(s"CREATE TABLE t(a INT) USING parquet $buckets"),
+      condition = "INVALID_NUMERIC_LITERAL_RANGE",
+      sqlState = "22003",
+      parameters = Map(
+        "rawStrippedQualifier" -> "2147483648",
+        "minValue" -> Int.MinValue.toString,
+        "maxValue" -> Int.MaxValue.toString,
+        "typeName" -> "int"),
+      context = ExpectedContext(fragment = buckets, start = 36, stop = 75))
+  }
+
   test("create/replace table - with cluster by") {
     // Testing cluster by single part and multipart name.
     Seq(

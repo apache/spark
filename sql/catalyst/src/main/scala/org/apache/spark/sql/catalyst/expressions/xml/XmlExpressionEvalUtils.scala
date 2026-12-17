@@ -154,20 +154,25 @@ case class XmlToStructsEvaluator(
     }
 
     // For Variant output, wrap the value in a single-field struct and have the parser emit a
-    // root Variant via `rootVariantType`; the struct path uses the schema as-is. Routing both
-    // through StaxXmlParser.doParseColumn keeps the parse `mode` honored (PERMISSIVE -> null,
+    // root Variant via `rootVariantType`. For struct output, the raw parser gets the schema
+    // without the corrupt record column and FailureSafeParser gets the full schema, as
+    // FailureSafeParser expects: it sets that column itself. Routing both through
+    // StaxXmlParser.doParseColumn keeps the parse `mode` honored (PERMISSIVE -> null,
     // FAILFAST -> rethrow) and gives Variant output XSD validation as well.
-    val (schema, rawOptions) = nullableSchema match {
+    val (schema, rawSchema, rawOptions) = nullableSchema match {
       case _: VariantType =>
-        (StructType(Array(StructField("value", VariantType))),
-          new XmlOptions(options, timeZoneId.get, nameOfCorruptRecord, rootVariantType = true))
+        val s = StructType(Array(StructField("value", VariantType)))
+        val variantOptions =
+          new XmlOptions(options, timeZoneId.get, nameOfCorruptRecord, rootVariantType = true)
+        (s, s, variantOptions)
       case _ =>
         val s = nullableSchema.asInstanceOf[StructType]
-        ExprUtils.verifyColumnNameOfCorruptRecord(s, parsedOptions.columnNameOfCorruptRecord)
-        (s, parsedOptions)
+        val corruptName = parsedOptions.columnNameOfCorruptRecord
+        ExprUtils.verifyColumnNameOfCorruptRecord(s, corruptName)
+        (s, StructType(s.filterNot(_.name == corruptName)), parsedOptions)
     }
 
-    val rawParser = new StaxXmlParser(schema, rawOptions)
+    val rawParser = new StaxXmlParser(rawSchema, rawOptions)
     val xsdSchema = Option(parsedOptions.rowValidationXSDPath).map(ValidatorUtil.getSchema)
 
     new FailureSafeParser[String](
