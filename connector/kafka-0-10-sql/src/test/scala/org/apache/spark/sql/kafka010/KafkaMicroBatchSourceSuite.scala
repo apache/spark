@@ -429,10 +429,10 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
     val (batchSizes, values) = runAvailableNowQuery(
       topic,
       checkpointLocation = None,
-      Map("minOffsetsPerTrigger" -> "7", "maxOffsetsPerTrigger" -> "10"))
+      Map("minOffsetsPerTrigger" -> "8", "maxOffsetsPerTrigger" -> "10"))
 
-    // maxOffsetsPerTrigger is respected in every batch, and the trailing batch(es) with fewer
-    // than minOffsetsPerTrigger offsets are still processed.
+    // 9/8/8 records are rate limited to batches of 9, 9 and 7, so the last batch is below
+    // minOffsetsPerTrigger; maxOffsetsPerTrigger is still respected in every batch.
     assert(batchSizes.forall(_ <= 10), s"maxOffsetsPerTrigger is not respected: $batchSizes")
     assert(batchSizes.length >= 3, s"Expected at least 3 batches but got: $batchSizes")
     assert(batchSizes.sum === 25)
