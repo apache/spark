@@ -753,9 +753,10 @@ object SQLConf {
       "operand causes the expression to raise an error, matching Python's TypeError. Under " +
       "``loose`` a NULL operand silently propagates as NULL instead of raising, at the cost of " +
       "minor semantic divergence on NULL inputs. ``loose`` also changes how chained " +
-      "comparisons and ``and`` / ``or`` are lowered: a body that holds a chained or nested " +
-      "comparison together with a call or arithmetic falls back to interpreted Python, so " +
-      "``loose`` does not always transpile more UDFs than ``strict``.")
+      "comparisons and ``and`` / ``or`` are lowered: a chained comparison, or an ``and`` / " +
+      "``or`` in a body holding a chained or nested comparison, falls back to interpreted " +
+      "Python when the body also holds a call, arithmetic or a unary ``+`` / ``-`` (including " +
+      "a negative literal), so ``loose`` does not always transpile more UDFs than ``strict``.")
     .version("4.4.0")
     .stringConf
     .checkValue(
