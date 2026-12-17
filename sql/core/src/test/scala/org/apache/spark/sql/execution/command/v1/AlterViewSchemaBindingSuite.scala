@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.command.v1
 
 import java.sql.Date
 
+import org.apache.spark.SparkNumberFormatException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.SchemaEvolution
@@ -247,6 +248,28 @@ class AlterViewSchemaBindingSuite
         schemaModes.foreach { mode =>
           sql(s"ALTER VIEW $view WITH SCHEMA $mode")
           checkAnswer(sql(s"SELECT * FROM $view"), Row(null))
+        }
+      }
+    }
+  }
+
+  test("a view created with ANSI mode on keeps raising after ALTER VIEW ... WITH SCHEMA " +
+      "under ANSI mode off") {
+    val table = s"$catalog.$namespace.t_ansi_on"
+    val view = s"$catalog.$namespace.v_ansi_on"
+    withTable(table) {
+      withView(view) {
+        sql(s"CREATE TABLE $table (s STRING) $defaultUsing")
+        sql(s"INSERT INTO $table VALUES ('abc')")
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          sql(s"CREATE VIEW $view AS SELECT CAST(s AS INT) AS i FROM $table")
+        }
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          schemaModes.foreach { mode =>
+            sql(s"ALTER VIEW $view WITH SCHEMA $mode")
+            val e = intercept[SparkNumberFormatException](sql(s"SELECT * FROM $view").collect())
+            assert(e.getCondition == "CAST_INVALID_INPUT", mode)
+          }
         }
       }
     }
