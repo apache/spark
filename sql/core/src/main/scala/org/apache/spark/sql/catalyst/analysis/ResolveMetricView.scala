@@ -233,8 +233,11 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
               metadata.viewSQLConfigs,
               isTempView = false,
               createSparkVersion = metadata.createVersion)) {
-              // Resolve stored columns without the caller's outer-plan context.
-              session.sessionState.analyzer.executeAndCheck(expanded, new QueryPlanningTracker)
+              // Each reference needs this extra pass: definitions use the aliased source and
+              // measures bind in the reading aggregate, after source resolution has finished.
+              // Keep the running analyzer's catalog manager for transactional reads.
+              val analyzer = RunningAnalyzerRegistry.get().getOrElse(session.sessionState.analyzer)
+              analyzer.executeAndCheck(expanded, new QueryPlanningTracker)
             }
           case other =>
             throw SparkException.internalError("ran into unexpected node: " + other)

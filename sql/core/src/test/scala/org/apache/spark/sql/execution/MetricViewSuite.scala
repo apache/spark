@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution
 
 import java.util.Locale
 
+import org.apache.spark.SparkArithmeticException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.SchemaBinding
@@ -471,6 +472,74 @@ abstract class MetricViewSuite extends QueryTest {
             val expected = sql(ordinaryQuery)
             checkAnswer(expected, Row(if (useCurrent) 1577865600L else 1577836800L))
             checkAnswer(sql(metricQuery), expected)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: dimension expressions use the ordinary view time zone")(
+    Seq(false, true)) { useCurrent =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_LTZ",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-02 00:00:00') AS t(ts)")
+          createMetricView("mv_schema_metrics", MetricView(
+            "0.1", AssetSource("mv_schema_source"), None, Seq(
+              Column("h", DimensionExpression("hour(ts)"), 0),
+              Column("total", MeasureExpression("count(*)"), 1))))
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS " +
+            "SELECT hour(ts) AS h, count(*) AS total FROM mv_schema_source GROUP BY hour(ts)")
+          withSQLConf(
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
+            SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> useCurrent.toString) {
+            val expected = sql("SELECT h, total FROM mv_schema_ordinary")
+            checkAnswer(expected, Row(if (useCurrent) 16 else 0, 2L))
+            checkAnswer(
+              sql("SELECT h, MEASURE(total) FROM mv_schema_metrics GROUP BY h"), expected)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: measure expressions use the ordinary view ANSI mode")(
+    Seq(false, true)) { useCurrent =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(9223372036854775807L), (1L) AS t(v)")
+          createMetricView("mv_schema_metrics", MetricView(
+            "0.1", AssetSource("mv_schema_source"), None,
+            Seq(Column("total", MeasureExpression("sum(v)"), 0))))
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS " +
+            "SELECT sum(v) AS total FROM mv_schema_source")
+          withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "false",
+            SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> useCurrent.toString) {
+            Seq("SELECT total FROM mv_schema_ordinary",
+              "SELECT MEASURE(total) FROM mv_schema_metrics").foreach { query =>
+              if (useCurrent) {
+                checkAnswer(sql(query), Row(Long.MinValue))
+              } else {
+                val e = intercept[SparkArithmeticException] {
+                  sql(query).collect()
+                }
+                assert(e.getCondition == "ARITHMETIC_OVERFLOW")
+              }
+            }
           }
         }
       }
