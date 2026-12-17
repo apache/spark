@@ -573,14 +573,32 @@ class DataSourceV2SQLSuiteV1Filter
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id int, value interval) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`value`", "columnType" -> "\"INTERVAL\""))
 
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id array<interval>) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`id`", "columnType" -> "\"ARRAY<INTERVAL>\""))
+    }
+  }
+
+  test("CreateTable/ReplaceTable: PARTITIONED BY, CLUSTERED BY and CLUSTER BY need a schema") {
+    Seq(
+      "PARTITIONED BY (id)" -> "SPECIFY_PARTITION_IS_NOT_ALLOWED",
+      "CLUSTERED BY (id) INTO 4 BUCKETS" -> "SPECIFY_BUCKETING_IS_NOT_ALLOWED",
+      "CLUSTER BY (id)" -> "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED"
+    ).foreach { case (clause, condition) =>
+      Seq("CREATE", "REPLACE").foreach { action =>
+        checkError(
+          exception = analysisException(s"$action TABLE table_name USING $v2Format $clause"),
+          condition = condition,
+          sqlState = "42601",
+          parameters = Map.empty[String, String])
+      }
     }
   }
 
@@ -590,14 +608,20 @@ class DataSourceV2SQLSuiteV1Filter
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select interval 1 day"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`INTERVAL '1 days'`",
+            "columnType" -> "\"INTERVAL\""))
 
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select array(interval 1 day)"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`array(INTERVAL '1 days')`",
+            "columnType" -> "\"ARRAY<INTERVAL>\""))
       }
     }
   }
