@@ -386,7 +386,7 @@ class StringFunctionsSuite extends SharedSparkSession {
       sql("SELECT hex(substring(CAST(X'41E0' AS STRING), -2147483648)), " +
         "hex(substring(CAST(X'41F0' AS STRING), 1, 5))"),
       Row("41E0", "41F0"))
-    val df = Seq((Array[Byte](0x41, 0xE0.toByte), Array[Byte](0x58, 0x59, 0x5A))).toDF("a", "b")
+    val df = Seq(Array[Byte](0x41, 0xE0.toByte)).toDF("a")
     checkAnswer(
       df.selectExpr(
         "hex(substring(CAST(a AS STRING), -2147483648))",
