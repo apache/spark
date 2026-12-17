@@ -4968,17 +4968,24 @@ class DataSourceV2SQLSuiteV1Filter
         val counted = "(SELECT CASE WHEN countEvaluations(max(id)) > 0 " +
           s"THEN $ts2Literal END AS ts, 42 AS n FROM $t2)"
         val cutoff = s"cutoff AS MATERIALIZED $counted"
-        // The query fails for the MATERIALIZED CTE `cte`, before anything is evaluated.
-        def checkRejected(query: String, cte: String, cteName: String): Unit = {
+        // The query fails for the MATERIALIZED CTE `cte`, before anything is evaluated. The error
+        // has no query context for a recursive CTE.
+        def checkRejected(
+            query: String,
+            cte: String,
+            cteName: String,
+            hasContext: Boolean = true): Unit = {
           countAcc.setValue(0)
+          val context = if (hasContext) {
+            Array(ExpectedContext(cte, query.indexOf(cte), query.indexOf(cte) + cte.length - 1))
+          } else {
+            Array.empty[ExpectedContext]
+          }
           checkError(
             exception = analysisException(query),
             condition = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
             parameters = Map("cteName" -> cteName),
-            context = ExpectedContext(
-              fragment = cte,
-              start = query.indexOf(cte),
-              stop = query.indexOf(cte) + cte.length - 1))
+            queryContext = context)
           assert(countAcc.value == 0)
         }
         def checkEvaluations(query: String, rows: Seq[Row], evaluations: Int): Unit = {
@@ -5033,14 +5040,24 @@ class DataSourceV2SQLSuiteV1Filter
           s"WITH $cutoff SELECT * FROM t $asOfCutoff WHERE EXISTS " +
             "(SELECT 1 FROM IDENTIFIER(lower('CUTOFF')) WHERE ts IS NOT NULL)"
         ).foreach(checkRejected(_, cutoff, "`cutoff`"))
-        // A recursive CTE fails too. The error has no query context for it.
-        checkError(
-          exception = analysisException(
-            "WITH RECURSIVE r(n) AS MATERIALIZED (SELECT 1 UNION ALL SELECT n + 1 FROM r " +
-              "WHERE n < 3) SELECT * FROM t TIMESTAMP AS OF " +
-              s"(SELECT CASE WHEN max(n) = 3 THEN $ts2Literal END FROM r)"),
-          condition = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
-          parameters = Map("cteName" -> "`r`"))
+        // A recursive CTE, which calls the udf in its anchor, fails too.
+        val recursive = "r(n) AS MATERIALIZED (SELECT countEvaluations(max(id)) - 7 " +
+          s"FROM $t2 UNION ALL SELECT n + 1 FROM r WHERE n < 3)"
+        checkRejected(
+          s"WITH RECURSIVE $recursive SELECT * FROM t TIMESTAMP AS OF " +
+            s"(SELECT CASE WHEN max(n) = 3 THEN $ts2Literal END FROM r)",
+          recursive,
+          "`r`",
+          hasContext = false)
+        // The subqueries of a timestamp are all checked before one of them is evaluated: the
+        // first one, which reads a CTE without MATERIALIZED, is not evaluated when the second
+        // one fails.
+        val materialized = s"m AS MATERIALIZED (SELECT $ts2Literal AS ts)"
+        checkRejected(
+          s"WITH p AS $counted, $materialized SELECT * FROM t TIMESTAMP AS OF " +
+            "greatest((SELECT ts FROM p), (SELECT ts FROM m))",
+          materialized,
+          "`m`")
         // A MATERIALIZED CTE that is defined inside a CTE that the subquery reads, in a scalar
         // subquery or in a derived table of it, is evaluated with that CTE, so the query fails
         // too: when only the subquery reads that CTE, and when the rest of the query reads it
@@ -5061,9 +5078,10 @@ class DataSourceV2SQLSuiteV1Filter
         // A MATERIALIZED CTE of the subquery's own WITH clause is evaluated once, for the
         // subquery, as nothing else can read it: also when the subquery reads it twice, through
         // another CTE of that WITH clause, or by an IDENTIFIER clause with a non-literal name,
-        // when it reads a CTE of the enclosing query, when it has the name of a MATERIALIZED CTE
-        // of the enclosing query that the rest of the query reads, and when the time travel is in
-        // a subquery expression.
+        // when it reads a CTE of the enclosing query, also from the WITH clause of a subquery
+        // expression of the subquery, when it has the name of a MATERIALIZED CTE of the enclosing
+        // query that the rest of the query reads, and when the time travel is in a subquery
+        // expression.
         Seq(
           (s"SELECT * FROM t TIMESTAMP AS OF (WITH $cutoff SELECT ts FROM cutoff)", rowsAsOfTs2),
           (s"SELECT * FROM t TIMESTAMP AS OF (WITH $cutoff SELECT max(ts) FROM " +
@@ -5074,6 +5092,9 @@ class DataSourceV2SQLSuiteV1Filter
             "SELECT ts FROM IDENTIFIER(lower('CUTOFF')))", rowsAsOfTs2),
           (s"WITH base AS $counted SELECT * FROM t TIMESTAMP AS OF " +
             "(WITH cutoff AS MATERIALIZED (SELECT ts FROM base) SELECT ts FROM cutoff)",
+            rowsAsOfTs2),
+          (s"WITH base AS $counted SELECT * FROM t TIMESTAMP AS OF (SELECT " +
+            "(WITH cutoff AS MATERIALIZED (SELECT ts FROM base) SELECT ts FROM cutoff))",
             rowsAsOfTs2),
           ("WITH cutoff AS MATERIALIZED (SELECT 43 AS n) SELECT tt.id, cutoff.n FROM t " +
             s"TIMESTAMP AS OF (WITH $cutoff SELECT ts FROM cutoff) AS tt, cutoff",
@@ -5098,6 +5119,93 @@ class DataSourceV2SQLSuiteV1Filter
               s"SELECT tt.id, cutoff.ts FROM t $asOfCutoff AS tt, cutoff",
             rowsWithTs,
             evaluations = 2)
+        }
+      }
+    }
+  }
+
+  test("time travel with a subquery that reads a MATERIALIZED CTE in a statement that inlines " +
+      "its CTEs") {
+    sql("use testcat")
+    val ts2 = DateTimeUtils.stringToTimestampAnsi(
+      UTF8String.fromString("2021-01-29 00:00:00"),
+      DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
+    val t2 = s"testcat.t$ts2"
+    val target = "rowcat.target"
+    withSQLConf(
+        "spark.sql.catalog.rowcat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable(t2, target, "testcat.a", "testcat.b") {
+        sql(s"CREATE TABLE $t2 (id int) USING foo")
+        sql(s"INSERT INTO $t2 VALUES (7), (8)")
+        sql("CREATE TABLE testcat.a (id int) USING foo")
+        sql("CREATE TABLE testcat.b (id int) USING foo")
+        val ts2Literal = "TIMESTAMP '2021-01-29 00:00:00'"
+        val asOfCutoff = "TIMESTAMP AS OF (SELECT ts FROM cutoff)"
+        withUserDefinedFunction("countEvaluations" -> true) {
+          // Identity udf that tracks the number of times it is called, which is once for each
+          // evaluation of a CTE with the query `counted`.
+          val countAcc = sparkContext.longAccumulator("CallCount")
+          spark.udf.register("countEvaluations", (x: Int) => {
+            countAcc.add(1)
+            x
+          })
+          val counted = "(SELECT CASE WHEN countEvaluations(max(id)) > 0 " +
+            s"THEN $ts2Literal END AS ts FROM $t2)"
+          val cutoff = s"cutoff AS MATERIALIZED $counted"
+          val nestedCutoff =
+            s"cutoff AS (SELECT (WITH m AS MATERIALIZED $counted SELECT ts FROM m) AS ts)"
+          // Runs the statement on a target with the ids 7 and 9, of which it deletes 7, the one
+          // that the time travel has too, and returns the number of evaluations.
+          def evaluations(statement: String): Long = {
+            sql(s"DROP TABLE IF EXISTS $target")
+            sql(s"CREATE TABLE $target AS SELECT id FROM VALUES (7), (9) AS v(id)")
+            countAcc.setValue(0)
+            sql(statement)
+            val count = countAcc.value
+            checkAnswer(spark.table(target), Row(9))
+            count
+          }
+          // CTE substitution inlines the CTEs of a MERGE and of a DELETE statement into their
+          // references.
+          Seq[String => String](
+            source => s"MERGE INTO $target AS t USING ($source) AS s ON t.id = s.id " +
+              "WHEN MATCHED THEN DELETE",
+            source => s"DELETE FROM $target WHERE id IN ($source)"
+          ).foreach { statement =>
+            // It rejects a MATERIALIZED CTE of the statement, before anything is evaluated.
+            val rejected = s"WITH $cutoff ${statement(s"SELECT id FROM t $asOfCutoff")}"
+            countAcc.setValue(0)
+            checkError(
+              exception = analysisException(rejected),
+              condition = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_ALWAYS_INLINED",
+              parameters = Map("cteName" -> "`cutoff`"),
+              context = ExpectedContext(
+                fragment = cutoff,
+                start = rejected.indexOf(cutoff),
+                stop = rejected.indexOf(cutoff) + cutoff.length - 1))
+            assert(countAcc.value == 0)
+            // A MATERIALIZED CTE of the subquery's own WITH clause is evaluated once.
+            assert(evaluations(statement(
+              s"SELECT id FROM t TIMESTAMP AS OF (WITH $cutoff SELECT ts FROM cutoff)")) == 1)
+            // CTE substitution accepts a MATERIALIZED CTE in the WITH clause of a subquery
+            // expression, here of a CTE that it inlines into the timestamp subquery. It is
+            // evaluated once when only the timestamp subquery reads that CTE.
+            // TODO: When the rest of the statement reads that CTE too, the MATERIALIZED CTE is
+            // evaluated for the timestamp and once more for the rest of the statement, see
+            // `EvalSubqueriesForTimeTravel`.
+            assert(evaluations(
+              s"WITH $nestedCutoff ${statement(s"SELECT id FROM t $asOfCutoff")}") == 1)
+          }
+          // A multi-insert has its FROM clause once for each INSERT, so it evaluates the subquery
+          // of a time travel in it, with a MATERIALIZED CTE of the subquery's own WITH clause,
+          // once for each INSERT.
+          countAcc.setValue(0)
+          sql(s"FROM (SELECT id FROM t TIMESTAMP AS OF (WITH $cutoff SELECT ts FROM cutoff)) src " +
+            "INSERT INTO testcat.a SELECT id INSERT INTO testcat.b SELECT id")
+          assert(countAcc.value == 2)
+          Seq("testcat.a", "testcat.b").foreach { table =>
+            checkAnswer(spark.table(table), Seq(Row(7), Row(8)))
+          }
         }
       }
     }
