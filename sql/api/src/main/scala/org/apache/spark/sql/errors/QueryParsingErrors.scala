@@ -507,7 +507,7 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       ctx)
   }
 
-  def unsupportedUuidTypeError(ctx: PrimitiveDataTypeContext): Throwable = {
+  def unsupportedUuidTypeError(ctx: ParserRuleContext): Throwable = {
     new ParseException(errorClass = "UNSUPPORTED_UUID_TYPE", messageParameters = Map.empty, ctx)
   }
 

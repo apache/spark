@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, TypeUtils, UuidUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHelper {
   private val values = Seq(
@@ -41,6 +42,46 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     "00000000-0000-0000-7fff-ffffffffffff",
     "00000000-0000-0000-8000-000000000000",
     "00112233-4455-f677-0899-aabbccddeeff").map(UUID.fromString)
+
+  test("UUID parser preserves all bits and returns independent canonical bytes") {
+    values.foreach { value =>
+      val canonical = value.toString
+      val compact = canonical.replace("-", "").toUpperCase(java.util.Locale.ROOT)
+      Seq(canonical, compact).foreach { text =>
+        val input = UTF8String.fromString(text)
+        val bytes = UuidUtils.parse(input)
+        assert(bytes.sameElements(UuidUtils.toBytes(value)))
+        bytes(0) = (bytes(0) ^ 1).toByte
+        assert(UuidUtils.fromBytes(UuidUtils.parse(input)) == value)
+      }
+    }
+  }
+
+  test("UUID parser checks every digit and separator without trimming or decoding Unicode") {
+    val canonical = "00112233-4455-6677-8899-aabbccddeeff"
+    val compact = canonical.replace("-", "")
+    def reject(text: String): Unit = {
+      assert(UuidUtils.parse(UTF8String.fromString(text)) == null, text)
+    }
+    Seq(canonical, compact).foreach { text =>
+      text.indices.foreach { i =>
+        reject(text.updated(i, if (text(i) == '-') ':' else 'g'))
+      }
+      reject(text.dropRight(1))
+      reject(text + "0")
+      reject("\t" + text)
+      reject(text + "\n")
+    }
+    reject("0011223-34455-6677-8899-aabbccddeeff")
+    reject("00112233--455-6677-8899-aabbccddeeff")
+    reject("1-1-1-1-1")
+    // A fullwidth zero occupies three bytes, so the input still passes the byte length check.
+    reject(Character.toString(0xff10) + compact.drop(3))
+    val invalid = UTF8String.fromString(compact).getBytes
+    invalid(0) = 0xff.toByte
+    assert(UuidUtils.parse(UTF8String.fromBytes(invalid)) == null)
+    assert(UuidUtils.parse(null) == null)
+  }
 
   test("UUID JVM encoder inference and round trip") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {

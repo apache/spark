@@ -19,7 +19,7 @@ package org.apache.spark.sql.types
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.Uuid
+import org.apache.spark.sql.catalyst.expressions.{Literal, Uuid}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.TypeUtils
@@ -54,7 +54,7 @@ class UuidTypeSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-62609: UUID does not accept type parameters or typed literals") {
+  test("SPARK-62609: UUID does not accept type parameters") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       Seq("UUID()", "UUID(16)", "UUID(1, 2)", "UUID(99999999999999999999)",
         "UUID COLLATE UTF8_BINARY").foreach { ddl =>
@@ -62,8 +62,50 @@ class UuidTypeSuite extends SparkFunSuite with SQLHelper {
           CatalystSqlParser.parseDataType(ddl)
         }
       }
-      intercept[ParseException] {
-        CatalystSqlParser.parseExpression("UUID '00112233-4455-6677-8899-aabbccddeeff'")
+    }
+  }
+
+  test("SPARK-62609: UUID literals are non-null constants with canonical bytes and SQL") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val canonical = "UUID '00112233-4455-6677-8899-aabbccddeeff'"
+      val expected = java.util.HexFormat.of().parseHex("00112233445566778899aabbccddeeff")
+      Seq(canonical, "uUiD '00112233445566778899AaBbCcDdEeFf'").foreach { sql =>
+        val expr = CatalystSqlParser.parseExpression(sql)
+        assert(expr.isInstanceOf[Literal])
+        assert(expr.dataType == UuidType && expr.foldable && !expr.nullable)
+        assert(expr.eval().asInstanceOf[Array[Byte]].sameElements(expected))
+        assert(expr.sql == canonical)
+      }
+    }
+  }
+
+  test("SPARK-62609: malformed UUID literals fail at parse time in both ANSI modes") {
+    val uuid = "550e8400-e29b-41d4-a716-446655440000"
+    val invalid = Seq("", uuid.dropRight(1), uuid + "0", uuid.dropRight(1) + "g",
+      s"$uuid ", s" $uuid", s"{$uuid}", s"urn:uuid:$uuid", "550e8400-e29b41d4-a716446655440000",
+      "550e-8400-e29b-41d4-a716-4466-5544-0000", "0011223344556677-8899aabbccddeeff")
+    for (ansi <- Seq("true", "false")) {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi, SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        invalid.foreach { value =>
+          val sql = s"UUID '$value'"
+          checkError(
+            exception = intercept[ParseException](CatalystSqlParser.parseExpression(sql)),
+            condition = "INVALID_TYPED_LITERAL",
+            parameters = Map("valueType" -> "\"UUID\"", "value" -> s"'$value'"),
+            context = ExpectedContext(fragment = sql, start = 0, stop = sql.length - 1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: disabled UUID is rejected before parsing the literal body") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      Seq("UUID '00112233445566778899aabbccddeeff'", "UUID 'bad'").foreach { sql =>
+        checkError(
+          exception = intercept[ParseException](CatalystSqlParser.parseExpression(sql)),
+          condition = "UNSUPPORTED_UUID_TYPE",
+          parameters = Map.empty,
+          context = ExpectedContext(fragment = sql, start = 0, stop = sql.length - 1))
       }
     }
   }
