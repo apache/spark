@@ -2208,6 +2208,26 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("GAP FILL makes its rows interpreted when its code generation is off") {
+    // With adaptive execution off, the executed plan shows its code generation stages.
+    withReadingsAnd(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val query = "SELECT * FROM readings GAP FILL (PARTITION BY p ORDER BY ts " +
+        "BIN WIDTH INTERVAL 15 MINUTES FILL (v FFILL) BIN_START IS_GENERATED)"
+      val interpreted = withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      Seq("true" -> true, "false" -> false).foreach { case (enabled, inStage) =>
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+            SQLConf.ENABLE_GAP_FILL_CODEGEN.key -> enabled) {
+          val df = sql(query)
+          checkAnswer(df, interpreted)
+          assert(generatorInCodegenStage(df) == inStage, enabled)
+        }
+      }
+    }
+  }
+
   test("an expression with state above GAP FILL keeps one state in each code generation mode") {
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",

@@ -136,7 +136,8 @@ case class GenerateExec(
 
   override def supportCodegen: Boolean = generator match {
     case _: Unnest => conf.getConf(SQLConf.ENABLE_UNNEST_CODEGEN)
-    case g: GapFillRows => g.supportCodegen && !outer
+    case g: GapFillRows =>
+      conf.getConf(SQLConf.ENABLE_GAP_FILL_CODEGEN) && g.supportCodegen && !outer
     case g => g.supportCodegen
   }
 
