@@ -28,7 +28,7 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * Stream-stream joins whose range condition adds whole days to an event time, casts it to a
@@ -38,7 +38,7 @@ import org.apache.spark.tags.SlowSQLTest
  * without the legacy confs keeps the earlier rules after a restart, and a new checkpoint keeps the
  * new ones.
  */
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingJoinInexactCutoffSuite extends StreamTest {
   import testImplicits._
 
