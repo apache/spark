@@ -999,7 +999,7 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     }
   }
 
-  test("SPARK-XXXXX: tasks read the window end with the readWindowEnd value of the plan") {
+  test("SPARK-63077: tasks read the window end with the readWindowEnd value of the plan") {
     val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
     // The end comes first, so the old read takes the start as the event time.
     val w = AttributeReference("w", StructType(Seq(

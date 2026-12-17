@@ -166,7 +166,7 @@ class StreamingAggregationStateManagerSuite extends StreamTest {
   }
 
   StreamingAggregationStateManager.supportedVersions.foreach { version =>
-    test(s"SPARK-XXXXX: StateManager v$version - eviction reads the window end it is given") {
+    test(s"SPARK-63077: StateManager v$version - eviction reads the window end it is given") {
       val watermarkMetadata = new MetadataBuilder()
         .putLong(EventTimeWatermark.delayKey, 10)
         .build()
