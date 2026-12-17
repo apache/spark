@@ -45,8 +45,7 @@ import org.apache.spark.unsafe.array.ByteArrayMethods
  * @param range the start and the end of RANGE BETWEEN.
  * @param maxGap the MAX GAP in microseconds.
  * @param zone the time zone of the grid.
- * @param context the query context of its errors, which is the GAP FILL clause, or null for a
- *                caller that raises none of them.
+ * @param context the query context of its errors, which is the GAP FILL clause.
  */
 class GapFillBins(
     val isDate: Boolean,
