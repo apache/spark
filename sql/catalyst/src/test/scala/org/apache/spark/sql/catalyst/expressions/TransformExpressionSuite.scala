@@ -490,6 +490,27 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-61812: a cogroup's key stored as the column is by its bytes alone is not taken") {
+    // `keysStoredAlike` takes a `BINARY` key with a string column, and nanosecond timestamps with
+    // and without a time zone for each other, since a key row holds, hashes and orders them alike.
+    // A function reads its argument by its Java class, so a transform rebuilt over such a key is
+    // refused even marked (`storedKey`), and a layout over such a column is not picked for it.
+    Seq[(DataType, DataType)](
+      (BinaryType, StringType),
+      (TimestampLTZNanosType(9), TimestampNTZNanosType(9))
+    ).foreach { case (keyType, declared) =>
+      assert(TransformExpression.keysStoredAlike(keyType, declared), s"$keyType and $declared")
+      val marked = TransformExpression(new ScalarFunction[Int] {
+        override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+        override def canonicalName(): String = "test.bucket"
+        override def produceResult(input: InternalRow): Int = 0
+      }, Seq(BoundReference(0, keyType, nullable = true)), Some(4), storedKey = true)
+      assert(marked.evaluableFunction.isEmpty, s"$keyType against $declared")
+    }
+  }
+
   test("SPARK-60027: a user-defined type is refused where a magic invoke cannot take it") {
     // A user-defined type goes as its `sqlType`, and `resolveScalarFunction` finds a magic
     // `invoke` from the declared types. But `Invoke` and `StaticInvoke` look the method up again
@@ -602,6 +623,16 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (TimeType(), TimestampType, true),
       (YearMonthIntervalType(), DateType, true),
       (DayTimeIntervalType(), TimestampType, true),
+      // Values of other physical types that are the same bytes, hashed and ordered alike.
+      (StringType, BinaryType, true),
+      (VarcharType(5), BinaryType, true),
+      (new StructType().add("s", StringType), new StructType().add("b", BinaryType), true),
+      (TimestampNTZNanosType(9), TimestampLTZNanosType(9), true),
+      (TimestampNTZNanosType(7), TimestampLTZNanosType(9), true),
+      (ArrayType(TimestampNTZNanosType(9)), ArrayType(TimestampLTZNanosType(9)), true),
+      (StringType("UTF8_LCASE"), BinaryType, false),
+      (StringType("UTF8_BINARY_RTRIM"), BinaryType, false),
+      (TimestampLTZNanosType(9), TimestampType, false),
       (new StructType().add("x", IntegerType), new StructType().add("x", LongType), false),
       (ArrayType(IntegerType), ArrayType(LongType), false),
       (new StructType().add("x", IntegerType),

@@ -1119,8 +1119,9 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
   test("SPARK-61812: an identity reduce asks the transform rebuilt over the identity column") {
     // Two instances of one user-defined type are equal whatever their `sqlType`, so an identity
     // column of one over a `DECIMAL(12,2)` pairs with a bucket over one over a `DECIMAL(10,2)`. The
-    // reduce evaluates the bucket on the identity side's values, which can have more digits than
-    // the function declares, so it is refused, while one over a `DECIMAL(10,2)` is reduced.
+    // reduce evaluates the bucket on the identity side's partition keys, asked at its column's
+    // type, which can hold more digits than the function declares, so it is refused, while one
+    // over a `DECIMAL(10,2)` is reduced.
     class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
       override def sqlType: DataType = underlying
       override def serialize(obj: Decimal): Any = obj

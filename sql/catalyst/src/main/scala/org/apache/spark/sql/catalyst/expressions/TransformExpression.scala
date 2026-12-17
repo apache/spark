@@ -28,7 +28,8 @@ import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys.{ARGS, CLASS_NAME, ERROR, FUNCTION_NAME, FUNCTION_PARAM}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
-import org.apache.spark.sql.catalyst.types.{PhysicalDataType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.types.{PhysicalBinaryType, PhysicalDataType, PhysicalStringType, PhysicalTimestampLTZNanosType, PhysicalTimestampNTZNanosType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.util.CollationFactory
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types.{AnsiIntervalType, ArrayType, DataType, DatetimeType, DayTimeIntervalType, DecimalType, MapType, StructType, TimestampFamily, TimeType, UpCastRule, UserDefinedType, YearMonthIntervalType}
@@ -485,7 +486,11 @@ object TransformExpression extends Logging {
    * declared scale whatever its precision, a user-defined type by its `sqlType`, since the keyed
    * side's column holds no value of more digits than declared, so a key that has more pairs with
    * nothing wherever it lands, or, for a marked template, was placed by its digits too (see
-   * `KeyedShuffleSpec.createPartitioning`). The function gets such a key's `Decimal` as it is, as
+   * `KeyedShuffleSpec.createPartitioning`): a shuffled side, whose rows Spark placed with this
+   * call. A side reduced onto a marked layout reports the mark too, though its rows were placed by
+   * its connector, so a row shuffled onto that layout later lands with them only if the connector
+   * placed rows of more digits than its function declares by their raw digits, as the call does.
+   * The function gets such a key's `Decimal` as it is, as
    * before SPARK-61812, so one that checks its declared precision fails on it. A numeric argument
    * narrower than declared (`UpCastRule.legalNumericPrecedence`), e.g. a `SMALLINT` against an
    * `INT` or an `INT` against a `DOUBLE`, is held as another JVM type, so it is cast. That gives
@@ -541,16 +546,36 @@ object TransformExpression extends Logging {
    * than that precision, as one stored as bytes is anywhere. So a cogroup over such keys can
    * fail, but never pairs its groups wrongly. Two datetime or interval types are compared by their
    * physical type, e.g. a `TIME` key and a `TIMESTAMP` column, which the hash shuffle hashes
-   * alike. Nanosecond timestamps with and without a time zone, though stored and hashed alike,
-   * have physical types of their own, so they are not taken for each other. A key taken here goes
-   * to the layout's function by storage too, see `TransformExpression.storedKey`, unless the
-   * function cannot take it even so, e.g. a nested decimal of more precision than declared. Two
+   * alike. Two types of other physical types are stored alike too where their values are the same
+   * bytes, hashed and ordered alike, see `keyStorage`: a `BINARY` and a string whose collation
+   * `supportsBinaryEquality`, and nanosecond timestamps with and without a time zone. A key taken
+   * here goes to the layout's function by storage too, see `TransformExpression.storedKey`, unless
+   * the function cannot take it even so, e.g. a nested decimal of more precision than declared, or
+   * a `BINARY` key against a function declaring a string, which reads another Java class. Two
    * instances of one user-defined type compare as equal types here, as in an equi-join's
    * condition, whatever their `sqlType`, so a join's keys always pass: those of another storage
    * are left to SPARK-60782 with a cogroup's.
    */
   private[sql] def keysStoredAlike(from: DataType, to: DataType): Boolean =
-    storedAlike(from, to, nested = true, anyNestedPrecision = true, datetimeByStorage = true)
+    storedAlike(from, to, nested = true, anyNestedPrecision = true, datetimeByStorage = true,
+      byKeyStorage = true)
+
+  /**
+   * How `keysStoredAlike` compares a value of the physical type `physical`: by the bytes an unsafe
+   * row holds for it, which the hash shuffle hashes and a key row orders, rather than by the Java
+   * class it is read as. A string whose collation `supportsBinaryEquality` is hashed by its bytes
+   * (`HashExpression.genHashString`) and ordered by them unsigned (`UTF8String.binaryCompare`), as
+   * a `BINARY` is. Nanosecond timestamps with and without a time zone are stored, hashed and
+   * ordered alike (`TimestampNanosVal`), and have physical types of their own only so that the
+   * time zone distinction reaches the consumers that need it. Anything else is its physical type.
+   */
+  private def keyStorage(physical: PhysicalDataType): PhysicalDataType = physical match {
+    case s: PhysicalStringType
+        if CollationFactory.fetchCollation(s.collationId).supportsBinaryEquality =>
+      PhysicalBinaryType
+    case PhysicalTimestampLTZNanosType => PhysicalTimestampNTZNanosType
+    case other => other
+  }
 
   /**
    * `dataType` with every user-defined type in it replaced by its `sqlType`, which is how a value
@@ -581,9 +606,11 @@ object TransformExpression extends Logging {
    * With `anyNestedPrecision`, a nested decimal of any precision on one side of that. With
    * `anyTopLevelPrecision`, a top-level decimal of any precision. With `datetimeByStorage`, two
    * datetime or interval types by their physical type alone, whatever they hold, e.g. a `TIME` and
-   * a `TIMESTAMP`. `keysStoredAlike` asks the first and the last; a transform rebuilt over a key of
-   * another stored type, stored alike (`storedKey`), asks the last two, so that a nested decimal of
-   * more precision than declared still fails while planning.
+   * a `TIMESTAMP`. With `byKeyStorage`, two types whose physical types are stored alike as keys,
+   * see `keyStorage`. `keysStoredAlike` asks the first, the last two and `byKeyStorage`; a
+   * transform rebuilt over a key of another stored type, stored alike (`storedKey`), asks
+   * `anyTopLevelPrecision` and `datetimeByStorage`, so that a nested decimal of more precision than
+   * declared still fails while planning, and a function never reads a value as another Java class.
    */
   private def storedAlike(
       from: DataType,
@@ -591,9 +618,10 @@ object TransformExpression extends Logging {
       nested: Boolean,
       anyNestedPrecision: Boolean = false,
       anyTopLevelPrecision: Boolean = false,
-      datetimeByStorage: Boolean = false): Boolean = {
-    def alike(f: DataType, t: DataType, nested: Boolean): Boolean =
-      storedAlike(f, t, nested, anyNestedPrecision, anyTopLevelPrecision, datetimeByStorage)
+      datetimeByStorage: Boolean = false,
+      byKeyStorage: Boolean = false): Boolean = {
+    def alike(f: DataType, t: DataType, nested: Boolean): Boolean = storedAlike(
+      f, t, nested, anyNestedPrecision, anyTopLevelPrecision, datetimeByStorage, byKeyStorage)
     (from, to) match {
       case _ if from == to => true
       case (udt: UserDefinedType[_], _) => alike(udt.sqlType, to, nested)
@@ -616,7 +644,8 @@ object TransformExpression extends Logging {
           if !datetimeByStorage && !datetimeCastKeepsValue(from, to) => false
       case _ =>
         val physical = PhysicalDataType(from)
-        physical != UninitializedPhysicalType && physical == PhysicalDataType(to)
+        physical != UninitializedPhysicalType && (physical == PhysicalDataType(to) ||
+          byKeyStorage && keyStorage(physical) == keyStorage(PhysicalDataType(to)))
     }
   }
 
