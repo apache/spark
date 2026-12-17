@@ -351,6 +351,7 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
           batchSizes += batchValues.length
           values ++= batchValues
         }
+        ()
       })
       .trigger(Trigger.AvailableNow)
     val query = checkpointLocation.map(writer.option("checkpointLocation", _)).getOrElse(writer)
