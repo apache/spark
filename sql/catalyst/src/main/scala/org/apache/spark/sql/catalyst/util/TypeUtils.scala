@@ -136,9 +136,9 @@ object TypeUtils extends QueryErrorsBase {
     case _ => false
   }
 
-  def failWithIntervalType(dataType: DataType): Unit = {
+  def failWithIntervalType(columnName: Seq[String], dataType: DataType): Unit = {
     invokeOnceForInterval(dataType, forbidAnsiIntervals = false) {
-      throw QueryCompilationErrors.cannotUseIntervalTypeInTableSchemaError()
+      throw QueryCompilationErrors.cannotUseIntervalTypeInTableSchemaError(columnName, dataType)
     }
   }
 

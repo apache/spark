@@ -1281,7 +1281,10 @@ class HiveCharVarcharScanNormalizationSuite extends QueryTest with TestHiveSingl
 
   test("an already analyzed Hive read keeps its padding when metastore conversion is enabled") {
     withSemantics(padding) {
-      withSQLConf(scanOn) {
+      // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+      // analyzer.
+      withSQLConf(
+        scanOn, SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
         withTempDir { dir =>
           spark.range(1).selectExpr("CAST(id AS INT) AS id").write
             .parquet(new File(dir, "p=a").getAbsolutePath)

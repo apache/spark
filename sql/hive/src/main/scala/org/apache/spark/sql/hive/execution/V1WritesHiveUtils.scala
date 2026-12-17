@@ -94,8 +94,8 @@ trait V1WritesHiveUtils {
 
     partitionColumnNames.takeRight(numDynamicPartitions).map { name =>
       val attr = query.resolve(name :: Nil, sessionState.analyzer.resolver).getOrElse {
-        throw QueryCompilationErrors.cannotResolveAttributeError(
-          name, query.output.map(_.name).mkString(", "))
+        throw QueryCompilationErrors.unresolvedColumnError(
+          Seq(name), query.output.map(_.name).toArray)
       }.asInstanceOf[Attribute]
       // SPARK-28054: Hive metastore is not case preserving and keeps partition columns
       // with lower cased names. Hive will validate the column names in the partition directories
