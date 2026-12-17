@@ -89,13 +89,33 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
-class SparkConnectPlanner(
+object SparkConnectPlanner {
+
+  /**
+   * Context for transforming the relation returned by a pipeline flow during its analysis.
+   *
+   * The reads in each transformed relation are resolved with `resolveReads` before transforming
+   * its parent, so transformations that analyze their inputs do so against the pipeline. SQL with
+   * references is parsed as a CTE instead of being executed, and cached remote relations are
+   * transformed to their plans in `cachedRelations` as they were when the flow was defined.
+   */
+  private case class PipelineFlowContext(
+      resolveReads: LogicalPlan => LogicalPlan,
+      cachedRelations: Map[String, LogicalPlan])
+}
+
+class SparkConnectPlanner private (
     val sessionHolder: SessionHolder,
-    val executeHolderOpt: Option[ExecuteHolder] = None)
+    val executeHolderOpt: Option[ExecuteHolder],
+    private val pipelineFlow: Option[SparkConnectPlanner.PipelineFlowContext])
     extends Logging {
 
+  def this(sessionHolder: SessionHolder, executeHolderOpt: Option[ExecuteHolder] = None) = {
+    this(sessionHolder, executeHolderOpt, None)
+  }
+
   def this(executeHolder: ExecuteHolder) = {
-    this(executeHolder.sessionHolder, Some(executeHolder))
+    this(executeHolder.sessionHolder, Some(executeHolder), None)
   }
 
   if (!executeHolderOpt.forall { e => e.sessionHolder == sessionHolder }) {
@@ -269,47 +289,6 @@ class SparkConnectPlanner(
       }
     }
     plan
-  }
-
-  /**
-   * The pipeline flow whose relation [[transformPipelineFlowRelation]] transforms, if any.
-   *
-   * @param resolveReads
-   *   Resolves the reads of datasets in the plan of each relation that [[transformRelation]]
-   *   transforms.
-   * @param cachedRelations
-   *   The plans of the DataFrames cached on the server that the relation refers to, by their ID,
-   *   as they were when the flow was defined.
-   */
-  private case class PipelineFlowContext(
-      resolveReads: LogicalPlan => LogicalPlan,
-      cachedRelations: Map[String, LogicalPlan])
-
-  private var pipelineFlow: Option[PipelineFlowContext] = None
-
-  /**
-   * Transforms the relation that a pipeline flow returns, during the analysis of the flow. Unlike
-   * [[transformRelation]]:
-   *   - The reads of datasets in each transformed relation are resolved with `resolveReads`
-   *     before the relation is used to transform its parent. A transformation that analyzes its
-   *     input, such as `withColumns`, then analyzes it against the datasets of the pipeline, and
-   *     the flow analysis records them as inputs of the flow.
-   *   - [[transformSqlWithRefs]] does not execute a valid SQL-with-references
-   *     [[proto.WithRelations]]: it parses the root SQL and binds each reference to its alias as
-   *     a CTE relation, whose reads the flow analysis resolves as for a CTE in the SQL text.
-   *   - A [[proto.CachedRemoteRelation]] is transformed to its plan in `cachedRelations`, so that
-   *     it does not depend on the DataFrame still being cached on the server.
-   */
-  private def transformPipelineFlowRelation(
-      rel: proto.Relation,
-      cachedRelations: Map[String, LogicalPlan],
-      resolveReads: LogicalPlan => LogicalPlan): LogicalPlan = {
-    pipelineFlow = Some(PipelineFlowContext(resolveReads, cachedRelations))
-    try {
-      transformRelation(rel)
-    } finally {
-      pipelineFlow = None
-    }
   }
 
   /**
@@ -1963,20 +1942,20 @@ class SparkConnectPlanner(
       localMap.foreach { case (key, value) => reader.option(key, value) }
       reader
     }
+    lazy val input = if (!rel.hasSchema) {
+      // Without a schema, the schema is inferred from the input.
+      queriedInput(
+        transformRelation(rel.getInput),
+        "PARSE_WITHOUT_SCHEMA",
+        Map("format" -> rel.getFormat.name.stripPrefix("PARSE_FORMAT_")))
+    } else if (rel.getFormat == ParseFormat.PARSE_FORMAT_CSV &&
+      localMap.get("header").exists(_.trim.equalsIgnoreCase("true"))) {
+      // With a header, the header is read from the first line of the input.
+      queriedInput(transformRelation(rel.getInput), "PARSE_CSV_WITH_HEADER")
+    } else {
+      transformRelation(rel.getInput)
+    }
     def ds: Dataset[String] = {
-      val input = if (!rel.hasSchema) {
-        // Without a schema, the schema is inferred from the input.
-        queriedInput(
-          transformRelation(rel.getInput),
-          "PARSE_WITHOUT_SCHEMA",
-          Map("format" -> rel.getFormat.name.stripPrefix("PARSE_FORMAT_")))
-      } else if (rel.getFormat == ParseFormat.PARSE_FORMAT_CSV &&
-        localMap.get("header").exists(_.trim.equalsIgnoreCase("true"))) {
-        // With a header, the header is read from the first line of the input.
-        queriedInput(transformRelation(rel.getInput), "PARSE_CSV_WITH_HEADER")
-      } else {
-        transformRelation(rel.getInput)
-      }
       val df = Dataset.ofRows(session, input)
       val fields = df.schema.fields
       if (fields.length != 1) {
@@ -1988,7 +1967,7 @@ class SparkConnectPlanner(
       df.as(Encoders.STRING)
     }
 
-    rel.getFormat match {
+    val parsed = rel.getFormat match {
       case ParseFormat.PARSE_FORMAT_CSV =>
         dataFrameReader.csv(ds).queryExecution.analyzed
       case ParseFormat.PARSE_FORMAT_JSON =>
@@ -1997,6 +1976,8 @@ class SparkConnectPlanner(
         dataFrameReader.xml(ds).queryExecution.analyzed
       case other => throw InvalidInputErrors.invalidEnum(other)
     }
+    // Parsing wraps the input in an RDD, so the resulting plan no longer contains the input plan.
+    if (pipelineFlow.isDefined) FlowAnalysis.withPipelineTableRead(input, parsed) else parsed
   }
 
   private def transformFilter(rel: proto.Filter): LogicalPlan = {
@@ -3223,8 +3204,11 @@ class SparkConnectPlanner(
       command,
       responseObserver,
       (rel, cachedRelations, resolveReads) =>
-        new SparkConnectPlanner(flowSessionHolder)
-          .transformPipelineFlowRelation(rel, cachedRelations, resolveReads),
+        new SparkConnectPlanner(
+          flowSessionHolder,
+          None,
+          Some(SparkConnectPlanner.PipelineFlowContext(resolveReads, cachedRelations)))
+          .transformRelation(rel),
       transformExpression)
     executeHolder.eventsManager.postFinished()
     responseObserver.onNext(

@@ -1016,6 +1016,22 @@ class PythonPipelineSuite
       """spark.read.table("<table>").groupBy("id").pivot("name").count()""",
       "PIVOT_WITHOUT_VALUES",
       Set(Row(1, 1L, null), Row(2, null, 1L))),
+    "(json with schema followed by pivot)" -> (
+      """spark.read.json(spark.read.table("<table>").select("payload"), schema="a INT")""" +
+        """.groupBy("a").pivot("a").count()""",
+      "PIVOT_WITHOUT_VALUES",
+      Set(Row(1, 1L, null), Row(2, null, 1L))),
+    "(csv with schema followed by pivot)" -> (
+      """spark.read.csv(spark.read.table("<table>").select("name"), schema="name STRING")""" +
+        """.groupBy("name").pivot("name").count()""",
+      "PIVOT_WITHOUT_VALUES",
+      Set(Row("north", 1L, null), Row("south", null, 1L))),
+    "(xml with schema followed by pivot)" -> (
+      """spark.read.xml(spark.read.table("<table>")""" +
+        """.selectExpr("concat('<row><a>', id, '</a></row>') AS payload"), schema="a INT")""" +
+        """.groupBy("a").pivot("a").count()""",
+      "PIVOT_WITHOUT_VALUES",
+      Set(Row(1, 1L, null), Row(2, null, 1L))),
     "(crosstab)" -> (
       """spark.read.table("<table>").crosstab("id", "name")""",
       "QUERY",

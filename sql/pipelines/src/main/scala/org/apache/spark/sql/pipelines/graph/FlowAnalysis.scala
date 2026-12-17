@@ -106,6 +106,12 @@ object FlowAnalysis {
   private[sql] def pipelineTableRead(plan: LogicalPlan): Option[TableIdentifier] =
     plan.collectFirstWithSubqueries(Function.unlift(_.getTagValue(PIPELINE_TABLE_READ_TAG)))
 
+  /** Carries a pipeline table read marker onto a plan that no longer contains its input. */
+  private[sql] def withPipelineTableRead(from: LogicalPlan, to: LogicalPlan): LogicalPlan = {
+    pipelineTableRead(from).foreach(to.setTagValue(PIPELINE_TABLE_READ_TAG, _))
+    to
+  }
+
   /**
    * Constructs an analyzed [[DataFrame]] from a [[LogicalPlan]] by resolving Pipelines specific
    * TVFs and datasets that cannot be resolved directly by Catalyst.
