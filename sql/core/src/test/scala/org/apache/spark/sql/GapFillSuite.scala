@@ -1530,6 +1530,28 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("an FFILL column after a NULL and a CONSTANT column takes the value of its own column") {
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      // Every value is different, so a value read from the field of another column shows. The row
+      // added at 00:45 takes v from 00:00, as v is NULL at 00:30, and w from 00:30.
+      val query = "SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00', 1, 2, 10, 20), " +
+        "(TIMESTAMP_NTZ '2026-01-01 00:30:00', 3, 4, NULL, 40), " +
+        "(TIMESTAMP_NTZ '2026-01-01 01:00:00', 5, 6, 60, NULL) AS t(ts, n, c, v, w) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+        "FILL (n NULL, c CONSTANT 0, v FFILL, w FFILL) IS_GENERATED)"
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          checkAnswer(sql(query), Seq(
+            Row(ntz("2026-01-01 00:00:00"), 1, 2, 10, 20, false),
+            Row(ntz("2026-01-01 00:15:00"), null, 0, 10, 20, true),
+            Row(ntz("2026-01-01 00:30:00"), 3, 4, null, 40, false),
+            Row(ntz("2026-01-01 00:45:00"), null, 0, 10, 40, true),
+            Row(ntz("2026-01-01 01:00:00"), 5, 6, 60, null, false)))
+        }
+      }
+    }
+  }
+
   test("FFILL copies a value of any type") {
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
