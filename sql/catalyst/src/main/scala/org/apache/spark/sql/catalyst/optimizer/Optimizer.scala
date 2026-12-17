@@ -40,6 +40,7 @@ import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.Utils
@@ -2940,6 +2941,15 @@ object PruneFilters extends Rule[LogicalPlan] with PredicateHelper {
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
     case Filter(Literal(false, BooleanType), child) if shouldApply(child) =>
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
+    // Unwrap literals only in filter conditions to preserve typed inferred scan metadata.
+    // Simplify and prune immediately, since this rule also runs in Once batches.
+    case f @ Filter(fc, _) if fc.containsPattern(INFERRED_FILTER) && fc.exists {
+        case InferredFilter(_: Literal, _) => true
+        case _ => false
+      } =>
+      val unwrapped = fc.transform { case InferredFilter(l: Literal, _) => l }
+      val simplified = unwrapped.transformUp(BooleanSimplification.actualExprTransformer)
+      apply(f.copy(condition = simplified))
     // If any deterministic condition is guaranteed to be true given the constraints on the child's
     // output, remove the condition
     case f @ Filter(fc, p: LogicalPlan) =>
