@@ -775,8 +775,8 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
 
   // transformWithState can set a struct without a TIMESTAMP field named end as the event time
   // column. Then the second field is read, and a NULL one reads as time 0, as a NULL timestamp
-  // does: the key expires at once, as it did before a NULL end of a window was kept. The test sets
-  // the RocksDB state store, as transformWithState needs it.
+  // does: the key expires once the watermark passes the delay, as it did before a NULL end of a
+  // window was kept. The test sets the RocksDB state store, as transformWithState needs it.
   test("SPARK-62479: dropDuplicatesWithinWatermark reads a NULL second field of a struct " +
       "without an end as time 0") {
     withSQLConf(
@@ -797,8 +797,9 @@ class StreamingDeduplicationWithinWatermarkSuite extends StateStoreMetricsTest
       testStream(result, Append)(
         AddData(input, (at(t + 100), "a", false)),
         CheckNewAnswer("a"),
-        // The watermark is t + 90. The key of a NULL second field expires in the micro-batch
-        // that stores it, so each later duplicate comes out.
+        // The watermark is t + 90, past the delay of 10 seconds, so the key of a NULL second
+        // field is removed at the end of the micro-batch that stores it, and each later
+        // duplicate comes out.
         AddData(input, (at(t + 100), "n", true)),
         CheckNewAnswer("n"),
         AddData(input, (at(t + 101), "n", true)),

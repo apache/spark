@@ -1735,9 +1735,9 @@ case class StreamingDeduplicateWithinWatermarkExec(
             Long.MaxValue
           } else {
             // Every other NULL keeps its earlier behavior, as a NULL timestamp does: the key
-            // reads as time 0 and expires at once. This covers a NULL window and a NULL field
-            // of a struct whose end is not read. Stream-stream join state format 4 differs: it
-            // keeps a NULL window (Long.MaxValue), and reads that NULL field as time 0.
+            // reads as time 0, so it expires once the watermark passes the delay. This covers a
+            // NULL window and a NULL field of a struct whose end is not read. Stream-stream join
+            // state format 4 differs only for a NULL window, which it keeps (Long.MaxValue).
             delayMicros
           }
         }
