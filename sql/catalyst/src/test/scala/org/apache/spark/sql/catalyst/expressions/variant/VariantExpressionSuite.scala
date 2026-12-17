@@ -871,6 +871,13 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkInvalidPath("""$['a\']""")
     checkInvalidPath("""$["a\"]""")
 
+    checkInvalidPath("$[*")
+    checkInvalidPath("$*]")
+    checkInvalidPath("$[**]")
+    checkInvalidPath("$[ * ]")
+    checkInvalidPath("$[*]]")
+    checkInvalidPath("$.a[*]b")
+
     // scalastyle:off nonascii
     Seq("variant_get" -> true, "try_variant_get" -> false).foreach {
       case (name, failOnError) =>
@@ -881,6 +888,102 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
           Map("path" -> "$['a\uFFFD", "functionName" -> s"`$name`"))
     }
     // scalastyle:on nonascii
+  }
+
+  test("variant_get path with [*]") {
+    for (legacy <- Seq(false, true)) {
+      assert(VariantPathParser.parse("$.a[*][0]['b'][*]", legacy).get.toSeq == Seq(
+        ObjectExtraction("a"), ArrayWildcardExtraction, ArrayExtraction(0), ObjectExtraction("b"),
+        ArrayWildcardExtraction))
+      // `.*` and `['*']` are object keys.
+      assert(VariantPathParser.parse("$.*['*']", legacy).get.toSeq ==
+        Seq(ObjectExtraction("*"), ObjectExtraction("*")))
+    }
+
+    val json = """{"a":[{"b":1},{"c":2},5,{"b":null},{"b":[3,4]}],"s":5,"e":[]}"""
+    // The result has every match in order. A value with no match adds nothing, and a variant null
+    // is a match.
+    testVariantGet(json, "$.a[*]", StringType, """[{"b":1},{"c":2},5,{"b":null},{"b":[3,4]}]""")
+    testVariantGet(json, "$.a[*].b", StringType, "[1,null,[3,4]]")
+    // The result is an array also for one match or none.
+    testVariantGet(json, "$.a[*].c", StringType, "[2]")
+    testVariantGet(json, "$.a[*].x", StringType, "[]")
+    testVariantGet(json, "$.e[*]", StringType, "[]")
+    testVariantGet(json, "$.e[*].b", StringType, "[]")
+    // The result is NULL if there is no array at the first `[*]`.
+    testVariantGet(json, "$[*]", StringType, null)
+    testVariantGet(json, "$.s[*]", StringType, null)
+    testVariantGet(json, "$.x[*]", StringType, null)
+    testVariantGet(json, "$.x[*].b", StringType, null)
+    testVariantGet(json, "$.a[9][*]", StringType, null)
+    testVariantGet(json, "$.a[0][*]", StringType, null)
+    testVariantGet("null", "$[*]", StringType, null)
+    // A later `[*]` has no match in a value that is not an array, and the matches of several
+    // `[*]` are flattened into one array.
+    testVariantGet(json, "$.a[*].b[*]", StringType, "[3,4]")
+    testVariantGet("""{"a":[{"b":[1,2]},{"b":[3]},{"c":4},{"b":[]}]}""", "$.a[*].b[*]", StringType,
+      "[1,2,3]")
+    testVariantGet("[[1,2],[3],4,[[5]]]", "$[*][*]", StringType, "[1,2,3,[5]]")
+    testVariantGet("[[1,2],[3],4,[[5]]]", "$[*][*][*]", StringType, "[5]")
+    // Keys and indexes on both sides of `[*]`.
+    testVariantGet("[[1,2],[3],4,[]]", "$[*][0]", StringType, "[1,3]")
+    testVariantGet("[[1,2],[3],4,[]]", "$[*][1]", StringType, "[2]")
+    testVariantGet("""[{"a":[1,2]},{"a":[3]}]""", "$[1].a[*]", StringType, "[3]")
+    testVariantGet("""[{"a.b":1},{"*":2}]""", "$[*]['a.b']", StringType, "[1]")
+    testVariantGet("""[{"a.b":1},{"*":2}]""", """$[*]["*"]""", StringType, "[2]")
+    testVariantGet("""{"*":[1,2]}""", "$.*[*]", StringType, "[1,2]")
+    // Keys of the matches that are not in the result do not matter.
+    testVariantGet("""[{"a":{"x":1,"y":2}},{"b":{"z":3}},{"a":{"y":4}}]""", "$[*].a", StringType,
+      """[{"x":1,"y":2},{"y":4}]""")
+
+    // The cast applies to the array of all matches.
+    testVariantGet("[1,2,null]", "$[*]", ArrayType(IntegerType), Array(1, 2, null))
+    testVariantGet(json, "$.a[*].c", ArrayType(StringType), Array("2"))
+    testVariantGet(json, "$.e[*]", ArrayType(IntegerType), Array())
+    testVariantGet(json, "$.s[*]", ArrayType(IntegerType), null)
+    checkEvaluation(
+      variantGet("""[1,"bad",null]""", "$[*]", VariantType), parseJson("""[1,"bad",null]"""))
+    testInvalidVariantGet("""[1,"bad",null]""", "$[*]", ArrayType(IntegerType),
+      Map("value" -> "\"bad\"", "dataType" -> "\"INT\""), Array(1, null, null))
+    testInvalidVariantGet("""[1,"bad",null]""", "$[*]", IntegerType)
+    testInvalidVariantGet("[1]", "$[*]", IntegerType)
+
+    // A path that is not a constant.
+    val path = BoundReference(0, StringType, nullable = true)
+    for (failOnError <- Seq(true, false)) {
+      checkEvaluation(
+        VariantGet(Literal(parseJson(json)), path, StringType, failOnError),
+        "[1,null,[3,4]]",
+        InternalRow(UTF8String.fromString("$.a[*].b")))
+    }
+  }
+
+  test("variant manipulation functions reject a path with [*]") {
+    val v = Literal(parseJson("""{"a":[{"b":[1]}]}"""))
+    val value = Literal(1)
+    for (pathStr <- Seq("$.a[*]", "$.a[*].b", "$[*]", "$.a[0].b[*]")) {
+      val constant = Literal(pathStr)
+      val dynamic = BoundReference(0, StringType, nullable = true)
+      val row = InternalRow(UTF8String.fromString(pathStr))
+      for (path <- Seq(constant, dynamic)) {
+        Seq(
+          VariantDelete(Seq(v, path)) -> "variant_delete",
+          VariantPick(Seq(v, path)) -> "variant_pick",
+          VariantInsert(v, path, value, failOnError = true) -> "variant_insert",
+          VariantInsert(v, path, value, failOnError = false) -> "try_variant_insert",
+          VariantSet(v, path, value, Literal(true), failOnError = true) -> "variant_set",
+          VariantSet(v, path, value, Literal(true), failOnError = false) -> "try_variant_set",
+          VariantArrayAppend(v, path, value, failOnError = true) -> "variant_array_append",
+          VariantArrayAppend(v, path, value, failOnError = false) -> "try_variant_array_append"
+        ).foreach { case (expr, name) =>
+          checkErrorInExpression[SparkRuntimeException](
+            ResolveTimeZone.resolveTimeZones(expr),
+            row,
+            "INVALID_VARIANT_PATH",
+            Map("path" -> pathStr, "functionName" -> s"`$name`"))
+        }
+      }
+    }
   }
 
   test("legacy Variant paths treat backslashes literally") {

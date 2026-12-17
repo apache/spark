@@ -290,6 +290,11 @@ class VariantInRelation {
   private def isPushableTarget(dataType: DataType): Boolean =
     !dataType.existsRecursively(_.isInstanceOf[FileType])
 
+  // The Parquet variant readers cannot evaluate a path with `[*]` either, so that extraction also
+  // reads the whole variant and is evaluated above the scan.
+  private def isPushable(v: VariantGet): Boolean =
+    v.path.foldable && !v.hasWildcardPath && isPushableTarget(v.dataType)
+
   // Update `mapping` with any access to a variant. Add the requested fields of each variant and
   // potentially remove non-eligible variants.
   // If a struct containing a variant is directly used, this variant is not eligible for push down.
@@ -297,8 +302,7 @@ class VariantInRelation {
   // fields, which also changes the struct type containing it, and it is difficult to reconstruct
   // the original struct value. This is not a big loss, because we need the full variant anyway.
   def collectRequestedFields(expr: Expression): Unit = expr match {
-    case v@VariantGet(StructPathToVariant(fields), path, _, _, _, _)
-        if path.foldable && isPushableTarget(v.dataType) =>
+    case v@VariantGet(StructPathToVariant(fields), _, _, _, _, _) if isPushable(v) =>
       addField(fields, RequestedVariantField(v))
     case c@Cast(StructPathToVariant(fields), _, _, _) if isPushableTarget(c.dataType) =>
       addField(fields, RequestedVariantField(c))
@@ -354,8 +358,7 @@ class VariantInRelation {
 
     // Rewrite patterns should be consistent with visit patterns in `collectRequestedFields`.
     expr.transformDown {
-      case g@VariantGet(v@StructPathToVariant(fields), path, _, _, _, _)
-          if path.foldable && isPushableTarget(g.dataType) =>
+      case g@VariantGet(v@StructPathToVariant(fields), _, _, _, _, _) if isPushable(g) =>
         // Rewrite the attribute in advance, rather than depending on the last branch to rewrite it.
         // Ww need to avoid the `v@StructPathToVariant(fields)` branch to rewrite the child again.
         accessRequestedField(fields, RequestedVariantField(g), rewriteAttribute(v))

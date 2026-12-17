@@ -937,6 +937,66 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     }
   }
 
+  test("variant_get with a [*] path is evaluated above the scan") {
+    // The Parquet variant readers cannot evaluate a path with `[*]`, so such an extraction reads
+    // the whole variant and is evaluated above the scan, while the other extractions of the same
+    // column are still pushed into the scan.
+    val shreddingConfs = Seq(
+      Nil,
+      Seq(
+        SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+        SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+          "a array<struct<b: int>>, x int"))
+    for (confs <- shreddingConfs; vectorized <- Seq("true", "false")) {
+      withSQLConf(confs: _*) {
+        withVariantParquetData("id int, v variant",
+            """(1, parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}], "x": 7}'))""",
+            """(2, parse_json('{"a": 5, "x": 8}'))""",
+            """(3, parse_json('{"x": 9}'))""") {
+          withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
+            def rows(query: String): Seq[Seq[Any]] =
+              sql(query).collect().toSeq.map(_.toSeq)
+            assert(rows(
+              """select id, to_json(variant_get(v, '$.a[*].b')),
+                |  variant_get(v, '$.a[*].b', 'array<int>'), v:a[*]::string
+                |from T order by id""".stripMargin) ==
+              Seq(
+                Seq(1, "[1,3]", Seq(1, 3), """[{"b":1},{"c":2},{"b":3}]"""),
+                Seq(2, null, null, null),
+                Seq(3, null, null, null)))
+
+            // A `[*]` path is not pushed, while an integer extraction of the same column is.
+            val mixed = sql(
+              "select variant_get(v, '$.x', 'int'), variant_get(v, '$.a[*].b', 'array<int>') " +
+                "from T where id = 1")
+            assert(mixed.collect().toSeq.map(_.toSeq) == Seq(Seq(7, Seq(1, 3))))
+            val scanned = assertShreddedStruct(
+              scanColumnType(mixed.queryExecution.optimizedPlan, "v"),
+              expectFullVariantSlot = true)
+            assert(scanned.fields.exists(_.dataType == IntegerType), scanned)
+            assert(!scanned.existsRecursively(_.isInstanceOf[ArrayType]), scanned)
+
+            // It is not hoisted out of an aggregate function either.
+            val aggregate = sql(
+              "select count(variant_get(v, '$.a[*].b', 'array<int>')) from T")
+            assert(aggregate.collect().toSeq.map(_.toSeq) == Seq(Seq(1L)))
+            val plan = aggregate.queryExecution.optimizedPlan
+            // The scan reads the whole variant, as a variant or as a lone full-variant slot.
+            scanColumnType(plan, "v") match {
+              case VariantType =>
+              case other =>
+                assert(assertShreddedStruct(other, expectFullVariantSlot = true).length == 1, plan)
+            }
+            assert(!plan.exists(_.expressions.exists(_.exists {
+              case a: Alias => a.name.startsWith("_ve")
+              case _ => false
+            })), plan)
+          }
+        }
+      }
+    }
+  }
+
   test("casts of a variant column to FILE are evaluated above the scan") {
     // The Parquet variant readers cannot produce a FILE, so a cast or variant_get to a type that
     // contains a FILE reads the whole variant and converts it in `VariantGet.cast` above the

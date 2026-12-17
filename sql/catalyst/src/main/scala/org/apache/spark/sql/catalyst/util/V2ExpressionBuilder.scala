@@ -414,7 +414,8 @@ class V2ExpressionBuilder(
         case _ =>
           None
       }
-    case v: VariantGet if v.path.foldable =>
+    // A data source is not expected to evaluate a path with `[*]`.
+    case v: VariantGet if v.path.foldable && !v.hasWildcardPath =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))
             if !v.legacyPathBackslashAsLiteral ||

@@ -350,13 +350,17 @@ case class VariantFromEntries(child: Expression)
   }
 }
 
-// A path segment in the `VariantGet` expression represents either an object key access or an array
-// index access.
+// A path segment in the `VariantGet` expression represents an object key access, an array index
+// access, or an access to every element of an array.
 sealed abstract class VariantPathSegment extends Serializable
 
 case class ObjectExtraction(key: String) extends VariantPathSegment
 
 case class ArrayExtraction(index: Int) extends VariantPathSegment
+
+// The `[*]` segment. A path that contains it matches any number of values, see
+// `VariantGet.variantGet`.
+case object ArrayWildcardExtraction extends VariantPathSegment
 
 object VariantPathParser extends RegexParsers {
   private def root: Parser[Char] = '$'
@@ -368,6 +372,9 @@ object VariantPathParser extends RegexParsers {
     } yield {
       ArrayExtraction(index.toInt)
     }
+
+  // Parse the wildcard segment `[*]`.
+  private def wildcard: Parser[VariantPathSegment] = "[*]" ^^^ ArrayWildcardExtraction
 
   override def skipWhitespace: Boolean = false
 
@@ -442,8 +449,9 @@ object VariantPathParser extends RegexParsers {
     result.append(quote).append(']').toString
   }
 
-  private val escapedParser = phrase(root ~> rep(escapedKey | index))
-  private val literalBackslashParser = phrase(root ~> rep(literalBackslashKey | index))
+  private val escapedParser = phrase(root ~> rep(escapedKey | index | wildcard))
+  private val literalBackslashParser =
+    phrase(root ~> rep(literalBackslashKey | index | wildcard))
 
   def parse(
       str: String,
@@ -600,6 +608,17 @@ case class VariantGet(
     }
   }
 
+  /**
+   * Whether `path` is a constant that contains `[*]`. Such an extraction is evaluated only by this
+   * expression: it is not pushed into a scan or to a data source. An invalid path is not reported
+   * here, it fails when the expression is evaluated.
+   */
+  @transient lazy val hasWildcardPath: Boolean = path.foldable && (path.eval() match {
+    case null => false
+    case p => VariantPathParser.parse(p.toString, legacyPathBackslashAsLiteral)
+      .exists(_.contains(ArrayWildcardExtraction))
+  })
+
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(VARIANT_GET)
 
   override def inputTypes: Seq[AbstractDataType] =
@@ -743,15 +762,53 @@ case object VariantGet {
       dataType: DataType,
       castArgs: VariantCastArgs): Any = {
     var v = new Variant(input.getValue, input.getMetadata)
-    for (path <- parsedPath) {
-      v = path match {
+    for (i <- parsedPath.indices) {
+      v = parsedPath(i) match {
         case ObjectExtraction(key) if v.getType == Type.OBJECT => v.getFieldByKey(key)
         case ArrayExtraction(index) if v.getType == Type.ARRAY => v.getElementAtIndex(index)
+        case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
+          return VariantGet.cast(wildcardMatches(v, parsedPath, i), dataType, castArgs)
         case _ => null
       }
       if (v == null) return null
     }
     VariantGet.cast(v, dataType, castArgs)
+  }
+
+  /**
+   * Returns a variant array of every value that `parsedPath` matches from its segment `start` on,
+   * in order. `start` is the first `[*]` of the path and `v` is the array it applies to. A value
+   * with no match for the rest of the path adds nothing, so the result can be empty, and the
+   * matches of several `[*]` are flattened into one array. A variant null is a match.
+   */
+  private def wildcardMatches(
+      v: Variant,
+      parsedPath: Array[VariantPathSegment],
+      start: Int): Variant = {
+    val builder = new VariantBuilder(false)
+    val arrayStart = builder.getWritePos
+    val offsets = new java.util.ArrayList[Integer]()
+    def collect(v: Variant, i: Int): Unit = {
+      if (i == parsedPath.length) {
+        offsets.add(builder.getWritePos - arrayStart)
+        builder.appendVariant(v)
+      } else {
+        parsedPath(i) match {
+          case ObjectExtraction(key) if v.getType == Type.OBJECT =>
+            val field = v.getFieldByKey(key)
+            if (field != null) collect(field, i + 1)
+          case ArrayExtraction(index) if v.getType == Type.ARRAY =>
+            val element = v.getElementAtIndex(index)
+            if (element != null) collect(element, i + 1)
+          case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
+            for (j <- 0 until v.arraySize()) collect(v.getElementAtIndex(j), i + 1)
+          case _ =>
+        }
+      }
+    }
+    collect(v, start)
+    builder.finishWritingArray(arrayStart, offsets)
+    builder.result()
   }
 
   /**
@@ -1032,7 +1089,7 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. Throws an exception if the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches. Throws an exception if the cast fails.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
@@ -1052,6 +1109,8 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
        NULL
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]');
        "hello"
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
+       [1,3]
   """,
   since = "4.0.0",
   group = "variant_funcs"
@@ -1061,7 +1120,7 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
@@ -1083,6 +1142,8 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
        "hello"
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]', 'int');
        NULL
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
+       [1,3]
   """,
   since = "4.0.0",
   group = "variant_funcs"
