@@ -827,6 +827,110 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
     assert(e.getCondition == "INVALID_WHERE_CONDITION")
   }
 
+  test("Outer aggregates in a HAVING subquery with lateral column aliases - grouping sets") {
+    // ROLLUP, CUBE and GROUPING SETS put an Expand under the Aggregate whose outputs the Projects
+    // of the lateral alias rewrite carry. An outer aggregate in a HAVING subquery must still be
+    // pointed at the output of that Aggregate, so that every query returns the rows of its
+    // written-out form, also for the grand total row, where k is null. The subqueries reference
+    // no grouping column of the outer query.
+    withTempView("sales", "thresholds") {
+      sql("CREATE TEMPORARY VIEW sales AS SELECT * FROM VALUES ('a', 1), ('a', 5), ('b', 2), " +
+        "('b', 3), ('c', 7) AS sales(k, v)")
+      sql("CREATE TEMPORARY VIEW thresholds AS " +
+        "SELECT * FROM VALUES (4), (2), (6) AS thresholds(th)")
+      // max(v) is 5, 3 and 7 for a, b and c, and 7 for the grand total, whose count(*) is 5.
+      Seq(
+        // (GROUP BY, SELECT list, the SELECT list with its lateral aliases written out, HAVING,
+        // result)
+        ("ROLLUP(k)",
+          "k, count(*) AS cnt, cnt > 1 AS multi",
+          "k, count(*) AS cnt, count(*) > 1 AS multi",
+          "EXISTS (SELECT 1 FROM thresholds WHERE thresholds.th <= max(sales.v) - 2)",
+          Row("a", 2, true) :: Row("c", 1, false) :: Row(null, 5, true) :: Nil),
+        // The outer aggregate is also aliased and referenced in the SELECT list. The grand total
+        // row is dropped.
+        ("CUBE(k)",
+          "k, max(v) AS mv, mv > 4 AS big",
+          "k, max(v) AS mv, max(v) > 4 AS big",
+          "EXISTS (SELECT 1 FROM thresholds WHERE thresholds.th = max(sales.v) + 1)",
+          Row("a", 5, true) :: Row("b", 3, false) :: Nil),
+        // A lateral alias over grouping(k), and a scalar subquery.
+        ("GROUPING SETS ((k), ())",
+          "k, grouping(k) AS g, count(*) AS cnt, cnt + g AS cg",
+          "k, grouping(k) AS g, count(*) AS cnt, count(*) + grouping(k) AS cg",
+          "(SELECT count(*) FROM thresholds WHERE thresholds.th < max(sales.v)) = 3",
+          Row("c", 0, 1, 1) :: Row(null, 1, 5, 6) :: Nil),
+        // The HAVING condition also calls grouping(k), which drops the grand total row.
+        ("GROUPING SETS ((k), ())",
+          "k, count(*) AS cnt, cnt > 1 AS multi",
+          "k, count(*) AS cnt, count(*) > 1 AS multi",
+          "EXISTS (SELECT 1 FROM thresholds WHERE thresholds.th <= max(sales.v) - 2) AND " +
+            "grouping(k) = 0",
+          Row("a", 2, true) :: Row("c", 1, false) :: Nil)
+      ).foreach { case (groupBy, selectList, inlineSelectList, having, expected) =>
+        def query(list: String): String =
+          s"SELECT $list FROM sales GROUP BY $groupBy HAVING $having"
+        checkAnswer(sql(query(inlineSelectList)), expected)
+        // The single-pass analyzer does not resolve the queries with lateral column aliases yet.
+        withSQLConf(
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+          checkAnswer(sql(query(selectList)), expected)
+        }
+      }
+    }
+  }
+
+  test("Outer aggregates in a HAVING subquery with lateral column aliases - FILTER and DISTINCT " +
+    "aggregates") {
+    // An outer aggregate in a HAVING subquery must be pointed only at the output of the aggregate
+    // with the same FILTER clause and DISTINCT flag. In the first two queries, the subquery
+    // references a plain aggregate that the SELECT list holds only with a FILTER clause or with
+    // DISTINCT, and the plain aggregate is added to the Aggregate after them. In the last two, it
+    // references the aggregate with the FILTER clause or with DISTINCT, which the SELECT list
+    // holds after the plain aggregate. So a match that ignored the FILTER clause or DISTINCT
+    // would find the wrong aggregate first, and each query would return other rows.
+    withTempView("sales", "thresholds") {
+      // Group a holds the value 1 twice, so that count(DISTINCT v) differs from count(v).
+      sql("CREATE TEMPORARY VIEW sales AS SELECT * FROM VALUES ('a', 1), ('a', 1), ('a', 5), " +
+        "('b', 2), ('b', 3), ('c', 7) AS sales(k, v)")
+      sql("CREATE TEMPORARY VIEW thresholds AS " +
+        "SELECT * FROM VALUES (4), (2), (6) AS thresholds(th)")
+      // For a, b and c, max(v) is 5, 3 and 7, max(v) FILTER (WHERE v < 5) is 1, 3 and null,
+      // count(v) is 3, 2 and 1, and count(DISTINCT v) is 2, 2 and 1.
+      val filtered = "max(v) FILTER (WHERE v < 5)"
+      Seq(
+        // (SELECT list, the SELECT list with its lateral aliases written out, HAVING, result)
+        (s"k, $filtered AS mf, coalesce(mf, 0) + 1 AS mf1",
+          s"k, $filtered AS mf, coalesce($filtered, 0) + 1 AS mf1",
+          "EXISTS (SELECT 1 FROM thresholds WHERE thresholds.th <= max(sales.v))",
+          Row("a", 1, 2) :: Row("b", 3, 4) :: Row("c", null, 1) :: Nil),
+        ("k, count(DISTINCT v) AS cd, cd + 1 AS cd1",
+          "k, count(DISTINCT v) AS cd, count(DISTINCT v) + 1 AS cd1",
+          "EXISTS (SELECT 1 FROM thresholds WHERE thresholds.th = count(sales.v) + 1)",
+          Row("a", 2, 3) :: Row("c", 1, 2) :: Nil),
+        (s"k, max(v) AS m, $filtered AS mf, m + coalesce(mf, 0) AS s",
+          s"k, max(v) AS m, $filtered AS mf, max(v) + coalesce($filtered, 0) AS s",
+          "EXISTS (SELECT 1 FROM thresholds " +
+            "WHERE thresholds.th = (max(sales.v) FILTER (WHERE sales.v < 5)) * 2)",
+          Row("a", 5, 1, 6) :: Row("b", 3, 3, 6) :: Nil),
+        ("k, count(v) AS c, count(DISTINCT v) AS cd, c + cd AS s",
+          "k, count(v) AS c, count(DISTINCT v) AS cd, count(v) + count(DISTINCT v) AS s",
+          "EXISTS (SELECT 1 FROM thresholds WHERE thresholds.th = count(DISTINCT sales.v) + 2)",
+          Row("a", 3, 2, 5) :: Row("b", 2, 2, 4) :: Nil)
+      ).foreach { case (selectList, inlineSelectList, having, expected) =>
+        def query(list: String): String = s"SELECT $list FROM sales GROUP BY k HAVING $having"
+        checkAnswer(sql(query(inlineSelectList)), expected)
+        // The single-pass analyzer does not resolve the queries with lateral column aliases yet.
+        withSQLConf(
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+          checkAnswer(sql(query(selectList)), expected)
+        }
+      }
+    }
+  }
+
   test("Outer aggregates in a HAVING subquery with the outer reference updates over Projects " +
     "disabled") {
     // With the configuration off, the analyzer handles HAVING subqueries as in earlier releases:

@@ -301,6 +301,37 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     }
   }
 
+  test("EXISTS predicate subquery over a select of an aggregation that drops the outer " +
+    "aggregate") {
+    // The select drops md, the column that the aggregation computes as `max(dept)`, so no output
+    // of the select carries the outer aggregate `max(dept.outer())`. It stays in the condition of
+    // the subquery, which fails as in earlier releases, with or without a generator in the
+    // select, whether the outer reference updates over Projects are on or off. With md selected,
+    // the filter returns rows.
+    val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
+    val s = Seq(2, 3).toDF("x")
+    val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
+    def exists: Column = s.where($"x" > max($"dept".outer())).exists()
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> enabled) {
+        Seq(
+          agg.select($"dept"),
+          agg.select($"dept", explode(array(lit(1), lit(2))).as("e"))
+        ).foreach { select =>
+          checkError(
+            exception = intercept[AnalysisException](select.where(exists)),
+            condition = "INVALID_WHERE_CONDITION",
+            parameters = Map(
+              "condition" -> "\"(x > max(outer(dept)))\"",
+              "expressionList" -> "max(outer(dept))"))
+        }
+      }
+    }
+    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      checkAnswer(agg.select($"dept", $"md").where(exists), Row(1, 1) :: Row(2, 2) :: Nil)
+    }
+  }
+
   test("EXISTS predicate subquery over a select of an aggregation that carries an outer " +
     "aggregate") {
     // count(*) without outer columns is an aggregate of the subquery, which its condition cannot
