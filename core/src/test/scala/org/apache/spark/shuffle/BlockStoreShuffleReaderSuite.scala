@@ -162,13 +162,17 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
    * @param listedMapIndex the map index that the blocks of map output `m` are listed with.
    * @param remoteMapIndexes map outputs served by a remote block store.
    * @param localBuffers collects the buffers of the local map outputs, to check their release.
+   * @param remoteBuffers collects the buffers of the remote map outputs, to check their release.
+   * @param taskContext the context of the reading task.
    */
   private def mapOutputReader(
       mapValues: Seq[Seq[Int]],
       numReducePartitions: Int = 1,
       listedMapIndex: Int => Int = identity,
       remoteMapIndexes: Set[Int] = Set.empty,
-      localBuffers: mutable.Buffer[RecordingManagedBuffer] = mutable.Buffer.empty)
+      localBuffers: mutable.Buffer[RecordingManagedBuffer] = mutable.Buffer.empty,
+      remoteBuffers: mutable.Buffer[RecordingManagedBuffer] = mutable.Buffer.empty,
+      taskContext: TaskContext = TaskContext.empty())
     : BlockStoreShuffleReader[Int, Int] = {
     val testConf = new SparkConf(false)
     sc = new SparkContext("local", "test", testConf)
@@ -209,8 +213,12 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
     if (remoteBlocks.nonEmpty) {
       // The mocked client returns the requested remote buffers synchronously, without network I/O.
       val transfer = mock(classOf[BlockStoreClient])
+      // The served buffers are recording wrappers, so that the test can check that the fetcher
+      // releases each fetched remote buffer.
       val buffersById = remoteBlocks.map { case ((blockId, _, _), buffer) =>
-        blockId.toString -> buffer
+        val recordingBuffer = new RecordingManagedBuffer(buffer)
+        remoteBuffers += recordingBuffer
+        blockId.toString -> recordingBuffer
       }.toMap
       when(blockManager.blockStoreClient).thenReturn(transfer)
       when(transfer.fetchBlocks(any(), any(), any(), any(), any(), any())).thenAnswer {
@@ -235,7 +243,6 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
       new SparkConf()
         .set(config.SHUFFLE_COMPRESS, false)
         .set(config.SHUFFLE_SPILL_COMPRESS, false))
-    val taskContext = TaskContext.empty()
     val blocksByAddress = Seq(
       localBlockManagerId -> localBlocks.map(_._1).reverse,
       remoteBlockManagerId -> remoteBlocks.map(_._1).reverse).filter(_._2.nonEmpty)
@@ -243,7 +250,7 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
       shuffleHandle,
       blocksByAddress.iterator,
       taskContext,
-      taskContext.taskMetrics.createTempShuffleReadMetrics(),
+      taskContext.taskMetrics().createTempShuffleReadMetrics(),
       serializerManager,
       blockManager)
   }
@@ -295,6 +302,42 @@ class BlockStoreShuffleReaderSuite extends SparkFunSuite with LocalSparkContext 
     assert(localBuffers.size === numMaps)
     localBuffers.foreach { buffer =>
       assert(buffer.callsToRetain === 1)
+      assert(buffer.callsToRelease === 1)
+    }
+  }
+
+  test("readMapOutputs() releases the blocks of remote map outputs that are closed without " +
+    "being read") {
+    val numMaps = 6
+    val localBuffers = mutable.Buffer.empty[RecordingManagedBuffer]
+    val remoteBuffers = mutable.Buffer.empty[RecordingManagedBuffer]
+    val taskContext = TaskContext.empty()
+    val reader = mapOutputReader(
+      (0 until numMaps).map(mapIndex => 0 to 10),
+      remoteMapIndexes = Set(1, 3, 4),
+      localBuffers = localBuffers,
+      remoteBuffers = remoteBuffers,
+      taskContext = taskContext)
+    val (mapIndexes, mapOutputs) = reader.readMapOutputs()
+    // Closing a map output must let the fetcher move on to the next one, so this ends only if
+    // the blocks are released. The assertions do not depend on the order the map outputs arrive.
+    val closedMapIndexes = mapOutputs.map { case (mapIndex, _, close) =>
+      close()
+      mapIndex
+    }.toList
+    assert(mapIndexes.toSeq === (0 until numMaps))
+    assert(closedMapIndexes.sorted === (0 until numMaps))
+    assert(localBuffers.size === 3)
+    assert(remoteBuffers.size === 3)
+    // The buffers are released by closing the map outputs, not by the end of the task, which
+    // would release any buffer left over and so hide a leak.
+    (localBuffers ++ remoteBuffers).foreach { buffer =>
+      assert(buffer.callsToRetain === 1)
+      assert(buffer.callsToRelease === 1)
+    }
+    // Ending the task finds nothing left to release, so no buffer leaks or is released twice.
+    taskContext.markTaskCompleted(None)
+    (localBuffers ++ remoteBuffers).foreach { buffer =>
       assert(buffer.callsToRelease === 1)
     }
   }
