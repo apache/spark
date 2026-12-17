@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThan, Literal}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{Decimal, IntegerType}
 import org.apache.spark.sql.vectorized.{ColumnarArray, ColumnarBatch, ColumnarMap, ColumnVector}
@@ -36,11 +37,11 @@ class ColumnarToRowExecSuite extends SparkFunSuite {
     private def unused = throw new UnsupportedOperationException("not used by advanceBatch")
     override def hasNull: Boolean = unused
     override def numNulls(): Int = unused
-    override def isNullAt(rowId: Int): Boolean = unused
+    override def isNullAt(rowId: Int): Boolean = false
     override def getBoolean(rowId: Int): Boolean = unused
     override def getByte(rowId: Int): Byte = unused
     override def getShort(rowId: Int): Short = unused
-    override def getInt(rowId: Int): Int = unused
+    override def getInt(rowId: Int): Int = rowId
     override def getLong(rowId: Int): Long = unused
     override def getFloat(rowId: Int): Float = unused
     override def getDouble(rowId: Int): Double = unused
@@ -56,6 +57,22 @@ class ColumnarToRowExecSuite extends SparkFunSuite {
     val vector = new RecordingColumnVector
     val batch = new ColumnarBatch(Array[ColumnVector](vector), numRows)
     (batch, vector)
+  }
+
+  test("interpreted filtering counts rows and releases even a fully rejected batch") {
+    val k = AttributeReference("k", IntegerType, nullable = false)()
+    val batches = new SQLMetric("sum")
+    val rows = new SQLMetric("sum")
+    val matches = new SQLMetric("sum")
+    val filter = new FilterEvaluatorFactory(GreaterThan(k, Literal(0)), Seq(k), matches)
+    val evaluator = new ColumnarToRowEvaluatorFactory(Seq(k), rows, batches, Some(filter))
+      .createEvaluator()
+    val (first, firstVector) = newBatch(1)
+    val (second, secondVector) = newBatch(3)
+
+    assert(evaluator.eval(0, Iterator(first, second)).map(_.getInt(0)).toList == List(1, 2))
+    assert(batches.value == 2 && rows.value == 4 && matches.value == 2)
+    assert(firstVector.closeIfFreeableCalls == 1 && secondVector.closeIfFreeableCalls == 1)
   }
 
   test("advanceBatch releases the current batch and fetches the next, bumping metrics") {

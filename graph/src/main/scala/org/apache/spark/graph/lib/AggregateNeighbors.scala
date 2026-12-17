@@ -122,6 +122,8 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
 
   private var jobDescriptionPrefix: Option[String] = None
 
+  private var workDir: Option[String] = None
+
   private def sparkSession: SparkSession = graph.vertices.sparkSession
 
   /**
@@ -429,6 +431,39 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
     jobDescriptionPrefix.getOrElse(DEFAULT_JOB_DESCRIPTION_PREFIX)
 
   /**
+   * Sets the working directory for the files of the DISK mode of "spark.graph.staticDataMode".
+   * When it is not set, "spark.graph.workDir" is used and, if that is not set either, the
+   * checkpoint directory of the `SparkContext`. Each run uses its own subdirectory and deletes it
+   * before it returns. Reliable checkpoints (see `setUseLocalCheckpoints`) are not affected: they
+   * always use the checkpoint directory of the `SparkContext`.
+   *
+   * @param value
+   *   a directory path, for example on a distributed file system, not empty
+   * @return
+   *   this instance, for chaining
+   * @throws java.lang.IllegalArgumentException
+   *   if `value` is null or empty
+   *
+   * @since 4.5.0
+   */
+  def setWorkDir(value: String): this.type = {
+    require(value != null && value.nonEmpty, "workDir must not be null or empty.")
+    workDir = Some(value)
+    this
+  }
+
+  /**
+   * Gets the working directory for the files of the DISK mode of "spark.graph.staticDataMode".
+   *
+   * @return
+   *   the first that is set of: the directory set with `setWorkDir`, "spark.graph.workDir" and
+   *   the checkpoint directory of the `SparkContext`; `None` if none of them is set
+   *
+   * @since 4.5.0
+   */
+  def getWorkDir: Option[String] = ParquetCheckpointer.workDir(sparkSession, workDir)
+
+  /**
    * Runs the aggregation. This is an eager operation that runs several Spark jobs for every hop.
    * The jobs have descriptions such as "AggregateNeighbors: iteration 2 / 5" in the Spark UI,
    * with the prefix from `getJobDescriptionPrefix`. The job description of the caller is restored
@@ -443,12 +478,17 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
    * The result does not contain the starting vertex: add an accumulator for it if needed, for
    * example `addAccumulator("start", col("id"), col("start"))`.
    *
-   * The intermediate data is kept as configured by "spark.graph.staticDataMode". The result is
-   * checkpointed (a local checkpoint if `getUseLocalCheckpoints` is true) before it is returned,
-   * so it does not depend on the intermediate data, and it does not need to be released. A local
-   * checkpoint is lost together with the executors that store it, and reading the result fails
-   * after that. In the MEMORY mode, the intermediate data is persisted with
-   * `getIntermediateStorageLevel`, and its lineage is cut every `getCheckpointInterval` hops.
+   * The intermediate data is kept as configured by "spark.graph.staticDataMode". In the MEMORY
+   * mode, it is persisted with `getIntermediateStorageLevel`, and its lineage is cut every
+   * `getCheckpointInterval` hops. The result is checkpointed (a local checkpoint if
+   * `getUseLocalCheckpoints` is true) before it is returned, so it does not depend on the
+   * intermediate data.
+   *
+   * The result is a checkpoint that the caller owns. A local checkpoint keeps its blocks on the
+   * executors until the result is garbage collected; it is lost together with the executors that
+   * store it, and reading the result fails after that. A reliable checkpoint keeps its files in
+   * the checkpoint directory of the `SparkContext`, after the result is garbage collected as
+   * well, unless "spark.cleaner.referenceTracking.cleanCheckpoints" is true.
    *
    * @return
    *   the checkpointed result
@@ -458,8 +498,9 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
    *   if an accumulator name is a vertex column name, an internal name, or the name of another
    *   accumulator
    * @throws org.apache.spark.SparkException
-   *   if a checkpoint is needed and neither "spark.graph.workDir" nor the checkpoint directory of
-   *   the `SparkContext` is set
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` if no working directory is set in the DISK mode (see
+   *   `setWorkDir`), or the checkpoint directory of the `SparkContext` is not set for reliable
+   *   checkpoints
    *
    * @since 4.5.0
    */
@@ -608,7 +649,8 @@ class AggregateNeighbors private[graph] (private val graph: GraphFrame) {
   private def newCheckpointer(
       spark: SparkSession,
       mode: GraphConf.StaticDataMode.Value): GraphCheckpointer = mode match {
-    case GraphConf.StaticDataMode.DISK => ParquetCheckpointer(spark, "aggregate-neighbors")
+    case GraphConf.StaticDataMode.DISK =>
+      ParquetCheckpointer(spark, "aggregate-neighbors", workDir)
     case GraphConf.StaticDataMode.MEMORY =>
       new PersistCheckpointer(spark, getIntermediateStorageLevel)
   }

@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.analysis.RelationResolution
 import org.apache.spark.sql.catalyst.catalog.UnresolvedCatalogRelation
 import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, LogicalPlan, SubqueryAlias}
 import org.apache.spark.sql.connector.catalog.CatalogManager
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * The [[BridgedRelationMetadataProvider]] is a [[RelationMetadataProvider]] that just reuses
@@ -51,12 +52,17 @@ class BridgedRelationMetadataProvider(
   }
 
   private def updateRelationsWithResolvedMetadata(): Unit = {
+    val conf = SQLConf.get
+    val firstClass = conf.charVarcharFirstClassTypes
+    val keepV2 = conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)
     analyzerBridgeState.relationsWithResolvedMetadata.forEach(
       (bridgeRelationId, relationWithResolvedMetadata) => {
         if (viewResolver.getViewResolutionContext
             .flatMap(_.catalogAndNamespace)
             .getOrElse(Seq.empty)
-          == bridgeRelationId.catalogAndNamespace) {
+          == bridgeRelationId.catalogAndNamespace &&
+          bridgeRelationId.charVarcharFirstClassTypes == firstClass &&
+          bridgeRelationId.keepCharVarcharTypesInV2Views == keepV2) {
           relationsWithResolvedMetadata.put(
             relationIdFromUnresolvedRelation(bridgeRelationId.unresolvedRelation),
             visitUnderSubqueryAlias(relationWithResolvedMetadata)({ relation =>

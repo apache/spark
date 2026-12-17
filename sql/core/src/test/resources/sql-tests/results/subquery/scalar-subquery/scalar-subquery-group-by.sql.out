@@ -638,6 +638,14 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+set spark.sql.analyzer.singlePassResolver.enabledTentatively = false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.analyzer.singlePassResolver.enabledTentatively	false
+
+
+-- !query
 set spark.sql.analyzer.singlePassResolver.dualRunWithLegacy = false
 -- !query schema
 struct<key:string,value:string>
@@ -666,6 +674,14 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 -- !query
 reset spark.sql.analyzer.singlePassResolver.dualRunWithLegacy
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+reset spark.sql.analyzer.singlePassResolver.enabledTentatively
 -- !query schema
 struct<>
 -- !query output
