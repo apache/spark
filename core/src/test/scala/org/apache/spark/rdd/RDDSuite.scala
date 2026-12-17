@@ -289,6 +289,36 @@ class RDDSuite extends SparkFunSuite with SharedSparkContext with Eventually {
     }
   }
 
+  test("SPARK-63046: treeAggregate with finish") {
+    val rdd = sc.makeRDD(-1000 until 1000, 10)
+    def seqOp: (Long, Int) => Long = (c: Long, x: Int) => c + x
+    def combOp: (Long, Long) => Long = (c1: Long, c2: Long) => c1 + c2
+    // finish returns the sum and whether it ran in a task (on an executor)
+    def finish: Long => (Long, Boolean) = (c: Long) => (c, TaskContext.get() != null)
+    for (depth <- 1 until 10) {
+      assert(rdd.treeAggregate(0L, depth)(seqOp, combOp, finish) === ((-1000L, true)))
+      assert(rdd.coalesce(1).treeAggregate(0L, depth)(seqOp, combOp, finish) ===
+        ((-1000L, true)))
+    }
+    // An RDD whose partitions are all empty: finish(zeroValue) runs on an executor
+    assert(sc.makeRDD(Seq.empty[Int], 4).treeAggregate(0L, 2)(seqOp, combOp, finish) ===
+      ((0L, true)))
+    // An RDD with no partitions: finish(zeroValue) runs on the driver
+    assert(sc.emptyRDD[Int].treeAggregate(0L, 2)(seqOp, combOp, finish) === ((0L, false)))
+  }
+
+  test("SPARK-63046: treeAggregate with finish and ops modifying first args") {
+    def op: (Array[Int], Array[Int]) => Array[Int] = { (c: Array[Int], x: Array[Int]) =>
+      c(0) += x(0)
+      c
+    }
+    def finish: Array[Int] => Int = (c: Array[Int]) => c(0)
+    for (numPartitions <- Seq(1, 10); depth <- 1 until 10) {
+      val rdd = sc.makeRDD(-1000 until 1000, numPartitions).map(x => Array(x))
+      assert(rdd.treeAggregate(Array(0), depth)(op, op, finish) === -1000)
+    }
+  }
+
   test("treeReduce") {
     val rdd = sc.makeRDD(-1000 until 1000, 10)
     for (depth <- 1 until 10) {
