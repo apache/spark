@@ -40,9 +40,10 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  * As the timestamp is evaluated once, a CTE that the evaluated subquery reads, directly or
  * through another CTE that it reads, cannot reference a column of an outer query, and a
  * MATERIALIZED one cannot also be read by the rest of the query, as it would be evaluated once
- * for the subquery and once more for the other reads. A CTE that is added only because an
- * unread CTE references it, such as an unread CTE of the subquery's own WITH clause, is not
- * evaluated, so neither restriction applies to it.
+ * for the subquery and once more for the other reads. The latter also holds for a MATERIALIZED
+ * CTE that is defined inside a CTE that the subquery reads, e.g. in a subquery expression of it.
+ * A CTE that is added only because an unread CTE references it, such as an unread CTE of the
+ * subquery's own WITH clause, is not evaluated, so neither restriction applies to it.
  */
 class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -139,13 +140,12 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   }
 
   /** Returns the ids of the CTEs that `plan` references but does not define. */
-  private def outerCTEIds(plan: LogicalPlan): Seq[Long] = {
+  private def outerCTEIds(plan: LogicalPlan): Set[Long] = {
     val (defIds, refIds) = plan.collectWithSubqueries {
       case cteDef: CTERelationDef => Left(cteDef.id)
       case ref: CTERelationRef => Right(ref.cteId)
     }.partitionMap(identity)
-    val definedIds = defIds.toSet
-    refIds.filterNot(definedIds.contains).distinct
+    refIds.toSet -- defIds
   }
 
   /**
@@ -154,8 +154,16 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
    * subquery reads count, not those that only an unread CTE of its own WITH clause reads, which
    * are added so that the plan defines every CTE that it references, but are not evaluated. A
    * definition that references a column of an outer query fails first, then a MATERIALIZED
-   * definition that `plan` also reads from outside `subquery`. `cteDefsById` has the CTE
-   * definitions of `plan` by id.
+   * definition that `plan` also reads from outside `subquery`. The MATERIALIZED definitions
+   * include the ones that are defined inside a definition that the subquery reads, e.g. in a
+   * subquery expression of it: they are not in `defs`, but are evaluated with it. `cteDefsById`
+   * has the CTE definitions of `plan` by id.
+   *
+   * TODO: A read that is not in `plan` yet is missed, so a MATERIALIZED definition is evaluated
+   * once for the subquery and once more for that read. CTE substitution defers the lookup of a
+   * relation named by an IDENTIFIER clause with a non-literal name, and a subquery expression of
+   * an operator above the time travel, e.g. in its SELECT list, is resolved only after the time
+   * travel, which is resolved after its timestamp is evaluated.
    */
   private def checkAddedCTEDefs(
       defs: Seq[CTERelationDef],
@@ -163,19 +171,18 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
       ts: Expression,
       plan: LogicalPlan,
       cteDefsById: => Map[Long, CTERelationDef]): Unit = {
-    val evaluatedDefs = if (defs.isEmpty) {
-      Nil
-    } else {
-      val evaluatedIds = cteIdsRead(subquery.plan, None, cteDefsById)
-      defs.filter(d => evaluatedIds.contains(d.id))
-    }
+    val evaluatedIds =
+      if (defs.isEmpty) Set.empty[Long] else cteIdsRead(subquery.plan, None, cteDefsById)
+    val evaluatedDefs = defs.filter(d => evaluatedIds.contains(d.id))
     // A definition references a column of an outer query if it does so at its own operator level,
     // which is what `MaterializedCTECheck` checks for a MATERIALIZED definition.
     if (evaluatedDefs.exists(MaterializedCTECheck.findOuterReference(_).isDefined)) {
       throw QueryCompilationErrors.invalidTimestampExprForTimeTravel(
         "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.COLUMN_REFERENCE", ts)
     }
-    val materializedDefs = evaluatedDefs.filter(_.materialized.contains(true))
+    // In the order of the CTE ids, so that the same definition fails for the same query.
+    val materializedDefs = evaluatedIds.toSeq.sorted.flatMap(cteDefsById.get)
+      .filter(_.materialized.contains(true))
     if (materializedDefs.nonEmpty) {
       val readIds = cteIdsRead(plan, Some(subquery.exprId), cteDefsById)
       materializedDefs.find(d => readIds.contains(d.id)).foreach { cteDef =>

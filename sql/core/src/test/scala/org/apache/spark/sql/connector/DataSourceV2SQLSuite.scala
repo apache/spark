@@ -5001,6 +5001,28 @@ class DataSourceV2SQLSuiteV1Filter
         sql(s"WITH $cutoff SELECT tt.id, cutoff.n FROM t TIMESTAMP AS OF " +
           s"(WITH unread AS (SELECT ts FROM cutoff) SELECT $ts2Literal) AS tt, cutoff"),
         Seq(Row(7, 42), Row(8, 42)))
+      // A MATERIALIZED CTE that is defined inside a CTE that the subquery reads, in a scalar
+      // subquery or in a derived table of it, is evaluated with that CTE, so the subquery and
+      // the rest of the query cannot both read that CTE either.
+      val nested = s"m AS MATERIALIZED (SELECT $ts2Literal AS ts)"
+      Seq(
+        s"cutoff AS (SELECT (WITH $nested SELECT ts FROM m) AS ts)",
+        s"cutoff AS (SELECT ts FROM (WITH $nested SELECT ts FROM m))"
+      ).foreach { nestedCutoff =>
+        val query = s"WITH $nestedCutoff SELECT tt.id, cutoff.ts FROM t $asOfCutoff AS tt, cutoff"
+        checkError(
+          exception = analysisException(query),
+          condition = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
+          parameters = Map("cteName" -> "`m`"),
+          context = ExpectedContext(
+            fragment = nested,
+            start = query.indexOf(nested),
+            stop = query.indexOf(nested) + nested.length - 1))
+        // The query works when only the subquery reads the CTE that defines the MATERIALIZED CTE.
+        checkAnswer(
+          sql(s"WITH $nestedCutoff SELECT * FROM t $asOfCutoff"),
+          Seq(Row(7), Row(8)))
+      }
     }
   }
 
