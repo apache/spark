@@ -987,6 +987,29 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     }
   }
 
+  test("SPARK-63024: ArraySort comparator returning null reports both compared values") {
+    // TimSort first compares a[1] with a[0], which fixes the expected value order below.
+    withSQLConf(
+        SQLConf.LEGACY_ALLOW_NULL_COMPARISON_RESULT_IN_ARRAY_SORT.key -> "false") {
+      // The error message should show both elements, not the first one twice.
+      checkErrorInExpression[SparkException](
+        expression = arraySort(Literal.create(Seq(3, 2, 1)),
+          (_, _) => Literal.create(null, IntegerType)),
+        condition = "COMPARATOR_RETURNS_NULL",
+        parameters = Map("firstValue" -> "2", "secondValue" -> "3")
+      )
+
+      // A null element should not turn the error into a NullPointerException.
+      checkErrorInExpression[SparkException](
+        expression = arraySort(
+          Literal.create(Seq(3, null, 1), ArrayType(IntegerType)),
+          (left, right) => Subtract(left, right)),
+        condition = "COMPARATOR_RETURNS_NULL",
+        parameters = Map("firstValue" -> "null", "secondValue" -> "3")
+      )
+    }
+  }
+
   test("Return type of the given function has to be IntegerType") {
     val comparator = {
       val comp = ArraySort.comparator _
