@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, NullType, ShortType, StringType, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 
 class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -220,6 +220,18 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       override def deserialize(datum: Any): Integer = datum.asInstanceOf[Integer]
       override def userClass: Class[Integer] = classOf[Integer]
     }
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
+    class NumberUDT(underlying: DataType) extends UserDefinedType[Any] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Any): Any = obj
+      override def deserialize(datum: Any): Any = datum
+      override def userClass: Class[Any] = classOf[Any]
+    }
     def function(declared: DataType)(read: InternalRow => Int): ScalarFunction[Int] =
       new ScalarFunction[Int] {
         override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
@@ -246,11 +258,43 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         InternalRow(5), structField, true),
       ("a user-defined type against its sqlType", new IntUDT, IntegerType, 5,
         (row: InternalRow) => row.getInt(1), true),
-      // At the top level the function gets the `Decimal` itself, so a key of the declared scale
-      // with more precision, e.g. a cogroup's, is taken.
+      // SPARK-61812: a decimal of the declared scale is taken with no more precision than
+      // declared, whose cast keeps every value. At the top level the function gets the `Decimal`
+      // itself, so either storage goes.
       ("a decimal with more precision at the declared scale",
         DecimalType(12, 2), DecimalType(10, 2), Decimal(BigDecimal("123.45"), 12, 2),
-        unscaled(_.getDecimal(1, 10, 2)), true),
+        structField, false),
+      ("a decimal with more precision, stored as bytes against a long",
+        DecimalType(20, 2), DecimalType(18, 2), Decimal(BigDecimal("123.45"), 20, 2),
+        structField, false),
+      ("a decimal with more precision, both stored as bytes",
+        DecimalType(38, 10), DecimalType(20, 10), Decimal(BigDecimal("123.45"), 38, 10),
+        structField, false),
+      ("a decimal with less precision, stored as a long against bytes",
+        DecimalType(18, 2), DecimalType(20, 2), Decimal(BigDecimal("123.45"), 18, 2),
+        unscaled(_.getDecimal(1, 20, 2)), true),
+      // Two instances of one user-defined type are equal whatever their `sqlType`, so they are
+      // compared by their stored types, at the top level and nested.
+      ("a user-defined type over a decimal with more precision than it declares",
+        new DecimalUDT(DecimalType(12, 2)), new DecimalUDT(DecimalType(10, 2)),
+        Decimal(BigDecimal("123.45"), 12, 2), structField, false),
+      ("a user-defined type over a decimal with less precision than it declares",
+        new DecimalUDT(DecimalType(10, 2)), new DecimalUDT(DecimalType(12, 2)),
+        Decimal(BigDecimal("123.45"), 10, 2), unscaled(_.getDecimal(1, 12, 2)), true),
+      ("a nested user-defined type over a decimal with more precision than it declares",
+        struct("d", new DecimalUDT(DecimalType(12, 2))),
+        struct("d", new DecimalUDT(DecimalType(10, 2))),
+        InternalRow(Decimal(BigDecimal("0.05"), 12, 2)), structField, false),
+      // A narrower number is cast to the declared type, see `atDeclaredType`, but a user-defined
+      // type's value is not: one over an `INT` would be read as a `BIGINT` as it is.
+      ("a user-defined type over an INT against itself over a BIGINT",
+        new NumberUDT(IntegerType), new NumberUDT(LongType), 5, structField, false),
+      ("a user-defined type over an INT against a BIGINT",
+        new NumberUDT(IntegerType), LongType, 5, structField, false),
+      ("a nested user-defined type over a decimal with less precision than it declares",
+        struct("d", new DecimalUDT(DecimalType(10, 2))),
+        struct("d", new DecimalUDT(DecimalType(12, 2))), InternalRow(fiveCents),
+        unscaled(_.getStruct(1, 1).getDecimal(0, 12, 2)), true),
       // Nested in an unsafe row, a decimal of up to 18 digits is a `long`, and a wider one bytes,
       // and it is read at the declared precision. So it is taken only with no more precision than
       // declared, and on the same side of 18 digits.
@@ -364,6 +408,128 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-61812: a decimal goes as another one only as its cast keeps it") {
+    // The write path casts an argument to the declared type, so a decimal a function takes as it
+    // is has to be one that cast keeps: of the declared scale with no more precision. A value of
+    // more digits than declared would reach the function as it is, and the write path as `NULL`
+    // or a failure.
+    val types = for (p <- Seq(5, 10, 12, 18, 19, 20, 38); s <- Seq(0, 2, 10) if s <= p)
+      yield DecimalType(p, s)
+    def taken(from: DataType, to: DataType): Boolean = TransformExpression(
+      new ScalarFunction[Int] {
+        override def inputTypes(): Array[DataType] = Array(to)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+        override def canonicalName(): String = "test.bucket"
+        override def produceResult(input: InternalRow): Int = 0
+      }, Seq(BoundReference(0, from, nullable = true))).evaluableFunction.isDefined
+    // The values of the most digits each type holds, so that a cast keeping them keeps every one.
+    def values(t: DecimalType): Seq[Decimal] = {
+      val largest = BigDecimal(BigInt(10).pow(t.precision) - 1, t.scale)
+      Seq(largest, BigDecimal(0), -largest).map(Decimal(_, t.precision, t.scale))
+    }
+    val takenPairs = for (from <- types; to <- types if from != to && taken(from, to))
+      yield (from, to)
+    takenPairs.foreach { case (from, to) =>
+      Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+        values(from).foreach { raw =>
+          assert(Cast(Literal(raw, from), to, None, mode).eval() == raw, s"$from against $to")
+        }
+      }
+    }
+    assert(takenPairs.contains((DecimalType(10, 2), DecimalType(12, 2))) &&
+      takenPairs.contains((DecimalType(18, 2), DecimalType(20, 2))) &&
+      !takenPairs.contains((DecimalType(12, 2), DecimalType(10, 2))), takenPairs)
+  }
+
+  test("SPARK-61812: a cogroup's key takes a decimal of more precision as it is") {
+    // A transform rebuilt over a key of another stored type than the layout's column
+    // (`storedKey`) takes a decimal of the declared scale whatever its precision: the keyed side's
+    // column holds no value of more digits than declared, so a key that has more pairs with
+    // nothing wherever it lands, or, for a marked template, was placed by its digits too, which
+    // for a side reduced onto such a layout holds only if its connector placed such rows by their
+    // raw digits (see `atDeclaredType`), and one that fits is placed by the digits the keyed
+    // side's are.
+    // A user-defined type goes by its `sqlType`. Not one of another scale, nor a nested one of more
+    // precision.
+    class DecimalUDT(underlying: DataType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
+    def bucket(declared: DataType)(read: InternalRow => Long): ScalarFunction[Int] =
+      new ScalarFunction[Int] {
+        override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+        override def canonicalName(): String = "test.bucket"
+        override def produceResult(input: InternalRow): Int =
+          Math.floorMod(read(input), input.getInt(0).toLong).toInt
+      }
+    val unscaledTop = (row: InternalRow) => row.getDecimal(1, 10, 2).toUnscaledLong
+    def struct(dataType: DataType): StructType = new StructType().add("d", dataType)
+    // (what, the key's type, the declared type, whether a marked transform takes it)
+    Seq(
+      ("a decimal with more precision", DecimalType(12, 2), DecimalType(10, 2), true),
+      ("a user-defined type over a decimal with more precision", new DecimalUDT(DecimalType(12, 2)),
+        DecimalType(10, 2), true),
+      ("a decimal with more precision against a user-defined type", DecimalType(12, 2),
+        new DecimalUDT(DecimalType(10, 2)), true),
+      ("a user-defined type over one over a decimal with more precision",
+        new DecimalUDT(new DecimalUDT(DecimalType(12, 2))), DecimalType(10, 2), true),
+      // Two instances of one user-defined type are equal whatever their `sqlType`, so they are
+      // compared by it.
+      ("a user-defined type over a decimal with more precision than it declares",
+        new DecimalUDT(DecimalType(12, 2)), new DecimalUDT(DecimalType(10, 2)), true),
+      ("a decimal of another scale", DecimalType(12, 3), DecimalType(10, 2), false),
+      ("a nested decimal with more precision", struct(DecimalType(12, 2)),
+        struct(DecimalType(10, 2)), false)
+    ).foreach { case (what, keyType, declared, taken) =>
+      val key = BoundReference(0, keyType, nullable = true)
+      val marked = TransformExpression(bucket(declared)(unscaledTop), Seq(key), Some(4),
+        storedKey = true)
+      assert(marked.evaluableFunction.isDefined == taken, what)
+      assert(!marked.copy(storedKey = false).evaluableFunction.isDefined, s"$what, unmarked")
+      if (taken) {
+        def stored(t: DataType): DecimalType = t match {
+          case udt: UserDefinedType[_] => stored(udt.sqlType)
+          case d: DecimalType => d
+        }
+        val k = stored(keyType)
+        val unsafe = UnsafeProjection.create(Seq(key))
+          .apply(InternalRow(Decimal(BigDecimal("0.05"), k.precision, k.scale)))
+        assert(marked.eval(unsafe) == 1, what)
+      }
+    }
+  }
+
+  test("SPARK-61812: a cogroup's key stored as the column is by its bytes alone is not taken") {
+    // `keysStoredAlike` takes a `BINARY` key with a string column, nanosecond timestamps with and
+    // without a time zone for each other, and a `VOID` key with an `INT` column, since a key row
+    // holds, hashes and orders them alike. A function is handed no value whose physical type
+    // differs from the declared one's other than by a decimal's precision: a `BINARY` is read as
+    // another Java class than a string, and a nanosecond timestamp with a time zone, though read as
+    // the same `TimestampNanosVal`, has a physical type of its own. So a transform rebuilt over
+    // such a key is refused even marked (`storedKey`), and a layout over such a column is not
+    // picked for it.
+    Seq[(DataType, DataType)](
+      (BinaryType, StringType),
+      (TimestampLTZNanosType(9), TimestampNTZNanosType(9)),
+      (NullType, IntegerType)
+    ).foreach { case (keyType, declared) =>
+      assert(TransformExpression.keysStoredAlike(keyType, declared), s"$keyType and $declared")
+      val marked = TransformExpression(new ScalarFunction[Int] {
+        override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
+        override def resultType(): DataType = IntegerType
+        override def name(): String = "bucket"
+        override def canonicalName(): String = "test.bucket"
+        override def produceResult(input: InternalRow): Int = 0
+      }, Seq(BoundReference(0, keyType, nullable = true)), Some(4), storedKey = true)
+      assert(marked.evaluableFunction.isEmpty, s"$keyType against $declared")
+    }
+  }
+
   test("SPARK-60027: a user-defined type is refused where a magic invoke cannot take it") {
     // A user-defined type goes as its `sqlType`, and `resolveScalarFunction` finds a magic
     // `invoke` from the declared types. But `Invoke` and `StaticInvoke` look the method up again
@@ -441,8 +607,16 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       override def deserialize(datum: Any): Integer = datum.asInstanceOf[Integer]
       override def userClass: Class[Integer] = classOf[Integer]
     }
+    // Two instances of one user-defined type compare as equal types, as in a join's condition.
+    class DecimalUDT(underlying: DecimalType) extends UserDefinedType[Decimal] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Decimal): Any = obj
+      override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
+      override def userClass: Class[Decimal] = classOf[Decimal]
+    }
     Seq[(DataType, DataType, Boolean)](
       (IntegerType, IntegerType, true),
+      (new DecimalUDT(DecimalType(10, 2)), new DecimalUDT(DecimalType(20, 2)), true),
       (DateType, IntegerType, true),
       (TimestampNTZType, TimestampType, true),
       (ArrayType(TimestampNTZType), ArrayType(TimestampType), true),
@@ -468,6 +642,42 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (TimeType(), TimestampType, true),
       (YearMonthIntervalType(), DateType, true),
       (DayTimeIntervalType(), TimestampType, true),
+      // Values of other physical types that are the same bytes, hashed and ordered alike.
+      (StringType, BinaryType, true),
+      (VarcharType(5), BinaryType, true),
+      (new StructType().add("s", StringType), new StructType().add("b", BinaryType), true),
+      (TimestampNTZNanosType(9), TimestampLTZNanosType(9), true),
+      (TimestampNTZNanosType(7), TimestampLTZNanosType(9), true),
+      (ArrayType(TimestampNTZNanosType(9)), ArrayType(TimestampLTZNanosType(9)), true),
+      (StringType("UTF8_LCASE"), BinaryType, false),
+      (StringType("UTF8_BINARY_RTRIM"), BinaryType, false),
+      (TimestampLTZNanosType(9), TimestampType, false),
+      // A `VOID` holds only nulls, which a type whose null is its null bit alone holds alike. Not
+      // one whose null keeps a payload. An array keeps no payload for a null element, so a `VOID`
+      // element, in an 8-byte slot, is stored as any other of no narrower slot.
+      (NullType, IntegerType, true),
+      (NullType, StringType, true),
+      (NullType, DecimalType(12, 2), true),
+      (NullType, new StructType().add("x", IntegerType), true),
+      (new StructType().add("x", NullType), new StructType().add("x", IntegerType), true),
+      (NullType, DecimalType(20, 2), false),
+      (NullType, TimestampNTZNanosType(9), false),
+      (NullType, TimestampLTZNanosType(9), false),
+      (new StructType().add("x", NullType), new StructType().add("x", DecimalType(20, 2)), false),
+      (ArrayType(NullType), ArrayType(IntegerType), false),
+      (ArrayType(NullType), ArrayType(FloatType), false),
+      (ArrayType(NullType), ArrayType(BooleanType), false),
+      (ArrayType(NullType), ArrayType(ByteType), false),
+      (ArrayType(NullType), ArrayType(ShortType), false),
+      (ArrayType(NullType), ArrayType(DateType), false),
+      (ArrayType(NullType), ArrayType(LongType), true),
+      (ArrayType(NullType), ArrayType(StringType), true),
+      (ArrayType(NullType), ArrayType(DecimalType(20, 2)), true),
+      (ArrayType(NullType), ArrayType(TimestampNTZNanosType(9)), true),
+      (new StructType().add("a", ArrayType(NullType)),
+        new StructType().add("a", ArrayType(LongType)), true),
+      (MapType(IntegerType, NullType), MapType(IntegerType, IntegerType), false),
+      (MapType(IntegerType, NullType), MapType(IntegerType, LongType), true),
       (new StructType().add("x", IntegerType), new StructType().add("x", LongType), false),
       (ArrayType(IntegerType), ArrayType(LongType), false),
       (new StructType().add("x", IntegerType),
