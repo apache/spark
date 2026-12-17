@@ -229,16 +229,21 @@ class DataFrameSubquerySuite extends SharedSparkSession {
       assert(exists.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("dept"))
       assert(exists.outerAttrs === SubExprUtils.getOuterReferences(exists.plan))
     }
-    // The final select reads the nondeterministic column, which keeps the filter above the
-    // select, so the decorrelated join is above the aggregation.
-    val nondeterministic = query($"cnt" * rand(), $"dept", $"r" >= 0)
-    checkAnswer(nondeterministic, Row(1, true) :: Row(2, true) :: Nil)
-    checkOuterAttrs(nondeterministic)
-    val join = nondeterministic.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
-    assert(join.left.exists(_.isInstanceOf[Aggregate]))
-    val df = query($"cnt" > 1, $"dept")
-    checkAnswer(df, Row(1) :: Row(2) :: Nil)
-    checkOuterAttrs(df)
+    // Pin the fixed-point analyzer, whose UpdateOuterReferences these assertions check; the
+    // single-pass analyzer does not resolve these DataFrame queries yet.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      // The final select reads the nondeterministic column, which keeps the filter above the
+      // select, so the decorrelated join is above the aggregation.
+      val nondeterministic = query($"cnt" * rand(), $"dept", $"r" >= 0)
+      checkAnswer(nondeterministic, Row(1, true) :: Row(2, true) :: Nil)
+      checkOuterAttrs(nondeterministic)
+      val join =
+        nondeterministic.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.get
+      assert(join.left.exists(_.isInstanceOf[Aggregate]))
+      val df = query($"cnt" > 1, $"dept")
+      checkAnswer(df, Row(1) :: Row(2) :: Nil)
+      checkOuterAttrs(df)
+    }
   }
 
   test("EXISTS predicate subquery over a select of an aggregation with an outer aggregate in " +
@@ -251,7 +256,13 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
     def exists: Column = s.where($"x" > max($"dept".outer())).exists()
     withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
-      val df = agg.select($"dept", $"md").where(exists)
+      // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks; the single-pass
+      // analyzer does not resolve this DataFrame query yet. The filter directly over the
+      // aggregation is only a row reference.
+      val df =
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+          agg.select($"dept", $"md").where(exists)
+        }
       checkAnswer(df, agg.where(exists))
       checkAnswer(df, Row(1, 1) :: Row(2, 2) :: Nil)
       val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
@@ -278,21 +289,30 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
       val filteredFirst =
         agg.select($"dept", $"md").where(exists).select($"dept", $"md", generator)
-      Seq(
-        agg.select($"dept", $"md", generator).where(exists),
-        agg.withColumn("e", explode(array(lit(1), lit(2)))).where(exists)
-      ).foreach { df =>
-        checkAnswer(df, filteredFirst)
-        checkAnswer(df, expected)
-        assert(outerAttrNames(df) === Seq("md"))
+      // Pin the fixed-point analyzer, whose UpdateOuterReferences these assertions check; the
+      // single-pass analyzer does not resolve these DataFrame queries yet. filteredFirst is only
+      // a row reference.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        Seq(
+          agg.select($"dept", $"md", generator).where(exists),
+          agg.withColumn("e", explode(array(lit(1), lit(2)))).where(exists)
+        ).foreach { df =>
+          checkAnswer(df, filteredFirst)
+          checkAnswer(df, expected)
+          assert(outerAttrNames(df) === Seq("md"))
+        }
+        // A subquery that references only a column that the select outputs is left as written.
+        val overDept = agg.select($"dept", $"md", generator)
+          .where(s.where($"x" === $"dept".outer() + 1).exists())
+        checkAnswer(overDept, expected)
+        assert(outerAttrNames(overDept) === Seq("dept"))
       }
-      // A subquery that references only a column that the select outputs is left as written.
-      val overDept = agg.select($"dept", $"md", generator)
-        .where(s.where($"x" === $"dept".outer() + 1).exists())
-      checkAnswer(overDept, expected)
-      assert(outerAttrNames(overDept) === Seq("dept"))
     }
-    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "false") {
+    // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks with the configuration
+    // off.
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "false") {
       val e = intercept[AnalysisException] {
         agg.select($"dept", $"md", generator).where(exists)
       }
@@ -312,8 +332,12 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     val s = Seq(2, 3).toDF("x")
     val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
     def exists: Column = s.where($"x" > max($"dept".outer())).exists()
+    // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks with the configuration
+    // on and off; the single-pass analyzer does not resolve these DataFrame queries yet.
     Seq("true", "false").foreach { enabled =>
-      withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> enabled) {
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> enabled) {
         Seq(
           agg.select($"dept"),
           agg.select($"dept", explode(array(lit(1), lit(2))).as("e"))
@@ -327,7 +351,9 @@ class DataFrameSubquerySuite extends SharedSparkSession {
         }
       }
     }
-    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
       checkAnswer(agg.select($"dept", $"md").where(exists), Row(1, 1) :: Row(2, 2) :: Nil)
     }
   }
@@ -338,13 +364,17 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     // hold, even though the select carries the same expression from the aggregation as ck.
     val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
     val s = Seq(3).toDF("x")
-    val e = intercept[AnalysisException] {
-      data.groupBy($"dept").agg((count("*") + $"dept").as("ck"))
-        .select($"dept", $"ck")
-        .where(s.where($"x" < count("*") + $"dept".outer()).exists())
+    // Pin the fixed-point analyzer, whose UpdateOuterReferences must not point count(*) at ck;
+    // the single-pass analyzer does not resolve this DataFrame query yet.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val e = intercept[AnalysisException] {
+        data.groupBy($"dept").agg((count("*") + $"dept").as("ck"))
+          .select($"dept", $"ck")
+          .where(s.where($"x" < count("*") + $"dept".outer()).exists())
+      }
+      assert(e.getCondition === "INVALID_WHERE_CONDITION")
+      assert(e.getMessageParameters.get("expressionList") === "count(1)")
     }
-    assert(e.getCondition === "INVALID_WHERE_CONDITION")
-    assert(e.getMessageParameters.get("expressionList") === "count(1)")
   }
 
   test("SPARK-15677: Queries against local relations with scalar subquery in Select list") {

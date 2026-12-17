@@ -352,27 +352,39 @@ class SQLFunctionSuite extends SharedSparkSession {
             Row(1, 2) :: Row(2, 3) :: Nil)
         ).foreach { case (query, writtenOut, expected) =>
           checkAnswer(sql(writtenOut), expected)
-          checkAnswer(sql(query), expected)
+          // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks; the
+          // single-pass analyzer does not support SQL functions yet.
+          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+            checkAnswer(sql(query), expected)
+          }
         }
         // The subquery compares with an expression over an aggregate of the outer query that the
-        // SELECT list carries as mk, so it is pointed at mk.
-        val df = sql(s"SELECT k, max(v) + k AS mk, plus_one(k) AS pk FROM $data GROUP BY k " +
-          "HAVING EXISTS (SELECT 1 FROM VALUES (25) AS s(x) WHERE s.x < max(data.v) + data.k)")
-        checkAnswer(df, Row(2, 32, 3) :: Row(3, 53, 4) :: Nil)
-        val subquery =
-          df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
-        assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("mk"))
+        // SELECT list carries as mk, so it is pointed at mk. Pin the fixed-point analyzer, whose
+        // UpdateOuterReferences this checks; the single-pass analyzer does not support SQL
+        // functions yet.
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+          val df = sql(s"SELECT k, max(v) + k AS mk, plus_one(k) AS pk FROM $data GROUP BY k " +
+            "HAVING EXISTS (SELECT 1 FROM VALUES (25) AS s(x) WHERE s.x < max(data.v) + data.k)")
+          checkAnswer(df, Row(2, 32, 3) :: Row(3, 53, 4) :: Nil)
+          val subquery =
+            df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+          assert(subquery.outerAttrs.map(_.asInstanceOf[Attribute].name) === Seq("mk"))
+        }
         // count(*) without outer columns is an aggregate of the subquery, which its WHERE clause
         // cannot hold, even though the SELECT list carries the same expression as ck. An outer
         // aggregate next to it is still resolved, so count(1) is the only invalid expression.
+        // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks; the single-pass
+        // analyzer does not support SQL functions yet.
         val nextToOuterAggregate = "s.x < count(*) + data.k AND s.x < max(data.v)"
-        Seq("s.x < count(*) + data.k", nextToOuterAggregate).foreach { cond =>
-          val e = intercept[AnalysisException] {
-            sql(s"SELECT k, count(*) + k AS ck, plus_one(k) AS pk FROM $data GROUP BY k " +
-              s"HAVING EXISTS (SELECT 1 FROM VALUES (4) AS s(x) WHERE $cond)")
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+          Seq("s.x < count(*) + data.k", nextToOuterAggregate).foreach { cond =>
+            val e = intercept[AnalysisException] {
+              sql(s"SELECT k, count(*) + k AS ck, plus_one(k) AS pk FROM $data GROUP BY k " +
+                s"HAVING EXISTS (SELECT 1 FROM VALUES (4) AS s(x) WHERE $cond)")
+            }
+            assert(e.getCondition === "INVALID_WHERE_CONDITION")
+            assert(e.getMessageParameters.get("expressionList") === "count(1)")
           }
-          assert(e.getCondition === "INVALID_WHERE_CONDITION")
-          assert(e.getMessageParameters.get("expressionList") === "count(1)")
         }
         // Written out, the query next to the outer aggregate has its HAVING Filter directly over
         // the Aggregate, which outputs both outer attributes of the subquery, k and max(v). So for
@@ -380,10 +392,9 @@ class SQLFunctionSuite extends SharedSparkSession {
         // is pointed at ck, the outer attributes are kept, and the query returns its row. The outer
         // aggregate keeps the subquery above the Aggregate: with the grouping column k as its only
         // outer attribute, the optimizer could push the subquery below the Aggregate, where ck is
-        // not available. The single-pass analyzer, which tests also run for this form because it
-        // calls only builtin functions, keeps count(1) in the WHERE clause and rejects it, so the
-        // dual run is turned off.
-        withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        // not available. Pin the fixed-point analyzer, whose legacy update this checks; the
+        // single-pass analyzer rejects this form with INVALID_WHERE_CONDITION.
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
           val writtenOut = sql(s"SELECT k, count(*) + k AS ck, k + 1 AS pk FROM $data " +
             "GROUP BY k HAVING EXISTS (SELECT 1 FROM VALUES (4) AS s(x) " +
             s"WHERE $nextToOuterAggregate)")
@@ -408,7 +419,11 @@ class SQLFunctionSuite extends SharedSparkSession {
     // attribute.
     withUserDefinedFunction("plus_one" -> true) {
       sql("CREATE TEMPORARY FUNCTION plus_one(x INT) RETURNS INT RETURN x + 1")
-      withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      // Pin the fixed-point analyzer, whose UpdateOuterReferences this checks; the single-pass
+      // analyzer does not support SQL functions yet.
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
         Seq(
           // (the key in the SELECT list, its name, the outer attribute of the subquery)
           ("k", "k", "k"),
