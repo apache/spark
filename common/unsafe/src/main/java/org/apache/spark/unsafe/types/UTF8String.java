@@ -824,15 +824,16 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
-   * Returns the upper case of this ASCII string. The caller must ensure the string is full
-   * ASCII; the normal entry points reach this only after {@link #isFullAscii()} returns true.
+   * Returns a copy of this string with ASCII lowercase bytes ({@code a-z}) converted to upper
+   * case, leaving all other bytes unchanged. Intended for full-ASCII strings (reached via
+   * {@link #toUpperCase()} after {@link #isFullAscii()} returns true).
    *
-   * The result array is allocated lazily, only once a byte actually changes case: a string
-   * that is already upper case returns {@code this} with no allocation. Because upper-casing
-   * ASCII stays ASCII, the result is tagged full ASCII so later operations can skip re-scanning.
+   * The result array is allocated lazily, only once a byte actually changes case: if no byte
+   * changes, {@code this} is returned with no allocation. The cached {@code isFullAscii} state is
+   * copied from {@code this}, so full-ASCII strings stay tagged while a direct call on a non-ASCII
+   * string cannot mis-tag the result.
    */
   public UTF8String toUpperCaseAscii() {
-    assert isFullAscii();
     byte[] bytes = null;
     for (int i = 0; i < numBytes; i++) {
       byte b = getByte(i);
@@ -847,11 +848,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       }
     }
     if (bytes == null) {
-      // Already upper case: no allocation, and `this` already carries the FULL_ASCII flag.
+      // No byte changed case: return this without allocating (preserving its isFullAscii state).
       return this;
     }
     UTF8String result = fromBytes(bytes);
-    result.isFullAscii = IsFullAscii.FULL_ASCII;
+    result.isFullAscii = this.isFullAscii;
     return result;
   }
 
@@ -891,15 +892,16 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
-   * Returns the lower case of this ASCII string. The caller must ensure the string is full
-   * ASCII; the normal entry points reach this only after {@link #isFullAscii()} returns true.
+   * Returns a copy of this string with ASCII uppercase bytes ({@code A-Z}) converted to lower
+   * case, leaving all other bytes unchanged. Intended for full-ASCII strings (reached via
+   * {@link #toLowerCase()} after {@link #isFullAscii()} returns true).
    *
-   * The result array is allocated lazily, only once a byte actually changes case: a string
-   * that is already lower case returns {@code this} with no allocation. Because lower-casing
-   * ASCII stays ASCII, the result is tagged full ASCII so later operations can skip re-scanning.
+   * The result array is allocated lazily, only once a byte actually changes case: if no byte
+   * changes, {@code this} is returned with no allocation. The cached {@code isFullAscii} state is
+   * copied from {@code this}, so full-ASCII strings stay tagged while a direct call on a non-ASCII
+   * string cannot mis-tag the result.
    */
   public UTF8String toLowerCaseAscii() {
-    assert isFullAscii();
     byte[] bytes = null;
     for (int i = 0; i < numBytes; i++) {
       byte b = getByte(i);
@@ -914,11 +916,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       }
     }
     if (bytes == null) {
-      // Already lower case: no allocation, and `this` already carries the FULL_ASCII flag.
+      // No byte changed case: return this without allocating (preserving its isFullAscii state).
       return this;
     }
     UTF8String result = fromBytes(bytes);
-    result.isFullAscii = IsFullAscii.FULL_ASCII;
+    result.isFullAscii = this.isFullAscii;
     return result;
   }
 
