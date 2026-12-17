@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.analysis.{
@@ -218,6 +219,11 @@ class DispatchTrackingRelationCatalog extends InMemoryRelationCatalog {
 @DataSourceV2Test
 class DataSourceV2OptionSuite extends DatasourceV2SQLBase {
   import testImplicits._
+
+  // Single-pass loads the DSv2 table and then falls back, doubling load counts; pin to the
+  // fixed-point analyzer.
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
 
   private val catalogAndNamespace = "testcat.ns1.ns2."
 

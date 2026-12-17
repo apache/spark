@@ -18,7 +18,7 @@
 package org.apache.spark.scheduler
 
 import java.io.{Externalizable, ObjectInput, ObjectOutput}
-import java.util.{Collections, IdentityHashMap}
+import java.util.{Collections, IdentityHashMap, Properties}
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
@@ -26,6 +26,7 @@ import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
+import org.apache.logging.log4j.Level
 import org.mockito.Mockito
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.matchers.must.Matchers
@@ -36,7 +37,7 @@ import org.apache.spark.executor.TaskMetrics
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Network.RPC_MESSAGE_MAX_SIZE
 import org.apache.spark.metrics.MetricsSystem
-import org.apache.spark.util.{ResetSystemProperties, RpcUtils}
+import org.apache.spark.util.{ResetSystemProperties, RpcUtils, Utils}
 
 class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Matchers
   with ResetSystemProperties {
@@ -260,6 +261,39 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     // Allow the remaining events to be processed so we can stop the listener bus:
     listenerWait.release(2)
     bus.stop()
+  }
+
+  test("SPARK-63001: Log only the name of a dropped event in the trace log") {
+    val bus = new LiveListenerBus(new SparkConf(false).set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1))
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        listenerStarted.release()
+        listenerWait.acquire()
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    // Block the listener with one event and fill the queue with another.
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+
+    // A SQL execution sets the configs of its session as the local properties of its jobs.
+    val properties = new Properties()
+    properties.setProperty("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD", "secret_password")
+    val testAppender = new LogAppender("dropped events")
+    testAppender.setThreshold(Level.TRACE)
+    withLogAppender(testAppender, level = Some(Level.TRACE)) {
+      bus.post(SparkListenerJobStart(1, jobCompletionTime, Seq.empty, properties))
+    }
+    listenerWait.release(2)
+    bus.stop()
+
+    val messages = testAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+      .filter(_.startsWith("Dropping event SparkListenerJobStart"))
+    assert(messages === Seq("Dropping event SparkListenerJobStart"))
   }
 
   test("basic creation of StageInfo") {
@@ -879,6 +913,32 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     assert(bus.getQueueCapacity(APP_STATUS_QUEUE) == Some(5))
     // check the size of event log queue is 5 as configured
     assert(bus.getQueueCapacity(EVENT_LOG_QUEUE) == Some(2))
+  }
+
+  test("SPARK-62935: Redact the properties of job and stage events in the slow event log") {
+    val (secretKey, secretValue) =
+      ("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD", "secret_password")
+    sc = new SparkContext("local", "SparkListenerSuite", new SparkConf()
+      .set(LISTENER_BUS_LOG_SLOW_EVENT_ENABLED, true)
+      .set(LISTENER_BUS_LOG_SLOW_EVENT_TIME_THRESHOLD, 0L)
+      .set(secretKey, secretValue))
+    val testAppender = new LogAppender("slow events")
+    withLogAppender(testAppender) {
+      // A SQL execution sets the configs of its session, which include the SparkConf, as local
+      // properties, so they become the properties of its jobs and stages.
+      sc.setLocalProperty(secretKey, secretValue)
+      sc.parallelize(1 to 10).count()
+      sc.listenerBus.waitUntilEmpty()
+    }
+    val messages = testAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+    Seq("SparkListenerJobStart", "SparkListenerStageSubmitted").foreach { event =>
+      val slowEventMessages = messages.filter(_.startsWith(s"Process of event $event("))
+      assert(slowEventMessages.nonEmpty)
+      slowEventMessages.foreach { message =>
+        assert(message.contains(s"$secretKey=${Utils.REDACTION_REPLACEMENT_TEXT}"))
+        assert(!message.contains(secretValue))
+      }
+    }
   }
 
   test("SPARK-39973: Suppress error logs when the number of timers is set to 0") {
