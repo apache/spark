@@ -1486,10 +1486,10 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("FFILL with bins of a day fills the row added at a local midnight") {
-    // The window frame and the generator both find the rows added after a row, on the grid of the
-    // session time zone. The first row is at a bin start, so no row is added before it, and the
-    // row added at midnight of 2026-07-02 takes the value of the row at 23:30. On a UTC grid, no
-    // bin would start between the rows at 23:30 and 00:30.
+    // The generator finds the rows added after a row on the grid of the session time zone. The
+    // first row is at a bin start, so no row is added before it, and the row added at midnight of
+    // 2026-07-02 takes the value of the row at 23:30. On a UTC grid, no bin would start between
+    // the rows at 23:30 and 00:30.
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
@@ -1834,9 +1834,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       checkOverflow("SELECT * FROM VALUES ('p', timestamp_micros(-9223372036854775807)) " +
         "AS t(p, ts) GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
         "RANGE BETWEEN TIMESTAMP '2026-01-01 00:00:00' AND TIMESTAMP '2026-01-01 01:00:00')")
-      // The same time with FFILL and no RANGE BETWEEN. The window frame, which runs before the
-      // generator, catches the overflow when it looks for the rows added before the time, so the
-      // generator raises it with the query context.
+      // The same time with FFILL and no RANGE BETWEEN. The generator raises it with the query
+      // context.
       checkOverflow("SELECT * FROM VALUES ('p', timestamp_micros(-9223372036854775807), 1) " +
         "AS t(p, ts, v) GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
         "FILL (v FFILL))")
@@ -2015,7 +2014,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   test("the GAP FILL grid rejects a clause value that is not a number of days or microseconds") {
     checkError(
       exception = intercept[SparkException] {
-        GapFillBins(TimestampNTZType, Literal("15 minutes"), Literal(0L), None, None, None, None)
+        GapFillBins(
+          TimestampNTZType, Literal("15 minutes"), Literal(0L), None, None, None, None, null)
       },
       condition = "INTERNAL_ERROR",
       sqlState = "XX000",
@@ -2034,7 +2034,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
       (DateType, Some("UTC"), "A GAP FILL time of type DATE has no time zone, but got UTC."),
       (LongType, None, "GAP FILL has no time of type BIGINT.")).foreach {
       case (timeType, timeZoneId, message) =>
-        val grid = () => GapFillBins(timeType, binWidth, alignTo, None, None, None, timeZoneId)
+        val grid =
+          () => GapFillBins(timeType, binWidth, alignTo, None, None, None, timeZoneId, null)
         val explainText = () => GapFillRows.clauseArgs(AttributeReference("ts", timeType)(),
           Nil, Nil, binWidth, alignTo, None, None, None, timeZoneId)
         Seq(grid, explainText).foreach { build =>

@@ -104,28 +104,16 @@ class GapFillBins(
     binStart
   }
 
-  // Sets the rows added before the first row of a series that has a time, at `time`.
-  private def setLeading(time: Long): Unit = {
-    val (from, to) = leadingRun(time)
-    set(from, to)
-  }
-
-  // Sets the rows added after a row at `time`. `next` is the time of the next row of its series,
-  // unless the row is the last one.
-  private def setAfter(time: Long, next: Long, isLast: Boolean): Unit = {
-    val (from, to) = afterRun(time, next, isLast)
-    set(from, to)
-  }
-
   /**
    * Checks the rows that GAP FILL adds next to a row at `time` before any of them is written: the
-   * rows before it when `first` is true, as `setLeading` finds, and the rows after it, as
-   * `setAfter` finds. `timeBin` is the number and the start of the bin of `time`, as [[binOf]]
-   * returns them. The first and the last bin start of each run must be between the years 1
-   * and 9999. Each next bin start of a run is larger than the one before, and none comes after
-   * the last one, so all of them are in these years and [[next]] does not check them again. Then
-   * the bins of both runs, counted by their numbers, can be at most [[MAX_ADDED_ROWS]], or
-   * GAP_FILL_TOO_MANY_ROWS is raised. [[setRun]] then sets the rows of a run.
+   * rows before it when `first` is true, and the rows after it, until `next`, the time of the next
+   * row of its series, unless `isLast`. `timeBin` is the number and the start of the bin of
+   * `time`, as [[binOf]] returns them. The first and the last bin start of each run must be
+   * between the years 1 and 9999. Each next bin start of a run is larger than the one before, and
+   * none comes after the last one, so all of them are in these years and [[next]] does not check
+   * them again. Then the bins of both runs, counted by their numbers, can be at most
+   * [[MAX_ADDED_ROWS]], or GAP_FILL_TOO_MANY_ROWS is raised. [[setRun]] then sets the rows of a
+   * run.
    */
   def checkAddedRows(
       time: Long,
@@ -158,19 +146,6 @@ class GapFillBins(
     index = runIndex(run)
     start = runStart(run)
     until = runUntil(run)
-  }
-
-  /**
-   * Returns whether GAP FILL adds a row next to a row at `time`, as `setLeading` and `setAfter`
-   * find. It does not raise an error. When the bin of a time that it searches does not fit in a
-   * long, it says that rows are added.
-   */
-  def addsRows(time: Long, first: Boolean, next: Long, isLast: Boolean): Boolean = {
-    try {
-      (first && { setLeading(time); hasNext }) || { setAfter(time, next, isLast); hasNext }
-    } catch {
-      case _: ArithmeticException => true
-    }
   }
 
   def setEmpty(): Unit = {
@@ -344,20 +319,6 @@ object GapFillBins {
       zone,
       context)
   }
-
-  /**
-   * Returns the grid of a caller that raises none of its errors, so they have no query context.
-   * [[GapFillBins.isDate]] and [[GapFillBins.addsRows]] raise no error.
-   */
-  def apply(
-      timeType: DataType,
-      binWidth: Expression,
-      alignTo: Expression,
-      rangeStart: Option[Expression],
-      rangeEnd: Option[Expression],
-      maxGap: Option[Expression],
-      timeZoneId: Option[String]): GapFillBins =
-    apply(timeType, binWidth, alignTo, rangeStart, rangeEnd, maxGap, timeZoneId, null)
 
   /**
    * Returns the time zone of the grid of a time column of type `timeType`. The analyzer sets

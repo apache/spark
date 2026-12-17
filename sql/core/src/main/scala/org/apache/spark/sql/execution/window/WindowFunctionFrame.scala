@@ -25,7 +25,6 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.aggregate.NoOp
-import org.apache.spark.sql.catalyst.util.GapFillBins
 import org.apache.spark.sql.catalyst.util.LinearInterpolation
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.types.DateType
@@ -943,8 +942,9 @@ final class InterpolateWindowFunctionFrame(
  * all that FFILL reads. It computes no other field, because the planner rejects BFILL and LINEAR.
  * An iterator one row ahead gives the time of the next row, so each row is read a fixed number of
  * times, also when the buffer has spilled. Only rows with a time give values. The value fields of
- * a row next to which GAP FILL adds no row are NULL, because [[GapFillRows]] reads them only when
- * it adds rows next to the row.
+ * a row with a time hold the last non-NULL value of each column up to and including that row, and
+ * those of a row without a time are NULL. [[GapFillRows]] decides which rows it adds, and reads
+ * them only for the rows it adds after the row.
  *
  * @param target to write results to.
  * @param ordinal the position in `target` of the result of the first function.
@@ -962,13 +962,8 @@ final class GapFillNeighborsWindowFunctionFrame(
 
   private[this] val function = functions.head
   private[this] val timeType = function.timeColumn.dataType
-  // The frame reads only isDate and addsRows of its grid, which raise no error, so the grid has no
-  // query context. When addsRows catches an overflow, the generator raises it for the same row.
-  private[this] val bins = GapFillBins(timeType, function.binWidth, function.alignTo,
-    function.rangeStart, function.rangeEnd, function.maxGap, function.timeZoneId)
   private[this] val numColumns = function.valueColumns.length
   private[this] val types = function.valueColumns.map(_.dataType).toArray
-  private[this] val timeIsDate = bins.isDate
   private[this] val result = new GenericInternalRow(function.dataType.length)
   // The first field of each value column in the result struct.
   private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)
@@ -998,42 +993,28 @@ final class GapFillNeighborsWindowFunctionFrame(
     }
   }
 
-  // A DATE time is a number of days.
-  private[this] def time(row: InternalRow, at: Int): Long =
-    if (timeIsDate) row.getInt(at) else row.getLong(at)
-
   override def write(index: Int, current: InternalRow): Unit = {
     val inputs = rowInputs(current)
     val nextTime = if (ahead.hasNext) aheadTime(ahead.next()) else null
     val isLast = nextTime == null || nextTime.isNullAt(GapFillRows.TIME_FIELD)
-    val next = if (isLast) 0L else time(nextTime, GapFillRows.TIME_FIELD)
     if (isLast) {
       result.setNullAt(GapFillNeighbors.NEXT_TIME_FIELD)
     } else {
       result.update(
         GapFillNeighbors.NEXT_TIME_FIELD, nextTime.get(GapFillRows.TIME_FIELD, timeType))
     }
-    val first = previousTimeIsNull
-    result.setBoolean(GapFillNeighbors.FIRST_FIELD, first)
-    previousTimeIsNull = inputs.isNullAt(GapFillRows.TIME_FIELD)
-    // Only the value fields below read `adds`, so a frame without value columns, as when every
-    // fill is NULL or CONSTANT, does not search the grid. It has no last value to keep either.
-    val adds = numColumns > 0 && !inputs.isNullAt(GapFillRows.TIME_FIELD) && {
-      var column = 0
-      while (column < numColumns) {
-        val field = GapFillRows.valueField(column)
-        if (!inputs.isNullAt(field)) {
-          last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
-        }
-        column += 1
-      }
-      bins.addsRows(time(inputs, GapFillRows.TIME_FIELD), first, next, isLast)
-    }
+    result.setBoolean(GapFillNeighbors.FIRST_FIELD, previousTimeIsNull)
+    val hasTime = !inputs.isNullAt(GapFillRows.TIME_FIELD)
+    previousTimeIsNull = !hasTime
     // TODO(SPARK-62458): compute the fields of BFILL and LINEAR. This loop writes the last value
     // into the first field of each column, which is right only for FFILL.
     var column = 0
     while (column < numColumns) {
-      if (adds) {
+      if (hasTime) {
+        val field = GapFillRows.valueField(column)
+        if (!inputs.isNullAt(field)) {
+          last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
+        }
         result.update(resultFields(column), last(column))
       } else {
         result.setNullAt(resultFields(column))

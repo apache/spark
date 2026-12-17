@@ -1239,8 +1239,9 @@ case class NullIndex(input: Expression)
  * whose method is FFILL, BFILL or LINEAR, it has `last_k`, the last non-NULL value up to and
  * including the row, for FFILL and LINEAR, and `next_k`, the first non-NULL value after the row,
  * for BFILL and LINEAR. For LINEAR, `last_time_k` and `next_time_k` follow the value with its
- * time. Only rows with a time give values. The values of a row next to which GAP FILL adds no
- * row can be NULL, because [[GapFillRows]] reads them only when it adds rows next to the row.
+ * time. Only rows with a time give values, and the values of a row without a time are NULL.
+ * [[GapFillRows]] decides which rows it adds, and reads the values of a row only when it adds rows
+ * next to that row.
  * The clause values are those of [[GapFillRows]]. Its frame is the whole series, and it reads the
  * time from `timeColumn`.
  */
