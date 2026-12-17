@@ -21,6 +21,7 @@ import java.util.Arrays
 
 import org.apache.spark._
 import org.apache.spark.rdd.RDD
+import org.apache.spark.shuffle.ShuffleReader
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLShuffleReadMetricsReporter}
@@ -63,6 +64,63 @@ case class CoalescedMapperPartitionSpec(
     startMapIndex: Int,
     endMapIndex: Int,
     numReducers: Int) extends ShufflePartitionSpec
+
+/**
+ * A partition that reads the given reducers one after another, in the given order, as one
+ * partition. Unlike a [[CoalescedPartitionSpec]] over the same reducers, which fetches all their
+ * blocks through one reader in arrival order, each reducer is read through its own reader (opened
+ * one ahead, see [[OrderedCoalescedPartitionSpec.concatWithLookahead]]), so the rows of reducer
+ * `reducers(i)` all precede those of `reducers(i + 1)`. It is the read of a map-index shuffle
+ * ([[org.apache.spark.sql.catalyst.plans.physical.MapIndexPartitioning]]), where reducer `i` holds
+ * map partition `i`, so the concatenation is the map partitions in index order.
+ *
+ * `reducers` is in ascending order and may leave out reducers known to be empty.
+ */
+case class OrderedCoalescedPartitionSpec(reducers: Seq[Int]) extends ShufflePartitionSpec {
+  if (!reducers.sliding(2).forall(w => w.length < 2 || w(0) < w(1))) {
+    throw SparkException.internalError("The reducers of an ordered read must be in ascending " +
+      s"order, got ${reducers.mkString(", ")}.")
+  }
+}
+
+object OrderedCoalescedPartitionSpec {
+  /**
+   * Concatenates the iterators `open` yields, in order, opening the next one while the current one
+   * is consumed. A shuffle reader starts fetching when it is opened, so with one opened ahead the
+   * next reducer's blocks are in flight while the current reducer drains, instead of each reducer
+   * waiting for its first block. Only one is opened ahead, so a consumer that stops early, such as
+   * a limit, fetches at most one reducer past the one it stopped in.
+   */
+  def concatWithLookahead[T](open: Iterator[() => Iterator[T]]): Iterator[T] = new Iterator[T] {
+    private var current: Iterator[T] = _
+    private var ahead: Option[Iterator[T]] = None
+    private var started = false
+
+    private def openNext(): Option[Iterator[T]] = if (open.hasNext) Some(open.next()()) else None
+
+    private def advance(): Unit = {
+      if (!started) {
+        started = true
+        current = openNext().getOrElse(Iterator.empty)
+        ahead = openNext()
+      }
+      while (!current.hasNext && ahead.isDefined) {
+        current = ahead.get
+        ahead = openNext()
+      }
+    }
+
+    override def hasNext: Boolean = {
+      advance()
+      current.hasNext
+    }
+
+    override def next(): T = {
+      advance()
+      current.next()
+    }
+  }
+}
 
 /**
  * The [[Partition]] used by [[ShuffledRowRDD]].
@@ -204,6 +262,9 @@ class ShuffledRowRDD(
 
       case CoalescedMapperPartitionSpec(startMapIndex, endMapIndex, numReducers) =>
         tracker.getMapLocation(dependency, startMapIndex, endMapIndex)
+
+      // One task reads every listed reducer in turn, so no single location is preferred.
+      case _: OrderedCoalescedPartitionSpec => Nil
     }
   }
 
@@ -212,14 +273,27 @@ class ShuffledRowRDD(
     // `SQLShuffleReadMetricsReporter` will update its own metrics for SQL exchange operator,
     // as well as the `tempMetrics` for basic shuffle metrics.
     val sqlMetricsReporter = new SQLShuffleReadMetricsReporter(tempMetrics, metrics)
-    val reader = split.asInstanceOf[ShuffledRowRDDPartition].spec match {
+    def reducerRangeReader(
+        startReducerIndex: Int, endReducerIndex: Int): ShuffleReader[Int, InternalRow] =
+      SparkEnv.get.shuffleManagerFor(dependency).getReader(
+        dependency.shuffleHandle,
+        startReducerIndex,
+        endReducerIndex,
+        context,
+        sqlMetricsReporter)
+    val reader: ShuffleReader[_, _] = split.asInstanceOf[ShuffledRowRDDPartition].spec match {
       case CoalescedPartitionSpec(startReducerIndex, endReducerIndex, _) =>
-        SparkEnv.get.shuffleManagerFor(dependency).getReader(
-          dependency.shuffleHandle,
-          startReducerIndex,
-          endReducerIndex,
-          context,
-          sqlMetricsReporter)
+        reducerRangeReader(startReducerIndex, endReducerIndex)
+
+      // An ordered read concatenates its reducers in order, one reader each, with the next reader
+      // opened one ahead so its fetch overlaps the current reducer's consumption. A consumer that
+      // stops early, such as a limit, fetches at most one reducer past the one it stopped in.
+      case OrderedCoalescedPartitionSpec(reducers) =>
+        new ShuffleReader[Int, InternalRow] {
+          override def read(): Iterator[Product2[Int, InternalRow]] =
+            OrderedCoalescedPartitionSpec.concatWithLookahead(
+              reducers.iterator.map(r => () => reducerRangeReader(r, r + 1).read()))
+        }
 
       case PartialReducerPartitionSpec(reducerIndex, startMapIndex, endMapIndex, _) =>
         SparkEnv.get.shuffleManagerFor(dependency).getReader(

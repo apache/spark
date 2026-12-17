@@ -31,7 +31,7 @@ import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{
   Attribute, BoundReference, CollationAwareMurmur3Hash, GenericInternalRow, Literal, Pmod,
-  UnsafeProjection, UnsafeRow, UnsafeRowChecksum}
+  SortOrder, UnsafeProjection, UnsafeRow, UnsafeRowChecksum}
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReferences
 import org.apache.spark.sql.catalyst.expressions.codegen.LazilyGeneratedOrdering
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
@@ -202,6 +202,13 @@ case object REQUIRED_BY_STATEFUL_OPERATOR extends ShuffleOrigin
 // body only selects another sealed definition. It is not the CTERelationDef id that plans print.
 case class LOCAL_SHUFFLE_FOR_CTE(cteId: Long) extends ShuffleOrigin
 
+// Indicates that the shuffle operator was changed by `PreserveOrderingForLimitAndOffset` to keep
+// the order of a global sort for the LIMIT/OFFSET above it: it has a `MapIndexPartitioning` and is
+// read as one partition that concatenates its reducers in index order. The AQE rules that change
+// how a shuffle is read, such as coalescing its partitions or reading them locally, do not apply
+// to it: a read over several reducers at once would fetch their blocks in arrival order again.
+case object ORDERED_LIMIT extends ShuffleOrigin
+
 /**
  * Performs a shuffle that will result in the desired partitioning.
  */
@@ -264,6 +271,13 @@ case class ShuffleExchangeExec(
   override def numPartitions: Int = shuffleDependency.partitioner.numPartitions
 
   override def getShuffleRDD(partitionSpecs: Array[ShufflePartitionSpec]): RDD[InternalRow] = {
+    // A map-index shuffle keeps its order only when read as a single ordered partition, as
+    // `doExecute` reads it; any other read would fetch its reducers in arrival order.
+    if (outputPartitioning == MapIndexPartitioning && (partitionSpecs.length != 1 ||
+        !partitionSpecs.head.isInstanceOf[OrderedCoalescedPartitionSpec])) {
+      throw SparkException.internalError("A map-index shuffle must be read as one " +
+        s"OrderedCoalescedPartitionSpec, got ${partitionSpecs.mkString("[", ", ", "]")}.")
+    }
     new ShuffledRowRDD(shuffleDependency, readMetrics, partitionSpecs)
   }
 
@@ -309,7 +323,38 @@ case class ShuffleExchangeExec(
   protected override def doExecute(): RDD[InternalRow] = {
     // The ShuffleRowRDD will be cached in SparkPlan.executeRDD and reused if this plan is used by
     // multiple plans.
-    new ShuffledRowRDD(shuffleDependency, readMetrics)
+    outputPartitioning match {
+      case MapIndexPartitioning =>
+        new ShuffledRowRDD(shuffleDependency, readMetrics, Array(orderedReadSpec))
+      case _ => new ShuffledRowRDD(shuffleDependency, readMetrics)
+    }
+  }
+
+  /**
+   * The one partition a map-index shuffle is read as: its reducers in index order, leaving out the
+   * ones known to be empty. Under AQE the map output statistics are known by the time the stage is
+   * executed; otherwise every reducer is listed, and an empty one fetches nothing.
+   */
+  private def orderedReadSpec: ShufflePartitionSpec = {
+    val numReducers = shuffleDependency.partitioner.numPartitions
+    val sizes = futureAction.get().flatMap(_.value).flatMap(_.toOption).flatMap(Option(_))
+      .map(_.bytesByPartitionId)
+    val reducers = sizes match {
+      case Some(bytes) => (0 until numReducers).filter(bytes(_) > 0)
+      case None => 0 until numReducers
+    }
+    OrderedCoalescedPartitionSpec(reducers)
+  }
+
+  // A map-index shuffle is read as one partition concatenating its child's partitions in index
+  // order, each in the order the child produced it, so a child ordering holds across them only
+  // when the child is globally ordered: in a single partition, or range-partitioned with range
+  // keys that are a prefix of that ordering or of which that ordering is a prefix
+  // (`isGloballyOrdered`). Every other shuffle has no ordering.
+  override def outputOrdering: Seq[SortOrder] = outputPartitioning match {
+    case MapIndexPartitioning if ShuffleExchangeExec.isGloballyOrdered(child) =>
+      child.outputOrdering
+    case _ => Nil
   }
 
   override protected def withNewChildInternal(newChild: SparkPlan): ShuffleExchangeExec =
@@ -317,6 +362,22 @@ case class ShuffleExchangeExec(
 }
 
 object ShuffleExchangeExec {
+  /**
+   * Whether `plan`'s rows are in `plan.outputOrdering` across its partitions, not only within
+   * each: it has one partition, or it is range-partitioned with range keys that are a prefix of
+   * that ordering, as the output of a global sort is, or of which that ordering is a prefix,
+   * since lexicographic bounds on (a, b) keep a non-decreasing across partitions.
+   */
+  def isGloballyOrdered(plan: SparkPlan): Boolean = plan.outputOrdering.nonEmpty && {
+    plan.outputPartitioning match {
+      case SinglePartition => true
+      case RangePartitioning(ordering, _) =>
+        SortOrder.orderingSatisfies(plan.outputOrdering, ordering) ||
+          SortOrder.orderingSatisfies(ordering, plan.outputOrdering)
+      case _ => false
+    }
+  }
+
 
   private[execution] val executionContext = ExecutionContext.fromExecutorService(
     ThreadUtils.newDaemonCachedThreadPool("shuffle-exchange",
@@ -433,6 +494,10 @@ object ShuffleExchangeExec {
           ascending = true,
           samplePointsPerPartitionHint = SQLConf.get.rangeExchangeSampleSizePerPartition)
       case SinglePartition => new ConstantPartitioner
+      case MapIndexPartitioning =>
+        // One reducer per map partition; the extractor below returns the map partition index,
+        // which is already a partition id.
+        new PartitionIdPassthrough(rdd.getNumPartitions)
       case k: KeyedPartitioning =>
         // `partitionKeys` is the physical layout its producer declared: partition `i` holds key
         // `partitionKeys(i)`. Keep that order, whatever it is -- it need not be sorted, and
@@ -506,6 +571,9 @@ object ShuffleExchangeExec {
         val projection = UnsafeProjection.create(sortingExpressions.map(_.child), outputAttributes)
         row => projection(row)
       case SinglePartition => identity
+      case MapIndexPartitioning =>
+        val partitionId = TaskContext.get().partitionId()
+        _ => partitionId
       case k: KeyedPartitioning =>
         val expressions = bindReferences(k.expressions, outputAttributes).toArray
         // Wrap the evaluated partition key so it compares equal to the KeyGroupedPartitioner's

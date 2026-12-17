@@ -314,6 +314,31 @@ case object SinglePartition extends Partitioning {
     SinglePartitionShuffleSpec
 }
 
+/**
+ * Represents a partitioning where map partition `i` of the shuffled data is written whole to
+ * reducer `i`, and the shuffle output is read as a single partition that concatenates the reducers
+ * in index order. Rows keep the order they had within each map partition, so a globally sorted
+ * input comes out of the shuffle still sorted. Used for a `GlobalLimitExec` over a global sort,
+ * where a [[SinglePartition]] shuffle would hand the limit its blocks in arrival order (see
+ * `PreserveOrderingForLimitAndOffset`).
+ *
+ * As a partitioning of the shuffle's output it has one partition and behaves as
+ * [[SinglePartition]] for every consumer; the exchange is what tells the two apart. The number of
+ * reducers is the number of map partitions, which the exchange only knows once its input RDD
+ * exists, so it is not part of the partitioning.
+ */
+case object MapIndexPartitioning extends Partitioning {
+  val numPartitions = 1
+
+  override def satisfies0(required: Distribution): Boolean = required match {
+    case _: BroadcastDistribution => false
+    case _ => true
+  }
+
+  override def createShuffleSpec(distribution: ClusteredDistribution): ShuffleSpec =
+    SinglePartitionShuffleSpec
+}
+
 trait HashPartitioningLike extends Expression with Partitioning with Unevaluable {
   def expressions: Seq[Expression]
 

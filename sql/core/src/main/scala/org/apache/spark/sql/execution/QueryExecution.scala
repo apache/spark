@@ -882,7 +882,7 @@ object QueryExecution {
       // batch plan can embed an already-planned stateful subtree.
       InsertShuffleBeforeStatefulCartesianProduct,
       // This rule must be run after `EnsureRequirements`.
-      InsertSortForLimitAndOffset,
+      PreserveOrderingForLimitAndOffset,
       // `PushDownLocalSort` pushes a wider local sort down onto a narrower one below it, so a
       // single sort serves several operators' ordering requirements. It must run after
       // `EnsureRequirements`, which is what inserts the local sorts it pushes down.
