@@ -18,7 +18,7 @@
 package org.apache.spark.scheduler
 
 import java.io.{Externalizable, ObjectInput, ObjectOutput}
-import java.util.{Collections, IdentityHashMap}
+import java.util.{Collections, IdentityHashMap, Properties}
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
@@ -26,6 +26,7 @@ import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
+import org.apache.logging.log4j.Level
 import org.mockito.Mockito
 import org.scalatest.concurrent.Eventually._
 import org.scalatest.matchers.must.Matchers
@@ -260,6 +261,39 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
     // Allow the remaining events to be processed so we can stop the listener bus:
     listenerWait.release(2)
     bus.stop()
+  }
+
+  test("SPARK-63001: Log only the name of a dropped event in the trace log") {
+    val bus = new LiveListenerBus(new SparkConf(false).set(LISTENER_BUS_EVENT_QUEUE_CAPACITY, 1))
+    val listenerStarted = new Semaphore(0)
+    val listenerWait = new Semaphore(0)
+    bus.addToSharedQueue(new SparkListener {
+      override def onJobEnd(jobEnd: SparkListenerJobEnd): Unit = {
+        listenerStarted.release()
+        listenerWait.acquire()
+      }
+    })
+    bus.start(mockSparkContext, mockMetricsSystem)
+
+    // Block the listener with one event and fill the queue with another.
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+    listenerStarted.acquire()
+    bus.post(SparkListenerJobEnd(0, jobCompletionTime, JobSucceeded))
+
+    // A SQL execution sets the configs of its session as the local properties of its jobs.
+    val properties = new Properties()
+    properties.setProperty("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD", "secret_password")
+    val testAppender = new LogAppender("dropped events")
+    testAppender.setThreshold(Level.TRACE)
+    withLogAppender(testAppender, level = Some(Level.TRACE)) {
+      bus.post(SparkListenerJobStart(1, jobCompletionTime, Seq.empty, properties))
+    }
+    listenerWait.release(2)
+    bus.stop()
+
+    val messages = testAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+      .filter(_.startsWith("Dropping event SparkListenerJobStart"))
+    assert(messages === Seq("Dropping event SparkListenerJobStart"))
   }
 
   test("basic creation of StageInfo") {
