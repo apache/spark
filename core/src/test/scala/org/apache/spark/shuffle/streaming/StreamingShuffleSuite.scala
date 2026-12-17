@@ -20,7 +20,7 @@ package org.apache.spark.shuffle.streaming
 import java.nio.ByteBuffer
 import java.security.PrivilegedExceptionAction
 import java.util.Properties
-import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, Semaphore, TimeoutException, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, LinkedBlockingQueue, Semaphore, TimeoutException, TimeUnit}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
@@ -685,12 +685,17 @@ class StreamingShuffleSuite
     }
     val writerClients = new LinkedBlockingQueue[TransportClient]()
     val serverRpcHandler = new RpcHandler {
+      private val registered = ConcurrentHashMap.newKeySet[TransportClient]()
+
       override def receive(
           client: TransportClient,
           message: ByteBuffer,
           callback: RpcResponseCallback): Unit = callback.onSuccess(ByteBuffer.allocate(0))
       override def receiveOneWay(client: TransportClient, message: ManagedBuffer): Unit = {
-        writerClients.offer(client)
+        // Only the initial credit registers a connection, not later credits or termination acks.
+        if (registered.add(client)) {
+          writerClients.offer(client)
+        }
       }
       override def getStreamManager: StreamManager = null
     }
@@ -751,8 +756,8 @@ class StreamingShuffleSuite
 
     try {
       // 1,000 frames with 64-byte bodies (32-byte DataMessage header + 32-byte payload) over
-      // AES-GCM + TransportFrameDecoder: without compaction, each message holds two 32,752-byte
-      // GCM segment arrays (65,504,000 bytes total).
+      // AES-GCM + TransportFrameDecoder: without compaction, each message holds a 32,752-byte
+      // GCM segment array.
       readerClient1 = clientFactory.createUnmanagedClient("127.0.0.1", server.getPort, handler1)
       handler1.register(readerClient1)
       val writerClient1 = writerClients.poll(10, TimeUnit.SECONDS)
@@ -801,11 +806,11 @@ class StreamingShuffleSuite
 
       // Backpressure with a 4,096-byte quota: 32 compacted 64-byte frames keep autoRead enabled,
       // 64 frames (4,096 bytes) exhaust the quota, and releasing them re-enables autoRead.
-      writerClients.clear()
       readerClient2 = clientFactory.createUnmanagedClient("127.0.0.1", server.getPort, handler2)
       handler2.register(readerClient2)
       val writerClient2 = writerClients.poll(10, TimeUnit.SECONDS)
       writerClient2 should not be null
+      writerClient2 should not be theSameInstanceAs(writerClient1)
 
       for (seq <- 0 until 32) {
         sendData(writerClient2, seq.toLong, payloadBytes)

@@ -46,6 +46,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
+import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 
 import org.apache.spark.network.TestUtils;
@@ -56,6 +57,7 @@ import org.apache.spark.network.client.ChunkReceivedCallback;
 import org.apache.spark.network.client.RpcResponseCallback;
 import org.apache.spark.network.client.TransportClient;
 import org.apache.spark.network.client.TransportClientBootstrap;
+import org.apache.spark.network.protocol.MessageEncoder;
 import org.apache.spark.network.server.RpcHandler;
 import org.apache.spark.network.server.StreamManager;
 import org.apache.spark.network.server.TransportServer;
@@ -273,6 +275,13 @@ public class SparkSaslSuite {
     } finally {
       emsg.release();
     }
+  }
+
+  @Test
+  public void testEncryptedOneWayWrite() {
+    EmbeddedChannel channel = new EmbeddedChannel(MessageEncoder.INSTANCE);
+    SaslEncryption.addToChannel(channel, new SparkSaslClient("app", secretKeyHolder, true), 1024);
+    TestUtils.assertSingleEncryptedOneWayWrite(channel);
   }
 
   @Test

@@ -31,6 +31,7 @@ import org.apache.spark.internal.SparkLoggerFactory;
 import org.apache.spark.internal.MDC;
 import org.apache.spark.network.buffer.FileSegmentManagedBuffer;
 import org.apache.spark.network.buffer.NettyManagedBuffer;
+import org.apache.spark.network.crypto.TransportEncryptionHandler;
 
 /**
  * Encoder used by the server side to encode server-to-client responses.
@@ -92,9 +93,11 @@ public final class MessageEncoder extends MessageToMessageEncoder<Message> {
     assert header.writableBytes() == 0;
 
     if (body != null) {
-      if (in instanceof OneWayMessage && in.body().getClass() == NettyManagedBuffer.class) {
+      if (in instanceof OneWayMessage && in.body().getClass() == NettyManagedBuffer.class
+          && ctx.pipeline().get(TransportEncryptionHandler.class) == null) {
         // send(ByteBuf) supplies a retained duplicate. Hand both buffers to Netty so it can
-        // gather the frame header and payload in a socket write. Other ManagedBuffers may
+        // gather the frame header and payload in a socket write. Encryption would turn each
+        // part into a separate FileRegion, so keep those frames together. Other ManagedBuffers may
         // perform additional cleanup on release and must keep their write-completion lifecycle.
         in.body().release();
         out.add(header);
