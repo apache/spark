@@ -42,8 +42,11 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  * MATERIALIZED one cannot also be read by the rest of the query, as it would be evaluated once
  * for the subquery and once more for the other reads. The latter also holds for a MATERIALIZED
  * CTE that is defined inside a CTE that the subquery reads, e.g. in a subquery expression of it.
+ * The rest of the query cannot hold a relation that may still turn out to read the MATERIALIZED
+ * CTE either: a relation that is named by an IDENTIFIER clause with a non-literal name is looked
+ * up among the CTEs only when the name is evaluated, which can be after the timestamp is.
  * A CTE that is added only because an unread CTE references it, such as an unread CTE of the
- * subquery's own WITH clause, is not evaluated, so neither restriction applies to it.
+ * subquery's own WITH clause, is not evaluated, so none of these restrictions applies to it.
  */
 class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -154,16 +157,21 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
    * subquery reads count, not those that only an unread CTE of its own WITH clause reads, which
    * are added so that the plan defines every CTE that it references, but are not evaluated. A
    * definition that references a column of an outer query fails first, then a MATERIALIZED
-   * definition that `plan` also reads from outside `subquery`. The MATERIALIZED definitions
-   * include the ones that are defined inside a definition that the subquery reads, e.g. in a
-   * subquery expression of it: they are not in `defs`, but are evaluated with it. `cteDefsById`
-   * has the CTE definitions of `plan` by id.
+   * definition that `plan` also reads from outside `subquery`, then a MATERIALIZED definition
+   * that `plan` may still read through a relation whose CTE lookup is deferred. The MATERIALIZED
+   * definitions include the ones that are defined inside a definition that the subquery reads,
+   * e.g. in a subquery expression of it: they are not in `defs`, but are evaluated with it.
+   * `cteDefsById` has the CTE definitions of `plan` by id.
    *
-   * TODO: A read that is not in `plan` yet is missed, so a MATERIALIZED definition is evaluated
-   * once for the subquery and once more for that read. CTE substitution defers the lookup of a
-   * relation named by an IDENTIFIER clause with a non-literal name, and a subquery expression of
-   * an operator above the time travel, e.g. in its SELECT list, is resolved only after the time
-   * travel, which is resolved after its timestamp is evaluated.
+   * A relation whose CTE lookup is deferred is not a read yet, and it may name a table instead
+   * of a CTE. That is known only when its name is evaluated, and the definition would be
+   * evaluated once for the subquery and once more for the relation if it reads the CTE, so the
+   * check fails for every such relation that can name the definition, or a CTE that reads it.
+   * The time travel cannot be left for a later run of this rule instead: a subquery expression
+   * of an operator above the time travel, e.g. in its SELECT list, is resolved only after the
+   * time travel, which is resolved after its timestamp is evaluated. A relation elsewhere is
+   * usually resolved before the timestamp can be evaluated, and fails the check too if it is
+   * not, as this rule cannot tell which relations wait for the time travel.
    */
   private def checkAddedCTEDefs(
       defs: Seq[CTERelationDef],
@@ -172,7 +180,7 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
       plan: LogicalPlan,
       cteDefsById: => Map[Long, CTERelationDef]): Unit = {
     val evaluatedIds =
-      if (defs.isEmpty) Set.empty[Long] else cteIdsRead(subquery.plan, None, cteDefsById)
+      if (defs.isEmpty) Set.empty[Long] else cteIdsRead(Seq(subquery.plan), None, cteDefsById)
     val evaluatedDefs = defs.filter(d => evaluatedIds.contains(d.id))
     // A definition references a column of an outer query if it does so at its own operator level,
     // which is what `MaterializedCTECheck` checks for a MATERIALIZED definition.
@@ -184,25 +192,36 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
     val materializedDefs = evaluatedIds.toSeq.sorted.flatMap(cteDefsById.get)
       .filter(_.materialized.contains(true))
     if (materializedDefs.nonEmpty) {
-      val readIds = cteIdsRead(plan, Some(subquery.exprId), cteDefsById)
+      def cteName(cteDef: CTERelationDef): String = cteDef.child match {
+        case alias: SubqueryAlias => alias.alias
+        case _ => cteDef.id.toString
+      }
+      val skipped = Some(subquery.exprId)
+      val readIds = cteIdsRead(Seq(plan), skipped, cteDefsById)
       materializedDefs.find(d => readIds.contains(d.id)).foreach { cteDef =>
-        val cteName = cteDef.child match {
-          case alias: SubqueryAlias => alias.alias
-          case _ => cteDef.id.toString
-        }
         throw QueryCompilationErrors.materializedCTEInTimeTravelTimestampError(
-          cteName, cteDef.child.origin)
+          cteName(cteDef), cteDef.child.origin)
+      }
+      deferredCTELookups(plan).foreach { case (relation, visibleIds) =>
+        // The relation reads the CTE that it names, and the CTEs that this one reads.
+        val visibleDefs = visibleIds.toSeq.flatMap(cteDefsById.get).map(_.child)
+        val mayReadIds = visibleIds ++ cteIdsRead(visibleDefs, skipped, cteDefsById)
+        materializedDefs.find(d => mayReadIds.contains(d.id)).foreach { cteDef =>
+          throw QueryCompilationErrors.materializedCTEInTimeTravelTimestampWithIdentifierError(
+            cteName(cteDef), relation.origin)
+        }
       }
     }
   }
 
   /**
-   * Returns the ids of the CTEs that `plan` reads, outside the subquery expression with the id
-   * `skipped` if given: directly, or in the definitions of the CTEs that it reads, as `InlineCTE`
-   * counts the references of a CTE. `cteDefsById` has the definitions to follow by id.
+   * Returns the ids of the CTEs that `plans` read, outside the subquery expression with the id
+   * `skipped` if given: directly, or in the definitions of the CTEs that they read, as
+   * `InlineCTE` counts the references of a CTE. `cteDefsById` has the definitions to follow by
+   * id.
    */
   private def cteIdsRead(
-      plan: LogicalPlan,
+      plans: Seq[LogicalPlan],
       skipped: Option[ExprId],
       cteDefsById: Map[Long, CTERelationDef]): Set[Long] = {
     val readIds = mutable.HashSet.empty[Long]
@@ -218,10 +237,42 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
           case _ =>
         })
     }
-    visit(plan)
+    plans.foreach(visit)
     while (pending.nonEmpty) {
       cteDefsById.get(pending.dequeue()).foreach(cteDef => visit(cteDef.child))
     }
     readIds.toSet
+  }
+
+  /**
+   * Returns the relations of `plan` whose CTE lookup is deferred, each with the ids of the CTEs
+   * that it can name. `CTESubstitution` looks up every relation among the CTEs, except one that
+   * is named by an IDENTIFIER clause with a non-literal name, a `PlanWithUnresolvedIdentifier`:
+   * it leaves that lookup to the plan builder of the clause, which `ResolveIdentifierClause`
+   * runs once the name can be evaluated. Such a relation can name the CTEs of the WITH clauses
+   * around it, whose definitions are in the `WithCTE` nodes above it, also through the plan of a
+   * subquery expression. The clause counts even if it names something else than a relation to
+   * read, such as a table function, as its plan builder cannot be inspected.
+   */
+  private def deferredCTELookups(
+      plan: LogicalPlan): Seq[(PlanWithUnresolvedIdentifier, Set[Long])] = {
+    val lookups = mutable.ArrayBuffer.empty[(PlanWithUnresolvedIdentifier, Set[Long])]
+    def visit(p: LogicalPlan, idsAbove: Set[Long]): Unit = {
+      val ids = p match {
+        case withCTE: WithCTE => idsAbove ++ withCTE.cteDefs.map(_.id)
+        case _ => idsAbove
+      }
+      p match {
+        case relation: PlanWithUnresolvedIdentifier if ids.nonEmpty => lookups += relation -> ids
+        case _ =>
+      }
+      p.children.foreach(visit(_, ids))
+      p.expressions.foreach(_.foreach {
+        case s: SubqueryExpression => visit(s.plan, ids)
+        case _ =>
+      })
+    }
+    visit(plan, Set.empty)
+    lookups.toSeq
   }
 }

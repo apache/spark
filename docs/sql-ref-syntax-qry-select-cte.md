@@ -49,7 +49,11 @@ expression_name [ ( column_name [ , ... ] ) ] [ AS ] [ [ NOT ] MATERIALIZED ] ( 
     supported in a statement whose common table expressions are always inlined, such as a
     multi-insert statement, in a subquery whose WITH clause or query references columns of an
     outer query, nor for a common table expression that both the scalar subquery of the
-    `TIMESTAMP AS OF` clause of a time travel and the rest of the query read. `NOT MATERIALIZED`
+    `TIMESTAMP AS OF` clause of a time travel and the rest of the query read. The rest of the
+    query counts as reading it if it names a relation with an `IDENTIFIER` clause whose name is
+    not a literal and is evaluated only after that subquery, as in a subquery expression of the
+    SELECT list or the WHERE clause of the query whose FROM clause has the time travel, because
+    the name may be the one of the common table expression. `NOT MATERIALIZED`
     is supported in all of them. Omit both to let Spark decide whether to inline the common table
     expression into its references or to evaluate it once and share the result. Without
     `MATERIALIZED`, a reference in the scalar subquery of the `TIMESTAMP AS OF` clause of a time

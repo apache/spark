@@ -5026,6 +5026,145 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("time travel with a subquery that reads a MATERIALIZED CTE that an IDENTIFIER clause " +
+      "may name") {
+    sql("use testcat")
+    val ts2 = DateTimeUtils.stringToTimestampAnsi(
+      UTF8String.fromString("2021-01-29 00:00:00"),
+      DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
+    val t2 = s"testcat.t$ts2"
+    withTable(t2) {
+      sql(s"CREATE TABLE $t2 (id int) USING foo")
+      sql(s"INSERT INTO $t2 VALUES (7), (8)")
+      val ts2Literal = "TIMESTAMP '2021-01-29 00:00:00'"
+      val cutoff = s"cutoff AS MATERIALIZED (SELECT $ts2Literal AS ts, 42 AS n)"
+      val asOfCutoff = "TIMESTAMP AS OF (SELECT ts FROM cutoff)"
+      // A relation that an IDENTIFIER clause with a non-literal name names is looked up among
+      // the CTEs only when the name is evaluated.
+      val named = "IDENTIFIER(lower('CUTOFF'))"
+      val table = s"IDENTIFIER('testcat.' || 't$ts2')"
+      def checkNotEvaluatedYet(query: String, identifier: String, cteName: String): Unit = {
+        checkError(
+          exception = analysisException(query),
+          condition =
+            "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP_WITH_IDENTIFIER",
+          parameters = Map("cteName" -> cteName),
+          context = ExpectedContext(
+            fragment = identifier,
+            start = query.indexOf(identifier),
+            stop = query.indexOf(identifier) + identifier.length - 1))
+      }
+      // A subquery expression of an operator above the time travel is resolved only after the
+      // time travel, so its relation is not known to read the CTE when the timestamp subquery is
+      // evaluated, and the CTE would be evaluated once more for it: in the SELECT list, in the
+      // WHERE clause, also when the read does not need a column of the CTE, in a LATERAL
+      // subquery, and in a join condition.
+      Seq(
+        s"WITH $cutoff SELECT (SELECT n FROM $named) FROM t $asOfCutoff",
+        s"WITH $cutoff SELECT * FROM t $asOfCutoff WHERE (SELECT n FROM $named) = 42",
+        s"WITH $cutoff SELECT * FROM t $asOfCutoff WHERE EXISTS (SELECT 1 FROM $named)",
+        s"WITH $cutoff SELECT tt.id, l.n FROM t $asOfCutoff AS tt, " +
+          s"LATERAL (SELECT n FROM $named) AS l",
+        s"WITH $cutoff SELECT a.id FROM t $asOfCutoff AS a JOIN VALUES (7) AS b(id) " +
+          s"ON a.id = b.id AND (SELECT n FROM $named) = 42",
+        // The time travel is in the body of another CTE.
+        s"WITH $cutoff, tt AS (SELECT (SELECT n FROM $named) AS n FROM t $asOfCutoff) " +
+          "SELECT * FROM tt",
+        // The time travel is in a subquery expression, which the analysis of the query around it
+        // evaluates, and the relation is in that query or in the subquery expression.
+        s"WITH $cutoff SELECT (SELECT n FROM $named) FROM VALUES (6), (7) AS v(id) WHERE EXISTS " +
+          s"(SELECT 1 FROM t $asOfCutoff AS tt WHERE tt.id = v.id)",
+        s"WITH $cutoff SELECT (SELECT n FROM $named), x.id FROM " +
+          s"(SELECT (SELECT max(id) FROM t $asOfCutoff) AS id) AS x",
+        s"WITH $cutoff SELECT (SELECT n FROM $named), l.id FROM VALUES (1) AS v(x), " +
+          s"LATERAL (SELECT id FROM t $asOfCutoff) AS l",
+        s"WITH $cutoff SELECT id FROM VALUES (6), (7) AS v(id) WHERE EXISTS " +
+          s"(SELECT (SELECT n FROM $named) FROM t $asOfCutoff AS tt WHERE tt.id = v.id)",
+        // The CTE is defined in the subquery expression, whose plan is analyzed on its own.
+        s"SELECT (WITH $cutoff SELECT (SELECT n FROM $named) FROM t $asOfCutoff LIMIT 1)"
+      ).foreach(checkNotEvaluatedYet(_, named, "`cutoff`"))
+      // The clause may also name a table, which is not known either.
+      checkNotEvaluatedYet(
+        s"WITH $cutoff SELECT (SELECT max(id) FROM $table) FROM t $asOfCutoff", table, "`cutoff`")
+      // The relation may read a CTE that defines the MATERIALIZED CTE that the subquery
+      // evaluates.
+      val nested = s"m AS MATERIALIZED (SELECT $ts2Literal AS ts)"
+      checkNotEvaluatedYet(
+        s"WITH cutoff AS (SELECT (WITH $nested SELECT ts FROM m) AS ts) " +
+          s"SELECT (SELECT ts FROM $named) FROM t $asOfCutoff",
+        named,
+        "`m`")
+      // The query fails before it evaluates the CTE.
+      withUserDefinedFunction("countEvaluations" -> true) {
+        // Identity udf that tracks the number of times it is called.
+        val countAcc = sparkContext.longAccumulator("CallCount")
+        spark.udf.register("countEvaluations", (x: Int) => {
+          countAcc.add(1)
+          x
+        })
+        checkNotEvaluatedYet(
+          "WITH cutoff AS MATERIALIZED (SELECT CASE WHEN countEvaluations(max(id)) > 0 " +
+            s"THEN $ts2Literal END AS ts FROM $t2) " +
+            s"SELECT (SELECT ts FROM $named) FROM t $asOfCutoff",
+          named,
+          "`cutoff`")
+        assert(countAcc.value == 0)
+      }
+
+      // A relation that is resolved before the timestamp subquery is evaluated is a read of the
+      // CTE, or of a table, as with a literal name: in the FROM clause of the query, and in a
+      // subquery expression of an operator that is not above the time travel.
+      Seq(
+        s"WITH $cutoff SELECT tt.id, c.n FROM t $asOfCutoff AS tt, $named AS c",
+        s"WITH $cutoff SELECT (SELECT max(id) FROM t $asOfCutoff), (SELECT n FROM $named)"
+      ).foreach { query =>
+        checkError(
+          exception = analysisException(query),
+          condition = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
+          parameters = Map("cteName" -> "`cutoff`"),
+          context = ExpectedContext(
+            fragment = cutoff,
+            start = query.indexOf(cutoff),
+            stop = query.indexOf(cutoff) + cutoff.length - 1))
+      }
+      checkAnswer(
+        sql(s"WITH $cutoff SELECT tt.id, o.id FROM t $asOfCutoff AS tt, $table AS o " +
+          "WHERE tt.id = o.id"),
+        Seq(Row(7, 7), Row(8, 8)))
+      checkAnswer(
+        sql(s"WITH $cutoff SELECT (SELECT max(id) FROM t $asOfCutoff), " +
+          s"(SELECT min(id) FROM $table)"),
+        Row(8, 7))
+      // The relation is in the timestamp subquery itself, which then reads the CTE.
+      checkAnswer(
+        sql(s"WITH $cutoff SELECT * FROM t TIMESTAMP AS OF (SELECT ts FROM $named)"),
+        Seq(Row(7), Row(8)))
+      // The relation cannot name the CTE: the clause is outside the query of the WITH clause, as
+      // is the name of a view that this query defines, or the CTE is defined in the subquery.
+      checkAnswer(
+        sql(s"SELECT (SELECT max(id) FROM $table) FROM " +
+          s"(WITH $cutoff SELECT * FROM t $asOfCutoff)"),
+        Seq(Row(8), Row(8)))
+      withTempView("v1") {
+        sql("CREATE TEMPORARY VIEW IDENTIFIER('v' || '1') AS " +
+          s"WITH $cutoff SELECT * FROM t $asOfCutoff")
+        checkAnswer(sql("SELECT * FROM v1"), Seq(Row(7), Row(8)))
+      }
+      checkAnswer(
+        sql(s"SELECT (SELECT max(id) FROM $table) FROM t " +
+          s"TIMESTAMP AS OF (WITH $cutoff SELECT ts FROM cutoff)"),
+        Seq(Row(8), Row(8)))
+      // A CTE without MATERIALIZED is not affected: it is evaluated for the subquery apart from
+      // the rest of the query.
+      Seq("", "NOT MATERIALIZED ").foreach { option =>
+        checkAnswer(
+          sql(s"WITH cutoff AS $option(SELECT $ts2Literal AS ts, 42 AS n) " +
+            s"SELECT (SELECT n FROM $named) FROM t $asOfCutoff"),
+          Seq(Row(42), Row(42)))
+      }
+    }
+  }
+
   test("time travel with a subquery that reads a CTE without its definition") {
     sql("use testcat")
     // A CTE reference whose definition is not in the query is still an internal error, also when

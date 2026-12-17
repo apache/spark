@@ -4747,6 +4747,15 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = origin)
   }
 
+  def materializedCTEInTimeTravelTimestampWithIdentifierError(
+      cteName: String,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP_WITH_IDENTIFIER",
+      messageParameters = Map("cteName" -> toSQLId(cteName)),
+      origin = origin)
+  }
+
   def optionalReferenceInDmlNotSupportedError(statement: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
