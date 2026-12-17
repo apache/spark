@@ -1352,6 +1352,27 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
+  test("SPARK-62679: checked CHAR filters prune independently unless another may fail") {
+    withSQLConf(scanOn, standard -> "true", SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      def query(cond: String): DataFrame =
+        filterSource("v2", malformed = true).filter(cond).select("id")
+      // contains() has no pruning translation. The equality still prunes and screens "abcdeX",
+      // just as it does on its own.
+      for (cond <- Seq("c = 'abc  '", "c = 'abc  ' AND contains(c, 'b')")) {
+        val df = query(cond)
+        val offered = offeredFilters(df)
+        assert(offered.count(_.contains(CharVarcharFilterData.checkMarker)) == 1, offered)
+        checkAnswer(df, Row(5))
+      }
+      // An ANSI division may fail, so nothing that could hide its error is offered.
+      val df = query("c = 'abc  ' AND id / (id - 9) < 100")
+      val offered = offeredFilters(df)
+      assert(!offered.exists(_.contains(CharVarcharFilterData.checkMarker)), offered)
+      assert(failsLengthCheck(df))
+    }
+  }
+
   test("SPARK-62679: checked CHAR pushdown uses the analyzed read mode") {
     withSQLConf(scanOn, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.ANSI_ENABLED.key -> "true") {

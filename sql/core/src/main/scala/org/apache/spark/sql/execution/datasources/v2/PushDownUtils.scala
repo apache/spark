@@ -204,14 +204,14 @@ object PushDownUtils extends Logging {
         }
 
         // A returned pruning-only predicate has no strict offer to rebuild or retry in the
-        // partition pass. If it equals a strict offer, neither can be identified.
-        lazy val pruningSet = pruningPredicates.toSet
+        // partition pass. Each one contains a marker the strict translator never builds, so
+        // it cannot be mistaken for a strict offer.
+        val pruningSet = pruningPredicates.toSet
+        assert(!translated.exists(t => pruningSet(t._1)))
         if (returned.diff(offered).nonEmpty) {
           recheckAll("pushPredicates returned a new predicate or too many copies of one")
         } else if (omitted.diff(firstPushed).nonEmpty) {
           recheckAll("an offered predicate was neither returned nor reported as pushed")
-        } else if (pruningPredicates.nonEmpty && translated.exists(t => pruningSet(t._1))) {
-          recheckAll("a pruning-only predicate equals a strict offer")
         } else {
           matchReturnedPredicates(translated, returned.filterNot(pruningSet)) match {
             case None =>
@@ -233,12 +233,8 @@ object PushDownUtils extends Logging {
                   val pushedSet = firstPushed.toSet
                   val (partial, notPushed) = postScan.partition { case (p, _) => pushedSet(p) }
                   val candidates = notPushed.map(_._2) ++ untranslatableExprs
-                  if (candidates.isEmpty) {
-                    (partial.map(_._2), firstPushed)
-                  } else {
-                    val remaining = pushPartitionPredicates(r, fields, candidates)
-                    (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
-                  }
+                  val remaining = pushPartitionPredicates(r, fields, candidates)
+                  (remaining ++ partial.map(_._2), r.pushedPredicates().toImmutableArraySeq)
                 case _ =>
                   (postScan.map(_._2) ++ untranslatableExprs, firstPushed)
               }
