@@ -66,6 +66,8 @@
               files="src/test/java/org/apache/spark/sql/hive/test/Complex.java"/>
     <suppress checks="Header"
       files="src/main/java/org/apache/spark/network/util/LimitedInputStream.java" />
+    <suppress checks=".*"
+      files="core/src/(main|test)/java/org/apache/spark/util/collection/streamlib/.*"/>
     <suppress checks="Header"
       files="src/test/java/org/apache/spark/util/collection/TestTimSort.java" />
     <suppress checks=".*"

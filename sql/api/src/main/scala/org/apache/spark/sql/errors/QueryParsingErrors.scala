@@ -434,7 +434,20 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       minValue: BigDecimal,
       maxValue: BigDecimal,
       typeName: String,
-      ctx: NumberContext): Throwable = {
+      ctx: NumberContext): Throwable =
+    invalidNumericLiteralRangeError(
+      rawStrippedQualifier,
+      minValue,
+      maxValue,
+      typeName,
+      ctx: ParserRuleContext)
+
+  def invalidNumericLiteralRangeError(
+      rawStrippedQualifier: String,
+      minValue: BigDecimal,
+      maxValue: BigDecimal,
+      typeName: String,
+      ctx: ParserRuleContext): Throwable = {
     new ParseException(
       errorClass = "INVALID_NUMERIC_LITERAL_RANGE",
       messageParameters = Map(

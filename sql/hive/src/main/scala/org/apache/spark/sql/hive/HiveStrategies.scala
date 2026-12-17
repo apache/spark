@@ -20,6 +20,8 @@ package org.apache.spark.sql.hive
 import java.io.IOException
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.sql._
@@ -187,9 +189,9 @@ object HiveAnalysis extends Rule[LogicalPlan] {
 
       InsertIntoHiveDirCommand(isLocal, storage, child, overwrite, child.output.map(_.name))
 
-    case DeleteFromTable(SubqueryAlias(_, HiveTableRelation(table, _, _, _, _)), _) =>
+    case DeleteFromTable(SubqueryAlias(_, r: HiveTableRelation), _, _) =>
       throw QueryCompilationErrors.unsupportedTableOperationError(
-        table.identifier,
+        r.tableMeta.identifier,
         "DELETE")
   }
 }
@@ -262,7 +264,15 @@ case class RelationConversions(
 
       // Read path
       case relation: HiveTableRelation if doConvertHiveTableRelationForRead(relation) =>
-        val logicalRelation = convertHiveTableRelationForRead(relation)
+        val logicalRelation = try {
+          convertHiveTableRelationForRead(relation)
+        } catch {
+          case NonFatal(e) =>
+            AnalysisContext.get.getSinglePassResolverBridgeState.foreach { bridgeState =>
+              bridgeState.addHiveRelationConversionFailure(relation, e)
+            }
+            throw e
+        }
         // We put the resolved relation into the [[AnalyzerBridgeState]] for
         // it to be later reused by the single-pass [[Resolver]] to avoid resolving the
         // relation metadata twice.
@@ -316,12 +326,44 @@ case class RelationConversions(
   }
 
   private[hive] def doConvertHiveTableRelationForRead(relation: HiveTableRelation): Boolean = {
-    DDLUtils.isHiveTable(relation.tableMeta) && isConvertible(relation)
+    // A copy of an already analyzed Hive scan (e.g. in a self-join) keeps its read semantics.
+    relation.charVarcharReadMode.isEmpty &&
+      DDLUtils.isHiveTable(relation.tableMeta) && isConvertible(relation)
   }
 
   private[hive] def convertHiveTableRelationForRead(
       relation: HiveTableRelation): LogicalRelation = {
     metastoreCatalog.convert(relation, isWrite = false)
+  }
+}
+
+/**
+ * Converts metastore relations to data source relations for reads in the single-pass
+ * [[Resolver]] after it resolves names against them and [[DetermineTableStats]] determines their
+ * statistics, as [[RelationConversions]] does in the fixed-point [[Analyzer]].
+ *
+ * In dual-run mode with relation bridging, the single-pass [[Resolver]] reuses the conversions of
+ * the fixed-point [[Analyzer]] and avoids blocking calls, so this rule converts nothing and only
+ * rethrows the failure of a conversion in the fixed-point [[Analyzer]].
+ */
+case class SinglePassRelationConversions(sessionCatalog: HiveSessionCatalog)
+    extends Rule[LogicalPlan] {
+  private val relationConversions = RelationConversions(sessionCatalog)
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    plan resolveOperators {
+      case relation: HiveTableRelation
+          if relationConversions.doConvertHiveTableRelationForRead(relation) =>
+        AnalysisContext.get.getSinglePassResolverBridgeState match {
+          case Some(bridgeState) =>
+            bridgeState.getHiveRelationConversionFailure(relation) match {
+              case Some(failure) => throw failure
+              case None => relation
+            }
+          case None =>
+            relationConversions.convertHiveTableRelationForRead(relation)
+        }
+    }
   }
 }
 
@@ -347,20 +389,45 @@ private[hive] trait HiveStrategies {
   object HiveTableScans extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
       case PhysicalOperation(projectList, filters, relation: HiveTableRelation) =>
-        // Filter out all predicates that only deal with partition keys, these are given to the
-        // hive table scan operator to be used for partition pruning.
         val partitionKeyIds = AttributeSet(relation.partitionCols)
+        val sourceOutput = relation.output
         val normalizedFilters = DataSourceStrategy.normalizeExprs(
-          filters.filter(_.deterministic), relation.output)
-
-        val partitionKeyFilters = DataSourceStrategy.getPushedDownFilters(relation.partitionCols,
-          normalizedFilters)
-
-        pruneFilterProject(
-          projectList,
-          filters.filter(f => f.references.isEmpty || !f.references.subsetOf(partitionKeyIds)),
-          identity[Seq[Expression]],
-          HiveTableScanExec(_, relation, partitionKeyFilters.toSeq)(sparkSession)) :: Nil
+          filters.filter(_.deterministic), sourceOutput)
+        val partitionFilters = DataSourceStrategy.getPushedDownFilters(
+          relation.partitionCols, normalizedFilters).toSeq
+        // A non-deterministic predicate on partition columns must still run once per row.
+        val residual = filters.filterNot { f =>
+          f.deterministic && f.references.nonEmpty && f.references.subsetOf(partitionKeyIds)
+        }
+        val directScan = relation.readNormalization.flatMap { normalization =>
+          val normalized = AttributeMap(normalization.columns.map { column =>
+            val source = sourceOutput(column.ordinal)
+            source -> source
+          })
+          val columns = projectList.map(_.toAttribute)
+          require(projectList.forall(_.isInstanceOf[Attribute]) &&
+            AttributeSet(columns).size == columns.size &&
+            filters.forall(f => ExprUtils.canEvaluateUnconditionally(f) &&
+              !f.references.exists(normalized.contains)),
+            "Hive scan normalization requires direct columns and safe filters on raw values")
+          if (columns.exists(normalized.contains)) {
+            // With the flag off, a normalized column is a computed alias of the source column.
+            // pruneFilterProject consequently reads (projectSet ++ filterSet).toSeq, not SELECT
+            // order. The order is observable in SerDe conversions, including partition casts.
+            // Its name sort sees the source spelling inside the alias, but the SELECT spelling
+            // of an untreated column (e.g. Z instead of z).
+            val projectSet = AttributeSet(columns.map(a => normalized.getOrElse(a, a)))
+            val filterSet = AttributeSet(residual.flatMap(_.references))
+            Some(HiveTableScanExec((projectSet ++ filterSet).toSeq, relation, partitionFilters,
+              residual, Some(columns))(sparkSession))
+          } else {
+            None
+          }
+        }
+        // This includes projecting only untreated columns from a table that has a read mode.
+        // Preserve the usual no-project/SELECT-order branch of pruneFilterProject as well.
+        directScan.getOrElse(pruneFilterProject(projectList, residual, identity[Seq[Expression]],
+          HiveTableScanExec(_, relation, partitionFilters)(sparkSession))) :: Nil
       case _ =>
         Nil
     }

@@ -152,12 +152,18 @@ case class TransformExpression(
       thisNumBucketsOpt: Option[Int],
       otherFunction: ReducibleFunction[_, _],
       otherNumBucketsOpt: Option[Int]): Option[Reducer[_, _]] = {
-    val res = (thisNumBucketsOpt, otherNumBucketsOpt) match {
-      case (Some(numBuckets), Some(otherNumBuckets)) =>
-        thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
-      case _ => thisFunction.reducer(otherFunction)
+    try {
+      Option((thisNumBucketsOpt, otherNumBucketsOpt) match {
+        case (Some(numBuckets), Some(otherNumBuckets)) =>
+          thisFunction.reducer(numBuckets, otherFunction, otherNumBuckets)
+        case _ => thisFunction.reducer(otherFunction)
+      })
+    } catch {
+      // Both `reducer` overloads throw this by default, meaning no reducer.
+      case _: UnsupportedOperationException =>
+        TransformExpression.logNoReducer(thisFunction, otherFunction)
+        None
     }
-    Option(res)
   }
 
   /**
@@ -316,8 +322,9 @@ object TransformExpression extends Logging {
    * What was logged once, keyed by its kind: `notScalar:functionClass`,
    * `mismatch:functionClass:argumentTypes:declaredTypes` and its `unreachable:` counterpart for a
    * method that cannot be invoked, since one class can declare other input types per instance,
-   * e.g. one per column type, and `failure:functionClass:failureClass`, so that a function class
-   * that fails in another way is warned about again.
+   * e.g. one per column type, `failure:functionClass:failureClass`, so that a function class
+   * that fails in another way is warned about again, and
+   * `noreducer:functionClass:functionClass`.
    */
   private val loggedOnce: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
 
@@ -423,6 +430,18 @@ object TransformExpression extends Logging {
     logOnce(s"notScalar:${function.getClass.getName}", log.isInfoEnabled) {
       logInfo(log"The " + transformLabel(function) + log" is not a ScalarFunction, so Spark " +
         log"does not evaluate it")
+    }
+  }
+
+  /** Logs that no reducer pairs two functions, once per pair of function classes. */
+  private def logNoReducer(
+      thisFunction: ReducibleFunction[_, _],
+      otherFunction: ReducibleFunction[_, _]): Unit = {
+    logOnce(
+      s"noreducer:${thisFunction.getClass.getName}:${otherFunction.getClass.getName}",
+      log.isDebugEnabled) {
+      logDebug(s"No reducer between ${thisFunction.getClass.getName} and " +
+        s"${otherFunction.getClass.getName}")
     }
   }
 

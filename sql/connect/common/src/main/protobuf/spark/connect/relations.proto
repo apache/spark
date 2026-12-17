@@ -1221,6 +1221,15 @@ message PythonDataSource {
 
   // (Required) Python version being used in the client.
   string python_ver = 2;
+
+  // (Optional) Whether the data source class overrides DataSource.lookupReader(), as the client
+  // finds on the class. A client that does not set it registers a data source without lookup
+  // support.
+  bool implements_lookup_reader = 3;
+
+  // (Optional) Whether the data source class overrides DataSource.reader(). It matters only for
+  // a data source that overrides DataSource.lookupReader().
+  bool implements_reader = 4;
 }
 
 // Collect arbitrary (named) metrics from a dataset.

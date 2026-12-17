@@ -38,8 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FUNC_ALIAS
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
-import org.apache.spark.sql.catalyst.expressions.json.JsonPathParser
-import org.apache.spark.sql.catalyst.expressions.json.PathInstruction.Named
+import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -2911,7 +2910,12 @@ class AstBuilder extends DataTypeAstBuilder
       throw QueryParsingErrors.tableSampleSystemRepeatableError(ctx)
     }
 
-    val seed: Option[Long] = Option(ctx.seed).map(_.getText.toLong)
+    val seed: Option[Long] = Option(ctx.seed).map { s =>
+      s.getText.toLongOption.getOrElse {
+        throw QueryParsingErrors.invalidNumericLiteralRangeError(
+          s.getText, Long.MinValue, Long.MaxValue, LongType.simpleString, s)
+      }
+    }
 
     ctx.sampleMethod() match {
       case ctx: SampleByRowsContext =>
@@ -4719,6 +4723,7 @@ class AstBuilder extends DataTypeAstBuilder
    */
   override def visitSimpleCase(ctx: SimpleCaseContext): Expression = withOrigin(ctx) {
     val e = expression(ctx.value)
+    CaseWhen.markSimpleCaseOperand(e)
     val branches = ctx.whenClause.asScala.map { wCtx =>
       (EqualTo(e, expression(wCtx.condition)), expression(wCtx.result))
     }
@@ -4812,15 +4817,23 @@ class AstBuilder extends DataTypeAstBuilder
     // When `field` starts with a bracket, do not add a `.` as the bracket already implies nesting
     // Also the bracket will imply case sensitive field extraction.
     val path = if (field.startsWith("[")) "$" + field else s"$$.$field"
-    val parsedPath = JsonPathParser.parse(path)
+    val legacyPathBackslashAsLiteral =
+      conf.getConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL)
+    val parsedPath = VariantPathParser.parse(path, legacyPathBackslashAsLiteral)
     if (parsedPath.isEmpty) {
       throw new ParseException(
         errorClass = "PARSE_SYNTAX_ERROR",
         messageParameters = Map("error" -> s"'$field'", "hint" -> ""),
         ctx = ctx)
     }
-    val potentialAlias = parsedPath.get.collect { case Named(name) => name }.lastOption
-    val node = SemiStructuredExtract(expression(ctx.col), path)
+    // Before Spark 4.4, colon paths were named by the JSON path parser, which read a bracket key
+    // `'*'` as a wildcard and skipped the whitespace before a key, so the legacy mode still names
+    // the column after the last other key, without its leading whitespace.
+    val potentialAlias = parsedPath.get.collect {
+      case ObjectExtraction(name) if !(legacyPathBackslashAsLiteral && name == "*") =>
+        if (legacyPathBackslashAsLiteral) name.replaceFirst("^\\s+", "") else name
+    }.lastOption
+    val node = SemiStructuredExtract(expression(ctx.col), path, legacyPathBackslashAsLiteral)
     potentialAlias.map { colName => Alias(node, colName)() }.getOrElse(node)
   }
 

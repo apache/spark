@@ -30,6 +30,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.ChangelogRange
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference, Transform}
 import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation, V2TableRefreshUtil}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType, MapType, StringType, StructField, StructType, TimestampType}
@@ -73,6 +74,7 @@ class ChangelogResolutionSuite extends SharedSparkSession {
     super.beforeEach()
     cdcCatalog.changelogKeys = None
     cdcCatalog.rejectCurrentTableLoads = false
+    cdcCatalog.reportsChangelogIds = true
     cdcCatalog.clearChangeRows(ident)
     cdcCatalog.setChangelogProperties(ident, ChangelogProperties())
     val catalog = spark.sessionState.catalogManager.catalog(cdcCatalogName).asTableCatalog
@@ -636,16 +638,103 @@ class ChangelogResolutionSuite extends SharedSparkSession {
       Dataset.ofRows(spark, refreshed).select("id"), expected, checkToRDD = false)
   }
 
-  test("versioned-only refresh leaves an unversioned changelog captured") {
+  test("versioned-only refresh reloads an open-ended changelog") {
     val cat = cdcCatalog
     val analyzed = spark.read.option("startingVersion", "1")
       .changes(s"$cdcCatalogName.test_table").queryExecution.analyzed
     cat.resetLoadChangelogCalls()
     cat.resetLoadTableCalls()
-    val refreshed = V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
-    assert(refreshed.fastEquals(analyzed))
-    assert(cat.loadChangelogCalls.isEmpty)
+    V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
+    assert(cat.loadChangelogCalls.size == 1)
     assert(cat.loadTableCalls.isEmpty)
+  }
+
+  private def recreateTestTable(): Unit = {
+    val cat = cdcCatalog
+    cat.dropTable(ident)
+    cat.createTable(
+      ident,
+      Array(Column.create("id", LongType), Column.create("data", StringType)),
+      Array.empty[Transform],
+      Collections.emptyMap[String, String]())
+  }
+
+  test("CDC refresh rejects the changelog of a dropped and recreated table") {
+    val cat = cdcCatalog
+    val tableName = s"$cdcCatalogName.test_table"
+    cat.addChangeRows(ident, Seq(changeRow(1L, 1L)))
+    val df = spark.read.option("startingVersion", "1").changes(tableName)
+    val analyzed = df.queryExecution.analyzed
+    val capturedId = cat.loadTable(ident).id
+    val captured = analyzed.collectFirst { case r: DataSourceV2Relation => r.table }.get
+    assert(captured.id == capturedId)
+
+    recreateTestTable()
+    val currentId = cat.loadTable(ident).id
+    assert(currentId != capturedId)
+    val expectedParameters = Map(
+      "tableName" -> s"`$cdcCatalogName`.`test_table`",
+      "capturedTableId" -> capturedId,
+      "currentTableId" -> currentId)
+    Seq(false, true).foreach { versionedOnly =>
+      checkError(
+        intercept[AnalysisException] {
+          V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly)
+        },
+        condition = "INCOMPATIBLE_TABLE_CHANGE_AFTER_ANALYSIS.TABLE_ID_MISMATCH",
+        parameters = expectedParameters)
+    }
+    // The query execution of an action refreshes the changelog in the same way.
+    checkError(
+      intercept[AnalysisException] { df.collect() },
+      condition = "INCOMPATIBLE_TABLE_CHANGE_AFTER_ANALYSIS.TABLE_ID_MISMATCH",
+      parameters = expectedParameters)
+  }
+
+  test("CDC refresh skips the table ID check when the changelog has no ID") {
+    val cat = cdcCatalog
+    cat.reportsChangelogIds = false
+    cat.addChangeRows(ident, Seq(changeRow(1L, 1L)))
+    val analyzed = spark.read.option("startingVersion", "1")
+      .changes(s"$cdcCatalogName.test_table").queryExecution.analyzed
+    assert(analyzed.collectFirst { case r: DataSourceV2Relation => r.table.id }.contains(null))
+
+    recreateTestTable()
+    val refreshed = V2TableRefreshUtil.refresh(spark, analyzed, versionedOnly = true)
+    QueryTest.checkAnswer(
+      Dataset.ofRows(spark, refreshed).select("id"), Seq(Row(1L)), checkToRDD = false)
+  }
+
+  test("Dataset cache of an open-ended changelog hits after the changelog is reloaded") {
+    val cat = cdcCatalog
+    cat.addChangeRows(ident, Seq(changeRow(1L, 1L)))
+    val cacheManager = spark.sharedState.cacheManager
+    def usesCache(df: Dataset[_]): Boolean = {
+      df.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+    }
+    try {
+      val changes = spark.read.option("startingVersion", "1")
+        .changes(s"$cdcCatalogName.test_table")
+      changes.cache()
+      checkAnswer(changes.select("id"), Seq(Row(1L)))
+      assert(cacheManager.numCachedEntries == 1)
+
+      // Each query execution loads the open-ended changelog again. The reloaded changelog
+      // reads the same data and is equal to the cached one, so the cached data is used.
+      cat.resetLoadChangelogCalls()
+      val derived = changes.filter("id > 0").select("id")
+      assert(usesCache(derived))
+      assert(cat.loadChangelogCalls.size == 1)
+      checkAnswer(derived, Seq(Row(1L)))
+
+      // New changes make the reloaded changelog different, so the stale cache is not used.
+      cat.addChangeRows(ident, Seq(changeRow(2L, 2L)))
+      val afterChange = changes.filter("id > 0").select("id")
+      assert(!usesCache(afterChange))
+      checkAnswer(afterChange, Seq(Row(1L), Row(2L)))
+    } finally {
+      spark.catalog.clearCache()
+    }
   }
 
   test("CDC refresh uses CDC state keys and validates the captured schema") {
