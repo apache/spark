@@ -195,20 +195,25 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
    * least one partition key for each per-partition threshold's worth of its size. Without a row
    * count, the per-partition expected number of items and number of bits are for a creation side
    * within that threshold. A bigger one gets them once for each threshold's worth of its size.
-   * With an expected false positive probability, the number of bits comes from it instead.
+   * With an expected false positive probability, the number of bits comes from it instead. With
+   * folding on and version 3 bloom filters, each bloom filter also folds to it.
    */
   private def perPartitionSizing(filterCreationSide: FilterCreationSide): PerPartitionSizing = {
     val threshold = math.max(1L,
       conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD))
     val thresholds = ((filterCreationSide.sizeInBytes + threshold - 1) / threshold).max(1)
     val rowCount = filterCreationSide.rowCount
+    // Only version 3 keeps its expected false positive probability in a small filter.
+    val folds = conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED) &&
+      conf.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION) == 3
     PerPartitionSizing(
       capped(rowCount.getOrElse(
         thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS))),
       Option.when(rowCount.isEmpty)(
         capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS))),
       conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP),
-      capped(thresholds))
+      capped(thresholds),
+      folds)
   }
 
   private def capped(n: BigInt): Long = n.min(Long.MaxValue).longValue

@@ -21,10 +21,10 @@ import org.apache.arrow.vector.FieldVector
 
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoder
-import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.LocalTimeEncoder
+import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{FileRefEncoder, LocalTimeEncoder}
 import org.apache.spark.sql.connect.client.arrow.{ArrowDeserializers, ArrowSerializer, ArrowVectorReader}
-import org.apache.spark.sql.connect.client.arrow.types.ops.{TimestampLTZNanosTypeConnectOps, TimestampNTZNanosTypeConnectOps, TimeTypeConnectOps}
-import org.apache.spark.sql.types.{DataType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType}
+import org.apache.spark.sql.connect.client.arrow.types.ops.{FileTypeConnectOps, TimestampLTZNanosTypeConnectOps, TimestampNTZNanosTypeConnectOps, TimeTypeConnectOps}
+import org.apache.spark.sql.types.{DataType, FileType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType}
 
 /**
  * Optional type operations for Spark Connect infrastructure.
@@ -99,6 +99,7 @@ object ConnectTypeOps {
     case tt: TimeType => Some(new TimeTypeConnectOps(tt))
     case t: TimestampNTZNanosType => Some(new TimestampNTZNanosTypeConnectOps(t))
     case t: TimestampLTZNanosType => Some(new TimestampLTZNanosTypeConnectOps(t))
+    case f: FileType => Some(new FileTypeConnectOps(f))
     // Add new framework types here
     case _ => None
   }
@@ -125,6 +126,7 @@ object ConnectTypeOps {
         Some(new TimestampNTZNanosTypeConnectOps(TimestampNTZNanosType()))
       case proto.DataType.KindCase.TIMESTAMP_LTZ_NANOS =>
         Some(new TimestampLTZNanosTypeConnectOps(TimestampLTZNanosType()))
+      case proto.DataType.KindCase.FILE => Some(new FileTypeConnectOps(FileType()))
       // Add new framework proto kinds here - single registration for all KindCase lookups
       case _ => None
     }
@@ -162,6 +164,7 @@ object ConnectTypeOps {
   def forEncoder(enc: AgnosticEncoder[_]): Option[ConnectTypeOps] =
     enc match {
       case LocalTimeEncoder(precision) => Some(new TimeTypeConnectOps(TimeType(precision)))
+      case FileRefEncoder(mode) => Some(new FileTypeConnectOps(FileType(mode)))
       // Add new framework encoders here
       case _ => None
     }
@@ -170,6 +173,7 @@ object ConnectTypeOps {
   def forDataType(dt: DataType): Option[ConnectTypeOps] =
     dt match {
       case tt: TimeType => Some(new TimeTypeConnectOps(tt))
+      // FileType is deliberately not here: a FILE is a struct of vectors, not a leaf vector.
       // Add new framework types here
       case _ => None
     }

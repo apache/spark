@@ -197,7 +197,15 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
       !ctx.isInstanceOf[ParameterIntegerValueContext],
       "Parameter markers should be substituted before DataTypeAstBuilder processes the " +
         s"parse tree. Found unsubstituted parameter: ${ctx.getText}")
-    ctx.getText.toInt
+    val text = ctx.getText
+    text.toIntOption.getOrElse {
+      throw QueryParsingErrors.invalidNumericLiteralRangeError(
+        text,
+        Int.MinValue,
+        Int.MaxValue,
+        IntegerType.simpleString,
+        ctx)
+    }
   }
 
   /**

@@ -174,10 +174,11 @@ class PythonScanBuilder(
   // plan replays them into the lookup reader instead, whose answer only decides which rows the
   // reader may omit, and which filters the scan reports as pushed: Spark evaluates every filter
   // of a lookup scan again on the returned rows. Spark calls no `pushLimit` on a lookup builder.
+  // The data source reuses the plan of an earlier call with the same inputs, the filters that it
+  // pushes into the lookup reader included, such as that of the previous micro-batch of a
+  // streaming query.
   override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] = {
-    val dataSource = ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema))
-    val plan =
-      ds.source.planLookupInPython(shortName, dataSource, outputSchema, allFilters, candidates)
+    val plan = ds.getOrCreateLookupPlan(shortName, options, outputSchema, allFilters, candidates)
     lookupPlan = Some(plan)
     supportedFilters = plan.pushedFilterIndexes.map(allFilters).toArray
     // A lookup scan plans no batch read.

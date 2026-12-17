@@ -19,6 +19,7 @@ package org.apache.spark.sql.pipelines.graph
 
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
@@ -222,6 +223,63 @@ class SystemMetadataSuite
       graphExecution = graphExecution2,
       updateContext2
     )
+  }
+
+  test("a full refresh rejected by a FILE check does not roll the checkpoint or change the data") {
+    val session = spark
+    import session.implicits._
+
+    val graph1 = new TestGraphRegistrationContext(spark) {
+      val mem: MemoryStream[Int] = MemoryStream[Int]
+      mem.addData(1, 2, 3)
+      registerView("a", query = dfFlowFunc(mem.toDF()))
+      registerTable("st")
+      registerFlow("st", "st", query = readStreamFlowFunc("a"))
+    }.toDataflowGraph
+    val updateContext1 = TestPipelineUpdateContext(
+      unresolvedGraph = graph1,
+      spark = spark,
+      storageRoot = storageRoot,
+      failOnErrorEvent = true
+    )
+    updateContext1.pipelineExecution.startPipeline()
+    updateContext1.pipelineExecution.awaitCompletion()
+
+    val stIdentifier = fullyQualifiedIdentifier("st")
+    val checkpointDir = FlowSystemMetadata(updateContext1, graph1.flow(stIdentifier), graph1)
+      .flowCheckpointsDirOpt().get
+    val fs = checkpointDir.getFileSystem(spark.sessionState.newHadoopConf())
+    def checkpointVersions: Set[String] = fs.listStatus(checkpointDir).map(_.getPath.getName).toSet
+    assert(checkpointVersions === Set("0"))
+    assert(spark.table(stIdentifier.quotedString).count() === 3)
+
+    // The flow now produces a FILE without EXTERNAL, which the table cannot store.
+    val graph2 = new TestGraphRegistrationContext(spark) {
+      val mem: MemoryStream[Int] = MemoryStream[Int]
+      mem.addData(1, 2, 3)
+      registerView("a", query = dfFlowFunc(
+        mem.toDF().selectExpr("value", "CAST(NULL AS FILE) AS f")))
+      registerTable("st")
+      registerFlow("st", "st", query = readStreamFlowFunc("a"))
+    }.toDataflowGraph
+    val updateContext2 = TestPipelineUpdateContext(
+      unresolvedGraph = graph2,
+      spark = spark,
+      storageRoot = storageRoot,
+      refreshTables = NoTables,
+      fullRefreshTables = AllTables
+    )
+    val ex = intercept[DatasetManager.TableMaterializationException] {
+      updateContext2.pipelineExecution.startPipeline()
+    }
+    checkError(
+      exception = ex.cause.asInstanceOf[AnalysisException],
+      condition = "FILE_TYPE_UNKNOWN_WRITE",
+      sqlState = Some("42K01"),
+      parameters = Map("colNames" -> "[`f`]"))
+    // The checkpoint was not rolled and the table keeps its rows.
+    assert(checkpointVersions === Set("0"))
+    assert(spark.table(stIdentifier.quotedString).count() === 3)
   }
 
   test("checkpoint dirs for tables with same name but different schema don't collide") {
