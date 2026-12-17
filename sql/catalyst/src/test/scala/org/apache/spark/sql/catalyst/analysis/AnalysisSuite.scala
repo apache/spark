@@ -1897,7 +1897,7 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     Seq("k AS v", "CAST(k AS DOUBLE) AS v").foreach { alias =>
       val tracker = new QueryPlanningTracker
       val analyzer = getAnalyzer
-      val analyzed = analyzer.executeAndCheck(parsePlan(
+      val analyzed = analyzer.executeAndTrack(parsePlan(
         s"""
           |SELECT k, $alias FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
           |GROUP BY k HAVING v > (SELECT max(a) FROM VALUES (1), (2) AS s(a))""".stripMargin),
