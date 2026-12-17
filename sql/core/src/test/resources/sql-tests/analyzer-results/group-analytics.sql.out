@@ -1113,7 +1113,7 @@ ORDER BY col1
 Project [gid#xL, s#xL, combined#xL]
 +- Sort [col1#x ASC NULLS FIRST], true
    +- Project [gid#xL, s#xL, (gid#xL + s#xL) AS combined#xL, col1#x]
-      +- Project [spark_grouping_id#xL, sum(col2)#xL, col1#x, spark_grouping_id#xL AS gid#xL, sum(col2)#xL AS s#xL]
+      +- Project [spark_grouping_id#xL, sum(col2)#xL, spark_grouping_id#xL AS gid#xL, sum(col2)#xL AS s#xL, col1#x]
          +- Aggregate [col1#x, spark_grouping_id#xL], [spark_grouping_id#xL, sum(col2#x) AS sum(col2)#xL, col1#x]
             +- Expand [[col1#x, col2#x, col1#x, 0], [col1#x, col2#x, null, 1]], [col1#x, col2#x, col1#x, spark_grouping_id#xL]
                +- Project [col1#x, col2#x, col1#x AS col1#x]
