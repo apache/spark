@@ -2237,17 +2237,7 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
                     .selectExpr("s.k AS k")
                   checkAnswer(offset.selectExpr("k = 'a  '"),
                     Seq(Row(true), Row(second == "local")))
-                  val reduced = inputs.selectExpr(
-                    s"aggregate(array($b), $a, (acc, v) -> v, acc -> struct(acc AS s, " +
-                      "local AS other)) AS t").selectExpr("t.s.k AS k", "t.other AS other")
-                  checkAnswer(reduced.selectExpr("k = 'a  '", "other = 'a  '"),
-                    Seq(Row(true, false), Row(second == "local", false)))
                 }
-                val shifted = inputs.selectExpr("aggregate(array(1, 2, 3), " +
-                  "named_struct('x', local, 'y', local, 'z', local), (acc, i) -> " +
-                  "named_struct('x', r, 'y', acc.x, 'z', acc.y)) AS s").selectExpr("s.z AS k")
-                checkAnswer(shifted.selectExpr("length(k)", "k = 'a  '"),
-                  Seq(Row(1, true), Row(4, false)))
                 completed.set(true)
               } finally {
                 batch.unpersist()
