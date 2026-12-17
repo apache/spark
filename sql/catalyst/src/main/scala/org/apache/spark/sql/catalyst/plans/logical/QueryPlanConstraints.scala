@@ -182,7 +182,8 @@ trait ConstraintHelper {
         leftConstraints.intersect(rightConstraints).toSeq
       case And(left, right) =>
         // A true conjunction has two true conjuncts, so every requirement of either holds.
-        inferIsNotNullConstraints(left) ++ inferIsNotNullConstraints(right)
+        (ExpressionSet(inferIsNotNullConstraints(left)) ++
+          inferIsNotNullConstraints(right)).toSeq
       // The child is known to be non-null, so collect the requirements that follow from that.
       case IsNotNull(expr) => scanNullIntolerantAttribute(expr).map(IsNotNull(_))
       // Constraints always return true for all the inputs. That means, null will never be returned.

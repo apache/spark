@@ -197,8 +197,9 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
   }
 
   test("SPARK-63058: do not infer IsNotNull from a non-null OR of conjunctions") {
-    // A false conjunction is still non-null, so IS NOT NULL over the disjunction holds for
-    // every row and must not tighten either column.
+    // The implementation intersects the branches' attributes conservatively, so it does not
+    // infer IsNotNull here. For these integer columns the condition already implies both
+    // columns are non-null; inferring that needs a finer rule.
     val condition = IsNotNull(($"a" > 0 && $"b" > 0) || ($"a" < 5 && $"b" < 5))
     val query = testRelation.where(condition).analyze
     comparePlans(InferFiltersFromConstraints(query), query)
