@@ -341,17 +341,29 @@ public final class Variant {
     return Integer.compare(leftSize, rightSize);
   }
 
-  private static int compareFields(ObjectField left, ObjectField right) {
-    if (!left.key.equals(right.key)) return compareKeys(encodeKey(left.key), encodeKey(right.key));
-    return compare(left.value, right.value);
+  private record EncodedField(byte[] key, Variant value) {}
+
+  private static int compareFields(EncodedField left, EncodedField right) {
+    int cmp = compareKeys(left.key, right.key);
+    return cmp != 0 ? cmp : compare(left.value, right.value);
   }
 
   // Older Spark versions sorted keys by UTF-16 code units. The Variant spec uses UTF-8 bytes.
-  private ObjectField[] sortedFields() {
-    ObjectField[] fields = new ObjectField[objectSize()];
-    Arrays.setAll(fields, this::getFieldAtIndex);
-    Arrays.sort(fields, Variant::compareFields);
-    return fields;
+  private EncodedField[] sortedFields() {
+    return handleObject(value, pos, (size, idSize, offsetSize, idStart, offsetStart, dataStart) -> {
+      // Check that the field IDs and offsets fit before allocating. dataStart can overflow int.
+      long end = idStart + (long) size * idSize + (size + 1L) * offsetSize;
+      if (end > value.length) throw malformedVariant();
+      EncodedField[] fields = new EncodedField[size];
+      for (int i = 0; i < size; ++i) {
+        int id = readUnsigned(value, idStart + idSize * i, idSize);
+        int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
+        fields[i] = new EncodedField(getMetadataKeyBytes(metadata, id),
+            new Variant(value, metadata, dataStart + offset));
+      }
+      Arrays.sort(fields, Variant::compareFields);
+      return fields;
+    });
   }
 
   // Stringify the variant in JSON format.

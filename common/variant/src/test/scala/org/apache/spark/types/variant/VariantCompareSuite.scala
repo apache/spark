@@ -159,15 +159,33 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     }
   }
 
+  test("reject an invalid object field count before allocating the fields") {
+    val empty = json("{}")
+    val bytes = new Array[Byte](1 + VariantUtil.U32_SIZE)
+    bytes(0) = VariantUtil.objectHeader(true, 1, 1)
+    VariantUtil.writeLong(bytes, 1, Int.MaxValue, VariantUtil.U32_SIZE)
+    val error = intercept[SparkRuntimeException] {
+      Variant.compare(new Variant(bytes, empty.getMetadata), empty)
+    }
+    assert(error.getCondition == "MALFORMED_VARIANT")
+  }
+
   test("compare objects in UTF-8 key order even when stored in UTF-16 order") {
-    val first = "\uE000"
-    val second = "\uD800\uDC00"
-    val current = json(s"""{"$first":false,"$second":true}""")
-    // Older Spark versions stored U+10000 before U+E000. Reverse both key IDs and offsets.
-    val bytes = Array[Byte](VariantUtil.objectHeader(false, 1, 1), 2, 1, 0, 1, 0, 2,
-      VariantUtil.primitiveHeader(VariantUtil.FALSE), VariantUtil.primitiveHeader(VariantUtil.TRUE))
-    val legacy = new Variant(bytes, current.getMetadata)
-    assert(Variant.compare(legacy, current) == 0)
-    checkOrder(legacy, json(s"""{"$first":true,"$second":false}"""))
+    def encodings(current: Variant): Seq[Variant] = {
+      // Older Spark versions stored U+10000 before U+E000 and U+E001. Swap the last two
+      // key IDs and offsets and keep the three one-byte values in place.
+      val header = Array[Byte](VariantUtil.objectHeader(false, 1, 1), 3, 0, 2, 1, 0, 2, 1, 3)
+      val legacy = new Variant(header ++ current.getValue.takeRight(3), current.getMetadata)
+      assert(Variant.compare(legacy, current) == 0)
+      Seq(current, legacy)
+    }
+
+    val last = "\uD800\uDC00"
+    val lower = encodings(json(s"""{"a":null,"\uE000":false,"$last":true}"""))
+    val higherValue = encodings(json(s"""{"a":null,"\uE000":true,"$last":false}"""))
+    val higherKey = encodings(json(s"""{"a":null,"\uE001":false,"$last":true}"""))
+    for (x <- lower; y <- higherValue; z <- higherKey) {
+      checkOrder(x, y, z)
+    }
   }
 }
