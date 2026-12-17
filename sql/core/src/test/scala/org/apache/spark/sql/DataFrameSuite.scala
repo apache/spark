@@ -1796,18 +1796,18 @@ class DataFrameSuite extends SharedSparkSession
   test("SPARK-12982: Add table name validation in temp table registration") {
     val df = Seq("foo", "bar").map(Tuple1.apply).toDF("col")
     // invalid table names
-    Seq("11111", "t~", "#$@sum", "table!#").foreach { name =>
+    Seq("11111", "t~", "#$@sum", "table!#", "a`b").foreach { name =>
       withTempView(name) {
         checkError(
           exception = intercept[AnalysisException](df.createOrReplaceTempView(name)),
-          condition = "INVALID_IDENTIFIER",
+          condition = "INVALID_TEMP_VIEW_NAME",
           sqlState = "42602",
-          parameters = Map("ident" -> name))
+          parameters = Map("viewName" -> s"\"${name}\""))
       }
     }
 
     // valid table names
-    Seq("table1", "`11111`", "`t~`", "`#$@sum`", "`table!#`").foreach { name =>
+    Seq("table1", "`11111`", "`t~`", "`#$@sum`", "`table!#`", "`a``b`").foreach { name =>
       withTempView(name) {
         df.createOrReplaceTempView(name)
       }
@@ -2758,9 +2758,9 @@ class DataFrameSuite extends SharedSparkSession
         exception = intercept[AnalysisException] {
           spark.range(1).createTempView("AUTHORIZATION")
         },
-        condition = "INVALID_IDENTIFIER",
+        condition = "INVALID_TEMP_VIEW_NAME",
         sqlState = "42602",
-        parameters = Map("ident" -> "AUTHORIZATION"))
+        parameters = Map("viewName" -> "\"AUTHORIZATION\""))
     }
   }
 

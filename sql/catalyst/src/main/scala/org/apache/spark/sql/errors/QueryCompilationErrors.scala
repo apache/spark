@@ -4253,8 +4253,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def invalidViewNameError(viewName: String): Throwable = {
     new AnalysisException(
-      errorClass = "INVALID_IDENTIFIER",
-      messageParameters = Map("ident" -> viewName))
+      errorClass = "INVALID_TEMP_VIEW_NAME",
+      messageParameters = Map("viewName" -> quoteByDefault(viewName)))
   }
 
   def invalidBucketsNumberError(numBuckets: Expression): Throwable = {

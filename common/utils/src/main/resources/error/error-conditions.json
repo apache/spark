@@ -6413,6 +6413,12 @@
     ],
     "sqlState" : "42K0F"
   },
+  "INVALID_TEMP_VIEW_NAME" : {
+    "message" : [
+      "<viewName> is not a valid temporary view name. Back-quote each name part that is a reserved keyword, a number or contains special characters, and double each back-quote inside a back-quoted name part."
+    ],
+    "sqlState" : "42602"
+  },
   "INVALID_TIMESTAMP_LITERAL_PRECISION" : {
     "message" : [
       "The timestamp literal <value> has more than 9 fractional-second digits. The maximum supported fractional-second precision of a timestamp literal is 9 (nanoseconds)."
