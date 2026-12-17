@@ -512,8 +512,9 @@ trait QueryTestBase
 
   /**
    * Adds `spark.sql.maven.additionalRemoteRepositories` to an Ivy URI as `repos`, since Maven
-   * Central can refuse CI requests. As for Hive client jars, a custom Ivy settings file only
-   * gets them when they are set explicitly.
+   * Central can refuse CI requests. An empty config adds nothing. As with Hive client jar
+   * downloads, when a custom Ivy settings file is used (the `spark.jars.ivySettings` JVM system
+   * property that ADD JAR reads), the repositories are added only if the config is set explicitly.
    */
   protected def withAdditionalRemoteRepos(ivyUri: String): String = {
     val conf = spark.sessionState.conf
