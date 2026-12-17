@@ -284,10 +284,6 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * @param b The first byte of a code point
    */
   public static int numBytesForFirstByte(final byte b) {
-    if (b >= 0) {
-      // ASCII characters always occupy a single byte in UTF-8.
-      return 1;
-    }
     final int offset = b & 0xFF;
     byte numBytes = bytesOfCodePointInUTF8[offset];
     return (numBytes == 0) ? 1: numBytes; // Skip the first byte disallowed in UTF-8
@@ -1305,27 +1301,39 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       return indexOfEmpty(start);
     }
 
-    // locate to the start position.
-    int i = 0; // position in byte
-    int c = 0; // position in character
-    while (i < numBytes && c < start) {
-      i += numBytesForFirstByte(getByteWithoutCheck(i));
-      c += 1;
-    }
-
-    byte first = v.getByteWithoutCheck(0);
+    // Locate the start position. If start is past the end, the raw search below returns -1.
+    int i = start > 0 ? charPosToByte(start) : 0;
+    int c = Math.max(start, 0);
     int lastStart = numBytes - v.numBytes;
-    while (i <= lastStart) {
-      byte b = getByteWithoutCheck(i);
-      if (b == first &&
-          ByteArrayMethods.arrayEquals(base, offset + i, v.base, v.offset, v.numBytes)) {
+    while (true) {
+      int p = ByteArrayMethods.indexOf(
+          base, offset, numBytes, v.base, v.offset, v.numBytes, i);
+      if (p < 0) {
+        return -1;
+      }
+      if (p == i) {
         return c;
       }
-      i += numBytesForFirstByte(b);
-      c += 1;
+      // Fast path when the byte range follows the width-table character steps: count characters
+      // before the raw match in one byte scan. It returns -1 otherwise so malformed UTF-8 keeps
+      // the exact behavior below.
+      int charsInRange = tryCountCharsInRange(i, p);
+      if (charsInRange >= 0) {
+        return c + charsInRange;
+      }
+      // Malformed UTF-8 fallback: use the original width-table walk so that a raw match inside
+      // the byte span of an invalid sequence is skipped exactly as before.
+      while (i < p) {
+        i += numBytesForFirstByte(getByteWithoutCheck(i));
+        c += 1;
+      }
+      if (i == p) {
+        return c;
+      }
+      if (i > lastStart) {
+        return -1;
+      }
     }
-
-    return -1;
   }
 
   /**
@@ -1362,7 +1370,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       byteIdx = 0; // position in byte
       charsToSkip = start - 1; // skip character count
       while (byteIdx < numBytes && charCount < charsToSkip) {
-        byteIdx += numBytesForFirstByte(getByteWithoutCheck(byteIdx));
+        byteIdx += numBytesForFirstByte(getByte(byteIdx));
         charCount += 1;
       }
     } else {
@@ -1378,35 +1386,32 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     // If start position is out of range, return -1 immediately
     if (charCount < charsToSkip) return -1;
 
-    byte first = pattern.getByteWithoutCheck(0);
-
     // For forward search, byteIdx is the starting byte offset of the current character,
     // and charCount tracks the 0-based character index of that character.
     // For backward search, byteIdx points to the starting byte of the current candidate match.
     if (start > 0) {
       // Search for the occurrence-th match, starting from the current byteIdx.
-      int lastStart = numBytes - pattern.numBytes;
       while (occurrence > 0) {
-        while (true) {
-          // byteIdx is the start of the next candidate character; if fewer than pattern.numBytes
-          // remain (for example after advancing past the last character), no further match exists.
-          if (byteIdx > lastStart) {
+        // If byteIdx equals numBytes, it indicates that we have
+        // reached the end of the string, yet we still enter the loop
+        // and return -1 when the 'not found' condition is met.
+        while (byteIdx <= numBytes) {
+          if (pattern.numBytes + byteIdx > numBytes) {
             return -1;
           }
-          byte b = getByteWithoutCheck(byteIdx);
-          if (b == first &&
-              ByteArrayMethods.arrayEquals(base, offset + byteIdx,
+
+          if (ByteArrayMethods.arrayEquals(base, offset + byteIdx,
                   pattern.base, pattern.offset, pattern.numBytes)) {
             break;
           }
-          byteIdx += numBytesForFirstByte(b);
+          byteIdx += numBytesForFirstByte(getByte(byteIdx));
           charCount += 1;
         }
 
         occurrence--;
         if (occurrence == 0) return charCount;
 
-        byteIdx += numBytesForFirstByte(first);
+        byteIdx += numBytesForFirstByte(getByte(byteIdx));
         charCount += 1;
       }
     } else {
@@ -1415,7 +1420,6 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
         while (byteIdx >= 0) {
           // Only attempt to match if there is enough room for the pattern.
           if (byteIdx + pattern.numBytes <= numBytes &&
-            getByteWithoutCheck(byteIdx) == first &&
             ByteArrayMethods.arrayEquals(base, offset + byteIdx, pattern.base, pattern.offset,
               pattern.numBytes)) {
             break;
@@ -1433,10 +1437,68 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     return -1;
   }
 
+  /**
+   * Tries to count the characters in the byte range {@code [fromByte, toByte)} using the same
+   * character widths as {@link #numBytesForFirstByte}, without walking every character through
+   * the width table.
+   *
+   * <p>This fast path accepts complete 2/3/4-byte lead and continuation sequences and width-1
+   * bytes matching the table, including disallowed lead bytes that the table maps to width 1.
+   * It returns -1 when a multi-byte sequence crosses {@code toByte} or when a continuation byte
+   * appears at a character boundary (conservatively, as the width table maps it to width 1).
+   * Callers must fall back to the width walk on -1.
+   *
+   * @param fromByte inclusive start byte offset, reached by the width walk
+   * @param toByte exclusive end byte offset
+   * @return the number of characters in the byte range, or -1
+   */
+  private int tryCountCharsInRange(int fromByte, int toByte) {
+    int j = fromByte;
+    int chars = 0;
+    while (j < toByte) {
+      int u = getByteWithoutCheck(j) & 0xFF;
+      if (u < 0x80) {
+        // An 8-byte word with the high bit of every byte clear contains 8 ASCII characters.
+        if (unaligned() && j + 8 <= toByte &&
+            (Platform.getLong(base, offset + j) & 0x8080808080808080L) == 0) {
+          j += 8;
+          chars += 8;
+        } else {
+          j++;
+          chars++;
+        }
+        continue;
+      }
+      int width;
+      if (u < 0xC2 || u > 0xF4) {
+        // Disallowed lead bytes have width 1 in the table. A continuation byte at a character
+        // boundary also has width 1 in the table, but is not handled by this fast path, so fall
+        // back to the width walk.
+        if (isValidContinuationByte((byte) u)) {
+          return -1;
+        }
+        width = 1;
+      } else {
+        width = u < 0xE0 ? 2 : (u < 0xF0 ? 3 : 4);
+        if (j + width > toByte) {
+          return -1;
+        }
+        for (int k = 1; k < width; k++) {
+          if (!isValidContinuationByte(getByteWithoutCheck(j + k))) {
+            return -1;
+          }
+        }
+      }
+      j += width;
+      chars++;
+    }
+    return chars;
+  }
+
   private int prevCharStart(int byteIdx) {
     byteIdx--;
     // Skip UTF-8 continuation bytes to reach the start of a character
-    while (byteIdx > 0 && (getByteWithoutCheck(byteIdx) & 0xC0) == 0x80) {
+    while (byteIdx > 0 && (getByte(byteIdx) & 0xC0) == 0x80) {
       byteIdx--;
     }
     return byteIdx;

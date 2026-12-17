@@ -452,6 +452,29 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void indexOfLongPatternsAndMalformedRetry() {
+    // 8-byte target matches via the prefix long comparison.
+    assertEquals(2, fromString("xxabcdefgh").indexOf(fromString("abcdefgh"), 0));
+    // 10-byte target matches with overlapping prefix and suffix long comparisons.
+    assertEquals(2, fromString("xxabcdefghij").indexOf(fromString("abcdefghij"), 0));
+    // 17-byte target matches only after the middle byte comparison succeeds.
+    assertEquals(2, fromString("xxabcdefghijklmnopq")
+        .indexOf(fromString("abcdefghijklmnopq"), 0));
+    // 17-byte target with matching prefix and suffix but a mismatched middle byte.
+    assertEquals(-1, fromString("xxabcdefghXjklmnopq")
+        .indexOf(fromString("abcdefghijklmnopq"), 0));
+    // 8-byte ASCII range is counted via the long-word fast path.
+    assertEquals(8, fromString("abcdefghX").indexOf(fromString("X"), 0));
+    // ASCII and multibyte characters mixed in the range before the match.
+    assertEquals(5, fromString("abc你好X").indexOf(fromString("X"), 0));
+    // Raw matches inside the byte span of a malformed lead are skipped and the search retries.
+    assertEquals(2, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42, 0x43, 0x41, 0x42})
+        .indexOf(fromString("AB"), 0));
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42, 0x41, 0x42})
+        .indexOf(fromString("AB"), 0));
+  }
+
+  @Test
   public void numBytesForFirstByteAcrossAllByteValues() {
     for (int value = 0; value < 256; value++) {
       int expected;
