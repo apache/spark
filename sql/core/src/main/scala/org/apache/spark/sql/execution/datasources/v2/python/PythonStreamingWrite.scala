@@ -44,9 +44,18 @@ class PythonStreamingWrite(
     }
   }
 
-  private def createDataSourceFunc =
+  // The creation call ends when the calling thread is interrupted, as when a query is stopped.
+  // That skips the commit, which a restart redoes. The abort needs the call to finish, as it
+  // does without the interrupt behavior: an ended creation would end the abort before the
+  // abort of the sink starts, and the exception would only be kept as a suppressed exception
+  // of the failure that led to the abort. When an interrupt ends the creation that the first
+  // commit of a run runs, nothing is cached, so the abort creates the data source again from
+  // the start, with the interrupt already cleared, and stop() waits for that creation and for
+  // the abort.
+  private def createDataSourceFunc(endsOnInterrupt: Boolean) =
     ds.source.createPythonFunction(
-      ds.getOrCreateDataSourceInPython(shortName, info.options(), Some(info.schema())).dataSource
+      ds.getOrCreateDataSourceInPython(
+        shortName, info.options(), Some(info.schema()), endsOnInterrupt).dataSource
     )
 
   override def createStreamingWriterFactory(
@@ -66,7 +75,7 @@ class PythonStreamingWrite(
 
   override def commit(epochId: Long, messages: Array[WriterCommitMessage]): Unit = {
     new PythonStreamingSinkCommitRunner(
-      createDataSourceFunc,
+      createDataSourceFunc(endsOnInterrupt = true),
       info.schema(),
       messages,
       batchId = epochId,
@@ -76,7 +85,7 @@ class PythonStreamingWrite(
 
   override def abort(epochId: Long, messages: Array[WriterCommitMessage]): Unit = {
     new PythonStreamingSinkCommitRunner(
-      createDataSourceFunc,
+      createDataSourceFunc(endsOnInterrupt = false),
       info.schema(),
       messages,
       batchId = epochId,

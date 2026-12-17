@@ -51,9 +51,11 @@ class PythonDataSourceV2 extends NamedTableProvider {
   def getOrCreateDataSourceInPython(
       shortName: String,
       options: CaseInsensitiveStringMap,
-      userSpecifiedSchema: Option[StructType]): PythonDataSourceCreationResult = {
+      userSpecifiedSchema: Option[StructType],
+      endsOnInterrupt: Boolean = true): PythonDataSourceCreationResult = {
     if (dataSourceInPython == null) {
-      dataSourceInPython = source.createDataSourceInPython(shortName, options, userSpecifiedSchema)
+      dataSourceInPython = source.createDataSourceInPython(
+        shortName, options, userSpecifiedSchema, endsOnInterrupt)
     }
     dataSourceInPython
   }

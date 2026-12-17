@@ -76,12 +76,14 @@ case class UserDefinedPythonDataSource(
   def createDataSourceInPython(
       shortName: String,
       options: CaseInsensitiveStringMap,
-      userSpecifiedSchema: Option[StructType]): PythonDataSourceCreationResult = {
+      userSpecifiedSchema: Option[StructType],
+      endsOnInterrupt: Boolean = true): PythonDataSourceCreationResult = {
     new UserDefinedPythonDataSourceRunner(
       dataSourceCls,
       shortName,
       userSpecifiedSchema,
-      CaseInsensitiveMap(options.asCaseSensitiveMap().asScala.toMap)).runInPython()
+      CaseInsensitiveMap(options.asCaseSensitiveMap().asScala.toMap),
+      endsOnInterrupt).runInPython()
   }
 
   /**
@@ -386,14 +388,17 @@ private class UserDefinedPythonDataSourceRunner(
     dataSourceCls: PythonFunction,
     provider: String,
     userSpecifiedSchema: Option[StructType],
-    options: CaseInsensitiveMap[String])
+    options: CaseInsensitiveMap[String],
+    interruptible: Boolean)
   extends PythonPlannerRunner[PythonDataSourceCreationResult](dataSourceCls) {
 
   override val workerModule = "pyspark.sql.worker.create_data_source"
 
   // Its call only reads, so an interrupt of the calling thread, as when a query is cancelled,
-  // ends it.
-  override protected def endsOnInterrupt: Boolean = true
+  // ends it, unless the caller needs the call to finish: the abort of a streaming sink creates
+  // the data source first, and an ended creation would skip the abort, which the base behavior
+  // runs.
+  override protected def endsOnInterrupt: Boolean = interruptible
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
