@@ -4888,6 +4888,78 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("time travel with a subquery that reads a CTE whose analysis is not finished") {
+    sql("use testcat")
+    val ts2 = DateTimeUtils.stringToTimestampAnsi(
+      UTF8String.fromString("2021-01-29 00:00:00"),
+      DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
+    // The table as of the epoch, which a timestamp of 0 microseconds reads.
+    val t0 = "testcat.t0"
+    val t2 = s"testcat.t$ts2"
+    withTable(t0, t2, "testcat.cfg") {
+      sql(s"CREATE TABLE $t0 (id int) USING foo")
+      sql(s"CREATE TABLE $t2 (id int) USING foo")
+      sql(s"INSERT INTO $t0 VALUES (1), (2)")
+      sql(s"INSERT INTO $t2 VALUES (7), (8)")
+      sql("CREATE TABLE testcat.cfg (secs bigint) USING foo")
+      val rowsAsOfTs2 = Seq(Row(7), Row(8))
+      val ts2Literal = "TIMESTAMP '2021-01-29 00:00:00'"
+      val asOfC = "TIMESTAMP AS OF (SELECT ts FROM c)"
+      // The definition of a CTE of the enclosing query is taken from a plan whose analysis is not
+      // finished. The analysis of the evaluated subquery has to finish it, as the analysis of a
+      // subquery finishes a CTE of its own WITH clause.
+      withUserDefinedFunction("epochToTs" -> true) {
+        // A Scala UDF with a primitive parameter is called with 0 for NULL, unless the analyzer
+        // has added a null check, which it does after the plan is resolved. Without it, the CTE
+        // gives the epoch for the empty table, and the query reads the table as of the epoch.
+        spark.udf.register("epochToTs", (secs: Long) => new Timestamp(secs * 1000L))
+        val c = "c AS (SELECT epochToTs(max(secs)) AS ts FROM cfg)"
+        Seq(
+          s"WITH $c SELECT * FROM t $asOfC",
+          s"SELECT * FROM t TIMESTAMP AS OF (WITH $c SELECT ts FROM c)",
+          s"WITH $c SELECT id FROM VALUES (1), (7) AS v(id) WHERE EXISTS " +
+            s"(SELECT 1 FROM t $asOfC AS tt WHERE tt.id = v.id)"
+        ).foreach { query =>
+          checkError(
+            exception = analysisException(query),
+            condition = "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.INPUT",
+            parameters = Map("expr" -> "\"NULL\""))
+        }
+        sql(s"INSERT INTO testcat.cfg VALUES (${ts2 / 1000000L})")
+        checkAnswer(sql(s"WITH $c SELECT * FROM t $asOfC"), rowsAsOfTs2)
+      }
+      // A non-deterministic expression of an ORDER BY clause is not allowed where it is, and is
+      // pulled out into a projection after the plan is resolved.
+      checkAnswer(
+        sql(s"WITH c AS (SELECT ts FROM (SELECT $ts2Literal AS ts) ORDER BY rand() LIMIT 1) " +
+          s"SELECT * FROM t $asOfC"),
+        rowsAsOfTs2)
+      // A SQL function is replaced by its body, one nesting level of a call in each iteration of
+      // the analyzer rules.
+      withUserDefinedFunction("one" -> true, "idi" -> true, "tsp" -> true, "tsm" -> true) {
+        sql("CREATE TEMPORARY FUNCTION one() RETURNS INT RETURN 1")
+        sql("CREATE TEMPORARY FUNCTION idi(x INT) RETURNS INT RETURN x")
+        sql("CREATE TEMPORARY FUNCTION tsp(x INT) RETURNS TIMESTAMP " +
+          s"RETURN CASE WHEN x = 1 THEN $ts2Literal END")
+        Seq(
+          s"WITH c AS (SELECT tsp(idi(one())) AS ts) SELECT * FROM t $asOfC",
+          s"WITH c(ts) AS (SELECT tsp(one())) SELECT * FROM t $asOfC"
+        ).foreach { query =>
+          checkAnswer(sql(query), rowsAsOfTs2)
+        }
+        // A MATERIALIZED CTE in the body of such a function is in the plan of the CTE only when
+        // the function is replaced, so the CTEs that the subquery evaluates are checked in the
+        // analyzed plan. The CTE is in the text of the function, not of the query.
+        sql("CREATE TEMPORARY FUNCTION tsm(x INT) RETURNS TIMESTAMP RETURN " +
+          s"(WITH m AS MATERIALIZED (SELECT $ts2Literal AS ts) SELECT ts FROM m)")
+        val e = analysisException(
+          s"WITH c AS (SELECT tsm(idi(one())) AS ts) SELECT * FROM t $asOfC")
+        assert(e.getCondition == "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP")
+        assert(e.getMessageParameters.get("cteName") == "`m`")
+      }
+    }
+  }
+
   test("time travel with a subquery that reads a CTE that references an outer query") {
     sql("use testcat")
     val ts2 = DateTimeUtils.stringToTimestampAnsi(
