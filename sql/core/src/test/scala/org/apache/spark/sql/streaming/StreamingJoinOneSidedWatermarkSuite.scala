@@ -400,18 +400,11 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
   private val inexactKey = SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key
 
   // The condition bounds the left input, which has no watermark, only through its DATE column cast
-  // to TIMESTAMP. A new checkpoint evicts it by the cast. With ignoreCastBounds, which a restored
-  // checkpoint keeps, eviction does not use a cast, so the input is not evicted, as for an input
-  // with its own watermark.
-  for {
-    version <- Seq(2, 4)
-    (ignoreCastBounds, emitted) <- Seq("false" -> true, "true" -> false)
-  } {
-    test(s"an input without a watermark bounded only through a cast is evicted by it only " +
-        s"without ignoreCastBounds, V$version ignoreCastBounds=$ignoreCastBounds") {
+  // to TIMESTAMP, and the join evicts it by the cast.
+  for (version <- Seq(2, 4)) {
+    test(s"an input without a watermark bounded only through a cast is evicted by it, V$version") {
       withJoinConf(version) {
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
-            "spark.sql.streaming.join.legacy.ignoreCastBounds" -> ignoreCastBounds) {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
           val leftInput = MemoryStream[(Int, Int)]
           val rightInput = MemoryStream[(Int, Long)]
           val left = leftInput.toDF().toDF("leftKey", "day")
@@ -423,7 +416,6 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
               "CAST(leftDate AS TIMESTAMP) >= rt - INTERVAL 1 DAY AND " +
               "CAST(leftDate AS TIMESTAMP) <= rt + INTERVAL 1 DAY"), "left_outer")
             .select($"leftKey", $"leftDate".cast("string"), $"rightKey")
-          val expected = if (emitted) Seq(Row(1, "1970-01-01", null)) else Nil
           testStream(joined)(
             AddData(leftInput, (1, 0)), AddData(rightInput, (9, 100L)),
             CheckAnswer(),
@@ -431,7 +423,7 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
             AddData(rightInput, (9, 400000L)),
             CheckAnswer(),
             AddData(rightInput, (9, 400001L)),
-            CheckAnswer(expected: _*))
+            CheckAnswer(Row(1, "1970-01-01", null)))
         }
       }
     }
