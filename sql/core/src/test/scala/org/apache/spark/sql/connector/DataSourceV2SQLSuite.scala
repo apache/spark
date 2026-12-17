@@ -4870,6 +4870,21 @@ class DataSourceV2SQLSuiteV1Filter
             parameters = Map("expr" -> "\"NULL\""))
         }
       }
+      // In a timestamp with two subqueries, the error has the query context of the subquery
+      // that fails, not of the timestamp.
+      val twoSubqueries = s"WITH $cutoff, two AS (SELECT $ts1Literal AS ts UNION ALL " +
+        s"SELECT $ts2Literal) SELECT * FROM t TIMESTAMP AS OF " +
+        "greatest((SELECT ts FROM cutoff), (SELECT ts FROM two))"
+      checkError(
+        exception = intercept[SparkException] {
+          sql(twoSubqueries).collect()
+        },
+        condition = "SCALAR_SUBQUERY_TOO_MANY_ROWS",
+        parameters = Map.empty,
+        ExpectedContext(
+          fragment = "(SELECT ts FROM two)",
+          start = twoSubqueries.indexOf("(SELECT ts FROM two)"),
+          stop = twoSubqueries.indexOf("(SELECT ts FROM two)") + 19))
     }
   }
 
@@ -5058,6 +5073,13 @@ class DataSourceV2SQLSuiteV1Filter
             "greatest((SELECT ts FROM p), (SELECT ts FROM m))",
           materialized,
           "`m`")
+        // The second one fails its check before the first one is executed and fails for more
+        // than one row.
+        checkRejected(
+          s"WITH two AS (SELECT $ts2Literal AS ts UNION ALL SELECT $ts2Literal), $materialized " +
+            "SELECT * FROM t TIMESTAMP AS OF greatest((SELECT ts FROM two), (SELECT ts FROM m))",
+          materialized,
+          "`m`")
         // A MATERIALIZED CTE that is defined inside a CTE that the subquery reads, in a scalar
         // subquery or in a derived table of it, is evaluated with that CTE, so the query fails
         // too: when only the subquery reads that CTE, and when the rest of the query reads it
@@ -5075,13 +5097,35 @@ class DataSourceV2SQLSuiteV1Filter
           ).foreach(checkRejected(_, nested, "`m`"))
         }
 
-        // A MATERIALIZED CTE of the subquery's own WITH clause is evaluated once, for the
-        // subquery, as nothing else can read it: also when the subquery reads it twice, through
-        // another CTE of that WITH clause, or by an IDENTIFIER clause with a non-literal name,
-        // when it reads a CTE of the enclosing query, also from the WITH clause of a subquery
-        // expression of the subquery, when it has the name of a MATERIALIZED CTE of the enclosing
-        // query that the rest of the query reads, and when the time travel is in a subquery
-        // expression.
+        // A subquery that references a CTE of the enclosing query cannot evaluate a MATERIALIZED
+        // CTE of its own WITH clause either. This holds for one that reads the CTE of the
+        // enclosing query, also in the WITH clause of a subquery expression of the subquery, and
+        // when the time travel is in a subquery expression.
+        val own = "cutoff AS MATERIALIZED (SELECT ts FROM base)"
+        Seq(
+          s"WITH base AS $counted SELECT * FROM t TIMESTAMP AS OF " +
+            s"(WITH $own SELECT ts FROM cutoff)",
+          s"WITH base AS $counted SELECT * FROM t TIMESTAMP AS OF " +
+            s"(SELECT (WITH $own SELECT ts FROM cutoff))",
+          s"WITH base AS $counted SELECT id FROM VALUES (6), (7) AS v(id) WHERE EXISTS (SELECT 1 " +
+            s"FROM t TIMESTAMP AS OF (WITH $own SELECT ts FROM cutoff) AS tt WHERE tt.id = v.id)"
+        ).foreach(checkRejected(_, own, "`cutoff`"))
+        // It also holds for one that does not read the CTE of the enclosing query, when the
+        // subquery reads that CTE next to it, or references it only in a CTE that it does not
+        // read.
+        val base = s"base AS (SELECT $ts2Literal AS ts)"
+        Seq(
+          s"WITH $base SELECT * FROM t TIMESTAMP AS OF " +
+            s"(WITH $cutoff SELECT greatest(cutoff.ts, base.ts) FROM cutoff, base)",
+          s"WITH $base SELECT * FROM t TIMESTAMP AS OF " +
+            s"(WITH unread AS (SELECT ts FROM base), $cutoff SELECT ts FROM cutoff)"
+        ).foreach(checkRejected(_, cutoff, "`cutoff`"))
+
+        // A subquery that references no CTE of the enclosing query evaluates a MATERIALIZED CTE
+        // of its own WITH clause once: also when it reads the CTE twice, through another CTE of
+        // that WITH clause, or by an IDENTIFIER clause with a non-literal name, when the CTE has
+        // the name of a MATERIALIZED CTE of the enclosing query that the rest of the query reads,
+        // and when the time travel is in a subquery expression.
         Seq(
           (s"SELECT * FROM t TIMESTAMP AS OF (WITH $cutoff SELECT ts FROM cutoff)", rowsAsOfTs2),
           (s"SELECT * FROM t TIMESTAMP AS OF (WITH $cutoff SELECT max(ts) FROM " +
@@ -5090,12 +5134,6 @@ class DataSourceV2SQLSuiteV1Filter
             "SELECT ts FROM latest)", rowsAsOfTs2),
           (s"SELECT * FROM t TIMESTAMP AS OF (WITH $cutoff " +
             "SELECT ts FROM IDENTIFIER(lower('CUTOFF')))", rowsAsOfTs2),
-          (s"WITH base AS $counted SELECT * FROM t TIMESTAMP AS OF " +
-            "(WITH cutoff AS MATERIALIZED (SELECT ts FROM base) SELECT ts FROM cutoff)",
-            rowsAsOfTs2),
-          (s"WITH base AS $counted SELECT * FROM t TIMESTAMP AS OF (SELECT " +
-            "(WITH cutoff AS MATERIALIZED (SELECT ts FROM base) SELECT ts FROM cutoff))",
-            rowsAsOfTs2),
           ("WITH cutoff AS MATERIALIZED (SELECT 43 AS n) SELECT tt.id, cutoff.n FROM t " +
             s"TIMESTAMP AS OF (WITH $cutoff SELECT ts FROM cutoff) AS tt, cutoff",
             Seq(Row(7, 43), Row(8, 43))),
@@ -5152,14 +5190,17 @@ class DataSourceV2SQLSuiteV1Filter
           val counted = "(SELECT CASE WHEN countEvaluations(max(id)) > 0 " +
             s"THEN $ts2Literal END AS ts FROM $t2)"
           val cutoff = s"cutoff AS MATERIALIZED $counted"
-          val nestedCutoff =
-            s"cutoff AS (SELECT (WITH m AS MATERIALIZED $counted SELECT ts FROM m) AS ts)"
-          // Runs the statement on a target with the ids 7 and 9, of which it deletes 7, the one
-          // that the time travel has too, and returns the number of evaluations.
-          def evaluations(statement: String): Long = {
+          val nested = s"m AS MATERIALIZED $counted"
+          val nestedCutoff = s"cutoff AS (SELECT (WITH $nested SELECT ts FROM m) AS ts)"
+          def resetTarget(): Unit = {
             sql(s"DROP TABLE IF EXISTS $target")
             sql(s"CREATE TABLE $target AS SELECT id FROM VALUES (7), (9) AS v(id)")
             countAcc.setValue(0)
+          }
+          // Runs the statement on a target with the ids 7 and 9, of which it deletes 7, the one
+          // that the time travel has too, and returns the number of evaluations.
+          def evaluations(statement: String): Long = {
+            resetTarget()
             sql(statement)
             val count = countAcc.value
             checkAnswer(spark.table(target), Row(9))
@@ -5195,6 +5236,33 @@ class DataSourceV2SQLSuiteV1Filter
             // `EvalSubqueriesForTimeTravel`.
             assert(evaluations(
               s"WITH $nestedCutoff ${statement(s"SELECT id FROM t $asOfCutoff")}") == 1)
+          }
+          // A CTE of the WITH clause of a subquery expression is not inlined. A timestamp
+          // subquery that reads one, here `c`, cannot evaluate a MATERIALIZED CTE: here the copy
+          // of the one that is defined inside the inlined CTE, of which the rest of the statement
+          // has another copy. The statement fails before anything is evaluated or deleted.
+          val inSubquery = "(WITH c AS (SELECT 1 AS x) SELECT tt.id FROM t " +
+            "TIMESTAMP AS OF (SELECT ts FROM cutoff, c) AS tt"
+          Seq(
+            s"WITH $nestedCutoff DELETE FROM $target WHERE id IN $inSubquery, cutoff " +
+              "WHERE cutoff.ts IS NOT NULL)",
+            s"WITH $nestedCutoff DELETE FROM $target WHERE id IN $inSubquery) " +
+              "AND EXISTS (SELECT 1 FROM cutoff WHERE ts IS NOT NULL)",
+            s"WITH $nestedCutoff MERGE INTO $target AS t USING (SELECT v.id FROM VALUES (7), (8) " +
+              s"AS v(id), cutoff WHERE cutoff.ts IS NOT NULL AND v.id IN $inSubquery)) AS s " +
+              "ON t.id = s.id WHEN MATCHED THEN DELETE"
+          ).foreach { statement =>
+            resetTarget()
+            checkError(
+              exception = analysisException(statement),
+              condition = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
+              parameters = Map("cteName" -> "`m`"),
+              context = ExpectedContext(
+                fragment = nested,
+                start = statement.indexOf(nested),
+                stop = statement.indexOf(nested) + nested.length - 1))
+            assert(countAcc.value == 0)
+            checkAnswer(spark.table(target), Seq(Row(7), Row(9)))
           }
           // A multi-insert has its FROM clause once for each INSERT, so it evaluates the subquery
           // of a time travel in it, with a MATERIALIZED CTE of the subquery's own WITH clause,

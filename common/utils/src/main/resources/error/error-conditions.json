@@ -10214,7 +10214,7 @@
       },
       "MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP" : {
         "message" : [
-          "MATERIALIZED CTE <cteName> evaluated for the timestamp of a time travel but defined outside the scalar subquery of the timestamp, which is evaluated on its own. Remove MATERIALIZED to have the CTE evaluated for the timestamp apart from the rest of the query, or define the CTEs that the subquery reads in its own WITH clause."
+          "MATERIALIZED CTE <cteName> evaluated for the timestamp of a time travel whose scalar subquery references a CTE of an enclosing query. Such a subquery is evaluated on its own, apart from the rest of the query, and cannot evaluate a MATERIALIZED CTE. Remove MATERIALIZED, or define every CTE that the subquery references in its own WITH clause."
         ]
       },
       "MATERIALIZED_CTE_WITH_OUTER_REFERENCE" : {

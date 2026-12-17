@@ -47,20 +47,24 @@ expression_name [ ( column_name [ , ... ] ) ] [ AS ] [ [ NOT ] MATERIALIZED ] ( 
     expressions such as `rand()` may yield different values per reference. A `MATERIALIZED`
     common table expression cannot reference columns of an outer query. `MATERIALIZED` is not
     supported in a statement whose common table expressions are always inlined, such as a
-    multi-insert statement, in a subquery whose WITH clause or query references columns of an
-    outer query, nor for a common table expression of an enclosing query that the scalar subquery
-    of the `TIMESTAMP AS OF` clause of a time travel reads, directly or through another common
-    table expression, whether or not the rest of the query reads it too. The same holds for a
-    `MATERIALIZED` common table expression that is defined inside a common table expression of
-    an enclosing query that the subquery reads. `NOT MATERIALIZED` is supported in all of them.
-    Omit both to let Spark decide whether to inline the common table expression into its
-    references or to evaluate it once and share the result. The scalar subquery of the
-    `TIMESTAMP AS OF` clause of a time travel is evaluated on its own each time the statement is
-    analyzed, so a common table expression of an enclosing query that it reads is evaluated for
-    it apart from the other references. A `MATERIALIZED` common table expression that is defined
-    in the WITH clause of that subquery itself is evaluated once for each evaluation of the
-    subquery. A multi-insert statement evaluates the subquery of a time travel in its FROM
-    clause once for each of its INSERT clauses.
+    multi-insert statement, nor in a subquery whose WITH clause or query references columns of
+    an outer query. `NOT MATERIALIZED` is supported in both. Omit both to let Spark decide
+    whether to inline the common table expression into its references or to evaluate it once and
+    share the result.
+
+    The scalar subquery of the `TIMESTAMP AS OF` clause of a time travel is evaluated on its
+    own, apart from the rest of the query: each time the statement is analyzed, and once for
+    each copy of the time travel in the statement. A multi-insert statement has its FROM clause
+    once for each INSERT clause, and a statement whose common table expressions are always
+    inlined has the query of such a common table expression in place of each reference to it. A
+    common table expression of an enclosing query that the subquery reads is therefore evaluated
+    for it apart from its other references. If the subquery references a common table expression
+    of an enclosing query that is not inlined this way, it cannot evaluate a `MATERIALIZED`
+    common table expression, whether or not the rest of the query reads that common table
+    expression too: neither one of an enclosing query, nor one that is defined inside a common
+    table expression that it reads, nor one of its own WITH clause. Without such a reference, a
+    `MATERIALIZED` common table expression of its own WITH clause is evaluated once for each
+    evaluation of the subquery.
 
 * **query**
 
