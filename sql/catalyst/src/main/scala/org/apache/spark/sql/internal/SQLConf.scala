@@ -1648,10 +1648,10 @@ object SQLConf {
   val DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED =
     buildConf("spark.sql.shuffle.distributedPipelined.enabled")
       .internal()
-      .doc("When enabled at planning time, a read-only single-source batch query can pipeline " +
-        "single-reader hash shuffles across executors during full-result collection. Readers " +
-        "must drain their input. Spark uses ordinary shuffle for local masters, AQE (logging " +
-        "one warning per JVM on eligible shapes), spark.dynamicAllocation.enabled, " +
+      .doc("When enabled at planning time, a read-only batch query can pipeline single-source " +
+        "hash shuffles or an eligible join probe across executors during full-result collection. " +
+        "Readers must drain their input. Spark uses ordinary shuffle for local masters, AQE " +
+        "(logging one warning per JVM on eligible shapes), spark.dynamicAllocation.enabled, " +
         "spark.speculation, a disabled context cleaner, " +
         "spark.scheduler.pipelinedGroup.slotCheck.enabled=false, a non-streaming incremental " +
         "shuffle manager, subqueries, reused exchanges, writes, transactions, partial reads, " +
