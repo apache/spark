@@ -67,7 +67,8 @@ public interface SupportsReportStatistics extends Scan {
    * will produce. When {@code false}, they do <em>not</em> account for the fully pushed filters
    * (for example, they describe the whole table), so Spark may use those fully pushed filters to
    * adjust stats. Re-applying those fully pushed filters in Spark should be redundant for query
-   * results because the data source already evaluates them.
+   * results because the data source already evaluates them, so Spark may skip evaluating them
+   * after the scan.
    * <p>
    * The adjustment Spark performs when this returns {@code false} is best-effort: by default,
    * Spark re-applies a fully pushed filter only when every column the filter references is
