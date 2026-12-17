@@ -2910,7 +2910,12 @@ class AstBuilder extends DataTypeAstBuilder
       throw QueryParsingErrors.tableSampleSystemRepeatableError(ctx)
     }
 
-    val seed: Option[Long] = Option(ctx.seed).map(_.getText.toLong)
+    val seed: Option[Long] = Option(ctx.seed).map { s =>
+      s.getText.toLongOption.getOrElse {
+        throw QueryParsingErrors.invalidNumericLiteralRangeError(
+          s.getText, Long.MinValue, Long.MaxValue, LongType.simpleString, s)
+      }
+    }
 
     ctx.sampleMethod() match {
       case ctx: SampleByRowsContext =>
@@ -4718,6 +4723,7 @@ class AstBuilder extends DataTypeAstBuilder
    */
   override def visitSimpleCase(ctx: SimpleCaseContext): Expression = withOrigin(ctx) {
     val e = expression(ctx.value)
+    CaseWhen.markSimpleCaseOperand(e)
     val branches = ctx.whenClause.asScala.map { wCtx =>
       (EqualTo(e, expression(wCtx.condition)), expression(wCtx.result))
     }

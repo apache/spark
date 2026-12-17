@@ -431,7 +431,14 @@ private[this] final class VariantReader(
 private[this] final class ScalarReader(
     schema: VariantSchema, targetType: DataType, castArgs: VariantCastArgs)
   extends ParquetVariantReader(schema, targetType, castArgs) {
-  private[this] val castProject = if (schema.scalarSchema != null) {
+  // An object, array, or decimal (`castDecimalToString`) bypasses `Cast`'s CHAR/VARCHAR length
+  // check and padding; delegate to `VariantGet.cast` instead.
+  private[this] val castViaVariant = targetType match {
+    case st: StringType if !StringHelper.isPlainString(st) =>
+      schema.scalarSchema == null || schema.scalarSchema.isInstanceOf[VariantSchema.DecimalType]
+    case _ => false
+  }
+  private[this] val castProject = if (schema.scalarSchema != null && !castViaVariant) {
     val scalarType = SparkShreddingUtils.scalarSchemaToSparkType(schema.scalarSchema)
     // Read the cast input from ordinal `schema.typedIdx` in the input row. The cast input is never
     // null, because `readFromTyped` is only called when `typed_value` is not null.
@@ -442,6 +449,9 @@ private[this] final class ScalarReader(
   }
 
   override def readFromTyped(row: InternalRow, topLevelMetadata: Array[Byte]): Any = {
+    if (castViaVariant) {
+      return VariantGet.cast(rebuildVariant(row, topLevelMetadata), targetType, castArgs)
+    }
     if (castProject == null) {
       return if (targetType.isInstanceOf[StringType]) {
         UTF8String.fromString(rebuildVariant(row, topLevelMetadata).toJson(castArgs.zoneId))
