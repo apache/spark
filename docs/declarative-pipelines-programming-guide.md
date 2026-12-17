@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Spark Declarative Pipelines Programming Guide
-displayTitle: Spark Declarative Pipelines Programming Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

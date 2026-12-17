@@ -115,7 +115,9 @@ jobs:
           pandas=`./dev/is-changed.py -m $pyspark_pandas_modules`
           pyspark_periodic=`./dev/is-changed.py -m pyspark-periodic`
           pyspark_connect_old_client="$pyspark"
+          lint_agent_docs=`./dev/is-changed.py -m lint-agent-docs`
           lint_python=true
+          lint_workflows=`./dev/is-changed.py -m lint-workflows`
           if [[ "${{ github.repository }}" != 'apache/spark' ]]; then
             yarn=`./dev/is-changed.py -m yarn`
             kubernetes=`./dev/is-changed.py -m kubernetes`
@@ -164,7 +166,7 @@ jobs:
               docker=false
             fi
             buf=true
-            ui=true
+            ui=`./dev/is-changed.py -m ui-test`
             docs=true
             # The scheduled Java 25 builds cover the whole build. On PRs, run this job only
             # when the native data source tests, which are skipped before Java 22, are affected.
@@ -184,7 +186,7 @@ jobs:
             docs=false
             java25=false
           fi
-          build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,graph,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines"`
+          build=`./dev/is-changed.py -m "core,unsafe,kvstore,avro,utils,utils-java,config,network-common,network-shuffle,repl,launcher,examples,sketch,variant,api,catalyst,hive-thriftserver,mllib-local,mllib,graphx,graph,streaming,sql-kafka-0-10,streaming-kafka-0-10,streaming-kinesis-asl,credential-aws,kubernetes,hadoop-cloud,spark-ganglia-lgpl,profiler,protobuf,yarn,connect,sql,hive,pipelines,udf-worker"`
           build_core_utils=`./dev/is-changed.py -m "core,unsafe,kvstore,utils,utils-java,config,network-common,network-shuffle,sketch,variant,launcher"`
           precondition="
             {
@@ -197,7 +199,9 @@ jobs:
               \"tpcds-1g\": \"$tpcds\",
               \"docker-integration-tests\": \"$docker\",
               \"lint\" : \"true\",
+              \"lint-agent-docs\" : \"$lint_agent_docs\",
               \"lint-python\" : \"$lint_python\",
+              \"lint-workflows\" : \"$lint_workflows\",
               \"java25\" : \"$java25\",
               \"docs\" : \"$docs\",
               \"yarn\" : \"$yarn\",
@@ -299,7 +303,7 @@ jobs:
             core, unsafe, kvstore, utils, utils-java, config,
             network-common, network-shuffle, sketch, variant, launcher
           - >-
-            api, catalyst, hive-thriftserver
+            api, catalyst, hive-thriftserver, udf-worker
           - >-
             mllib-local, mllib, graphx, graph, profiler, pipelines, repl, examples
           - >-
@@ -347,7 +351,13 @@ jobs:
             java: ${{ inputs.java }}
             hadoop: ${{ inputs.hadoop }}
             hive: hive2.3
-            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test
+            included-tags: org.apache.spark.tags.StreamingSQLTest
+            comment: "- streaming tests"
+          - modules: sql
+            java: ${{ inputs.java }}
+            hadoop: ${{ inputs.hadoop }}
+            hive: hive2.3
+            excluded-tags: org.apache.spark.tags.ExtendedSQLTest,org.apache.spark.tags.SlowSQLTest,org.apache.spark.tags.DataSourceV2Test,org.apache.spark.tags.StreamingSQLTest
             comment: "- other tests"
         exclude:
           - modules: ${{ fromJson(needs.precondition.outputs.required).yarn != 'true' && 'yarn' }}
@@ -455,7 +465,7 @@ jobs:
       packages: write
     steps:
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -813,9 +823,13 @@ jobs:
       with:
         java-version: ${{ inputs.java }}
         free-disk-space: container
+    # The callers that pass `jobs` without `lint-agent-docs`, e.g. scheduled builds, run this step.
     - name: Agent instruction files check
-      if: hashFiles('dev/agent_docs_lint.py') != ''
-      run: python3.12 ./dev/agent_docs_lint.py --strict
+      if: fromJson(needs.precondition.outputs.required).lint-agent-docs != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-agent-docs
     - name: License test
       run: ./dev/check-license
     - name: Dependencies test
@@ -857,7 +871,10 @@ jobs:
       run: |
         python3.12 ./dev/structured_logging_style.py
     - name: Java linter
-      run: ./dev/lint-java
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-java
     - name: Spark connect jvm client mima check
       run: ./dev/connect-jvm-client-mima-check
     # The callers that pass `jobs` without `lint-python`, e.g. scheduled builds, run these steps.
@@ -878,6 +895,12 @@ jobs:
         SKIP_SCALA_BUILD: true
         SKIP_MIMA: true
       run: ./dev/run-tests --modules lint-js
+    - name: Workflow linter
+      if: fromJson(needs.precondition.outputs.required).lint-workflows != 'false'
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules lint-workflows
 
   java25:
     needs: [precondition]
@@ -1348,7 +1371,7 @@ jobs:
     # `ubuntu-slim` is lighter than `ubuntu-latest`.
     # Please see https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/choose-the-runner-for-a-job#standard-github-hosted-runners-for-public-repositories
     runs-on: ubuntu-slim
-    timeout-minutes: 120
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Use Node.js
@@ -1357,10 +1380,7 @@ jobs:
           node-version: 24.13.0
           cache: 'npm'
           cache-dependency-path: ui-test/package-lock.json
-      - run: |
-          cd ui-test
-          npm install --save-dev
-          node --experimental-vm-modules node_modules/.bin/jest
+      - run: ./ui-test/run-tests
 
   rust-sdk:
     needs: [precondition]
@@ -1368,10 +1388,6 @@ jobs:
     name: Run Rust SDK tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      # The rust-version of the workspace. A fixed toolchain also keeps the new lints of a later
-      # clippy or rustdoc from failing a change that does not touch Rust, such as one to the header.
-      RUSTUP_TOOLCHAIN: '1.85'
     steps:
     - name: Bootstrap composite actions
       uses: actions/checkout@v7
@@ -1379,15 +1395,8 @@ jobs:
       uses: ./.github/actions/checkout-and-sync
       with:
         ref: ${{ needs.precondition.outputs.head_sha }}
-    - name: Install Rust
-      run: |
-        rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
-          --component clippy,rustfmt
     - name: Build, test, and lint the SDK and its examples
-      working-directory: sql/native/rust
-      run: |
-        cargo build --workspace --locked
-        cargo test --workspace --locked
-        cargo clippy --workspace --all-targets --locked -- -D warnings
-        cargo fmt --all -- --check
-        RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+      env:
+        SKIP_SCALA_BUILD: true
+        SKIP_MIMA: true
+      run: ./dev/run-tests --modules rust-sdk

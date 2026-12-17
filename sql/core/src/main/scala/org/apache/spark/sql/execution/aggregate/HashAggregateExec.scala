@@ -791,7 +791,8 @@ case class HashAggregateExec(
     // The resumed build only passes rows through, so it is not timed (see `aggTime` above). Split
     // by an exchange, a child that checks `shouldStop()` between rows returns and re-enters here
     // after every passed-through row, so a timer would cost two `System.nanoTime()` calls per row;
-    // a one-to-many child such as `GenerateExec` re-enters once per input row instead.
+    // a one-to-many child such as an explode `GenerateExec` re-enters once per input row instead
+    // (the generated UNNEST loop checks between rows, so it re-enters after every row).
     val adaptiveResumeBuild = if (adaptivePartialAggEnabled) {
       s"""
          |if (!$adaptiveChildrenConsumedTerm) {
@@ -836,7 +837,8 @@ case class HashAggregateExec(
   // copy and advances the frozen-map output by one row, and that one appended map row makes
   // `shouldStop()` true, so a child that checks between rows never queues more than one row. A
   // one-to-many child that does not check `shouldStop()` inside its fan-out (`GenerateExec` emits
-  // `for (index ...) { consume }` and `while (iterator.hasNext()) { consume }` with no check)
+  // `for (index ...) { consume }` and `while (iterator.hasNext()) { consume }` with no check for
+  // generators other than UNNEST, whose loop checks `shouldStop()` after each row it emits)
   // appends every row produced from one input row before it can yield: the fan-out batch lands in
   // `BufferedRowIterator.currentRows` (which is not spillable), and the map advances one row per
   // queued row, so the buffer grows to roughly the batch width rather than `minRows`.

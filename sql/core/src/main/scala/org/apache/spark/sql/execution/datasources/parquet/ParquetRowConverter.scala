@@ -70,6 +70,14 @@ private[parquet] trait ParentContainerUpdater {
   def setDouble(value: Double): Unit = set(value)
 }
 
+/**
+ * Marks an updater that sets a field of a struct row: its converter runs at most once per value of
+ * that row, whereas a map or array element updater can run many times per value. A nested struct
+ * converter skips the SPARK-30338 deep copy for it; a row nested in an array or a map is copied by
+ * its ancestor instead, see [[ParquetRowConverter.newStructConverter]].
+ */
+private[parquet] trait StructFieldUpdater extends ParentContainerUpdater
+
 /** A no-op updater used for root converter (who doesn't have a parent). */
 private[parquet] object NoopUpdater extends ParentContainerUpdater
 
@@ -137,6 +145,8 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
  * @param int96RebaseSpec the specification of rebasing INT96 timestamp from Julian to Proleptic
  *                        Gregorian calendar
  * @param updater An updater which propagates converted field values to the parent container
+ * @param catalystFieldsInFile For each field of `catalystType`, whether the file has it, when
+ *                             `parquetType` may differ from the file's own schema
  */
 private[parquet] class ParquetRowConverter(
     schemaConverter: ParquetToSparkSchemaConverter,
@@ -145,7 +155,8 @@ private[parquet] class ParquetRowConverter(
     convertTz: Option[ZoneId],
     datetimeRebaseSpec: RebaseSpec,
     int96RebaseSpec: RebaseSpec,
-    updater: ParentContainerUpdater)
+    updater: ParentContainerUpdater,
+    catalystFieldsInFile: Option[Array[Boolean]] = None)
   extends ParquetGroupConverter(updater) with Logging {
 
   assert(
@@ -177,7 +188,7 @@ private[parquet] class ParquetRowConverter(
    * Updater used together with field converters within a [[ParquetRowConverter]].  It propagates
    * converted filed values to the `ordinal`-th cell in `currentRow`.
    */
-  private class RowUpdater(row: InternalRow, ordinal: Int) extends ParentContainerUpdater {
+  private class RowUpdater(row: InternalRow, ordinal: Int) extends StructFieldUpdater {
     override def set(value: Any): Unit = row(ordinal) = value
     override def setBoolean(value: Boolean): Unit = row.setBoolean(ordinal, value)
     override def setByte(value: Byte): Unit = row.setByte(ordinal, value)
@@ -235,30 +246,31 @@ private[parquet] class ParquetRowConverter(
       } else {
         Map.empty[Int, Int]
       }
-    // If any fields in the Catalyst result schema have associated existence default values,
-    // maintain a boolean array to track which fields have been explicitly assigned for each row.
-    if (existenceDefaultValues.exists(_ != null)) {
-      for (i <- 0 until existenceDefaultValues.length) {
-       bitmask(i) =
-          // Assume the schema for a Parquet file-based table contains N fields. Then if we later
-          // run a command "ALTER TABLE t ADD COLUMN c DEFAULT <value>" on the Parquet table, this
-          // adds one field to the Catalyst schema. Then if we query the old files with the new
-          // Catalyst schema, we should only apply the existence default value to all columns >= N.
-          if (i < parquetType.getFieldCount) {
-            false
-          } else {
-            existenceDefaultValues(i) != null
-          }
-      }
-    }
-    parquetType.getFields.asScala.map { parquetField =>
+    def catalystFieldIndexOf(parquetField: Type): Option[Int] =
       Option(parquetField.getId).flatMap { fieldId =>
         // field has id, try to match by id first before falling back to match by name
         catalystFieldIdxByFieldId.get(fieldId.intValue())
       }.orElse {
         // field doesn't have id, just match by name
         catalystFieldIdxByName.get(parquetField.getName)
-      }.map { catalystFieldIndex =>
+      }
+
+    // If any fields in the Catalyst result schema have associated existence default values,
+    // maintain a boolean array to track which fields have been explicitly assigned for each row.
+    // A field takes its existence default exactly when the file lacks it. The requested schema
+    // can both hold fields the file lacks and drop fields the file has (see
+    // `intersectParquetGroups`), so use the clipping result when it is known.
+    if (existenceDefaultValues.exists(_ != null)) {
+      resetExistenceDefaultsBitmask(existenceDefaultValues, bitmask)
+      catalystFieldsInFile match {
+        case Some(inFile) =>
+          for (i <- inFile.indices if inFile(i)) bitmask(i) = false
+        case None =>
+          parquetType.getFields.asScala.flatMap(catalystFieldIndexOf).foreach(bitmask(_) = false)
+      }
+    }
+    parquetType.getFields.asScala.map { parquetField =>
+      catalystFieldIndexOf(parquetField).map { catalystFieldIndex =>
         val catalystField = catalystType(catalystFieldIndex)
         // Create a RowUpdater instance for converting Parquet objects to Catalyst rows.
         val rowUpdater: RowUpdater = new RowUpdater(currentRow, catalystFieldIndex)
@@ -538,40 +550,14 @@ private[parquet] class ParquetRowConverter(
         new ParquetVariantConverter(t, parquetType.asGroupType(), updater)
 
       case t: StructType =>
-        val wrappedUpdater = {
-          // SPARK-30338: avoid unnecessary InternalRow copying for nested structs:
-          // There are two cases to handle here:
-          //
-          //  1. Parent container is a map or array: we must make a deep copy of the mutable row
-          //     because this converter may be invoked multiple times per Parquet input record
-          //     (if the map or array contains multiple elements).
-          //
-          //  2. Parent container is a struct: we don't need to copy the row here because either:
-          //
-          //     (a) all ancestors are structs and therefore no copying is required because this
-          //         converter will only be invoked once per Parquet input record, or
-          //     (b) some ancestor is struct that is nested in a map or array and that ancestor's
-          //         converter will perform deep-copying (which will recursively copy this row).
-          if (updater.isInstanceOf[RowUpdater]) {
-            // `updater` is a RowUpdater, implying that the parent container is a struct.
-            updater
-          } else {
-            // `updater` is NOT a RowUpdater, implying that the parent container a map or array.
-            new ParentContainerUpdater {
-              override def set(value: Any): Unit = {
-                updater.set(value.asInstanceOf[SpecificInternalRow].copy())  // deep copy
-              }
-            }
-          }
-        }
-        new ParquetRowConverter(
+        ParquetRowConverter.newStructConverter(
           schemaConverter,
           parquetType.asGroupType(),
           t,
           convertTz,
           datetimeRebaseSpec,
           int96RebaseSpec,
-          wrappedUpdater)
+          updater)
 
       case t: VariantType =>
         if (SQLConf.get.getConf(SQLConf.VARIANT_ALLOW_READING_SHREDDED)) {
@@ -1144,5 +1130,54 @@ private[parquet] object ParquetRowConverter {
     val timeOfDayNanos = buffer.getLong
     val julianDay = buffer.getInt
     DateTimeUtils.fromJulianDay(julianDay, timeOfDayNanos)
+  }
+
+  /**
+   * Builds a [[ParquetRowConverter]] for a struct-shaped value. It is shared by the `StructType`
+   * case of the row converter and by struct-backed framework types (see
+   * `StructBackedParquetTypeOps`), so that both handle nesting in arrays and maps the same way.
+   *
+   * SPARK-30338: avoid unnecessary InternalRow copying for nested structs. There are two cases:
+   *
+   *  1. Parent container is a map or array: we must make a deep copy of the mutable row because
+   *     this converter may be invoked multiple times per Parquet input record (if the map or
+   *     array contains multiple elements).
+   *
+   *  2. Parent container is a struct (the updater is a [[StructFieldUpdater]]): we don't need to
+   *     copy the row here because either:
+   *
+   *     (a) all ancestors are structs and therefore no copying is required because this
+   *         converter will only be invoked once per Parquet input record, or
+   *     (b) some ancestor is struct that is nested in a map or array and that ancestor's
+   *         converter will perform deep-copying (which will recursively copy this row).
+   */
+  private[parquet] def newStructConverter(
+      schemaConverter: ParquetToSparkSchemaConverter,
+      parquetType: GroupType,
+      catalystType: StructType,
+      convertTz: Option[ZoneId],
+      datetimeRebaseSpec: RebaseSpec,
+      int96RebaseSpec: RebaseSpec,
+      updater: ParentContainerUpdater): ParquetRowConverter = {
+    val wrappedUpdater =
+      if (updater.isInstanceOf[StructFieldUpdater]) {
+        // The parent container is a struct.
+        updater
+      } else {
+        // The parent container is a map or array.
+        new ParentContainerUpdater {
+          override def set(value: Any): Unit = {
+            updater.set(value.asInstanceOf[SpecificInternalRow].copy())  // deep copy
+          }
+        }
+      }
+    new ParquetRowConverter(
+      schemaConverter,
+      parquetType,
+      catalystType,
+      convertTz,
+      datetimeRebaseSpec,
+      int96RebaseSpec,
+      wrappedUpdater)
   }
 }
