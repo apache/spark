@@ -22,6 +22,7 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Command, CTEInChildren, CTERelationDef, CTERelationRef, InsertIntoDir, LogicalPlan, ParsedStatement, SubqueryAlias, UnresolvedCTERelation, UnresolvedWith, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -51,6 +52,19 @@ import org.apache.spark.sql.internal.SQLConf.LEGACY_CTE_PRECEDENCE_POLICY
  * place `WithCTE` into their children.
  */
 object CTESubstitution extends Rule[LogicalPlan] {
+  /**
+   * The definitions of the CTE relations among which the plan builder of a
+   * [[PlanWithUnresolvedIdentifier]] looks up the relation that it builds, see `substituteCTE`.
+   * Until `ResolveIdentifierClause` runs the plan builder, the plan does not show which of them
+   * the relation reads, if any. A node without this tag reads none. A rule that needs the CTEs
+   * that a plan reads before the plan builder runs takes them from here, as
+   * `EvalSubqueriesForTimeTravel` does. A definition is as `substituteCTE` saw it: the plan has
+   * a definition with the same id, unless the CTE relations are inlined, in which case it has
+   * none.
+   */
+  private[sql] val DEFERRED_CTE_LOOKUP_TAG =
+    TreeNodeTag[Seq[CTERelationDef]]("deferredCTELookup")
+
   def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.containsPattern(UNRESOLVED_WITH)) {
       return plan
@@ -436,7 +450,7 @@ object CTESubstitution extends Rule[LogicalPlan] {
         // but we can't do it here as `PlanWithUnresolvedIdentifier` is a leaf node
         // and may produce `UnresolvedRelation` later. Instead, we delay CTE resolution
         // by moving it to the planBuilder of the corresponding `PlanWithUnresolvedIdentifier`.
-        p.copy(planBuilder = (nameParts, children) => {
+        val deferred = p.copy(planBuilder = (nameParts, children) => {
           p.planBuilder.apply(nameParts, children) match {
             case u @ UnresolvedRelation(Seq(table), _, _) =>
               resolveWithCTERelations(table, alwaysInline, cteRelations,
@@ -444,6 +458,15 @@ object CTESubstitution extends Rule[LogicalPlan] {
             case other => other
           }
         })
+        // The plan builder hides the CTE relations among which it looks up the relation. Record
+        // them on the node, after the ones of the WITH clauses that were substituted before.
+        deferred.copyTagsFrom(p)
+        val substitutedBefore = p.getTagValue(DEFERRED_CTE_LOOKUP_TAG).getOrElse(Nil)
+        deferred.setTagValue(
+          DEFERRED_CTE_LOOKUP_TAG,
+          (substitutedBefore ++ recursiveCTERelation.map(_._2) ++ cteRelations.map(_._2))
+            .distinctBy(_.id))
+        deferred
 
       case other =>
         // This cannot be done in ResolveSubquery because ResolveSubquery does not know the CTE.

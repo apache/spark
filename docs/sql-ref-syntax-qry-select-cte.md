@@ -50,15 +50,19 @@ expression_name [ ( column_name [ , ... ] ) ] [ AS ] [ [ NOT ] MATERIALIZED ] ( 
     multi-insert statement, in a subquery whose WITH clause or query references columns of an
     outer query, nor for a common table expression that both the scalar subquery of the
     `TIMESTAMP AS OF` clause of a time travel and the rest of the query read. The rest of the
-    query counts as reading it if it names a relation with an `IDENTIFIER` clause whose name is
-    not a literal and is evaluated only after that subquery, as in a subquery expression of the
-    SELECT list or the WHERE clause of the query whose FROM clause has the time travel, because
-    the name may be the one of the common table expression. `NOT MATERIALIZED`
+    query counts as reading it if an `IDENTIFIER` clause that names a relation or a table
+    function is evaluated only after that subquery, as in a subquery expression of the SELECT
+    list or the WHERE clause of the query whose FROM clause has the time travel, and is in the
+    scope of the common table expression or of one that reads it, because the name may be
+    theirs. `NOT MATERIALIZED`
     is supported in all of them. Omit both to let Spark decide whether to inline the common table
     expression into its references or to evaluate it once and share the result. Without
     `MATERIALIZED`, a reference in the scalar subquery of the `TIMESTAMP AS OF` clause of a time
     travel is evaluated apart from the other references, as that subquery is evaluated on its own
-    while the query is analyzed.
+    while the query is analyzed. That subquery is evaluated, with the common table expressions
+    that it reads, each time the query is analyzed, which a statement such as
+    `CACHE TABLE ... AS` does more than once and which happens again each time a view is read,
+    and once for each INSERT of a multi-insert statement whose FROM clause has the time travel.
 
 * **query**
 

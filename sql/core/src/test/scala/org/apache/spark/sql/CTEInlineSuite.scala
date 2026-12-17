@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.sql.catalyst.analysis.{CurrentNamespace, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, CurrentNamespace, PlanWithUnresolvedIdentifier, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, GreaterThan, LessThan, Literal, Or, Rand}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -817,6 +817,43 @@ abstract class CTEInlineSuiteBase
         case other => fail(s"Expect pattern WithCTE(_) but got $other")
       }
     }
+  }
+
+  test("CTESubstitution records the CTE relations that the relation of an IDENTIFIER clause " +
+      "is looked up among") {
+    // The names of the recorded CTE relations of each IDENTIFIER clause that the parser does not
+    // evaluate, in the order of the plan, including the plans of subquery expressions.
+    def lookups(sqlText: String): Seq[Seq[String]] = {
+      val plan = CTESubstitution(spark.sessionState.sqlParser.parsePlan(sqlText))
+      plan.collectWithSubqueries {
+        case p: PlanWithUnresolvedIdentifier =>
+          p.getTagValue(CTESubstitution.DEFERRED_CTE_LOOKUP_TAG).getOrElse(Nil).map {
+            _.child.asInstanceOf[SubqueryAlias].alias
+          }
+      }
+    }
+    val a = "a AS (SELECT 1 AS x)"
+    val b = "b AS (SELECT 2 AS x)"
+    val t = "IDENTIFIER('t' || '1')"
+    // A clause that is not in the scope of a WITH clause is looked up among no CTE relation.
+    assert(lookups(s"SELECT * FROM $t") == Seq(Nil))
+    assert(lookups(s"SELECT (SELECT max(x) FROM $t) FROM (WITH $a SELECT * FROM a)") == Seq(Nil))
+    assert(lookups(s"WITH $a SELECT * FROM $t") == Seq(Seq("a")))
+    // A definition is looked up among the earlier relations of its WITH clause.
+    assert(lookups(s"WITH $a, c AS (SELECT * FROM $t), $b SELECT * FROM $t") ==
+      Seq(Seq("a"), Seq("b", "c", "a")))
+    // An inner relation comes first. The WITH clause can be in a derived table or in a subquery
+    // expression, whose plan is substituted on its own first.
+    assert(lookups(s"WITH $a SELECT * FROM (WITH $b SELECT * FROM $t)") == Seq(Seq("b", "a")))
+    assert(lookups(s"WITH $a SELECT (WITH $b SELECT max(x) FROM $t)") == Seq(Seq("b", "a")))
+    assert(lookups(s"WITH $a SELECT (SELECT max(x) FROM $t) FROM (WITH $b SELECT * FROM b)") ==
+      Seq(Seq("a")))
+    // The relations of a WITH clause that the clause is not in the scope of do not count, also
+    // when the `WithCTE` node of that WITH clause holds the definitions of both.
+    assert(lookups(s"(WITH $a SELECT * FROM a) UNION ALL (WITH $b SELECT * FROM $t)") ==
+      Seq(Seq("b")))
+    // The clause counts whatever it names, e.g. a table function.
+    assert(lookups(s"WITH $a SELECT * FROM IDENTIFIER('range')(3)") == Seq(Seq("a")))
   }
 
   test("SPARK-44934: CTE column pruning handles duplicate exprIds in CTE") {
