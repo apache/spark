@@ -898,10 +898,70 @@ Sort [ifnull((cast(count(1) as double) * variablereference(system.session.hav_th
 
 
 -- !query
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k HAVING count(*) > 0 ORDER BY count(*) * hav_thr DESC, k
+-- !query analysis
+Sort [(cast(count(1)#xL as double) * variablereference(system.session.hav_thr=0.5D)) DESC NULLS LAST, k#x ASC NULLS FIRST], true
++- Filter (count(1)#xL > cast(0 as bigint))
+   +- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+      +- SubqueryAlias t
+         +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
 DROP TEMPORARY VARIABLE hav_thr
 -- !query analysis
 DropVariable false
 +- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.hav_thr
+
+
+-- !query
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v >= (SELECT max(a) FROM VALUES (0.5), (0.75) AS s(a))
+-- !query analysis
+Filter (v#x >= cast(scalar-subquery#x [] as double))
+:  +- Aggregate [max(a#x) AS max(a)#x]
+:     +- SubqueryAlias s
+:        +- LocalRelation [a#x]
++- Aggregate [k#x], [k#x, (cast(k#x as double) / cast(2 as double)) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v IN (SELECT a FROM VALUES (0.5), (1.5) AS s(a))
+-- !query analysis
+Filter v#x IN (list#x [])
+:  +- Project [cast(a#x as double) AS a#x]
+:     +- Project [a#x]
+:        +- SubqueryAlias s
+:           +- LocalRelation [a#x]
++- Aggregate [k#x], [k#x, (cast(k#x as double) / cast(2 as double)) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"DOUBLE\"",
+    "right" : "\"BIGINT\"",
+    "sqlExpr" : "\"(v & 1)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 88,
+    "stopIndex" : 93,
+    "fragment" : "v & 1L"
+  } ]
+}
 
 
 -- !query
@@ -965,6 +1025,36 @@ DROP TEMPORARY VARIABLE hav_thr
 -- !query analysis
 DropVariable false
 +- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.hav_thr
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
+-- !query analysis
+SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(true))
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5
+-- !query analysis
+Filter (cast(v#x as bigint) >= 3)
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0
+-- !query analysis
+Filter ((cast(v#x as bigint) & 1) = cast(0 as bigint))
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=false
+-- !query analysis
+SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(false))
 
 
 -- !query

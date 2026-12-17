@@ -1384,6 +1384,19 @@ case class TempResolvedColumn(
    * marked as tried, so that type coercion runs again after they are re-resolved. Copies of the
    * column, e.g. when type coercion changes its child, keep it. It is not a tree node tag, as tags
    * are also copied to the expression that replaces the column.
+   *
+   * The record is taken when `ResolveReferences` creates the column, so going back undoes every
+   * rewrite of the expression made after that, not only type coercion. Each rule that can run
+   * between the record and the decision must run again, cheaply, on the expression the analyzer
+   * goes back to, or be handled here:
+   *  - A subquery that `ResolveSubquery` resolves after the record is carried into it at the start
+   *    of `ResolveAggregateFunctions`, so that it is not analyzed again.
+   *  - `BindParameters` binds parameter markers only once, so nothing is recorded while the
+   *    expression holds one, which happens only when the analyzer binds them, under
+   *    `spark.sql.legacy.parameterSubstitution.constantsOnly`.
+   *  - The record keeps the expression IDs of when it was taken. `DeduplicateRelations` can renew
+   *    them in between, e.g. for a subtree on both sides of a join, so going back takes the
+   *    current IDs from the copies of the columns and from the current expression.
    */
   @transient private[analysis] var beforeTypeCoercion:
     Option[TempResolvedColumnBeforeTypeCoercion] = None

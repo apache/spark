@@ -1881,6 +1881,31 @@ class AnalysisSuite extends AnalysisTest with Matchers {
         assert(d.name == "d" && d.dataType == TimestampType)
       case other => fail(s"Unexpected HAVING condition: $other")
     }
+
+    withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+      val condition = havingCondition(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5")
+      assert(condition.exists {
+        case c @ Cast(v: AttributeReference, _, _, _) =>
+          v.name == "v" && v.dataType == DoubleType &&
+            (c.dataType.isInstanceOf[IntegralType] || c.dataType.isInstanceOf[DecimalType])
+        case _ => false
+      }, condition)
+    }
+  }
+
+  test("SPARK-62941: going back to HAVING before type coercion doesn't analyze a subquery again") {
+    Seq("k AS v", "CAST(k AS DOUBLE) AS v").foreach { alias =>
+      val tracker = new QueryPlanningTracker
+      val analyzer = getAnalyzer
+      val analyzed = analyzer.executeAndCheck(parsePlan(
+        s"""
+          |SELECT k, $alias FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+          |GROUP BY k HAVING v > (SELECT max(a) FROM VALUES (1), (2) AS s(a))""".stripMargin),
+        tracker)
+      val condition = analyzed.collectFirst { case Filter(condition, _: Aggregate) => condition }
+      assert(condition.exists(_.references.exists(_.name == "v")), analyzed)
+      assert(tracker.rules(analyzer.ResolveSubquery.ruleName).numEffectiveInvocations == 1, alias)
+    }
   }
 
   test("SPARK-39354: should be [TABLE_OR_VIEW_NOT_FOUND]") {

@@ -158,7 +158,15 @@ SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY count(*) * hav_thr DESC, k;
 SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k;
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k HAVING count(*) > 0 ORDER BY count(*) * hav_thr DESC, k;
 DROP TEMPORARY VARIABLE hav_thr;
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v >= (SELECT max(a) FROM VALUES (0.5), (0.75) AS s(a));
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v IN (SELECT a FROM VALUES (0.5), (1.5) AS s(a));
+-- Fails as when the alias is named directly: `&` has no common type for DOUBLE and BIGINT
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
 
 -- The same, when a grouping expression references the column. The single-pass analyzer resolves
 -- the name to the column there and rejects these queries.
@@ -174,4 +182,10 @@ DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5;
 SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr;
 DROP TEMPORARY VARIABLE hav_thr;
+
+-- The legacy behavior keeps the type coercion done for the column
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true;
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5;
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=false;
 SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true;
