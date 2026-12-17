@@ -157,23 +157,24 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       case ReadSidePaddingOrCheck(_, _, _) => true
       case _ => e.children.exists(requiresSpark)
     }
+    // Under standard semantics, pruning in the scan may screen invalid CHAR/VARCHAR values,
+    // but it must never hide any other error. So when every conjunct is total apart from its
+    // read checks, push every ordinary filter and offer each checked one that translates.
     val policy = holder.relation.readPolicy
     if (policy.inScan && policy.mode.contains(CharVarcharReadMode.Check) &&
         !holder.relation.table.isInstanceOf[RowLevelOperationTable]) {
+      def isTotalApartFromReads(e: Expression): Boolean = ExprUtils.canEvaluateUnconditionally(
+        e.transformUp { case ReadSidePaddingOrCheck(child, _, _) => child })
       val (checked, ordinary) = filters.partition(requiresSpark)
-      // Pruning may screen invalid CHAR values, but must never hide an unrelated error.
-      if (checked.nonEmpty && ordinary.forall(ExprUtils.canEvaluateUnconditionally)) {
-        val markers = checked.map { filter =>
-          new V2ExpressionBuilder(filter).buildScanCharPredicate(holder.relation.outputSet)
-        }
-        if (markers.forall(_.isDefined)) {
-          return ReadFilters(ordinary, checked, markers.flatten)
-        }
+      if (checked.nonEmpty && filters.forall(isTotalApartFromReads)) {
+        val output = holder.relation.outputSet
+        val markers = checked.flatMap(V2ExpressionBuilder.buildScanCharPredicate(_, output))
+        return ReadFilters(ordinary, checked, markers)
       }
     }
 
-    // A connector can accept any subset. Plain padding is total, unlike length checks and
-    // rebuilding a map. A guard may prune ahead of other total conjuncts, but never across
+    // Otherwise a connector can accept any subset. Plain padding is total, unlike length checks
+    // and rebuilding a map. A guard may prune ahead of other total conjuncts, but never across
     // a possible error. Before an error it must also be two-valued: only FALSE stops AND.
     def isTotal(e: Expression): Boolean = ExprUtils.canEvaluateUnconditionally(
       e.transformUp { case ReadSidePadding(child, _) => child })

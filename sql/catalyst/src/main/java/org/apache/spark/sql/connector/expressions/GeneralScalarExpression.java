@@ -447,12 +447,23 @@ import org.apache.spark.sql.internal.connector.ExpressionWithToString;
  *  <li>Name: <code>CHAR_READ_SIDE_CHECK</code>
  *   <ul>
  *    <li>SQL semantic: <code>CHAR_READ_SIDE_CHECK(str, len, pad)</code>.
- *        For a standard CHAR scan predicate, trim trailing ASCII spaces from <code>str</code>
- *        and right-pad with <code>pad</code> to <code>len</code> Unicode code points.
- *        <code>len</code> is an integer literal and <code>pad</code> is a single ASCII space.
- *        A null input remains null. If the trimmed string is still too long, the row is invalid:
- *        a source may discard it, but Spark checks surviving rows. Unlike
- *        <code>CHAR_READ_SIDE_PADDING</code>, this cannot be compiled as the raw column.</li>
+ *        <code>len</code> is an integer literal; <code>pad</code> is always a
+ *        single space. Removes trailing spaces (U+0020 only) from <code>str</code>
+ *        and right-pads the result with spaces to <code>len</code> Unicode code
+ *        points; a null input returns null. This is the value of Spark's CHAR
+ *        length check on a valid value. The expression itself never raises an
+ *        error: if the trimmed value is longer than <code>len</code>, the row is
+ *        invalid and the result is unspecified, so a source may discard the row.
+ *        Spark only emits this on a top-level CHAR column under standard
+ *        CHAR/VARCHAR semantics, in <code>=</code>, <code>&lt;=&gt;</code>,
+ *        <code>&lt;</code>, <code>&lt;=</code>,
+ *        <code>&gt;</code>, <code>&gt;=</code>, and <code>IN</code> against string
+ *        literals, in <code>IS_NULL</code> and <code>IS_NOT_NULL</code>, and in
+ *        <code>AND</code>, <code>OR</code> and <code>NOT</code> of those.
+ *        Comparisons must use binary (code point) order. Spark keeps the original
+ *        filter and evaluates it on every row the source returns, so the
+ *        predicate is only used to prune. Unlike <code>CHAR_READ_SIDE_PADDING</code>,
+ *        this cannot be compiled as the raw column.</li>
  *    <li>Since version: 4.5.0</li>
  *   </ul>
  *  </li>

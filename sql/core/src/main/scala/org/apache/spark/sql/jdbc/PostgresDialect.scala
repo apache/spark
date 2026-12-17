@@ -350,17 +350,17 @@ private case class PostgresDialect()
   }
 
   class PostgresSQLBuilder extends JDBCSQLBuilder {
-    private var hasCharReadCheck = false
-
     private def isCharReadCheck(expr: Expression): Boolean = expr match {
       case g: GeneralScalarExpression => g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_CHECK
       case _ => false
     }
 
+    private def containsCharReadCheck(expr: Expression): Boolean =
+      isCharReadCheck(expr) || Option(expr.children()).exists(_.exists(containsCharReadCheck))
+
     def compile(expr: Expression): Option[String] = {
-      hasCharReadCheck = false
       val sql = build(expr)
-      if (!hasCharReadCheck) {
+      if (!containsCharReadCheck(expr)) {
         Some(sql)
       } else {
         // SQL_ASCII stores uninterpreted bytes, and a non-UTF8 client can decode differently
@@ -375,7 +375,6 @@ private case class PostgresDialect()
 
     override def build(expr: Expression): String = expr match {
       case e if isCharReadCheck(e) =>
-        hasCharReadCheck = true
         val Array(str, len, pad) = e.children().map(build)
         // One database character can map to multiple Unicode code points. Count the same
         // UTF-8 characters as Spark. REPEAT with a negative count leaves an invalid suffix intact.

@@ -2838,6 +2838,11 @@ class JDBCSuite extends SharedSparkSession {
     assert(postgres.compileExpression(eq).contains(guarded(eqSql)))
     val not = new Predicate("NOT", Array[V2Expression](eq))
     assert(postgres.compileExpression(not).contains(guarded(s"NOT ($eqSql)")))
+    val nullSafe = new Predicate("<=>", eq.children())
+    val lit = "DECODE('592020', 'hex')"
+    assert(postgres.compileExpression(nullSafe).contains(guarded(
+      s"(($key IS NOT NULL AND $lit IS NOT NULL AND $key = $lit) " +
+        s"OR ($key IS NULL AND $lit IS NULL))")))
     val emoji = LiteralValue(UTF8String.fromString(Character.toString(0x1F600)), StringType)
     val lt = new Predicate("<", Array[V2Expression](check, emoji))
     assert(postgres.compileExpression(lt).contains(guarded(s"$key < DECODE('f09f9880', 'hex')")))
@@ -2846,7 +2851,7 @@ class JDBCSuite extends SharedSparkSession {
       .contains(guarded(s"$key IN (DECODE('f09f9880', 'hex'), NULL)")))
     assert(postgres.compileExpression(check).isEmpty)
 
-    // H2, SQL Server and Oracle opt in to legacy CHAR padding, not the standard check.
+    // No other built-in dialect opts in to the standard check.
     for (url <- Seq("jdbc:h2:mem:testdb0", "jdbc:sqlserver://127.0.0.1/db",
         "jdbc:oracle://127.0.0.1/db", "jdbc:mysql://127.0.0.1/db",
         "jdbc:db2://127.0.0.1/db", "jdbc:derby:memory:db")) {

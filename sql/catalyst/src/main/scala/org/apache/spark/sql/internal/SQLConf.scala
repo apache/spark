@@ -9535,7 +9535,8 @@ object SQLConf {
       .doc("When true, eligible V1, Hive and Data Source V2 scans pad CHAR values or " +
         "check CHAR/VARCHAR lengths as they read. Other reads keep the projection above the " +
         "scan. For V1 sources, whether an invalid value on a filtered-out row raises an error " +
-        "depends on when the reader accesses it.")
+        "depends on when the reader accesses it. Under standard CHAR/VARCHAR semantics, a V2 " +
+        "source that prunes rows may likewise discard an invalid value without an error.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
