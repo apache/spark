@@ -296,6 +296,10 @@ case class AttributeReference(
     val qualifier: Seq[String] = Seq.empty[String])
   extends Attribute with Unevaluable {
 
+  // The Dataset Column tag must be set before this node is placed in a tree or its pattern bits
+  // are read, because the bits, and those of any parent, are computed once. Copies such as
+  // `withNullability` or `newInstance` do not carry the tag. That only skips rebinding, which
+  // leaves the read policy captured with the Column.
   override lazy val treePatternBits: BitSet =
     if (containsTag(AttributeReferenceTreeBits.datasetColumn)) {
       AttributeReferenceTreeBits.datasetColumnBits
@@ -479,8 +483,7 @@ case class OuterReference(e: NamedExpression)
     case Some(rawType) =>
       val raw = new MetadataBuilder()
         .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType).build()
-      val padding = CharPaddingMetadata
-      padding.get(e.metadata).fold(raw)(padding.mark(raw, _))
+      CharPaddingMetadata.get(e.metadata).fold(raw)(CharPaddingMetadata.mark(raw, _))
     case None => Metadata.empty
   }
   override def prettyName: String = "outer"
