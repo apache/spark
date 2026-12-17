@@ -30,6 +30,7 @@ import org.apache.spark.sql.{RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.{ExamplePointUDT, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateMutableProjection
+import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CollationFactory, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, StructType, _}
@@ -1039,6 +1040,49 @@ class HashExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         HiveHash(Seq(lit)),
         ((HiveHashFunction.hashTimestamp(micros) * 37) + nanos).toInt)
     }
+  }
+
+  test("Variant hash folds the value bytes before the metadata bytes") {
+    val seed = 17
+    val inputs = Seq("1", "null", """{"a":1}""", """{"b":1}""", """{"a":2}""", """{"a":[1,2]}""")
+    inputs.foreach { json =>
+      val v = VariantExpressionEvalUtils.parseJson(json)
+      val bytes = Seq(Literal(v.getValue), Literal(v.getMetadata))
+      val expectedMurmur3 = Murmur3Hash(bytes, seed).eval()
+      val expectedXxHash64 = XxHash64(bytes, seed.toLong).eval()
+      val exprs = Seq(Literal(v))
+      assert(Murmur3Hash(exprs, seed).eval() === expectedMurmur3)
+      assert(CollationAwareMurmur3Hash(exprs, seed).eval() === expectedMurmur3)
+      assert(XxHash64(exprs, seed.toLong).eval() === expectedXxHash64)
+      assert(CollationAwareXxHash64(exprs, seed.toLong).eval() === expectedXxHash64)
+    }
+
+    val sqlNull = Seq(Literal.create(null, VariantType))
+    assert(Murmur3Hash(sqlNull, seed).eval() === seed)
+    assert(XxHash64(sqlNull, seed.toLong).eval() === seed.toLong)
+  }
+
+  test("Variant hash agrees across interpreted and generated projections") {
+    def checkResult(dt: DataType, value: Any): Unit = {
+      val ref = BoundReference(0, dt, nullable = true)
+      val hashes = Seq[Expression](
+        Murmur3Hash(Seq(ref), 42),
+        CollationAwareMurmur3Hash(Seq(ref), 42),
+        XxHash64(Seq(ref), 42L),
+        CollationAwareXxHash64(Seq(ref), 42L))
+      val projection = GenerateMutableProjection.generate(hashes)
+      val input = InternalRow(value)
+      val result = projection(input)
+      hashes.zipWithIndex.foreach { case (hash, i) =>
+        assert(result.get(i, hash.dataType) === hash.eval(input))
+      }
+    }
+
+    val v = VariantExpressionEvalUtils.parseJson("""{"a":1}""")
+    checkResult(VariantType, v)
+    checkResult(VariantType, null)
+    checkResult(ArrayType(VariantType), new GenericArrayData(Array(v, null, v)))
+    checkResult(new StructType().add("v", VariantType), InternalRow(v))
   }
 
   private def testHash(inputSchema: StructType): Unit = {
