@@ -48,7 +48,6 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn}
-import org.apache.spark.sql.catalyst.util.CharPaddingMetadata
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
 // `View` is excluded to avoid clashing with the logical-plan `View` imported via
 // `org.apache.spark.sql.catalyst.plans.logical._`.
@@ -966,6 +965,7 @@ class Analyzer(
       ResolveCollationName ::
       ResolveSchemaEvolution ::
       ValidateEventTimeWatermarkColumn ::
+      BindCapturedCharReferences ::
       new ResolveReferences(catalogManager) ::
       // Please do not insert any other rules in between. See the TODO comments in rule
       // ResolveLateralColumnAliasReference for more details.
@@ -1878,33 +1878,7 @@ class Analyzer(
         } else {
           plan
         }
-      doApply(bindCapturedCharReferences(collatedPlan))
-    }
-
-    // A Dataset Column is already resolved, but its ExprId can now denote a mixed-mode union
-    // output. Refresh its local read policy before resolving projections, generators and
-    // predicates that use it. Ordinary SQL has no captured columns and skips this walk.
-    private def bindCapturedCharReferences(plan: LogicalPlan): LogicalPlan = {
-      if (plan.analyzed || !plan.containsPattern(CAPTURED_CHAR_ATTRIBUTE)) return plan
-      val p = plan.mapChildrenWithReferenceEquality(bindCapturedCharReferences)
-      if (p.children.isEmpty || !p.childrenResolved || hasConflictingAttrs(p)) return p
-      // A reference resolved by name copies the child's output attribute, including its policy,
-      // so while the children are unchanged only captured columns can be stale. Rebinding a
-      // child changes the policy of its output, which makes every reference to it stale,
-      // including those resolved by name in a previous iteration.
-      val pattern = if (p eq plan) CAPTURED_CHAR_ATTRIBUTE else ATTRIBUTE_REFERENCE
-      lazy val inputs = AttributeMap(p.children.flatMap(_.output).map(a => a -> a))
-      def bind(e: Expression): Expression = e match {
-        case a: AttributeReference if a.containsPattern(pattern) =>
-          val bound = inputs.get(a).fold(a)(CharPaddingMetadata.bind(a, _))
-          if (bound ne a) bound.copyTagsFrom(a)
-          bound
-        case _: SubqueryExpression | _: OuterReference => e
-        case _ if e.containsPattern(pattern) => e.mapChildrenWithReferenceEquality(bind)
-        case _ => e
-      }
-      // Structural equality deliberately ignores runtime metadata.
-      p.mapExpressionsWithReferenceEquality(bind)
+      doApply(collatedPlan)
     }
 
     def doApply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUp {
