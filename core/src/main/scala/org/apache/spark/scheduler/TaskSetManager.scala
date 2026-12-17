@@ -1198,7 +1198,9 @@ private[spark] class TaskSetManager(
           "Task %d in stage %s failed %d times, most recent failure: %s\nDriver stacktrace:"
             .format(index, taskSet.id, effectiveMaxTaskFailures, failureReasonString)
         reason match {
-          case _: ExecutorLostFailure | _: ExecutorShutdownFailure if taskSet.isPipelined =>
+          // An executor can disappear after FINISHED but before we fetch its indirect result.
+          case _: ExecutorLostFailure | _: ExecutorShutdownFailure | TaskResultLost
+              if taskSet.isPipelined =>
             abortOnPipelinedExecutorLoss(abortMessage)
           case _ => abort(abortMessage, failureException)
         }
