@@ -921,7 +921,7 @@ In order to enable this recovery mode, you can set SPARK_DAEMON_JAVA_OPTS in spa
       FILESYSTEM to enable file-system-based single-node recovery mode,
       ROCKSDB to enable RocksDB-based single-node recovery mode,
       ZOOKEEPER to use Zookeeper-based recovery mode, and
-      CUSTOM to provide a customer provider class via additional `spark.deploy.recoveryMode.factory` configuration.
+      CUSTOM to provide a customer provider class via additional <code>spark.deploy.recoveryMode.factory</code> configuration.
       NONE is the default value which disables this recovery mode.
     </td>
     <td>0.8.1</td>

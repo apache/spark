@@ -153,81 +153,86 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
 
   test("effects of unpersist() / persist() should be reflected") {
     // Regression test for SPARK-2527
-    withSpark(newSparkContext(master = "local-cluster[1,1,1024]")) { sc =>
-      val ui = sc.ui.get
-      val rdd = sc.parallelize(Seq(1, 2, 3))
-      rdd.persist(StorageLevels.DISK_ONLY).count()
-      eventually(timeout(5.seconds), interval(50.milliseconds)) {
-        goToUi(ui, "/storage")
-        val tableRowText = findAll(cssSelector("#storage-by-rdd-table td")).map(_.text).toSeq
-        tableRowText should contain (StorageLevels.DISK_ONLY.description)
+    // Covers both a driver that stores the blocks (local mode) and an executor.
+    Seq("local", "local-cluster[1,1,1024]").foreach { master =>
+      withSpark(newSparkContext(master = master)) { sc =>
+        val ui = sc.ui.get
+        val rdd = sc.parallelize(Seq(1, 2, 3))
+        rdd.persist(StorageLevels.DISK_ONLY).count()
+        eventually(timeout(5.seconds), interval(50.milliseconds)) {
+          goToUi(ui, "/storage")
+          val tableRowText = findAll(cssSelector("#storage-by-rdd-table td")).map(_.text).toSeq
+          tableRowText should contain (StorageLevels.DISK_ONLY.description)
+        }
+        eventually(timeout(5.seconds), interval(50.milliseconds)) {
+          goToUi(ui, "/storage/rdd/?id=0")
+          val tableRowText =
+            findAll(cssSelector("#rdd-storage-by-block-table td")).map(_.text).toSeq
+          tableRowText should contain (StorageLevels.DISK_ONLY.description)
+        }
+
+        val storageJson = getJson(ui, "storage/rdd")
+        storageJson.children.length should be (1)
+        (storageJson.children.head \ "storageLevel").extract[String] should be (
+          StorageLevels.DISK_ONLY.description)
+        val rddJson = getJson(ui, "storage/rdd/0")
+        (rddJson  \ "storageLevel").extract[String] should be (StorageLevels.DISK_ONLY.description)
+
+        rdd.unpersist(blocking = true)
+        rdd.persist(StorageLevels.MEMORY_ONLY).count()
+        eventually(timeout(5.seconds), interval(50.milliseconds)) {
+          goToUi(ui, "/storage")
+          val tableRowText = findAll(cssSelector("#storage-by-rdd-table td")).map(_.text).toSeq
+          tableRowText should contain (StorageLevels.MEMORY_ONLY.description)
+        }
+        eventually(timeout(5.seconds), interval(50.milliseconds)) {
+          goToUi(ui, "/storage/rdd/?id=0")
+          val tableRowText =
+            findAll(cssSelector("#rdd-storage-by-block-table td")).map(_.text).toSeq
+          tableRowText should contain (StorageLevels.MEMORY_ONLY.description)
+        }
+
+        val updatedStorageJson = getJson(ui, "storage/rdd")
+        updatedStorageJson.children.length should be (1)
+        (updatedStorageJson.children.head \ "storageLevel").extract[String] should be (
+          StorageLevels.MEMORY_ONLY.description)
+        val updatedRddJson = getJson(ui, "storage/rdd/0")
+        (updatedRddJson  \ "storageLevel").extract[String] should be (
+          StorageLevels.MEMORY_ONLY.description)
+
+        val dataDistributions0 =
+          (updatedRddJson \ "dataDistribution").extract[Seq[RDDDataDistribution]]
+        dataDistributions0.length should be (1)
+        val dist0 = dataDistributions0.head
+
+        dist0.onHeapMemoryUsed should not be (None)
+        dist0.memoryUsed should be (dist0.onHeapMemoryUsed.get)
+        dist0.onHeapMemoryRemaining should not be (None)
+        dist0.offHeapMemoryRemaining should not be (None)
+        dist0.memoryRemaining should be (
+          dist0.onHeapMemoryRemaining.get + dist0.offHeapMemoryRemaining.get)
+        dist0.onHeapMemoryUsed should not be (Some(0L))
+        dist0.offHeapMemoryUsed should be (Some(0L))
+
+        rdd.unpersist(blocking = true)
+        rdd.persist(StorageLevels.OFF_HEAP).count()
+        val updatedStorageJson1 = getJson(ui, "storage/rdd")
+        updatedStorageJson1.children.length should be (1)
+        val updatedRddJson1 = getJson(ui, "storage/rdd/0")
+        val dataDistributions1 =
+          (updatedRddJson1 \ "dataDistribution").extract[Seq[RDDDataDistribution]]
+        dataDistributions1.length should be (1)
+        val dist1 = dataDistributions1.head
+
+        dist1.offHeapMemoryUsed should not be (None)
+        dist1.memoryUsed should be (dist1.offHeapMemoryUsed.get)
+        dist1.onHeapMemoryRemaining should not be (None)
+        dist1.offHeapMemoryRemaining should not be (None)
+        dist1.memoryRemaining should be (
+          dist1.onHeapMemoryRemaining.get + dist1.offHeapMemoryRemaining.get)
+        dist1.onHeapMemoryUsed should be (Some(0L))
+        dist1.offHeapMemoryUsed should not be (Some(0L))
       }
-      eventually(timeout(5.seconds), interval(50.milliseconds)) {
-        goToUi(ui, "/storage/rdd/?id=0")
-        val tableRowText = findAll(cssSelector("#rdd-storage-by-block-table td")).map(_.text).toSeq
-        tableRowText should contain (StorageLevels.DISK_ONLY.description)
-      }
-
-      val storageJson = getJson(ui, "storage/rdd")
-      storageJson.children.length should be (1)
-      (storageJson.children.head \ "storageLevel").extract[String] should be (
-        StorageLevels.DISK_ONLY.description)
-      val rddJson = getJson(ui, "storage/rdd/0")
-      (rddJson  \ "storageLevel").extract[String] should be (StorageLevels.DISK_ONLY.description)
-
-      rdd.unpersist(blocking = true)
-      rdd.persist(StorageLevels.MEMORY_ONLY).count()
-      eventually(timeout(5.seconds), interval(50.milliseconds)) {
-        goToUi(ui, "/storage")
-        val tableRowText = findAll(cssSelector("#storage-by-rdd-table td")).map(_.text).toSeq
-        tableRowText should contain (StorageLevels.MEMORY_ONLY.description)
-      }
-      eventually(timeout(5.seconds), interval(50.milliseconds)) {
-        goToUi(ui, "/storage/rdd/?id=0")
-        val tableRowText = findAll(cssSelector("#rdd-storage-by-block-table td")).map(_.text).toSeq
-        tableRowText should contain (StorageLevels.MEMORY_ONLY.description)
-      }
-
-      val updatedStorageJson = getJson(ui, "storage/rdd")
-      updatedStorageJson.children.length should be (1)
-      (updatedStorageJson.children.head \ "storageLevel").extract[String] should be (
-        StorageLevels.MEMORY_ONLY.description)
-      val updatedRddJson = getJson(ui, "storage/rdd/0")
-      (updatedRddJson  \ "storageLevel").extract[String] should be (
-        StorageLevels.MEMORY_ONLY.description)
-
-      val dataDistributions0 =
-        (updatedRddJson \ "dataDistribution").extract[Seq[RDDDataDistribution]]
-      dataDistributions0.length should be (1)
-      val dist0 = dataDistributions0.head
-
-      dist0.onHeapMemoryUsed should not be (None)
-      dist0.memoryUsed should be (dist0.onHeapMemoryUsed.get)
-      dist0.onHeapMemoryRemaining should not be (None)
-      dist0.offHeapMemoryRemaining should not be (None)
-      dist0.memoryRemaining should be (
-        dist0.onHeapMemoryRemaining.get + dist0.offHeapMemoryRemaining.get)
-      dist0.onHeapMemoryUsed should not be (Some(0L))
-      dist0.offHeapMemoryUsed should be (Some(0L))
-
-      rdd.unpersist(blocking = true)
-      rdd.persist(StorageLevels.OFF_HEAP).count()
-      val updatedStorageJson1 = getJson(ui, "storage/rdd")
-      updatedStorageJson1.children.length should be (1)
-      val updatedRddJson1 = getJson(ui, "storage/rdd/0")
-      val dataDistributions1 =
-        (updatedRddJson1 \ "dataDistribution").extract[Seq[RDDDataDistribution]]
-      dataDistributions1.length should be (1)
-      val dist1 = dataDistributions1.head
-
-      dist1.offHeapMemoryUsed should not be (None)
-      dist1.memoryUsed should be (dist1.offHeapMemoryUsed.get)
-      dist1.onHeapMemoryRemaining should not be (None)
-      dist1.offHeapMemoryRemaining should not be (None)
-      dist1.memoryRemaining should be (
-        dist1.onHeapMemoryRemaining.get + dist1.offHeapMemoryRemaining.get)
-      dist1.onHeapMemoryUsed should be (Some(0L))
-      dist1.offHeapMemoryUsed should not be (Some(0L))
     }
   }
 
@@ -935,7 +940,7 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
           "/stages/stage/?id=0&attempt=0&expandDagViz=true"))(_.mkString)
         assert(stage0.contains("""digraph G {
                                  |  id=&quot;graph_0&quot;;
-                                 |  subgraph graph_stage_0 {
+                                 |  subgraph &quot;graph_stage_0&quot; {
                                  |    id=&quot;graph_stage_0&quot;;
                                  |    isCluster=&quot;true&quot;;
                                  |    label=&quot;Stage 0&quot;;""".stripMargin))
@@ -956,7 +961,7 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
           "/stages/stage/?id=1&attempt=0&expandDagViz=true"))(_.mkString)
         assert(stage1.contains("""digraph G {
                                  |  id=&quot;graph_1&quot;;
-                                 |  subgraph graph_stage_1 {
+                                 |  subgraph &quot;graph_stage_1&quot; {
                                  |    id=&quot;graph_stage_1&quot;;
                                  |    isCluster=&quot;true&quot;;
                                  |    label=&quot;Stage 1&quot;;""".stripMargin))
@@ -975,7 +980,7 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
           "/stages/stage/?id=2&attempt=0&expandDagViz=true"))(_.mkString)
         assert(stage2.contains("""digraph G {
                                  |  id=&quot;graph_2&quot;;
-                                 |  subgraph graph_stage_2 {
+                                 |  subgraph &quot;graph_stage_2&quot; {
                                  |    id=&quot;graph_stage_2&quot;;
                                  |    isCluster=&quot;true&quot;;
                                  |    label=&quot;Stage 2&quot;;""".stripMargin))

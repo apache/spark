@@ -139,7 +139,7 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
       CreateTableHelper.lowerCreateTable(c)
 
     case c @ CreateTableAsSelect(
-        ResolvedV1CommandIdentifier(ident), _, _, tableSpec: TableSpec, _, _, _, _, _) =>
+        ResolvedV1CommandIdentifier(ident), _, _, tableSpec: TableSpec, _, _, _, _, _, _) =>
       CreateTableHelper.lowerCreateTableAsSelect(c, ident, tableSpec)
 
     case RefreshTable(ResolvedV1TableOrViewIdentifier(ident)) =>
@@ -150,7 +150,7 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
     case c: ReplaceTable =>
       CreateTableHelper.lowerReplaceTable(c)
 
-    case c @ ReplaceTableAsSelect(ResolvedV1CommandIdentifier(ident), _, _, _, _, _, _, _, _) =>
+    case c @ ReplaceTableAsSelect(ResolvedV1CommandIdentifier(ident), _, _, _, _, _, _, _, _, _) =>
       CreateTableHelper.lowerReplaceTableAsSelect(c, ident, conf.defaultDataSourceName)
 
     // For CREATE TABLE LIKE, use the v1 command if both the target and source are in the session

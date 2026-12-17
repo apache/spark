@@ -49,6 +49,9 @@ object MimaExcludes {
 
   // Exclude rules for 4.4.x from 4.3.0 (add 4.4-specific filters below as needed).
   lazy val v44excludes: Seq[Problem => Boolean] = v43excludes ++ Seq(
+    // [SPARK-57500][SQL] The private MySQLDialect no longer overrides this method.
+    ProblemFilters.exclude[InaccessibleMethodProblem](
+      "org.apache.spark.sql.connector.util.V2ExpressionSQLBuilder.escapeStringLiteralForLikePattern"),
     // [SPARK-60217][SQL] Remove the unused createZstdInputStream overload that built a default
     // Hadoop conf; callers pass the read's conf to the remaining overload.
     ProblemFilters.exclude[DirectMissingMethodProblem](
@@ -71,7 +74,15 @@ object MimaExcludes {
     ProblemFilters.exclude[ReversedMissingMethodProblem](
       "org.apache.spark.sql.TableValuedFunction.variant_explode"),
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.TableValuedFunction.variant_explode_outer")
+      "org.apache.spark.sql.TableValuedFunction.variant_explode_outer"),
+    // [SPARK-61387][SS] The real-time mode streaming shuffle reader takes its reduce partition.
+    // StreamingShuffleReader is internal: org.apache.spark.shuffle is left out of the API docs.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.this"),
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$3"),
+    ProblemFilters.exclude[IncompatibleResultTypeProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$4")
   )
 
   // Exclude rules for 4.3.x from 4.2.0 (add 4.3-specific filters below as needed).
@@ -207,6 +218,7 @@ object MimaExcludes {
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.errors.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.classic.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.connect.*"),
+    ProblemFilters.exclude[Problem]("org.apache.spark.sql.metricview.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.scripting.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.types.variant.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.ui.flamegraph.*"),
