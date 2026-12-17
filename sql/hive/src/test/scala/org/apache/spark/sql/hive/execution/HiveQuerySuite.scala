@@ -1669,11 +1669,13 @@ class HiveQuerySuite extends HiveComparisonTest with QueryTest with BeforeAndAft
 
   test("SPARK-33084: Add jar support Ivy URI in SQL") {
     val testData = TestHive.getHiveFile("data/files/sample.json").toURI
+    // Maven Central can refuse CI requests, so also resolve from the mirror.
+    val repos = SQLConf.get.getConf(SQLConf.ADDITIONAL_REMOTE_REPOSITORIES)
     withTable("t") {
       // Use transitive=false as it should be good enough to test the Ivy support
       // in Hive ADD JAR
       sql(s"ADD JAR ivy://org.apache.hive.hcatalog:hive-hcatalog-core:$hiveVersion" +
-        "?transitive=false")
+        s"?transitive=false&repos=$repos")
       sql(
         """CREATE TABLE t(a string, b string)
           |ROW FORMAT SERDE 'org.apache.hive.hcatalog.data.JsonSerDe'""".stripMargin)
