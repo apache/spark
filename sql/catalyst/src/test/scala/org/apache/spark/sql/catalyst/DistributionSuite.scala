@@ -17,16 +17,20 @@
 
 package org.apache.spark.sql.catalyst
 
+import org.scalatest.time.{Seconds, Span}
+
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, CollationAwareMurmur3Hash, Expression, Literal, Pmod, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Ascii, AttributeReference, Cast, Ceil, CollationAwareMurmur3Hash, ElementAt, Expression, Floor, GetArrayItem, GetArrayStructFields, GetStructField, Length, Literal, Multiply, Pmod, Rand, SortOrder, StringSplit, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
+import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 class DistributionSuite extends SparkFunSuite with SQLHelper {
 
@@ -471,6 +475,249 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
 
     // Neither the expression nor its reference is a cluster key here, so this is refused.
     checkSatisfied(partitioning, ClusteredDistribution(Seq(other)), false)
+  }
+
+  test("SPARK-62150: a function of a cluster key covers it only where equal values are " +
+      "stored alike") {
+    def transformOf(e: Expression): TransformExpression =
+      TransformExpression(TestYearsFunction, Seq(e))
+    def transformedBy(e: Expression): KeyedPartitioning =
+      KeyedPartitioning(Seq(transformOf(e)), Seq(InternalRow(1), InternalRow(2)))
+    val lcase = StringType("UTF8_LCASE")
+    Seq(
+      StringType -> true,
+      IntegerType -> true,
+      lcase -> false,
+      StringType("UTF8_BINARY_RTRIM") -> false,
+      DoubleType -> false,
+      FloatType -> false,
+      ArrayType(DoubleType) -> false,
+      StructType(Seq(StructField("f", lcase))) -> false
+    ).foreach { case (dataType, covers) =>
+      val c = AttributeReference("c", dataType)()
+      // Rows sharing `c` have equal values of it, and a function of `c` maps them to one key only
+      // if its type stores equal values alike: 'A' and 'a' under UTF8_LCASE, or 0.0 and -0.0, are
+      // equal but stored differently.
+      checkSatisfied(transformedBy(c), ClusteredDistribution(Seq(c)), covers)
+      // A clustering that names the transform itself is satisfied whatever it reads.
+      checkSatisfied(transformedBy(c), ClusteredDistribution(Seq(transformOf(c))), true)
+    }
+
+    // A column as a key of its own covers itself, since partition keys are compared under their
+    // type's equality.
+    val s = AttributeReference("s", lcase)()
+    val d = AttributeReference("d", DoubleType)()
+    checkSatisfied(KeyedPartitioning(Seq(s),
+      Seq(InternalRow(UTF8String.fromString("a")), InternalRow(UTF8String.fromString("b")))),
+      ClusteredDistribution(Seq(s)), true)
+    checkSatisfied(KeyedPartitioning(Seq(d), Seq(InternalRow(0.5), InternalRow(1.5))),
+      ClusteredDistribution(Seq(d)), true)
+
+    // A function of a binary string built over a collated column, as a broadcast join builds over
+    // a build side's key `s COLLATE UTF8_BINARY`, is a function of the collated column.
+    checkSatisfied(transformedBy(Cast(s, StringType)), ClusteredDistribution(Seq(s)), false)
+    // But that expression as a cluster key of its own is covered as it stands, as the layout a
+    // one-side shuffle lays out over a join key `s COLLATE UTF8_BINARY` is: its reference `s` is
+    // not a cluster key there, so only the expression itself counts.
+    val binaryOfS = Cast(s, StringType)
+    assert(KeyedPartitioning(Seq(binaryOfS),
+      Seq(InternalRow(UTF8String.fromString("a")), InternalRow(UTF8String.fromString("b"))))
+      .positionsCoveringClusterKeys(ClusteredDistribution(Seq(binaryOfS))) == Set(0))
+
+    // In a layout of several positions, only a covering one is kept to project onto.
+    val id = AttributeReference("id", IntegerType)()
+    val mixed =
+      KeyedPartitioning(Seq(id, transformOf(s)), Seq(InternalRow(1, 1), InternalRow(1, 2)))
+    val onBoth = ClusteredDistribution(Seq(id, s))
+    assert(mixed.positionsCoveringClusterKeys(onBoth) == Set(0))
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false") {
+      checkSatisfied(mixed, onBoth, false)
+      assert(!mixed.keysMaySatisfy(onBoth))
+    }
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      // Grouped on `id` alone, which needs the conf, the two partitions of `id` 1 merge.
+      checkSatisfied(mixed, onBoth, false)
+      assert(mixed.keysMaySatisfy(onBoth))
+    }
+
+    // A field of a struct as a key of its own covers the struct, whatever the field's type or the
+    // other fields' types: equal structs have equal fields, and partition keys are compared under
+    // their type's equality. A transform of a field covers the struct only if that field stores
+    // equal values alike, whatever the other fields hold; one of the whole struct does not.
+    val struct = AttributeReference("st", StructType(Seq(StructField("a", IntegerType),
+      StructField("d", DoubleType), StructField("s", lcase))))()
+    val onStruct = ClusteredDistribution(Seq(struct))
+    Seq(
+      GetStructField(struct, 0) -> Seq(InternalRow(1), InternalRow(2)),
+      GetStructField(struct, 1) -> Seq(InternalRow(0.5), InternalRow(1.5)),
+      GetStructField(struct, 2) ->
+        Seq(InternalRow(UTF8String.fromString("a")), InternalRow(UTF8String.fromString("b")))
+    ).foreach { case (field, keys) =>
+      checkSatisfied(KeyedPartitioning(Seq(field), keys), onStruct, true)
+    }
+    checkSatisfied(transformedBy(GetStructField(struct, 0)), onStruct, true)
+    checkSatisfied(transformedBy(GetStructField(struct, 1)), onStruct, false)
+    checkSatisfied(transformedBy(GetStructField(struct, 2)), onStruct, false)
+    checkSatisfied(transformedBy(struct), onStruct, false)
+
+    // The same through an array: an element at a constant index, and the field of each element.
+    val array = AttributeReference("arr", ArrayType(StructType(Seq(StructField("a", IntegerType),
+      StructField("s", lcase)))))()
+    val onArray = ClusteredDistribution(Seq(array))
+    val firstA = GetStructField(GetArrayItem(array, Literal(0)), 0)
+    checkSatisfied(KeyedPartitioning(Seq(firstA), Seq(InternalRow(1), InternalRow(2))), onArray,
+      true)
+    checkSatisfied(transformedBy(firstA), onArray, true)
+    checkSatisfied(transformedBy(GetStructField(GetArrayItem(array, Literal(0)), 1)), onArray,
+      false)
+    checkSatisfied(transformedBy(GetArrayStructFields(array, StructField("s", lcase), 1, 2, true)),
+      onArray, false)
+    val eachA = GetArrayStructFields(array, StructField("a", IntegerType), 0, 2, true)
+    checkSatisfied(KeyedPartitioning(Seq(eachA), Seq(InternalRow(ArrayData.toArrayData(Array(1))),
+      InternalRow(ArrayData.toArrayData(Array(2))))), onArray, true)
+    checkSatisfied(transformedBy(eachA), onArray, true)
+    val firstByElementAt = GetStructField(ElementAt(array, Literal(1)), 0)
+    checkSatisfied(transformedBy(firstByElementAt), onArray, true)
+    checkSatisfied(KeyedPartitioning(Seq(GetStructField(ElementAt(array, Literal(1)), 1)),
+      Seq(InternalRow(UTF8String.fromString("a")), InternalRow(UTF8String.fromString("b")))),
+      onArray, true)
+    // An element at an index taken from another column is a function of both: it covers a
+    // clustering on both, not one on the array alone.
+    val i = AttributeReference("i", IntegerType)()
+    val byColumn = transformedBy(GetStructField(GetArrayItem(array, i), 0))
+    checkSatisfied(byColumn, ClusteredDistribution(Seq(array, i)), true)
+    checkSatisfied(byColumn, onArray, false)
+    // Not an index computed from a collated or floating point column, as a key of its own or
+    // under a transform. Such an index can pick different elements for equal values, as
+    // `ascii(c)` does for 'A' and 'a', and `length(CAST(f AS STRING))` for 0.0 and -0.0. Spark
+    // cannot tell a function of a collated string that does not, e.g. `CAST(c AS INT)`, from one
+    // that does, so it refuses that one too, conservatively.
+    val lc = AttributeReference("c", lcase)()
+    val dbl = AttributeReference("f", DoubleType)()
+    Seq(lc -> Ascii(lc), dbl -> Length(Cast(dbl, StringType)),
+        lc -> Cast(lc, IntegerType)).foreach { case (col, index) =>
+      withClue(s"index ${index.sql}: ") {
+        val onBoth = ClusteredDistribution(Seq(array, col))
+        checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, index), 0)),
+          Seq(InternalRow(1), InternalRow(2))), onBoth, false)
+        checkSatisfied(transformedBy(GetStructField(ElementAt(array, index), 0)), onBoth, false)
+        // Nor one that reads such a column along with a stable one.
+        val mixedIndex = Add(i, index)
+        checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, mixedIndex), 0)),
+          Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, i, col)), false)
+      }
+    }
+    // A cast of a floating point column to an integral type maps 0.0 and -0.0 to one index, so an
+    // element at it is a part of the array as well.
+    checkSatisfied(KeyedPartitioning(Seq(GetStructField(GetArrayItem(array, Cast(dbl, IntegerType)),
+      0)), Seq(InternalRow(1), InternalRow(2))), ClusteredDistribution(Seq(array, dbl)), true)
+    // Nor an element of an array that is not a part of a column, e.g. one split out of a string
+    // of a DOUBLE, whose strings tell 0.0 from -0.0.
+    checkSatisfied(KeyedPartitioning(
+      Seq(GetArrayItem(StringSplit(Cast(dbl, StringType), Literal("x"), Literal(-1)), Literal(0))),
+      Seq(InternalRow(UTF8String.fromString("0.0")), InternalRow(UTF8String.fromString("-0.0")))),
+      ClusteredDistribution(Seq(dbl)), false)
+    // Nor an element of a map, which `element_at` also reads, nor one with a default value.
+    val map = AttributeReference("m", MapType(IntegerType, DoubleType))()
+    checkSatisfied(KeyedPartitioning(Seq(ElementAt(map, Literal(1))),
+      Seq(InternalRow(0.5), InternalRow(1.5))), ClusteredDistribution(Seq(map)), false)
+    checkSatisfied(transformedBy(GetStructField(ElementAt(array, Literal(1),
+      Some(Literal.create(null, array.dataType.asInstanceOf[ArrayType].elementType))), 0)),
+      onArray, false)
+
+    // Nor an element at an index that is not deterministic.
+    checkSatisfied(transformedBy(GetStructField(GetArrayItem(array,
+      Cast(Rand(Literal(1L)), IntegerType)), 0)), onArray, false)
+
+    // An index nested in indexes is read once per level, so a deep chain of unstable indexes is
+    // decided in linear time. A walk that reads an index's paths again at each level doubles its
+    // work per level, and would take minutes here.
+    val ints = AttributeReference("ints", ArrayType(IntegerType))()
+    val collated = AttributeReference("cs", lcase)()
+    val deep = (1 to 30).foldLeft(Cast(collated, IntegerType): Expression) { (index, _) =>
+      GetArrayItem(ints, Cast(index, IntegerType))
+    }
+    // The same through casts of floating point elements to an integral index, each read once.
+    val doubles = AttributeReference("dbls", ArrayType(DoubleType))()
+    val deepCasts = (1 to 30).foldLeft(Cast(collated, DoubleType): Expression) { (element, _) =>
+      GetArrayItem(doubles, Cast(element, IntegerType))
+    }
+    failAfter(Span(10, Seconds)) {
+      checkSatisfied(transformedBy(deep), ClusteredDistribution(Seq(ints, collated)), false)
+      checkSatisfied(transformedBy(deepCasts), ClusteredDistribution(Seq(doubles, collated)),
+        false)
+    }
+
+    // Only what an expression reads of a reference decides whether that reference is covered: a
+    // function of `id` and of a DOUBLE `d` covers `id`, though not `d`.
+    val ofBoth = TransformExpression(TestYearsFunction, Seq(Add(id, Cast(d, IntegerType))))
+    assert(KeyedPartitioning(Seq(ofBoth), Seq(InternalRow(1), InternalRow(2)))
+      .positionsCoveringClusterKeys(ClusteredDistribution(Seq(id))) == Set(0))
+
+    // Some of Spark's own functions of a floating point value map equal values to one value of a
+    // stable type: a cast to an integral or decimal type, and `floor` or `ceil` returning BIGINT,
+    // of the column, a part of one, or a FLOAT widened to DOUBLE. A transform of one covers the
+    // column. A cast to STRING does not, since 0.0 and -0.0 give different strings, and neither
+    // does such a function of anything else, e.g. `CAST(d * 2 AS BIGINT)`.
+    val fl = AttributeReference("fl", FloatType)()
+    val pt = AttributeReference("pt", StructType(Seq(StructField("d", DoubleType),
+      StructField("s", lcase))))()
+    val ptD = GetStructField(pt, 0)
+    Seq(
+      (d, Cast(d, LongType), true),
+      (d, Cast(d, IntegerType), true),
+      (d, Cast(d, DecimalType(10, 0)), true),
+      (d, Floor(d), true),
+      (d, Ceil(d), true),
+      (fl, Cast(fl, LongType), true),
+      (fl, Floor(Cast(fl, DoubleType)), true),
+      (pt, Cast(ptD, LongType), true),
+      (d, Cast(d, StringType), false),
+      (d, Cast(Multiply(d, Literal(2.0)), LongType), false),
+      (fl, Cast(fl, DoubleType), false),
+      (s, Cast(s, IntegerType), false)
+    ).foreach { case (col, argument, covers) =>
+      withClue(s"${argument.sql}: ") {
+        checkSatisfied(transformedBy(argument), ClusteredDistribution(Seq(col)), covers)
+      }
+    }
+
+    // Two sides pair through the reference form only where both cover their cluster key: a
+    // transform of a binary string does, the same transform of a collated one does not, so the
+    // two do not pair, in either order.
+    val bin = AttributeReference("bin", StringType)()
+    val keys = Seq(InternalRow(1), InternalRow(2))
+    val ofBinary = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(bin)), keys),
+      ClusteredDistribution(Seq(bin)))
+    val ofCollated = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(s)), keys),
+      ClusteredDistribution(Seq(s)))
+    assert(!ofBinary.areKeysCompatible(ofCollated, allowReduce = true))
+    assert(!ofCollated.areKeysCompatible(ofBinary, allowReduce = true))
+    assert(ofBinary.areKeysCompatible(ofBinary.copy(), allowReduce = true))
+
+    // `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled` restores the rule
+    // from before: a reference that is a cluster key covers it, whatever its type.
+    withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> "true") {
+      Seq(s -> transformOf(s), d -> transformOf(d), d -> transformOf(Cast(d, StringType)))
+        .foreach { case (col, transform) =>
+          checkSatisfied(KeyedPartitioning(Seq(transform), Seq(InternalRow(1), InternalRow(2))),
+            ClusteredDistribution(Seq(col)), true)
+        }
+      assert(mixed.positionsCoveringClusterKeys(onBoth) == Set(0, 1))
+    }
+
+    // A position over several columns covers a key through one of them, but is not one to project
+    // onto, since no single cluster key stands for it: `(a, bucket(b + c))` clustered on `(a, b)`
+    // projects onto `a` alone.
+    val (a, b, c) = (AttributeReference("a", IntegerType)(), AttributeReference("b", IntegerType)(),
+      AttributeReference("c", IntegerType)())
+    val overTwo = KeyedPartitioning(Seq(a, transformOf(Add(b, c))),
+      Seq(InternalRow(1, 1), InternalRow(2, 2)))
+    withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val spec = overTwo.createShuffleSpec(ClusteredDistribution(Seq(a, b)))
+      assert(spec.joinKeyPositions == Some(Seq(0)))
+      assert(spec.partitioning.expressions == Seq(a))
+    }
   }
 
   test("SPARK-56877: fromPartitionings reuses already-consistent nested collections") {

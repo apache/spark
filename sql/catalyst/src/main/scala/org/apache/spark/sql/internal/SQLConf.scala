@@ -3249,6 +3249,25 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS =
+    buildConf("spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled")
+      .internal()
+      .doc("When true, a V2 partition transform of a column whose equal values can be stored " +
+        "differently, such as a string of a non-binary collation or a FLOAT or DOUBLE value, " +
+        "is taken to keep the rows that share a value of the column together, as before Spark " +
+        "4.4, so an operator that clusters rows by the column can skip its shuffle. That holds " +
+        "only for a transform that maps equal values to one partition key, e.g. a connector's " +
+        "bucket of a collation key. For a transform that does not, such as a bucket of the raw " +
+        "bytes, the operator splits equal values and returns wrong results. The previous rule is " +
+        "restored as a whole, so this also applies to the partitioning a broadcast hash join or " +
+        "a one-side shuffle reports over such a column, e.g. for a join on " +
+        "`f.b = c.s COLLATE UTF8_BINARY`, which can then return wrong results whatever the " +
+        "connector does.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS =
     buildConf("spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled")
       .doc("Whether to allow storage-partition join in the case where the partition transforms " +
@@ -11701,6 +11720,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def v2BucketingAllowKeysSubsetOfPartitionKeys: Boolean =
     getConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS)
+
+  def legacyV2BucketingTransformClustersUnstableColumns: Boolean =
+    getConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS)
 
   def v2BucketingAllowCompatibleTransforms: Boolean =
     getConf(SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS)
