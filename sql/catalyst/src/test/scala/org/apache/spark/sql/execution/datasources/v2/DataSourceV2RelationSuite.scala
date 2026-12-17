@@ -32,11 +32,13 @@ import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadP
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
 import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
 import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, DataType, IntegerType, Metadata, MetadataBuilder, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, IntegerType, Metadata, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
@@ -906,13 +908,300 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     // stays distinct.
     assert(!scanRelation.containsPattern(TreePattern.DATA_SOURCE_V2_RELATION))
   }
+
+  test("DataSourceV2Relation exposes only trusted primary keys as distinct keys") {
+    Seq(
+      (ValidationStatus.VALID, false, true),
+      (ValidationStatus.VALID, true, true),
+      (ValidationStatus.UNVALIDATED, true, true),
+      (ValidationStatus.UNVALIDATED, false, false),
+      (ValidationStatus.INVALID, false, false),
+      (ValidationStatus.INVALID, true, false)
+    ).foreach { case (validationStatus, rely, expected) =>
+      val primaryKey = Constraint.primaryKey(
+        "pk",
+        Array(FieldReference.column("id")))
+        .enforced(false)
+        .validationStatus(validationStatus)
+        .rely(rely)
+        .build()
+      val table = new FakeTableWithSchema(tableConstraints = Array(primaryKey))
+      val relation =
+        DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+      val expectedKeys = if (expected) {
+        Set(ExpressionSet(Seq(relation.output.head)))
+      } else {
+        Set.empty[ExpressionSet]
+      }
+
+      assert(relation.distinctKeys === expectedKeys,
+        s"validationStatus=$validationStatus, rely=$rely")
+    }
+  }
+
+  test("primary keys describe read-normalized values and survive metadata cleanup") {
+    for {
+      dataType <- Seq(CharType(5), VarcharType(5), ArrayType(CharType(5)),
+        StructType(Seq(StructField("c", CharType(5)), StructField("v", VarcharType(5)))))
+      mode <- Seq(CharVarcharReadMode.Padding, CharVarcharReadMode.Check)
+      preserve <- Seq(false, true)
+    } {
+      withSQLConf(
+          SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key ->
+            (mode == CharVarcharReadMode.Check).toString,
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        val primaryKey = Constraint.primaryKey("pk", Array(FieldReference.column("id")))
+          .validationStatus(ValidationStatus.VALID)
+          .build()
+        val table = new FakeTableWithSchema(
+          StructType(Seq(StructField("id", dataType))), Array(primaryKey))
+        val relation = DataSourceV2Relation.create(table, None, None)
+        val attribute = relation.output.head
+        val key = CharVarcharUtils.addPaddingForScan(attribute)
+        val expected = Set(ExpressionSet(Seq(key)))
+        assert(relation.distinctKeys == expected)
+        val cleaned = relation.copy(
+          output = relation.output.map(CharVarcharUtils.cleanAttrMetadata))
+        val scan = new Scan {
+          override def readSchema(): StructType = cleaned.schema
+        }
+        val scanRelation = DataSourceV2ScanRelation(
+          cleaned, scan, cleaned.output, propagatesTableDistinctKeys = true)
+        val project = Alias(key, "id")()
+        val outputKey = Set(ExpressionSet(Seq(project.toAttribute)))
+        assert(Project(Seq(project), scanRelation).distinctKeys == outputKey)
+        assert(scanRelation.distinctKeys == expected)
+        if (!key.semanticEquals(attribute)) {
+          assert(Project(Seq(attribute), scanRelation).distinctKeys.isEmpty)
+        }
+        assert(scanRelation.copy(output = Nil).distinctKeys.isEmpty)
+        assert(scanRelation.copy(propagatesTableDistinctKeys = false).distinctKeys.isEmpty)
+        val normalized = relation.copy(charVarcharReadMode = Some(mode))
+        val normalizedKey = Set(ExpressionSet(Seq(attribute)))
+        assert(normalized.distinctKeys == normalizedKey)
+        val normalizedScan = DataSourceV2ScanRelation(
+          normalized, scan, normalized.output, propagatesTableDistinctKeys = true)
+        assert(normalizedScan.distinctKeys == normalizedKey)
+        val instance = cleaned.newInstance()
+        assert(instance.distinctKeys.head.flatMap(_.references).toSeq == instance.output)
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+          assert(cleaned.copy().distinctKeys == expected)
+        }
+      }
+    }
+  }
+
+  test("DataSourceV2ScanRelation propagates complete table primary keys when safe") {
+    val primaryKey = Constraint.primaryKey(
+      "pk",
+      Array(FieldReference.column("id"), FieldReference.column("data")))
+      .enforced(false)
+      .validationStatus(ValidationStatus.VALID)
+      .build()
+    val schema = StructType(Seq(
+      StructField("id", IntegerType),
+      StructField("data", StringType)))
+    val table = new FakeTableWithSchema(schema, Array(primaryKey))
+    val relation =
+      DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+    val scan = new Scan {
+      override def readSchema(): StructType = schema
+    }
+    val expectedKey = Set(ExpressionSet(relation.output))
+
+    val safeScan = DataSourceV2ScanRelation(
+      relation,
+      scan,
+      relation.output,
+      propagatesTableDistinctKeys = true)
+    assert(safeScan.distinctKeys === expectedKey)
+
+    val unsafeScan = DataSourceV2ScanRelation(relation, scan, relation.output)
+    assert(unsafeScan.distinctKeys.isEmpty)
+
+    val prunedScan = DataSourceV2ScanRelation(
+      relation,
+      scan,
+      relation.output.take(1),
+      propagatesTableDistinctKeys = true)
+    assert(prunedScan.distinctKeys.isEmpty)
+  }
+
+  test("primary key distinct keys respect case sensitivity before and after pruning") {
+    for {
+      caseSensitive <- Seq(true, false)
+      keyName <- Seq("id", "ID")
+    } {
+      withSQLConf(
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString,
+          SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+        val primaryKey = Constraint.primaryKey("pk", Array(FieldReference.column(keyName)))
+          .enforced(false)
+          .validationStatus(ValidationStatus.VALID)
+          .build()
+        val schema = StructType(Seq(
+          StructField("id", IntegerType),
+          StructField("ID", IntegerType)))
+        val table = new FakeTableWithSchema(schema, Array(primaryKey))
+        val relation =
+          DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+        val key = relation.output.find(_.name == keyName).get
+        val expectedKeys = if (caseSensitive) {
+          Set(ExpressionSet(Seq(key)))
+        } else {
+          Set.empty[ExpressionSet]
+        }
+        assert(relation.distinctKeys === expectedKeys)
+
+        Seq(relation.output, relation.output.reverse,
+          relation.output.drop(1), relation.output.take(1),
+          relation.output.map(_.newInstance())).foreach { output =>
+          val scan = new Scan {
+            override def readSchema(): StructType = output.toStructType
+          }
+          val scanRelation = DataSourceV2ScanRelation(
+            relation, scan, output, propagatesTableDistinctKeys = true)
+          val expectedScanKeys = expectedKeys.filter(_.subsetOf(ExpressionSet(output)))
+          assert(scanRelation.distinctKeys === expectedScanKeys,
+            s"caseSensitive=$caseSensitive, key=$keyName, output=$output")
+        }
+      }
+    }
+  }
+
+  test("primary key distinct keys resolve differently cased references") {
+    Seq(true, false).foreach { caseSensitive =>
+      withSQLConf(
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString,
+          SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
+        val primaryKey = Constraint.primaryKey("pk", Array(FieldReference.column("ID")))
+          .enforced(false)
+          .validationStatus(ValidationStatus.VALID)
+          .build()
+        val table = new FakeTableWithSchema(tableConstraints = Array(primaryKey))
+        val relation =
+          DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+        val expectedKeys = if (caseSensitive) {
+          Set.empty[ExpressionSet]
+        } else {
+          Set(ExpressionSet(relation.output))
+        }
+        val scan = new Scan {
+          override def readSchema(): StructType = relation.schema
+        }
+        val scanRelation = DataSourceV2ScanRelation(
+          relation, scan, relation.output, propagatesTableDistinctKeys = true)
+
+        assert(relation.distinctKeys === expectedKeys)
+        assert(scanRelation.distinctKeys === expectedKeys)
+      }
+    }
+  }
+
+  test("DataSourceV2ScanRelation does not propagate narrowed primary key columns") {
+    val primaryKey = Constraint.primaryKey(
+      "pk",
+      Array(FieldReference.column("key")))
+      .enforced(false)
+      .validationStatus(ValidationStatus.VALID)
+      .build()
+    val fullKeyType = StructType(Seq(
+      StructField("a", IntegerType),
+      StructField("b", IntegerType)))
+    val schema = StructType(Seq(StructField("key", fullKeyType)))
+    val table = new FakeTableWithSchema(schema, Array(primaryKey))
+    val relation =
+      DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+    val narrowedKeyType = StructType(Seq(StructField("a", IntegerType)))
+    val narrowedOutput = Seq(relation.output.head.withDataType(narrowedKeyType))
+    val scan = new Scan {
+      override def readSchema(): StructType = narrowedOutput.toStructType
+    }
+    val scanRelation = DataSourceV2ScanRelation(
+      relation,
+      scan,
+      narrowedOutput,
+      propagatesTableDistinctKeys = true)
+
+    assert(relation.distinctKeys.nonEmpty)
+    assert(scanRelation.distinctKeys.isEmpty)
+  }
+
+  test("primary key distinct keys respect the propagation config") {
+    val primaryKey = Constraint.primaryKey(
+      "pk",
+      Array(FieldReference.column("id")))
+      .enforced(false)
+      .validationStatus(ValidationStatus.VALID)
+      .build()
+    val table = new FakeTableWithSchema(tableConstraints = Array(primaryKey))
+
+    withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "false") {
+      val relation =
+        DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+      assert(relation.distinctKeys.isEmpty)
+      val scan = new Scan {
+        override def readSchema(): StructType = relation.schema
+      }
+      val scanRelation = DataSourceV2ScanRelation(
+        relation, scan, relation.output, propagatesTableDistinctKeys = true)
+      assert(scanRelation.distinctKeys.isEmpty)
+    }
+  }
+
+  test("DataSourceV2Relation ignores malformed primary key references") {
+    val nullFieldNames = new NamedReference {
+      override def fieldNames(): Array[String] = null
+    }
+    Seq(
+      Array.empty[NamedReference],
+      Array(null.asInstanceOf[NamedReference]),
+      Array(nullFieldNames),
+      Array(FieldReference.column("id"), FieldReference.column("missing")),
+      Array(FieldReference.column("id"), FieldReference.column("id"))
+    ).foreach { columns =>
+      val primaryKey = Constraint.primaryKey("pk", columns)
+        .enforced(false)
+        .validationStatus(ValidationStatus.VALID)
+        .build()
+      val table = new FakeTableWithSchema(tableConstraints = Array(primaryKey))
+      val relation =
+        DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+
+      assert(relation.distinctKeys.isEmpty)
+    }
+  }
+
+  test("DataSourceV2Relation ignores nested primary key references") {
+    val primaryKey = Constraint.primaryKey(
+      "pk",
+      Array(FieldReference(Seq("key", "a"))))
+      .enforced(false)
+      .validationStatus(ValidationStatus.VALID)
+      .build()
+    val schema = StructType(Seq(StructField(
+      "key",
+      StructType(Seq(StructField("a", IntegerType))))))
+    val table = new FakeTableWithSchema(schema, Array(primaryKey))
+    val relation =
+      DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+
+    assert(relation.distinctKeys.isEmpty)
+  }
 }
 
 private class FakeTableWithSchema(
-    tableSchema: StructType = StructType(Seq(StructField("id", IntegerType))))
+    tableSchema: StructType = StructType(Seq(StructField("id", IntegerType))),
+    tableConstraints: Array[Constraint] = Array.empty)
     extends Table {
 
   override def name(): String = "fake"
   override def schema(): StructType = tableSchema
+  override def constraints(): Array[Constraint] = tableConstraints
   override def capabilities(): java.util.Set[TableCapability] = java.util.Set.of()
 }

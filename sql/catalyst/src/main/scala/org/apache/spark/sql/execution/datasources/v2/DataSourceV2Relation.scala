@@ -32,6 +32,8 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils.{fromAttributes, toAttr
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
+import org.apache.spark.sql.connector.catalog.constraints.{Constraint, PrimaryKey}
+import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
 import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics, SupportsRuntimeV2Filtering, SupportsStorageFilters}
 import org.apache.spark.sql.connector.read.colstats.{ColumnStatistics, Histogram => V2Histogram, HistogramBin => V2HistogramBin}
@@ -132,6 +134,11 @@ case class DataSourceV2Relation(
   with ExposesMetadataColumns {
 
   import DataSourceV2Implicits._
+
+  override protected[sql] lazy val knownDistinctKeys: Set[ExpressionSet] =
+    DataSourceV2Relation.trustedPrimaryKeys(table, output,
+      if (charVarcharReadMode.isDefined) None else readPolicy.mode,
+      readPolicy.trustNestedNotNull)
 
   def this(
       table: Table,
@@ -396,8 +403,24 @@ case class DataSourceV2ScanRelation(
     pushedFilters: Seq[Expression] = Seq.empty,
     inferredFilters: Seq[Expression] = Seq.empty,
     mergeableScan: Boolean = false,
+    propagatesTableDistinctKeys: Boolean = false,
     onlyRowWisePushdowns: Boolean = false,
     repeatableRead: Boolean = false) extends LeafNode with NamedRelation {
+
+  override protected[sql] lazy val knownDistinctKeys: Set[ExpressionSet] = {
+    if (propagatesTableDistinctKeys) {
+      val outputDataTypes = AttributeMap(output.map(a => a -> a.dataType))
+      relation.knownDistinctKeys.filter { key =>
+        key.forall { expression =>
+          expression.references.forall { attribute =>
+            outputDataTypes.get(attribute).contains(attribute.dataType)
+          }
+        }
+      }
+    } else {
+      Set.empty
+    }
+  }
 
   // TODO: Override validConstraints to return ExpressionSet(pushedFilters) so that pushed
   // filters participate in constraint propagation (InferFiltersFromConstraints, PruneFilters).
@@ -827,6 +850,54 @@ object DataSourceV2Relation {
 
   private val EMPTY_V2_COLUMN_STATS =
     Collections.emptyMap[NamedReference, ColumnStatistics]()
+
+  private[v2] def trustedPrimaryKeys(
+      table: Table,
+      output: Seq[Attribute],
+      readMode: Option[CharVarcharReadMode],
+      trustNestedNotNull: Boolean): Set[ExpressionSet] = {
+    Option(table.constraints()).toSeq.flatten.collect {
+      case primaryKey: PrimaryKey if isTrusted(primaryKey) => primaryKey
+    }.flatMap { primaryKey =>
+      val columns = primaryKey.columns()
+      val fieldNames = Option(columns).toSeq.flatten.map { column =>
+        Option(column).flatMap(c => Option(c.fieldNames())).collect {
+          case Array(fieldName) if fieldName != null => fieldName
+        }
+      }
+      if (fieldNames.isEmpty || fieldNames.exists(_.isEmpty)) {
+        None
+      } else {
+        val resolvedColumns = fieldNames.flatten.map { fieldName =>
+          val matches = output.filter(attr => SQLConf.get.resolver(attr.name, fieldName))
+          matches match {
+            case Seq(attribute) => Some(attribute)
+            case _ => None
+          }
+        }
+        if (resolvedColumns.forall(_.isDefined) &&
+            resolvedColumns.flatten.map(_.exprId).distinct.length == fieldNames.length) {
+          val keys = resolvedColumns.flatten.map { attribute =>
+            readMode.flatMap { mode =>
+              table.columns().find(column => SQLConf.get.resolver(column.name(), attribute.name))
+                .map { column =>
+                  CharVarcharUtils.addPaddingForScan(attribute, column.dataType(), mode,
+                    CharVarcharUtils.hasCharVarchar(attribute.dataType), trustNestedNotNull)
+                }
+            }.getOrElse(attribute)
+          }
+          Some(ExpressionSet(keys))
+        } else {
+          None
+        }
+      }
+    }.toSet
+  }
+
+  private def isTrusted(constraint: Constraint): Boolean = {
+    constraint.validationStatus() == ValidationStatus.VALID ||
+      (constraint.validationStatus() == ValidationStatus.UNVALIDATED && constraint.rely())
+  }
 
   def apply(
       table: Table,
