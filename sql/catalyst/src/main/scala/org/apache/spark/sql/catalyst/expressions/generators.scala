@@ -587,6 +587,10 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   private val added = new GenericInternalRow(generator.elementSchema.length)
 
   private var neighborsRow: InternalRow = _
+  // Goes through the bin starts of the added rows of the current input row, first those before
+  // it, then `afterRows`, which checkAddedRows returns with them before any added row is made.
+  private val cursor = bins.newCursor()
+  private var afterRows = GapFillBins.Run(0L, 0L, 0L)
   // The stage of the rows of the current input row, one of the stages of the companion object.
   private var stage = LEADING_ROWS
   private var timeIsNull = false
@@ -616,7 +620,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
    */
   def start(timeIsNull: Boolean, time: Long, inputNeighbors: InternalRow): this.type = {
     this.timeIsNull = timeIsNull
-    bins.setEmpty()
+    cursor.reset(GapFillBins.Run(0L, 0L, 0L))
     stage = INPUT_ROW_NEXT
     if (timeIsNull) {
       row.setNullAt(TIME_FIELD)
@@ -638,10 +642,12 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         neighborsRow.getLong(NEXT_TIME_FIELD)
       }
       val first = neighborsRow.getBoolean(FIRST_FIELD)
-      bins.checkAddedRows(time, timeBin, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
+      val (leadingRows, after) =
+        bins.checkAddedRows(time, timeBin, first, next, neighborsRow.isNullAt(NEXT_TIME_FIELD))
+      afterRows = after
       if (first) {
-        bins.setRun(GapFillBins.LEADING_RUN)
-        if (bins.hasNext) setAddedValues(afterInput = false)
+        cursor.reset(leadingRows)
+        if (cursor.hasNext) setAddedValues(afterInput = false)
         stage = LEADING_ROWS
       }
     }
@@ -650,17 +656,17 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
   }
 
   override def hasNext: Boolean = {
-    if (stage == LEADING_ROWS && !bins.hasNext) {
+    if (stage == LEADING_ROWS && !cursor.hasNext) {
       stage = INPUT_ROW_NEXT
     }
     if (stage == INPUT_ROW_DONE) {
       stage = AFTER_ROWS
       if (!timeIsNull) {
-        bins.setRun(GapFillBins.AFTER_RUN)
-        if (bins.hasNext) setAddedValues(afterInput = true)
+        cursor.reset(afterRows)
+        if (cursor.hasNext) setAddedValues(afterInput = true)
       }
     }
-    stage == INPUT_ROW_NEXT || bins.hasNext
+    stage == INPUT_ROW_NEXT || cursor.hasNext
   }
 
   override def next(): InternalRow = {
@@ -678,7 +684,7 @@ class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] 
         if (context != null) context.killTaskIfInterrupted()
       }
       // checkAddedRows checked that every bin start of the run is between the years 1 and 9999.
-      val bin = timeValue(bins.next())
+      val bin = timeValue(cursor.next())
       added.update(TIME_FIELD, bin)
       if (generator.outputBinStart) added.update(binStartIndex, bin)
       added
