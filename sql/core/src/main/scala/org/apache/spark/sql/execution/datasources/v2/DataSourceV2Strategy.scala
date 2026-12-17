@@ -1019,7 +1019,16 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         pattern) :: Nil
 
     case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _) if c.execute =>
+      CallExec.checkFoldable(procedure, args)
       CallExec(procedure, args, new CallExecutionResult) :: Nil
+
+    // An optimizer rule such as `ExtractPythonUDFs` can put an operator under a `Call` to evaluate
+    // an argument, which then reads that operator's output and does not fold. Invoking the
+    // procedure would ignore the operator, so such a `Call` cannot run even if its arguments fold.
+    case c: Call if c.execute =>
+      c.procedure.collectFirst { case ResolvedBoundProcedure(_, _, procedure) => procedure }
+        .foreach(CallExec.checkFoldable(_, c.args))
+      throw SparkException.internalError("Unexpected plan for optimized CALL statement")
 
     case c: Call =>
       ExplainOnlySparkPlan(c) :: Nil

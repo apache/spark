@@ -102,7 +102,7 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // CHECK predicate stored by ALTER TABLE at every later write, and a `Call` argument when it
       // is folded, so an impure foldable such as `aes_encrypt` over literals is folded per copy.
       // Of commands, analysis lets only `CreateVariable` hold a nondeterministic expression; a
-      // `Call` can hold one too, and `CheckProcedureArguments` rejects one that is left after
+      // `Call` can hold one too, and `CallExec` rejects one that is left after
       // optimization as not foldable. A nondeterministic definition read more than once keeps
       // its `With`. `CreateVariable` is matched above instead: its default is evaluated and need
       // not fold, so a definition there worth memoizing keeps its `With`.

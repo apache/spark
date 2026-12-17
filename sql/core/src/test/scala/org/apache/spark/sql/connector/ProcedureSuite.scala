@@ -897,11 +897,15 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
       val qe = spark.sessionState.executePlan(plan)
       qe.assertAnalyzed()
       qe.toString
+      qe.simpleString
+      qe.stringWithStats
       qe.debug.codegenToSeq()
       assert(InvocationCounter.count == 0)
       qe.commandExecuted
       assert(InvocationCounter.count == 1)
       qe.toString
+      qe.simpleString
+      qe.stringWithStats
       qe.debug.codegenToSeq()
       assert(InvocationCounter.count == 1)
     }

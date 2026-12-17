@@ -17,19 +17,67 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.util.Try
+
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, LogicalPlan, SingleStatement, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+
 object CallAnalysis {
   private val suppressed: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
+  private val staged: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
 
   private[sql] def executionSuppressed: Boolean = suppressed.get()
 
   /**
-   * Run `f` with CALL left unexecuted by analysis on this thread, including
-   * CALL inside EXECUTE IMMEDIATE. For callers that analyze statements without
-   * running them.
+   * Run `f` with every CALL left unexecuted on this thread, including a CALL inside EXECUTE
+   * IMMEDIATE and one that a SQL script or a DataFrame built during `f` would run: the analysis
+   * does not run it, and command execution stages it instead. For callers that analyze or
+   * explain statements without running them.
    */
   private[sql] def withoutExecution[T](f: => T): T = {
     val previous = suppressed.get()
     suppressed.set(true)
     try f finally suppressed.set(previous)
+  }
+
+  /** Returns a copy of `call` that does not run, and records that a CALL was staged. */
+  private[sql] def stage(call: Call): Call = {
+    staged.set(true)
+    call.copy(execute = false)
+  }
+
+  /**
+   * Stages every CALL in `plan`, including those in CTE definitions and in the statements and
+   * exception handlers of a SQL script.
+   */
+  private[sql] def stageCalls(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+    case c: Call if c.execute => stage(c)
+    case w: UnresolvedWith =>
+      w.copy(cteRelations = w.cteRelations.map { cte =>
+        cte.copy(plan = stageCalls(cte.plan).asInstanceOf[SubqueryAlias])
+      })
+    // The children of a statement are those of its plan, so the plan itself is staged here.
+    case s: SingleStatement if s.parsedPlan.exists(_.isInstanceOf[Call]) =>
+      CurrentOrigin.withOrigin(s.origin)(s.copy(parsedPlan = stageCalls(s.parsedPlan)))
+    // The exception handlers of a body are not its children.
+    case b: CompoundBody if b.handlers.nonEmpty =>
+      b.copy(handlers = b.handlers.map { handler =>
+        handler.copy(body = stageCalls(handler.body).asInstanceOf[CompoundBody])
+      })
+  }
+
+  /**
+   * Returns the outcome of `f` and whether a CALL was staged on this thread while it ran. A
+   * caller can then tell that `f` met a CALL even if `f` failed on the staged CALL or dropped it.
+   */
+  private[sql] def trackingStagedCalls[T](f: => T): (Try[T], Boolean) = {
+    val previous = staged.get()
+    staged.set(false)
+    try {
+      val result = Try(f)
+      (result, staged.get())
+    } finally {
+      staged.set(previous || staged.get())
+    }
   }
 }

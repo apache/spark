@@ -29,20 +29,19 @@ license: |
 
 ## Upgrading from Spark SQL 4.4 to 4.5
 
-- Since Spark 4.5, a `CALL` runs in the execution phase as its own SQL execution, rather than
-  during analysis. `queryExecution.analyzed` is a `Call`, and invalid arguments are rejected before
-  the procedure runs. In classic mode, `spark.sql("CALL ...")` still runs the procedure immediately.
+- Since Spark 4.5, a `CALL` runs in the execution phase as its own SQL execution, rather than during
+  analysis. `queryExecution.analyzed` is a `Call`, and invalid arguments are rejected before the
+  procedure runs. In classic mode, `spark.sql("CALL ...")` still runs the procedure immediately.
   `EXECUTE IMMEDIATE ... INTO` with a `CALL` payload is the exception: it runs the `CALL` during
   analysis to resolve the assignment. A Spark Connect SCHEMA or TREE_STRING request for an
-  unexecuted `CALL` still runs the procedure to report its columns, as before. In Spark Connect, persisting an unexecuted SQL relation of a
-  `CALL` fails with `UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL`; execute the `CALL` first, then
-  persist the returned DataFrame. In a SQL relation with references or a SQL script, which run
-  before the plan is analyzed, this error also rejects `EXECUTE IMMEDIATE` if its text depends on
-  a session variable or cannot be determined as a non-null foldable string. A `CALL` that is not
-  the root of its plan, such as a Spark Connect SQL relation of a `CALL` under another DataFrame
-  operation or in a subquery, fails with `UNSUPPORTED_FEATURE.NESTED_CALL` instead of running the procedure during
-  analysis; execute the `CALL` first, then use the returned DataFrame. To restore the previous
-  behavior, set `spark.sql.legacy.runCallDuringAnalysis` to `true`.
+  unexecuted `CALL` still runs the procedure to report its columns, as before. In Spark Connect,
+  persisting an unexecuted SQL relation of a `CALL` fails with
+  `UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL`; execute the `CALL` first, then persist the returned
+  DataFrame. A `CALL` that is not the root of its plan, such as a Spark Connect SQL relation of a
+  `CALL` under another DataFrame operation or in a subquery, fails with
+  `UNSUPPORTED_FEATURE.NESTED_CALL` instead of running the procedure during analysis; execute the
+  `CALL` first, then use the returned DataFrame. To restore the previous behavior, set
+  `spark.sql.legacy.runCallDuringAnalysis` to `true`.
 - Since Spark 4.5, a subquery in an argument of the `CALL` statement fails analysis with the `UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL` error, which names the invoked procedure. An `IN` or `EXISTS` subquery fails with `UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_IN_EXISTS_SUBQUERY`, and an invalid subquery keeps its more specific error. Previously, a subquery that the optimizer could fold into a constant worked: for example, `CALL p((SELECT 5))` invoked the procedure with the value 5, and so did an uncorrelated `EXISTS` subquery. Pass the value to the procedure directly instead, as a literal or a variable, for example `CALL p(5)`. To restore the previous behavior, set `spark.sql.legacy.allowSubqueryInCallArguments` to `true`.
 - Since Spark 4.5, Data Source V2 INSERT, INSERT OVERWRITE, CREATE TABLE AS SELECT and REPLACE TABLE AS SELECT return one row with `num_affected_rows` and `num_inserted_rows`; DELETE and UPDATE return one row with `num_affected_rows`; and MERGE returns one row with `num_affected_rows`, `num_updated_rows`, `num_deleted_rows` and `num_inserted_rows`. A count Spark does not know is -1. Commands on V1 tables are unchanged. Spark Connect JDBC drivers released before Spark 4.5 throw from `executeUpdate` for these commands after the write has committed, so retrying the statement repeats the write; `execute` still works. The Spark Connect JDBC driver of Spark 4.5 reports the `num_affected_rows` of any command that returns this column, including these commands, as its update count instead of as a ResultSet, and reports an unknown count as 0. To restore the previous behavior of returning no rows, set `spark.sql.legacy.emptyV2WriteCommandOutput` to `true`.
 - Since Spark 4.5, a `LIMIT` or `OFFSET` that is not the root of the query (for example inside `CREATE TABLE AS SELECT`, `INSERT`, a `UNION ALL` branch or a join) selects rows by their position in the sorted input also when a generator such as `explode`, or a Python UDTF, whether called in a `LATERAL` join or with a `TABLE` argument, sits between the sort and the `LIMIT`/`OFFSET`. Previously it could keep arbitrary rows on a multi-executor cluster. This does not yet apply to a Hive UDTF when the query selects only the UDTF's output and no column of the rows it reads. To restore the previous behavior, set `spark.sql.legacy.orderingAwareLimitOffset.ignoreGenerate` to `true`.

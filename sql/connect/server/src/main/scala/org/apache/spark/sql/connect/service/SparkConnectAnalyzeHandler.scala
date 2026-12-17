@@ -17,28 +17,23 @@
 
 package org.apache.spark.sql.connect.service
 
-import scala.collection.mutable
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
 
-import com.google.protobuf.Message
 import io.grpc.stub.StreamObserver
 
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, InvokeProcedures, ResolveExecuteImmediate, UnresolvedExecuteImmediate}
+import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, InvokeProcedures}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Literal, VariableReference}
-import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, LogicalPlan, OneRowRelation, Project, SingleStatement, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, LogicalPlan}
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
 import org.apache.spark.sql.connect.utils.PipelineAnalysisContextUtils
 import org.apache.spark.sql.execution.{CodegenMode, CommandExecutionMode, CostMode, ExtendedMode, FormattedMode, SimpleMode}
-import org.apache.spark.sql.execution.command.v2.ParameterBindingUtils
-import org.apache.spark.sql.types.{DataType, StringType, StructType}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.util.ArrayImplicits._
 
 private[connect] class SparkConnectAnalyzeHandler(
@@ -110,89 +105,6 @@ private[connect] class SparkConnectAnalyzeHandler(
       }
     }
 
-    // Analyzes an expression of an EXECUTE IMMEDIATE statement without running a CALL, or
-    // returns None if it does not resolve.
-    def analyzeExpression(expression: Expression): Option[Expression] = expression match {
-      case literal: Literal => Some(literal)
-      case other =>
-        try {
-          Some(CallAnalysis.withoutExecution {
-            val project = Project(Seq(Alias(other, "value")()), OneRowRelation())
-            session.sessionState
-              .executePlan(project, CommandExecutionMode.SKIP)
-              .analyzed
-              .expressions
-              .head
-              .asInstanceOf[Alias]
-              .child
-          })
-        } catch {
-          case _: AnalysisException => None
-        }
-    }
-
-    // Parses the text of an EXECUTE IMMEDIATE statement with its USING arguments bound, as
-    // ResolveExecuteImmediate does, or returns None if an argument does not resolve or bind.
-    def parseWithArguments(sql: String, args: Seq[Expression]): Option[LogicalPlan] = {
-      val analyzedArgs = args.map {
-        case alias: Alias => analyzeExpression(alias.child).map(Alias(_, alias.name)())
-        case arg => analyzeExpression(arg)
-      }
-      if (analyzedArgs.exists(_.isEmpty)) {
-        None
-      } else {
-        // Arguments that cannot be bound leave the statement unclassified. A parse error of the
-        // text with bound arguments fails the request.
-        val bindable =
-          try {
-            ParameterBindingUtils.buildUnifiedParameters(analyzedArgs.flatten)
-            true
-          } catch {
-            case NonFatal(_) => false
-          }
-        if (bindable) {
-          Some(ResolveExecuteImmediate.parseInnerStatement(session, sql, analyzedArgs.flatten))
-        } else {
-          None
-        }
-      }
-    }
-
-    // Marks every CALL in a plan, including those in CTE definitions, as not to be run.
-    def stageCalls(plan: LogicalPlan): LogicalPlan = plan.transformDown {
-      case c: Call => c.copy(execute = false)
-      case w: UnresolvedWith =>
-        w.copy(cteRelations = w.cteRelations.map { cte =>
-          cte.copy(plan = stageCalls(cte.plan).asInstanceOf[SubqueryAlias])
-        })
-    }
-
-    // Check for CALL without invoking it. Reject dynamic SQL when its text cannot be fixed.
-    def mayRunCall(plan: LogicalPlan): Boolean = plan match {
-      case _: Call => true
-      case executeImmediate: UnresolvedExecuteImmediate =>
-        val expression = analyzeExpression(executeImmediate.sqlStmtStr)
-        val text = expression
-          .filter { e =>
-            // VariableReference can be foldable, but its value may change before execution.
-            !e.exists(_.isInstanceOf[VariableReference]) && e.foldable &&
-            e.dataType.isInstanceOf[StringType]
-          }
-          .flatMap { e =>
-            try {
-              Option(e.eval()).map(_.toString)
-            } catch {
-              case NonFatal(_) => None
-            }
-          }
-        // Its references may be installed only by the normal SQL-with-references path. Unknown or
-        // mutable statement text, or arguments that cannot be bound, cannot safely be classified
-        // before execution.
-        text.flatMap(parseWithArguments(_, executeImmediate.args)).forall(mayRunCall)
-      case script: CompoundBody => scriptStatements(script).exists(mayRunCall)
-      case _ => false
-    }
-
     request.getAnalyzeCase match {
       case proto.AnalyzePlanRequest.AnalyzeCase.SCHEMA =>
         val rel = transformRelationPlan(request.getSchema.getPlan)
@@ -207,8 +119,9 @@ private[connect] class SparkConnectAnalyzeHandler(
         // Stage any CALL so EXPLAIN renders it without invoking the procedure, as
         // ExplainCommand does: a runnable `Call` is planned to CallExec, which runs it.
         val explainString = CallAnalysis.withoutExecution {
-          val rel = planner.transformRelationForExplain(request.getExplain.getPlan.getRoot)
-          val queryExecution = getDataFrameWithoutExecuting(stageCalls(rel)).queryExecution
+          val rel = transformRelationPlan(request.getExplain.getPlan)
+          val queryExecution =
+            getDataFrameWithoutExecuting(CallAnalysis.stageCalls(rel)).queryExecution
           request.getExplain.getExplainMode match {
             case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_SIMPLE =>
               queryExecution.explainString(SimpleMode)
@@ -307,46 +220,30 @@ private[connect] class SparkConnectAnalyzeHandler(
 
       case proto.AnalyzePlanRequest.AnalyzeCase.PERSIST =>
         val relation = request.getPersist.getRelation
-        // A CALL has no output schema until it runs, so its unexecuted plan cannot be cached.
-        def unexecutedCall =
-          new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
-        // With the legacy config, the analysis runs a CALL and caches its result, as for the
-        // result of `spark.sql("CALL ...")`.
-        val runsCallDuringAnalysis = InvokeProcedures.enabled
-        // SQL that runs before the analysis below is classified from its text: transforming the
-        // relation executes the root and references of a SQL-with-references relation wherever it
-        // is nested, and the analysis runs a SQL script. A statement that cannot be parsed or
-        // analyzed here fails the request, so the relation is not transformed while a CALL cannot
-        // be ruled out.
-        if (!runsCallDuringAnalysis &&
-          existsEagerSql(relation) { (sql, withReferences) =>
-            planner.transformRelationWithoutSqlExecution(
-              proto.Relation.newBuilder().setSql(sql).build()) match {
-              case plan if withReferences => mayRunCall(plan)
-              case script: CompoundBody => mayRunCall(script)
-              case _ => false
-            }
-          }) {
-          throw unexecutedCall
-        }
-        val rel = transformRelation(relation)
-        val target = if (runsCallDuringAnalysis) {
-          getDataFrameWithoutExecuting(rel)
+        val target = if (InvokeProcedures.enabled) {
+          // With the legacy config, the analysis runs a CALL and caches its result, as for the
+          // result of `spark.sql("CALL ...")`.
+          getDataFrameWithoutExecuting(transformRelation(relation))
         } else {
-          // Analyze the plan with every CALL staged, so that none runs, and reject it if a CALL is
-          // left, including one that EXECUTE IMMEDIATE parses. The cache is built from this
-          // analyzed plan, so what is classified is what is cached, even if a session variable
-          // that holds the text of an EXECUTE IMMEDIATE changes later.
-          val staged = CallAnalysis.withoutExecution {
-            val dataFrame = getDataFrameWithoutExecuting(stageCalls(rel))
-            dataFrame.queryExecution.assertAnalyzed()
-            dataFrame
+          // A CALL has no output schema until it runs, so its unexecuted plan cannot be cached.
+          // The relation is transformed and analyzed with CALLs staged, so none runs: a relation
+          // transform that builds a DataFrame, the SQL of a relation with references and a SQL
+          // script run under `CallAnalysis.withoutExecution`, which stages a CALL instead. The
+          // plan is rejected if a CALL was staged, even one that the transform dropped or failed
+          // on. The cache is built from this analyzed plan, so what is checked is what is cached,
+          // even if a session variable that holds the text of an EXECUTE IMMEDIATE changes later.
+          val (dataFrame, stagedCall) = CallAnalysis.trackingStagedCalls {
+            CallAnalysis.withoutExecution {
+              val rel = CallAnalysis.stageCalls(transformRelation(relation))
+              val dataFrame = getDataFrameWithoutExecuting(rel)
+              dataFrame.queryExecution.assertAnalyzed()
+              dataFrame
+            }
           }
-          val calls = staged.queryExecution.analyzed.collectWithSubqueries { case c: Call => c }
-          if (calls.nonEmpty) {
-            throw unexecutedCall
+          if (stagedCall) {
+            throw new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
           }
-          staged
+          dataFrame.get
         }
         if (request.getPersist.hasStorageLevel) {
           target.persist(
@@ -402,35 +299,4 @@ private[connect] class SparkConnectAnalyzeHandler(
       .setServerSideSessionId(sessionHolder.serverSessionId)
     builder.build()
   }
-
-  /**
-   * Whether `p` holds for a SQL relation in a message, including those in references and nested
-   * relations. `p` also gets whether the SQL is part of a relation with references, whose root
-   * and references transforming the relation executes for a SQL root. The message is walked
-   * once, depth first, and stops at the first match. A SQL relation equal to one already seen in
-   * the same role is skipped, as `p` depends only on its value and role.
-   */
-  private def existsEagerSql(value: Any)(p: (proto.SQL, Boolean) => Boolean): Boolean = {
-    val seen = Map(
-      false -> mutable.HashSet.empty[proto.SQL],
-      true -> mutable.HashSet.empty[proto.SQL])
-    def exists(value: Any, withReferences: Boolean): Boolean = value match {
-      // Transforming a relation with a SQL root executes its root and references. The references
-      // of another root are classified the same way, to be safe.
-      case withRelations: proto.WithRelations =>
-        withRelations.getAllFields.values().asScala.exists(exists(_, withReferences = true))
-      case sql: proto.SQL => seen(withReferences).add(sql) && p(sql, withReferences)
-      case message: Message =>
-        message.getAllFields.values().asScala.exists(exists(_, withReferences))
-      case values: java.util.Collection[_] => values.asScala.exists(exists(_, withReferences))
-      case _ => false
-    }
-    exists(value, withReferences = false)
-  }
-
-  /** Returns the statements of a SQL script, including those of its exception handlers. */
-  private def scriptStatements(plan: LogicalPlan): Seq[LogicalPlan] = plan.collect {
-    case statement: SingleStatement => Seq(statement.parsedPlan)
-    case body: CompoundBody => body.handlers.flatMap(handler => scriptStatements(handler.body))
-  }.flatten
 }

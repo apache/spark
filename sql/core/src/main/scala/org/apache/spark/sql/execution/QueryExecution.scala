@@ -32,7 +32,7 @@ import org.apache.spark.internal.LogKeys.EXTENDED_EXPLAIN_GENERATOR
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, ExtendedExplainGenerator, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
-import org.apache.spark.sql.catalyst.analysis.{Analyzer, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
+import org.apache.spark.sql.catalyst.analysis.{Analyzer, CallAnalysis, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
 import org.apache.spark.sql.catalyst.expressions.codegen.ByteCodeStats
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
@@ -309,7 +309,13 @@ class QueryExecution(
       // isEagerlyExecutedCommand on purpose: a Call's output is known only after it runs, so
       // EXECUTE IMMEDIATE must splice a Call (its ExecuteImmediateCommand payload fixes output at
       // plan time and cannot carry it) rather than defer it. `execute` separates a runnable CALL
-      // from an EXPLAINed one, which is planned to ExplainOnlySparkPlan.
+      // from an EXPLAINed one, which is planned to ExplainOnlySparkPlan. Under
+      // `CallAnalysis.withoutExecution` a CALL is staged instead, wherever the plan comes from:
+      // a SQL script that runs, or a DataFrame that a Spark Connect relation transform builds.
+      // It stands for a result without rows, so that what is built on it does not fail. A CALL
+      // that is already staged, as in a script that EXPLAIN staged, is handled the same way.
+      case c: Call if CallAnalysis.executionSuppressed =>
+        CommandResult(Nil, CallAnalysis.stage(c), LocalTableScanExec(Nil, Nil, None), Nil)
       case c: Call if c.execute =>
         eagerlyExecute(c, "call", CommandExecutionMode.NON_ROOT)
     }
@@ -344,8 +350,9 @@ class QueryExecution(
       // Clone the plan to avoid sharing the plan instance between different stages like
       // analyzing, optimizing and planning.
       val planToRewrite = normalized.clone()
-      // CALL arguments were validated after optimization without cached-data substitution.
-      // Substituting a cached subquery here can make a previously foldable argument non-foldable.
+      // The planner requires the optimized arguments of a CALL to fold. Substituting cached data
+      // for a subquery in an argument, which the legacy config accepts, would keep it from
+      // folding.
       if (planToRewrite.isInstanceOf[Call]) {
         planToRewrite
       } else {
@@ -542,7 +549,7 @@ class QueryExecution(
 
   def simpleString: String = {
     val concat = new PlanStringConcat()
-    simpleString(false, SQLConf.get.maxToStringFields, concat.append)
+    callForExplain.simpleString(false, SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -663,7 +670,7 @@ class QueryExecution(
 
   def stringWithStats: String = {
     val concat = new PlanStringConcat()
-    stringWithStats(SQLConf.get.maxToStringFields, concat.append)
+    callForExplain.stringWithStats(SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }

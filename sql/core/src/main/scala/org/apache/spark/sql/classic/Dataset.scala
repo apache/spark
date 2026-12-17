@@ -966,7 +966,7 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def metadataColumn(colName: String): Column =
-    Column(queryExecution.analyzed.getMetadataAttributeByName(colName))
+    Column(resolvedPlan.getMetadataAttributeByName(colName))
 
   // Attach the dataset id and column position to the column reference, so that we can detect
   // ambiguous self-join correctly. See the rule `DetectAmbiguousSelfJoin`.

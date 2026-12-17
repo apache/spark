@@ -439,6 +439,15 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     // We transform up and order the rules so as to catch the first possible failure instead
     // of the result of cascading resolution failures.
     plan.foreachUp {
+      // A runnable CALL must be the root of its plan: its columns are known only after it runs,
+      // so an operator above it would be resolved against no columns. A staged CALL, as under
+      // EXPLAIN, does not run and may be nested. `checkSubqueryExpression` rejects a runnable
+      // CALL that is the plan of a subquery expression. With the legacy config
+      // `spark.sql.legacy.runCallDuringAnalysis`, the analysis runs a CALL and replaces it with
+      // its result.
+      case c: Call if (c ne plan) && c.execute && !runsCallDuringAnalysis =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
+
       case p if p.analyzed => // Skip already analyzed sub-plans
 
       case leaf: LeafNode
@@ -1180,8 +1189,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             // folding a one-row scalar subquery into a literal. A `Call` runs only after the
             // analysis, so this fails before the procedure runs, and also when it would not run,
             // as for `EXPLAIN CALL`. The checks of the subquery itself run before it. The legacy
-            // config keeps accepting such an argument, which `CheckProcedureArguments` then
-            // requires to fold.
+            // config keeps accepting such an argument, which `CallExec` then requires to fold.
             c.procedure match {
               case ResolvedBoundProcedure(_, _, procedure)
                   if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
@@ -1379,7 +1387,6 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     }
     checkCollectedMetrics(plan)
     checkFileTypeInUserDefinedRoutines(plan)
-    checkNestedCalls(plan)
     extendedCheckRules.foreach(_(plan))
     plan.foreachUp {
       case o if !o.resolved =>
@@ -1447,29 +1454,6 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
 
   private def runsCallDuringAnalysis: Boolean =
     SQLConf.get.getConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS)
-
-  /**
-   * Checks that a runnable CALL is the root of its plan. Its columns are known only after it runs,
-   * so an operator above it would be resolved against no columns. `checkSubqueryExpression`
-   * rejects a runnable CALL that is the plan of a subquery expression. A staged CALL, as under
-   * EXPLAIN, does not run and may be nested. With the legacy config
-   * `spark.sql.legacy.runCallDuringAnalysis`, the analysis runs a CALL and replaces it with its
-   * result, so this checks nothing.
-   *
-   * An analyzed operator and its descendants were checked when they were analyzed. The children of
-   * an operator that is not analyzed yet are tested even when analyzed themselves, which a CALL
-   * that EXECUTE IMMEDIATE spliced in is.
-   */
-  private def checkNestedCalls(plan: LogicalPlan): Unit = {
-    def check(operator: LogicalPlan): Unit = if (!operator.analyzed) {
-      operator.children.foreach {
-        case c: Call if c.execute => throw QueryCompilationErrors.nestedCallError(c.origin)
-        case _ =>
-      }
-      operator.children.foreach(check)
-    }
-    if (!runsCallDuringAnalysis) check(plan)
-  }
 
   /**
    * Validate that collected metrics names are unique. The same name cannot be used for metrics

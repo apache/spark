@@ -101,12 +101,25 @@ private[sql] case class CallExec(
   }
 
   private def toInternalRow(args: Seq[Expression]): InternalRow = {
+    CallExec.checkFoldable(procedure, args)
+    new GenericInternalRow(args.map(_.eval()).toArray)
+  }
+}
+
+private[sql] object CallExec {
+  /**
+   * Checks that the optimized arguments of a CALL fold, as the procedure gets their values. An
+   * argument that does not fold even after optimization, such as a nondeterministic expression
+   * or a scalar subquery that the optimizer cannot inline, cannot be evaluated. The planner
+   * checks this, so the CALL fails before its SQL execution starts and the procedure does not
+   * run. It is not checked during analysis, which does not optimize the arguments.
+   */
+  def checkFoldable(procedure: BoundProcedure, args: Seq[Expression]): Unit = {
     args.zip(procedure.parameters).foreach { case (arg, param) =>
       if (!arg.foldable) {
         throw QueryCompilationErrors.nonFoldableArgumentError(
           procedure.name, param.name, param.dataType)
       }
     }
-    new GenericInternalRow(args.map(_.eval()).toArray)
   }
 }
