@@ -65,6 +65,11 @@ class GapFillBins(
   // not 24 hours long. Otherwise adding it is exact time, and `tooLong` needs no zone.
   private val maxGapAddsCalendarDays =
     !isDate && maxGap.exists(_ >= MICROS_PER_DAY) && !zone.getRules.isFixedOffset
+  // Whether the bin starts are exact time apart: DATE bins, bins under a day, or a zone whose
+  // offset never changes. Then a bin start is the one before plus the width, which needs no
+  // ALIGN TO, so a bin start next to a time far from ALIGN TO is found while the bin number times
+  // the width does not fit in a long.
+  private val exactBins = isDate || binWidth < MICROS_PER_DAY || zone.getRules.isFixedOffset
 
   /** Returns the number and the start of the bin that holds `time`. */
   def binOf(time: Long): (Long, Long) = {
@@ -149,15 +154,20 @@ class GapFillBins(
       bin
     }
 
-    // Each bin start is computed from its number. In a zone that skipped a day, two numbers can
-    // have the same start, which is added once. A start or a number that does not fit in a long
-    // comes after every row.
+    // With exact bins, each bin start is the one before plus the width, and the bin number is not
+    // needed. Otherwise it is computed from its number, and in a zone that skipped a day two
+    // numbers can have the same start, which is added once. A start or a number that does not fit
+    // in a long comes after every row.
     private[GapFillBins] def step(): Unit = {
-      val previous = start
       try {
-        while (start <= previous) {
-          index = Math.addExact(index, 1L)
-          start = binStart(index)
+        if (exactBins) {
+          start = Math.addExact(start, width)
+        } else {
+          val previous = start
+          while (start <= previous) {
+            index = Math.addExact(index, 1L)
+            start = binStart(index)
+          }
         }
       } catch {
         case _: ArithmeticException => start = Long.MaxValue
@@ -198,15 +208,27 @@ class GapFillBins(
   }
 
   // Returns the number of bins of `run`. It checks the first bin start and the start of the bin
-  // that holds `until - 1`, which is the last bin start before `until`.
+  // that holds `until - 1`, which is the last bin start before `until`. With exact bins, the last
+  // bin start is found from the first one, not from ALIGN TO. When the distance to it does not fit
+  // in a long, it is after the year 9999.
   private def numBins(run: Run): Long = {
     if (run.isEmpty) {
       0L
     } else {
       checkBinStartYear(run.start)
-      val (lastIndex, lastStart) = binOf(run.until - 1)
-      checkBinStartYear(lastStart)
-      lastIndex - run.index + 1
+      if (exactBins) {
+        val lastOffset = try {
+          Math.subtractExact(run.until - 1, run.start) / width
+        } catch {
+          case _: ArithmeticException => throw QueryExecutionErrors.gapFillOverflowError(context)
+        }
+        checkBinStartYear(run.start + lastOffset * width)
+        lastOffset + 1
+      } else {
+        val (lastIndex, lastStart) = binOf(run.until - 1)
+        checkBinStartYear(lastStart)
+        lastIndex - run.index + 1
+      }
     }
   }
 
@@ -350,7 +372,8 @@ object GapFillBins {
 
   /**
    * The bin starts of the rows that GAP FILL adds on one side of a row: those from `start`, the
-   * start of bin number `index`, to before `until`.
+   * start of bin number `index`, to before `until`. Only a grid whose bins are not exact time
+   * apart reads `index`.
    */
   final case class Run(index: Long, start: Long, until: Long) {
     def isEmpty: Boolean = start >= until

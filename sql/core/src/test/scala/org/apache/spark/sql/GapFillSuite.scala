@@ -1311,8 +1311,8 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           Row("2026-01-01 00:30:00", true),
           Row("2026-01-01 00:45:00", false))))
     // With ALIGN TO 2 microseconds before 1970-01-01 and 1 microsecond bins, the bin number of the
-    // row is the largest long. The bin start one microsecond after it fits in a long, but its bin
-    // number does not, so the row added there fails.
+    // row is the largest long. The bin start one microsecond after it fits in a long, but it is
+    // after the year 9999, so the row added there fails.
     val lastBin = "SELECT * FROM VALUES (timestamp_micros(9223372036854775805)) AS t(ts) " +
       "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 MICROSECOND ALIGN TO timestamp_micros(-2) " +
       "RANGE BETWEEN timestamp_micros(9223372036854775805) " +
@@ -1327,6 +1327,35 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           }
           withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
             checkOverflow(lastBin)
+          }
+        }
+      }
+    }
+  }
+
+  test("a bin start far from ALIGN TO is added while its number times the width is not a long") {
+    // ALIGN TO one microsecond after the smallest long. The bin start after the row fits in a long,
+    // but its bin number times the width does not, and with 1 microsecond bins neither does its
+    // bin number. Each grid has the same bin starts as one with ALIGN TO on the row.
+    def query(binWidth: String, row: Long, rangeEnd: Long, alignTo: Long): String =
+      "SELECT unix_micros(ts), is_generated FROM VALUES " +
+        s"(timestamp_micros($row)) AS t(ts) GAP FILL (ORDER BY ts BIN WIDTH $binWidth " +
+        s"ALIGN TO timestamp_micros($alignTo) RANGE BETWEEN timestamp_micros($row) " +
+        s"AND timestamp_micros($rangeEnd) IS_GENERATED)"
+    val cases = Seq(
+      ("INTERVAL 15 MINUTES", -54775807L, 2000000000L,
+        Seq(Row(-54775807L, false), Row(845224193L, true), Row(1745224193L, true))),
+      ("INTERVAL 1 MICROSECOND", -2L, 3L,
+        Row(-2L, false) +: (-1L to 2L).map(Row(_, true))))
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          cases.foreach { case (binWidth, row, rangeEnd, expected) =>
+            Seq(Long.MinValue + 1, row).foreach { alignTo =>
+              checkAnswer(sql(query(binWidth, row, rangeEnd, alignTo)), expected)
+            }
           }
         }
       }
