@@ -158,6 +158,18 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  /**
+   * Fails with UNSUPPORTED_FILE_TYPE when `dataType` holds a FILE and the FILE type is disabled.
+   * Checks only FILE, for the places where data or a function from a client enters a plan, such
+   * as the local data and the Python functions of PySpark, where the other preview types are not
+   * checked.
+   */
+  def failIfFileTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
+    if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
+      throw QueryCompilationErrors.unsupportedFileTypeError()
+    }
+  }
+
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
     if (!conf.isTimeTypeEnabled && dataType.existsRecursively(_.isInstanceOf[TimeType])) {
       throw QueryCompilationErrors.unsupportedTimeTypeError()
@@ -165,9 +177,7 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
-    if (!conf.isFileTypeEnabled && dataType.existsRecursively(_.isInstanceOf[FileType])) {
-      throw QueryCompilationErrors.unsupportedFileTypeError()
-    }
+    failIfFileTypeDisabled(dataType, conf)
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
