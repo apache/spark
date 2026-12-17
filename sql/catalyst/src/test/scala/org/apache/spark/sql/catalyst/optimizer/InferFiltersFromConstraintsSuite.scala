@@ -139,6 +139,78 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     }
   }
 
+  test("SPARK-63058: intersect IsNotNull constraints from balanced OR branches") {
+    val condition = ($"a" > 0 || $"a" < $"b") ||
+      ($"a" === $"b" || $"a" > $"b")
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: intersect IsNotNull constraints from OR branches that are conjunctions") {
+    // The commonest disjunction shape in SQL: a column compared by a conjunction on both sides
+    // is non-null whichever branch is true.
+    val condition = ($"a" > 0 && $"b" > 0) || ($"a" < 5 && $"b" < 5)
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && IsNotNull($"b") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: infer IsNotNull constraints through an IsNotNull OR") {
+    val disjunction = ($"a" > 0 || $"a" < $"b") ||
+      ($"a" === $"b" || $"a" > $"b")
+    val condition = IsNotNull(disjunction)
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: intersect IsNotNull constraints from non-null AND branches") {
+    // IS NOT NULL over two comparisons of the same column: a null column makes the whole
+    // conjunction null.
+    val condition = IsNotNull($"a" > 0 && $"a" < 5)
+    val query = testRelation.where(condition).analyze
+    val expected = testRelation.where(IsNotNull($"a") && condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), expected)
+  }
+
+  test("SPARK-63058: do not infer IsNotNull from different OR inputs") {
+    val disjunction = $"a" > 0 || $"b" > 0
+    Seq(disjunction, IsNotNull(disjunction)).foreach { condition =>
+      val query = testRelation.where(condition).analyze
+      comparePlans(InferFiltersFromConstraints(query), query)
+    }
+  }
+
+  test("SPARK-63058: do not infer IsNotNull through an OR TRUE branch") {
+    val disjunction = $"a" > 0 || Literal(true)
+    Seq(disjunction, IsNotNull(disjunction)).foreach { condition =>
+      val query = testRelation.where(condition).analyze
+      comparePlans(InferFiltersFromConstraints(query), query)
+    }
+  }
+
+  test("SPARK-63058: do not treat non-null OR branches as true") {
+    val condition = IsNotNull(IsNotNull($"a") || IsNotNull($"a"))
+    val query = testRelation.where(condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
+  }
+
+  test("SPARK-63058: do not infer IsNotNull from a non-null OR of conjunctions") {
+    // A false conjunction is still non-null, so IS NOT NULL over the disjunction holds for
+    // every row and must not tighten either column.
+    val condition = IsNotNull(($"a" > 0 && $"b" > 0) || ($"a" < 5 && $"b" < 5))
+    val query = testRelation.where(condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
+  }
+
+  test("SPARK-63058: do not infer IsNotNull from a non-null AND of different inputs") {
+    // A false comparison keeps the conjunction non-null, so either column alone can be null.
+    val condition = IsNotNull($"a" > 0 && $"b" > 0)
+    val query = testRelation.where(condition).analyze
+    comparePlans(InferFiltersFromConstraints(query), query)
+  }
+
   test("single inner join: filter out values on either side on equi-join keys") {
     val x = testRelation.subquery("x")
     val y = testRelation.subquery("y")
