@@ -304,14 +304,24 @@ class ReadwriterTestsMixin:
             self.spark.read.schema("id LONG, data STRING").option("startingVersion", "1").changes(
                 "nonexistent_table"
             )
-        self.assertIn("changes", str(ctx.exception))
+        self.check_error(
+            exception=ctx.exception,
+            errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+            messageParameters={"operation": "changes"},
+        )
+        self.assertEqual(ctx.exception.getSqlState(), "0A000")
 
     def test_streaming_changes_rejects_user_schema(self):
         with self.assertRaises(AnalysisException) as ctx:
             self.spark.readStream.schema("id LONG, data STRING").option(
                 "startingVersion", "1"
             ).changes("nonexistent_table")
-        self.assertIn("changes", str(ctx.exception))
+        self.check_error(
+            exception=ctx.exception,
+            errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+            messageParameters={"operation": "changes"},
+        )
+        self.assertEqual(ctx.exception.getSqlState(), "0A000")
 
     def test_option_none_is_filtered(self):
         with tempfile.TemporaryDirectory() as d:

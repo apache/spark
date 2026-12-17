@@ -1645,6 +1645,25 @@ object SQLConf {
     .booleanConf
     .createWithDefault(true)
 
+  val DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED =
+    buildConf("spark.sql.shuffle.distributedPipelined.enabled")
+      .internal()
+      .doc("When enabled at planning time, a read-only single-source batch query can pipeline " +
+        "single-reader hash shuffles across executors during full-result collection. Readers " +
+        "must drain their input. Spark uses ordinary shuffle for local masters, AQE (logging " +
+        "one warning per JVM on eligible shapes), spark.dynamicAllocation.enabled, " +
+        "spark.speculation, a disabled context cleaner, " +
+        "spark.scheduler.pipelinedGroup.slotCheck.enabled=false, a non-streaming incremental " +
+        "shuffle manager, subqueries, reused exchanges, writes, transactions, partial reads, " +
+        "and RDD or iterator consumers. If the group exceeds available task slots, or aborts " +
+        "due to executor loss or a shuffle fetch failure, Spark falls back to ordinary shuffle " +
+        "and reruns the query once. Task and user errors abort the group and fail the query " +
+        "without retry. Experimental.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val LOCAL_PIPELINED_SHUFFLE_ENABLED = buildConf("spark.sql.shuffle.localPipelined.enabled")
     .internal()
     .doc("When true in local mode, eligible shuffle exchanges use the in-process channel " +
@@ -4058,6 +4077,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val INSERT_VARIANT_CANONICALIZATION_ENABLED =
+    buildConf("spark.sql.optimizer.insertVariantCanonicalization.enabled")
+      .internal()
+      .doc("When true, the optimizer wraps Variant values in CanonicalizeVariant wherever they " +
+        "are compared by value or hashed: equality predicates and join conditions, IN lists and " +
+        "subqueries, set operations, grouping, distinct, deduplication and partitioning keys, " +
+        "and equality-based aggregates such as collect_set, so equal Variants share one binary " +
+        "representation. When false, Variants are compared by their stored bytes.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val OPTIMIZE_EXPAND_RATIO =
     buildConf("spark.sql.optimizer.optimizeExpandRatio")
       .internal()
@@ -5517,13 +5549,15 @@ object SQLConf {
       .doc("When true, a watermark on a window struct column tracks the end of the window, " +
         "and dropDuplicatesWithinWatermark keeps a key until the end of its window plus the " +
         "delay. When false, both read the struct as a timestamp, which gives a meaningless " +
-        "time. State eviction and late-row predicates use the second field when false; " +
-        "stream-stream join state format 4 keeps its old two-field row read. Set this kill " +
-        "switch before a query first runs with the fix: changing it later cannot move back " +
-        "an advanced watermark, and stored deduplication expiries do not change. A window " +
-        "input may stop advancing its watermark, but another input can still advance the " +
-        "global watermark under the max policy. A state format 4 join can need a new " +
-        "checkpoint when its indexed field changes.")
+        "time: a watermark on the struct stays near 1970, and a deduplication key on a window " +
+        "of a watermarked timestamp column expires in the micro-batch that stores it. State " +
+        "eviction and late-row predicates use the second field when false; " +
+        "stream-stream join state format 4 keeps its old two-field row read. A new query " +
+        "records the value in its checkpoint, and a restart keeps the recorded value. A " +
+        "checkpoint written before Spark 4.4 does not record it and uses false, because its " +
+        "stored deduplication expiries and state format 4 time indexes come from that read. " +
+        "Setting this conf has no effect on a query restarted from a checkpoint; only a new " +
+        "checkpoint takes the session value.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -10727,6 +10761,40 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED =
+    buildConf("spark.sql.optimizer.mergeSingleInsertDeferredConstantFolding.enabled")
+      .internal()
+      .doc("When true, single-clause insert-only MERGE can use MergeRows to defer " +
+        "failures detected by an analysis-time constant-folding probe. At runtime, deferred " +
+        "values are evaluated only for rows the clause selects, and deferred conditions only " +
+        "for unmatched source rows that reach the clause. Subquery and window " +
+        "values, scalar Python or external UDFs in values or conditions, and queries excluding " +
+        "ConstantFolding keep the Project plan and eager folding. String-valued folds of current " +
+        "catalog, database, path or user functions in conditions keep source filtering when the " +
+        "probe finds no failing constant; folds exposed by resolving those functions stay " +
+        "eager. A deferred condition keeps the full source filter when ON or source-plan " +
+        "expressions may fail on rejected rows. That condition retains eager folding, while " +
+        "failed values can still use MergeRows. " +
+        "The probe can miss failures exposed by later optimizer rewrites, including those " +
+        "for NULLIF and BETWEEN. SpecialDatetimeValues eagerly evaluates strings cast to DATE, " +
+        "TIMESTAMP or TIMESTAMP_NTZ before constant folding, so failing string expressions " +
+        "in those casts are not deferred. Code generation can evaluate constant arguments, " +
+        "such as the scale of round or bround, before any row selects the clause. The fallback " +
+        "can prevent source-condition pushdown and filters inferred for the target, causing " +
+        "additional source or target partitions to be scanned. Reading rows or files that " +
+        "a filter would skip can also fail on malformed data or unreadable files. It can prevent " +
+        "nested-field pruning of source columns and elimination of repeated subexpressions " +
+        "in generated action projections that retain foldable constants. " +
+        "It can also require an extra shuffle and sort to " +
+        "satisfy the write's distribution and ordering, increasing scan, join, write and " +
+        "per-row evaluation work. " +
+        "When false, it keeps the Project rewrite and eager constant folding without the " +
+        "analysis-time probe.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val INSERT_INTO_NESTED_TYPE_COERCION_ENABLED =
     buildConf("spark.sql.insertNestedTypeCoercion.enabled")
       .internal()
@@ -11407,6 +11475,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def exchangeReuseEnabled: Boolean = getConf(EXCHANGE_REUSE_ENABLED)
 
   def subqueryReuseEnabled: Boolean = getConf(SUBQUERY_REUSE_ENABLED)
+
+  def insertVariantCanonicalizationEnabled: Boolean =
+    getConf(INSERT_VARIANT_CANONICALIZATION_ENABLED)
 
   def rewriteCountDistinctConditionalEnabled: Boolean =
     getConf(REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED)
