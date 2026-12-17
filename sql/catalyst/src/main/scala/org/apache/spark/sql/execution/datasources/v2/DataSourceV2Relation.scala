@@ -143,8 +143,9 @@ case class DataSourceV2Relation(
     this(table, output, catalog, identifier, options, timeTravelSpec, None)(
       CharVarcharReadPolicy.fromConf(SQLConf.get))
 
-  private[v2] lazy val readNormalization =
-    CharVarcharReadNormalization.ofRelation(charVarcharReadMode, output)
+  private[datasources] lazy val readNormalization =
+    CharVarcharReadNormalization.ofRelation(
+      charVarcharReadMode, output, readPolicy.trustNestedNotNull)
 
   /**
    * Restore the ordinary read projection, keeping the IDs its consumers already reference.
@@ -160,7 +161,7 @@ case class DataSourceV2Relation(
           case Some(rawType) =>
             val raw = cleaned.newInstance()
             val value = CharVarcharUtils.addPaddingForScan(
-              raw, rawType, norm.mode, readPolicy.firstClassTypes)
+              raw, rawType, norm.mode, readPolicy.firstClassTypes, norm.trustNestedNotNull)
             raw -> Alias(value, attr.name)(attr.exprId, attr.qualifier, Some(attr.metadata))
           case None => cleaned -> attr
         }

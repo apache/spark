@@ -2395,10 +2395,23 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       checkAggregateRemoved(cnt, removed = false)
       checkAnswer(cnt, Seq(Row(4)))
 
-      val caseSum = sql(
-        s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
-      checkAggregateRemoved(caseSum)
-      checkAnswer(caseSum, Seq(Row(1)))
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+          val caseSum = sql(
+            s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
+          // Both modes expose the padding expression to the JDBC aggregate pushdown.
+          checkAggregateRemoved(caseSum)
+          checkAnswer(caseSum, Seq(Row(1)))
+
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+            val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
+            checkFiltersRemoved(std, removed = false)
+            checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
+            checkAnswer(std, Seq(Row(1)))
+          }
+        }
+      }
 
       val grp = sql(s"SELECT flag, COUNT(*) FROM $table GROUP BY flag")
       checkAggregateRemoved(grp, removed = false)
@@ -2417,12 +2430,41 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           "PushedFilters: [flag IS NOT NULL, (RPAD(flag, 5, ' ')) = 'Y    ']")
         checkAnswer(padFalse, Seq(Row(1)))
       }
+    }
+  }
 
-      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
-        val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
-        checkFiltersRemoved(std, removed = false)
-        checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
-        checkAnswer(std, Seq(Row(1)))
+  test("SPARK-62531: JDBC pushes a padded CHAR predicate with either read setting") {
+    val table = "h2.test.char_scan_pad"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+      sql(s"INSERT INTO $table VALUES (1, 'Y'), (2, 'N'), (3, NULL)")
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          val df = sql(s"SELECT id, c FROM $table WHERE c IN ('Y', 'Z')")
+          checkFiltersRemoved(df)
+          checkPushedInfo(df, "CHAR_READ_SIDE_PADDING(c, 5, ' ') IN ('Y    ', 'Z    ')")
+          checkAnswer(df, Seq(Row(1, "Y    ")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: a shared JDBC filter leaf does not reorder an ANSI residual") {
+    val table = "h2.test.residual_guard"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (a INT, b INT, n INT, payload BINARY)")
+      sql(s"INSERT INTO $table VALUES (0, 1, 0, X'78'), (1, 1, 1, X'78')")
+      withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "false",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // H2 accepts the first OR and returns the second. Its residual must stay ahead of the
+        // untranslated DIV; sharing a = 1 does not make the second OR a rewrite of the first.
+        val df = sql(s"SELECT n FROM $table WHERE 1 DIV n > 0 AND (a = 1 OR b = 1) " +
+          "AND ((a = 1 AND n > 0) OR crc32(payload) = 0)")
+        checkAnswer(df, Row(1))
       }
     }
   }
@@ -3646,10 +3688,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           df.collect()
         },
         "v2" -> (() => sql("SELECT * FROM h2.test.people").collect()))
-      reads.foreach { case (name, read) =>
-        driverConnections.set(0)
-        read()
-        assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        reads.foreach { case (name, read) =>
+          driverConnections.set(0)
+          read()
+          assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+        }
       }
     } finally {
       JdbcDialects.unregisterDialect(countingDialect)
@@ -3700,14 +3746,18 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     JdbcDialects.unregisterDialect(h2Dialect)
     try {
       JdbcDialects.registerDialect(overrideDialect)
-      val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
-      assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
+        assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
 
-      metadataConnectionUrls.clear()
-      val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
-      assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+        metadataConnectionUrls.clear()
+        val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
+        assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+      }
     } finally {
       JdbcDialects.unregisterDialect(overrideDialect)
       JdbcDialects.registerDialect(h2Dialect)
