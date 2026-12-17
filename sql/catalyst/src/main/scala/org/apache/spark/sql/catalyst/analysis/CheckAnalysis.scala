@@ -1109,7 +1109,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               case rowLevelWrite: RowLevelWrite => rowLevelWrite.checkProjectionOrdinals()
               case _ =>
             }
-            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
+            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(Seq(f.name), f.dataType))
             // A table that accepts any schema skips the check that the query matches the table,
             // so a FILE without a qualifier in the query would reach the connector, which may
             // evolve its schema from the data and store it.
