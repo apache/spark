@@ -124,9 +124,14 @@ private[spark] class TaskSchedulerImpl(
   // TaskSetManagers are not thread safe, so any access to one should be synchronized
   // on this class.  Protected by `this`
   private val taskSetsByStageIdAndAttempt = new HashMap[Int, HashMap[Int, TaskSetManager]]
-  // Track loss from submission until DAGScheduler removes the stage. A zombie may still have
-  // outstanding tasks after that, but their late loss notifications must not recreate the entry.
-  private val pipelinedStageExecutorLoss = new HashMap[Int, Boolean]
+
+  // A peer can retire the TaskSetManager while an indirect result is still being fetched.
+  // Keep loss information until DAGScheduler removes the stage, not just until taskSetFinished.
+  private class PipelinedStageState {
+    var executorLost = false
+    val fetchingResults = new HashMap[Long, String] // task ID -> executor ID
+  }
+  private val pipelinedStages = new HashMap[Int, PipelinedStageState]
 
   // keyed by taskset
   // value is true if the task set has not rejected any resources due to locality
@@ -341,7 +346,7 @@ private[spark] class TaskSchedulerImpl(
       val manager = createTaskSetManager(taskSet, maxTaskFailures)
       val stage = taskSet.stageId
       if (taskSet.isPipelined) {
-        pipelinedStageExecutorLoss(stage) = false
+        pipelinedStages(stage) = new PipelinedStageState
       }
       val stageTaskSets =
         taskSetsByStageIdAndAttempt.getOrElseUpdate(stage, new HashMap[Int, TaskSetManager])
@@ -994,12 +999,30 @@ private[spark] class TaskSchedulerImpl(
 
   def handleTaskGettingResult(taskSetManager: TaskSetManager, tid: Long): Unit = synchronized {
     taskSetManager.handleTaskGettingResult(tid)
+    val stageId = taskSetManager.taskSet.stageId
+    pipelinedStages.get(stageId).foreach { stage =>
+      // Only an indirect result still needs its executor after FINISHED. The executor may
+      // already have been removed while the result was queued for deserialization.
+      val executorId = taskSetManager.taskInfos(tid).executorId
+      if (executorIdToRunningTaskIds.contains(executorId)) {
+        stage.fetchingResults(tid) = executorId
+      } else {
+        recordPipelinedStageExecutorLoss(stageId)
+      }
+    }
+  }
+
+  private def finishResultFetch(taskSet: TaskSet, tid: Long): Unit = {
+    if (taskSet.isPipelined) {
+      pipelinedStages.get(taskSet.stageId).foreach(_.fetchingResults -= tid)
+    }
   }
 
   def handleSuccessfulTask(
       taskSetManager: TaskSetManager,
       tid: Long,
       taskResult: DirectTaskResult[_]): Unit = synchronized {
+    finishResultFetch(taskSetManager.taskSet, tid)
     taskSetManager.handleSuccessfulTask(tid, taskResult)
   }
 
@@ -1008,6 +1031,7 @@ private[spark] class TaskSchedulerImpl(
       tid: Long,
       taskState: TaskState,
       reason: TaskFailedReason): Unit = synchronized {
+    finishResultFetch(taskSetManager.taskSet, tid)
     taskSetManager.handleFailedTask(tid, taskState, reason)
     if (!taskSetManager.isZombie && !taskSetManager.someAttemptSucceeded(tid)) {
       // Need to revive offers again now that the task set manager state has been updated to
@@ -1200,6 +1224,13 @@ private[spark] class TaskSchedulerImpl(
     executorIdToRunningTaskIds.remove(executorId).foreach { taskIds =>
       logDebug("Cleaning up TaskScheduler state for tasks " +
         s"${taskIds.mkString("[", ",", "]")} on failed executor $executorId")
+      // FINISHED already removed these attempts from taskIds. Record the loss before a peer's
+      // TaskSetFailed reaches DAGScheduler, but let the getter finish: the fetch may succeed.
+      pipelinedStages.foreach { case (stageId, stage) =>
+        if (stage.fetchingResults.valuesIterator.contains(executorId)) {
+          recordPipelinedStageExecutorLoss(stageId)
+        }
+      }
       if (reason == LossReasonPending) {
         // Only these attempts still owe a terminal status. Abort their pipelined groups now,
         // before peers fail on broken connections, but let rootPool.executorLost report each
@@ -1267,13 +1298,11 @@ private[spark] class TaskSchedulerImpl(
   }
 
   private[scheduler] def recordPipelinedStageExecutorLoss(stageId: Int): Unit = synchronized {
-    if (pipelinedStageExecutorLoss.contains(stageId)) {
-      pipelinedStageExecutorLoss(stageId) = true
-    }
+    pipelinedStages.get(stageId).foreach(_.executorLost = true)
   }
 
   private[scheduler] def clearPipelinedStageExecutorLoss(stageId: Int): Unit = synchronized {
-    pipelinedStageExecutorLoss -= stageId
+    pipelinedStages -= stageId
   }
 
   /**
@@ -1285,7 +1314,7 @@ private[spark] class TaskSchedulerImpl(
   private[scheduler] def hasLostExecutorWithLiveTask(
       stageIds: scala.collection.Set[Int]): Boolean = synchronized {
     stageIds.exists { stageId =>
-      pipelinedStageExecutorLoss.getOrElse(stageId, false) ||
+      pipelinedStages.get(stageId).exists(_.executorLost) ||
         taskSetsByStageIdAndAttempt.get(stageId).exists(_.values.exists { tsm =>
           tsm.runningTasksSet.iterator.flatMap(taskIdToExecutorId.get).exists { execId =>
             !SparkContext.isDriver(execId) &&
