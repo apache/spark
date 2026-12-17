@@ -569,11 +569,14 @@ deterministic, stays after the watermark. The watermark then follows only the ro
 is applied before it. For example, in both
 `words.withWatermark("timestamp", "10 minutes").where("word = 'dog'")` and
 `words.withWatermark("timestamp", "10 minutes").where("word = 'dog' AND timestamp > '2026-12-01'")`,
-the watermark follows only the rows for `dog`. Such a watermark is never later than one that
-follows every row, so no additional rows are dropped as late, but the output can be delayed. Under
-the default `min` policy for [multiple watermarks](#policy-for-handling-multiple-watermarks), an
-input whose rows rarely pass such a filter can hold back the global watermark, and with it the
-output of the whole query.
+the watermark follows only the rows for `dog`. The same holds for a part of a join condition that
+reads only one input, and for a filter that Spark derives from a join, such as `isnotnull` on a
+join key: Spark applies them before that input's watermark under the same rule, so the watermark
+follows only the rows that pass them. Such a watermark is never later than one that follows every
+row, so no additional rows are dropped as late, but the output can be delayed. Under the default
+`min` policy for [multiple watermarks](#policy-for-handling-multiple-watermarks), an input whose
+rows rarely pass such a filter or join condition can hold back the global watermark, and with it
+the output of the whole query.
 
 When the watermark should follow only the rows that pass, write the filter, or the parts of it that
 do not reference the event-time column, before `withWatermark`, so that the query states it. When
