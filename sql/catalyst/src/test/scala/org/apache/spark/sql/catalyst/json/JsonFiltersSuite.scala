@@ -38,7 +38,7 @@ class JsonFiltersSuite extends StructFiltersSuite {
     // The predicate is not evaluated again for a repeated field.
     row.update(0, 0)
     assert(!jsonFilters.skipRow(row, 0))
-    // The next row counts the field again.
+    // The next row counts the field again, and applies the predicate to it.
     jsonFilters.reset()
     assert(jsonFilters.skipRow(row, 0))
   }
@@ -56,12 +56,58 @@ class JsonFiltersSuite extends StructFiltersSuite {
     assert(!jsonFilters.skipRow(row, 0))
     row.update(1, 2)
     assert(!jsonFilters.skipRow(row, 1))
-    // {"a": 1, "a": 1, "b": 3}: the predicate is applied once `b` is set.
+    // {"a": 1, "a": 1, "b": 3, "a": 5}: the predicate is not applied once `b` is set because
+    // `a` has been repeated, and a later `a` satisfies the predicate.
     jsonFilters.reset()
     row.setNullAt(1)
+    row.update(0, 1)
     assert(!jsonFilters.skipRow(row, 0))
     assert(!jsonFilters.skipRow(row, 0))
     row.update(1, 3)
+    assert(!jsonFilters.skipRow(row, 1))
+    row.update(0, 5)
+    assert(!jsonFilters.skipRow(row, 0))
+    // {"a": 1, "b": 3}: without a repeated field, the predicate is applied once `b` is set.
+    jsonFilters.reset()
+    row.setNullAt(1)
+    row.update(0, 1)
+    assert(!jsonFilters.skipRow(row, 0))
+    row.update(1, 3)
     assert(jsonFilters.skipRow(row, 1))
+  }
+
+  test("only a repeated field that a predicate refers to stops applying predicates") {
+    val jsonFilters = new JsonFilters(
+      Seq(sources.IsNotNull("a"), sources.EqualTo("id", 1)),
+      StructType.fromDDL("a INT, c INT, id INT"))
+    val row = new GenericInternalRow(3)
+    // {"c": 1, "c": 2, "id": 0}: no predicate refers to `c`, so `id` = 1 is applied.
+    jsonFilters.reset()
+    row.update(1, 1)
+    assert(!jsonFilters.skipRow(row, 1))
+    row.update(1, 2)
+    assert(!jsonFilters.skipRow(row, 1))
+    row.update(2, 0)
+    assert(jsonFilters.skipRow(row, 2))
+    // {"a": 1, "a": 2, "id": 0, "id": 1}: the repeat of `a` stops applying all predicates,
+    // including `id` = 1.
+    jsonFilters.reset()
+    row.setNullAt(1)
+    row.setNullAt(2)
+    row.update(0, 1)
+    assert(!jsonFilters.skipRow(row, 0))
+    row.update(0, 2)
+    assert(!jsonFilters.skipRow(row, 0))
+    row.update(2, 0)
+    assert(!jsonFilters.skipRow(row, 2))
+    row.update(2, 1)
+    assert(!jsonFilters.skipRow(row, 2))
+    // {"a": 1, "id": 0}: the next row applies the predicates again.
+    jsonFilters.reset()
+    row.setNullAt(2)
+    row.update(0, 1)
+    assert(!jsonFilters.skipRow(row, 0))
+    row.update(2, 0)
+    assert(jsonFilters.skipRow(row, 2))
   }
 }
