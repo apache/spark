@@ -5000,9 +5000,12 @@ object SQLConf {
       .doc("When true, a streaming query in which an operator that drops late rows follows a " +
         "stream-stream join, and the operator's event time can come from an input of the join " +
         "that has a watermark but no state cutoff on that event time, only logs a warning " +
-        "instead of failing. Such an input is never evicted: the join keys have no watermark, " +
-        "and either no range condition bounds it by the other input's watermark or its event " +
-        "time is only inside a struct, array or map column. Such a query can drop joined rows " +
+        "instead of failing. Such an input is either never evicted or evicted by another of " +
+        "its TIMESTAMP columns, or by one of its columns cast to TIMESTAMP, that the join " +
+        "condition bounds, so that its state keeps rows of any event time: the join keys have " +
+        "no watermark, and either no range condition bounds its event time by the other " +
+        "input's watermark or its event time is only inside a struct, array or map column. " +
+        "Such a query can drop joined rows " +
         "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
         "not checked: when that key is the input's event-time column plus one constant that " +
         "moves it forward, the join's output watermark accounts for the shift, and other keys " +
@@ -5027,24 +5030,6 @@ object SQLConf {
         "checkpoint written before this conf existed restores true, so that a query restarted " +
         "from it keeps the eviction of its earlier version in every micro-batch, including one " +
         "that it runs again after a failure, until the query starts from a new checkpoint.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .booleanConf
-      .createWithDefault(false)
-
-  val STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS =
-    buildConf("spark.sql.streaming.join.legacy.ignoreCastBounds")
-      .internal()
-      .doc("When true, a stream-stream join does not evict the state of an input with its own " +
-        "watermark by a column cast to TIMESTAMP that the join condition bounds, such as " +
-        "CAST(leftDate AS TIMESTAMP). Such an input is then evicted as by versions without that " +
-        "eviction: by its event time when spark.sql.streaming.join.legacy.evictByEventTime is " +
-        "true or spark.sql.streaming.statefulOperator.allowMultiple is false, and otherwise not " +
-        "at all, so that an outer join that emits its unmatched rows fails at its first " +
-        "micro-batch and an inner or left semi join keeps its state. A new checkpoint records " +
-        "false. A checkpoint written before this conf existed restores true, " +
-        "so that a query restarted from it keeps the eviction of its earlier version in every " +
-        "micro-batch, until the query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

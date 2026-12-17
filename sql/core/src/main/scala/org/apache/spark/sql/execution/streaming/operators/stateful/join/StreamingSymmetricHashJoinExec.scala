@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
-import org.apache.spark.internal.LogKeys.{CONFIG, JOIN_SIDE, JOIN_TYPE}
+import org.apache.spark.internal.LogKeys.{JOIN_SIDE, JOIN_TYPE}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
@@ -355,9 +355,6 @@ case class StreamingSymmetricHashJoinExec(
    *    watermark, which earlier versions took;
    *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
    *    without limit;
-   *  - for an input that a new checkpoint evicts by a column cast to TIMESTAMP, which happens
-   *    here only while `spark.sql.streaming.join.legacy.ignoreCastBounds` is true, the error and
-   *    the warning say so instead, and give a new checkpoint as the remedy;
    *  - an input that the condition does not bound at all, which the analysis accepts for one
    *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
@@ -385,35 +382,20 @@ case class StreamingSymmetricHashJoinExec(
           case JoinStateEviction.NotEvicted
               if stateEviction(side, evictionRules.copy(wholeInputFallback = true)) !=
                 JoinStateEviction.NotEvicted =>
-            // In this case the rules of this run differ from a new checkpoint's only in that
-            // they may ignore casts, so a new checkpoint evicts the input only by a cast that
-            // ignoreCastBounds keeps eviction from using.
-            val castIgnored = newEviction(side) != JoinStateEviction.NotEvicted
             if (emitsUnmatchedRows(side)) {
-              val subClass = if (castIgnored) "IGNORED_CAST_BOUND" else "UNEVALUABLE_BOUND"
               throw new AnalysisException(
-                errorClass = s"STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.$subClass",
+                errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.UNEVALUABLE_BOUND",
                 messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
-            }
-            val cause = if (castIgnored) {
-              log"its join condition bounds it through a column cast to TIMESTAMP, but state " +
-                log"eviction does not evict by that cast while " +
-                log"`${MDC(CONFIG, SQLConf.STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS.key)}` is " +
-                log"true, as a checkpoint written before that config existed restores it. Start " +
-                log"the query from a new checkpoint, with that config false, to evict that input " +
-                log"by the cast."
-            } else {
-              log"its join condition bounds it only through a column or expression that state " +
-                log"eviction cannot evaluate exactly, such as a numeric column, a cast to " +
-                log"TIMESTAMP that can fail on a malformed value outside TRY mode, or arithmetic " +
-                log"inside a cast. Bound the event time of that input, or a TIMESTAMP column of " +
-                log"it, by the other input's watermark, for example a column that " +
-                log"`timestamp_seconds` computes before the join, or use `try_cast` for a cast " +
-                log"that can fail."
             }
             logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
               log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
-              log"without limit: " + cause)
+              log"without limit: its join condition bounds it only through a column or " +
+              log"expression that state eviction cannot evaluate exactly, such as a numeric " +
+              log"column, a cast to TIMESTAMP that can fail on a malformed value outside TRY " +
+              log"mode, or arithmetic inside a cast. Bound the event time of that input, or a " +
+              log"TIMESTAMP column of it, by the other input's watermark, for example a column " +
+              log"that `timestamp_seconds` computes before the join, or use `try_cast` for a " +
+              log"cast that can fail.")
           // A restored checkpoint evicts by the event time with the cutoff solved over the whole
           // input. That cutoff is at or below the event time's own one when the condition bounds
           // the event time, so only an input that a new checkpoint evicts otherwise can miss
@@ -457,8 +439,7 @@ case class StreamingSymmetricHashJoinExec(
 
   /** How a new checkpoint would evict the input. */
   private def newEviction(side: JoinSide): JoinStateEviction = stateEviction(side,
-    evictionRules.copy(evictByBoundedColumn = true, evictByCast = true,
-      wholeInputFallback = false))
+    evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
 
   private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
     case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true

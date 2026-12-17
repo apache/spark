@@ -499,7 +499,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
     val left = Seq(leftTime, expiry, leftDate)
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      evictByCast = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
       wholeInputFallback = false, anySignCutoffs = false)
     // The rules that a checkpoint of an earlier version restores.
     val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
@@ -560,7 +560,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
 
   test("eviction rules from the confs") {
     val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-      evictByCast = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
       wholeInputFallback = false, anySignCutoffs = false)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
     val legacyMode = earlier.copy(legacyMode = true)
@@ -585,9 +585,6 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key -> "true") {
       assert(JoinEvictionRules.fromConf(SQLConf.get) ===
         fixed.copy(seesThroughUnixTimeFunctions = false))
-    }
-    withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_CAST_BOUNDS.key -> "true") {
-      assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(evictByCast = false))
     }
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
       val earlierCutoffs = JoinEvictionRules.fromConf(SQLConf.get)
