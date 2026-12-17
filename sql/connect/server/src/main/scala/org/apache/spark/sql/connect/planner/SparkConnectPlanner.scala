@@ -282,7 +282,8 @@ class SparkConnectPlanner(
         stagedCall = staged
         plan.get
       }
-      if (cachePlan && !stagedCall) sessionHolder.usePlanCache(rel, cachePlan)(_ => plan) else plan
+      if (cachePlan && !stagedCall) sessionHolder.usePlanCache(rel, cachePlan)(_ => plan)
+      else plan
     }
   }
 

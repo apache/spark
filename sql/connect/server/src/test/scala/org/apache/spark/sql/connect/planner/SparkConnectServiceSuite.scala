@@ -1295,14 +1295,14 @@ class SparkConnectServiceSuite
       // A CALL that reads a reference in a subquery argument fails analysis before it would run.
       Seq(
         "EXECUTE IMMEDIATE 'CALL count_cat.ns.count_calls((SELECT n FROM source))'",
-        "EXECUTE IMMEDIATE concat('CALL count_cat.ns.count_calls', '((SELECT n FROM source))')"
-      ).foreach { call =>
-        val relation = withSqlReference(sqlRelation(call), sqlRelation("SELECT 7 AS n"))
-        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
-        val e = intercept[AnalysisException](handler.process(persistRequest(relation), holder))
-        assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL")
-        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
-      }
+        "EXECUTE IMMEDIATE concat('CALL count_cat.ns.count_calls', '((SELECT n FROM source))')")
+        .foreach { call =>
+          val relation = withSqlReference(sqlRelation(call), sqlRelation("SELECT 7 AS n"))
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          val e = intercept[AnalysisException](handler.process(persistRequest(relation), holder))
+          assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL")
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        }
       // A relation with references whose root is not SQL is invalid input, so it fails before
       // it is analyzed, and the CALL in its reference does not run.
       calls.foreach { call =>
@@ -1538,7 +1538,8 @@ class SparkConnectServiceSuite
             parameters = Map.empty)
           assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
           val query = withSqlReference(
-            sqlRelation("EXECUTE IMMEDIATE 'SELECT ? AS n' USING 7"), sqlRelation("SELECT 1"))
+            sqlRelation("EXECUTE IMMEDIATE 'SELECT ? AS n' USING 7"),
+            sqlRelation("SELECT 1"))
           try {
             handler.process(persistRequest(query), holder)
             assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
