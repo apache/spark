@@ -697,7 +697,10 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
         "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
         "'checksum', CAST(NULL AS STRING)) AS FILE) AS f)")
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           Seq("f.uri" -> "v.f", "s.f.uri" -> "v.s.`f`").foreach { case (except, column) =>
             checkError(
               exception = intercept[AnalysisException](sql(s"SELECT * EXCEPT ($except) FROM v")),
@@ -712,7 +715,10 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
       withTempView("v_nested") {
         sql("CREATE TEMPORARY VIEW v_nested AS SELECT map('k', f) AS m, array(f) AS files FROM v")
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             Seq("m.k" -> "v_nested.m['k']", "files.uri" -> "v_nested.files['uri']")
               .foreach { case (except, column) =>
                 checkError(
