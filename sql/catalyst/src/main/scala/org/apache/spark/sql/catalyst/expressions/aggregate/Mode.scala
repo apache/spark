@@ -25,10 +25,10 @@ import org.apache.spark.sql.catalyst.expressions.Cast.toSQLExpr
 import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.catalyst.types.PhysicalDataType
-import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, GenericArrayData, MapData, UnsafeRowUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, GenericArrayData, MapData, TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BooleanType, DataType, DoubleType, FloatType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BooleanType, DataType, DoubleType, FloatType, MapType, StringType, StructType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.OpenHashMap
@@ -159,6 +159,9 @@ case class Mode(
   override def checkInputDataTypes(): TypeCheckResult =
     if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
       FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else if (reverseOpt.isDefined && child.dataType.existsRecursively(_ == VariantType)) {
+      // Restrict this check to VARIANT because mode supports tie-breaking on maps.
+      TypeUtils.checkForOrderingExpr(child.dataType, prettyName)
     } else {
       super.checkInputDataTypes()
     }

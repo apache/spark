@@ -1403,6 +1403,22 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     )
   }
 
+  test("mode cannot break ties on a variant or a type containing a variant") {
+    val df = sql("SELECT parse_json('1') AS v")
+    Seq("v", "array(v)", "struct(v)", "map(1, v)").foreach { input =>
+      Seq(
+        s"mode($input, true)",
+        s"mode() WITHIN GROUP (ORDER BY $input)",
+        s"mode() WITHIN GROUP (ORDER BY $input DESC)").foreach { expr =>
+        val e = intercept[AnalysisException] {
+          df.selectExpr(expr)
+        }
+        assert(e.getCondition == "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", e.getMessage)
+        assert(e.getMessageParameters.get("functionName") == toSQLId("mode"), e.getMessage)
+      }
+    }
+  }
+
   test("recursive variant_explode reuses its iterator") {
     val input = VariantExpressionEvalUtils.parseJson(UTF8String.fromString("[1,2]"))
     val output = VariantExplode.variantExplodeRecursive(input, isNull = false)
