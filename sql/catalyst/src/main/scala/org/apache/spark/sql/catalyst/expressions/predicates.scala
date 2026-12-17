@@ -1420,12 +1420,7 @@ case class ExactDecimalComparison(original: Expression, replacement: Expression)
       original.withNewChildren(prettyChildren).sql
   }
 
-  // Shows the references of a `With` as their definitions, as their ids vary between runs.
-  override def toString: String = replacement.transform {
-    case With(child, defs) => child.transform {
-      case ref: CommonExpressionRef => defs.find(_.id == ref.id).map(_.child).getOrElse(ref)
-    }
-  }.toString
+  override def toString: String = replacement.toString
 
   override protected def withNewChildInternal(newChild: Expression): ExactDecimalComparison =
     copy(replacement = newChild)

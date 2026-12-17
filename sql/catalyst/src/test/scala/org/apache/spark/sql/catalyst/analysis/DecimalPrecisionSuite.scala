@@ -186,6 +186,11 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
             LessThan(constantItems(1), constantItems(1))))))
       }
     }
+    // An integral item is cast once, straight to the common type.
+    val castTwo = Cast(Literal(2), DecimalType(38, 3))
+    checkExact(In(a, Seq(constant, Literal(2))), And(In(castA, Seq(constant, castTwo)),
+      Or(EqualNullSafe(floorA, ceilA),
+        Or(LessThan(constant, constant), LessThan(castTwo, castTwo)))))
     // A value-rounded IN with a column item compares the value with each item exactly, so that
     // every exact check refers to the items too.
     checkExact(In(a, Seq(c, d)), And(In(castA, Seq(c, Cast(d, DecimalType(38, 3)))),

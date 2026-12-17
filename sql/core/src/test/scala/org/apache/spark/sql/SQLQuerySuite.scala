@@ -3452,9 +3452,19 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         val bs = rows.map(_._2) :+ "1.0"
         val joinCount = as.flatMap(a => bs.map(equal(a, _))).count(identity)
         checkAnswer(sql("SELECT count(*) FROM t l JOIN t r ON l.a = r.b"), Row(joinCount))
-        // IN / NOT IN subqueries with the rounded column as the value (a, d) and as the
-        // subquery column (b, q): uncorrelated, correlated, empty, and with a NULL in the
-        // subquery, with and without a match.
+        // A correlated <=> compares both bounds null-safely, so rows where both are NULL match.
+        checkAnswer(
+          sql("SELECT id FROM t l WHERE EXISTS " +
+            "(SELECT 1 FROM t r WHERE r.id = l.id AND r.b <=> l.a)"),
+          table.filter { case (_, r) =>
+            (r("a"), r("b")) match {
+              case (Some(x), Some(y)) => x.compare(y) == 0
+              case (x, y) => x.isEmpty && y.isEmpty
+            }
+          }.map(r => Row(r._1)))
+        // IN / NOT IN subqueries with the rounded column (a, d) as the value, as in a IN
+        // (SELECT b), and as the subquery column, as in b IN (SELECT a): uncorrelated, correlated,
+        // empty, and with a NULL in the subquery, with and without a match.
         Seq("a" -> "b", "b" -> "a", "d" -> "q", "q" -> "d").foreach { case (v, c) =>
           def ids(matches: Map[String, Option[BigDecimal]] => Boolean): Seq[Row] =
             table.filter(r => matches(r._2)).map(r => Row(r._1))
@@ -3539,6 +3549,14 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           assert(roundings(df).isEmpty, predicate)
           assert(narrowingCasts(df).nonEmpty, predicate)
         }
+        // An explicit cast to the common type keeps the rounding comparison.
+        val explicitCast = sql("SELECT CAST(CAST(1.0005 AS DECIMAL(38, 6)) AS DECIMAL(38, 3)) = " +
+          "CAST(1.001 AS DECIMAL(38, 3)), " +
+          "CAST(1.0005 AS DECIMAL(38, 6)) = CAST(1.001 AS DECIMAL(38, 3))")
+        val Seq(withCast, withoutCast) = explicitCast.queryExecution.analyzed.expressions
+        assert(!withCast.exists(_.isInstanceOf[ExactDecimalBound]), withCast)
+        assert(withoutCast.exists(_.isInstanceOf[ExactDecimalBound]), withoutCast)
+        checkAnswer(explicitCast, Row(true, false))
         val subqueryInequality = sql("SELECT b > (SELECT avg(b) FROM t) FROM t")
         assert(roundings(subqueryInequality).nonEmpty)
         assert(narrowingCasts(subqueryInequality).isEmpty)
@@ -3752,6 +3770,19 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             df
           }
           checkAnswer(cteSubquery, Seq(Row(0, null), Row(1, 2L), Row(2, null), Row(3, 1L)))
+        }
+        // The single-pass resolver resolves rewritten IN subqueries itself.
+        Seq(
+          "SELECT id FROM t WHERE a IN (SELECT b FROM t)" -> Seq(Row(1), Row(3)),
+          "SELECT id FROM t WHERE a NOT IN (SELECT b FROM t WHERE b IS NOT NULL)" -> Seq(Row(0)),
+          "SELECT id FROM t l WHERE l.a IN (SELECT r.b FROM t r WHERE r.id = l.id)" -> Seq(Row(1))
+        ).foreach { case (query, expectedRows) =>
+          val df = withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            val df = sql(query)
+            df.queryExecution.assertAnalyzed()
+            df
+          }
+          checkAnswer(df, expectedRows)
         }
       }
     }

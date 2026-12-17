@@ -200,6 +200,10 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
     val exact = b match {
       case _ if correlatedEquality =>
         And(compareBound(ceiling = false), compareBound(ceiling = true))
+      // TODO: In a batch equi-join, the bound checks are its residual condition, so they round
+      // the streamed operand again for every matched pair. Beside the cast equality they hold
+      // exactly when `floor(a, s) <=> ceil(a, s)`, which a rule could compute once per row below
+      // a join that is not a stream-stream join, as its stored rows need the two-sided checks.
       case _: EqualTo => equalBounds
       case _: EqualNullSafe =>
         Coalesce(Seq(equalBounds, And(IsNull(rounded), IsNull(other))))
@@ -253,21 +257,21 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val scale = Literal(commonType.scale)
             val floor = Cast(ExactDecimalBound(value, scale, ceiling = false), commonType)
             val ceil = Cast(ExactDecimalBound(value, scale, ceiling = true), commonType)
-            val items = list.map(castIfNeeded(_, commonType))
+            val items = in.list.map(castIfNeeded(_, commonType))
             // Only a NULL item makes an IN that matches no item NULL.
             val noMatch = buildBalancedPredicate(items.map(noMatchUnlessNull), Or)
             And(In(Cast(value, commonType), items), Or(EqualNullSafe(floor, ceil), noMatch))
           } else if (roundedItems.nonEmpty && !roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
             // The cast of a literal with at most `s` fraction digits is exact.
-            val (keptItems, droppedItems) = list.partition {
+            val (keptItems, droppedItems) = in.list.partition {
               case Literal(d: Decimal, t: DecimalType) if t.scale > commonType.scale =>
                 val exactValue = d.toJavaBigDecimal.setScale(commonType.scale, RoundingMode.FLOOR)
                 exactValue.compareTo(d.toJavaBigDecimal) == 0
               case _ => true
             }
             val items = keptItems.map(castIfNeeded(_, commonType))
-            val castValue = castIfNeeded(value, commonType)
+            val castValue = castIfNeeded(in.value, commonType)
             // A dropped literal cannot equal `v`, but analysis can still replace it with a
             // nullable column, e.g. when grouping by it with ROLLUP.
             val lookup = if (items.isEmpty) noMatchUnlessNull(castValue) else In(castValue, items)
@@ -282,7 +286,7 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
                 case coerced => coerced
               }
             }
-            And(In(castIfNeeded(value, commonType), list.map(castIfNeeded(_, commonType))),
+            And(In(castIfNeeded(in.value, commonType), in.list.map(castIfNeeded(_, commonType))),
               buildBalancedPredicate(equalities, Or))
           }
           exactDecimalComparison(in, exact)
@@ -306,16 +310,14 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
         val column = query.plan.output.head
         exactCommonType(Seq(value, column)).map { commonType =>
           val scale = Literal(commonType.scale)
-          def bounds(e: Expression): Seq[Expression] = {
-            val decimal = asDecimal(e, commonType)
-            val rounded = if (roundsOperand(Seq(decimal.dataType), commonType)) {
-              Seq(ExactDecimalBound(decimal, scale, ceiling = false),
-                ExactDecimalBound(decimal, scale, ceiling = true))
+          // Only a decimal can be rounded, and the cast of any other operand is exact.
+          def bounds(e: Expression): Seq[Expression] =
+            if (roundsOperand(Seq(e.dataType), commonType)) {
+              Seq(ExactDecimalBound(e, scale, ceiling = false),
+                ExactDecimalBound(e, scale, ceiling = true)).map(castIfNeeded(_, commonType))
             } else {
-              Seq(decimal, decimal)
+              Seq.fill(2)(castIfNeeded(e, commonType))
             }
-            rounded.map(castIfNeeded(_, commonType))
-          }
           val projectList = bounds(column).map(b => Alias(resolveTimeZones(b), column.name)())
           val newQuery = query.copy(plan = Project(projectList, query.plan), numCols = 2)
           exactDecimalComparison(in, InSubquery(bounds(value), newQuery))
@@ -487,7 +489,10 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
   private def castIfNeeded(expression: Expression, dataType: DataType): Expression =
     if (expression.dataType == dataType) expression else Cast(expression, dataType)
 
-  /** Casts an integral or NULL operand to a decimal, as the casts to the common type would. */
+  /**
+   * Casts an integral or NULL operand to a decimal, as the casts to the common type would, for the
+   * rewrites that compare it through [[decimalAndDecimal]] or round it.
+   */
   private def asDecimal(expression: Expression, commonType: DecimalType): Expression =
     expression.dataType match {
       case t: IntegralType => Cast(expression, DecimalType.forType(t))
