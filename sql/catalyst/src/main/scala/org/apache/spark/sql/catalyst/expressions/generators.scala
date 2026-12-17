@@ -94,13 +94,6 @@ trait Generator extends Expression {
    * Check if this generator supports code generation.
    */
   def supportCodegen: Boolean = !isInstanceOf[CodegenFallback]
-
-  /**
-   * Returns true when one input row can make more rows than fit in memory at once. Then the
-   * generated code of a Generate starts its own stage and makes the rows of one input row one at
-   * a time, as the iterator of `eval` does, instead of all at once.
-   */
-  def mayMakeManyRows: Boolean = false
 }
 
 /**
@@ -417,9 +410,6 @@ case class GapFillRows(
       Option.when(outputBinStart)(StructField("bin_start", timeColumn.dataType)) ++
       Option.when(outputIsGenerated)(StructField("is_generated", BooleanType, nullable = false)))
   }
-
-  // A long gap with a small bin width adds very many rows after one input row.
-  override def mayMakeManyRows: Boolean = true
 
   // The analyzer makes this generator with the origin of the GAP FILL clause.
   override def initQueryContext(): Option[QueryContext] = Some(origin.context)

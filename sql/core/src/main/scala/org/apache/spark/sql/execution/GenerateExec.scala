@@ -136,18 +136,18 @@ case class GenerateExec(
 
   override def supportCodegen: Boolean = generator match {
     case _: Unnest => conf.getConf(SQLConf.ENABLE_UNNEST_CODEGEN)
-    case g if g.mayMakeManyRows => g.supportCodegen && !outer
+    case g: GapFillRows => g.supportCodegen && !outer
     case g => g.supportCodegen
   }
 
   /**
    * Whether this node starts its generated stage and reads the child rows through an iterator.
-   * The loops of UNNEST and of a generator that may make many rows from one input row return
+   * The loops of UNNEST and of GAP FILL, which may make many rows from one input row, return
    * after any output row and continue on the next call, which loses rows if an operator below it
    * in the same stage holds its loop position in local variables.
    */
   private[execution] def startsCodegenStage: Boolean =
-    generator.isInstanceOf[Unnest] || generator.mayMakeManyRows
+    generator.isInstanceOf[Unnest] || generator.isInstanceOf[GapFillRows]
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
     if (startsCodegenStage) {
@@ -159,7 +159,7 @@ case class GenerateExec(
 
   protected override def doProduce(ctx: CodegenContext): String = boundGenerator match {
     case u: Unnest => codeGenUnnest(ctx, u)
-    case g if g.mayMakeManyRows => codeGenManyRows(ctx, g)
+    case g: GapFillRows => codeGenManyRows(ctx, g)
     case _ => child.asInstanceOf[CodegenSupport].produce(ctx, this)
   }
 
@@ -465,7 +465,7 @@ case class GenerateExec(
   }
 
   /**
-   * Generates the loop for a [[Generator]] that may make many rows from one input row. Like the
+   * Generates the loop for [[GapFillRows]], which may make many rows from one input row. Like the
    * UNNEST loop, it starts its stage. The current input row and the iterator over its rows are
    * fields, so the loop can return after any output row and continue on the next call, and the
    * rows of one input row are never all in memory at once. The loop also stops when a downstream
@@ -482,7 +482,7 @@ case class GenerateExec(
    * generator reads twice is declared once. The required child columns are read for every output
    * row, after the loop may have returned, so they read the field.
    */
-  private def codeGenManyRows(ctx: CodegenContext, manyRows: Expression): String = {
+  private def codeGenManyRows(ctx: CodegenContext, manyRows: GapFillRows): String = {
     val input = ctx.addMutableState(
       javaType = "scala.collection.Iterator",
       variableName = "input",

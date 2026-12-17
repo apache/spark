@@ -1266,8 +1266,7 @@ case class CollapseCodegenStages(
         b.withNewChildren(b.children.map(
           child => InputAdapter(insertWholeStageCodegen(child))))
       case g: GenerateExec if g.startsCodegenStage =>
-        // The child of an UNNEST Generate, or of a Generate whose generator may make many rows
-        // from one input row, should do codegen separately.
+        // The child of an UNNEST or a GAP FILL Generate should do codegen separately.
         g.withNewChildren(g.children.map(
           child => InputAdapter(insertWholeStageCodegen(child))))
       case p => p.withNewChildren(p.children.map(insertInputAdapter))
