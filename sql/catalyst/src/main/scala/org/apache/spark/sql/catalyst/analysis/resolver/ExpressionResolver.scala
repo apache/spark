@@ -1288,7 +1288,7 @@ class ExpressionResolver(
     // including when it refers to a column that a projection below hides.
     val existingAttributeWithId = scopes.current.getAttributeById(resultAttribute.exprId)
     val boundAttribute = if (!inOuterReferenceSubtree &&
-        attributeReference.containsTag(AttributeReferenceTreeBits.capturedChar)) {
+        attributeReference.containsTag(AttributeReferenceTreeBits.datasetColumn)) {
       existingAttributeWithId
         .orElse(scopes.current.getHiddenAttributeById(resultAttribute.exprId))
         .fold(resultAttribute)(CharPaddingMetadata.bind(resultAttribute, _))

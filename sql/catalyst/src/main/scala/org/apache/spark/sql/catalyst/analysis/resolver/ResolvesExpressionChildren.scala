@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   TernaryExpression,
   UnaryExpression
 }
-import org.apache.spark.sql.catalyst.trees.TreePattern.CAPTURED_CHAR_ATTRIBUTE
+import org.apache.spark.sql.catalyst.trees.TreePattern.DATASET_COLUMN_REFERENCE
 
 trait ResolvesExpressionChildren {
   import ResolvesExpressionChildren.withNewChildrenKeepingRuntimeMetadata
@@ -121,7 +121,7 @@ object ResolvesExpressionChildren {
   def withNewChildrenKeepingRuntimeMetadata(
       expression: Expression,
       newChildren: Seq[Expression]): Expression = {
-    if (expression.containsPattern(CAPTURED_CHAR_ATTRIBUTE)) {
+    if (expression.containsPattern(DATASET_COLUMN_REFERENCE)) {
       val newChildrenIterator = newChildren.iterator
       expression.mapChildrenWithReferenceEquality(_ => newChildrenIterator.next())
     } else {

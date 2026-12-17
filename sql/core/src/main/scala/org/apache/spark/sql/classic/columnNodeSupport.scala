@@ -222,7 +222,7 @@ private[sql] trait ColumnNodeToExpressionConverter extends (ColumnNode => Expres
   }
 
   private def needsCapture(e: NamedExpression): Boolean = e match {
-    case a: AttributeReference if !a.containsTag(AttributeReferenceTreeBits.capturedChar) =>
+    case a: AttributeReference if !a.containsTag(AttributeReferenceTreeBits.datasetColumn) =>
       val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
       a.metadata.contains(key) || a.dataType.existsRecursively {
         case s: StructType => s.fields.exists(_.metadata.contains(key))
@@ -235,7 +235,7 @@ private[sql] trait ColumnNodeToExpressionConverter extends (ColumnNode => Expres
     // Tag the captured Column, not the attribute in its originating Dataset's output.
     val ref = a.copy()(a.exprId, a.qualifier)
     ref.copyTagsFrom(a)
-    ref.setTagValue(AttributeReferenceTreeBits.capturedChar, ())
+    ref.setTagValue(AttributeReferenceTreeBits.datasetColumn, ())
     ref
   }
 

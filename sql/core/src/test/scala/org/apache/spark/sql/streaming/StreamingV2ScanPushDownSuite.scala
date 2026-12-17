@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromC
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LocalRelation, LogicalPlan, Project, Union, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
-import org.apache.spark.sql.catalyst.trees.TreePattern.CAPTURED_CHAR_ATTRIBUTE
+import org.apache.spark.sql.catalyst.trees.TreePattern.DATASET_COLUMN_REFERENCE
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{ArrayData, CharPaddingMetadata, CharVarcharUtils}
 import org.apache.spark.sql.classic.{Dataset, ExpressionUtils, SparkSession}
@@ -2158,7 +2158,7 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
         testStream(plain.where(mixed("v") === "a  "))(ProcessAllAvailable(), CheckAnswer())
         val ordinary = spark.range(1).selectExpr("cast(id AS STRING) AS k")
         assert(!ordinary.select(ordinary("k")).queryExecution.logical
-          .containsPattern(CAPTURED_CHAR_ATTRIBUTE))
+          .containsPattern(DATASET_COLUMN_REFERENCE))
       }
     }
   }

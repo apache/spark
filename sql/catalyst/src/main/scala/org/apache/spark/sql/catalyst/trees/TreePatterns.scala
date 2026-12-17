@@ -34,7 +34,6 @@ object TreePattern extends Enumeration  {
   val AVERAGE: Value = Value
   val BINARY_ARITHMETIC: Value = Value
   val BINARY_COMPARISON: Value = Value
-  val CAPTURED_CHAR_ATTRIBUTE: Value = Value
   val CASE_WHEN: Value = Value
   val CAST: Value = Value
   val CAST_TO_TIMESTAMP: Value = Value
@@ -45,6 +44,7 @@ object TreePattern extends Enumeration  {
   val CREATE_MAP: Value = Value
   val CREATE_NAMED_STRUCT: Value = Value
   val CURRENT_LIKE: Value = Value
+  val DATASET_COLUMN_REFERENCE: Value = Value
   val DATETIME: Value = Value
   val DYNAMIC_PRUNING_EXPRESSION: Value = Value
   val DYNAMIC_PRUNING_SUBQUERY: Value = Value
