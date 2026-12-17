@@ -129,7 +129,8 @@ ml_torch = [
     # We often need to install torch related packages from index-url like
     # https://download.pytorch.org/whl/cpu. This group is designed for that and
     # it should only have packages that are available from that index-url.
-    "torch",
+    # torcheval 0.0.7 uses torch.jit.script, removed in PyTorch 2.16.
+    "torch<2.16",
     "torchvision",
 ]
 
