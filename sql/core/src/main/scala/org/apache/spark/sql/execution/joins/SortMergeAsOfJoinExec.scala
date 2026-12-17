@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.BindReferences.bindReference
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, EmptyBlock,
-  ExprCode, FalseLiteral, GeneratePredicate}
+  ExprCode, FalseLiteral}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.catalyst.plans.physical._
@@ -1425,23 +1425,4 @@ private[joins] object AsOfScanStrategy {
   def apply(direction: AsOfJoinDirection): AsOfScanStrategy = of(direction).getOrElse {
     throw SparkException.internalError(s"The $direction AS-OF join has no ordered scan")
   }
-}
-
-/**
- * Builds a predicate whose AND, OR and IF still skip the parts they do not need. The generated
- * predicate skips subexpression elimination, which would run a repeated part first. The
- * interpreted fallback, used when code generation is off or fails, keeps subexpression
- * elimination, but runs a shared part only when an operand reaches it.
- */
-private[joins] object ShortCircuitPredicate
-    extends CodeGeneratorWithInterpretedFallback[Expression, BasePredicate] {
-
-  def create(e: Expression, inputSchema: Seq[Attribute]): BasePredicate =
-    createObject(bindReference(e, inputSchema))
-
-  override protected def createCodeGeneratedObject(in: Expression): BasePredicate =
-    GeneratePredicate.generate(in, useSubexprElimination = false)
-
-  override protected def createInterpretedObject(in: Expression): BasePredicate =
-    InterpretedPredicate(in)
 }

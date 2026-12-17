@@ -25,7 +25,7 @@ import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, LogicalExpressions, NamedReference, SortDirection, SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{InputPartition, Scan, ScanBuilder}
+import org.apache.spark.sql.connector.read.{InputPartition, LocalScan, Scan, ScanBuilder}
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, DeltaBatchWrite, DeltaWrite, DeltaWriteBuilder, DeltaWriter, DeltaWriterFactory, LogicalWriteInfo, PhysicalWriteInfo, RequiresDistributionAndOrdering, RowLevelOperation, RowLevelOperationBuilder, RowLevelOperationInfo, SupportsColumnUpdates, SupportsDelta, Write, WriteBuilder, WriterCommitMessage}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
@@ -85,6 +85,7 @@ class InMemoryRowLevelOperationTable private[catalog] (
   private final val SPLIT_UPDATES = "split-updates"
   private final val NO_METADATA = "no-metadata"
   private final val USE_CATALYST_RUNTIME_FILTERING = "use-catalyst-runtime-filtering"
+  private final val USE_LOCAL_ROW_LEVEL_SCAN = "use-local-row-level-scan"
   private final val COLUMN_UPDATE = "column-update"
   private final val COLUMN_UPDATE_REQ_ATTRS = "column-update-req-attrs"
   private final val COLUMN_UPDATE_COW = "column-update-cow"
@@ -785,6 +786,21 @@ class InMemoryRowLevelOperationTable private[catalog] (
           options: CaseInsensitiveStringMap): BatchScanBaseClass = {
         if (useCatalystRuntimeFiltering) {
           InMemoryCatalystRowLevelBatchScan(partitions, readSchema, tableSchema, options)
+        } else if (properties.getOrDefault(USE_LOCAL_ROW_LEVEL_SCAN, "false").toBoolean) {
+          // Keep the runtime filter attributes and read schema; only change how rows reach Spark.
+          new InMemoryBatchScan(partitions, readSchema, tableSchema, options) with LocalScan {
+            override def rows(): Array[InternalRow] = {
+              val factory = createReaderFactory()
+              planInputPartitions().flatMap { partition =>
+                val reader = factory.createReader(partition)
+                try {
+                  Iterator.continually(reader).takeWhile(_.next()).map(_.get().copy()).toList
+                } finally {
+                  reader.close()
+                }
+              }
+            }
+          }
         } else {
           super.createScan(partitions, readSchema, tableSchema, options)
         }

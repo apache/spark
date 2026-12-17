@@ -562,6 +562,12 @@
     ],
     "sqlState" : "22001"
   },
+  "BUCKETING_MISMATCH" : {
+    "message" : [
+      "Specified bucketing does not match that of the existing table <tableName>. Specified bucketing: <specifiedBucketing>. Existing bucketing: <existingBucketing>."
+    ],
+    "sqlState" : "42P10"
+  },
   "BUCKET_COLUMN_IN_PARTITION_COLUMNS" : {
     "message" : [
       "Bucketing column <bucketColumn> should not be part of partition columns <partitionColumns>."
@@ -916,6 +922,24 @@
       "<message>. Use <func> to tolerate invalid input string and return NULL instead."
     ],
     "sqlState" : "22007"
+  },
+  "CANNOT_READ_VIEW_AS_STREAM" : {
+    "message" : [
+      "Cannot read the view <viewName> as a stream:"
+    ],
+    "subClass" : {
+      "BATCH_TEMP_VIEW" : {
+        "message" : [
+          "It is a temporary view of a batch query, which can only be read as a batch, for example with `spark.read.table` or in a FROM clause without the STREAM keyword."
+        ]
+      },
+      "PERMANENT_VIEW" : {
+        "message" : [
+          "Streaming reads of permanent views are not supported."
+        ]
+      }
+    },
+    "sqlState" : "42KDE"
   },
   "CANNOT_READ_ZIP_ENTRY" : {
     "message" : [
@@ -1302,6 +1326,12 @@
     ],
     "sqlState" : "42703"
   },
+  "COLUMN_NOT_FOUND_IN_EXISTING_COLUMNS" : {
+    "message" : [
+      "<columnType> column <columnName> not found in existing columns (<validColumnNames>)."
+    ],
+    "sqlState" : "42703"
+  },
   "COLUMN_ORDINAL_OUT_OF_BOUNDS" : {
     "message" : [
       "Column ordinal out of bounds. The number of columns in the table is <attributesLength>, but the column ordinal is <ordinal>.",
@@ -1405,6 +1435,12 @@
     ],
     "sqlState" : "KD009"
   },
+  "CONFLICTING_EXTRA_OPTION_WITH_TABLE_PROPERTY" : {
+    "message" : [
+      "Failed to resolve the data source for the table <table> because its serde property has the duplicated key <key> with an extra option specified for this scan. To fix this, set <config> to `false` to ignore the extra options, or resolve the conflicting values of the same key."
+    ],
+    "sqlState" : "42710"
+  },
   "CONFLICTING_PARTITION_COLUMN_NAMES" : {
     "message" : [
       "Conflicting partition column names detected:",
@@ -1423,6 +1459,12 @@
       "Please use a different name for the partition column."
     ],
     "sqlState" : "KD009"
+  },
+  "CONFLICTING_PATH_OPTION" : {
+    "message" : [
+      "The 'path' option is set, and <method>() is called with a path. Either remove the 'path' option, or call <method>() without a path. To let the path override the 'path' option, set <config> to \"true\"."
+    ],
+    "sqlState" : "42613"
   },
   "CONFLICTING_PIPELINE_FLOW_CASE_SENSITIVITY" : {
     "message" : [
@@ -2584,6 +2626,12 @@
     ],
     "sqlState" : "42K02"
   },
+  "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND" : {
+    "message" : [
+      "The column <columnName> in the data source option <option> does not exist in the schema <schema>."
+    ],
+    "sqlState" : "42703"
+  },
   "DATA_SOURCE_ROW_ID_SCHEMA_NOT_IMPLEMENTED" : {
     "message" : [
       "<class> does not implement rowIdSchema."
@@ -3404,6 +3452,96 @@
     ],
     "sqlState" : "39000"
   },
+  "GAP_FILL_ARGUMENT_TYPE_MISMATCH" : {
+    "message" : [
+      "The <clause> expression type <argType> must match the time column type <timeType>."
+    ],
+    "sqlState" : "42K09"
+  },
+  "GAP_FILL_COLUMNS_NOT_IN_INPUT" : {
+    "message" : [
+      "Column <columnName> in the GAP FILL <clause> clause is not a visible column of the input relation."
+    ],
+    "sqlState" : "42703"
+  },
+  "GAP_FILL_CONSTANT_TYPE_MISMATCH" : {
+    "message" : [
+      "The CONSTANT value of type <valueType> cannot be cast to type <columnType> of FILL column <columnName>."
+    ],
+    "sqlState" : "42846"
+  },
+  "GAP_FILL_CORRELATED_INPUT" : {
+    "message" : [
+      "GAP FILL is not supported on an input that references an outer query."
+    ],
+    "sqlState" : "0A000"
+  },
+  "GAP_FILL_DUPLICATE_FILL_COLUMN" : {
+    "message" : [
+      "Column <columnName> appears multiple times in the GAP FILL FILL clause."
+    ],
+    "sqlState" : "42713"
+  },
+  "GAP_FILL_INVALID_DATE_BIN_WIDTH" : {
+    "message" : [
+      "The BIN WIDTH of a DATE time column must be a whole number of days, but got <binWidth>."
+    ],
+    "sqlState" : "22023"
+  },
+  "GAP_FILL_INVALID_FILL_COLUMN" : {
+    "message" : [
+      "Column <columnName> cannot be listed in FILL because it is the time column or a PARTITION BY column."
+    ],
+    "sqlState" : "42P10"
+  },
+  "GAP_FILL_INVALID_INTERVAL_TYPE" : {
+    "message" : [
+      "The <clause> expression must be of type \"INTERVAL DAY TO SECOND\", but got <inputType>."
+    ],
+    "sqlState" : "42K09"
+  },
+  "GAP_FILL_INVALID_PARTITION_COLUMN" : {
+    "message" : [
+      "Column <columnName> cannot be listed in PARTITION BY because it is the time column."
+    ],
+    "sqlState" : "42P10"
+  },
+  "GAP_FILL_INVALID_RANGE" : {
+    "message" : [
+      "The GAP FILL range has range_start <rangeStart> greater than range_end <rangeEnd>. GAP FILL requires range_start <= range_end."
+    ],
+    "sqlState" : "22023"
+  },
+  "GAP_FILL_LINEAR_TYPE_MISMATCH" : {
+    "message" : [
+      "LINEAR in GAP FILL requires a numeric column. Column <columnName> has type <columnType>."
+    ],
+    "sqlState" : "42K09"
+  },
+  "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED" : {
+    "message" : [
+      "Metadata column <columnName> cannot be used after GAP FILL. Select it as a column of the input relation before GAP FILL, and refer to the column that GAP FILL outputs for it."
+    ],
+    "sqlState" : "0A000"
+  },
+  "GAP_FILL_REQUIRES_TOP_LEVEL_COLUMN" : {
+    "message" : [
+      "GAP FILL requires a top-level column, but <columnName> is a nested or computed field. Alias it to a top-level column in a select before GAP FILL."
+    ],
+    "sqlState" : "0A000"
+  },
+  "GAP_FILL_STREAMING_NOT_SUPPORTED" : {
+    "message" : [
+      "GAP FILL is not supported on streaming input."
+    ],
+    "sqlState" : "0A000"
+  },
+  "GAP_FILL_TIME_TYPE_MISMATCH" : {
+    "message" : [
+      "The time column in GAP FILL must be TIMESTAMP, TIMESTAMP_NTZ, or DATE. Column <columnName> has type <columnType>."
+    ],
+    "sqlState" : "42K09"
+  },
   "GENERATED_COLUMN_WITH_DEFAULT_VALUE" : {
     "message" : [
       "A column cannot have both a default value and a generation expression but column <colName> has default value: (<defaultValue>) and generation expression: (<genExpr>)."
@@ -4006,6 +4144,12 @@
       "Data columns: <dataColumns>."
     ],
     "sqlState" : "21S01"
+  },
+  "INSERT_PARTITION_SPEC_INCOMPLETE" : {
+    "message" : [
+      "The PARTITION clause of the INSERT into <tableName> does not specify the partition columns <missingPartitionColumns>. Specify every partition column of the table in the PARTITION clause, without a value for a dynamic partition column."
+    ],
+    "sqlState" : "42601"
   },
   "INSERT_REPLACE_ON_BY_NAME_NOT_ENABLED" : {
     "message" : [
@@ -4996,6 +5140,29 @@
     },
     "sqlState" : "42K0Q"
   },
+  "INVALID_HINT_PARAMETER" : {
+    "message" : [
+      "Invalid parameters for the <hintName> hint:"
+    ],
+    "subClass" : {
+      "COALESCE_PARTITION_NUMBER" : {
+        "message" : [
+          "The hint accepts only a single partition number, for example COALESCE(3)."
+        ]
+      },
+      "JOIN_STRATEGY_RELATION" : {
+        "message" : [
+          "Join strategy hints accept only relation names, given as identifiers or string literals, but got <parameter>."
+        ]
+      },
+      "PARTITIONING_EXPRESSION" : {
+        "message" : [
+          "Partitioning expressions must be column names, but got <parameters>."
+        ]
+      }
+    },
+    "sqlState" : "42601"
+  },
   "INVALID_IDENTIFIER" : {
     "message" : [
       "The unquoted identifier <ident> is invalid and must be back quoted as: `<ident>`.",
@@ -5431,6 +5598,12 @@
     ],
     "sqlState" : "42K0E"
   },
+  "INVALID_NOT_NULL_PARTITION_VALUE" : {
+    "message" : [
+      "The value of the NOT NULL partition column <columnName> is empty or `__HIVE_DEFAULT_PARTITION__`, which is written to the default partition and read as NULL."
+    ],
+    "sqlState" : "23502"
+  },
   "INVALID_NUMERIC_LITERAL_RANGE" : {
     "message" : [
       "Numeric literal <rawStrippedQualifier> is outside the valid range for <typeName> with minimum value of <minValue> and maximum value of <maxValue>. Please adjust the value accordingly."
@@ -5551,7 +5724,7 @@
       },
       "DOUBLE" : {
         "message" : [
-          "expects an double literal, but got <invalidValue>."
+          "expects a double literal, but got <invalidValue>."
         ]
       },
       "DTYPE" : {
@@ -6399,6 +6572,19 @@
     ],
     "sqlState" : "42903"
   },
+  "INVALID_WINDOW_FRAME_FOR_FUNCTION" : {
+    "message" : [
+      "The window function <funcName> does not accept the window frame <windowFrame>."
+    ],
+    "subClass" : {
+      "REQUIRED_FRAME_MISMATCH" : {
+        "message" : [
+          "It requires the window frame <requiredFrame>. Remove the frame from the window specification or change it to the required frame."
+        ]
+      }
+    },
+    "sqlState" : "42P20"
+  },
   "INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC" : {
     "message" : [
       "Cannot specify ORDER BY or a window frame for <aggFunc>."
@@ -6778,6 +6964,12 @@
     ],
     "sqlState" : "42000"
   },
+  "MEMORY_SINK_QUERY_NAME_MISSING" : {
+    "message" : [
+      "The memory sink requires a query name, which it uses as the name of the temporary view of the query output. Set the query name with queryName()."
+    ],
+    "sqlState" : "42601"
+  },
   "MERGE_CARDINALITY_VIOLATION" : {
     "message" : [
       "The ON search condition of the MERGE statement matched a single row from the target table with multiple rows of the source table.",
@@ -7109,6 +7301,12 @@
       "Field(s) <nonExistFields> do(es) not exist. Available fields: <fieldNames>"
     ],
     "sqlState" : "HV091"
+  },
+  "NON_AGGREGATED_COLUMN_IN_PIVOT" : {
+    "message" : [
+      "The column <columnName> is referenced outside of an aggregate function in the PIVOT clause. Every column in a PIVOT aggregate expression must be inside an aggregate function, such as sum(<columnName>) or first(<columnName>)."
+    ],
+    "sqlState" : "42803"
   },
   "NON_DETERMINISTIC_CHECK_CONSTRAINT" : {
     "message" : [
@@ -7538,6 +7736,13 @@
     ],
     "sqlState" : "42601"
   },
+  "PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR" : {
+    "message" : [
+      "The declaration of cursor <cursorName> depends on which control-flow path reaches this statement.",
+      "For OPEN, use the same cursor query text on every path. For DECLARE, ensure no path has already declared the cursor in this scope."
+    ],
+    "sqlState" : "0A000"
+  },
   "PARSE_SQL_ANALYZE_REQUIRES_SESSION" : {
     "message" : [
       "<functionName> ANALYZE needs an active Spark session with catalog access. ANALYZE is evaluated on the driver; a missing session usually means the call ran in a task."
@@ -7555,6 +7760,12 @@
       "Syntax error at or near <error><hint>."
     ],
     "sqlState" : "42601"
+  },
+  "PARTITIONING_NOT_SUPPORTED" : {
+    "message" : [
+      "'<operation>' does not support partitioning."
+    ],
+    "sqlState" : "42000"
   },
   "PARTITIONS_ALREADY_EXIST" : {
     "message" : [
@@ -7576,6 +7787,12 @@
       "partitionBy() cannot be used with insertInto(). Partition columns for table <tableName> are determined by the table definition."
     ],
     "sqlState" : "42601"
+  },
+  "PARTITION_COLUMNS_MISMATCH" : {
+    "message" : [
+      "Specified partitioning does not match that of the existing table <tableName>. Specified partition columns: [<specifiedPartitionColumns>]. Existing partition columns: [<existingPartitionColumns>]."
+    ],
+    "sqlState" : "42P10"
   },
   "PARTITION_COLUMN_NOT_FOUND_IN_SCHEMA" : {
     "message" : [
@@ -8153,6 +8370,12 @@
     ],
     "sqlState" : "42601"
   },
+  "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED" : {
+    "message" : [
+      "A CREATE TABLE without explicit column list cannot specify CLUSTER BY. Please use the form with explicit column list and specify CLUSTER BY."
+    ],
+    "sqlState" : "42601"
+  },
   "SPECIFY_CLUSTER_BY_WITH_BUCKETING_IS_NOT_ALLOWED" : {
     "message" : [
       "Cannot specify both CLUSTER BY and CLUSTERED BY INTO BUCKETS."
@@ -8217,6 +8440,12 @@
       "Multiple failures (<failureCount>) in stage materialization: <failureDetails>"
     ],
     "sqlState" : "XX000"
+  },
+  "STAR_EXPAND_NON_STRUCT_TYPE" : {
+    "message" : [
+      "Cannot star expand ('.*') attribute <attribute> with data type <dataType>. Star expansion is only supported on STRUCT types."
+    ],
+    "sqlState" : "42K09"
   },
   "STAR_GROUP_BY_POS" : {
     "message" : [
@@ -8624,6 +8853,12 @@
       "Variable size ordering column with name=<fieldName> at index=<index> is not supported for range scan encoder."
     ],
     "sqlState" : "42802"
+  },
+  "STATIC_PARTITION_AFTER_DYNAMIC_PARTITION" : {
+    "message" : [
+      "Static partition column <staticPartitionColumn> comes after dynamic partition column <dynamicPartitionColumn>. Partition columns with constant values must come before partition columns without them."
+    ],
+    "sqlState" : "42000"
   },
   "STATIC_PARTITION_COLUMN_IN_INSERT_COLUMN_LIST" : {
     "message" : [
@@ -9171,6 +9406,18 @@
       "Table <identifier> did not specify database."
     ],
     "sqlState" : "42601"
+  },
+  "TABLE_FORMAT_MISMATCH" : {
+    "message" : [
+      "Specified format does not match that of the existing table <tableName>. Specified format: <specifiedFormat>. Existing format: <existingFormat>."
+    ],
+    "sqlState" : "42KD7"
+  },
+  "TABLE_LOCATION_MISMATCH" : {
+    "message" : [
+      "Specified location does not match that of the existing table <tableName>. Specified location: <specifiedLocation>. Existing location: <existingLocation>."
+    ],
+    "sqlState" : "42KD7"
   },
   "TABLE_LOCATION_URI_NOT_SPECIFIED" : {
     "message" : [
@@ -10033,6 +10280,11 @@
           "The ANALYZE TABLE command does not support views."
         ]
       },
+      "ARCHIVE_WITH_DATA_SOURCE_V2" : {
+        "message" : [
+          "Reading the archive file <path> with the data source V2 implementation of <format>. Add <format> to <config> to read it with the data source V1 implementation."
+        ]
+      },
       "ASOF_JOIN" : {
         "message" : [
           "SQL ASOF JOIN syntax. Set <config> to true to enable it."
@@ -10088,6 +10340,11 @@
           "CONTINUE exception handler is not supported. Use EXIT handler."
         ]
       },
+      "CONTINUOUS_TRIGGER_FOR_SINK" : {
+        "message" : [
+          "The '<sink>' sink with a continuous trigger."
+        ]
+      },
       "CREATE_FLOW_QUERY_EXECUTION" : {
         "message" : [
           "Direct execution of a CREATE FLOW statement is not supported. To create a flow, create and execute a pipeline with a SQL file containing your statement attached in the pipeline spec."
@@ -10096,6 +10353,11 @@
       "CREATE_PIPELINE_DATASET_QUERY_EXECUTION" : {
         "message" : [
           "Direct execution of a CREATE ... <pipelineDatasetType> query. To create a pipeline dataset, create and execute a pipeline with a SQL file containing your query attached in the pipeline definition."
+        ]
+      },
+      "DATAFRAME_WRITER_V2_TO_V1_TABLE" : {
+        "message" : [
+          "Writing to the v1 table <tableName> with DataFrameWriterV2 (`df.writeTo`). Use DataFrameWriter (`df.write`) instead."
         ]
       },
       "DECOMPRESSION_CODEC_FOR_ARCHIVE" : {
@@ -10108,6 +10370,11 @@
           "The <option> option when <config> is false, because Hadoop's line reader infers the codec from the file name extension. Remove the option."
         ]
       },
+      "DELETE_BY_SUBQUERY" : {
+        "message" : [
+          "DELETE with a subquery condition."
+        ]
+      },
       "DESC_TABLE_COLUMN_JSON" : {
         "message" : [
           "DESC TABLE COLUMN AS JSON not supported for individual columns."
@@ -10118,9 +10385,19 @@
           "DESC TABLE COLUMN for a specific partition."
         ]
       },
+      "DESC_TABLE_NESTED_COLUMN" : {
+        "message" : [
+          "DESC TABLE COLUMN for the nested column <columnName>."
+        ]
+      },
       "DISTRIBUTE_BY" : {
         "message" : [
           "DISTRIBUTE BY clause."
+        ]
+      },
+      "DROP_COLUMNS_FROM_DATA_SCHEMA" : {
+        "message" : [
+          "Dropping the columns <columnNames> from the data schema of the table <tableName>."
         ]
       },
       "DROP_DATABASE" : {
@@ -10163,9 +10440,24 @@
           "The GAP FILL relation operator is not yet supported."
         ]
       },
+      "GAP_FILL_PARTITION_KEY_TYPE" : {
+        "message" : [
+          "GAP FILL with PARTITION BY column <columnName> of type <columnType>."
+        ]
+      },
+      "GAP_FILL_TIMESTAMP_NANOS" : {
+        "message" : [
+          "GAP FILL with time column <columnName> of type <columnType>."
+        ]
+      },
       "GEOSPATIAL_DISABLED" : {
         "message" : [
           "Geospatial feature is disabled."
+        ]
+      },
+      "HIVE_DATA_SOURCE_FILES" : {
+        "message" : [
+          "Cannot <operation> files with the Hive data source, which can only be used with tables."
         ]
       },
       "HIVE_TABLE_TYPE" : {
@@ -10196,6 +10488,11 @@
       "INTERRUPT_TYPE" : {
         "message" : [
           "Unsupported interrupt type: <interruptType>."
+        ]
+      },
+      "INTERVAL_TYPE_IN_TABLE" : {
+        "message" : [
+          "Cannot store \"INTERVAL\" values in a table, but the column <columnName> has the type <columnType>."
         ]
       },
       "LAMBDA_FUNCTION_WITH_EXTERNAL_UDF" : {
@@ -10250,6 +10547,11 @@
           "JOIN USING with LATERAL correlation."
         ]
       },
+      "LITERAL_ARRAY_ELEMENT_TYPE" : {
+        "message" : [
+          "Array literal with elements of <elementClass>."
+        ]
+      },
       "LITERAL_TYPE" : {
         "message" : [
           "Literal for '<value>' of <type>."
@@ -10270,6 +10572,11 @@
           "MATERIALIZED CTE referencing the outer query column <colName>."
         ]
       },
+      "MIXED_STREAMING_SOURCE_EXECUTION_MODES" : {
+        "message" : [
+          "Streaming sources that have no execution mode in common. Sources that support micro-batch: <microBatchSources>. Sources that support continuous: <continuousSources>."
+        ]
+      },
       "MULTIPLE_BUCKET_TRANSFORMS" : {
         "message" : [
           "Multiple bucket TRANSFORMs."
@@ -10278,6 +10585,11 @@
       "MULTIPLE_PYTHON_UDF_TYPES_IN_WINDOW" : {
         "message" : [
           "Cannot use Python user-defined functions of different types together over a single window: <functionList>. Use a separate window specification for each."
+        ]
+      },
+      "MULTIPLE_TIME_WINDOW_EXPRESSIONS" : {
+        "message" : [
+          "Multiple time window expressions, such as window() and session_window(), in the same query operator, because they would produce a cartesian product of rows."
         ]
       },
       "MULTI_ACTION_ALTER" : {
@@ -10961,6 +11273,11 @@
           "Scalar subqueries in the VALUES clause."
         ]
       },
+      "SUBQUERY_IN_CALL" : {
+        "message" : [
+          "Subqueries in the arguments of a CALL of the procedure <procedureName>. Pass the value directly instead, e.g. as a literal or a variable."
+        ]
+      },
       "UNSUPPORTED_CORRELATED_EXPRESSION_IN_JOIN_CONDITION" : {
         "message" : [
           "Correlated subqueries in the join predicate cannot reference both join inputs:",
@@ -11147,6 +11464,12 @@
     ],
     "sqlState" : "42000"
   },
+  "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED" : {
+    "message" : [
+      "`<operation>` does not support a user-specified schema. Remove the call of schema() from the reader."
+    ],
+    "sqlState" : "0A000"
+  },
   "V2_EXPRESSION_SQL_BUILDER_UDAF_NOT_SUPPORTED" : {
     "message" : [
       "<class> does not support user defined aggregate function: <funcName>."
@@ -11250,6 +11573,12 @@
       "Window function <wf_name> requires the window to be ordered. You need to add an ORDER BY clause. For example: SELECT <wf_expr> OVER (PARTITION BY window_partition ORDER BY window_ordering) FROM table."
     ],
     "sqlState" : "42601"
+  },
+  "WINDOW_FUNCTION_IN_AGGREGATE_FUNCTION" : {
+    "message" : [
+      "It is not allowed to use a window function in the argument of an aggregate function. Please use the inner window function in a sub-query."
+    ],
+    "sqlState" : "42607"
   },
   "WINDOW_FUNCTION_NOT_ALLOWED_IN_CLAUSE" : {
     "message" : [
@@ -11371,87 +11700,6 @@
       "Try moving this class out of its parent class."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1005" : {
-    "message" : [
-      "<expr> doesn't show up in the GROUP BY list <groupByAliases>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1006" : {
-    "message" : [
-      "Aggregate expression required for pivot, but '<sql>' did not appear in any aggregate function."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1008" : {
-    "message" : [
-      "<quoted> is not a temp view of streaming logical plan, please use batch API such as `DataFrameReader.table` to read it."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1012" : {
-    "message" : [
-      "Cannot write into v1 table: <identifier>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1018" : {
-    "message" : [
-      "<quoted> is a permanent view, which is not supported by streaming reading API such as `DataStreamReader.table` yet."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1031" : {
-    "message" : [
-      "It is not allowed to use a window function inside an aggregate function. Please use the inner window function in a sub-query."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1032" : {
-    "message" : [
-      "<expr> does not have any WindowExpression."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1033" : {
-    "message" : [
-      "<expr> has multiple Window Specifications (<distinctWindowSpec>).",
-      "Please file a bug report with this error message, stack trace, and the query."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1036" : {
-    "message" : [
-      "Window Frame <wf> must match the required frame <required>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1039" : {
-    "message" : [
-      "Multiple time/session window expressions would result in a cartesian product of rows, therefore they are currently not supported."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1040" : {
-    "message" : [
-      "Gap duration expression used in session window must be CalendarIntervalType, but got <dt>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1045" : {
-    "message" : [
-      "ALTER TABLE SET LOCATION does not support partition for v2 tables."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1046" : {
-    "message" : [
-      "Join strategy hint parameter should be an identifier or string but was <unsupported> (<class>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1047" : {
-    "message" : [
-      "<hintName> Hint parameters should include an optional integral partitionNum and/or columns, but <invalidParams> can not be recognized as either partitionNum or columns."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1048" : {
-    "message" : [
-      "<hintName> Hint expects a partition number as a parameter."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1050" : {
-    "message" : [
-      "Can only star expand struct data types. Attribute: `<attributes>`."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1052" : {
     "message" : [
       "ADD COLUMN with v1 tables cannot specify NOT NULL."
@@ -11460,16 +11708,6 @@
   "_LEGACY_ERROR_TEMP_1059" : {
     "message" : [
       "STORED AS with file format '<serdeInfo>' is invalid."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1060" : {
-    "message" : [
-      "<command> does not support nested column: <column>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1071" : {
-    "message" : [
-      "Some existing schema fields (<nonExistentColumnNames>) are not present in the new schema. We don't support dropping columns yet."
     ]
   },
   "_LEGACY_ERROR_TEMP_1089" : {
@@ -11482,31 +11720,6 @@
       "Column statistics serialization is not supported for column <colName> of data type: <dataType>."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1098" : {
-    "message" : [
-      "DataType '<x>' is not supported by <className>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1103" : {
-    "message" : [
-      "Unsupported component type <clz> in arrays."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1104" : {
-    "message" : [
-      "The second argument should be a double literal."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1107" : {
-    "message" : [
-      "Table <table> declares <batchWrite> capability but <v2WriteClassName> is not an instance of <v1WriteClassName>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1108" : {
-    "message" : [
-      "Delete by condition with subquery is not supported: <condition>."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1109" : {
     "message" : [
       "Exec update failed: cannot translate expression to source filter: <f>."
@@ -11517,152 +11730,9 @@
       "Cannot delete from table <table> where <filters>."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1114" : {
-    "message" : [
-      "The streaming sources in a query do not have a common supported execution mode.",
-      "Sources support micro-batch: <microBatchSources>.",
-      "Sources support continuous: <continuousSources>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1120" : {
-    "message" : [
-      "Unsupported NamespaceChange <changes> in JDBC catalog."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1121" : {
-    "message" : [
-      "Table does not support <cmd>: <table>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1122" : {
-    "message" : [
-      "Table <table> is not a row-level operation table."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1123" : {
-    "message" : [
-      "Cannot rename a table with ALTER VIEW. Please use ALTER TABLE instead."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1127" : {
     "message" : [
       "Invalid partitionExprs specified: <sortOrders> For range partitioning use REPARTITION_BY_RANGE instead."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1128" : {
-    "message" : [
-      "Failed to resolve the schema for <format> for the partition column: <partitionColumn>. It must be specified manually."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1132" : {
-    "message" : [
-      "A schema needs to be specified when using <className>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1135" : {
-    "message" : [
-      "<className> is not a valid Spark SQL Data Source."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1137" : {
-    "message" : [
-      "Unable to resolve <name> given [<outputStr>]."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1143" : {
-    "message" : [
-      "The data to be inserted needs to have the same number of columns as the target table: target table has <targetSize> column(s) but the inserted data has <actualSize> column(s), which contain <staticPartitionsSize> partition column(s) having assigned constant values."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1144" : {
-    "message" : [
-      "The data to be inserted needs to have the same number of partition columns as the target table: target table has <targetSize> partition column(s) but the inserted data has <providedPartitionsSize> partition columns specified."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1145" : {
-    "message" : [
-      "<partKey> is not a partition column. Partition columns are <partitionColumns>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1146" : {
-    "message" : [
-      "Partition column <partColumn> have multiple values specified, <values>. Please only specify a single value."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1147" : {
-    "message" : [
-      "The ordering of partition columns is <partColumns>. All partition columns having constant values need to appear before other partition columns that do not have an assigned constant value."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1149" : {
-    "message" : [
-      "Fail to rebuild expression: missing key <filter> in `translatedFilterToExpr`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1151" : {
-    "message" : [
-      "Fail to resolve data source for the table <table> since the table serde property has the duplicated key <key> with extra options specified for this scan operation. To fix this, you can rollback to the legacy behavior of ignoring the extra options by setting the config <config> to `false`, or address the conflicts of the same config."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1155" : {
-    "message" : [
-      "Partition column `<col>` not found in schema <schemaCatalog>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1158" : {
-    "message" : [
-      "Saving data into a view is not allowed."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1159" : {
-    "message" : [
-      "The format of the existing table <tableName> is `<existingProvider>`. It doesn't match the specified format `<specifiedProvider>`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1160" : {
-    "message" : [
-      "The location of the existing table <identifier> is `<existingTableLoc>`. It doesn't match the specified location `<tableDescLoc>`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1161" : {
-    "message" : [
-      "The column number of the existing table <tableName> (<existingTableSchema>) doesn't match the data schema (<querySchema>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1162" : {
-    "message" : [
-      "Cannot resolve '<col>' given input columns: [<inputColumns>]."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1163" : {
-    "message" : [
-      "Specified partitioning does not match that of the existing table <tableName>.",
-      "Specified partition columns: [<specifiedPartCols>].",
-      "Existing partition columns: [<existingPartCols>]."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1164" : {
-    "message" : [
-      "Specified bucketing does not match that of the existing table <tableName>.",
-      "Specified bucketing: <specifiedBucketString>.",
-      "Existing bucketing: <existingBucketString>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1165" : {
-    "message" : [
-      "It is not allowed to specify partitioning when the table schema is not defined."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1169" : {
-    "message" : [
-      "Requested partitioning does not match the table <tableName>:",
-      "Requested partitions: <normalizedPartSpec>.",
-      "Table partitions: <partColNames>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1171" : {
-    "message" : [
-      "createTableColumnTypes option column <col> not found in schema <schema>."
     ]
   },
   "_LEGACY_ERROR_TEMP_1181" : {
@@ -11675,69 +11745,9 @@
       "Column <ambiguousAttrs> are ambiguous. It's probably because you joined several Datasets together, and some of these Datasets are the same. This column points to one of the Datasets but Spark is unable to figure out which one. Please alias the Datasets with different names via `Dataset.as` before joining them, and specify the column using qualified name, e.g. `df.as(\"a\").join(df.as(\"b\"), $\"a.id\" > $\"b.id\")`. You can also set <config> to false to disable this check."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1183" : {
-    "message" : [
-      "Cannot use \"INTERVAL\" type in the table schema."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1186" : {
     "message" : [
       "Multi-part identifier cannot be empty."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1187" : {
-    "message" : [
-      "Hive data source can only be used with tables, you can not <operation> files of Hive data source directly."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1188" : {
-    "message" : [
-      "There is a 'path' option set and <method>() is called with a path parameter. Either remove the path option, or call <method>() without the parameter. To ignore this check, set '<config>' to 'true'."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1189" : {
-    "message" : [
-      "User specified schema not supported with `<operation>`."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1190" : {
-    "message" : [
-      "Temporary view <viewName> doesn't support streaming write."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1191" : {
-    "message" : [
-      "Streaming into views <viewName> is not supported."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1192" : {
-    "message" : [
-      "The input source(<source>) is different from the table <tableName>'s data source provider(<provider>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1193" : {
-    "message" : [
-      "Table <tableName> doesn't support streaming write - <t>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1194" : {
-    "message" : [
-      "queryName must be specified for memory sink."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1195" : {
-    "message" : [
-      "'<source>' is not supported with continuous trigger."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1196" : {
-    "message" : [
-      "<columnType> column <columnName> not found in existing columns (<validColumnNames>)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1197" : {
-    "message" : [
-      "'<operation>' does not support partitioning."
     ]
   },
   "_LEGACY_ERROR_TEMP_1198" : {

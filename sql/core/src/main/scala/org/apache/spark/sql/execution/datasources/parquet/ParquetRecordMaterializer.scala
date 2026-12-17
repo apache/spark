@@ -37,6 +37,7 @@ import org.apache.spark.sql.types.StructType
  *                           Gregorian calendar: mode + optional original time zone
  * @param int96RebaseSpec the specification of rebasing INT96 timestamp from Julian to Proleptic
  *                        Gregorian calendar
+ * @param catalystFieldsInFile for each field of `catalystSchema`, whether the file has it
  */
 private[parquet] class ParquetRecordMaterializer(
     parquetSchema: MessageType,
@@ -44,7 +45,8 @@ private[parquet] class ParquetRecordMaterializer(
     schemaConverter: ParquetToSparkSchemaConverter,
     convertTz: Option[ZoneId],
     datetimeRebaseSpec: RebaseSpec,
-    int96RebaseSpec: RebaseSpec)
+    int96RebaseSpec: RebaseSpec,
+    catalystFieldsInFile: Option[Array[Boolean]] = None)
   extends RecordMaterializer[InternalRow] {
 
   private val rootConverter = new ParquetRowConverter(
@@ -54,7 +56,8 @@ private[parquet] class ParquetRecordMaterializer(
     convertTz,
     datetimeRebaseSpec,
     int96RebaseSpec,
-    NoopUpdater)
+    NoopUpdater,
+    catalystFieldsInFile = catalystFieldsInFile)
 
   override def getCurrentRecord: InternalRow = rootConverter.currentRecord
 
