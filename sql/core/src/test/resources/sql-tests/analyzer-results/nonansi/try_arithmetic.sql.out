@@ -1086,6 +1086,51 @@ FROM try_args
 
 
 -- !query
+SET spark.sql.session.timeZone=Asia/Tokyo
+-- !query analysis
+SetCommand (spark.sql.session.timeZone,Some(Asia/Tokyo))
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(9223372036854775807), timestamp_ntz'2024-01-10 00:00:00')
+-- !query analysis
+Project [try_subtract(timestamp_micros(9223372036854775807), 2024-01-10 00:00:00) AS try_subtract(timestamp_micros(9223372036854775807), TIMESTAMP_NTZ '2024-01-10 00:00:00')#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(9223372036854775807 - id), timestamp_ntz'2024-01-10 00:00:00'),
+  try_subtract(timestamp_ntz'2024-01-10 00:00:00', timestamp_micros(9223372036854775807 - id)),
+  try_cast(timestamp_micros(9223372036854775807 - id) AS TIMESTAMP_NTZ)
+FROM try_args
+-- !query analysis
+Project [try_subtract(timestamp_micros((9223372036854775807 - id#xL)), 2024-01-10 00:00:00) AS try_subtract(timestamp_micros((9223372036854775807 - id)), TIMESTAMP_NTZ '2024-01-10 00:00:00')#x, try_subtract(2024-01-10 00:00:00, timestamp_micros((9223372036854775807 - id#xL))) AS try_subtract(TIMESTAMP_NTZ '2024-01-10 00:00:00', timestamp_micros((9223372036854775807 - id)))#x, try_cast(timestamp_micros((9223372036854775807 - id#xL)) as timestamp_ntz) AS TRY_CAST(timestamp_micros((9223372036854775807 - id)) AS TIMESTAMP_NTZ)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(CAST(s AS BIGINT)), timestamp_ntz'2024-01-10 00:00:00')
+FROM try_args
+-- !query analysis
+Project [try_subtract(timestamp_micros(cast(s#x as bigint)), 2024-01-10 00:00:00) AS try_subtract(timestamp_micros(CAST(s AS BIGINT)), TIMESTAMP_NTZ '2024-01-10 00:00:00')#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+RESET spark.sql.session.timeZone
+-- !query analysis
+ResetCommand spark.sql.session.timeZone
+
+
+-- !query
 SELECT try_subtract(interval 1 year, make_ym_interval(CAST('x' AS INT), 0))
 -- !query analysis
 Project [try_subtract(INTERVAL '1' YEAR, make_ym_interval(cast(x as int), 0)) AS try_subtract(INTERVAL '1' YEAR, make_ym_interval(CAST(x AS INT), 0))#x]

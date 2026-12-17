@@ -1262,6 +1262,50 @@ NULL
 
 
 -- !query
+SET spark.sql.session.timeZone=Asia/Tokyo
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.session.timeZone	Asia/Tokyo
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(9223372036854775807), timestamp_ntz'2024-01-10 00:00:00')
+-- !query schema
+struct<try_subtract(timestamp_micros(9223372036854775807), TIMESTAMP_NTZ '2024-01-10 00:00:00'):interval day to second>
+-- !query output
+NULL
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(9223372036854775807 - id), timestamp_ntz'2024-01-10 00:00:00'),
+  try_subtract(timestamp_ntz'2024-01-10 00:00:00', timestamp_micros(9223372036854775807 - id)),
+  try_cast(timestamp_micros(9223372036854775807 - id) AS TIMESTAMP_NTZ)
+FROM try_args
+-- !query schema
+struct<try_subtract(timestamp_micros((9223372036854775807 - id)), TIMESTAMP_NTZ '2024-01-10 00:00:00'):interval day to second,try_subtract(TIMESTAMP_NTZ '2024-01-10 00:00:00', timestamp_micros((9223372036854775807 - id))):interval day to second,TRY_CAST(timestamp_micros((9223372036854775807 - id)) AS TIMESTAMP_NTZ):timestamp_ntz>
+-- !query output
+NULL	NULL	NULL
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(CAST(s AS BIGINT)), timestamp_ntz'2024-01-10 00:00:00')
+FROM try_args
+-- !query schema
+struct<try_subtract(timestamp_micros(CAST(s AS BIGINT)), TIMESTAMP_NTZ '2024-01-10 00:00:00'):interval day to second>
+-- !query output
+NULL
+
+
+-- !query
+RESET spark.sql.session.timeZone
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SELECT try_subtract(interval 1 year, make_ym_interval(CAST('x' AS INT), 0))
 -- !query schema
 struct<try_subtract(INTERVAL '1' YEAR, make_ym_interval(CAST(x AS INT), 0)):interval year to month>

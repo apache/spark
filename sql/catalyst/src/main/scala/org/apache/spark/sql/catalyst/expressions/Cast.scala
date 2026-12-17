@@ -1079,6 +1079,10 @@ case class Cast(
       // An up-cast, but a date far from the epoch overflows the microseconds of a timestamp, and
       // the TRY cast returns NULL for it.
       case (DateType, TimestampType | TimestampNTZType | _: AnyTimestampNanoType) => true
+      // An up-cast too, but the conversion between the TIMESTAMP and TIMESTAMP_NTZ families
+      // shifts the value by the time zone's offset, which overflows near an end of the range.
+      case (from, to) if TimestampFamily.isLtz(from) && TimestampFamily.isNtz(to) ||
+          TimestampFamily.isNtz(from) && TimestampFamily.isLtz(to) => true
       case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
     }
   }

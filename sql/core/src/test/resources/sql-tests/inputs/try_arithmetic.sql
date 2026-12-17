@@ -192,6 +192,17 @@ FROM try_args;
 SELECT try_add(date_from_unix_date(CAST(s AS INT)), interval 1 second) FROM try_args;
 SELECT try_subtract(date_from_unix_date(CAST(s AS INT)), timestamp'2024-01-10 00:00:00')
 FROM try_args;
+-- the cast between TIMESTAMP and TIMESTAMP_NTZ overflows as a part of the operation, in a time
+-- zone ahead of UTC
+SET spark.sql.session.timeZone=Asia/Tokyo;
+SELECT try_subtract(timestamp_micros(9223372036854775807), timestamp_ntz'2024-01-10 00:00:00');
+SELECT try_subtract(timestamp_micros(9223372036854775807 - id), timestamp_ntz'2024-01-10 00:00:00'),
+  try_subtract(timestamp_ntz'2024-01-10 00:00:00', timestamp_micros(9223372036854775807 - id)),
+  try_cast(timestamp_micros(9223372036854775807 - id) AS TIMESTAMP_NTZ)
+FROM try_args;
+SELECT try_subtract(timestamp_micros(CAST(s AS BIGINT)), timestamp_ntz'2024-01-10 00:00:00')
+FROM try_args;
+RESET spark.sql.session.timeZone;
 -- interval arithmetic
 SELECT try_subtract(interval 1 year, make_ym_interval(CAST('x' AS INT), 0));
 SELECT try_divide(interval 2 month, 1 / 0);

@@ -213,3 +213,89 @@ org.apache.spark.SparkArrayIndexOutOfBoundsException
     "fragment" : "element_at(array(s), 5)"
   } ]
 }
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date'2024-01-01'), 5), time'10:00:00')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 31,
+    "stopIndex" : 68,
+    "fragment" : "element_at(array(date'2024-01-01'), 5)"
+  } ]
+}
+
+
+-- !query
+select try_make_timestamp_ntz(date'2024-01-01', element_at(array(time'10:00:00'), 5))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 49,
+    "stopIndex" : 84,
+    "fragment" : "element_at(array(time'10:00:00'), 5)"
+  } ]
+}
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647), time'10:00:00')
+-- !query schema
+struct<try_make_timestamp_ntz(date_from_unix_date(2147483647), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), time'10:00:00')
+from range(1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 31,
+    "stopIndex" : 75,
+    "fragment" : "element_at(array(date_from_unix_date(id)), 5)"
+  } ]
+}
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647 - id), time'10:00:00') from range(1)
+-- !query schema
+struct<try_make_timestamp_ntz(date_from_unix_date((2147483647 - id)), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL

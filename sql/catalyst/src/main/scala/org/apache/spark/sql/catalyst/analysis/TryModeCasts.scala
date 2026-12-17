@@ -52,8 +52,10 @@ object TryModeCasts {
     !Cast.isTotalCast(from, to, c.evalMode) && (c.evalMode match {
       case EvalMode.ANSI => true
       // A LEGACY cast between datetime types is the ANSI one, which overflows e.g. for a date far
-      // from the epoch cast to a timestamp. The other LEGACY casts, e.g. from a string, differ
-      // from the TRY ones, and return NULL instead of failing where they cannot convert a value.
+      // from the epoch cast to a timestamp. A LEGACY cast from a string to a number (except a
+      // decimal of a negative scale), a BOOLEAN, a DATE, a TIMESTAMP or a TIMESTAMP_NTZ is total
+      // and does not reach this branch. The other LEGACY casts stay LEGACY, so one that can fail,
+      // e.g. from a string to an interval, still raises.
       case EvalMode.LEGACY => from.isInstanceOf[DatetimeType] && to.isInstanceOf[DatetimeType]
       case EvalMode.TRY => false
     })

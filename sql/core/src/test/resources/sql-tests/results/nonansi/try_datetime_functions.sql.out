@@ -153,3 +153,44 @@ select try_to_time('10:00', element_at(array(s), 5)) from (select string(id) as 
 struct<try_to_time(10:00, element_at(array(s), 5)):time(6)>
 -- !query output
 NULL
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date'2024-01-01'), 5), time'10:00:00')
+-- !query schema
+struct<try_make_timestamp_ntz(element_at(array(DATE '2024-01-01'), 5), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(date'2024-01-01', element_at(array(time'10:00:00'), 5))
+-- !query schema
+struct<try_make_timestamp_ntz(DATE '2024-01-01', element_at(array(TIME '10:00:00'), 5)):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647), time'10:00:00')
+-- !query schema
+struct<try_make_timestamp_ntz(date_from_unix_date(2147483647), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), time'10:00:00')
+from range(1)
+-- !query schema
+struct<try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647 - id), time'10:00:00') from range(1)
+-- !query schema
+struct<try_make_timestamp_ntz(date_from_unix_date((2147483647 - id)), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL

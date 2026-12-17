@@ -304,4 +304,17 @@ class TryEvalSuite extends SparkFunSuite with ExpressionEvalHelper {
       args => checkExceptionInExpression[Exception](tryToTime(args), failingChildError)
     }
   }
+
+  test("try_make_timestamp_ntz of a date and a time raises only for its arguments") {
+    val tryMakeTimestampNTZ = (args: Seq[Expression]) =>
+      TryMakeTimestampNTZExpressionBuilder.build("try_make_timestamp_ntz", args)
+    val date = Literal(LocalDate.of(2024, 1, 10))
+    val time = Literal(LocalTime.of(10, 11, 12))
+    checkEvaluation(tryMakeTimestampNTZ(Seq(date, time)), LocalDateTime.of(2024, 1, 10, 10, 11, 12))
+    // A date far from the epoch overflows the microseconds of the timestamp.
+    checkEvaluation(tryMakeTimestampNTZ(Seq(Literal.create(Int.MaxValue, DateType), time)), null)
+    Seq(Seq(failingChild(DateType), time), Seq(date, failingChild(TimeType()))).foreach {
+      args => checkExceptionInExpression[Exception](tryMakeTimestampNTZ(args), failingChildError)
+    }
+  }
 }

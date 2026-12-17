@@ -3925,22 +3925,27 @@ case class MakeDate(
     copy(year = newFirst, month = newSecond, day = newThird)
 }
 
-case class MakeTimestampNTZ(left: Expression, right: Expression)
+case class MakeTimestampNTZ(left: Expression, right: Expression, nullOnError: Boolean = false)
   extends BinaryExpression
   with RuntimeReplaceable
   with ExpectsInputTypes {
 
+  // With `nullOnError`, for `try_make_timestamp_ntz`, a timestamp that overflows gives NULL.
   override def replacement: Expression = StaticInvoke(
     classOf[DateTimeUtils.type],
     TimestampNTZType,
-    "makeTimestampNTZ",
+    if (nullOnError) "makeTimestampNTZOrNull" else "makeTimestampNTZ",
     Seq(left, right),
     Seq(left.dataType, right.dataType)
   )
 
   override def inputTypes: Seq[AbstractDataType] = Seq(DateType, AnyTimeType)
 
-  override def prettyName: String = "make_timestamp_ntz"
+  // `try_make_timestamp_ntz` sets its own name as the alias.
+  override def prettyName: String =
+    getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("make_timestamp_ntz")
+
+  override protected def stringArgs: Iterator[Any] = Iterator(left, right)
 
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): Expression = {
@@ -4175,7 +4180,7 @@ object TryMakeTimestampNTZExpressionBuilder extends ExpressionBuilder {
   override def build(funcName: String, expressions: Seq[Expression]): Expression = {
     val numArgs = expressions.length
     if (numArgs == 2) {
-      TryEval(MakeTimestampNTZ(expressions(0), expressions(1)))
+      MakeTimestampNTZ(expressions(0), expressions(1), nullOnError = true)
     } else if (numArgs == 6) {
       MakeTimestamp(
         expressions(0),

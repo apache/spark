@@ -1407,6 +1407,18 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * As [[makeTimestampNTZ]], but returns null where the timestamp overflows, for
+   * `try_make_timestamp_ntz`.
+   */
+  def makeTimestampNTZOrNull(days: Int, nanos: Long): java.lang.Long = {
+    try {
+      makeTimestampNTZ(days, nanos)
+    } catch {
+      case NonFatal(_) => null
+    }
+  }
+
+  /**
    * Makes a nanosecond-precision timestamp without time zone from a date and a local time,
    * flooring the combined value to the target `precision` in [7, 9] (see
    * [[localDateTimeToTimestampNanos]]).

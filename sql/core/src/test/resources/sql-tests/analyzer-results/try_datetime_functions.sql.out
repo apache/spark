@@ -133,3 +133,37 @@ Project [try_to_time(10:00, Some(element_at(array(s#x), 5, None, true))) AS try_
 +- SubqueryAlias __auto_generated_subquery_name
    +- Project [cast(id#xL as string) AS s#x]
       +- Range (0, 1, step=1)
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date'2024-01-01'), 5), time'10:00:00')
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+select try_make_timestamp_ntz(date'2024-01-01', element_at(array(time'10:00:00'), 5))
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647), time'10:00:00')
+-- !query analysis
+Project [try_make_timestamp_ntz(date_from_unix_date(2147483647), 10:00:00) AS try_make_timestamp_ntz(date_from_unix_date(2147483647), TIME '10:00:00')#x]
++- OneRowRelation
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), time'10:00:00')
+from range(1)
+-- !query analysis
+Project [try_make_timestamp_ntz(element_at(array(date_from_unix_date(cast(id#xL as int))), 5, None, true), 10:00:00) AS try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), TIME '10:00:00')#x]
++- Range (0, 1, step=1)
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647 - id), time'10:00:00') from range(1)
+-- !query analysis
+Project [try_make_timestamp_ntz(date_from_unix_date(cast((cast(2147483647 as bigint) - id#xL) as int)), 10:00:00) AS try_make_timestamp_ntz(date_from_unix_date((2147483647 - id)), TIME '10:00:00')#x]
++- Range (0, 1, step=1)
