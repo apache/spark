@@ -1553,20 +1553,23 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       Row(1, 1, 1))
     // A reference to an alias that the generator reads is named as written and is the alias's own
     // column, as in the SELECT list without the generator, and an item named after the generator
-    // is extracted is named from the reference as written.
-    Seq("a", "A").foreach { alias =>
-      val reread = sql(s"SELECT 1 AS $alias, explode(array(a)) AS col, a")
-      checkAnswer(reread, Row(1, 1, 1))
-      assert(reread.columns.toSeq == Seq(alias, "col", "a"))
-      val rereadByDataFrame =
-        spark.range(1).select(lit(1).as(alias), explode(array(col("a"))).as("x"), col("a"))
-      checkAnswer(rereadByDataFrame, Row(1, 1, 1))
-      assert(rereadByDataFrame.columns.toSeq == Seq(alias, "x", "a"))
-      val named =
-        sql(s"SELECT 1 AS $alias, explode(array(a)) AS col, transform(array(a), y -> y)")
-      checkAnswer(named, Row(1, 1, Seq(1)))
-      assert(named.columns.last ==
-        "transform(array(a), lambdafunction(namedlambdavariable(), namedlambdavariable()))")
+    // is extracted is named from the reference as written. The alias spelled `A` matches the
+    // references `a` only with case-insensitive name resolution.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq("a", "A").foreach { alias =>
+        val reread = sql(s"SELECT 1 AS $alias, explode(array(a)) AS col, a")
+        checkAnswer(reread, Row(1, 1, 1))
+        assert(reread.columns.toSeq == Seq(alias, "col", "a"))
+        val rereadByDataFrame =
+          spark.range(1).select(lit(1).as(alias), explode(array(col("a"))).as("x"), col("a"))
+        checkAnswer(rereadByDataFrame, Row(1, 1, 1))
+        assert(rereadByDataFrame.columns.toSeq == Seq(alias, "x", "a"))
+        val named =
+          sql(s"SELECT 1 AS $alias, explode(array(a)) AS col, transform(array(a), y -> y)")
+        checkAnswer(named, Row(1, 1, Seq(1)))
+        assert(named.columns.last ==
+          "transform(array(a), lambdafunction(namedlambdavariable(), namedlambdavariable()))")
+      }
     }
     // Later references to such an item resolve to it, and it reads the value that the generator
     // reads, also for a nondeterministic alias.
@@ -1588,6 +1591,68 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       assert(e.getCondition.startsWith("UNRESOLVED_COLUMN."), e.getMessage)
       assert(e.messageParameters.get("objectName").contains(column), e.getMessage)
     }
+  }
+
+  test("Lateral column alias read by a generator: alias that the generator may not evaluate") {
+    import org.apache.spark.SparkArithmeticException
+    // The alias `r` fails for the input row id = 1 with ANSI mode. A generator that is not outer
+    // and reads it only where it does not evaluate it for that row, which it expands to no row,
+    // returns the rows of the query with the alias written out, in which nothing fails.
+    val from = "FROM VALUES (1), (2) AS t(id)"
+    val r = "10 / (id - 1)"
+    def query(generator: String): String = s"SELECT id, $r AS r, $generator AS x $from"
+    Seq("true", "false").foreach { ansiEnabled =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled) {
+        Seq(
+          // An untaken CASE WHEN branch, the right operand of AND, an IN list after a matching
+          // value and the lambda function of a higher-order function over an empty array.
+          "explode(CASE WHEN id > 1 THEN array(%s) END)" -> Row(2, 10.0, 10.0),
+          "explode(IF(id > 1 AND %s > 0, array(id), array()))" -> Row(2, 10.0, 2),
+          "explode(IF(id IN (1, %s), array(), array(id)))" -> Row(2, 10.0, 2),
+          "explode(transform(IF(id > 1, array(id), array()), y -> y + %s))" -> Row(2, 10.0, 12.0)
+        ).foreach { case (generator, expected) =>
+          checkAnswer(sql(query(generator.format("r"))), expected)
+          checkAnswer(sql(query(generator.format("r"))), sql(query(generator.format(r))))
+        }
+        // An alias that the generator reads where it always evaluates it, here the CASE WHEN
+        // condition, is evaluated below the generator, and the alias read in the branch reads it.
+        checkAnswer(
+          sql(s"SELECT id, id - 1 AS d, 10 / d AS r, explode(CASE WHEN d > 0 THEN array(r) END) " +
+            s"AS x $from"),
+          Row(2, 1, 10.0, 10.0))
+        // Another item that reads the alias reads it as in the query with the alias written out.
+        checkAnswer(
+          sql(s"SELECT id, $r AS r, explode(CASE WHEN id > 1 THEN array(r) END) AS x, " +
+            s"r + 1 AS s $from"),
+          Row(2, 10.0, 10.0, 11.0))
+        // A cast guarded by the generator argument.
+        checkAnswer(
+          sql("SELECT s, CAST(s AS INT) AS n, explode(IF(s RLIKE '^[0-9]+$', sequence(1, n), " +
+            "array())) AS i FROM VALUES ('2'), ('x') AS t(s)"),
+          Row("2", 2, 1) :: Row("2", 2, 2) :: Nil)
+      }
+    }
+    // An outer generator outputs a row for every input row, on which the SELECT list evaluates the
+    // alias, so the query fails, or returns rows, as the query with the alias written out does.
+    val outerGenerator = "explode_outer(CASE WHEN id > 1 THEN array(%s) END)"
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      Seq(outerGenerator.format("r"), outerGenerator.format(r)).foreach { generator =>
+        val e = intercept[SparkArithmeticException](sql(query(generator)).collect())
+        assert(e.getCondition == "DIVIDE_BY_ZERO", e.getMessage)
+      }
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      checkAnswer(
+        sql(query(outerGenerator.format("r"))),
+        Row(1, null, null) :: Row(2, 10.0, 10.0) :: Nil)
+    }
+    // A nondeterministic alias read only in a branch is evaluated once per input row below the
+    // generator, so the generator and the SELECT list see the same value, also when the generator
+    // reads it twice and outputs two rows for each input row it reads it for.
+    checkAnswer(
+      sql("SELECT count(*), count_if(r = x) FROM (SELECT id, rand() AS r, " +
+        "explode(IF(id % 2 = 0, array(r, r), array())) AS x FROM range(10))"),
+      Row(10, 10))
   }
 
   test("Lateral column alias read by a generator: window function and another generator") {
@@ -1672,6 +1737,58 @@ class LateralColumnAliasSuite extends LateralColumnAliasSuiteBase {
       sql("SELECT (SELECT max(id) OVER () FROM range(3) LIMIT 1) AS m, explode(array(m)) AS x, " +
         "explode(array(1, 2)) AS y"),
       Row(2, 2, 1) :: Row(2, 2, 2) :: Nil)
+  }
+
+  test("Lateral column alias read by a generator: window function and another window function") {
+    // The window function that the generator reads is evaluated below the generator, over the
+    // input rows, and another window function of the SELECT list would be evaluated above it, over
+    // the generated rows, so identical window functions would return different values.
+    val from = "FROM VALUES (1), (2) AS t(id)"
+    def checkWindowAliasError(query: String, lca: String, generatorExpr: String): Unit = {
+      checkError(
+        exception = intercept[AnalysisException](sql(query)),
+        condition = "UNSUPPORTED_FEATURE." +
+          "LATERAL_COLUMN_ALIAS_IN_GENERATOR_WITH_WINDOW_AND_ANOTHER_WINDOW_FUNCTION",
+        sqlState = "0A000",
+        parameters = Map("lca" -> lca, "generatorExpr" -> generatorExpr))
+    }
+    // The other window function before or after the alias, with or without an alias of its own,
+    // and within another expression.
+    Seq(
+      s"SELECT count(*) OVER () AS c1, explode(array(c1, c1)) AS x, count(*) OVER () AS c2 $from",
+      s"SELECT sum(id) OVER () AS s, count(*) OVER () AS c1, explode(array(c1, c1)) AS x $from",
+      s"SELECT count(*) OVER () AS c1, explode(array(c1, c1)) AS x, rank() OVER (ORDER BY id) " +
+        from,
+      s"SELECT count(*) OVER () AS c1, explode(array(c1, c1)) AS x, 1 + sum(id) OVER () AS s " +
+        from
+    ).foreach(checkWindowAliasError(_, "`c1`", "\"explode(array(c1, c1))\""))
+    // Also when the generator reads the window function through another alias.
+    checkWindowAliasError(
+      s"SELECT count(*) OVER () AS c, c + 1 AS d, explode(array(d)) AS x, sum(id) OVER () AS s " +
+        from,
+      "`c`", "\"explode(array(d))\"")
+    // A window function in a scalar subquery sees the rows of the subquery, and one in QUALIFY the
+    // rows that the SELECT list outputs.
+    checkAnswer(
+      sql(s"SELECT count(*) OVER () AS c, explode(array(c)) AS x, " +
+        s"(SELECT max(id) OVER () FROM range(3) LIMIT 1) AS m $from"),
+      Row(2, 2, 2) :: Row(2, 2, 2) :: Nil)
+    checkAnswer(
+      sql(s"SELECT id, count(*) OVER () AS c, explode(array(c, c)) AS x $from " +
+        "QUALIFY sum(id) OVER () = 6"),
+      Seq.fill(2)(Row(1, 2, 2)) ++ Seq.fill(2)(Row(2, 2, 2)))
+  }
+
+  test("Lateral column alias read by a generator: window function read in a subquery") {
+    // The column of a window function alias that a generator reads does not hold the window mark,
+    // so an enclosing SELECT list over such a subquery or CTE extracts its own generator.
+    val inner = "SELECT count(*) OVER () AS c, explode(array(c)) AS x FROM VALUES (1), (2) AS t(id)"
+    Seq(
+      s"SELECT c, explode(array(x)) AS y FROM ($inner)",
+      s"WITH s AS ($inner) SELECT c, explode(array(x)) AS y FROM s"
+    ).foreach { query =>
+      checkAnswer(sql(query), Row(2, 2) :: Row(2, 2) :: Nil)
+    }
   }
 
   test("Lateral column alias read by a generator: window function check when a rule rebuilds " +

@@ -3531,8 +3531,12 @@ class Analyzer(
       }
     }
 
+    // The tree pattern skips the walk for an alias without a window function. It also covers the
+    // plans of subquery expressions, whose window functions see the rows of the subquery, so
+    // `exists`, which does not enter subquery plans, decides.
     private def hasWindowFunction(alias: Alias): Boolean =
-      alias.child.exists(_.isInstanceOf[WindowExpression])
+      alias.child.containsPattern(WINDOW_EXPRESSION) &&
+        alias.child.exists(_.isInstanceOf[WindowExpression])
 
     /**
      * Marks the window function aliases of a SELECT list after this rule extracted a generator
@@ -3588,6 +3592,88 @@ class Analyzer(
         .build()
 
     /**
+     * Returns the IDs of the aliases of `aliases` that the generator of `generate` reads and that
+     * [[pushDownLateralAliases]] evaluates below `generate`, once per input row, so that the
+     * query raises no error that it does not raise with the aliases written out. An alias that the
+     * generator reads stays below the generator when:
+     *  - the generator is outer, so that every input row reaches the SELECT list, which evaluates
+     *    the alias;
+     *  - the alias is nondeterministic, holds a window function or holds a subquery expression;
+     *  - [[ExprUtils.canEvaluateUnconditionally]] holds for the alias with the aliases it reads
+     *    written out; or
+     *  - the generator, or an alias that stays below the generator, reads it in a position that it
+     *    evaluates for every input row. The arguments of the generator are evaluated for every
+     *    input row, and within them a position is when each expression on the way to it evaluates
+     *    the child that leads there on every input: only the always evaluated inputs of a
+     *    [[ConditionalExpression]] such as [[If]], [[CaseWhen]] or [[Coalesce]], only the left
+     *    operand of [[And]] and [[Or]], only the value of [[In]], only the always evaluated
+     *    arguments of a [[HigherOrderFunction]], no child of [[TryEval]], and every child of any
+     *    other expression.
+     * The generator reads every other alias written out: it may not evaluate the alias for an
+     * input row that it expands to no row, and the SELECT list evaluates the alias only for the
+     * rows that the generator outputs.
+     */
+    private def aliasesEvaluatedBelow(
+        generate: Generate,
+        aliases: Map[ExprId, Alias]): Set[ExprId] = {
+      val belowIds = mutable.HashSet.empty[ExprId]
+      val readConditionallyIds = mutable.HashSet.empty[ExprId]
+      val unconditional = mutable.HashMap.empty[ExprId, Boolean]
+      def canEvaluateUnconditionally(a: Alias): Boolean = unconditional.get(a.exprId) match {
+        case Some(result) => result
+        case None =>
+          // A reference to an alias for which the check holds reads its value as a column would,
+          // and a reference to any other alias fails the check, as that alias written out does.
+          val writtenOut = a.child.transformWithPruning(
+            _.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
+            case LateralColumnAliasReference(ne, _, attr: AttributeReference)
+                if aliases.get(attr.exprId).exists(canEvaluateUnconditionally) =>
+              trimAliases(ne)
+          }
+          val result = ExprUtils.canEvaluateUnconditionally(writtenOut)
+          unconditional(a.exprId) = result
+          result
+      }
+      def staysBelow(a: Alias): Boolean = generate.outer || !a.child.deterministic ||
+        hasWindowFunction(a) || SubqueryExpression.hasSubquery(a.child) ||
+        canEvaluateUnconditionally(a)
+      // Visits the alias references in `e`, which the query evaluates for every input row if
+      // `always` holds.
+      def visit(e: Expression, always: Boolean): Unit = e match {
+        case _ if !e.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE) =>
+        case LateralColumnAliasReference(_, _, attr: AttributeReference) =>
+          aliases.get(attr.exprId).filterNot(a => belowIds.contains(a.exprId)).foreach { a =>
+            if (always || staysBelow(a)) {
+              belowIds += a.exprId
+              visit(a.child, always = true)
+            } else if (readConditionallyIds.add(a.exprId)) {
+              // Written out, the alias's expression is evaluated where this reference is.
+              visit(a.child, always = false)
+            }
+          }
+        case c: ConditionalExpression =>
+          val alwaysEvaluated = c.alwaysEvaluatedInputs
+          c.children.foreach(child => visit(child, always && alwaysEvaluated.exists(_ eq child)))
+        case And(left, right) =>
+          visit(left, always)
+          visit(right, always = false)
+        case Or(left, right) =>
+          visit(left, always)
+          visit(right, always = false)
+        case In(value, list) =>
+          visit(value, always)
+          list.foreach(visit(_, always = false))
+        case h: HigherOrderFunction =>
+          val alwaysEvaluated = h.alwaysEvaluatedArguments
+          h.children.foreach(child => visit(child, always && alwaysEvaluated.exists(_ eq child)))
+        case t: TryEval => visit(t.child, always = false)
+        case _ => e.children.foreach(visit(_, always))
+      }
+      visit(generate.generator, always = true)
+      belowIds.toSet
+    }
+
+    /**
      * Pushes down the lateral column aliases that the generator of `generate` reads, such as `a`
      * in `SELECT array(1, 2) AS a, explode(a) AS x`. [[ResolveLateralColumnAliasReference]] only
      * resolves a [[LateralColumnAliasReference]] in a [[Project]] or an [[Aggregate]], never in a
@@ -3602,8 +3688,13 @@ class Analyzer(
      *         +- <child>
      * }}}
      * Each alias is thus evaluated once per input row, and the generator and the SELECT list see
-     * the same value. The new columns have the names of their aliases and, while the query is
-     * being resolved, are hidden from name lookup (see HIDDEN_FROM_NAME_LOOKUP and
+     * the same value. Only the aliases that [[aliasesEvaluatedBelow]] returns are pushed down,
+     * such as the aliases that a generator which is not outer evaluates for every input row: the
+     * generator reads every other alias, such as one in a CASE WHEN branch, written out, with the
+     * pushed-down aliases it reads as columns, and that alias stays in `projectList` with its
+     * expression, so it is evaluated only where the query with the aliases written out evaluates
+     * it. The new columns have the names of their aliases and, while the query is being resolved,
+     * are hidden from name lookup (see HIDDEN_FROM_NAME_LOOKUP and
      * [[RemoveHiddenFromNameLookupMarks]]), so a reference by name still matches only a preceding
      * alias of the SELECT list, as without the generator. An item that reads a new column reads it
      * under the name of the reference as written, and a SELECT item that is only a reference to a
@@ -3622,20 +3713,21 @@ class Analyzer(
         projectList: Seq[NamedExpression],
         generate: Generate): Option[LogicalPlan] = {
       val aliases = projectList.collect { case a: Alias => a.exprId -> a }.toMap
-      val pushedDownIds = mutable.HashSet.empty[ExprId]
+      val readIds = mutable.HashSet.empty[ExprId]
       // Adds the aliases referenced by `e`, and recursively the aliases they reference, to
-      // `pushedDownIds`. Returns false if `e` references an alias that is not in `projectList`.
+      // `readIds`. Returns false if `e` references an alias that is not in `projectList`.
       def collectReferencedAliases(e: Expression): Boolean = e.collect {
         case lcaRef: LateralColumnAliasReference => lcaRef.a
       }.forall {
         case a: AttributeReference if aliases.contains(a.exprId) =>
-          !pushedDownIds.add(a.exprId) || collectReferencedAliases(aliases(a.exprId).child)
+          !readIds.add(a.exprId) || collectReferencedAliases(aliases(a.exprId).child)
         case _ => false
       }
 
       if (!collectReferencedAliases(generate.generator)) {
         None
       } else {
+        val pushedDownIds = aliasesEvaluatedBelow(generate, aliases)
         val pushedDownAliases = projectList.collect {
           case a: Alias if pushedDownIds.contains(a.exprId) => a
         }
@@ -3653,6 +3745,17 @@ class Analyzer(
               projectList.exists(hasGenerator))) {
           throw QueryCompilationErrors.lateralColumnAliasInGeneratorWithWindowUnsupportedError(
             windowAliasNames, generatorSql(generate.generator))
+        }
+        // The other window functions of the SELECT list are evaluated above the generator, over
+        // the rows it outputs, so they must not be next to the pushed-down ones.
+        val windowAliasIds = windowAliases.map(_.exprId).toSet
+        if (windowAliases.nonEmpty && projectList.exists {
+            case a: Alias if windowAliasIds.contains(a.exprId) => false
+            case e => e.exists(_.isInstanceOf[WindowExpression])
+          }) {
+          throw QueryCompilationErrors
+            .lateralColumnAliasInGeneratorWithWindowAndAnotherWindowUnsupportedError(
+              windowAliasNames, generatorSql(generate.generator))
         }
         // The columns that hold the pushed-down aliases below the generator, by alias ID.
         val columns = mutable.HashMap.empty[ExprId, Attribute]
@@ -3675,16 +3778,30 @@ class Analyzer(
                 readColumn
               }
           }
+        // Replaces each reference to an alias that the generator reads but that is not pushed
+        // down, also within a nested field extraction, with the alias's expression, in which the
+        // references to such aliases are replaced too.
+        def writeOut(e: Expression): Expression =
+          e.transformUpWithPruning(_.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) {
+            case LateralColumnAliasReference(ne, _, a: AttributeReference)
+                if aliases.contains(a.exprId) && !pushedDownIds.contains(a.exprId) =>
+              val expression = writeOut(aliases(a.exprId).child)
+              trimAliases(ne.transformUp {
+                case attr: AttributeReference if attr.exprId == a.exprId => expression
+              })
+          }
         val newAliases = pushedDownAliases.map { a =>
+          val child = writeOut(a.child)
           // With the columns of the aliases it reads, the alias has the data type and metadata,
           // such as a column comment, of the query with the aliases written out.
-          val writtenOut = a.withNewChildren(Seq(readColumns(a.child))).asInstanceOf[Alias]
+          val withColumns = a.withNewChildren(Seq(readColumns(child))).asInstanceOf[Alias]
           // Only the new alias marks its column as hidden from name lookup: the generator and the
-          // SELECT list read the column through an attribute with the metadata of `writtenOut`.
-          val newAlias = Alias(readColumns(a.child, keepReference = true), a.name)(
-            explicitMetadata = Some(hiddenFromNameLookup(writtenOut.metadata)))
+          // SELECT list read the column through an attribute with the metadata of `withColumns`.
+          val newAlias = Alias(readColumns(child, keepReference = true), a.name)(
+            explicitMetadata = Some(hiddenFromNameLookup(withColumns.metadata)))
           columns(a.exprId) = AttributeReference(
-            a.name, writtenOut.dataType, writtenOut.nullable, writtenOut.metadata)(newAlias.exprId)
+            a.name, withColumns.dataType, withColumns.nullable, withColumns.metadata)(
+            newAlias.exprId)
           newAlias
         }
         // In a correlated subquery, a Generate with child columns must not hold outer references
@@ -3703,20 +3820,24 @@ class Analyzer(
             })._2
           case _ => e.mapChildren(readOuterColumns)
         }
-        val newGenerator = readOuterColumns(trimAliases(readColumns(generate.generator)))
-          .asInstanceOf[Generator]
+        val newGenerator =
+          readOuterColumns(trimAliases(readColumns(writeOut(generate.generator))))
+            .asInstanceOf[Generator]
         // The generator output was derived while the generator read lateral column alias
         // references, which have no metadata such as column comments, so derive it again.
         val newGeneratorOutput = GeneratorResolution
           .makeGeneratorOutput(newGenerator, generate.generatorOutput.map(_.name))
           .zip(generate.generatorOutput)
           .map { case (attr, oldAttr) => attr.withExprId(oldAttr.exprId) }
+        val newColumns = newAliases ++ outerColumns.values.map(_._1)
         val newGenerate = generate.copy(
           generator = newGenerator,
           generatorOutput = newGeneratorOutput,
-          child = Project(
-            generate.child.output ++ newAliases ++ outerColumns.values.map(_._1),
-            generate.child))
+          child = if (newColumns.isEmpty) {
+            generate.child
+          } else {
+            Project(generate.child.output ++ newColumns, generate.child)
+          })
         val newOutput = AttributeMap(generate.nullableOutput.zip(newGenerate.nullableOutput))
         // The aliases with a window function read their columns through an attribute that holds
         // the names of these aliases and the generator, see markWindowAliases.
@@ -3724,7 +3845,6 @@ class Analyzer(
           .putStringArray(windowAliasNamesKey, windowAliasNames.toArray)
           .putString(windowAliasGeneratorKey, generatorSql(generate.generator))
           .build()
-        val windowAliasIds = windowAliases.map(_.exprId).toSet
         val newProjectList = projectList.map {
           case a: Alias if windowAliasIds.contains(a.exprId) =>
             val column = columns(a.exprId)
@@ -5042,7 +5162,12 @@ object RemoveTempResolvedColumn extends Rule[LogicalPlan] {
  * that it visits only the operators rebuilt since, such as an operator whose marks the first run
  * removed and the operators above it. Skipping plans without marks altogether would need a tree
  * pattern that marked [[Alias]] and [[AttributeReference]] nodes report, which every query would
- * pay for.
+ * pay for. The rule thus walks every resolved plan that holds a Generate, also when no column is
+ * marked, which costs every query with a generator about one more pass over the expressions of
+ * its operators, in every analysis and in every micro-batch of a streaming query. A flag that
+ * ExtractGenerator sets for this rule would avoid that pass but hand state between rules: a mark
+ * it misses would leave a column hidden from later name lookups, where a reference could then
+ * resolve to another candidate, such as a session variable.
  */
 object RemoveHiddenFromNameLookupMarks extends Rule[LogicalPlan] {
   private def isMarked(metadata: Metadata): Boolean =
@@ -5054,7 +5179,9 @@ object RemoveHiddenFromNameLookupMarks extends Rule[LogicalPlan] {
   private val markKeys = Set(GENERATOR_EXTRACTED_FROM_SELECT_LIST, WINDOW_ALIAS_BELOW_GENERATOR)
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    // An unresolved plan fails analysis, and the error proposes no marked column.
+    // An unresolved plan is either resolved later, and the last run of this rule then removes its
+    // marks, as for a plan that only ResolveUnresolvedHaving resolves, or it fails analysis, and
+    // the error proposes no marked column.
     if (!plan.resolved || !plan.containsPattern(GENERATE)) {
       plan
     } else {
