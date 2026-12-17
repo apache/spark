@@ -382,8 +382,8 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
     assert(values.sorted === expected.sorted)
   }
 
-  test("SPARK-62681: Trigger.AvailableNow ignores minOffsetsPerTrigger larger than the " +
-    "available data") {
+  test("SPARK-62681: Trigger.AvailableNow processes the last batch when " +
+    "minOffsetsPerTrigger equals maxOffsetsPerTrigger") {
     val topic = newTopic()
     testUtils.createTopic(topic, partitions = 1)
     val expected = (0 until 23).map(x => s"foo-$x")
@@ -393,10 +393,11 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
       topic,
       checkpointLocation = None,
       Map(
-        "minOffsetsPerTrigger" -> "1000",
+        "minOffsetsPerTrigger" -> "10",
         "maxOffsetsPerTrigger" -> "10",
         "maxTriggerDelay" -> "1h"))
 
+    // The last batch only has 3 offsets, which is below minOffsetsPerTrigger.
     assert(batchSizes === Seq(10, 10, 3))
     assert(values.sorted === expected.sorted)
   }
