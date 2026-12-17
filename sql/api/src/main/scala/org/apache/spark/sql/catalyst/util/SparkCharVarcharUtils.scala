@@ -89,21 +89,4 @@ trait SparkCharVarcharUtils {
   }
 }
 
-// `StructType` uses these rather than its companion object, whose serialVersionUID is audited
-// for UDF payloads written by released versions.
-object SparkCharVarcharUtils extends SparkCharVarcharUtils {
-  private[sql] val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY = "__CHAR_VARCHAR_TYPE_STRING"
-
-  private[sql] def hasRuntimeMetadata(dt: DataType): Boolean =
-    existsStruct(dt)(_.hasRuntimeMetadata)
-
-  private[sql] def hasCharVarcharMetadata(dt: DataType): Boolean =
-    existsStruct(dt)(_.hasCharVarcharMetadata)
-
-  private def existsStruct(dt: DataType)(f: StructType => Boolean): Boolean = dt match {
-    case s: StructType => f(s)
-    case a: ArrayType => existsStruct(a.elementType)(f)
-    case m: MapType => existsStruct(m.keyType)(f) || existsStruct(m.valueType)(f)
-    case _ => false
-  }
-}
+object SparkCharVarcharUtils extends SparkCharVarcharUtils
