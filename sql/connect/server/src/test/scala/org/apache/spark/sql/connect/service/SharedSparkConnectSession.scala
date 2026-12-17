@@ -23,19 +23,21 @@ import org.apache.spark.sql.test.SharedSparkSession
 /**
  * Mixin for Spark Connect test suites that use [[SparkConnectService.sessionManager]].
  *
- * Registers a base-session creator once per suite (beforeAll) so suite execution order in a
- * shared JVM does not matter, and flushes all sessions around every test (beforeEach / afterEach)
- * so no session leaks between tests or into the next suite.
+ * Caches a base session of this suite once per suite (beforeAll), replacing any creator or base
+ * session an earlier suite in the same JVM left behind, and flushes the sessions of the global
+ * manager around every test (beforeEach / afterEach) so they do not leak between tests.
  *
- * The creator is not cleared after the suite: [[SparkConnectService.start]] does not register one
- * while an earlier suite's service is still running.
+ * No creator is registered, so [[SparkConnectService.start]] in a later suite can register its
+ * own. Until a reset, the cached session still takes precedence over that creator. Once this
+ * suite stops its context, a later suite gets sessions from its own default session through the
+ * stopped-context fallback.
  */
 trait SharedSparkConnectSession extends SharedSparkSession { self: Suite =>
 
   protected override def beforeAll(): Unit = {
     super.beforeAll()
     SparkConnectService.sessionManager.resetBaseSessionForTesting()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
+    SparkConnectService.sessionManager.setBaseSessionForTesting(spark.newSession())
   }
 
   protected override def beforeEach(): Unit = {
@@ -44,7 +46,10 @@ trait SharedSparkConnectSession extends SharedSparkSession { self: Suite =>
   }
 
   protected override def afterEach(): Unit = {
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    super.afterEach()
+    try {
+      SparkConnectService.sessionManager.invalidateAllSessions()
+    } finally {
+      super.afterEach()
+    }
   }
 }

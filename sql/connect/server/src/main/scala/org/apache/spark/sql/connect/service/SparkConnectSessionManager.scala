@@ -41,7 +41,7 @@ import org.apache.spark.util.ThreadUtils
 class SparkConnectSessionManager extends Logging {
 
   // Used to lazily initialize the base session
-  @volatile private var baseSessionCreator: Option[() => SparkSession] = None
+  private val baseSessionCreator = new AtomicReference[Option[() => SparkSession]](None)
 
   // Base SparkSession created from the SparkContext, used to create new isolated sessions
   @volatile private var _baseSession: Option[SparkSession] = None
@@ -57,7 +57,7 @@ class SparkConnectSessionManager extends Logging {
 
   private def baseSession: Option[SparkSession] = synchronized {
     if (_baseSession.isEmpty) {
-      _baseSession = baseSessionCreator.map(_())
+      _baseSession = baseSessionCreator.get().map(_())
     }
     _baseSession
   }
@@ -66,10 +66,10 @@ class SparkConnectSessionManager extends Logging {
    * Initialize the base SparkSession from the provided SparkContext. This should be called once
    * during SparkConnectService startup.
    */
-  def initializeBaseSession(createSession: () => SparkSession): Unit = synchronized {
-    if (baseSessionCreator.isEmpty) {
-      baseSessionCreator = Some(createSession)
-    }
+  def initializeBaseSession(createSession: () => SparkSession): Unit = {
+    // Not synchronized: SparkConnectService.start calls this from SparkContext initialization,
+    // which can hold the SparkSession companion lock that the creator run by `baseSession` takes.
+    baseSessionCreator.compareAndSet(None, Some(createSession))
   }
 
   /** Executor for the periodic maintenance */
@@ -447,23 +447,37 @@ class SparkConnectSessionManager extends Logging {
    * Used for testing
    */
   private[connect] def invalidateAllSessions(): Unit = {
+    // Holders closed outside the manager are skipped. Any other close failure is rethrown after
+    // the remaining holders are closed and the cache is cleared.
+    var failure: Throwable = null
     sessionStore.forEach((key, sessionHolder) => {
       removeSessionHolder(key)
-      try {
-        shutdownSessionHolder(sessionHolder)
-      } catch {
-        case NonFatal(ex) => logWarning("Unexpected exception closing session", ex)
+      if (!sessionHolder.isClosing) {
+        try {
+          shutdownSessionHolder(sessionHolder)
+        } catch {
+          case NonFatal(ex) =>
+            if (failure == null) failure = ex else failure.addSuppressed(ex)
+        }
       }
     })
     closedSessionsCache.invalidateAll()
+    if (failure != null) throw failure
   }
 
   /**
    * Used for testing.
    */
   private[connect] def resetBaseSessionForTesting(): Unit = synchronized {
-    baseSessionCreator = None
+    baseSessionCreator.set(None)
     _baseSession = None
+  }
+
+  /**
+   * Used for testing.
+   */
+  private[connect] def setBaseSessionForTesting(session: SparkSession): Unit = synchronized {
+    _baseSession = Some(session)
   }
 
   /**
