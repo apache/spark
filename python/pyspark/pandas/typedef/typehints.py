@@ -69,7 +69,7 @@ import pyspark.sql.types as types
 # For running doctests and reference resolution in PyCharm.
 from pyspark import pandas as ps  # noqa: F401
 from pyspark.pandas._typing import Dtype, T
-from pyspark.sql.pandas.types import from_arrow_type, to_arrow_type
+from pyspark.sql.pandas.types import _first_present_value, from_arrow_type, to_arrow_type
 
 if typing.TYPE_CHECKING:
     from pyspark.pandas.internal import InternalField
@@ -303,6 +303,7 @@ def spark_type_to_pandas_dtype(
             types.MapType,
             types.StructType,
             types.UserDefinedType,
+            types.FileType,
         ),
     ):
         return np.dtype("object")
@@ -409,13 +410,14 @@ def infer_pd_series_spark_type(
     :return: the inferred Spark data type
     """
     if dtype == np.dtype("object"):
-        if len(pser) == 0 or pser.isnull().all():
+        first_value = _first_present_value(pser)
+        if first_value is None:
             return types.NullType()
-        notnull = pser[pser.notnull()]
-        if hasattr(notnull.iloc[0], "__UDT__"):
-            return notnull.iloc[0].__UDT__
-        else:
-            return from_arrow_type(pa.Array.from_pandas(pser).type, prefer_timestamp_ntz)
+        if hasattr(first_value, "__UDT__"):
+            return first_value.__UDT__
+        if isinstance(first_value, types.FileRef):
+            return types.FileType()
+        return from_arrow_type(pa.Array.from_pandas(pser).type, prefer_timestamp_ntz)
     elif isinstance(dtype, CategoricalDtype):
         if isinstance(pser.dtype, CategoricalDtype):
             return as_spark_type(pser.cat.codes.dtype, prefer_timestamp_ntz=prefer_timestamp_ntz)

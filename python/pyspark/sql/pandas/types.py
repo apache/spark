@@ -146,6 +146,15 @@ def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Op
     return None
 
 
+def _first_present_value(col: "PandasSeriesLike") -> Any:
+    """Return the first non-missing value of a Series, or None."""
+    import pandas as pd
+
+    values = col.to_numpy()
+    first = _first_present_position(lambda v: ~pd.isna(v), values)
+    return None if first is None else values[first]
+
+
 def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
     """
     The positions of the columns of a pandas DataFrame whose first non-missing value is a
@@ -172,11 +181,12 @@ def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
             first = _first_present_position(lambda c: c >= 0, codes)
             if first is not None and isinstance(col.cat.categories[codes[first]], FileRef):
                 positions.append(i)
-        elif pd.api.types.is_object_dtype(dtype) and not isinstance(dtype, pd.SparseDtype):
-            values = pdf.iloc[:, i].to_numpy()
-            first = _first_present_position(lambda v: ~pd.isna(v), values)
-            if first is not None and isinstance(values[first], FileRef):
-                positions.append(i)
+        elif (
+            pd.api.types.is_object_dtype(dtype)
+            and not isinstance(dtype, pd.SparseDtype)
+            and isinstance(_first_present_value(pdf.iloc[:, i]), FileRef)
+        ):
+            positions.append(i)
     return positions
 
 
