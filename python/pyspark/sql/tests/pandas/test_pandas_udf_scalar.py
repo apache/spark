@@ -288,6 +288,18 @@ class ScalarPandasUDFTestsMixin:
             )
             self.assertEqual(df.collect(), res.collect())
 
+    def test_register_nondeterministic_pandas_udf_in_place(self):
+        # SPARK-62824: Register the original wrapper after marking it nondeterministic.
+        @pandas_udf("bigint")
+        def add_one(s: pd.Series) -> pd.Series:
+            return s + 1
+
+        with self.temp_func("add_one"):
+            add_one.asNondeterministic()
+            registered = self.spark.udf.register("add_one", add_one)
+            self.assertFalse(add_one.deterministic)
+            self.assertFalse(registered.deterministic)
+
     def test_register_nondeterministic_vectorized_udf_basic(self):
         random_pandas_udf = pandas_udf(
             lambda x: random.randint(6, 6) + x, IntegerType()
