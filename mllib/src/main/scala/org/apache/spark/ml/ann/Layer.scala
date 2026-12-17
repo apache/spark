@@ -842,6 +842,19 @@ private[ml] class FeedForwardTrainer(
    * @return model
    */
   def train(data: RDD[(Vector, Vector)]): (TopologyModel, Array[Double]) = {
+    train(data, StorageLevel.MEMORY_AND_DISK)
+  }
+
+  /**
+   * Trains the ANN using the given storage level for stacked training data.
+   *
+   * @param data RDD of input and output vector pairs
+   * @param intermediateStorageLevel storage level for stacked training data
+   * @return model and loss history
+   */
+  def train(
+      data: RDD[(Vector, Vector)],
+      intermediateStorageLevel: StorageLevel): (TopologyModel, Array[Double]) = {
     val w = if (getWeights == null) {
       // TODO: will make a copy if vector is a subvector of BDV (see Vectors code)
       topology.model(_seed).weights
@@ -853,7 +866,7 @@ private[ml] class FeedForwardTrainer(
       (v._1, OldVectors.fromML(v._2))
     }
     val handlePersistence = trainData.getStorageLevel == StorageLevel.NONE
-    if (handlePersistence) trainData.persist(StorageLevel.MEMORY_AND_DISK)
+    if (handlePersistence) trainData.persist(intermediateStorageLevel)
     val (newWeights, lossHistory) = optimizer match {
       case lbfgs: LBFGS => lbfgs.optimizeWithLossReturned(trainData, w)
       case sgd: GradientDescent => sgd.optimizeWithLossReturned(trainData, w)

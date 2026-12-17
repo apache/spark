@@ -503,6 +503,7 @@ class HandlerUDFsTests(PySparkBaseTestCase):
             PythonEvalType.SQL_SCALAR_PANDAS_UDF,
             PythonEvalType.SQL_SCALAR_ARROW_UDF,
             PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
+            PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
             PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
             PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF,
             PythonEvalType.SQL_GROUPED_AGG_PANDAS_UDF,
