@@ -922,10 +922,11 @@ package object config {
         "id. Only affects standalone mode. Enable it only after every Worker in the cluster " +
         "creates per-application executor local directories (Workers on this version do); " +
         "executors launched by older Workers report unscoped paths and their registrations " +
-        "are rejected while this is enabled. The check happens only at registration: with " +
-        "spark.shuffle.service.db.enabled, registrations restored from the local database " +
-        "when the service restarts are not re-validated, so registrations made before the " +
-        "upgrade keep being served across restarts.")
+        "are rejected while this is enabled. With spark.shuffle.service.db.enabled, " +
+        "registrations restored from the local database when the service restarts are " +
+        "checked the same way, so enabling this and restarting stops serving executors " +
+        "registered under the older layout. Their database entries are kept until the " +
+        "application is removed, so disabling this and restarting serves them again.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

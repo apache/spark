@@ -20,6 +20,8 @@ package org.apache.spark.deploy
 import java.io.File
 import java.util.UUID
 
+import scala.util.Try
+
 import org.apache.spark.{LocalRootDirsTest, SecurityManager, SparkConf, SparkContext, SparkFunSuite,
   TestUtils}
 import org.apache.spark.internal.config.{
@@ -27,6 +29,7 @@ import org.apache.spark.internal.config.{
   SHUFFLE_SERVICE_ENABLED,
   SHUFFLE_SERVICE_PORT,
   SHUFFLE_SERVICE_REQUIRE_APP_SCOPED_LOCAL_DIRS}
+import org.apache.spark.network.shuffle.protocol.ExecutorShuffleInfo
 import org.apache.spark.util.Utils
 
 class ExternalShuffleServiceLocalDirsSuite extends SparkFunSuite with LocalRootDirsTest {
@@ -108,6 +111,54 @@ class ExternalShuffleServiceLocalDirsSuite extends SparkFunSuite with LocalRootD
         Utils.deleteRecursively(workerRoot)
         Utils.deleteRecursively(unscoped)
       }
+    }
+  }
+
+  test("requireAppScopedLocalDirs also applies to registrations restored from the DB") {
+    withTempDir { root =>
+      def newService(requireAppScoped: Boolean): ExternalShuffleService = {
+        val conf = new SparkConf()
+          .set(SHUFFLE_SERVICE_ENABLED, true)
+          .set(SHUFFLE_SERVICE_DB_ENABLED, true)
+          .set(SHUFFLE_SERVICE_REQUIRE_APP_SCOPED_LOCAL_DIRS, requireAppScoped)
+          .set("spark.local.dir", root.getAbsolutePath)
+        new ExternalShuffleService(conf, new SecurityManager(conf))
+      }
+      val appId = s"app-${UUID.randomUUID()}"
+      val executorRoot = new File(root, s"spark-${UUID.randomUUID()}/executor-${UUID.randomUUID()}")
+      // The layout of an upgraded Worker, and the one of a Worker without the per-app leaf.
+      val scoped = new File(executorRoot, s"$appId/blockmgr-${UUID.randomUUID()}")
+      val unscoped = new File(executorRoot, s"blockmgr-${UUID.randomUUID()}")
+      assert(scoped.mkdirs() && unscoped.mkdirs())
+      val execDirs = Map("scoped" -> scoped, "unscoped" -> unscoped)
+
+      // Executors the restarted service serves.
+      def reloadedExecutors(requireAppScoped: Boolean): Set[String] = {
+        val handler = newService(requireAppScoped).getBlockHandler
+        try {
+          execDirs.keySet.filter { execId =>
+            Try(handler.getBlockResolver.getLocalDirs(appId, java.util.Set.of(execId))).isSuccess
+          }
+        } finally {
+          handler.close()
+        }
+      }
+
+      // Both executors register while the flag is off.
+      val handler = newService(requireAppScoped = false).getBlockHandler
+      try {
+        execDirs.foreach { case (execId, dir) =>
+          handler.getBlockResolver.registerExecutor(appId, execId, new ExecutorShuffleInfo(
+            Array(dir.getAbsolutePath), 64, "org.apache.spark.shuffle.sort.SortShuffleManager"))
+        }
+      } finally {
+        handler.close()
+      }
+
+      // After a restart with the flag on, the unscoped executor is no longer served. Its DB entry
+      // is kept, so a restart with the flag off serves it again.
+      assert(reloadedExecutors(requireAppScoped = true) === Set("scoped"))
+      assert(reloadedExecutors(requireAppScoped = false) === Set("scoped", "unscoped"))
     }
   }
 

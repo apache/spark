@@ -46,20 +46,6 @@ import org.apache.spark.internal.MDC;
  * accepted. An empty array is always allowed.
  *
  * The block resolver also applies it to executors reloaded from its state store.
- * <code>spark-&#42;/executor-&#42;/&lt;url-encoded-appId&gt;[/blockmgr-&#42;]</code>
- * below the root. Both layouts are accepted by either service.
- * When no roots are configured there is nothing to contain the entries against and they are
- * accepted. An empty array is always allowed.
- *
- * The block resolver also applies it to executors reloaded from its state store.
- * When no roots are configured there is nothing to contain the entries against and they are
- * accepted. An empty array is always allowed.
- *
- * The block resolver also applies it to executors reloaded from its state store.
- * When no roots are configured there is nothing to contain the entries against and they are
- * accepted. An empty array is always allowed.
- *
- * The block resolver also applies it to executors reloaded from its state store.
  */
 class LocalDirValidator {
   private static final SparkLogger logger = SparkLoggerFactory.getLogger(LocalDirValidator.class);

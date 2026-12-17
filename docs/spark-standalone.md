@@ -516,10 +516,12 @@ SPARK_WORKER_OPTS supports the following system properties:
     Workers on this version preserve the random root and executor directories and add the
     URL-encoded application id as the final path segment. For a rolling upgrade, first upgrade
     every Worker, then set this to true on the shuffle service: enabling it while executors
-    launched by older Workers are still registering rejects their registrations. The check
-    happens only at registration: with <code>spark.shuffle.service.db.enabled</code>,
-    registrations restored from the local database when the service restarts are not
-    re-validated, so registrations made before the upgrade keep being served across restarts.
+    launched by older Workers are still registering rejects their registrations. With
+    <code>spark.shuffle.service.db.enabled</code>, registrations restored from the local
+    database when the service restarts are checked the same way, so enabling this and
+    restarting stops serving executors registered under the older layout. Their database
+    entries are kept until the application is removed, so disabling this and restarting serves
+    them again.
     This only affects standalone mode.
   </td>
   <td>4.5.0</td>
