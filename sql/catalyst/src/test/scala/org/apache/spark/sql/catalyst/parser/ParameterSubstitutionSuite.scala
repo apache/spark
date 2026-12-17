@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.util.Utils
 
 /**
@@ -92,6 +93,16 @@ class ParameterSubstitutionSuite extends SparkFunSuite with SQLConfHelper {
     val ParameterSubstitution(result, _, _) =
       ParameterHandler.substituteParameters("SELECT ?", context)
     assert(result === "SELECT 42")
+  }
+
+  test("ParameterHandler - equal typed NULLs can have different deferred positions") {
+    val value = Literal.create(null, IntegerType)
+    val params = HybridParameterContext(Seq(value, value), Seq("a", "b"))
+    val context = AnalyzeParameterContext(params, Set(1))
+    assert(ParameterHandler.substituteParameters("SELECT ?, ?", context).sqlText ===
+      s"SELECT ${value.sql}, ?")
+    assert(ParameterHandler.substituteParameters("SELECT :b, :a, :b", context).sqlText ===
+      s"SELECT :b, ${value.sql}, :b")
   }
 
   test("ParameterHandler - auto rule detection") {

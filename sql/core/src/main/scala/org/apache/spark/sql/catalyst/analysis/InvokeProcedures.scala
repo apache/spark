@@ -30,6 +30,7 @@ import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.LocalTableScanExec
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.ArrayImplicits._
 
 class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
@@ -39,15 +40,16 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
   }
 
   private def invokeProcedures(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-    // A CALL with an IN or correlated EXISTS subquery, or an aggregate, window function,
-    // grouping function or generator, in an argument is left for the analyzer to reject. The
-    // optimizer would rewrite the subquery into a join under the `Call`, or could fold away the
-    // other expressions.
+    // A CALL with a subquery, or an aggregate, window function, grouping function or generator, in
+    // an argument is left for the analyzer to reject. The optimizer would rewrite the subquery into
+    // a join under the `Call` or fold it into a literal, or fold away the other expressions. The
+    // legacy config leaves only an IN or correlated EXISTS subquery for the analyzer, and invokes
+    // the procedure if the optimizer folds the other subqueries.
     case c: Call if c.resolved && c.bound && c.execute && c.checkArgTypes().isSuccess &&
-        !c.args.exists(SubqueryExpression.hasInOrCorrelatedExistsSubquery) &&
+        !c.args.exists(hasRejectedSubquery) &&
         PlanHelper.specialExpressionsInUnsupportedOperator(c).isEmpty &&
         !c.args.exists(hasGroupingOrWindowFunctionWithoutOver) =>
-      checkSubqueries(c)
+      if (allowSubqueryArguments) checkSubqueries(c)
       val procedure = c.procedure match {
         case ResolvedBoundProcedure(_, _, p) => p
       }
@@ -67,11 +69,15 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
       }
   }
 
-  // The two forms that CheckAnalysis rejects with UNSUPPORTED_GROUPING_EXPRESSION and
-  // WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE. A window function that is a whole argument is not one.
-  private def hasGroupingOrWindowFunctionWithoutOver(arg: Expression): Boolean = arg.exists {
-    case _: Grouping | _: GroupingID => true
-    case e => !e.isInstanceOf[WindowExpression] && e.children.exists(_.isInstanceOf[WindowFunction])
+  private def allowSubqueryArguments: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS)
+
+  private def hasRejectedSubquery(arg: Expression): Boolean = {
+    if (allowSubqueryArguments) {
+      SubqueryExpression.hasInOrCorrelatedExistsSubquery(arg)
+    } else {
+      SubqueryExpression.hasSubquery(arg)
+    }
   }
 
   /**
@@ -79,7 +85,8 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
    * checks them in a CALL, as this rule replaces the `Call` with its result. Unchecked, an invalid
    * subquery can make the optimizer fail, or lose its invalid part and let the procedure run.
    * A SELECT, unlike a `Call`, allows an uncorrelated EXISTS subquery, which works in a CALL as
-   * the optimizer rewrites it into a scalar subquery.
+   * the optimizer rewrites it into a scalar subquery. Only needed with the legacy config, as
+   * otherwise a `Call` with a subquery in an argument is not invoked here.
    */
   private def checkSubqueries(call: Call): Unit = {
     val subqueries = call.args.flatMap(_.collect { case s: SubqueryExpression => s })
@@ -87,6 +94,13 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
       session.sessionState.analyzer.checkAnalysis(
         Project(subqueries.map(Alias(_, "subquery")()), OneRowRelation()))
     }
+  }
+
+  // The two forms that CheckAnalysis rejects with UNSUPPORTED_GROUPING_EXPRESSION and
+  // WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE. A window function that is a whole argument is not one.
+  private def hasGroupingOrWindowFunctionWithoutOver(arg: Expression): Boolean = arg.exists {
+    case _: Grouping | _: GroupingID => true
+    case e => !e.isInstanceOf[WindowExpression] && e.children.exists(_.isInstanceOf[WindowFunction])
   }
 
   private def invoke(procedure: BoundProcedure, args: Seq[Expression], call: Call): LogicalPlan = {
@@ -131,7 +145,8 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
 
   private def checkFoldable(procedure: BoundProcedure, args: Seq[Expression]): Unit = {
     // An argument that does not fold even after optimization, such as a nondeterministic
-    // expression or a scalar subquery the optimizer cannot inline, cannot be evaluated here.
+    // expression or, with the legacy config, a scalar subquery the optimizer cannot inline, cannot
+    // be evaluated here.
     args.zip(procedure.parameters).foreach { case (arg, param) =>
       if (!arg.foldable) {
         throw QueryCompilationErrors.nonFoldableArgumentError(
