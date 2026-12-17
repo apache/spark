@@ -17,18 +17,28 @@
 
 package org.apache.spark.util.collection
 
+import java.io.File
+
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 import scala.ref.WeakReference
 
+import org.mockito.ArgumentCaptor
+import org.mockito.ArgumentMatchers.{any, anyInt}
+import org.mockito.Mockito.{spy, times, verify}
 import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.must.Matchers
 
 import org.apache.spark._
+import org.apache.spark.executor.ShuffleWriteMetrics
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.TEST_MEMORY
 import org.apache.spark.io.CompressionCodec
 import org.apache.spark.memory.MemoryTestingUtils
+import org.apache.spark.serializer.SerializerInstance
+import org.apache.spark.shuffle.ShuffleWriteMetricsReporter
+import org.apache.spark.storage.BlockId
 import org.apache.spark.util.CompletionIterator
 
 class ExternalAppendOnlyMapSuite extends SparkFunSuite
@@ -141,6 +151,43 @@ class ExternalAppendOnlyMapSuite extends SparkFunSuite
     assert(finalWriteTime > firstWriteTime)
     assert(map.iterator.toMap == (1 to 60).map(i => (i, i)).toMap)
     assert(context.taskMetrics().diskSpillWriteTime == finalWriteTime)
+  }
+
+  test("SPARK-62700: each spill reports the write time of its own spill") {
+    // Force spills by element count and disable the memory-based spill so that the number of
+    // spills depends only on the records, not on how much memory the manager grants.
+    val conf = createSparkConf(loadDefaults = false)
+      .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 10)
+      .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, Long.MaxValue)
+    sc = new SparkContext("local", "test", conf)
+    val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+    // Spy the block manager to capture the write metrics passed to each spill's disk writer.
+    // A Mockito spy runs the real methods, so the spills still go through real
+    // DiskBlockObjectWriters to real files.
+    val spiedBlockManager = spy(sc.env.blockManager)
+    val map = new ExternalAppendOnlyMap[Int, Int, Int](
+      identity, _ + _, _ + _, blockManager = spiedBlockManager, context = context)
+
+    map.insertAll((1 to 30).iterator.map(i => (i, i)))
+
+    val captor = ArgumentCaptor.forClass(classOf[ShuffleWriteMetricsReporter])
+    verify(spiedBlockManager, times(2)).getDiskWriter(
+      any(classOf[BlockId]),
+      any(classOf[File]),
+      any(classOf[SerializerInstance]),
+      anyInt(),
+      captor.capture())
+    val perSpillMetrics =
+      captor.getAllValues.asScala.map(_.asInstanceOf[ShuffleWriteMetrics])
+    // Each spill must get a fresh metrics object. Sharing one across spills would report the
+    // cumulative write time again on every spill, so the sum would exceed the task metric.
+    assert(perSpillMetrics.length == 2)
+    assert(perSpillMetrics(0) ne perSpillMetrics(1))
+    val totalWriteTime = perSpillMetrics.map(_.writeTime).sum
+    assert(perSpillMetrics.forall(_.writeTime > 0L))
+    assert(context.taskMetrics().diskSpillWriteTime == totalWriteTime)
+    assert(map.iterator.toMap == (1 to 30).map(i => (i, i)).toMap)
+    assert(context.taskMetrics().diskSpillWriteTime == totalWriteTime)
   }
 
   for (combineCombiners <- Seq(false, true)) {
