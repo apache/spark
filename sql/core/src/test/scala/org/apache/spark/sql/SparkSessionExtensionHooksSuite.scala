@@ -18,10 +18,6 @@ package org.apache.spark.sql
 
 import java.util.concurrent.ConcurrentLinkedQueue
 
-import scala.jdk.CollectionConverters._
-
-import org.apache.spark.internal.config
-import org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.classic.SparkSession
@@ -31,54 +27,58 @@ import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 
-class SparkSessionExtensionHooksSuite extends PlanTest with AdaptiveSparkPlanHelper {
-  private val selectiveJoinSql = "SELECT a.id FROM range(0, 50, 1, 2) a JOIN " +
-    "(SELECT id FROM range(0, 50, 1, 2) WHERE id % 50 < 2) b ON a.id = b.id"
+class SparkSessionExtensionHooksSuite extends PlanTest with LocalSparkSession
+  with AdaptiveSparkPlanHelper {
   private val repartSql = "SELECT /*+ REPARTITION(2, id) */ id FROM range(0, 4, 1, 1)"
 
   private def withExtSession(ext: SparkSessionExtensions => Unit)(f: SparkSession => Unit): Unit = {
-    val spark = SparkSession.builder().master("local[4]").appName(getClass.getSimpleName)
+    val session = SparkSession.builder().master("local[4]").appName(getClass.getSimpleName)
       .config("spark.ui.enabled", "false")
-      .config(config.SHUFFLE_MANAGER_INCREMENTAL.key,
-        classOf[PipelinedChannelShuffleManager].getName).withExtensions(ext).getOrCreate()
-    try withSQLConf(
+      .config("spark.shuffle.manager.incremental",
+        "org.apache.spark.shuffle.local.pipelined.PipelinedChannelShuffleManager")
+      .withExtensions(ext).getOrCreate()
+    spark = session
+    withSQLConf(
         SQLConf.SHUFFLE_PARTITIONS.key -> "2",
         SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key -> "false",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
         SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "1m",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")(f(spark))
-    finally {
-      spark.stop()
-      SparkSession.clearActiveSession()
-      SparkSession.clearDefaultSession()
-    }
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true")(f(session))
   }
 
   private def joinPlan(spark: SparkSession): SparkPlan = {
-    val df = spark.sql(selectiveJoinSql)
+    val df = spark.sql("SELECT a.id FROM range(0, 50, 1, 2) a JOIN " +
+      "(SELECT id FROM range(0, 50, 1, 2) WHERE id % 50 < 2) b ON a.id = b.id")
     assert(df.collect().map(_.getLong(0)).sorted.toSeq === Seq(0L, 1L))
     df.queryExecution.executedPlan
   }
 
-  private def checkPlacement(spark: SparkSession, pipelined: Boolean): Unit = {
-    Seq(false, true).foreach { aqe =>
+  private def checkPlacement(spark: SparkSession, pipelined: Boolean): Unit =
+    for (aqe <- Seq(false, true)) {
       withSQLConf(
+          SQLConf.CLASSIC_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key -> "true",
           SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key -> "true",
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
         val df = spark.sql(repartSql)
         assert(df.collect().map(_.getLong(0)).sorted.toSeq === Seq(0L, 1L, 2L, 3L))
-        val plan = df.queryExecution.executedPlan
-        assert(collect(plan) { case s: ShuffleExchangeExec => s.pipelined } === Seq(pipelined))
+        def flags(p: SparkPlan) = collect(p) { case s: ShuffleExchangeExec => s.pipelined }
+        assert(flags(df.queryExecution.executedPlan) === Seq(pipelined))
+        val sum = spark.sql(s"SELECT sum(id) FROM ($repartSql)").toDF("total")
+        assert(sum.collect().toSeq === Seq(Row(6L)))
+        val result = sum.queryExecution.executedPlan
+        assert(flags(result) === Seq(pipelined || aqe, pipelined), result)
+        if (aqe && !pipelined) {
+          assert(collect(result) { case q: ShuffleQueryStageExec => q.isMaterialized } == Seq(true))
+          assert(sum.collect().toSeq === Seq(Row(6L)))
+        }
       }
     }
-  }
 
   test("SPARK-63025: unconfigured sessions keep ordinary AQE stages and local pipelining") {
     withExtSession(_ => ()) { spark =>
-      assert(spark.sessionState.pipelinedExchangePlacementPolicy eq
-        NoopPipelinedExchangePlacementPolicy)
-      assert(spark.sessionState.adaptiveRulesHolder.resultStageOptimizerRules.isEmpty)
-      assert(spark.sessionState.adaptiveRulesHolder.physicalPreparationRules.isEmpty)
+      val holder = spark.sessionState.adaptiveRulesHolder
+      assert(holder.pipelinedExchangePlacementPolicy eq NoopPipelinedExchangePlacementPolicy)
+      assert(holder.resultStageOptimizerRules.isEmpty && holder.physicalPreparationRules.isEmpty)
       assert(!spark.extensions.hasOptimizerOrPlannerExtensions)
       assert(collect(joinPlan(spark)) { case s: ShuffleQueryStageExec => s }.size === 2)
       checkPlacement(spark, pipelined = true)
@@ -93,28 +93,24 @@ class SparkSessionExtensionHooksSuite extends PlanTest with AdaptiveSparkPlanHel
       plan
     }
     withExtSession { ext =>
-      ext.injectPhysicalPreparationRule(record("prep1"))
-      ext.injectPhysicalPreparationRule(record("prep2"))
+      Seq("prep1", "prep2").foreach(t => ext.injectPhysicalPreparationRule(record(t)))
       ext.injectQueryStageOptimizerRule(record("stage"))
-      ext.injectResultStageOptimizerRule(record("result1"))
-      ext.injectResultStageOptimizerRule(record("result2"))
+      Seq("result1", "result2").foreach(t => ext.injectResultStageOptimizerRule(record(t)))
       ext.injectColumnar(s => new ColumnarRule {
         override def preColumnarTransitions: Rule[SparkPlan] = record("columnar")(s)
       })
     } { spark =>
-      Seq(spark, spark.cloneSession()).foreach { session =>
-        session.withActive {
-          events.clear()
-          joinPlan(session)
-          val log = events.asScala.toList
-          assert(!log.exists(_.startsWith("prep")))
-          assert(log.count(_ == "result1") === 1)
-          assert(log.takeRight(4) === Seq("stage", "result1", "result2", "columnar"))
-          events.clear()
-          withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-            assert(session.sql(repartSql).collect().length === 4)
-            assert(events.asScala.toList === Seq("prep1", "prep2", "columnar"))
-          }
+      for (session <- Seq(spark, spark.cloneSession())) session.withActive {
+        events.clear()
+        joinPlan(session)
+        val log = events.toArray(Array.empty[String]).toList
+        assert(!log.exists(_.startsWith("prep")))
+        assert(log.count(_ == "result1") === 1)
+        assert(log.takeRight(4) === Seq("stage", "result1", "result2", "columnar"))
+        events.clear()
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+          assert(session.sql(repartSql).collect().length === 4)
+          assert(events.toArray.toSeq === Seq("prep1", "prep2", "columnar"))
         }
       }
     }
@@ -128,12 +124,14 @@ class SparkSessionExtensionHooksSuite extends PlanTest with AdaptiveSparkPlanHel
             collect(plan) { case j: SortMergeJoinExec => j.left }.exists(_.exists(_ eq e))
         override def canPipelineExchange(
             ex: ShuffleExchangeLike, p: SparkPlan, aqe: Boolean, c: SQLConf): Boolean =
-          !c.getConfString("spark.test.vetoPipeline", "false").toBoolean
+          ex.shuffleOrigin != REPARTITION_BY_NUM || c.getConfString("spark.test.cut", "") != "veto"
       })
       ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
         override def selectSubgroupBarrierIds(
             ids: Set[Int], p: SparkPlan, aqe: Boolean, c: SQLConf): Set[Int] =
-          if (c.getConfString("spark.test.cutSubgroup", "false").toBoolean) ids else Set.empty
+          if (c.getConfString("spark.test.cut", "") != "barrier") Set.empty
+          else ids.intersect(p.collect { case s: ShuffleExchangeExec
+              if s.shuffleOrigin == REPARTITION_BY_NUM => s.id }.toSet)
       })
     } { spark =>
       assert(spark.extensions.hasOptimizerOrPlannerExtensions)
@@ -144,8 +142,8 @@ class SparkSessionExtensionHooksSuite extends PlanTest with AdaptiveSparkPlanHel
       val clone = spark.cloneSession()
       clone.withActive {
         checkPlacement(clone, pipelined = true)
-        Seq("spark.test.vetoPipeline", "spark.test.cutSubgroup").foreach { flag =>
-          withSQLConf(flag -> "true") { checkPlacement(clone, pipelined = false) }
+        for (cut <- Seq("veto", "barrier")) withSQLConf("spark.test.cut" -> cut) {
+          checkPlacement(clone, pipelined = false)
         }
       }
     }

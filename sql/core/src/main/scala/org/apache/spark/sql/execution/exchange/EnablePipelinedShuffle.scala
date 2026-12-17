@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
 
 /**
- * Opt-in (SPARK-57399). Rewrites EVERY [[ShuffleExchangeExec]] in a
+ * Opt-in (SPARK-57399). Rewrites each eligible [[ShuffleExchangeExec]] in a
  * batch physical plan to `pipelined = true`, so each shuffle is served by the in-process
  * pipelined channel manager and the concurrent-stage scheduler runs the map and reduce stages
  * together.
@@ -114,13 +114,13 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
       return plan
     }
 
-    val ids = shuffles.map(_.id).toSet
-    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, ids) ||
-        !PipelinedExchangePlacementPolicy.allowsLocalGroup(plan, ids, isAdaptive = false)) {
+    val ids = PipelinedExchangePlacementPolicy.localSuffix(
+      plan, shuffles.map(_.id).toSet, isAdaptive = false)
+    if (ids.isEmpty || !PipelinedShuffleEligibility.fitsLocalCapacity(plan, ids)) {
       return plan
     }
 
-    PipelinedShuffleEligibility.markExchanges(plan)(_ => true)
+    PipelinedShuffleEligibility.markExchanges(plan)(s => ids(s.id))
   }
 
   /**
