@@ -399,6 +399,44 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
   private val anySignKey = SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key
   private val inexactKey = SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key
 
+  // The condition bounds the left input, which has no watermark, only through its DATE column cast
+  // to TIMESTAMP. A new checkpoint evicts it by the cast. With ignoreCastBounds, which a restored
+  // checkpoint keeps, eviction does not use a cast, so the input is not evicted, as for an input
+  // with its own watermark.
+  for {
+    version <- Seq(2, 4)
+    (ignoreCastBounds, emitted) <- Seq("false" -> true, "true" -> false)
+  } {
+    test(s"an input without a watermark bounded only through a cast is evicted by it only " +
+        s"without ignoreCastBounds, V$version ignoreCastBounds=$ignoreCastBounds") {
+      withJoinConf(version) {
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+            "spark.sql.streaming.join.legacy.ignoreCastBounds" -> ignoreCastBounds) {
+          val leftInput = MemoryStream[(Int, Int)]
+          val rightInput = MemoryStream[(Int, Long)]
+          val left = leftInput.toDF().toDF("leftKey", "day")
+            .select($"leftKey", date_add(lit("1970-01-01").cast("date"), $"day").as("leftDate"))
+          val right = rightInput.toDF().toDF("rightKey", "time")
+            .select($"rightKey", timestamp_seconds($"time").as("rt"))
+            .withWatermark("rt", "10 seconds")
+          val joined = left.join(right, expr("leftKey = rightKey AND " +
+              "CAST(leftDate AS TIMESTAMP) >= rt - INTERVAL 1 DAY AND " +
+              "CAST(leftDate AS TIMESTAMP) <= rt + INTERVAL 1 DAY"), "left_outer")
+            .select($"leftKey", $"leftDate".cast("string"), $"rightKey")
+          val expected = if (emitted) Seq(Row(1, "1970-01-01", null)) else Nil
+          testStream(joined)(
+            AddData(leftInput, (1, 0)), AddData(rightInput, (9, 100L)),
+            CheckAnswer(),
+            // The right watermark passes the day of the left row plus a day.
+            AddData(rightInput, (9, 400000L)),
+            CheckAnswer(),
+            AddData(rightInput, (9, 400001L)),
+            CheckAnswer(expected: _*))
+        }
+      }
+    }
+  }
+
   // A join of `leftKey = rightKey AND <bound>` of a left input without a watermark and a right
   // input with a watermark of 10 seconds, on rows (key, seconds).
   private def oneSidedJoin(bound: String, joinType: String)

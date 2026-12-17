@@ -861,8 +861,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *    bounded column: they keep evicting by the event time with the cutoff solved over the whole
    *    input, as earlier versions did.
    * An input without a watermark of its own, and without a watermark in the join keys, is
-   * evicted with `evictWithoutOwnWatermark` by the first TIMESTAMP column of it that the condition
-   * bounds by the other input's watermark, and otherwise not at all, as earlier versions did.
+   * evicted with `evictWithoutOwnWatermark` by the first TIMESTAMP column of it, or else a
+   * column of it cast to TIMESTAMP, that the condition bounds by the other input's watermark,
+   * and otherwise not at all, as earlier versions did.
    * An input that the condition bounds through none of the columns or casts that eviction
    * accepts, such as only through a bare LONG column or a cast that can fail, is not evicted,
    * unless `wholeInputFallback` keeps the earlier eviction by its event time for it.
@@ -890,16 +891,18 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Any watermark value gives the same answer on whether a cutoff exists.
     val anyWatermark = Some(0L)
     val other = AttributeSet(otherInputAttributes)
+    // The column, or the cast of a column, that the condition bounds by the other input's
+    // watermark, as the pick of getStateValueWatermarkColumn gives it.
+    def byValue: Option[ByValue] =
+      getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
+        rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions, rules.cutoffConjuncts)
+        .map(_._1).map {
+          case c @ Cast(a: Attribute, _, _, _) =>
+            ByValue(a, conditionBoundsColumn = true, cast = Some(c))
+          case a: Attribute => ByValue(a, conditionBoundsColumn = true)
+        }
     def bounded: Option[ByValue] =
-      if (rules.legacyMode || !rules.evictByBoundedColumn) None else {
-        getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
-          rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions, rules.cutoffConjuncts)
-          .map(_._1).map {
-            case c @ Cast(a: Attribute, _, _, _) =>
-              ByValue(a, conditionBoundsColumn = true, cast = Some(c))
-            case a: Attribute => ByValue(a, conditionBoundsColumn = true)
-          }
-      }
+      if (rules.legacyMode || !rules.evictByBoundedColumn) None else byValue
     // An input without a watermark of its own is never late-filtered, but the other input's
     // watermark still bounds which of its rows a later row of the other input can match. That
     // other input is never evicted by a range condition: its cutoff would need a watermark on
@@ -909,9 +912,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // this input that arrive late would silently miss the rows that the cutoff evicted.
     def withoutOwnWatermark: Option[ByValue] =
       if (eventTime.isDefined || rules.legacyMode || !rules.evictWithoutOwnWatermark) None else {
-        getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
-          rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions, rules.cutoffConjuncts)
-          .map { case (column, _) => ByValue(column, conditionBoundsColumn = true) }
+        byValue
       }
     def wholeInput: Option[Attribute] = eventTime.filter { _ =>
       getStateValueWatermark(AttributeSet(inputAttributes), other, joinCondition,

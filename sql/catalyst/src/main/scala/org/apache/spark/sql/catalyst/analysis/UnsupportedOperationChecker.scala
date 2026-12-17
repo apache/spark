@@ -1198,10 +1198,11 @@ object UnsupportedOperationChecker extends Logging {
    *
    * TODO: [SPARK-62794] Decide the other forms of the other input's side of the equality, such as
    *  a column that the other input computes from its event time before the join.
-   * TODO: [SPARK-62002] [SPARK-62883] [SPARK-61990] The check still accepts, as earlier versions
-   *  did, joins whose eviction can lose matches or never output unmatched rows: an input without
-   *  its own watermark, whose state the other input's watermarked key evicts while its own later
-   *  rows are not filtered, or, without such a key, is never evicted; a key at the eviction
+   * TODO: [SPARK-62002] [SPARK-62883] The check still accepts, as earlier versions did, joins
+   *  whose eviction can lose matches or never output unmatched rows: an input without its own
+   *  watermark, whose state the other input's watermarked key evicts while its own later rows
+   *  are not filtered, or, without such a key and without a range condition that bounds it by
+   *  the other input's watermark, is never evicted; a key at the eviction
    *  ordinal that its own input's watermark does not bound, such as `lt - INTERVAL 10 SECONDS =
    *  rt`; and, without a watermarked key, a range condition on a column other than the
    *  watermarked one, which eviction does not compare.
