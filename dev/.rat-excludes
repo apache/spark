@@ -45,6 +45,7 @@ jquery.dataTables.min.js
 .*\.log
 pyspark-coverage-site/*
 cloudpickle/*
+streamlib/*
 join.py
 tblib.py
 SparkILoop.scala
