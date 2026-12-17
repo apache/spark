@@ -827,25 +827,38 @@ class NameScope(
   }
 
   /**
+   * The scope of the [[Aggregate]] below the SELECT DISTINCT whose output this scope is, if any.
+   * [[Distinct]] hides the input columns of the [[Aggregate]], but ORDER BY directly above it must
+   * still keep an ungrouped or ambiguous input column from resolving to an outer column or a
+   * variable (see [[isUnresolvableAggregateInputReference]]). [[overwrite]] does not carry it over.
+   */
+  private var aggregateScopeBelowDistinct: Option[NameScope] = None
+
+  def getAggregateScopeBelowDistinct: Option[NameScope] = aggregateScopeBelowDistinct
+
+  def setAggregateScopeBelowDistinct(scope: NameScope): Unit = {
+    aggregateScopeBelowDistinct = Some(scope)
+  }
+
+  /**
    * Whether [[multipartName]], which [[resolveMultipartName]] could not resolve, names an input
    * column of the [[Aggregate]] of this scope that HAVING or ORDER BY cannot reference: one that is
    * neither grouped nor under an aggregate function, or one that is ambiguous among these input
    * columns. Such a name must stay unresolved rather than resolve to an outer column or a variable.
+   * The caller checks that the name is in a clause where this applies
+   * ([[NameResolutionParameters.inAggregateInputOwningClause]]).
    */
   def isUnresolvableAggregateInputReference(
       multipartName: Seq[String],
       parameters: NameResolutionParameters): Boolean = {
-    canResolveNameByHiddenOutput && {
-      val hiddenCandidates =
-        getCandidatesForResolution(multipartName, canReferenceAggregatedAccessOnlyAttributes = true)
-          ._1
-          .filter(attribute => !outputById.containsKey(attribute.exprId))
-      val isUngrouped = !parameters.canReferenceAggregatedAccessOnlyAttributes &&
-        hiddenCandidates.exists(_.aggregatedAccessOnly)
-      val isAmbiguous = queryBlockScope.getBaseAggregate.isDefined &&
-        hiddenCandidates.map(_.exprId).distinct.size > 1
-      isUngrouped || isAmbiguous
-    }
+    val hiddenCandidates =
+      getCandidatesForResolution(multipartName, canReferenceAggregatedAccessOnlyAttributes = true)
+        ._1
+        .filter(attribute => !outputById.containsKey(attribute.exprId))
+    val isUngrouped = !parameters.canReferenceAggregatedAccessOnlyAttributes &&
+      hiddenCandidates.exists(_.aggregatedAccessOnly)
+    val isAmbiguous = hiddenCandidates.map(_.exprId).distinct.size > 1
+    isUngrouped || isAmbiguous
   }
 
   /**
@@ -1687,13 +1700,16 @@ class NameScopeStack(
 
   /**
    * Whether `multipartName` must stay unresolved instead of resolving from an outer scope or as a
-   * variable (see [[NameScope.isUnresolvableAggregateInputReference]]).
+   * variable (see [[NameScope.isUnresolvableAggregateInputReference]]). Above a SELECT DISTINCT,
+   * the input columns of the [[Aggregate]] are in the scope below the [[Distinct]].
    */
   private def isUnresolvableAggregateInputReference(
       multipartName: Seq[String],
       parameters: NameResolutionParameters): Boolean = {
-    !conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE) &&
-      current.isUnresolvableAggregateInputReference(multipartName, parameters)
+    parameters.inAggregateInputOwningClause &&
+      !conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE) &&
+      current.getAggregateScopeBelowDistinct.getOrElse(current)
+        .isUnresolvableAggregateInputReference(multipartName, parameters)
   }
 
   /**

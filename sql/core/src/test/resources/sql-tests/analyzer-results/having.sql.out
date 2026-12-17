@@ -1062,6 +1062,207 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open'
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 114,
+    "stopIndex" : 119,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 116,
+    "stopIndex" : 121,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 80,
+    "stopIndex" : 85,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 69,
+    "stopIndex" : 74,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`r`, `hav_orders`.`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 98,
+    "stopIndex" : 103,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id QUALIFY r > 0 ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`r`, `hav_orders`.`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 112,
+    "stopIndex" : 117,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id, explode(array(1)) AS e FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`e`, `hav_orders`.`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 84,
+    "stopIndex" : 89,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id
+-- !query analysis
+Sort [store_id#x ASC NULLS FIRST], true
++- Filter (variablereference(system.session.status='open') = open)
+   +- Aggregate [store_id#x], [store_id#x]
+      +- SubqueryAlias hav_orders
+         +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+            +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+               +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY system.session.status, store_id
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
++- Aggregate [store_id#x], [store_id#x]
+   +- SubqueryAlias hav_orders
+      +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+         +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+            +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY store_id
+-- !query analysis
+Sort [store_id#x ASC NULLS FIRST], true
++- Distinct
+   +- Aggregate [store_id#x], [store_id#x]
+      +- SubqueryAlias hav_orders
+         +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+            +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+               +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status
+-- !query analysis
+RepartitionByExpression [variablereference(system.session.status='open')]
++- Aggregate [store_id#x], [store_id#x]
+   +- SubqueryAlias hav_orders
+      +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+         +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+            +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
 SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true
 -- !query analysis
 SetCommand (spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable,Some(true))
@@ -1100,6 +1301,35 @@ Filter (variablereference(system.session.status='open') = open)
             +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
                +- SubqueryAlias t
                   +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
++- Project [store_id#x]
+   +- Filter (count(1)#xL > cast(0 as bigint))
+      +- Aggregate [store_id#x], [store_id#x, count(1) AS count(1)#xL]
+         +- SubqueryAlias hav_orders
+            +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+               +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+                  +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                     +- SubqueryAlias t
+                        +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
++- Distinct
+   +- Aggregate [store_id#x], [store_id#x]
+      +- SubqueryAlias hav_orders
+         +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+            +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+               +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [order_id#x, store_id#x, status#x]
 
 
 -- !query

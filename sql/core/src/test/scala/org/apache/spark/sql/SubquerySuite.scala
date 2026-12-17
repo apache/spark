@@ -25,7 +25,7 @@ import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, EqualTo, EvalOnlyWhen, Expression,
   ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression, OuterReference,
-  PlanExpression, Rand, SubqueryExpression}
+  PlanExpression, Rand, SubqueryExpression, VariableReference}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, Sort, Union}
@@ -3849,6 +3849,79 @@ class SubquerySuite extends SharedSparkSession
       }
     } finally {
       sql("DROP TEMPORARY VARIABLE IF EXISTS info")
+    }
+  }
+
+  test("SPARK-62934: ORDER BY over the query block of an aggregation does not resolve an " +
+    "ungrouped or ambiguous column to a variable, while DISTRIBUTE BY and DataFrame calls do") {
+    withTempView("hav_orders", "hav_shipments") {
+      sql("CREATE TEMPORARY VIEW hav_orders AS SELECT * " +
+        "FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped') " +
+        "AS t(order_id, store_id, status)")
+      sql("CREATE TEMPORARY VIEW hav_shipments AS SELECT * FROM VALUES " +
+        "(10, 'done'), (11, 'done'), (12, 'done'), (13, 'done') AS t(order_id, status)")
+      sql("DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open'")
+      try {
+        val join = "FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id " +
+          "GROUP BY o.store_id"
+        val rejectedQueries = Seq(
+          s"SELECT o.store_id $join HAVING status = 'open'",
+          s"SELECT o.store_id $join ORDER BY status, o.store_id",
+          "SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 " +
+            "ORDER BY status, store_id",
+          "SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id",
+          "SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders " +
+            "GROUP BY store_id ORDER BY status, store_id",
+          "SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders " +
+            "GROUP BY store_id QUALIFY r > 0 ORDER BY status, store_id",
+          "SELECT store_id, explode(array(1)) AS e FROM hav_orders GROUP BY store_id " +
+            "ORDER BY status, store_id")
+        import org.apache.spark.sql.functions.col
+        def grouped: DataFrame = spark.table("hav_orders").groupBy("store_id").count()
+
+        Seq(false, true).foreach { singlePassResolverEnabled =>
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString,
+            // Without the single-pass resolver, compare both analyzers in a dual run.
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+            rejectedQueries.foreach { query =>
+              val e = intercept[SparkThrowable](sql(query))
+              val clue = s"$query (single-pass: $singlePassResolverEnabled)"
+              // The query fails as if no variable `status` existed.
+              val withoutVariable = intercept[SparkThrowable](
+                sql(query.replaceAll("\\bstatus\\b", "no_such_column")))
+              assert(e.getCondition == withoutVariable.getCondition, clue)
+              if (!singlePassResolverEnabled) {
+                assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", clue)
+                assert(e.getMessageParameters.get("objectName") == "`status`", clue)
+              }
+            }
+            // These resolve `status` to the variable, as before.
+            Seq(
+              sql("SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status"),
+              grouped.repartition(col("status")).select("store_id"),
+              grouped.select("store_id").filter(col("status") === "open"),
+              grouped.select("store_id").orderBy(col("status"), col("store_id"))
+            ).foreach { df =>
+              assert(df.queryExecution.analyzed.exists(
+                _.expressions.exists(_.exists(_.isInstanceOf[VariableReference]))))
+              if (!singlePassResolverEnabled) {
+                checkAnswer(df, Seq(Row(1), Row(2), Row(3)))
+              }
+            }
+          }
+        }
+
+        withSQLConf(
+          SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key -> "true") {
+          rejectedQueries.drop(2).foreach { query =>
+            assert(sql(query).collect().map(_.getInt(0)).toSeq == Seq(1, 2, 3), query)
+          }
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS status")
+      }
     }
   }
 }

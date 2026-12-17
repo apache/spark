@@ -157,11 +157,28 @@ SELECT hav_open_sum_qualified('open'), hav_open_sum_qualified('closed');
 DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open';
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
 SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+-- An ambiguous name, in HAVING and in ORDER BY.
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open';
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
+-- ORDER BY over the operators that the query block adds above its aggregation.
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id QUALIFY r > 0 ORDER BY status, store_id;
+SELECT store_id, explode(array(1)) AS e FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+-- Valid: a qualified variable, a selected column under SELECT DISTINCT, and DISTRIBUTE BY, which
+-- resolves the name to the variable.
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY system.session.status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status;
 
 -- The legacy behavior resolves these names to the outer column, function parameter or variable.
 SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true;
 SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open');
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
 RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open');
 SELECT hav_open_sum('open'), hav_open_sum('closed');

@@ -445,6 +445,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    * ambiguous among these input columns. As in the SQL standard, the innermost scope that defines
    * the name owns it, so the name is kept unresolved and fails with `UNRESOLVED_COLUMN`, instead
    * of resolving to `fallback`, a same-named outer column, SQL function parameter or SQL variable.
+   * That is the default: when `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is
+   * true, this returns `fallback` instead, if it is defined, as before Spark 4.5.
    */
   private def resolveAggregateInputColumnByFallback(
       column: Expression,
@@ -454,6 +456,49 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     } else {
       column
     }
+  }
+
+  /**
+   * Marks each name in `exprs`, the ordering of a Sort over `plan`, that is still unresolved and
+   * names an input column of the Aggregate of the Sort's query block that HAVING and ORDER BY
+   * cannot reference: one that is neither grouped nor aggregated becomes a `TempResolvedColumn`
+   * that `hasTried`, and one that is ambiguous among these input columns is tagged. Then
+   * `resolveOuterRef` and `resolveVariables` keep it unresolved, as for a Sort directly over the
+   * Aggregate or over a HAVING on it, which `resolveColWithAgg` and `ResolveAggregateFunctions`
+   * mark. See `ColumnResolutionHelper.aggregateOfQueryBlock` for the plans this looks through.
+   */
+  protected def markUnreferenceableAggregateInputColumns(
+      exprs: Seq[Expression],
+      plan: LogicalPlan): Seq[Expression] = {
+    val aggregate = ColumnResolutionHelper.aggregateOfQueryBlock(plan)
+    if (aggregate.isEmpty ||
+        conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE)) {
+      return exprs
+    }
+    val agg = aggregate.get
+    def isGrouped(column: Expression): Boolean =
+      agg.groupingExpressions.exists(_.semanticEquals(column)) ||
+        (column.references.nonEmpty &&
+          column.references.forall(a => agg.groupingExpressions.exists(_.semanticEquals(a))))
+    exprs.map(_.transformWithPruning(_.containsPattern(UNRESOLVED_ATTRIBUTE)) {
+      case u: UnresolvedAttribute if !isAmbiguousAggregateInputColumn(u) =>
+        try {
+          agg.child.resolve(u.nameParts, conf.resolver).map {
+            case a: Alias => a.child
+            case o => o
+          } match {
+            case Some(column) if !isGrouped(column) =>
+              val tried = TempResolvedColumn(column, u.nameParts, hasTried = true)
+              tried.copyTagsFrom(u)
+              tried
+            case _ => u
+          }
+        } catch {
+          case ae: AnalysisException =>
+            logDebug(ae.getMessage)
+            markAmbiguousAggregateInputColumn(u, ae)
+        }
+    })
   }
 
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {
@@ -1013,6 +1058,24 @@ object ColumnResolutionHelper {
    * GAP FILL and the `Project` over it: GAP FILL adds rows, so only its PARTITION BY columns pass
    * through, and they are in its output already.
    */
+  /**
+   * Returns the Aggregate of the query block of a Sort over `plan`, if the Sort reaches it only
+   * through operators that the query block adds above its Aggregate: a HAVING or QUALIFY filter,
+   * SELECT DISTINCT, and the Project, Window and Generate that a HAVING with an aggregate function
+   * missing from the SELECT list, a window function or a generator in the SELECT list builds. A
+   * Project directly over the Aggregate, such as a DataFrame `select`, hides the Aggregate.
+   */
+  def aggregateOfQueryBlock(plan: LogicalPlan): Option[Aggregate] = plan match {
+    case aggregate: Aggregate => Some(aggregate)
+    case Project(_, _: Aggregate) => None
+    case Project(_, child) => aggregateOfQueryBlock(child)
+    case Filter(_, child) => aggregateOfQueryBlock(child)
+    case Distinct(child) => aggregateOfQueryBlock(child)
+    case window: Window => aggregateOfQueryBlock(window.child)
+    case generate: Generate => aggregateOfQueryBlock(generate.child)
+    case _ => None
+  }
+
   def canAddMissingAttrsThrough(plan: LogicalPlan): Boolean = plan match {
     case _: Distinct | _: SubqueryAlias | _: PipeOperator => false
     case Generate(_: GapFillRows, _, _, _, _, _) => false

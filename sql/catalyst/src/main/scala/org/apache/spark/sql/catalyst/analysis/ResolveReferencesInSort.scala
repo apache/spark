@@ -49,7 +49,9 @@ import org.apache.spark.sql.internal.SQLConf
  *    `SELECT col1, col2 FROM t ORDER BY ALL`. This should also support specifying asc/desc, and
  *    nulls first/last.
  * 7. Resolves the column to outer references with the outer plan if we are resolving subquery
- *    expressions.
+ *    expressions. A column of the input of the query block's Aggregate that is neither grouped
+ *    nor aggregated, or that is ambiguous among these input columns, is not resolved this way
+ *    (see `markUnreferenceableAggregateInputColumns`).
  *
  * Note, 4 and 5 are actually orthogonal. If the child plan is Aggregate, 5 can only resolve columns
  * as the grouping columns, which is completely covered by 4.
@@ -84,7 +86,7 @@ class ResolveReferencesInSort(val catalogManager: CatalogManager)
       resolveExprsAndAddMissingAttrs(resolvedWithAgg, sort.child)
     val orderByAllResolved = resolveOrderByAll(
       sort.global, newChild, missingAttrResolved.map(_.asInstanceOf[SortOrder]))
-    val resolvedFinal = orderByAllResolved
+    val resolvedFinal = markUnreferenceableAggregateInputColumns(orderByAllResolved, sort.child)
       .map(e => resolveColsLastResort(e).asInstanceOf[SortOrder])
     if (sort.child.output == newChild.output) {
       sort.copy(order = resolvedFinal)

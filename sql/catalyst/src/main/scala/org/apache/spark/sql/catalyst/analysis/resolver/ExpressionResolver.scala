@@ -50,6 +50,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   LogicalPlan,
   Pivot,
@@ -1124,6 +1125,7 @@ class ExpressionResolver(
         extractValueExtractionKey = extractValueExtractionKey,
         optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
         resolvingSortOrder = traversals.current.parentOperator.isInstanceOf[Sort],
+        inAggregateInputOwningClause = isAggregateInputOwningClause,
         planIdTaggedAttribute = planIdTaggedAttributeFor(unresolvedAttribute)
       )
     )
@@ -1230,6 +1232,25 @@ class ExpressionResolver(
   private def isSortOnTopOfAggregate(parentOperator: LogicalPlan): Boolean = {
     parentOperator match {
       case _: Sort if queryBlockScopes.current.getBaseAggregate.isDefined => true
+      case _ => false
+    }
+  }
+
+  /**
+   * Whether the expressions being resolved are in HAVING, in a [[Filter]] directly over the query
+   * block's [[Aggregate]] or in the ordering of a [[Sort]] over it, including a [[Sort]] directly
+   * above a SELECT DISTINCT over it. These are the clauses in which the fixed-point Analyzer keeps
+   * an ungrouped or ambiguous input column of the [[Aggregate]] from resolving to an outer column
+   * or a variable. Others, such as DISTRIBUTE BY, or a [[Filter]] above a [[Project]] that hides
+   * the [[Aggregate]], keep that fallback.
+   */
+  private def isAggregateInputOwningClause: Boolean = {
+    val hasAggregate = queryBlockScopes.current.getBaseAggregate.isDefined
+    traversals.current.parentOperator match {
+      case _ if isHavingContext() => hasAggregate
+      case Filter(_, _: Aggregate) => true
+      case Sort(_, _, _: Distinct, _) => true
+      case _: Sort => hasAggregate
       case _ => false
     }
   }
