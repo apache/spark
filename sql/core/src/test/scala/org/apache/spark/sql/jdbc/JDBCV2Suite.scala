@@ -19,7 +19,7 @@ package org.apache.spark.sql.jdbc
 
 import java.lang.reflect.Proxy
 import java.sql.{Connection, DatabaseMetaData, DriverManager}
-import java.util.{HexFormat, Properties}
+import java.util.{HexFormat, Properties, TimeZone}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -33,7 +33,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, R
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
 import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, LocalLimit, Offset, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalLimit, Offset, Sort}
 import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
 import org.apache.spark.sql.connector.catalog.functions.{ScalarFunction, UnboundFunction}
@@ -1541,6 +1541,12 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df18, Seq(Row("abc\\def@gmail.com")))
   }
 
+  test("SPARK-57500: startsWith with a column pattern is evaluated in Spark") {
+    val df = spark.table("h2.test.address").filter($"email".startsWith($"email"))
+    checkFiltersRemoved(df, false)
+    checkAnswer(df, spark.table("h2.test.address"))
+  }
+
   test("scan with filter push-down with ansi mode") {
     Seq(false, true).foreach { ansiMode =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiMode.toString) {
@@ -1731,14 +1737,20 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           pushed = false)
       }
 
-      // The legacy flag writes session-zone literals, so it keeps the casts compared with them.
+      // The legacy flag writes session-zone literals, so it keeps the casts compared with them,
+      // but only when the Data Source V2 legacy conf also translates casts in another zone.
       withSQLConf(
           SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
           SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true",
           SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
         filters.take(3).foreach { filter =>
-          withClue(s"legacy filter=$filter") { check(filter, pushed = true) }
+          withClue(s"legacy filter=$filter") { check(filter, pushed = false) }
+        }
+        withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          filters.take(3).foreach { filter =>
+            withClue(s"legacy filter=$filter") { check(filter, pushed = true) }
+          }
         }
       }
 
@@ -1747,7 +1759,9 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
           SQLConf.DATETIME_JAVA8API_ENABLED.key -> "true") {
-        val df = withSQLConf(SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+        val df = withSQLConf(
+            SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true",
+            SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
           val df = read(filters.head, pushDown = true)
           checkFiltersRemoved(df)
           df
@@ -1849,6 +1863,44 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "PushedTopN: ORDER BY [EXTRACT(DAY_OF_YEAR FROM DATE1) ASC NULLS FIRST] LIMIT 1,"
     checkPushedInfo(df9, expectedPlanFragment9)
     checkAnswer(df9, Seq(Row("alex")))
+  }
+
+  // time1 is midnight in the JVM default zone (America/Los_Angeles in tests), which is 21:00 of the
+  // previous day in Pacific/Honolulu. A zone-dependent field of a TIMESTAMP must be evaluated in
+  // the session time zone, not pushed to the source (which evaluates it in its own zone).
+  // ANSI is pinned because `dayofmonth(time1)` casts `time1` to DATE and only an ANSI cast is
+  // translated to a V2 cast: without it the cast is never pushed, whatever the time zone.
+  private def checkDatetimeFieldsInSessionTimeZone(fixed: Boolean): Unit = {
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Pacific/Honolulu",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      // hour(time1) is 21 for both rows in Honolulu (midnight LA -> 21:00 of the previous day).
+      val hour = sql("SELECT name FROM h2.test.datetime WHERE hour(time1) = 21")
+      checkFiltersRemoved(hour, removed = !fixed)
+      checkAnswer(hour, if (fixed) Seq(Row("amy"), Row("alex")) else Seq.empty)
+      // dayofmonth(time1) reads CAST(time1 AS DATE); in Honolulu amy -> 18, alex -> 17.
+      val day = sql("SELECT name FROM h2.test.datetime WHERE dayofmonth(time1) = 18")
+      checkFiltersRemoved(day, removed = !fixed)
+      checkAnswer(day, if (fixed) Seq(Row("amy")) else Seq(Row("alex")))
+      // date1 fields do not depend on the time zone: still pushed either way, same correct rows.
+      val date = sql("SELECT name FROM h2.test.datetime WHERE dayofmonth(date1) = 18")
+      checkFiltersRemoved(date, removed = true)
+      checkAnswer(date, Seq(Row("alex")))
+    }
+  }
+
+  test("SPARK-61560: datetime fields of a timestamp are evaluated in the session time zone") {
+    checkDatetimeFieldsInSessionTimeZone(fixed = true)
+  }
+
+  test("SPARK-61560: datetime fields of a timestamp are evaluated in the session time zone " +
+      "(gate off reproduces the bug)") {
+    // The JDBC dialect also refuses the TIMESTAMP to DATE cast unless its literals are legacy.
+    withSQLConf(
+        SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true",
+        SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
+      checkDatetimeFieldsInSessionTimeZone(fixed = false)
+    }
   }
 
   test("scan with filter push-down with misc functions") {
@@ -2202,6 +2254,44 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df10, Seq(Row(6, "jen", 12000, 1200, true)))
   }
 
+  test("CHAR padding preserves JDBC row selection before a throwable projection") {
+    val table = "h2.test.char_raw"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, c CHAR(3))")
+      sql(s"INSERT INTO $table VALUES (0, 'a'), (1, 'a')")
+      for (inScan <- Seq("false", "true")) {
+        withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan,
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
+            SQLConf.ANSI_ENABLED.key -> "true") {
+          val topN = "ORDER BY id DESC LIMIT 1"
+          val queries = Seq(
+            s"SELECT c, 1 DIV id FROM $table $topN" -> Row("a  ", 1L),
+            s"SELECT c, 1 DIV id FROM $table WHERE c = 'a' $topN" -> Row("a  ", 1L),
+            s"SELECT q FROM (SELECT id, c, 1 DIV id AS q FROM $table) t WHERE c = 'a' $topN" ->
+              Row(1L))
+          queries.foreach { case (query, expected) =>
+            val top = sql(query)
+            checkAnswer(top, expected)
+            checkFiltersRemoved(top)
+            checkSortRemoved(top)
+            checkLimitRemoved(top)
+          }
+
+          val aggregate = sql(s"SELECT max(id) FROM $table")
+          checkAggregateRemoved(aggregate)
+          checkAnswer(aggregate, Row(1))
+
+          val joined = sql(s"SELECT l.id FROM $table l JOIN $table r ON l.id = r.id")
+          assert(!joined.queryExecution.optimizedPlan.exists(_.isInstanceOf[Join]))
+          checkAnswer(joined, Seq(Row(0), Row(1)))
+        }
+      }
+    }
+  }
+
   test("SPARK-60479: CHAR equality is pushed down with read-side padding") {
     val table = "h2.test.char_pad"
     withTable(table) {
@@ -2305,10 +2395,23 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       checkAggregateRemoved(cnt, removed = false)
       checkAnswer(cnt, Seq(Row(4)))
 
-      val caseSum = sql(
-        s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
-      checkAggregateRemoved(caseSum)
-      checkAnswer(caseSum, Seq(Row(1)))
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+          val caseSum = sql(
+            s"SELECT SUM(CASE WHEN flag = 'Y' THEN 1 ELSE 0 END) FROM $table")
+          // Both modes expose the padding expression to the JDBC aggregate pushdown.
+          checkAggregateRemoved(caseSum)
+          checkAnswer(caseSum, Seq(Row(1)))
+
+          withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+            val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
+            checkFiltersRemoved(std, removed = false)
+            checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
+            checkAnswer(std, Seq(Row(1)))
+          }
+        }
+      }
 
       val grp = sql(s"SELECT flag, COUNT(*) FROM $table GROUP BY flag")
       checkAggregateRemoved(grp, removed = false)
@@ -2327,12 +2430,41 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           "PushedFilters: [flag IS NOT NULL, (RPAD(flag, 5, ' ')) = 'Y    ']")
         checkAnswer(padFalse, Seq(Row(1)))
       }
+    }
+  }
 
-      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
-        val std = sql(s"SELECT id FROM $table WHERE flag = CAST('Y' AS CHAR(5))")
-        checkFiltersRemoved(std, removed = false)
-        checkPushedInfo(std, "PushedFilters: [flag IS NOT NULL]")
-        checkAnswer(std, Seq(Row(1)))
+  test("SPARK-62531: JDBC pushes a padded CHAR predicate with either read setting") {
+    val table = "h2.test.char_scan_pad"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+      sql(s"INSERT INTO $table VALUES (1, 'Y'), (2, 'N'), (3, NULL)")
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+          val df = sql(s"SELECT id, c FROM $table WHERE c IN ('Y', 'Z')")
+          checkFiltersRemoved(df)
+          checkPushedInfo(df, "CHAR_READ_SIDE_PADDING(c, 5, ' ') IN ('Y    ', 'Z    ')")
+          checkAnswer(df, Seq(Row(1, "Y    ")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: a shared JDBC filter leaf does not reorder an ANSI residual") {
+    val table = "h2.test.residual_guard"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (a INT, b INT, n INT, payload BINARY)")
+      sql(s"INSERT INTO $table VALUES (0, 1, 0, X'78'), (1, 1, 1, X'78')")
+      withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> "false",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // H2 accepts the first OR and returns the second. Its residual must stay ahead of the
+        // untranslated DIV; sharing a = 1 does not make the second OR a rewrite of the first.
+        val df = sql(s"SELECT n FROM $table WHERE 1 DIV n > 0 AND (a = 1 OR b = 1) " +
+          "AND ((a = 1 AND n > 0) OR crc32(payload) = 0)")
+        checkAnswer(df, Row(1))
       }
     }
   }
@@ -3556,10 +3688,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           df.collect()
         },
         "v2" -> (() => sql("SELECT * FROM h2.test.people").collect()))
-      reads.foreach { case (name, read) =>
-        driverConnections.set(0)
-        read()
-        assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        reads.foreach { case (name, read) =>
+          driverConnections.set(0)
+          read()
+          assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+        }
       }
     } finally {
       JdbcDialects.unregisterDialect(countingDialect)
@@ -3610,14 +3746,18 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     JdbcDialects.unregisterDialect(h2Dialect)
     try {
       JdbcDialects.registerDialect(overrideDialect)
-      val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
-      assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
+        assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
 
-      metadataConnectionUrls.clear()
-      val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
-      assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+        metadataConnectionUrls.clear()
+        val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
+        assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+      }
     } finally {
       JdbcDialects.unregisterDialect(overrideDialect)
       JdbcDialects.registerDialect(h2Dialect)

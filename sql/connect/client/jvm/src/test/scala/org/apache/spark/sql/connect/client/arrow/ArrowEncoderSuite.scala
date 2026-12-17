@@ -36,10 +36,11 @@ import org.apache.arrow.vector.{BaseVariableWidthViewVector, FieldVector, VarBin
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
 
 import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.connect.proto
 import org.apache.spark.sql.{Encoders, Row}
 import org.apache.spark.sql.catalyst.{DefinedByConstructorParams, JavaTypeInference, ScalaReflection}
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoder, Codec, OuterScopes}
-import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, NullEncoder, PrimitiveBooleanEncoder, PrimitiveByteEncoder, PrimitiveDoubleEncoder, PrimitiveFloatEncoder, PrimitiveIntEncoder, PrimitiveLongEncoder, PrimitiveShortEncoder, RowEncoder, ScalaDecimalEncoder, StringEncoder, TimestampEncoder, TransformingEncoder, UDTEncoder, YearMonthIntervalEncoder}
+import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, FileRefEncoder, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, NullEncoder, PrimitiveBooleanEncoder, PrimitiveByteEncoder, PrimitiveDoubleEncoder, PrimitiveFloatEncoder, PrimitiveIntEncoder, PrimitiveLongEncoder, PrimitiveShortEncoder, RowEncoder, ScalaDecimalEncoder, StringEncoder, TimestampEncoder, TransformingEncoder, UDTEncoder, YearMonthIntervalEncoder}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder, encoderForResultSchema => toResultRowEncoder}
 import org.apache.spark.sql.catalyst.util.{DateFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
@@ -47,8 +48,10 @@ import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
 import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils._
 import org.apache.spark.sql.catalyst.util.SparkIntervalUtils._
 import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
+import org.apache.spark.sql.connect.common.DataTypeProtoConverter
+import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.connect.test.ConnectFunSuite
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, Geography, Geometry, IntegerType, Metadata, SQLUserDefinedType, StringType, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SQLUserDefinedType, StringType, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.sql.util.CloseableIterator
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.{MaybeNull, SparkStringUtils}
@@ -500,6 +503,166 @@ class ArrowEncoderSuite extends ConnectFunSuite {
                   maybeNull17(
                     new VariantVal(Array[Byte](12, (i + 2).toByte), Array[Byte](1, 0, 0))))))))
     }
+  }
+
+  private def file(i: Int, inline: Array[Byte] = null): FileRef = {
+    if (i % 3 == 0) {
+      new FileRef(s"/data/$i.txt", null, null, null, null)
+    } else {
+      FileRefInternals.create(
+        s"s3://bucket/$i",
+        i.toLong,
+        i * 10L,
+        "text/plain",
+        s"MD5:$i",
+        inline)
+    }
+  }
+
+  test("FILE round trip") {
+    // Top level, with nulls and the inline bytes, which only Spark can set.
+    roundTripAndCheckIdentical(FileRefEncoder()) { () =>
+      val maybeNull = MaybeNull(7)
+      Iterator.tabulate(101)(i => maybeNull(file(i, if (i % 2 == 0) null else Array(i.toByte))))
+    }
+    roundTripAndCheckIdentical(FileRefEncoder(FileTypeMode.EXTERNAL)) { () =>
+      Iterator.tabulate(10)(i => file(i, Array.empty[Byte]))
+    }
+
+    // Row, with both modes.
+    val rowEncoder = toRowEncoder(
+      new StructType().add("f", FileType.external).add("g", FileType()).add("i", IntegerType))
+    roundTripAndCheckIdentical(rowEncoder) { () =>
+      val maybeNull = MaybeNull(5)
+      Iterator.tabulate(100)(i => Row(maybeNull(file(i)), maybeNull(file(i + 1)), i))
+    }
+
+    val nestedEncoder = toRowEncoder(
+      new StructType()
+        .add("s", new StructType().add("i1", "int").add("f1", FileType.external).add("i2", "int"))
+        .add("a", ArrayType(FileType.external))
+        .add("m", MapType(StringType, FileType())))
+    roundTripAndCheckIdentical(nestedEncoder) { () =>
+      val maybeNull5 = MaybeNull(5)
+      val maybeNull7 = MaybeNull(7)
+      val maybeNull13 = MaybeNull(13)
+      val maybeNull17 = MaybeNull(17)
+      Iterator.tabulate(100)(i =>
+        Row(
+          maybeNull5(Row(i, maybeNull7(file(i)), i + 1)),
+          maybeNull7((0 until 10).map(j => maybeNull13(file(i + j, Array(j.toByte))))),
+          maybeNull13(Map(i.toString -> maybeNull17(file(i + 2))))))
+    }
+  }
+
+  test("FILE round trip: case class and bean") {
+    val caseClassEncoder = ScalaReflection.encoderFor[FileData]
+    assert(caseClassEncoder.schema("file").dataType === FileType())
+    roundTripAndCheckIdentical(caseClassEncoder) { () =>
+      val maybeNull = MaybeNull(5)
+      Iterator.tabulate(100)(i => FileData(i, maybeNull(file(i)), Seq(file(i + 1), null)))
+    }
+
+    val beanEncoder = JavaTypeInference.encoderFor[FileBean](classOf[FileBean])
+    roundTripAndCheckIdentical(beanEncoder) { () =>
+      val maybeNull = MaybeNull(5)
+      Iterator.tabulate(100) { i =>
+        val bean = new FileBean
+        bean.setFile(maybeNull(file(i, Array[Byte](1))))
+        bean
+      }
+    }
+  }
+
+  test("FILE round trip: batches and large var types") {
+    val inspector = new CountingBatchInspector
+    roundTripAndCheckIdentical(
+      FileRefEncoder(),
+      maxRecordsPerBatch = 10,
+      inspectBatch = inspector) { () =>
+      Iterator.tabulate(100)(i => file(i, Array[Byte](1)))
+    }
+    assert(inspector.numBatches == 10)
+
+    val bySize = new CountingBatchInspector
+    roundTripAndCheckIdentical(
+      FileRefEncoder(),
+      maxBatchSize = 1024,
+      batchSizeCheckInterval = 1,
+      inspectBatch = bySize) { () =>
+      Iterator.tabulate(1000)(i => file(i, new Array[Byte](100)))
+    }
+    assert(bySize.numBatches > 1)
+
+    Seq(false, true).foreach { large =>
+      val serializerAllocator = newAllocator("serialization")
+      val deserializerAllocator = newAllocator("deserialization")
+      val batches = ArrowSerializer.serialize(
+        Iterator.tabulate(10)(i => file(i, Array[Byte](1))),
+        FileRefEncoder(FileTypeMode.EXTERNAL),
+        serializerAllocator,
+        maxRecordsPerBatch = 4,
+        maxBatchSize = 16 * 1024,
+        timeZoneId = "UTC",
+        largeVarTypes = large)
+      val result = ArrowDeserializers.deserializeFromArrow(
+        batches,
+        FileRefEncoder(FileTypeMode.EXTERNAL),
+        deserializerAllocator,
+        timeZoneId = "UTC")
+      try {
+        compareIterators(Iterator.tabulate(10)(i => file(i, Array[Byte](1))), result)
+      } finally {
+        result.close()
+        batches.close()
+        serializerAllocator.close()
+        deserializerAllocator.close()
+      }
+    }
+  }
+
+  test("FILE: unsupported vectors and literals") {
+    withAllocator { allocator =>
+      // A FILE is not a leaf vector.
+      intercept[RuntimeException] {
+        ArrowSerializer.serializerFor(FileRefEncoder(), new VarBinaryVector("bytes", allocator))
+      }
+      val vector = new VarBinaryVector("bytes", allocator)
+      try {
+        intercept[RuntimeException](
+          ArrowDeserializers.deserializerFor(FileRefEncoder(), vector, "UTC"))
+        intercept[UnsupportedOperationException](
+          ConnectTypeOps(FileType()).get.createArrowVectorReader(vector))
+      } finally {
+        vector.close()
+      }
+    }
+    val ops = ConnectTypeOps(FileType.external).get
+    intercept[UnsupportedOperationException](
+      ops.toLiteralProto(file(1), proto.Expression.Literal.newBuilder()))
+    intercept[UnsupportedOperationException](ops
+      .toLiteralProtoWithType(file(1), FileType.external, proto.Expression.Literal.newBuilder()))
+    intercept[UnsupportedOperationException](
+      ops.getScalaConverter(proto.Expression.Literal.getDefaultInstance))
+  }
+
+  test("FILE proto types") {
+    Seq(
+      FileType() -> proto.DataType.FileTypeMode.FILE_TYPE_MODE_UNKNOWN,
+      FileType.external -> proto.DataType.FileTypeMode.FILE_TYPE_MODE_EXTERNAL).foreach {
+      case (ft, mode) =>
+        val protoType = DataTypeProtoConverter.toConnectProtoType(ft)
+        assert(protoType.getKindCase === proto.DataType.KindCase.FILE)
+        assert(protoType.getFile.getMode === mode)
+        assert(DataTypeProtoConverter.toCatalystType(protoType) === ft)
+        assert(ConnectTypeOps.forEncoder(FileRefEncoder(ft.mode)).get.dataType === ft)
+    }
+    // An unspecified mode is a FILE of unknown mode.
+    val unspecified = proto.DataType
+      .newBuilder()
+      .setFile(proto.DataType.File.newBuilder().build())
+      .build()
+    assert(DataTypeProtoConverter.toCatalystType(unspecified) === FileType())
   }
 
   test("multiple batches - split by record count") {
@@ -1361,6 +1524,17 @@ class ArrowEncoderSuite extends ConnectFunSuite {
 }
 
 // TODO fix actual Null fields, e.g.: nullable: Null
+case class FileData(id: Int, file: FileRef, files: Seq[FileRef])
+
+class FileBean {
+  @BeanProperty var file: FileRef = _
+  override def equals(other: Any): Boolean = other match {
+    case b: FileBean => file == b.file
+    case _ => false
+  }
+  override def hashCode(): Int = Objects.hashCode(file)
+}
+
 case class NullableData(
     string: String,
     month: java.time.Month,

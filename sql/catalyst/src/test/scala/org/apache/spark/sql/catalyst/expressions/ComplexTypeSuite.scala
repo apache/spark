@@ -591,6 +591,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkError(
       exception = intercept[AnalysisException](extract("inline")),
       condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
       parameters = Map(
         "fieldName" -> "`inline`",
         "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
@@ -599,6 +600,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       exception = intercept[AnalysisException](
         extract("URI", caseSensitiveResolution)),
       condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
       parameters = Map(
         "fieldName" -> "`URI`",
         "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
@@ -972,6 +974,13 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val b = AttributeReference("b", IntegerType)()
     checkMetadata(CreateStruct(Seq(a, b)))
     checkMetadata(CreateNamedStruct(Seq("a", a, "b", b)))
+  }
+
+  test("SPARK-61579: a field known not to be NULL keeps the metadata of the field it reads") {
+    val metadata = new MetadataBuilder().putString("comment", "zip").build()
+    val s = AttributeReference("s", new StructType().add("z", StringType, false, metadata))()
+    val struct = CreateNamedStruct(Seq(Literal("z"), KnownNotNull(GetStructField(s, 0))))
+    assert(struct.dataType === new StructType().add("z", StringType, false, metadata))
   }
 
   test("StringToMap") {
