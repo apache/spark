@@ -89,6 +89,40 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("UUID casts evaluate nonconstant input in interpreted and generated plans") {
+    for (codegen <- Seq(true, false)) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> (if (codegen) "CODEGEN_ONLY" else "NO_CODEGEN"),
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val input = spark.range(4).selectExpr(
+          s"CASE id WHEN 0 THEN '$value' WHEN 1 THEN 'bad' WHEN 2 THEN '$max' END AS s")
+        val expected = Seq(Row(value, value.toString), Row(null, null), Row(max, max.toString),
+          Row(null, null))
+        checkAnswer(input.selectExpr("try_cast(s as uuid) AS u", "cast(u as string)"), expected)
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          checkAnswer(input.selectExpr("cast(s as uuid) AS u", "cast(u as string)"), expected)
+        }
+      }
+    }
+  }
+
+  test("variable assignments require explicit UUID conversions") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      for ((target, input) <- Seq(("UUID", s"'$value'"), ("STRING", s"UUID '$value'"))) {
+        try {
+          intercept[AnalysisException] { sql(s"DECLARE uuid_var $target DEFAULT $input") }
+          sql(s"DECLARE uuid_var $target")
+          intercept[AnalysisException] { sql(s"SET VAR uuid_var = $input") }
+          sql(s"SET VAR uuid_var = CAST($input AS $target)")
+          checkAnswer(sql("SELECT CAST(uuid_var AS STRING)"), Row(value.toString))
+        } finally {
+          sql("DROP TEMPORARY VARIABLE IF EXISTS uuid_var")
+        }
+      }
+    }
+  }
+
   test("UUID expressions do not implicitly mix with STRING") {
     for (ansi <- Seq("true", "false")) {
       withSQLConf(
@@ -98,13 +132,22 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
         Seq(
           "id = '00112233-4455-6677-8899-aabbccddeeff'",
           "id IN ('00112233-4455-6677-8899-aabbccddeeff')",
+          s"id BETWEEN '$value' AND '$max'",
+          "if(true, id, 'x')",
           "coalesce(id, 'x')",
           "array(id, 'x')",
+          s"array_contains(array(id), '$value')",
+          "length(id)",
           "concat(id, 'x')",
           "upper(id)").foreach { expression =>
           intercept[AnalysisException] { df.selectExpr(expression).collect() }
         }
         checkAnswer(df.selectExpr("cast(id as string)"), Row(value.toString))
+        intercept[AnalysisException] { df.union(Seq(value.toString).toDF("id")).collect() }
+        val pivotError = intercept[AnalysisException] {
+          df.groupBy().pivot("id", Seq(value.toString)).count().collect()
+        }
+        assert(pivotError.getCondition == "PIVOT_VALUE_DATA_TYPE_MISMATCH")
       }
     }
   }

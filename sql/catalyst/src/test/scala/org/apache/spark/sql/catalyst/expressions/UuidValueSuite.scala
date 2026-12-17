@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.UUID
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, JavaTypeInference, ScalaReflection}
 import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectSet, CollectUnion}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.types.ops.TypeOps
-import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, TypeUtils, UuidUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, ResolveDefaultColumns, TypeUtils, UuidUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -261,10 +261,88 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
+  test("UUID casts parse character columns and strip only CHAR space padding") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      val text = values(2).toString
+      val compact = "00112233445566778899AABBCCDDEEFF"
+      val bytes = UuidUtils.toBytes(values(2))
+      def row(s: String): InternalRow = InternalRow(UTF8String.fromString(s))
+      for (source <- Seq(StringType, VarcharType(40), CharType(40))) {
+        val ref = BoundReference(0, source, nullable = true)
+        val padded = source.isInstanceOf[CharType]
+        for (mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY)) {
+          val cast = Cast(ref, UuidType, evalMode = mode)
+          assert(cast.resolved)
+          checkEvaluation(cast, null, InternalRow(null))
+          Seq(text, compact).foreach { s =>
+            checkEvaluation(cast, bytes, row(if (padded) s.padTo(40, ' ') else s))
+          }
+          if (mode == EvalMode.ANSI) {
+            checkExceptionInExpression[SparkRuntimeException](
+              cast, row("bad"), "CAST_INVALID_INPUT")
+          } else {
+            val invalid = Seq(" " + text, text + "\t", text + "\n", text + 0xa0.toChar,
+              text.updated(5, ' '), "not-a-uuid", "")
+            invalid.foreach { s =>
+              checkEvaluation(cast, null, row(if (padded) s.padTo(40, ' ') else s))
+            }
+            if (!padded) checkEvaluation(cast, null, row(text + " "))
+          }
+        }
+      }
+    }
+  }
+
+  test("UUID character output preserves all digits or fails the length check") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      val ref = BoundReference(0, UuidType, nullable = true)
+      val row = InternalRow(UuidUtils.toBytes(values(2)))
+      val text = values(2).toString
+      for (mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY)) {
+        def cast(target: DataType): Cast = {
+          val c = Cast(ref, target, evalMode = mode)
+          c.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+          assert(c.resolved)
+          c
+        }
+        checkEvaluation(cast(UuidType), row.getBinary(0), row)
+        checkEvaluation(cast(StringType), text, row)
+        checkEvaluation(cast(VarcharType(36)), text, row)
+        checkEvaluation(cast(CharType(40)), text + "    ", row)
+        for (target <- Seq(CharType(35), VarcharType(35))) {
+          checkEvaluation(cast(target), null, InternalRow(null))
+          if (mode == EvalMode.TRY) {
+            checkEvaluation(cast(target), null, row)
+          } else {
+            checkErrorInExpression[SparkRuntimeException](
+              cast(target), row, "EXCEED_LIMIT_LENGTH", Map("limit" -> "35"))
+          }
+        }
+      }
+    }
+  }
+
+  test("TRY_CAST cannot put a failed UUID conversion into a non-nullable slot") {
+    def key(dt: DataType): DataType = MapType(dt, IntegerType)
+    def elements(dt: DataType): DataType = ArrayType(dt, containsNull = false)
+    assert(!Cast.canTryCast(key(StringType), key(UuidType)))
+    assert(!Cast.canTryCast(elements(StringType), elements(UuidType)))
+    for (short <- Seq(CharType(35), VarcharType(35))) {
+      assert(!Cast.canTryCast(key(UuidType), key(short)))
+      assert(!Cast.canTryCast(elements(UuidType), elements(short)))
+    }
+    assert(Cast.canTryCast(key(UuidType), key(VarcharType(36))))
+  }
+
   test("UUID does not acquire implicit coercions, assignments or unrelated casts") {
     for (ansi <- Seq("true", "false")) {
       withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> ansi) {
-        val otherTypes = Seq(StringType, BinaryType, IntegerType, BooleanType, VariantType)
+        val otherTypes = Seq(StringType, CharType(40), VarcharType(36), BinaryType, IntegerType,
+          BooleanType, DateType, TimestampType, DayTimeIntervalType(), VariantType)
         otherTypes.foreach { other =>
           assert(TypeCoercion.findWiderTypeForTwo(UuidType, other).isEmpty)
           assert(AnsiTypeCoercion.findWiderTypeForTwo(UuidType, other).isEmpty)
@@ -275,34 +353,82 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
           assert(!Cast.canANSIStoreAssign(UuidType, other))
           assert(!Cast.canANSIStoreAssign(other, UuidType))
           assert(!Cast.canUpCast(UuidType, other))
-          assert(!Cast.canCast(other, UuidType))
-          assert(!Cast.canAnsiCast(other, UuidType))
-          if (other != StringType) {
-            assert(!Cast.canCast(UuidType, other))
-            assert(!Cast.canAnsiCast(UuidType, other))
+          for ((from, to) <- Seq((other, UuidType), (UuidType, other))) {
+            val supported = other.isInstanceOf[StringType]
+            assert(Cast.canCast(from, to) == supported)
+            assert(Cast.canAnsiCast(from, to) == supported)
+            assert(Cast.canTryCast(from, to) == supported)
           }
         }
         assert(TypeCoercion.findWiderTypeForTwo(UuidType, NullType).contains(UuidType))
         assert(Cast.canCast(NullType, UuidType))
         assert(Cast.canANSIStoreAssign(NullType, UuidType))
         checkEvaluation(Cast(Literal.create(null, NullType), UuidType), null)
-        Seq(
-          (UuidType, StringType),
-          (ArrayType(UuidType), ArrayType(StringType)),
-          (MapType(StringType, UuidType), MapType(StringType, StringType)),
-          (new StructType().add("id", UuidType), new StructType().add("id", StringType)))
-          .foreach { case (source, target) =>
-            val assignment = Cast(Literal.create(null, source), target)
-            assignment.setTagValue(Cast.BY_TABLE_INSERTION, ())
-            assert(assignment.checkInputDataTypes().isFailure)
-          }
       }
+    }
+  }
+
+  test("UUID conversions require explicit casts even in nested or legacy assignments") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val pairs = Seq(
+        (UuidType, StringType),
+        (UuidType, CharType(40)),
+        (UuidType, VarcharType(36)),
+        (ArrayType(UuidType), ArrayType(StringType)),
+        (MapType(StringType, UuidType), MapType(StringType, StringType)),
+        (MapType(UuidType, IntegerType), MapType(StringType, IntegerType)),
+        (new StructType().add("id", UuidType), new StructType().add("id", StringType)))
+      for ((uuid, string) <- pairs; (from, to) <- Seq((uuid, string), (string, uuid))) {
+        val input = BoundReference(0, from, nullable = true)
+        assert(TypeCoercion.implicitCast(input, to).isEmpty)
+        assert(AnsiTypeCoercion.implicitCast(input, to).isEmpty)
+        assert(!Cast.canANSIStoreAssign(from, to))
+        assert(!Cast.canUpCast(from, to))
+        for (mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY)) {
+          val assignment = Cast(input, to, evalMode = mode)
+          assignment.setTagValue(Cast.BY_TABLE_INSERTION, ())
+          assert(assignment.checkInputDataTypes().isFailure, assignment)
+        }
+      }
+      for (source <- Seq(NullType, UuidType)) {
+        val assignment = Cast(Literal.create(null, source), UuidType, evalMode = EvalMode.LEGACY)
+        assignment.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        assert(assignment.resolved)
+      }
+    }
+  }
+
+  test("column defaults cannot implicitly convert UUIDs even when the literal fits") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      for ((input, target) <- Seq(
+          (Literal(values.head.toString), UuidType), (Literal(values.head), StringType))) {
+        val error = intercept[AnalysisException] {
+          ResolveDefaultColumns.coerceDefaultValue(input, target, "CREATE TABLE", "id", input.sql)
+        }
+        assert(error.getCondition == "INVALID_DEFAULT_VALUE.DATA_TYPE")
+      }
+    }
+  }
+
+  test("legacy loose upcasts do not implicitly parse UUIDs") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_LOOSE_UPCAST.key -> "true") {
+      val input = Seq(AttributeReference("id", StringType)())
+      val error = intercept[AnalysisException] {
+        ExpressionEncoder[UUID]().resolveAndBind(input)
+      }
+      assert(error.getCondition == "CANNOT_UP_CAST_DATATYPE")
     }
   }
 
   test("UUID JVM boundaries respect the default-off gate") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
       Seq[() => Any](
+        () => Cast(Literal("bad"), UuidType).checkInputDataTypes(),
+        () => Cast(Literal("bad"), UuidType, evalMode = EvalMode.TRY).checkInputDataTypes(),
+        () => Cast(BoundReference(0, UuidType, nullable = true), CharType(36))
+          .checkInputDataTypes(),
         () => ExpressionEncoder[UUID](),
         () => Literal(values.head),
         () => TypeOps(UuidType).get.toCatalyst(values.head)).foreach { action =>

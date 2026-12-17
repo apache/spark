@@ -8305,7 +8305,11 @@ class AstBuilder extends DataTypeAstBuilder
       DefaultValueExpression(Literal(null, dataTypeOpt.get), "null")
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
-      dataTypeOpt.map { dt => default.copy(child = Cast(default.child, dt)) }.getOrElse(default)
+      dataTypeOpt.map { dt =>
+        val cast = Cast(default.child, dt)
+        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+        default.copy(child = cast)
+      }.getOrElse(default)
     }
     CreateVariable(
       ctx.identifierReferences.asScala.map { identifierReference =>

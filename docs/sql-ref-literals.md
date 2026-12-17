@@ -175,6 +175,22 @@ or in groups of `8-4-4-4-12` separated by hyphens. All bit patterns are valid, i
 the all-zero UUID. Whitespace, braces, and `urn:uuid:` prefixes are not accepted.
 Malformed literals fail before execution, even when ANSI mode is off.
 
+For a column or parameter, use `CAST(expr AS UUID)` or `TRY_CAST(expr AS UUID)`.
+Both accept the same spelling as a UUID literal. `STRING` and `VARCHAR` are parsed
+as supplied. Only `CHAR` input has trailing spaces (U+0020) removed. Malformed
+input raises `CAST_INVALID_INPUT` in ANSI mode and returns `NULL` otherwise.
+`TRY_CAST` returns `NULL` for malformed input in either mode.
+
+Casting a UUID to `STRING` produces 36 lowercase characters including the hyphens.
+With `spark.sql.charVarchar.standardSemantics.enabled=true`, `VARCHAR(n)` and
+`CHAR(n)` must have room for all 36 characters. `CHAR(n)` pads the result with
+spaces. If the result does not fit, `CAST` raises `EXCEED_LIMIT_LENGTH` and
+`TRY_CAST` returns `NULL`. Neither truncates the UUID.
+
+Conversions between UUID and character types require an explicit cast, including
+in comparisons and table assignments. Neither `CAST` nor `TRY_CAST` converts
+between UUID and `BINARY` or numeric types.
+
 #### Examples
 
 ```sql
@@ -187,6 +203,9 @@ SELECT UUID '00112233445566778899AABBCCDDEEFF' AS id;
 
 SELECT UUID '00112233-4455-6677-8899-aabbccddeeff' = UUID '00112233445566778899AABBCCDDEEFF';
 -- true
+
+SELECT CAST(TRY_CAST(s AS UUID) AS STRING) FROM VALUES ('00112233445566778899AABBCCDDEEFF') AS t(s);
+-- 00112233-4455-6677-8899-aabbccddeeff
 ```
 
 ### Null Literal
