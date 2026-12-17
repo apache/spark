@@ -54,7 +54,7 @@ object DeduplicateRightSideOfLeftSemiAntiJoin extends Rule[LogicalPlan]
     val blockedSides = computeBlockedPlans(plan, dppSides) {
       case (j @ Join(_, right, LeftSemiOrAnti(_), condition, _), blocked)
           if isEligibleForDedup(j, condition) && !blocked.contains(right.canonicalized) =>
-        Some(ProposedJoinRewrite(j, None, tryPartialDeduplicate(right)))
+        tryPartialDeduplicate(right).map(r => ProposedJoinRewrite(j, None, Some(r)))
       case _ => None
     }
 

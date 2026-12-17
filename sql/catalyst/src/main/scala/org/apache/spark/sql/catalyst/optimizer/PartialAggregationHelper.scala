@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, PLAN_EXPRESSION}
 import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
-import org.apache.spark.sql.types.UserDefinedType
+import org.apache.spark.sql.types.{DataType, UserDefinedType}
 
 /**
  * Shared primitives for rules that push a map-side-only [[PartialAggregate]] below a join to
@@ -44,6 +44,10 @@ import org.apache.spark.sql.types.UserDefinedType
  */
 private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with PredicateHelper
   with JoinSelectionHelper {
+
+  // ===============================================================================================
+  // CBO reduction ratio & partition-local deduplication
+  // ===============================================================================================
 
   /**
    * Whether `plan` is already reduced with respect to `groupingExps`: either it is literally an
@@ -59,6 +63,64 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       case _: Aggregate | _: PartialAggregate => true
       case _ => plan.distinctKeys.exists(_.subsetOf(groupingExps))
     }
+
+  /**
+   * Whether a reduction ratio from [[estimatedReductionRatio]] clears the configured benefit
+   * threshold, i.e. pushing a partial aggregation/dedup down is estimated to be worth it.
+   */
+  protected def meetsBenefitRatio(ratio: Double): Boolean =
+    ratio <= conf.partialAggregationOptimizationBenefitRatio
+
+  /**
+   * Whether two values of `dataType` that hash/compare equal in a `HashAggregateExec` grouping key
+   * are guaranteed to be bit-identical (so any deterministic expression over the column yields the
+   * exact same result for every row in the group). Excludes non-binary collations, floating-point
+   * types (whose `-0.0`/`0.0` and distinct `NaN` bit patterns are normalized), and UDTs.
+   */
+  protected def hasExactKeyRepresentation(dataType: DataType): Boolean = {
+    UnsafeRowUtils.isBinaryStable(dataType) &&
+      !NormalizeFloatingNumbers.needNormalize(dataType) &&
+      !dataType.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
+  }
+
+  /**
+   * Wraps `plan` in a group-only [[PartialAggregate]] grouped by its own output, if a CBO
+   * estimate says doing so would shrink it. Used both to dedup a semi/anti join's build side and,
+   * per side, to push a distinct-only aggregate through an inner, outer, or cross join.
+   *
+   * Requires:
+   *  - hash aggregation is enabled (`conf.useHashAggregation`) so planning does not fall back to
+   *    a local `SortAggregateExec` + `SortExec`;
+   *  - `plan` is not already deduplicated as [[isAlreadyDeduplicated]] defines it: an aggregate
+   *    operator, a [[Project]] directly over a [[PartialAggregate]], or a plan whose distinct keys
+   *    make its full output row unique;
+   *  - non-empty output (grouping by zero keys would compute one global aggregate row per
+   *    partition, fabricating rows out of an empty input);
+   *  - every output column is binary-stable (which also guarantees hash-aggregate grouping-key
+   *    support without SortAggregateExec fallback), orderable (required by sort fallback on
+   *    spill), and does not contain floating-point types: planning normalizes every
+   *    `PartialAggregate` grouping key (`NormalizeFloatingNumbers.normalize`), turning `-0.0` into
+   *    `0.0` and every `NaN` into one `NaN`, which would change the values a deduplication passes
+   *    on to a later expression that can tell them apart (e.g. `CAST(d AS STRING)`). Also excludes
+   *    a `UserDefinedType` whose hidden `sqlType` could wrap floats or non-binary collations.
+   */
+  protected def tryPartialDeduplicate(plan: LogicalPlan): Option[PartialAggregate] = {
+    if (!conf.useHashAggregation || isAlreadyDeduplicated(plan)) {
+      return None
+    }
+    val output = plan.output
+    if (output.isEmpty) {
+      return None
+    }
+    val safeToDeduplicate = output.forall { a =>
+      hasExactKeyRepresentation(a.dataType) && RowOrdering.isOrderable(a.dataType)
+    }
+    if (safeToDeduplicate && meetsBenefitRatio(estimatedReductionRatio(output, plan))) {
+      Some(PartialAggregate(output, Nil, Nil, plan))
+    } else {
+      None
+    }
+  }
 
   /**
    * Whether `plan` is already deduplicated and should not be wrapped in another full-row dedup
@@ -94,12 +156,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       while (iter.hasNext) {
         expectedDistinctCount(iter.next(), plan, rowCount) match {
           case Some((origin, d)) =>
-            var buf = perOriginNdvs.get(origin)
-            if (buf == null) {
-              buf = new ArrayBuffer[Double]()
-              perOriginNdvs.put(origin, buf)
-            }
-            buf += d
+            perOriginNdvs.computeIfAbsent(origin, _ => new ArrayBuffer[Double]()) += d
           case None =>
             // Any grouping column without distinctCount stats bounds the group count only by
             // `rowCount`, so the combined ratio would always clamp to 1.0.
@@ -121,17 +178,27 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
   }
 
   /**
-   * Whether a reduction ratio from [[estimatedReductionRatio]] clears the configured benefit
-   * threshold, i.e. pushing a partial aggregation/dedup down is estimated to be worth it.
+   * Estimates the conditional distinct count of `attr` in a subtree of `rowCount` rows using
+   * Yao's finite-population occupancy formula `D0 * (1 - (1 - n / N0)^(N0 / D0))`.
    */
-  protected def meetsBenefitRatio(ratio: Double): Boolean =
-    ratio <= conf.partialAggregationOptimizationBenefitRatio
-
-  private def findLeaf(plan: LogicalPlan): Option[LeafNode] = plan match {
-    case leaf: LeafNode => Some(leaf)
-    case Filter(_, child) => findLeaf(child)
-    case Project(_, child) => findLeaf(child)
-    case _ => None
+  private def expectedDistinctCount(
+      attr: Attribute,
+      plan: LogicalPlan,
+      rowCount: Double): Option[(LogicalPlan, Double)] = {
+    resolveOriginStats(attr, plan).flatMap { case (originPlan, originRows, columnStat) =>
+      columnStat.distinctCount.map { distinctCount =>
+        val adjusted =
+          if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
+        val n0 = originRows.toDouble
+        val d0 = adjusted.toDouble.min(n0)
+        val expected = if (rowCount < n0 && d0 > 1.0 && d0 < n0) {
+          d0 * (1.0 - math.pow(1.0 - rowCount / n0, n0 / d0))
+        } else {
+          d0.min(rowCount)
+        }
+        (originPlan, expected)
+      }
+    }
   }
 
   /**
@@ -182,89 +249,262 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       } yield (findLeaf(plan).getOrElse(plan), rows, stat)
   }
 
-  /**
-   * Estimates the conditional distinct count of `attr` in a subtree of `rowCount` rows using
-   * Yao's finite-population occupancy formula `D0 * (1 - (1 - n / N0)^(N0 / D0))`.
-   */
-  private def expectedDistinctCount(
-      attr: Attribute,
-      plan: LogicalPlan,
-      rowCount: Double): Option[(LogicalPlan, Double)] = {
-    resolveOriginStats(attr, plan).flatMap { case (originPlan, originRows, columnStat) =>
-      columnStat.distinctCount.map { distinctCount =>
-        val adjusted =
-          if (columnStat.nullCount.exists(_ > 0)) distinctCount + 1 else distinctCount
-        val n0 = originRows.toDouble
-        val d0 = adjusted.toDouble.min(n0)
-        val expected = if (rowCount < n0 && d0 > 1.0 && d0 < n0) {
-          d0 * (1.0 - math.pow(1.0 - rowCount / n0, n0 / d0))
-        } else {
-          d0.min(rowCount)
-        }
-        (originPlan, expected)
-      }
-    }
+  private def findLeaf(plan: LogicalPlan): Option[LeafNode] = plan match {
+    case leaf: LeafNode => Some(leaf)
+    case Filter(_, child) => findLeaf(child)
+    case Project(_, child) => findLeaf(child)
+    case _ => None
   }
 
+  // ===============================================================================================
+  // DPP broadcast protection & subquery-aware traversal
+  // ===============================================================================================
+
   /**
-   * Wraps `plan` in a group-only [[PartialAggregate]] grouped by its own output, if a CBO
-   * estimate says doing so would shrink it. Used both to dedup a semi/anti join's build side and,
-   * per side, to push a distinct-only aggregate through an inner, outer, or cross join.
+   * Canonicalized join sides, anywhere in `plan` (and its non-DPP subqueries), whose broadcast a
+   * DPP filter may reuse. `PlanDynamicPruningFilters` / `PlanAdaptiveDynamicPruningFilters` only
+   * reuse a broadcast whose build side has the exact same result as the
+   * [[DynamicPruningSubquery]]'s own build plan -- a snapshot `PartitionPruning` captured when it
+   * ran, long before this rule. Reshaping the actual build side after that breaks broadcast reuse
+   * (degrading `onlyInBroadcast` filters to `true` and forcing non-`onlyInBroadcast` filters to
+   * fall back to a duplicate `SubqueryExec`). A rule that can reshape a join's build side must
+   * leave every side in this set alone (together with [[blockedDescendants]], since the frozen
+   * build plan may itself contain a nested occurrence, e.g. `Aggregate(Join(...))`).
    *
-   * Requires:
-   *  - hash aggregation is enabled (`conf.useHashAggregation`) so planning does not fall back to
-   *    a local `SortAggregateExec` + `SortExec`;
-   *  - `plan` is not already deduplicated as [[isAlreadyDeduplicated]] defines it: an aggregate
-   *    operator, a [[Project]] directly over a [[PartialAggregate]], or a plan whose distinct keys
-   *    make its full output row unique;
-   *  - non-empty output (grouping by zero keys would compute one global aggregate row per
-   *    partition, fabricating rows out of an empty input);
-   *  - every output column is binary-stable (which also guarantees hash-aggregate grouping-key
-   *    support without SortAggregateExec fallback), orderable (required by sort fallback on
-   *    spill), and does not contain floating-point types: planning normalizes every
-   *    `PartialAggregate` grouping key (`NormalizeFloatingNumbers.normalize`), turning `-0.0` into
-   *    `0.0` and every `NaN` into one `NaN`, which would change the values a deduplication passes
-   *    on to a later expression that can tell them apart (e.g. `CAST(d AS STRING)`). Also excludes
-   *    a `UserDefinedType` whose hidden `sqlType` could wrap floats or non-binary collations.
+   * Includes both the build side as it actually appears in the plan (`join.left`/`join.right`,
+   * the node the rules check against `blockedSides`) and its DPP-filter-stripped form.
    */
-  protected def tryPartialDeduplicate(plan: LogicalPlan): Option[PartialAggregate] = {
-    if (!conf.useHashAggregation || isAlreadyDeduplicated(plan)) {
-      return None
+  protected def dppProtectedBroadcastSides(plan: LogicalPlan): Set[LogicalPlan] = {
+    if (!conf.exchangeReuseEnabled || !plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
+      return Set.empty
     }
-    val output = plan.output
-    if (output.isEmpty) {
-      return None
+    val dppCanonicalPlans = mutable.HashSet.empty[LogicalPlan]
+    val broadcastSides = new ArrayBuffer[LogicalPlan]()
+    forEachNodeSkippingDpp(plan) {
+      case Filter(condition, _) if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
+        splitConjunctivePredicates(condition).foreach {
+          case dpp: DynamicPruningSubquery =>
+            dppReusablePlans(dpp).foreach { p =>
+              dppCanonicalPlans += withoutDppFilters(p).canonicalized
+            }
+          case _ =>
+        }
+      // Under AQE, a DPP filter does not reuse a null-aware anti join's broadcast (degrading to
+      // `true` when `onlyInBroadcast` or a standalone SubqueryExec otherwise). Without AQE,
+      // physical planning keeps such a filter, though the filter builds its own broadcast.
+      case ExtractSingleColumnNullAwareAntiJoin(_, _) if conf.adaptiveExecutionEnabled =>
+      case join: Join =>
+        getBroadcastHashJoinBuildSide(join, conf).foreach {
+          case BuildLeft => broadcastSides += join.left
+          case BuildRight => broadcastSides += join.right
+        }
+      case _ =>
     }
-    val safeToDeduplicate = output.forall { a =>
-      UnsafeRowUtils.isBinaryStable(a.dataType) &&
-        RowOrdering.isOrderable(a.dataType) &&
-        !NormalizeFloatingNumbers.needNormalize(a.dataType) &&
-        !a.dataType.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
-    }
-    if (safeToDeduplicate && meetsBenefitRatio(estimatedReductionRatio(output, plan))) {
-      Some(PartialAggregate(output, Nil, Nil, plan))
+    if (dppCanonicalPlans.isEmpty) {
+      Set.empty
     } else {
-      None
+      broadcastSides.flatMap { side =>
+        val strippedCanon = withoutDppFilters(side).canonicalized
+        if (dppCanonicalPlans.contains(strippedCanon)) {
+          Seq(side.canonicalized, strippedCanon)
+        } else {
+          Nil
+        }
+      }.toSet
+    }
+  }
+
+  // The plans whose broadcast a DPP filter may reuse: its build plan, and for an `onlyInBroadcast`
+  // filter, the source plan of its broadcast value projection.
+  private def dppReusablePlans(dpp: DynamicPruningSubquery): Seq[LogicalPlan] =
+    dpp.buildQuery +: dpp.usableBroadcastValueProjection.filter(_ => dpp.onlyInBroadcast)
+      .map(_.sourcePlan).toSeq
+
+  // `plan` with all DPP filter conjuncts stripped (traversing through `Project`/`Filter`/`Join`
+  // so DPP filters pushed below a `Project` by `PushDownPredicates` still match frozen snapshots).
+  private def withoutDppFilters(plan: LogicalPlan): LogicalPlan = {
+    if (!plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
+      plan
+    } else {
+      plan.transformUpWithPruning(_.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
+        case f @ Filter(condition, child)
+            if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
+          val conjuncts = splitConjunctivePredicates(condition)
+          val kept = conjuncts.filterNot(_.isInstanceOf[DynamicPruningSubquery])
+          if (kept.size == conjuncts.size) {
+            f
+          } else {
+            kept.reduceOption(And).map(Filter(_, child)).getOrElse(child)
+          }
+      }
     }
   }
 
   /**
-   * All non-DPP subqueries reachable from `plan`, at any nesting depth. Excludes a
-   * [[DynamicPruningSubquery]]'s own build plan, which [[dppProtectedBroadcastSides]] protects
-   * separately.
+   * Like [[org.apache.spark.sql.catalyst.plans.QueryPlan.transformUpWithSubqueriesAndPruning]],
+   * which this deliberately does NOT alias or wrap, because it never descends into a
+   * [[DynamicPruningSubquery]]'s build plan, which must stay exactly what `PartitionPruning`
+   * captured (see [[dppProtectedBroadcastSides]]) -- using the standard method here would silently
+   * reintroduce the broadcast-reuse bug that this method guards against by never descending into
+   * those build plans. Does not accept a `RuleId`, because both rules read plan-wide state computed
+   * per invocation and run in a `Once` batch (see `TreeNode.transformUpWithPruning`).
    */
-  private def nonDppSubqueryPlans(plan: LogicalPlan): Seq[LogicalPlan] = {
-    val result = new ArrayBuffer[LogicalPlan]()
-    def collect(p: LogicalPlan): Unit = {
-      p.foreach { node =>
-        forEachNonDppSubquery(node) { sub =>
-          result += sub
-          collect(sub)
+  protected def transformUpSkippingDppBuildPlans(
+      plan: LogicalPlan,
+      cond: TreePatternBits => Boolean)(
+      f: PartialFunction[LogicalPlan, LogicalPlan]): LogicalPlan = {
+    plan.transformUpWithPruning(cond) {
+      case p =>
+        val withRewrittenSubqueries = p.transformExpressionsUpWithPruning(t =>
+            t.containsPattern(PLAN_EXPRESSION) && cond(t)) {
+          case dpp: DynamicPruningSubquery => dpp
+          case e: PlanExpression[LogicalPlan @unchecked] =>
+            val newSubPlan = transformUpSkippingDppBuildPlans(e.plan, cond)(f)
+            if (newSubPlan ne e.plan) e.withNewPlan(newSubPlan) else e
+        }
+        f.applyOrElse(withRewrittenSubqueries, identity[LogicalPlan])
+    }
+  }
+
+  /**
+   * Visits every node in `plan` and every non-DPP subquery reachable from it, at any nesting
+   * depth. Never descends into a [[DynamicPruningSubquery]]'s build plan, which
+   * [[dppProtectedBroadcastSides]] protects separately.
+   */
+  private def forEachNodeSkippingDpp(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
+    plan.foreach { node =>
+      f(node)
+      forEachNonDppSubquery(node)(forEachNodeSkippingDpp(_)(f))
+    }
+  }
+
+  private def forEachNonDppSubquery(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
+    if (plan.containsPattern(PLAN_EXPRESSION)) {
+      plan.expressions.filter(_.containsPattern(PLAN_EXPRESSION)).foreach(_.foreach {
+        case _: DynamicPruningSubquery =>
+        case e: PlanExpression[LogicalPlan @unchecked] => f(e.plan)
+        case _ =>
+      })
+    }
+  }
+
+  // ===============================================================================================
+  // ReuseExchange conflict census
+  // ===============================================================================================
+
+  /**
+   * Candidate rewrite proposed by a rule for a matched node during [[computeBlockedPlans]]:
+   * `newLeft`/`newRight` are the candidate rewritten children of `join` (`None` if unchanged),
+   * and `newAggChild` is the candidate rewritten child of an enclosing `Aggregate` (`None` if
+   * unchanged or when the matched node is a bare `Join`).
+   */
+  protected case class ProposedJoinRewrite(
+      join: Join,
+      newLeft: Option[LogicalPlan],
+      newRight: Option[LogicalPlan],
+      newAggChild: Option[LogicalPlan] = None)
+
+  /**
+   * Computes the set of canonicalized plans that must not be rewritten in order to preserve both
+   * `ReuseExchange` and dynamic partition pruning (DPP) broadcast reuse.
+   *
+   * Every consumer across `root` (and its non-DPP subqueries) that places an `Exchange` directly
+   * over a subtree is keyed by its exact [[ExchangeKey]] `(isBroadcast, child, normKeys)`:
+   *  - Certain BroadcastHashJoin (binary-stable keys with no hint or a broadcast hint, or a
+   *    broadcastable single-column null-aware anti join): build side only (the streamed side has
+   *    no `Exchange`).
+   *  - Other equi-joins (shuffle joins, hinted/non-binary-stable equi-joins, and `LeftSingle` or
+   *    non-orderable fallbacks): shuffles of both sides on their join keys, plus any broadcast or
+   *    nested-loop build side `JoinSelection` may choose.
+   *  - Non-equi joins: broadcast of the `getNonEquiJoinBuildSide` side (empty when planned as a
+   *    Cartesian product).
+   *  - `Window` (with non-empty `partitionSpec`) and grouped `Aggregate`s planned without a
+   *    partial phase (all-`PythonUDAF` or `bypassPartialAggregation`): their child with its
+   *    proposed rewritten canonical form (`None` when unchanged).
+   *
+   * Only keys with two or more consumers can ever disagree (`sigs.size > 1`), so a single read-only
+   * pass pre-screens `sharedKeys` and skips speculative dry runs completely on plans without shared
+   * exchanges (or once every shared key is already blocked). For remaining `activeSharedKeys`,
+   * `proposeJoinSides` returns the exact candidate rewritten children under the current blocked set
+   * (`None` when unchanged). Any key whose consumers disagree blocks its plan, and all blocked
+   * plans (conflicting exchanges plus `dppProtectedSides`) are closed over their descendants and
+   * embedded non-DPP subqueries to a fixed point so bottom-up rewrites cannot alter a blocked
+   * plan's canonical form before its outer consumer checks the block.
+   */
+  protected def computeBlockedPlans(
+      root: LogicalPlan,
+      dppProtectedSides: Set[LogicalPlan])(
+      proposeJoinSides: (LogicalPlan, Set[LogicalPlan]) => Option[ProposedJoinRewrite])
+    : Set[LogicalPlan] = {
+    if (!conf.exchangeReuseEnabled) {
+      return Set.empty
+    }
+    var blocked = blockedDescendants(root, dppProtectedSides)
+    var activeSharedKeys =
+      collectSharedExchangeKeys(root).filterNot(k => blocked.contains(k.plan))
+    var converged = activeSharedKeys.isEmpty
+    while (!converged) {
+      val consumers = mutable.HashMap.empty[ExchangeKey, mutable.Set[Option[LogicalPlan]]]
+      def record(keys: Seq[ExchangeKey], sig: => Option[LogicalPlan]): Unit = {
+        val relevant = keys.filter(activeSharedKeys.contains)
+        if (relevant.nonEmpty) {
+          val s = sig
+          relevant.foreach { k =>
+            consumers.getOrElseUpdate(k, mutable.Set.empty) += s
+          }
         }
       }
+      def walk(p: LogicalPlan): Unit = {
+        forEachNonDppSubquery(p)(walk)
+        val proposal = if (relevantExchangeKeys(p).exists(activeSharedKeys.contains)) {
+          proposeJoinSides(p, blocked)
+        } else {
+          None
+        }
+        proposal match {
+          case Some(ProposedJoinRewrite(j, newLeftOpt, newRightOpt, newAggChildOpt)) =>
+            val (leftKeys, rightKeys) = joinExchangeKeys(j)
+            record(leftKeys, newLeftOpt.map(_.canonicalized))
+            record(rightKeys, newRightOpt.map(_.canonicalized))
+            // When matched via an enclosing Aggregate, walk subqueries on the skipped intermediate
+            // Project (if any) and Join itself; when matched directly on `j`, `j`'s own subqueries
+            // were already walked above.
+            p match {
+              case Aggregate(_, _, proj @ Project(_, _: Join), _) =>
+                forEachNonDppSubquery(proj)(walk)
+                forEachNonDppSubquery(j)(walk)
+              case Aggregate(_, _, _: Join, _) =>
+                forEachNonDppSubquery(j)(walk)
+              case _ =>
+            }
+            p match {
+              case a: Aggregate if hasDirectShuffleExchange(a) =>
+                record(
+                  Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)),
+                  newAggChildOpt.map(_.canonicalized))
+              case _ =>
+            }
+            walk(j.left)
+            walk(j.right)
+          case None =>
+            record(directExchangeKeys(p), None)
+            p.children.foreach(walk)
+        }
+      }
+      walk(root)
+
+      val added = consumers.collect {
+        case (key, sigs) if sigs.size > 1 => key.plan
+      }.toSet
+      if (added.isEmpty) {
+        converged = true
+      } else {
+        blocked = blocked ++ blockedDescendants(root, added)
+        activeSharedKeys = activeSharedKeys.filterNot(k => blocked.contains(k.plan))
+        converged = activeSharedKeys.isEmpty
+      }
     }
-    collect(plan)
-    result.toSeq
+    blocked
   }
 
   /**
@@ -284,6 +524,38 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
       isBroadcast,
       child.canonicalized,
       keys.map(QueryPlan.normalizeExpressions(_, child.output)))
+  }
+
+  private def collectSharedExchangeKeys(root: LogicalPlan): Set[ExchangeKey] = {
+    val seen = mutable.HashSet.empty[ExchangeKey]
+    val shared = mutable.HashSet.empty[ExchangeKey]
+    forEachNodeSkippingDpp(root) { node =>
+      directExchangeKeys(node).foreach { k =>
+        if (!seen.add(k)) {
+          shared += k
+        }
+      }
+    }
+    shared.toSet
+  }
+
+  private def directExchangeKeys(plan: LogicalPlan): Seq[ExchangeKey] = plan match {
+    case j: Join =>
+      val (leftKeys, rightKeys) = joinExchangeKeys(j)
+      leftKeys ++ rightKeys
+    case w: Window if w.partitionSpec.nonEmpty =>
+      Seq(makeExchangeKey(isBroadcast = false, w.child, w.partitionSpec))
+    case a: Aggregate if hasDirectShuffleExchange(a) =>
+      Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions))
+    case _ => Nil
+  }
+
+  private def relevantExchangeKeys(plan: LogicalPlan): Seq[ExchangeKey] = plan match {
+    case j: Join => directExchangeKeys(j)
+    case a @ Aggregate(_, _, j: Join, _) => directExchangeKeys(a) ++ directExchangeKeys(j)
+    case a @ Aggregate(_, _, Project(_, j: Join), _) =>
+      directExchangeKeys(a) ++ directExchangeKeys(j)
+    case _ => Nil
   }
 
   private def joinExchangeKeys(j: Join): (Seq[ExchangeKey], Seq[ExchangeKey]) = j match {
@@ -341,7 +613,7 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     if (a.groupingExpressions.isEmpty) {
       return false
     }
-    val aggExprs = a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
+    val aggExprs = collectAggregates(a)
     val allPythonUdafs =
       aggExprs.nonEmpty && aggExprs.forall(_.aggregateFunction.isInstanceOf[PythonUDAF])
     val hasSessionWindow = a.groupingExpressions.exists {
@@ -355,27 +627,9 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     allPythonUdafs || bypassedPartial
   }
 
-  private def forEachNonDppSubquery(plan: LogicalPlan)(f: LogicalPlan => Unit): Unit = {
-    if (plan.containsPattern(PLAN_EXPRESSION)) {
-      plan.expressions.filter(_.containsPattern(PLAN_EXPRESSION)).foreach(_.foreach {
-        case _: DynamicPruningSubquery =>
-        case e: PlanExpression[LogicalPlan @unchecked] => f(e.plan)
-        case _ =>
-      })
-    }
+  protected def collectAggregates(a: Aggregate): Seq[AggregateExpression] = {
+    a.aggregateExpressions.flatMap(_.collect { case ae: AggregateExpression => ae })
   }
-
-  /**
-   * Candidate rewrite proposed by a rule for a matched node during [[computeBlockedPlans]]:
-   * `newLeft`/`newRight` are the candidate rewritten children of `join` (`None` if unchanged),
-   * and `newAggChild` is the candidate rewritten child of an enclosing `Aggregate` (`None` if
-   * unchanged or when the matched node is a bare `Join`).
-   */
-  protected case class ProposedJoinRewrite(
-      join: Join,
-      newLeft: Option[LogicalPlan],
-      newRight: Option[LogicalPlan],
-      newAggChild: Option[LogicalPlan] = None)
 
   /**
    * Closes `blocked` over every descendant of each of its members, including the plans of any
@@ -398,208 +652,5 @@ private[optimizer] trait PartialAggregationHelper extends SQLConfHelper with Pre
     }
     walk(root, inherited = false)
     result.toSet
-  }
-
-  /**
-   * Computes the set of canonicalized plans that must not be rewritten in order to preserve both
-   * `ReuseExchange` and dynamic partition pruning (DPP) broadcast reuse.
-   *
-   * Every consumer across `root` (and its non-DPP subqueries) that places an `Exchange` directly
-   * over a subtree is keyed by its exact [[ExchangeKey]] `(isBroadcast, child, normKeys)`:
-   *  - Certain BroadcastHashJoin (binary-stable keys with no hint or a broadcast hint, or a
-   *    broadcastable single-column null-aware anti join): build side only (the streamed side has
-   *    no `Exchange`).
-   *  - Other equi-joins (shuffle joins, hinted/non-binary-stable equi-joins, and `LeftSingle` or
-   *    non-orderable fallbacks): shuffles of both sides on their join keys, plus any broadcast or
-   *    nested-loop build side `JoinSelection` may choose.
-   *  - Non-equi joins: broadcast of the `getNonEquiJoinBuildSide` side (empty when planned as a
-   *    Cartesian product).
-   *  - `Window` (with non-empty `partitionSpec`) and grouped `Aggregate`s planned without a
-   *    partial phase (all-`PythonUDAF` or `bypassPartialAggregation`): their child with its
-   *    proposed rewritten canonical form (`None` when unchanged).
-   *
-   * `proposeJoinSides` returns the exact candidate rewritten children for a matched node under the
-   * current blocked set (`Some(rewritten)` when wrapped, `None` when unchanged). Any
-   * `ExchangeKey` whose consumers disagree (`sigs.size > 1`) blocks its plan, and all blocked
-   * plans (conflicting exchanges plus `dppProtectedSides`) are closed over their descendants and
-   * embedded non-DPP subqueries to a fixed point so bottom-up rewrites cannot alter a blocked
-   * plan's canonical form before its outer consumer checks the block.
-   */
-  protected def computeBlockedPlans(
-      root: LogicalPlan,
-      dppProtectedSides: Set[LogicalPlan])(
-      proposeJoinSides: (LogicalPlan, Set[LogicalPlan]) => Option[ProposedJoinRewrite])
-    : Set[LogicalPlan] = {
-    if (!conf.exchangeReuseEnabled) {
-      return Set.empty
-    }
-    var blocked = blockedDescendants(root, dppProtectedSides)
-    var converged = false
-    while (!converged) {
-      val consumers = mutable.HashMap.empty[ExchangeKey, mutable.Set[Option[LogicalPlan]]]
-      def record(keys: Seq[ExchangeKey], sig: Option[LogicalPlan]): Unit = {
-        keys.foreach { k =>
-          consumers.getOrElseUpdate(k, mutable.Set.empty) += sig
-        }
-      }
-      def walk(p: LogicalPlan): Unit = {
-        forEachNonDppSubquery(p)(walk)
-        proposeJoinSides(p, blocked) match {
-          case Some(ProposedJoinRewrite(j, newLeftOpt, newRightOpt, newAggChildOpt)) =>
-            val (leftKeys, rightKeys) = joinExchangeKeys(j)
-            record(leftKeys, newLeftOpt.map(_.canonicalized))
-            record(rightKeys, newRightOpt.map(_.canonicalized))
-            // Walk subqueries hosted on an intermediate Project or the Join itself (only when
-            // matched via an enclosing node `p ne j`; when `p eq j`, `p`'s own subqueries were
-            // already walked above and `j.left`'s will be walked by `walk(j.left)` below).
-            if (p ne j) {
-              if (p.children.headOption.exists(_ ne j)) {
-                forEachNonDppSubquery(p.children.head)(walk)
-              }
-              forEachNonDppSubquery(j)(walk)
-            }
-            p match {
-              case a: Aggregate if hasDirectShuffleExchange(a) =>
-                record(
-                  Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)),
-                  newAggChildOpt.map(_.canonicalized))
-              case _ =>
-            }
-            walk(j.left)
-            walk(j.right)
-          case None =>
-            p match {
-              case j: Join =>
-                val (leftKeys, rightKeys) = joinExchangeKeys(j)
-                record(leftKeys, None)
-                record(rightKeys, None)
-              case w: Window if w.partitionSpec.nonEmpty =>
-                record(Seq(makeExchangeKey(isBroadcast = false, w.child, w.partitionSpec)), None)
-              case a: Aggregate if hasDirectShuffleExchange(a) =>
-                record(
-                  Seq(makeExchangeKey(isBroadcast = false, a.child, a.groupingExpressions)), None)
-              case _ =>
-            }
-            p.children.foreach(walk)
-        }
-      }
-      walk(root)
-
-      val added = consumers.collect {
-        case (key, sigs) if sigs.size > 1 && !blocked.contains(key.plan) => key.plan
-      }.toSet
-      if (added.isEmpty) {
-        converged = true
-      } else {
-        blocked = blocked ++ blockedDescendants(root, added)
-      }
-    }
-    blocked
-  }
-
-  // `plan` with all DPP filter conjuncts stripped (traversing through `Project`/`Filter`/`Join`
-  // so DPP filters pushed below a `Project` by `PushDownPredicates` still match frozen snapshots).
-  private def withoutDppFilters(plan: LogicalPlan): LogicalPlan = {
-    if (!plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
-      plan
-    } else {
-      plan.transformUpWithPruning(_.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
-        case f @ Filter(condition, child)
-            if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
-          val conjuncts = splitConjunctivePredicates(condition)
-          val kept = conjuncts.filterNot(_.isInstanceOf[DynamicPruningSubquery])
-          if (kept.size == conjuncts.size) {
-            f
-          } else {
-            kept.reduceOption(And).map(Filter(_, child)).getOrElse(child)
-          }
-      }
-    }
-  }
-
-  // The plans whose broadcast a DPP filter may reuse: its build plan, and for an `onlyInBroadcast`
-  // filter, the source plan of its broadcast value projection.
-  private def dppReusablePlans(dpp: DynamicPruningSubquery): Seq[LogicalPlan] =
-    dpp.buildQuery +: dpp.usableBroadcastValueProjection.filter(_ => dpp.onlyInBroadcast)
-      .map(_.sourcePlan).toSeq
-
-  // The join sides, anywhere in `plan`, that a broadcast hash join could broadcast, paired with
-  // their DPP-filter-stripped form.
-  private def broadcastablePlans(plan: LogicalPlan): Seq[(LogicalPlan, LogicalPlan)] =
-    plan.flatMap {
-      // Under AQE, a DPP filter does not reuse a null-aware anti join's broadcast (degrading to
-      // `true` when `onlyInBroadcast` or a standalone SubqueryExec otherwise). Without AQE,
-      // physical planning keeps such a filter, though the filter builds its own broadcast.
-      case ExtractSingleColumnNullAwareAntiJoin(_, _) if conf.adaptiveExecutionEnabled => Nil
-      case join: Join =>
-        getBroadcastHashJoinBuildSide(join, conf).map {
-          case BuildLeft => join.left
-          case BuildRight => join.right
-        }.map(side => side -> withoutDppFilters(side)).toSeq
-      case _ => Nil
-    }
-
-  /**
-   * Canonicalized join sides, anywhere in `plan` (and its non-DPP subqueries), whose broadcast a
-   * DPP filter may reuse. `PlanDynamicPruningFilters` / `PlanAdaptiveDynamicPruningFilters` only
-   * reuse a broadcast whose build side has the exact same result as the
-   * [[DynamicPruningSubquery]]'s own build plan -- a snapshot `PartitionPruning` captured when it
-   * ran, long before this rule. Reshaping the actual build side after that breaks broadcast reuse
-   * (degrading `onlyInBroadcast` filters to `true` and forcing non-`onlyInBroadcast` filters to
-   * fall back to a duplicate `SubqueryExec`). A rule that can reshape a join's build side must
-   * leave every side in this set alone (together with [[blockedDescendants]], since the frozen
-   * build plan may itself contain a nested occurrence, e.g. `Aggregate(Join(...))`).
-   *
-   * Includes both the build side as it actually appears in the plan (`join.left`/`join.right`,
-   * the node the rules check against `blockedSides`) and its DPP-filter-stripped form.
-   */
-  protected def dppProtectedBroadcastSides(plan: LogicalPlan): Set[LogicalPlan] = {
-    if (!conf.exchangeReuseEnabled || !plan.containsPattern(DYNAMIC_PRUNING_SUBQUERY)) {
-      return Set.empty
-    }
-    val allPlans = plan +: nonDppSubqueryPlans(plan)
-    val dppPlans = allPlans.flatMap(_.flatMap {
-      case Filter(condition, _) if condition.containsPattern(DYNAMIC_PRUNING_SUBQUERY) =>
-        splitConjunctivePredicates(condition).collect { case dpp: DynamicPruningSubquery => dpp }
-      case _ => Nil
-    }).flatMap(dppReusablePlans).map(withoutDppFilters)
-    if (dppPlans.isEmpty) {
-      Set.empty
-    } else {
-      allPlans.flatMap(broadcastablePlans).collect {
-        case (raw, stripped) if dppPlans.exists(_.sameResult(stripped)) =>
-          Seq(raw.canonicalized, stripped.canonicalized)
-      }.flatten.toSet
-    }
-  }
-
-  /**
-   * Like [[org.apache.spark.sql.catalyst.plans.QueryPlan.transformUpWithSubqueriesAndPruning]],
-   * which this deliberately does NOT alias or wrap, because it never descends into a
-   * [[DynamicPruningSubquery]]'s build plan, which must stay exactly what `PartitionPruning`
-   * captured (see [[dppProtectedBroadcastSides]]) -- using the standard method here would silently
-   * reintroduce the broadcast-reuse bug that this method guards against by never descending into
-   * those build plans. Does not accept a `RuleId`, because both rules read plan-wide state computed
-   * per invocation and run in a `Once` batch (see `TreeNode.transformUpWithPruning`).
-   */
-  protected def transformUpSkippingDppBuildPlans(
-      plan: LogicalPlan,
-      cond: TreePatternBits => Boolean)(
-      f: PartialFunction[LogicalPlan, LogicalPlan]): LogicalPlan = {
-    val g: PartialFunction[LogicalPlan, LogicalPlan] =
-      new PartialFunction[LogicalPlan, LogicalPlan] {
-        override def isDefinedAt(x: LogicalPlan): Boolean = true
-        override def apply(p: LogicalPlan): LogicalPlan = {
-          val withRewrittenSubqueries = p.transformExpressionsUpWithPruning(t =>
-              t.containsPattern(PLAN_EXPRESSION) && cond(t)) {
-            case dpp: DynamicPruningSubquery => dpp
-            case e: PlanExpression[LogicalPlan @unchecked] =>
-              val newSubPlan = transformUpSkippingDppBuildPlans(e.plan, cond)(f)
-              if (newSubPlan ne e.plan) e.withNewPlan(newSubPlan) else e
-          }
-          f.applyOrElse(withRewrittenSubqueries, identity[LogicalPlan])
-        }
-      }
-    plan.transformUpWithPruning(cond)(g)
   }
 }

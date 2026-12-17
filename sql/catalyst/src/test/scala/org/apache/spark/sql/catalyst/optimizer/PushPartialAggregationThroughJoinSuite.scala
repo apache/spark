@@ -1183,6 +1183,39 @@ class PushPartialAggregationThroughJoinSuite
     }
   }
 
+  test("Exchange reuse protection covers a shared side keyed on a complex pulled-out expression") {
+    // Use `LocalRelation` (same rationale as the "Exchange reuse" test above) so two independently
+    // constructed branches with fresh ExprIds canonicalize identically.
+    val fs = AttributeReference("fs", StringType)()
+    val fs2 = AttributeReference("fs", StringType)()
+    val fv = attr("fv")
+    val fv2 = attr("fv")
+    val dx = attr("dx")
+    val dx2 = attr("dx")
+    val f1x = LocalRelation(fs, fv)
+    val f2x = LocalRelation(fs2, fv2)
+    val d1x = LocalRelation(dx)
+    val d2x = LocalRelation(dx2)
+
+    withPushConf(ratio = 1.0) {
+      // The pushable branch groups by the join's own complex key, requiring `pullOutJoinKeys`;
+      // the census that decides whether to push must still key on the original `Upper(fs)`
+      // expression (built before any alias is pulled out), not on post-rewrite attribute identity.
+      val pushableBranch = f1x.join(d1x, Inner, Some(Upper(fs) === dx))
+        .groupBy(dx)(dx, sum(fv).as("s"))
+      // The conflicting branch shares the same base relation, keyed by the same expression, and
+      // needs the same columns (`fs2`, `fv2`) so the two occurrences' scans canonicalize to the
+      // same shape -- otherwise ColumnPruning alone would already make them differ, and this test
+      // would not be exercising exchange-reuse protection at all.
+      val conflictingBranch =
+        f2x.join(d2x, Inner, Some(Upper(fs2) === dx2)).select(fs2, fv2, dx2)
+      val opt = Optimize.execute(Union(Seq(pushableBranch, conflictingBranch)))
+      val j = opt.collectFirst { case j: Join => j }.get
+      assert(!j.left.isInstanceOf[PartialAggregate],
+        s"UPPER(fs) shared with another occurrence on the same key must stay unpushed: $opt")
+    }
+  }
+
   test("Push guards reject unsupported shapes and all-DISTINCT deduplicates eligible join sides") {
     withPushConf(ratio = 1.0) {
       // 1. Residual cross-side non-equality predicate (`b > y`).
@@ -1375,29 +1408,48 @@ class PushPartialAggregationThroughJoinSuite
         s"expected conflict with Join-condition subquery to block both scopes: $optJoinCondSub")
     }
 
-    // 4. Census walks a LeftSemi join's left-input subqueries once per round, not twice.
+    // 4. Census skips dry runs when no ExchangeKey is shared, and when one is shared, walks a
+    //    LeftSemi join's left-input subqueries once per round, not twice.
     withPushConf(ratio = 1.0) {
       val subLeaf = LocalRelation(attr("sk"))
-      val subPlan = Aggregate(Nil, Seq(Alias(count(1), "c")()), subLeaf)
-      val semiPlan = Filter(ScalarSubquery(subPlan) > 0L, bigF1)
+      val uniqueSubPlan = Aggregate(Nil, Seq(Alias(count(1), "c")()), subLeaf)
+      val uniqueSemiPlan = Filter(ScalarSubquery(uniqueSubPlan) > 0L, bigF1)
         .join(d1, LeftSemi, Some(fk === dk))
-      var subVisits = 0
+      val sharedSubJoin = bigF2.join(d2, LeftSemi, Some(fk2 === dk2))
+      val sharedSubPlan = Aggregate(Nil, Seq(Alias(count(1), "c")()), sharedSubJoin)
+      val sharedSemiPlan = Filter(ScalarSubquery(sharedSubPlan) > 0L, bigF1)
+        .join(d1, LeftSemi, Some(fk === dk))
+      var uniqueVisits = 0
+      var sharedSubJoinVisits = 0
       object CensusHelper extends PartialAggregationHelper {
-        def runCensus(): Set[LogicalPlan] =
-          computeBlockedPlans(semiPlan, Set.empty) { (p, _) =>
-            if (p eq subPlan) {
-              subVisits += 1
+        def runUnique(): Set[LogicalPlan] =
+          computeBlockedPlans(uniqueSemiPlan, Set.empty) { (p, _) =>
+            uniqueVisits += 1
+            p match {
+              case j @ Join(_, right, LeftSemi, _, _) =>
+                tryPartialDeduplicate(right).map(r => ProposedJoinRewrite(j, None, Some(r)))
+              case _ => None
+            }
+          }
+        def runShared(): Set[LogicalPlan] =
+          computeBlockedPlans(sharedSemiPlan, Set.empty) { (p, _) =>
+            if (p eq sharedSubJoin) {
+              sharedSubJoinVisits += 1
             }
             p match {
               case j @ Join(_, right, LeftSemi, _, _) =>
-                Some(ProposedJoinRewrite(j, None, tryPartialDeduplicate(right)))
+                tryPartialDeduplicate(right).map(r => ProposedJoinRewrite(j, None, Some(r)))
               case _ => None
             }
           }
       }
-      CensusHelper.runCensus()
-      assert(subVisits === 1,
-        s"expected left-input subquery of LeftSemi join to be visited once, got $subVisits")
+      CensusHelper.runUnique()
+      assert(uniqueVisits === 0,
+        s"expected census to skip proposals when no ExchangeKey is shared, got $uniqueVisits")
+      CensusHelper.runShared()
+      assert(sharedSubJoinVisits === 1,
+        s"expected left-input subquery of LeftSemi join to be visited once, " +
+          s"got $sharedSubJoinVisits")
     }
   }
 
@@ -1523,6 +1575,129 @@ class PushPartialAggregationThroughJoinSuite
         Nil, Seq(Alias(sum(vAttr), "sv")()),
         Join(lNull, rNull, Inner, Some(EqualNullSafe(nk1, nk2)), JoinHint.NONE))
       assert(partialAggs(PushPartialAggregationThroughJoin(qNullSafe)).isEmpty)
+    }
+  }
+
+  test("Duplicate complex equi-join keys on the same side are pulled out only once") {
+    val sAttr = AttributeReference("s", StringType)()
+    val vAttr = AttributeReference("v", IntegerType)()
+    val dxAttr = attr("dx")
+    val dyAttr = attr("dy")
+    val leftRel = statsPlan(rowCount, 16, sAttr -> Some(colStat(10)), vAttr -> None)
+    val rightRel = statsPlan(rowCount, 16, dxAttr -> Some(colStat(10)), dyAttr -> Some(colStat(10)))
+
+    // `ON UPPER(s) = dx AND UPPER(s) = dy` repeats the same complex left key twice.
+    withPushConf(ratio = 0.5) {
+      val dupKeyCond = And(EqualTo(Upper(sAttr), dxAttr), EqualTo(Upper(sAttr), dyAttr))
+      val q = Aggregate(
+        Nil, Seq(Alias(sum(vAttr), "sv")()),
+        Join(leftRel, rightRel, Inner, Some(dupKeyCond), JoinHint.NONE))
+      val opt = PushPartialAggregationThroughJoin(q)
+      val j = opt.collectFirst { case j: Join => j }.get
+      val leftPa = j.left.asInstanceOf[PartialAggregate]
+      // Both key positions must resolve to the same pulled-out grouping column, not one each.
+      assert(leftPa.groupingExpressions.size === 1,
+        s"duplicate UPPER(s) keys must share one pulled-out grouping column: $opt")
+      assert(j.condition.exists {
+        case And(EqualTo(l1: Attribute, _), EqualTo(l2: Attribute, _)) => l1.exprId == l2.exprId
+        case _ => false
+      }, s"both join key positions must reference the same pulled-out attribute: $opt")
+
+      // Tier 1: when `UPPER(s)` is already an aliased grouping key in the intermediate Project
+      // (as `PullOutGroupingExpressions` produces), reuse that alias instead of creating a second
+      // `_pullout_left` attribute so SMJ's HashPartitioning stays aligned with the post-join Agg.
+      val grpAlias = Alias(Upper(sAttr), "_groupingexpression")()
+      val qGrpMatch = Aggregate(
+        Seq(grpAlias.toAttribute), Seq(grpAlias.toAttribute, Alias(sum(vAttr), "sv")()),
+        Project(
+          Seq(vAttr, grpAlias),
+          Join(leftRel, rightRel, Inner, Some(EqualTo(Upper(sAttr), dxAttr)), JoinHint.NONE)))
+      val optGrpMatch = PushPartialAggregationThroughJoin(qGrpMatch)
+      val jGrp = optGrpMatch.collectFirst { case j: Join => j }.get
+      val paGrp = jGrp.left.asInstanceOf[PartialAggregate]
+      assert(paGrp.groupingExpressions === Seq(grpAlias.toAttribute),
+        s"expected PartialAggregate to reuse existing grouping alias: $optGrpMatch")
+      assert(jGrp.condition === Some(EqualTo(grpAlias.toAttribute, dxAttr)),
+        s"expected Join condition to reuse existing grouping alias: $optGrpMatch")
+
+      // Tier 2: when every column referenced by a complex join key is already an exact
+      // (binary-stable, non-float) grouping attribute, keep the key expression directly on the
+      // join instead of pulling it out, avoiding a redundant grouping key and keeping original
+      // column partitioning/ordering info intact.
+      val kInt = AttributeReference("k", IntegerType)()
+      val dkLong = AttributeReference("dk_l", LongType)()
+      val leftIntRel = statsPlan(rowCount, 16, kInt -> Some(colStat(10)), vAttr -> None)
+      val rightLongRel = statsPlan(rowCount, 16, dkLong -> Some(colStat(10)))
+      val castKey = Cast(kInt, LongType, evalMode = EvalMode.ANSI)
+      val qKeepOrig = Aggregate(
+        Seq(kInt), Seq(kInt, Alias(sum(vAttr), "sv")()),
+        Join(leftIntRel, rightLongRel, Inner, Some(EqualTo(castKey, dkLong)), JoinHint.NONE))
+      val optKeepOrig = PushPartialAggregationThroughJoin(qKeepOrig)
+      val jKeep = optKeepOrig.collectFirst { case j: Join => j }.get
+      val paKeep = jKeep.left.asInstanceOf[PartialAggregate]
+      assert(paKeep.groupingExpressions === Seq(kInt),
+        s"expected PartialAggregate to group only by exact original column k: $optKeepOrig")
+      assert(jKeep.condition === Some(EqualTo(castKey, dkLong)),
+        s"expected Join condition to keep original Cast(k AS BIGINT) expression: $optKeepOrig")
+
+      // Safety guard on Tier 2: non-binary-collated columns (e.g. UTF8_LCASE, where U+212A Kelvin
+      // sign (3 UTF-8 bytes) and 'k' (1 byte) compare equal yet have different OCTET_LENGTH) are
+      // NOT bit-exact, so OCTET_LENGTH(cs) must still be pulled out rather than omitted from keys.
+      val csAttr = AttributeReference("cs", StringType("UTF8_LCASE"))()
+      val leftColRel = statsPlan(rowCount, 16, csAttr -> Some(colStat(10)), vAttr -> None)
+      val qCollated = Aggregate(
+        Seq(csAttr), Seq(csAttr, Alias(sum(vAttr), "sv")()),
+        Join(leftColRel, rightRel, Inner, Some(EqualTo(OctetLength(csAttr), dxAttr)),
+          JoinHint.NONE))
+      val optCollated = PushPartialAggregationThroughJoin(qCollated)
+      val jCollated = optCollated.collectFirst { case j: Join => j }.get
+      val paCollated = jCollated.left.asInstanceOf[PartialAggregate]
+      assert(paCollated.groupingExpressions.size === 2,
+        s"non-binary-collated key must still pull out OCTET_LENGTH(cs): $optCollated")
+    }
+  }
+
+  test("Reference-free deterministic alias in the intermediate Project does not block pushdown") {
+    val fkAttr = attr("fk")
+    val faAttr = attr("fa")
+    val fvAttr = AttributeReference("fv", IntegerType)()
+    val dkAttr = attr("dk")
+    val leftRel = statsPlan(rowCount, 16,
+      fkAttr -> Some(colStat(10)), faAttr -> Some(colStat(10)), fvAttr -> None)
+    val rightRel = statsPlan(rowCount, 16, dkAttr -> Some(colStat(10)))
+    val labelAlias = Alias(Literal("lbl"), "label")()
+
+    // `label` is a deterministic, reference-free grouping column: it stays above the join in the
+    // post-join Project rather than aborting the push or polluting either PartialAggregate's keys.
+    withPushConf(ratio = 0.5) {
+      val project = Project(
+        Seq(labelAlias, faAttr, fvAttr),
+        Join(leftRel, rightRel, Inner, Some(fkAttr === dkAttr), JoinHint.NONE))
+      val q = Aggregate(
+        Seq(labelAlias.toAttribute, faAttr),
+        Seq(labelAlias.toAttribute, faAttr, Alias(sum(fvAttr), "sv")()),
+        project)
+      val opt = PushPartialAggregationThroughJoin(q)
+      val pas = partialAggs(opt)
+      assert(pas.size === 2,
+        s"reference-free `label` alias must not abort the whole push: $opt")
+      assert(pas.forall(!_.groupingExpressions.contains(labelAlias.toAttribute)),
+        s"reference-free `label` alias must stay above the join, not in PartialAggregate: $opt")
+
+      // Symmetric safety: a throwable reference-free alias (e.g. ANSI 1 / 0) stays above the join
+      // and must not asymmetrically block pushing the left side.
+      val badConst = Alias(Divide(Literal(1.0), Literal(0.0), NumericEvalContext(EvalMode.ANSI)),
+        "bad")()
+      val qBadConst = Aggregate(
+        Seq(badConst.toAttribute, faAttr),
+        Seq(badConst.toAttribute, faAttr, Alias(sum(fvAttr), "sv")()),
+        Project(
+          Seq(badConst, faAttr, fvAttr),
+          Join(leftRel, rightRel, Inner, Some(fkAttr === dkAttr), JoinHint.NONE)))
+      val optBad = PushPartialAggregationThroughJoin(qBadConst)
+      val jBad = optBad.collectFirst { case j: Join => j }.get
+      assert(jBad.left.isInstanceOf[PartialAggregate] && jBad.right.isInstanceOf[PartialAggregate],
+        s"reference-free throwable alias must stay above join without blocking left push: $optBad")
     }
   }
 

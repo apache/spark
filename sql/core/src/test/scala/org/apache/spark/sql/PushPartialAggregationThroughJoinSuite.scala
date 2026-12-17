@@ -27,7 +27,8 @@ import org.apache.spark.sql.execution.{FileSourceScanExec, FormattedMode, InSubq
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper,
   BroadcastQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ReusedExchangeExec}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, ENSURE_REQUIREMENTS,
+  ReusedExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1676,6 +1677,91 @@ class PushPartialAggregationThroughJoinSuite extends QueryTest
           assert(countPartialAggregates(castFltDf.queryExecution.optimizedPlan) === 1)
           checkAnswer(castFltDf, castFltBase)
           checkAnswer(castFltDf, Row("-0.0", 0.0D) :: Row("0.0", 0.0D) :: Nil)
+        }
+      }
+
+      // 7. Complex equi-join keys must not introduce extra ShuffleExchanges when the key matches
+      //    a grouping expression (Tier 1) or depends only on exact grouping columns (Tier 2),
+      //    while non-binary-collated columns still pull out representation-sensitive keys.
+      withTempView("pk_f", "pk_d", "pk_t3", "pk_col_f", "pk_col_d") {
+        Seq(("a", 1, 10L), ("A", 1, 20L), ("b", 2, 30L), ("B", 2, 40L))
+          .toDF("s", "k", "v").repartition(2).createOrReplaceTempView("pk_f")
+        Seq(("A", 1L, 100), ("A", 1L, 200), ("B", 2L, 300))
+          .toDF("s", "k", "w").repartition(2).createOrReplaceTempView("pk_d")
+        Seq((1L, 7), (2L, 8))
+          .toDF("k", "w").repartition(2).createOrReplaceTempView("pk_t3")
+
+        def countEnsureReqShuffles(df: DataFrame): Int =
+          collect(df.queryExecution.executedPlan) {
+            case s: ShuffleExchangeLike if s.shuffleOrigin == ENSURE_REQUIREMENTS => s
+          }.size
+
+        // Tier 1: GROUP BY UPPER(f.s) over ON UPPER(f.s) = d.s -- 0 shuffle after the SMJ.
+        val tier1Q =
+          """
+            |SELECT UPPER(f.s), SUM(f.v)
+            |FROM pk_f f JOIN pk_d d ON UPPER(f.s) = d.s
+            |GROUP BY UPPER(f.s)
+          """.stripMargin
+        val (tier1BaseAns, tier1BaseShuffles) = withPushConf(ratio = -1.0) {
+          val baseDf = sql(tier1Q)
+          (baseDf.collect(), countEnsureReqShuffles(baseDf))
+        }
+        assert(tier1BaseShuffles === 2)
+        withPushConf(ratio = 1.0) {
+          val df1 = sql(tier1Q)
+          assert(countPartialAggregates(df1.queryExecution.optimizedPlan) === 2)
+          checkAnswer(df1, tier1BaseAns)
+          assert(countEnsureReqShuffles(df1) === tier1BaseShuffles,
+            s"pullOutJoinKeys must not add an extra ShuffleExchange:\n" +
+              s"${df1.queryExecution.executedPlan}")
+        }
+
+        // Tier 2: CAST(f.k AS BIGINT) = d.k with GROUP BY f.k, d.k followed by a second join on
+        // CAST(q.k AS BIGINT) = t3.k -- keeping CAST(f.k AS BIGINT) on the first SMJ preserves
+        // HashPartitioning(CAST(k AS BIGINT)) through Aggregate, avoiding an extra shuffle on q.
+        val tier2Q =
+          """
+            |WITH q AS (
+            |  SELECT f.k, d.k AS dk, SUM(f.v) AS sv
+            |  FROM pk_f f JOIN pk_d d ON CAST(f.k AS BIGINT) = d.k
+            |  GROUP BY f.k, d.k
+            |)
+            |SELECT q.k, q.sv, t3.w
+            |FROM q JOIN pk_t3 t3 ON CAST(q.k AS BIGINT) = t3.k
+          """.stripMargin
+        val (tier2BaseAns, tier2BaseShuffles) = withPushConf(ratio = -1.0) {
+          val baseDf = sql(tier2Q)
+          (baseDf.collect(), countEnsureReqShuffles(baseDf))
+        }
+        assert(tier2BaseShuffles === 3)
+        withPushConf(ratio = 1.0) {
+          val df2 = sql(tier2Q)
+          assert(countPartialAggregates(df2.queryExecution.optimizedPlan) === 2)
+          checkAnswer(df2, tier2BaseAns)
+          assert(countEnsureReqShuffles(df2) === tier2BaseShuffles,
+            s"keeping exact-column join key must preserve downstream partitioning:\n" +
+              s"${df2.queryExecution.executedPlan}")
+        }
+
+        // Non-binary collation safety: UTF8_LCASE equates U+212A (3 UTF-8 bytes) and 'k' (1 byte),
+        // so OCTET_LENGTH(s) must still be pulled out and both join matches preserved.
+        sql("SELECT CAST(X'E284AA' AS STRING) COLLATE UTF8_LCASE AS s, 10L AS v " +
+          "UNION ALL SELECT 'k' COLLATE UTF8_LCASE, 20L")
+          .repartition(2).createOrReplaceTempView("pk_col_f")
+        Seq(1, 3).toDF("len").repartition(2).createOrReplaceTempView("pk_col_d")
+        val colLenQ =
+          """
+            |SELECT COUNT(*), SUM(f.v)
+            |FROM pk_col_f f JOIN pk_col_d d ON OCTET_LENGTH(f.s) = d.len
+            |GROUP BY f.s
+          """.stripMargin
+        val colLenBase = runBaseline(colLenQ)
+        withPushConf(ratio = 1.0) {
+          val dfColLen = sql(colLenQ)
+          assert(countPartialAggregates(dfColLen.queryExecution.optimizedPlan) === 2)
+          checkAnswer(dfColLen, colLenBase)
+          checkAnswer(dfColLen, Row(2L, 30L) :: Nil)
         }
       }
     }
