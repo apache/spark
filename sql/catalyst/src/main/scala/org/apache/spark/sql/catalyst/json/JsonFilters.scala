@@ -34,7 +34,10 @@ import org.apache.spark.util.ArrayImplicits._
  *    be different from the order in the schema.
  * 3. Per every JSON field of the top-level JSON object, the parser calls `skipRow` by passing
  *    an `InternalRow` in which some of fields can be already set, and the position of the JSON
- *    field according to the schema.
+ *    field according to the schema. A JSON object can repeat a key, so `skipRow` can be called
+ *    more than once for the same position. Only the first call per position and row counts:
+ *    a later call returns `false` without the steps below. Not skipping the row is safe because
+ *    the pushed down filters are applied again after the scan.
  *    3.1 `skipRow` finds a group of predicates that refers to this JSON field.
  *    3.2 Per each predicate from the group, `skipRow` decrements its reference counter.
  *    3.2.1 If predicate reference counter becomes 0, it means that all predicate attributes have
@@ -50,6 +53,8 @@ import org.apache.spark.util.ArrayImplicits._
  * Besides of `StructFilters` assumptions, `JsonFilters` assumes that:
  *   - `skipRow()` can be called for any valid index of the struct fields,
  *      and in any order.
+ *   - `skipRow()` can be called more than once for the same index (a repeated JSON key),
+ *     and only the first call per row counts.
  *   - After `skipRow()` returns `true`, the internal state of `JsonFilters` can be inconsistent,
  *     so, `skipRow()` must not be called for the current row anymore without `reset()`.
  *
@@ -124,10 +129,18 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
     groupedPredicates
   }
 
+  // The id of the current record (row), incremented by `reset()`.
+  private var currentRecordId: Long = 1L
+  // The i-th element is the id of the last record in which `skipRow()` has been called for
+  // the i-th field, or 0 if it has never been called. Only the first call per field and record
+  // updates the reference counters, and `reset()` does not need to clear the array.
+  private val lastRecordIdOfField = new Array[Long](schema.length)
+
   /**
    * Applies predicates (compiled filters) associated with the row field value
    * at the position `index` only if other predicates dependencies are already
-   * set in the given row.
+   * set in the given row. If `skipRow()` has already been called for `index` in
+   * the current row (a repeated JSON key), it does nothing and returns `false`.
    *
    * Note: If the function returns `true`, `refCount` of some predicates can be not decremented.
    *
@@ -141,17 +154,24 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
       s"The index $index is out of the valid range [0, ${schema.fields.length}). " +
       s"It must point out to a field of the schema: ${schema.catalogString}.")
     var skip = false
-    for (pred <- predicates(index) if !skip) {
-      pred.refCount -= 1
-      assert(pred.refCount >= 0,
-        s"Predicate reference counter cannot be negative but got ${pred.refCount}.")
-      skip = pred.refCount == 0 && !pred.predicate.eval(row)
+    if (lastRecordIdOfField(index) != currentRecordId) {
+      lastRecordIdOfField(index) = currentRecordId
+      for (pred <- predicates(index) if !skip) {
+        pred.refCount -= 1
+        assert(pred.refCount >= 0,
+          s"Predicate reference counter cannot be negative but got ${pred.refCount}.")
+        skip = pred.refCount == 0 && !pred.predicate.eval(row)
+      }
     }
     skip
   }
 
   /**
-   * Reset states of all predicates by re-initializing reference counters.
+   * Reset states of all predicates by re-initializing reference counters,
+   * and forget the fields passed to `skipRow()` for the previous row.
    */
-  override def reset(): Unit = predicates.foreach(_.foreach(_.reset()))
+  override def reset(): Unit = {
+    predicates.foreach(_.foreach(_.reset()))
+    currentRecordId += 1
+  }
 }

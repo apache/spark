@@ -3784,6 +3784,56 @@ abstract class JsonSuite
     }
   }
 
+  test("filters push down with repeated keys") {
+    // A JSON record can repeat a key, and its last value wins. Pushed down filters must not
+    // change the result of the query.
+    def check(
+        records: Seq[String],
+        schema: String,
+        condition: Column,
+        expected: Seq[Row]): Unit = {
+      withTempPath { path =>
+        records.toDF("data").repartition(1).write.text(path.getAbsolutePath)
+        Seq(true, false).foreach { filterPushdown =>
+          withSQLConf(SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> filterPushdown.toString) {
+            Seq("PERMISSIVE", "DROPMALFORMED", "FAILFAST").foreach { mode =>
+              val readback = spark.read
+                .option("mode", mode)
+                .schema(schema)
+                .json(path.getAbsolutePath)
+                .where(condition)
+              withClue(s"mode = $mode, filterPushdown = $filterPushdown: ") {
+                checkAnswer(readback, expected)
+              }
+            }
+            val readback = spark.read
+              .option("mode", "PERMISSIVE")
+              .schema(s"$schema, _corrupt_record STRING")
+              .json(path.getAbsolutePath)
+              .where(condition)
+            withClue("mode = PERMISSIVE with _corrupt_record, " +
+              s"filterPushdown = $filterPushdown: ") {
+              checkAnswer(readback, expected.map(row => Row.fromSeq(row.toSeq :+ null)))
+            }
+          }
+        }
+      }
+    }
+
+    check(Seq("""{"id": 1, "id": 1}""", """{"id": 2}"""), "id INT", $"id" === 1, Seq(Row(1)))
+    check(Seq("""{"id": 1, "id": 0}""", """{"id": 2}"""), "id INT", $"id" === 1, Seq.empty)
+    check(
+      Seq("""{"a": 1, "a": 1, "b": 2}""", """{"a": 3, "b": 4}"""),
+      "a INT, b INT",
+      $"a" === 5 || $"b" === 2,
+      Seq(Row(1, 2)))
+    check(
+      Seq("""{"a": 1, "a": 5, "b": 3}""", """{"a": 3, "b": 4}"""),
+      "a INT, b INT",
+      $"a" === 5 || $"b" === 2,
+      Seq(Row(5, 3)))
+  }
+
   test("apply filters to malformed rows") {
     withSQLConf(SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> "true") {
       withTempPath { path =>
