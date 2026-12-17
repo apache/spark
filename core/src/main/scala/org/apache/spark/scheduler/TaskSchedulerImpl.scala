@@ -40,6 +40,7 @@ import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.rpc.RpcEndpoint
 import org.apache.spark.scheduler.SchedulingMode.SchedulingMode
 import org.apache.spark.scheduler.TaskLocality.TaskLocality
+import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{AccumulatorV2, Clock, SystemClock, ThreadUtils, Utils}
 
@@ -167,8 +168,8 @@ private[spark] class TaskSchedulerImpl(
    * The number of outstanding tasks for the given resource profile that belong to work OTHER than
    * the stages in `excludeStageIds`. "Outstanding" is the not-yet-completed demand of each task set
    * -- running plus enqueued (`numTasks - tasksSuccessful`) -- not just the tasks actively running,
-   * so a neighbor's queued backlog is charged against capacity too. A task running on a
-   * decommissioning executor is the exception described below. Used by the pipelined-group
+   * so a neighbor's queued backlog is charged against capacity too. Tasks running on executors
+   * whose slots are not counted are the exception described below. Used by the pipelined-group
    * slot admission check (see DAGScheduler): it compares the group's demand against the slots left
    * free after accounting for everything else in the SAME resource profile, so it excludes the
    * group's own members (whose tasks would otherwise be charged against the group's own admission).
@@ -177,13 +178,13 @@ private[spark] class TaskSchedulerImpl(
    * (superseded or cancelled) attempt's unlaunched tasks so a retried stage is not double-counted
    * while still charging any zombie tasks that remain actively running on alive executors, and is
    * taken under a single lock so the count is one consistent snapshot (the per-profile total, the
-   * excluded members and the set of decommissioning executors are read together).
+   * excluded members and executor eligibility are read together).
    *
-   * A task that is running on a decommissioning executor is not counted. That executor no longer
-   * accepts tasks, so the scheduler backend leaves its slots out of the capacity that this count
-   * is compared against, and the task holds none of the counted slots. The task is counted again
-   * as soon as it no longer runs there while its work still has to be done: when it fails or is
-   * killed there, or when this scheduler learns that the executor is lost. When its stage is
+   * A task running on a decommissioning executor, or on an executor excluded by the application
+   * (for a coarse-grained backend), is not counted. The backend leaves those slots out of the
+   * capacity for pipelined admission, so the task holds none of the counted slots. The task is
+   * counted again if its executor becomes eligible or its work still has to be done after the
+   * task fails, is killed, or its executor is lost. When its stage is
    * retried, its work is counted again as a task of the new attempt. The work then needs a slot
    * on another executor, and a pipelined group that was admitted while the task was left out
    * competes with it for that slot; this is accepted. A task that finishes there is also counted
@@ -194,7 +195,14 @@ private[spark] class TaskSchedulerImpl(
    */
   private[scheduler] def outstandingTasksForOtherWorkInProfile(
       resourceProfileId: Int, excludeStageIds: Set[Int]): Int = synchronized {
-    val draining = drainingExecutors
+    val checkExclusions = backend.isInstanceOf[CoarseGrainedSchedulerBackend]
+    val unavailable = executorIdToRunningTaskIds.keysIterator.filter { execId =>
+      !isExecutorAlive(execId) || (checkExclusions && executorIdToHost.get(execId).exists { host =>
+        isExecutorExcludedForApplication(execId, host)
+      })
+    }.toSet
+    def occupiesSlot(execId: String): Boolean =
+      isExecutorAlive(execId) && !unavailable.contains(execId)
     taskSetsByStageIdAndAttempt.iterator.flatMap { case (stageId, attempts) =>
       if (excludeStageIds.contains(stageId)) {
         Iterator.empty
@@ -205,27 +213,23 @@ private[spark] class TaskSchedulerImpl(
             if (tsm.isZombie) {
               // Skip a zombie attempt's unlaunched tasks (a live retry, if any, already accounts
               // for them, and a cancelled attempt will never launch them), but still charge tasks
-              // of a zombie attempt that remain actively running on alive, non-decommissioning
-              // executors (e.g. a cancelled task that ignored kill and still occupies a slot).
-              tsm.runningTasksOnAlive(isExecutorAlive)
+              // that still occupy a counted slot (e.g. a cancelled task that ignored kill).
+              tsm.runningTasksOnAlive(occupiesSlot)
             } else {
               math.max(0,
-                tsm.numTasks - tsm.tasksSuccessful - tsm.unfinishedTasksRunningOn(draining)) +
-                tsm.succeededTasksRunningOnAlive(isExecutorAlive)
+                tsm.numTasks - tsm.tasksSuccessful - tsm.unfinishedTasksRunningOn(unavailable)) +
+                tsm.succeededTasksRunningOnAlive(occupiesSlot)
             }
           }
       }
     }.sum
   }
 
-  /**
-   * The executors that this scheduler tracks and no longer treats as alive: they are
-   * decommissioning, and the scheduler backend no longer offers them. Must be called while holding
-   * the lock on this scheduler.
-   */
-  private def drainingExecutors: Set[String] = {
-    executorIdToRunningTaskIds.keysIterator.filterNot(isExecutorAlive).toSet
-  }
+  /** Must be called while holding the task scheduler lock. */
+  private[scheduler] def isExecutorExcludedForApplication(execId: String, host: String): Boolean =
+    healthTrackerOpt.exists { tracker =>
+      tracker.isNodeExcluded(host) || tracker.isExecutorExcluded(execId)
+    }
 
   /**
    * Whether any live task set belongs to a pipelined group (see `TaskSet.isPipelined`). Such a
@@ -633,12 +637,11 @@ private[spark] class TaskSchedulerImpl(
     // updating the excluded executors and nodes is only relevant when task offers are being made.
     healthTrackerOpt.foreach(_.applyExcludeOnFailureTimeout())
 
-    val filteredOffers = healthTrackerOpt.map { healthTracker =>
-      offers.filter { offer =>
-        !healthTracker.isNodeExcluded(offer.host) &&
-          !healthTracker.isExecutorExcluded(offer.executorId)
-      }
-    }.getOrElse(offers)
+    val filteredOffers = if (healthTrackerOpt.isDefined) {
+      offers.filterNot(offer => isExecutorExcludedForApplication(offer.executorId, offer.host))
+    } else {
+      offers
+    }
 
     val shuffledOffers = shuffleOffers(filteredOffers)
     // Build a list of tasks to assign to each worker.
