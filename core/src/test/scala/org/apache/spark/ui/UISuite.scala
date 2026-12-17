@@ -22,12 +22,15 @@ import java.net.{BindException, ServerSocket}
 import java.net.{URI, URL}
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.io.Source
+import scala.jdk.CollectionConverters._
 
 import jakarta.servlet._
 import jakarta.servlet.http.{HttpServlet, HttpServletRequest, HttpServletResponse}
 import org.eclipse.jetty.ee10.servlet.{ServletContextHandler, ServletHolder}
+import org.eclipse.jetty.server.handler.ContextHandlerCollection
 import org.eclipse.jetty.util.thread.QueuedThreadPool
 import org.mockito.Mockito.{mock, when}
 import org.scalatest.concurrent.Eventually._
@@ -641,15 +644,33 @@ class UISuite extends SparkFunSuite {
 
   test("SPARK-63036: ServerInfo.stop stops handlers added via addHandler") {
     val (conf, securityMgr, sslOptions) = sslDisabledConf()
+    conf.set(UI.UI_FILTERS, Seq(classOf[DestroyCountingFilter].getName))
+    DestroyCountingFilter.destroyed.set(0)
     val serverInfo = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
     val (_, ctx) = newContext("/test")
     try {
       serverInfo.addHandler(ctx, securityMgr)
       assert(ctx.isStarted)
+      assert(DestroyCountingFilter.destroyed.get() === 0)
     } finally {
       stopServer(serverInfo)
     }
     assert(ctx.isStopped)
+    assert(DestroyCountingFilter.destroyed.get() === 1)
+  }
+
+  test("SPARK-63036: ServerInfo.stop stops HTTPS redirect handler") {
+    val (conf, _, sslOptions) = sslEnabledConf()
+    val serverInfo = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
+    val handlers = serverInfo.server.getHandler
+      .asInstanceOf[ContextHandlerCollection].getHandlers.asScala
+    try {
+      assert(handlers.size === 1)
+      assert(handlers.head.isStarted)
+    } finally {
+      stopServer(serverInfo)
+    }
+    assert(handlers.head.isStopped)
   }
 }
 
@@ -672,4 +693,17 @@ private[spark] class TestFilter extends Filter {
     }
   }
 
+}
+
+private[spark] object DestroyCountingFilter {
+  val destroyed = new AtomicInteger(0)
+}
+
+private[spark] class DestroyCountingFilter extends Filter {
+
+  override def destroy(): Unit = DestroyCountingFilter.destroyed.incrementAndGet()
+
+  override def doFilter(req: ServletRequest, res: ServletResponse, chain: FilterChain): Unit = {
+    chain.doFilter(req, res)
+  }
 }
