@@ -1596,7 +1596,11 @@ Additional details on supported joins:
 
 - As of Spark 2.4, you can use joins only when the query is in Append output mode. Other output modes are not yet supported.
 
-- You cannot use mapGroupsWithState and flatMapGroupsWithState before and after joins.
+- Some chains of `mapGroupsWithState` and `flatMapGroupsWithState` with joins are not supported, such as a
+  stream-stream join after one of them with an event time timeout. Other chains are supported, such as
+  `flatMapGroupsWithState` in Append mode without an event time timeout before or after an inner stream-stream
+  join in Append output mode. See [Unsupported Operations](#unsupported-operations) for the chains that are
+  not supported.
 
 In append output mode, you can construct a query having non-map-like operations e.g. aggregation, deduplication, stream-stream join before/after join.
 
@@ -2240,7 +2244,9 @@ Here is the compatibility matrix.
     <td colspan="2" style="vertical-align: middle;">Queries with <code>mapGroupsWithState</code></td>
     <td style="vertical-align: middle;">Update</td>
     <td style="vertical-align: middle;">
-      Aggregations not allowed in a query with <code>mapGroupsWithState</code>.
+      Aggregations are allowed after <code>mapGroupsWithState</code> without an event time timeout,
+      but not with one. See <a href="#unsupported-operations">Unsupported Operations</a>
+      for the chains that are not supported.
     </td>
   </tr>
   <tr>
@@ -2248,7 +2254,9 @@ Here is the compatibility matrix.
     <td style="vertical-align: middle;">Append operation mode</td>
     <td style="vertical-align: middle;">Append</td>
     <td style="vertical-align: middle;">
-      Aggregations are allowed after <code>flatMapGroupsWithState</code>.
+      Aggregations are allowed after <code>flatMapGroupsWithState</code> without an event time timeout,
+      in Append, Update and Complete output modes, but not with one. See
+      <a href="#unsupported-operations">Unsupported Operations</a> for the chains that are not supported.
     </td>
   </tr>
   <tr>
