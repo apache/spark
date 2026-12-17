@@ -384,8 +384,8 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
 
   /**
    * Whether a definition in a lambda function is better substituted at each of its references than
-   * kept in a `With`: it is deterministic, not `expensive` and calls no user-defined function, such
-   * as `x + 1`. Unlike a Scala or Python UDF, a Hive UDF or a DSv2 function, applied directly or
+   * kept in a `With`: like `x + 1`, it is deterministic, not `expensive` and calls no user-defined
+   * function. Unlike a Scala or Python UDF, a Hive UDF or a DSv2 function, applied directly or
    * through its magic method, is not `expensive`. A kept definition is `Unevaluable`, which stops
    * `EliminateOuterJoin`, `canEvaluateWithinJoin` and `ConvertToLocalRelation` from rewriting plans
    * that hold one. A substituted one is evaluated at each reference reached, and the copies

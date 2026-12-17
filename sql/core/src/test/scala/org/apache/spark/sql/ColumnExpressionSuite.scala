@@ -1257,6 +1257,16 @@ class ColumnExpressionSuite extends SharedSparkSession {
             |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
             |SELECT * FROM r ORDER BY n""".stripMargin),
         Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
+      // With a cheap definition, the lambda inlines it, so no `With` reaches `UnionLoopExec`.
+      // Master keeps it in the conditional branch and fails this query the same way.
+      checkAnswer(
+        spark.sql(
+          """WITH RECURSIVE r(n, arr) AS (
+            |  SELECT 1, transform(array(1, 2, 3), x -> IF(x > 0, nullif(x + 1, 0), 0))
+            |  UNION ALL
+            |  SELECT n + 1, transform(arr, x -> x * 2) FROM r WHERE n < 3)
+            |SELECT * FROM r ORDER BY n""".stripMargin),
+        Seq(Row(1, Seq(2, 3, 4)), Row(2, Seq(4, 6, 8)), Row(3, Seq(8, 12, 16))))
     }
   }
 
@@ -1288,6 +1298,37 @@ class ColumnExpressionSuite extends SharedSparkSession {
           Row(n, Seq(1 + increase, 2 + increase))
         }
         checkAnswer(spark.sql(query), expected)
+      }
+    }
+  }
+
+  gridTest("SPARK-62323: a recursive CTE keeps a task-dependent UDF in a memoized CASE on tasks")(
+      Seq("anchor", "step")) { location =>
+    withUserDefinedFunction("task_only_one" -> true) {
+      spark.udf.register("task_only_one", () => {
+        require(TaskContext.get() != null)
+        1
+      })
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+        SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
+        SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> "100") {
+        // `MemoizeSimpleCaseOperand` keeps this `CASE` in a `With` outside of any conditional
+        // branch, and the master branch evaluates it on tasks.
+        val memoized = "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN task_only_one() " +
+          "WHEN 1 THEN task_only_one() WHEN 2 THEN task_only_one() END"
+        val (anchor, step) = if (location == "anchor") {
+          (s"SELECT 1, $memoized", "v")
+        } else {
+          ("SELECT * FROM VALUES (1, 1), (1, 1)", memoized)
+        }
+        val query =
+          s"""WITH RECURSIVE r(n, v) AS (
+             |  $anchor
+             |  UNION ALL
+             |  SELECT n + 1, $step FROM r WHERE n < 3)
+             |SELECT n, v FROM r""".stripMargin
+        val rows = if (location == "anchor") 1 else 2
+        checkAnswer(spark.sql(query), (1 to 3).flatMap(n => Seq.fill(rows)(Row(n, 1))))
       }
     }
   }

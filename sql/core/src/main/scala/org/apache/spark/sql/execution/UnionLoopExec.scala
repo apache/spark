@@ -23,8 +23,8 @@ import org.apache.spark.SparkException
 import org.apache.spark.rdd.{EmptyRDD, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.StoredExpressionFunctions
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, ConditionalExpression, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, NamedExpression, Unevaluable}
-import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CommonExpressionDef, ConditionalExpression, Expression, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, NamedExpression, Unevaluable, With}
+import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, MemoizeSimpleCaseOperand}
 import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation.hasUnevaluableExpr
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, UnionLoopRef}
@@ -125,15 +125,23 @@ case class UnionLoopExec(
   private def requiresTaskContext(e: Expression): Boolean =
     !e.deterministic || StoredExpressionFunctions.findUserDefinedFunctionCall(e).isDefined
 
-  // Keep task execution for UDFs and nondeterministic expressions when a With in a conditional
-  // branch already blocks driver folding without the lambda rewrite.
+  // Keep task execution for UDFs and nondeterministic expressions when a With that blocks driver
+  // folding even without the lambda rewrite is present.
   private def preserveTaskExecution(projectList: Seq[NamedExpression]): Boolean =
-    projectList.exists(requiresTaskContext) && projectList.exists(hasWithInConditionalBranch)
+    projectList.exists(requiresTaskContext) && projectList.exists(hasWithKeptWithoutLambdaRewrite)
 
   // A projection over a LocalRelation also runs on tasks when the folding rule is excluded.
   private def preserveTaskExecutionForLocalInput(projectList: Seq[NamedExpression]): Boolean =
     preserveTaskExecution(projectList) ||
       (convertToLocalRelationExcluded && projectList.exists(requiresTaskContext))
+
+  // `RewriteWithExpression` keeps a With in a conditional branch and the With that
+  // `MemoizeSimpleCaseOperand` builds, also outside of a lambda function.
+  private def hasWithKeptWithoutLambdaRewrite(expr: Expression): Boolean =
+    hasWithInConditionalBranch(expr) || expr.exists {
+      case w: With => w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE).isDefined
+      case _ => false
+    }
 
   private def hasWithInConditionalBranch(expr: Expression): Boolean = expr match {
     case c: ConditionalExpression =>

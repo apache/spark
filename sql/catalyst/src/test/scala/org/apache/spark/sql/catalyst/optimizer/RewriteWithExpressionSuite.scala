@@ -810,9 +810,10 @@ class RewriteWithExpressionSuite extends PlanTest {
     val expensivePlan = select(transform(arr, With(joined) { case Seq(ref) => ref === ref }))
     comparePlans(Optimizer.execute(expensivePlan), expensivePlan)
 
-    // A definition that gains nothing from memoizing is inlined: one as cheap over a lambda
-    // variable as it would be over an attribute (the variable, a field of it, a collation of it),
-    // or one referenced once.
+    // A definition that gains nothing from memoizing is inlined: the variable, a field of it, a
+    // collation of it, or one referenced once. In a lambda function reached through the
+    // higher-order function case, these are also cheap to duplicate; the conditional-branch case
+    // below is the one that depends on counting a lambda variable as an attribute.
     comparePlans(
       Optimizer.execute(select(transform(arr, With(x) { case Seq(ref) => ref * ref }))),
       select(transform(arr, x * x)))
@@ -832,6 +833,12 @@ class RewriteWithExpressionSuite extends PlanTest {
     comparePlans(
       Optimizer.execute(select(transform(arr, With(x + 1) { case Seq(ref) => ref * Literal(2) }))),
       select(transform(arr, (x + 1) * Literal(2))))
+    // In a conditional branch, the higher-order function case is not reached and only the
+    // definitions that gain nothing are inlined. A lambda variable counts as an attribute there.
+    comparePlans(
+      Optimizer.execute(select(If(a > 0, transform(arr, With(x) { case Seq(ref) => ref * ref }),
+        arr))),
+      select(If(a > 0, transform(arr, x * x), arr)))
 
     // Any other deterministic definition that is not expensive is inlined too, whether or not it
     // reads a lambda variable: a kept `With` is `Unevaluable`, which stops the rules that would
@@ -867,8 +874,9 @@ class RewriteWithExpressionSuite extends PlanTest {
       comparePlans(Optimizer.execute(keptUdf), keptUdf)
     }
 
-    // `aes_encrypt` keeps its `With` only when it may generate a random IV (CBC/GCM with an empty
-    // or non-constant IV, or a non-constant mode). ECB and explicit non-empty IVs inline.
+    // `aes_encrypt` keeps its `With` only when it may generate a random IV (a mode other than a
+    // constant ECB, with an empty or non-constant IV). ECB, explicit non-empty IVs and a NULL mode
+    // or IV inline.
     def aesEncryptCall(mode: Expression, iv: Expression): Expression = {
       val emptyBin = Cast(Literal(""), BinaryType)
       val key = Cast(Literal("abcdefghijklmnop"), BinaryType)
@@ -896,6 +904,7 @@ class RewriteWithExpressionSuite extends PlanTest {
       aesEncryptCall(Literal("GCM"), unhexIv),
       aesEncryptCall(Literal("GCM"), literalIv),
       aesEncryptCall(Literal("CBC"), castIv),
+      aesEncryptCall(a.cast(StringType), unhexIv),
       aesEncryptCall(Literal(null, StringType), emptyIv),
       aesEncryptCall(Literal("GCM"), Literal(null, BinaryType))
     ).foreach { deterministicAes =>
