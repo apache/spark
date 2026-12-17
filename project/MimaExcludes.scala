@@ -35,9 +35,6 @@ object MimaExcludes {
 
   // Exclude rules for 5.0.x from 4.5.0 (add 5.0-specific filters below as needed).
   lazy val v50excludes: Seq[Problem => Boolean] = v45excludes ++ Seq(
-    // [SPARK-62779][CORE][SS] The internal reader factory now takes a no-writers callback.
-    ProblemFilters.exclude[DirectMissingMethodProblem](
-      "org.apache.spark.shuffle.streaming.StreamingShuffleReaderIteratorFactory.create"),
     // [SPARK-62387][R] Remove SparkR
     ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner"),
     ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner$")
@@ -85,7 +82,10 @@ object MimaExcludes {
     ProblemFilters.exclude[DirectMissingMethodProblem](
       "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$3"),
     ProblemFilters.exclude[IncompatibleResultTypeProblem](
-      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$4")
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$4"),
+    // [SPARK-62779][SS] The internal iterator factory takes a callback to detect zero writers.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReaderIteratorFactory.create")
   )
 
   // Exclude rules for 4.3.x from 4.2.0 (add 4.3-specific filters below as needed).
