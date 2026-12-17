@@ -3222,7 +3222,10 @@ class JDBCSuite extends SharedSparkSession {
     }
     testJdbcPartitionColumn("THE ID", "THE ID")
 
-    def testIncorrectJdbcPartitionColumn(partColName: String, quotedName: String): Unit = {
+    def testIncorrectJdbcPartitionColumn(
+        partColName: String,
+        quotedName: String,
+        schema: String = "\"STRUCT<THEID: INT, `THE ID`: INT>\""): Unit = {
       checkError(
         exception = intercept[AnalysisException] {
           testJdbcPartitionColumn(partColName, "THEID")
@@ -3232,12 +3235,16 @@ class JDBCSuite extends SharedSparkSession {
         parameters = Map(
           "option" -> "\"partitionColumn\"",
           "columnName" -> quotedName,
-          "schema" -> "\"STRUCT<THEID: INT, `THE ID`: INT>\""))
+          "schema" -> schema))
     }
 
     testIncorrectJdbcPartitionColumn("NoExistingColumn", "`NoExistingColumn`")
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       testIncorrectJdbcPartitionColumn(testH2Dialect.quoteIdentifier("ThEiD"), "`\"ThEiD\"`")
+    }
+    withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> "1") {
+      testIncorrectJdbcPartitionColumn("NoExistingColumn", "`NoExistingColumn`",
+        "\"STRUCT<THEID: INT, ... 1 more fields>\"")
     }
   }
 

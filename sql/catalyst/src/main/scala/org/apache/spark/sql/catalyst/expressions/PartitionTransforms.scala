@@ -101,7 +101,7 @@ case class Bucket(numBuckets: Literal, child: Expression) extends PartitionTrans
 
 private[sql] object Bucket {
   def expressionToNumBuckets(numBuckets: Expression): Literal = numBuckets match {
-    case l @ Literal(_, IntegerType) => l
+    case l @ Literal(_: Int, IntegerType) => l
     case _ =>
       throw QueryCompilationErrors.invalidBucketsNumberError(numBuckets)
   }

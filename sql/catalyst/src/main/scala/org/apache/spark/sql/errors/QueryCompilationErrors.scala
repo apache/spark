@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AnyValue
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InputParameter, Join, LogicalPlan, SerdeInfo, Window}
 import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
-import org.apache.spark.sql.catalyst.util.{quoteIdentifier, FileTypeColumnUsage, ParseMode}
+import org.apache.spark.sql.catalyst.util.{quoteIdentifier, truncatedString, FileTypeColumnUsage, ParseMode}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, SortedBucketTransform, Transform}
@@ -2543,12 +2543,21 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def createTableColumnTypesOptionColumnNotFoundInSchemaError(
       col: String, schema: StructType): Throwable = {
+    dataSourceOptionColumnNotFoundError("createTableColumnTypes", col, schema)
+  }
+
+  private def dataSourceOptionColumnNotFoundError(
+      option: String, columnName: String, schema: StructType): Throwable = {
     new AnalysisException(
       errorClass = "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND",
       messageParameters = Map(
-        "option" -> toDSOption("createTableColumnTypes"),
-        "columnName" -> toSQLId(Seq(col)),
-        "schema" -> toSQLType(schema)))
+        "option" -> toDSOption(option),
+        "columnName" -> toSQLId(Seq(columnName)),
+        // A table can have thousands of columns, so show at most `maxToStringFields` of them, as
+        // plan strings do.
+        "schema" -> quoteByDefault(truncatedString(
+          schema.fields.map(_.sql).toImmutableArraySeq, "STRUCT<", ", ", ">",
+          SQLConf.get.maxToStringFields))))
   }
 
   def invalidVariantMissingFieldError(field: String): Throwable = {
@@ -3938,12 +3947,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def userDefinedPartitionNotFoundInJDBCRelationError(
       columnName: String, schema: StructType): Throwable = {
-    new AnalysisException(
-      errorClass = "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND",
-      messageParameters = Map(
-        "option" -> toDSOption("partitionColumn"),
-        "columnName" -> toSQLId(Seq(columnName)),
-        "schema" -> toSQLType(schema)))
+    dataSourceOptionColumnNotFoundError("partitionColumn", columnName, schema)
   }
 
   def invalidPartitionColumnTypeError(column: StructField): Throwable = {

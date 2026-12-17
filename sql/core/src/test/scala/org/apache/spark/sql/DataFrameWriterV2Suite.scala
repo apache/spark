@@ -705,30 +705,35 @@ class DataFrameWriterV2Suite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("Create: partitioned by bucket with a number of buckets that is not an integer literal") {
-    checkError(
-      exception = intercept[AnalysisException] {
-        spark.table("source").writeTo("testcat.table_name")
-          .partitionedBy(partitioning.bucket(lit(4L), $"id"))
-      },
-      condition = "INVALID_PARAMETER_VALUE.INTEGER",
-      sqlState = "22023",
-      parameters = Map(
-        "functionName" -> "`bucket`",
-        "parameter" -> "`numBuckets`",
-        "invalidValue" -> "\"4L\""))
+    Seq(
+      lit(4L) -> "\"4L\"",
+      typedLit[java.lang.Integer](null) -> "\"CAST(NULL AS INT)\"").foreach {
+      case (numBuckets, invalidValue) =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.table("source").writeTo("testcat.table_name")
+              .partitionedBy(partitioning.bucket(numBuckets, $"id"))
+          },
+          condition = "INVALID_PARAMETER_VALUE.INTEGER",
+          sqlState = "22023",
+          parameters = Map(
+            "functionName" -> "`bucket`",
+            "parameter" -> "`numBuckets`",
+            "invalidValue" -> invalidValue))
 
-    checkError(
-      exception = intercept[AnalysisException] {
-        spark.range(1).select(partitioning.bucket(lit(4L), $"id")).collect()
-      },
-      condition = "INVALID_PARAMETER_VALUE.INTEGER",
-      sqlState = "22023",
-      parameters = Map(
-        "functionName" -> "`bucket`",
-        "parameter" -> "`numBuckets`",
-        "invalidValue" -> "\"4L\""),
-      context = ExpectedContext(
-        fragment = "bucket", callSitePattern = getCurrentClassCallSitePattern))
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.range(1).select(partitioning.bucket(numBuckets, $"id")).collect()
+          },
+          condition = "INVALID_PARAMETER_VALUE.INTEGER",
+          sqlState = "22023",
+          parameters = Map(
+            "functionName" -> "`bucket`",
+            "parameter" -> "`numBuckets`",
+            "invalidValue" -> invalidValue),
+          context = ExpectedContext(
+            fragment = "bucket", callSitePattern = getCurrentClassCallSitePattern))
+    }
   }
 
   test("Create: cluster by") {
