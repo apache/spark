@@ -141,7 +141,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
    *    deduplications (`dropDuplicates`, `dropDuplicatesWithinWatermark`), joins and
    *    aggregations. An aggregate function that depends on the order of its input rows, such as
    *    a sum of doubles, `first` or `collect_list`, can give different values in two copies, as
-   *    in Spark 4.3;
+   *    in Spark 4.3. That did not reproduce in a probe: `first` and `collect_list` over a
+   *    repartition, with exchange reuse off, gave the same rows in both copies;
    *  - streaming sources, and static leaves: in-memory relations and tables, as Spark 4.3 reads
    *    them in each copy.
    * Every other operator fails the check, among them windows, and object and Python operators

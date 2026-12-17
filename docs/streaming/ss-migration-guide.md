@@ -115,8 +115,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     sample. The copies can keep different rows when a deduplication uses only some of the
     columns and several rows with a key differ in the other columns, when a limit or a sample
     keeps some of the rows, when an aggregate function depends on the order of its rows, such as
-    a sum of doubles, `first` or `collect_list`, when a table changes between the reads of two
-    joins, and when a source gives other rows on each scan. This is as in Spark 4.3. The current
+    a sum of doubles, `first` or `collect_list` (not reproduced in a probe), when a table changes
+    between the reads of two joins, and when a source gives other rows on each scan. This is as
+    in Spark 4.3. The current
     time and date, such as `current_timestamp()` and `current_date()`, count as deterministic,
     since every copy reads the timestamp of the micro-batch. A right input with a window, an
     operator that runs user code, such as a typed `map` or `mapInPandas`, or a non-deterministic
