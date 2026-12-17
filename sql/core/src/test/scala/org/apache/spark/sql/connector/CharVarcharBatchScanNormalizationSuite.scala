@@ -1365,6 +1365,13 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
         assert(offered.count(_.contains(CharVarcharFilterData.checkMarker)) == 1, offered)
         checkAnswer(df, Row(5))
       }
+      // A VARCHAR filter is never offered, but the ordinary filter beside it may now prune.
+      val varchar = query("v = 'ab' AND id < 3")
+      val varcharOffers = offeredFilters(varchar)
+      assert(varcharOffers.exists(_.contains("id")), varcharOffers)
+      assert(!varcharOffers.exists(o => o.contains(CharVarcharFilterData.checkMarker) ||
+        o.contains("v")), varcharOffers)
+      checkAnswer(varchar, Row(1))
       // An ANSI division may fail, so nothing that could hide its error is offered.
       val df = query("c = 'abc  ' AND id / (id - 9) < 100")
       val offered = offeredFilters(df)
