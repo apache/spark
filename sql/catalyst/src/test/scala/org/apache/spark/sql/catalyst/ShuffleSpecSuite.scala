@@ -1168,6 +1168,48 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-61812: an identity reduce over a key of the column's type resolves no call again") {
+    // The reduce asks the transform rebuilt over the identity column, which is new on each check.
+    // Over a key of the column's type, apart from nullability and field names, it resolves its
+    // call as the reported transform does, which keeps its answer, so a check after the first
+    // resolves the connector's function no more, which `inputTypes()` is asked at.
+    val resolutions = new java.util.concurrent.atomic.AtomicInteger()
+    val function = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = {
+        resolutions.incrementAndGet()
+        Array(IntegerType, new StructType().add("d", IntegerType))
+      }
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "test.bucket"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(expression), Seq(InternalRow(1))),
+      ClusteredDistribution(expression.references.toSeq))
+    val bucket = spec(TransformExpression(function,
+      Seq(AttributeReference("b", new StructType().add("d", IntegerType))()), Some(4)))
+    Seq(
+      new StructType().add("d", IntegerType),
+      new StructType().add("d", IntegerType, nullable = false),
+      new StructType().add("e", IntegerType)
+    ).foreach { identityType =>
+      val identity = spec(AttributeReference("a", identityType)())
+      withSQLConf(
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+        assert(identity.areKeysCompatible(bucket, allowReduce = true), identityType)
+        val before = resolutions.get()
+        (1 to 10).foreach { _ =>
+          assert(identity.areKeysCompatible(bucket, allowReduce = true), identityType)
+          assert(bucket.areKeysCompatible(identity, allowReduce = true), identityType)
+        }
+        assert(resolutions.get() == before, s"$identityType: ${resolutions.get() - before}")
+      }
+    }
+  }
+
   test("SPARK-60522: createPartitioning refuses a layout Spark cannot evaluate") {
     // `canCreatePartitioning` answers for a layout read as it stands, which evaluates nothing, so
     // a caller that shuffles a child onto the layout has to ask `canEvaluatePartitioning` too.

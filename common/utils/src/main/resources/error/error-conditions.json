@@ -8973,7 +8973,7 @@
   },
   "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH" : {
     "message" : [
-      "The key <key> of type <keyType> of a co-partitioned child does not match the column of type <columnType> of another child's storage partitioning, partitioned by the transform <transform>, which declares the input types <inputTypes>, so their groups would not pair however the children are shuffled.",
+      "The key <key> of type <keyType> of a co-partitioned child does not match the column of type <columnType> of another child's storage partitioning, partitioned by the transform <transform>, which declares the input types <inputTypes>, so their groups can pair wrongly however the children are shuffled.",
       "Cast the keys on both sides to one type."
     ],
     "sqlState" : "42K09"

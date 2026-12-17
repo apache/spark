@@ -1976,7 +1976,8 @@ sealed trait ShuffleSpec {
    * A [[ShuffleSpecCollection]] can when any of its members can. Building the partitioning is
    * [[LeafShuffleSpec.createPartitioning]], and that is always one member's job, so the planner
    * builds it from a member that can. Shuffling a child onto the layout also needs Spark to
-   * evaluate the partitioning, which is [[LeafShuffleSpec.canEvaluatePartitioning]], not this.
+   * evaluate the partitioning built over that child's keys, which is
+   * [[LeafShuffleSpec.canEvaluatePartitioningOver]], not this.
    */
   def canCreatePartitioning: Boolean
 
@@ -2011,8 +2012,10 @@ trait LeafShuffleSpec extends ShuffleSpec {
    * that pairs with this layout as it stands evaluates nothing. A caller that shuffles a child onto
    * this layout has to ask it too. Only a [[KeyedShuffleSpec]] can answer false, and its
    * [[createPartitioning]] asserts it, so a caller that does not ask fails while planning. A
-   * cogroup child's key the layout cannot place fails while planning too, see
-   * [[createPartitioning]].
+   * cogroup child's key that `KeyedShuffleSpec.requireKeysStoredAlike` refuses fails while
+   * planning too. One that the layout's function cannot take leaves the layout unpicked, see
+   * [[canEvaluatePartitioningOver]], and fails in [[createPartitioning]] only for a caller that
+   * does not ask that.
    */
   def canEvaluatePartitioning: Boolean = true
 
@@ -2741,10 +2744,13 @@ case class KeyedShuffleSpec(
             // The reduce evaluates the transform rebuilt over the identity side's column, see
             // `reducersBothWays`, on that side's partition keys. This asks it at the column's
             // type, which can be another stored type than the transform's own, e.g. two instances
-            // of one user-defined type over other decimals. The partition keys can be another
-            // attribute's, of another type, after a broadcast join re-labels them
-            // (`BroadcastHashJoinExec.outputPartitioning`); a partition whose key the column
-            // cannot hold then holds no joined row, so the bucket the reduce gives it places none.
+            // of one user-defined type over other decimals. The partition keys can hold values
+            // that type does not, e.g. another attribute's after a broadcast join re-labels them
+            // (`BroadcastHashJoinExec.outputPartitioning`), or a union child's, of that class over
+            // a wider decimal. The function gets such a key as it is, as before SPARK-61812, so
+            // one that checks its declared precision fails on it. A row with such a key pairs only
+            // with a row whose column holds it, and lands with it only if that side's connector
+            // placed such rows by their raw digits, see `atDeclaredType`.
             case (a: AttributeReference, t: TransformExpression) =>
               argumentsAreColumns(t) && canEvaluateRebuilt(t, rebuiltOver(t, a))
             case (t: TransformExpression, a: AttributeReference) =>
@@ -2798,17 +2804,17 @@ case class KeyedShuffleSpec(
    * Whether Spark can evaluate `transform`, see `TransformExpression.evaluableFunction`. An
    * identity reduce evaluates it on the identity side's partition keys, and a one-side shuffle on
    * each row of the side it shuffles, both after rebuilding it over the other side's key, which
-   * this asks at that key's type: the partition keys an identity reduce gets can be another
-   * attribute's after a broadcast join re-labels them, see `isTransformExpressionCompatible`. An
-   * equi-join pairs two keys only when their types are equal apart from nullability and field names
-   * (`BinaryComparison.sameType`), which `evaluableFunction` does not tell apart either. So for a
-   * join, asking this of the reported transform answers it for the rebuilt one, and the reported
-   * one keeps the answer, apart from two instances of one user-defined type over other types, or a
-   * template rebuilt over such a key already: `createPartitioning` marks the transform it rebuilds
-   * over such a key, see `TransformExpression.storedKey`, and the identity reduce asks this of the
-   * rebuilt one. The keys of a cogroup that does not coerce them, e.g. a Pandas or Arrow cogroup,
-   * need not share a type, see `requireKeysStoredAlike`. True for anything that is not a transform,
-   * which needs no call.
+   * this asks at that key's type: the partition keys an identity reduce gets can hold values that
+   * type does not, e.g. after a broadcast join re-labels them, see
+   * `isTransformExpressionCompatible`. An equi-join pairs two keys only when their types are equal
+   * apart from nullability and field names (`BinaryComparison.sameType`), which `evaluableFunction`
+   * does not tell apart either. So for a join, asking this of the reported transform answers it for
+   * the rebuilt one, and the reported one keeps the answer, apart from two instances of one
+   * user-defined type over other types, or a template rebuilt over such a key already:
+   * `createPartitioning` marks the transform it rebuilds over such a key, see
+   * `TransformExpression.storedKey`, and the identity reduce asks this of the rebuilt one. The keys
+   * of a cogroup that does not coerce them, e.g. a Pandas or Arrow cogroup, need not share a type,
+   * see `requireKeysStoredAlike`. True for anything that is not a transform, which needs no call.
    *
    * A Scala class or object that extends `ScalarFunction` directly gets a mixin forwarder to the
    * default `produceResult`, which the lookup finds, so this is true even when the connector
@@ -2823,9 +2829,10 @@ case class KeyedShuffleSpec(
   /**
    * Whether Spark can evaluate `rebuilt`, which is `template` rebuilt over another key
    * (`rebuiltOver`), marked by `createPartitioning` or not. Where each argument has the type of the
-   * column it replaces, user-defined types by their `sqlType`s too (`storedType`), and the mark is
-   * unchanged, `rebuilt` resolves its call as `template` does, since that reads only the
-   * arguments' types and the mark (`TransformExpression.evaluableFunction`). So `template` is
+   * column it replaces, apart from nullability and field names, which `evaluableFunction` does not
+   * tell apart (see `canEvaluate`), user-defined types by their `sqlType`s too (`storedType`), and
+   * the mark is unchanged, `rebuilt` resolves its call as `template` does, since that reads only
+   * the arguments' types and the mark (`TransformExpression.evaluableFunction`). So `template` is
    * asked, which keeps its answer across planning passes, where `rebuilt` is new on each call and
    * would resolve the connector's function again. Otherwise `rebuilt` is asked, and with `quiet`
    * without logging why not, see `TransformExpression.isEvaluableQuietly`.
@@ -2836,8 +2843,11 @@ case class KeyedShuffleSpec(
       quiet: Boolean = false): Boolean = {
     val sameTypes = rebuilt.storedKey == template.storedKey &&
       template.children.lazyZip(rebuilt.children).forall { (column, key) =>
-        column.dataType == key.dataType && TransformExpression.storedType(column.dataType) ==
-          TransformExpression.storedType(key.dataType)
+        // A user-defined type equals another instance of its class whatever its `sqlType`, and
+        // its `storedType` equals its `sqlType`'s, so both are compared.
+        DataType.equalsStructurally(column.dataType, key.dataType, ignoreNullability = true) &&
+          DataType.equalsStructurally(TransformExpression.storedType(column.dataType),
+            TransformExpression.storedType(key.dataType), ignoreNullability = true)
       }
     if (sameTypes) canEvaluate(template)
     else if (quiet) rebuilt.isEvaluableQuietly.getOrElse(false)
@@ -3025,34 +3035,45 @@ case class KeyedShuffleSpec(
    * another type than its column, a cogroup's or a join's of one user-defined type class, is asked
    * without logging, as `createPartitioning` asks it: it is no layout a source reported, and a key
    * `requireKeysStoredAlike` refuses fails while planning whichever layout is picked, with an error
-   * that names it.
+   * that names it. What resolving such a call throws, e.g. connector code that fails, is dropped
+   * with it: the layout is not picked, and the children take another layout, e.g. the hash
+   * shuffle, which evaluates no connector code. At an identity position, a shuffled child is placed
+   * by looking its key up among this layout's partition keys, read at the key's type, so a key
+   * stored as the column is only by its bytes is not placed there
+   * (`TransformExpression.keysReadAlike`): a `BINARY` against a string is read as another Java
+   * class, which fails a task, and a `VOID`, which the lookup would place by its null bit, is
+   * refused too, as at a transform position, so that every such key takes the hash shuffle.
    */
   override def canEvaluatePartitioningOver(clustering: Seq[Expression]): Boolean =
     canEvaluatePartitioning &&
       partitioning.expressions.lazyZip(rebuiltExpressions(clustering)).forall {
         case (te: TransformExpression, t: TransformExpression) =>
           canEvaluateRebuilt(te, t, quiet = true)
+        case (column: Attribute, key) =>
+          TransformExpression.keysReadAlike(key.dataType, column.dataType)
         case _ => true
       }
 
   /**
    * Fails, while planning, where a key of `clustering`, of a child co-partitioned with this
-   * layout's, is not stored as this layout's column is at a transform position
-   * (`TransformExpression.keysStoredAlike`). A join's keys share their types, apart from
+   * layout's, is not stored as this layout's column is (`TransformExpression.keysStoredAlike`), at
+   * a transform position or an identity one. A join's keys share their types, apart from
    * nullability and field names, or are two instances of one user-defined type, which are equal
    * whatever their `sqlType`. A cogroup that does not coerce its keys, e.g. a Pandas or Arrow
    * cogroup, need not have them (SPARK-60782): its other key can be, e.g., an `INT` against a
    * `BIGINT` column, or a string of another collation. The cogroup pairs its groups by comparing
-   * the two sides' key rows, so such a key does not pair them, or fails them, whichever way its
+   * the two sides' key rows, so such a key can pair them wrongly, or fail them, whichever way its
    * children are shuffled: its own onto this layout, where its rows are placed with the keyed
    * side's rows of their value, or either by a hash shuffle where this layout is not picked, e.g.
    * because Spark cannot evaluate it, as for any operator that pairs its children by key rows, e.g.
    * a streaming `flatMapGroupsWithState` with an initial state under the legacy
    * `spark.sql.streaming.statefulOperator.useStrictDistribution=false`. So `createPartitioning`
    * asks this of the layout it builds, and `EnsureRequirements`, where it shuffles co-partitioned
-   * children, of every sibling layout that can create a partitioning, picked or not. This covers
-   * transform positions only. An identity position is rebuilt over the other key whatever its type,
-   * as before this check, and is left to SPARK-60782.
+   * children, of every sibling layout that can create a partitioning, picked or not. At an
+   * identity position, a child shuffled onto this layout is placed by looking its key up among this
+   * layout's partition keys, compared at the key's own type, so a key stored otherwise there can
+   * pair wrongly or fail a task too, e.g. a `BIGINT` key read against `DECIMAL` partition keys. The
+   * error names the transform `identity`, declaring the column's type.
    */
   private[sql] def requireKeysStoredAlike(clustering: Seq[Expression]): Unit = {
     assert(clustering.size == distribution.clustering.size,
@@ -3063,6 +3084,11 @@ case class KeyedShuffleSpec(
         positionSet.iterator.map(clustering)
           .find(key => !TransformExpression.keysStoredAlike(key.dataType, columnType))
           .foreach(key => throw keyTypeMismatchError(te, columnType, key, null))
+      case (column: Attribute, positionSet) =>
+        positionSet.iterator.map(clustering)
+          .find(key => !TransformExpression.keysStoredAlike(key.dataType, column.dataType))
+          .foreach(key => throw QueryExecutionErrors.storagePartitionJoinKeyTypeMismatchError(
+            "identity", column.dataType, Seq(column.dataType), key, null))
       case _ =>
     }
   }
@@ -3119,11 +3145,15 @@ case class KeyedShuffleSpec(
       s"Cannot shuffle a child onto a layout Spark cannot evaluate: ${partitioning.expressions}")
     // See `requireKeysStoredAlike`, which `EnsureRequirements` has asked of this layout already,
     // and which is asked again for any other caller. It needs no call, so a key it refuses is named
-    // first. A key it takes goes by storage and is placed by the keyed side's bytes, see
-    // `storedKey`, unless the function cannot take it even so, e.g. a nested decimal of more
-    // precision than declared, which fails here too, for a caller that did not ask
+    // first. At a transform position, a key it takes goes by storage and is placed by the keyed
+    // side's bytes, see `storedKey`, unless the function cannot take it even so, e.g. a nested
+    // decimal of more precision than declared, which fails here too, for a caller that did not ask
     // `canEvaluatePartitioningOver`. That call is asked without logging, see `isEvaluableQuietly`,
-    // and what resolving it throws is the error's cause.
+    // and what resolving it throws is the error's cause. At an identity position, a key it takes is
+    // looked up among the partition keys at its own type, which `canEvaluatePartitioningOver`
+    // asks of it (`TransformExpression.keysReadAlike`); nothing here asks it, so a caller that does
+    // not ask that first can build a partitioning that fails a task, e.g. for a `BINARY` key
+    // against a string column.
     requireKeysStoredAlike(clustering)
     partitioning.expressions.zip(newExpressions).foreach {
       case (te: TransformExpression, t: TransformExpression) =>

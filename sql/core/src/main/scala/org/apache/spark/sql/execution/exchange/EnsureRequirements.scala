@@ -300,9 +300,11 @@ case class EnsureRequirements(
     // whichever child is shuffled and onto whatever layout, e.g. where a layout Spark cannot
     // evaluate (SPARK-61812) leaves the children to the hash shuffle. A join's keys always pass,
     // see `TransformExpression.keysStoredAlike`. Children that pair as they stand are shuffled
-    // nowhere, and their keys are left to SPARK-60782. No test pins that guard: a key pair the
-    // check refuses pairs its groups wrongly as it stands too, so such a test would pin a plan
-    // that pairs wrongly.
+    // nowhere, and their keys are left to SPARK-60782, as are those of children shuffled where
+    // no sibling layout can create a partitioning, e.g. with
+    // `spark.sql.sources.v2.bucketing.shuffle.enabled` off. No test pins either guard: a key
+    // pair the check refuses can pair its groups wrongly as it stands, or by the hash shuffle,
+    // too, so such a test would pin a plan that can pair wrongly.
     val shuffled = coPartitioned.zip(pairedMembers).exists {
       case (required, pairedMember) => required.isDefined && pairedMember.isEmpty
     }

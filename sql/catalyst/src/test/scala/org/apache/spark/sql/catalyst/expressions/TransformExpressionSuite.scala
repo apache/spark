@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, NullType, ShortType, StringType, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 
 class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -226,6 +226,12 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       override def deserialize(datum: Any): Decimal = datum.asInstanceOf[Decimal]
       override def userClass: Class[Decimal] = classOf[Decimal]
     }
+    class NumberUDT(underlying: DataType) extends UserDefinedType[Any] {
+      override def sqlType: DataType = underlying
+      override def serialize(obj: Any): Any = obj
+      override def deserialize(datum: Any): Any = datum
+      override def userClass: Class[Any] = classOf[Any]
+    }
     def function(declared: DataType)(read: InternalRow => Int): ScalarFunction[Int] =
       new ScalarFunction[Int] {
         override def inputTypes(): Array[DataType] = Array(IntegerType, declared)
@@ -279,6 +285,12 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
         struct("d", new DecimalUDT(DecimalType(12, 2))),
         struct("d", new DecimalUDT(DecimalType(10, 2))),
         InternalRow(Decimal(BigDecimal("0.05"), 12, 2)), structField, false),
+      // A narrower number is cast to the declared type, see `atDeclaredType`, but a user-defined
+      // type's value is not: one over an `INT` would be read as a `BIGINT` as it is.
+      ("a user-defined type over an INT against itself over a BIGINT",
+        new NumberUDT(IntegerType), new NumberUDT(LongType), 5, structField, false),
+      ("a user-defined type over an INT against a BIGINT",
+        new NumberUDT(IntegerType), LongType, 5, structField, false),
       ("a nested user-defined type over a decimal with less precision than it declares",
         struct("d", new DecimalUDT(DecimalType(10, 2))),
         struct("d", new DecimalUDT(DecimalType(12, 2))), InternalRow(fiveCents),
@@ -434,8 +446,10 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // A transform rebuilt over a key of another stored type than the layout's column
     // (`storedKey`) takes a decimal of the declared scale whatever its precision: the keyed side's
     // column holds no value of more digits than declared, so a key that has more pairs with
-    // nothing wherever it lands, or, for a marked template, was placed by its digits too, and one
-    // that fits is placed by the digits the keyed side's are.
+    // nothing wherever it lands, or, for a marked template, was placed by its digits too, which
+    // for a side reduced onto such a layout holds only if its connector placed such rows by their
+    // raw digits (see `atDeclaredType`), and one that fits is placed by the digits the keyed
+    // side's are.
     // A user-defined type goes by its `sqlType`. Not one of another scale, nor a nested one of more
     // precision.
     class DecimalUDT(underlying: DataType) extends UserDefinedType[Decimal] {
@@ -491,13 +505,18 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-61812: a cogroup's key stored as the column is by its bytes alone is not taken") {
-    // `keysStoredAlike` takes a `BINARY` key with a string column, and nanosecond timestamps with
-    // and without a time zone for each other, since a key row holds, hashes and orders them alike.
-    // A function reads its argument by its Java class, so a transform rebuilt over such a key is
-    // refused even marked (`storedKey`), and a layout over such a column is not picked for it.
+    // `keysStoredAlike` takes a `BINARY` key with a string column, nanosecond timestamps with and
+    // without a time zone for each other, and a `VOID` key with an `INT` column, since a key row
+    // holds, hashes and orders them alike. A function is handed no value whose physical type
+    // differs from the declared one's other than by a decimal's precision: a `BINARY` is read as
+    // another Java class than a string, and a nanosecond timestamp with a time zone, though read as
+    // the same `TimestampNanosVal`, has a physical type of its own. So a transform rebuilt over
+    // such a key is refused even marked (`storedKey`), and a layout over such a column is not
+    // picked for it.
     Seq[(DataType, DataType)](
       (BinaryType, StringType),
-      (TimestampLTZNanosType(9), TimestampNTZNanosType(9))
+      (TimestampLTZNanosType(9), TimestampNTZNanosType(9)),
+      (NullType, IntegerType)
     ).foreach { case (keyType, declared) =>
       assert(TransformExpression.keysStoredAlike(keyType, declared), s"$keyType and $declared")
       val marked = TransformExpression(new ScalarFunction[Int] {
@@ -633,6 +652,32 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       (StringType("UTF8_LCASE"), BinaryType, false),
       (StringType("UTF8_BINARY_RTRIM"), BinaryType, false),
       (TimestampLTZNanosType(9), TimestampType, false),
+      // A `VOID` holds only nulls, which a type whose null is its null bit alone holds alike. Not
+      // one whose null keeps a payload. An array keeps no payload for a null element, so a `VOID`
+      // element, in an 8-byte slot, is stored as any other of no narrower slot.
+      (NullType, IntegerType, true),
+      (NullType, StringType, true),
+      (NullType, DecimalType(12, 2), true),
+      (NullType, new StructType().add("x", IntegerType), true),
+      (new StructType().add("x", NullType), new StructType().add("x", IntegerType), true),
+      (NullType, DecimalType(20, 2), false),
+      (NullType, TimestampNTZNanosType(9), false),
+      (NullType, TimestampLTZNanosType(9), false),
+      (new StructType().add("x", NullType), new StructType().add("x", DecimalType(20, 2)), false),
+      (ArrayType(NullType), ArrayType(IntegerType), false),
+      (ArrayType(NullType), ArrayType(FloatType), false),
+      (ArrayType(NullType), ArrayType(BooleanType), false),
+      (ArrayType(NullType), ArrayType(ByteType), false),
+      (ArrayType(NullType), ArrayType(ShortType), false),
+      (ArrayType(NullType), ArrayType(DateType), false),
+      (ArrayType(NullType), ArrayType(LongType), true),
+      (ArrayType(NullType), ArrayType(StringType), true),
+      (ArrayType(NullType), ArrayType(DecimalType(20, 2)), true),
+      (ArrayType(NullType), ArrayType(TimestampNTZNanosType(9)), true),
+      (new StructType().add("a", ArrayType(NullType)),
+        new StructType().add("a", ArrayType(LongType)), true),
+      (MapType(IntegerType, NullType), MapType(IntegerType, IntegerType), false),
+      (MapType(IntegerType, NullType), MapType(IntegerType, LongType), true),
       (new StructType().add("x", IntegerType), new StructType().add("x", LongType), false),
       (ArrayType(IntegerType), ArrayType(LongType), false),
       (new StructType().add("x", IntegerType),
