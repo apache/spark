@@ -23,11 +23,19 @@ import java.util.Locale
 import scala.collection.JavaConverters._
 
 import org.apache.kafka.clients.consumer._
-import org.apache.kafka.clients.consumer.internals.NoOpConsumerRebalanceListener
 import org.apache.kafka.common.TopicPartition
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.kafka010.KafkaConfigUpdater
+
+/**
+ * A rebalance listener that does nothing. Kafka's internal `NoOpConsumerRebalanceListener`
+ * is not available in recent Kafka clients, so we keep our own.
+ */
+private class NoOpConsumerRebalanceListener extends ConsumerRebalanceListener {
+  override def onPartitionsRevoked(partitions: ju.Collection[TopicPartition]): Unit = {}
+  override def onPartitionsAssigned(partitions: ju.Collection[TopicPartition]): Unit = {}
+}
 
 /**
  * Choice of how to create and configure underlying Kafka Consumers on driver and executors.
