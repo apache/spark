@@ -290,8 +290,7 @@ class VariantInRelation {
   private def isPushableTarget(dataType: DataType): Boolean =
     !dataType.existsRecursively(_.isInstanceOf[FileType])
 
-  // The Parquet variant readers cannot evaluate a path with `[*]` either, so that extraction also
-  // reads the whole variant and is evaluated above the scan.
+  // The Parquet variant readers cannot evaluate a path with `[*]` either.
   private def isPushable(v: VariantGet): Boolean =
     v.path.foldable && !v.hasWildcardPath && isPushableTarget(v.dataType)
 

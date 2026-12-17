@@ -358,8 +358,6 @@ case class ObjectExtraction(key: String) extends VariantPathSegment
 
 case class ArrayExtraction(index: Int) extends VariantPathSegment
 
-// The `[*]` segment. A path that contains it matches any number of values, see
-// `VariantGet.variantGet`.
 case object ArrayWildcardExtraction extends VariantPathSegment
 
 object VariantPathParser extends RegexParsers {
@@ -373,7 +371,7 @@ object VariantPathParser extends RegexParsers {
       ArrayExtraction(index.toInt)
     }
 
-  // Parse the wildcard segment `[*]`.
+  // Parse wildcard segment `[*]`.
   private def wildcard: Parser[VariantPathSegment] = "[*]" ^^^ ArrayWildcardExtraction
 
   override def skipWhitespace: Boolean = false
@@ -608,11 +606,7 @@ case class VariantGet(
     }
   }
 
-  /**
-   * Whether `path` is a constant that contains `[*]`. Such an extraction is evaluated only by this
-   * expression: it is not pushed into a scan or to a data source. An invalid path is not reported
-   * here, it fails when the expression is evaluated.
-   */
+  // Whether `path` is a constant that contains `[*]`.
   @transient lazy val hasWildcardPath: Boolean = path.foldable && (path.eval() match {
     case null => false
     case p => VariantPathParser.parse(p.toString, legacyPathBackslashAsLiteral)
@@ -776,10 +770,8 @@ case object VariantGet {
   }
 
   /**
-   * Returns a variant array of every value that `parsedPath` matches from its segment `start` on,
-   * in order. `start` is the first `[*]` of the path and `v` is the array it applies to. A value
-   * with no match for the rest of the path adds nothing, so the result can be empty, and the
-   * matches of several `[*]` are flattened into one array. A variant null is a match.
+   * Returns a variant array of every value in `v` that `parsedPath` matches from `start`, the
+   * index of its first `[*]`. Values with no match are skipped.
    */
   private def wildcardMatches(
       v: Variant,

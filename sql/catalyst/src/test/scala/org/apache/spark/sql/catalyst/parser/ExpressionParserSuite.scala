@@ -680,7 +680,6 @@ class ExpressionParserSuite extends AnalysisTest {
         } else {
           assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
         }
-        // `[*]` selects every element of an array and does not name the column.
         assertEqual("c:a[*]", Alias(SemiStructuredExtract($"c", "$.a[*]", legacy), "a")())
         assertEqual("c:a[*].b[0]",
           Alias(SemiStructuredExtract($"c", "$.a[*].b[0]", legacy), "b")())

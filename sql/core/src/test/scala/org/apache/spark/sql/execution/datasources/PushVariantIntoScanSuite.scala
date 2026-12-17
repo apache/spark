@@ -938,9 +938,6 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
   }
 
   test("variant_get with a [*] path is evaluated above the scan") {
-    // The Parquet variant readers cannot evaluate a path with `[*]`, so such an extraction reads
-    // the whole variant and is evaluated above the scan, while the other extractions of the same
-    // column are still pushed into the scan.
     val shreddingConfs = Seq(
       Nil,
       Seq(
@@ -976,12 +973,11 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
             assert(scanned.fields.exists(_.dataType == IntegerType), scanned)
             assert(!scanned.existsRecursively(_.isInstanceOf[ArrayType]), scanned)
 
-            // It is not hoisted out of an aggregate function either.
+            // Not hoisted out of an aggregate function either.
             val aggregate = sql(
               "select count(variant_get(v, '$.a[*].b', 'array<int>')) from T")
             assert(aggregate.collect().toSeq.map(_.toSeq) == Seq(Seq(1L)))
             val plan = aggregate.queryExecution.optimizedPlan
-            // The scan reads the whole variant, as a variant or as a lone full-variant slot.
             scanColumnType(plan, "v") match {
               case VariantType =>
               case other =>

@@ -901,16 +901,15 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
 
     val json = """{"a":[{"b":1},{"c":2},5,{"b":null},{"b":[3,4]}],"s":5,"e":[]}"""
-    // The result has every match in order. A value with no match adds nothing, and a variant null
-    // is a match.
+    // A value with no match is skipped, and a variant null is a match.
     testVariantGet(json, "$.a[*]", StringType, """[{"b":1},{"c":2},5,{"b":null},{"b":[3,4]}]""")
     testVariantGet(json, "$.a[*].b", StringType, "[1,null,[3,4]]")
-    // The result is an array also for one match or none.
+    // One match or none.
     testVariantGet(json, "$.a[*].c", StringType, "[2]")
     testVariantGet(json, "$.a[*].x", StringType, "[]")
     testVariantGet(json, "$.e[*]", StringType, "[]")
     testVariantGet(json, "$.e[*].b", StringType, "[]")
-    // The result is NULL if there is no array at the first `[*]`.
+    // No array at the first `[*]`.
     testVariantGet(json, "$[*]", StringType, null)
     testVariantGet(json, "$.s[*]", StringType, null)
     testVariantGet(json, "$.x[*]", StringType, null)
@@ -918,25 +917,22 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     testVariantGet(json, "$.a[9][*]", StringType, null)
     testVariantGet(json, "$.a[0][*]", StringType, null)
     testVariantGet("null", "$[*]", StringType, null)
-    // A later `[*]` has no match in a value that is not an array, and the matches of several
-    // `[*]` are flattened into one array.
+    // Several `[*]`.
     testVariantGet(json, "$.a[*].b[*]", StringType, "[3,4]")
     testVariantGet("""{"a":[{"b":[1,2]},{"b":[3]},{"c":4},{"b":[]}]}""", "$.a[*].b[*]", StringType,
       "[1,2,3]")
     testVariantGet("[[1,2],[3],4,[[5]]]", "$[*][*]", StringType, "[1,2,3,[5]]")
     testVariantGet("[[1,2],[3],4,[[5]]]", "$[*][*][*]", StringType, "[5]")
-    // Keys and indexes on both sides of `[*]`.
     testVariantGet("[[1,2],[3],4,[]]", "$[*][0]", StringType, "[1,3]")
     testVariantGet("[[1,2],[3],4,[]]", "$[*][1]", StringType, "[2]")
     testVariantGet("""[{"a":[1,2]},{"a":[3]}]""", "$[1].a[*]", StringType, "[3]")
     testVariantGet("""[{"a.b":1},{"*":2}]""", "$[*]['a.b']", StringType, "[1]")
     testVariantGet("""[{"a.b":1},{"*":2}]""", """$[*]["*"]""", StringType, "[2]")
     testVariantGet("""{"*":[1,2]}""", "$.*[*]", StringType, "[1,2]")
-    // Keys of the matches that are not in the result do not matter.
     testVariantGet("""[{"a":{"x":1,"y":2}},{"b":{"z":3}},{"a":{"y":4}}]""", "$[*].a", StringType,
       """[{"x":1,"y":2},{"y":4}]""")
 
-    // The cast applies to the array of all matches.
+    // Casts.
     testVariantGet("[1,2,null]", "$[*]", ArrayType(IntegerType), Array(1, 2, null))
     testVariantGet(json, "$.a[*].c", ArrayType(StringType), Array("2"))
     testVariantGet(json, "$.e[*]", ArrayType(IntegerType), Array())
@@ -948,7 +944,7 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     testInvalidVariantGet("""[1,"bad",null]""", "$[*]", IntegerType)
     testInvalidVariantGet("[1]", "$[*]", IntegerType)
 
-    // A path that is not a constant.
+    // Non-literal path.
     val path = BoundReference(0, StringType, nullable = true)
     for (failOnError <- Seq(true, false)) {
       checkEvaluation(

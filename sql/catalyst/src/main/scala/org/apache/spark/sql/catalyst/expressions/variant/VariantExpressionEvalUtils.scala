@@ -93,9 +93,8 @@ object VariantExpressionEvalUtils {
 
   /**
    * Parse a JSONPath for a variant manipulation function. Throws `INVALID_VARIANT_PATH` on a
-   * malformed path, on a path with `[*]`, which these functions do not support, or on the empty
-   * (root `$`) path unless `allowRoot` is set (as `variant_array_append` does, since `$` refers to
-   * the root array there).
+   * malformed path, on a path with `[*]`, or on the empty (root `$`) path unless `allowRoot` is
+   * set (as `variant_array_append` does, since `$` refers to the root array there).
    */
   def parseVariantPath(
       pathValue: String,
@@ -142,7 +141,6 @@ object VariantExpressionEvalUtils {
       case ObjectExtraction(key) => new VariantBuilder.ObjectKeySegment(key)
       case ArrayExtraction(index) => new VariantBuilder.ArrayIndexSegment(index)
       case ArrayWildcardExtraction =>
-        // `parseVariantPath` rejects `[*]`.
         throw SparkException.internalError("Unexpected `[*]` in a variant manipulation path.")
     }
   }
