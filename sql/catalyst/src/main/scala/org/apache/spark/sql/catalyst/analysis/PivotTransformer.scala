@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   If,
   Literal,
   NamedExpression,
+  RuntimeReplaceableAggregate,
   SortOrder,
   UserDefinedExpression
 }
@@ -175,8 +176,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
                   if isRestrictedByFilter(aggregateExpression.aggregateFunction) =>
                 val condition = pivotValueCondition(pivotColumn, value)
                 aggregateExpression.copy(
-                  // One copy per pivot value: a declarative aggregate's buffer is tied to its
-                  // instance.
+                  // One copy per pivot value: a runtime-replaceable aggregate such as any_value
+                  // becomes a declarative one such as First, whose buffer is tied to its instance.
                   aggregateFunction = guardArguments(
                     aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
                     condition),
@@ -245,8 +246,9 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
    * listagg, an ordered collect_list or histogram_numeric(v, 2). It also passes a NULL for each
    * row of another pivot value to aggregates that keep NULLs, such as collect_list with RESPECT
    * NULLS, any_value, and user-defined and V2 aggregates; the legacy setting keeps the If for
-   * those. Declarative aggregates keep the If: none needs a constant to stay foldable, and a
-   * FILTER would make a DISTINCT one with a single pivot value plan an Expand.
+   * those. Declarative aggregates, and those replaced by one such as regr_count, keep the If:
+   * none needs a constant to stay foldable, and a FILTER would make a DISTINCT one with a single
+   * pivot value plan an Expand.
    */
   private def isRestrictedByFilter(aggregateFunction: AggregateFunction): Boolean = {
     def restrictsNulls: Boolean =
@@ -264,6 +266,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       // The legacy setting restores the If for these, whatever their arguments.
       case _: UserDefinedExpression | _: V2Aggregator[_, _] => restrictsNulls
       case _: DeclarativeAggregate => false
+      case replaceable: RuntimeReplaceableAggregate
+          if replaceable.replacement.isInstanceOf[DeclarativeAggregate] => false
       case _ => hasConstantBesideInput
     }
   }

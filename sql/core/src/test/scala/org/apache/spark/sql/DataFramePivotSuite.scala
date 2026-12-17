@@ -331,7 +331,8 @@ class DataFramePivotSuite extends SharedSparkSession {
     withSQLConf(
         SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
-        SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false") {
+        SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false",
+        SQLConf.LISTAGG_ALLOW_DISTINCT_CAST_WITH_ORDER.key -> "true") {
       // The row of k = 3, which is not a pivot value, divides by zero.
       val df = Seq((1, 4, 2, "x"), (2, 9, 3, "y"), (3, 1, 0, "z")).toDF("k", "a", "b", "s")
       def pivoted(aggregates: String*): DataFrame =
@@ -353,12 +354,17 @@ class DataFramePivotSuite extends SharedSparkSession {
 
   test("SPARK-62803: a declarative aggregate with a constant argument keeps the IF") {
     // A FILTER would make the DISTINCT aggregate of a single pivot value plan an Expand.
-    val pivoted = Seq((1, 10, "x"), (1, 10, "y"), (1, 20, "z")).toDF("k", "a", "b").groupBy()
-      .pivot("k", Seq(1)).agg(expr("count(DISTINCT a, 1)"), expr("sort_array(collect_list(b))"))
-    assert(!usesPivotFirst(pivoted))
-    assert(pivotAggregates(pivoted).map(_.filter.isDefined) == Seq(false, false))
-    assert(pivoted.queryExecution.optimizedPlan.collectFirst { case e: Expand => e }.isEmpty)
-    checkAnswer(pivoted, Row(2L, Seq("x", "y", "z")))
+    val df = Seq((1, 10, "x"), (1, 10, "y"), (1, 20, "z")).toDF("k", "a", "b")
+    // regr_count becomes count only in the optimizer.
+    Seq("count(DISTINCT a, 1)", "regr_count(DISTINCT a, 1)").foreach { aggregate =>
+      val pivoted = df.groupBy().pivot("k", Seq(1))
+        .agg(expr(aggregate), expr("sort_array(collect_list(b))"))
+      assert(!usesPivotFirst(pivoted))
+      assert(pivotAggregates(pivoted).map(_.filter.isDefined) == Seq(false, false), aggregate)
+      assert(pivoted.queryExecution.optimizedPlan.collectFirst { case e: Expand => e }.isEmpty,
+        aggregate)
+      checkAnswer(pivoted, Row(2L, Seq("x", "y", "z")))
+    }
   }
 
   test("pivot with timestamp and count should not print internal representation") {
