@@ -250,12 +250,6 @@ class StreamingShuffleReader[K, C](
       System.currentTimeMillis() - cleanupStartTime)} ms")
   }
 
-  // Register a task completion listener to make sure we clean up resources
-  // when the task is completed.  Without this, threads, client connections/factories,
-  // message buffers, and memory allocations could be leaked.
-  context.addTaskCompletionListener[Unit] { _ =>
-    cleanupResources()
-  }
   errorNotifier.addListener(() => allTermAcksSentNotice.release())
   context.addTaskFailureListener((_, _) => allTermAcksSentNotice.release())
 
@@ -274,6 +268,12 @@ class StreamingShuffleReader[K, C](
     case th: Throwable =>
       cleanupResources()
       throw th
+  }
+
+  // Register only after all resources are initialized: if the task has already completed,
+  // addTaskCompletionListener can run cleanupResources synchronously.
+  context.addTaskCompletionListener[Unit] { _ =>
+    cleanupResources()
   }
 
   private def startTaskDiscovery(): Unit = taskDiscoveryExecutor.execute(() => {

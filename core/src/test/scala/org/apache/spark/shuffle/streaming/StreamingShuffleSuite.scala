@@ -28,6 +28,7 @@ import scala.language.reflectiveCalls
 import scala.reflect.ClassTag
 
 import io.netty.buffer.{ByteBuf, ByteBufOutputStream, PooledByteBufAllocator, Unpooled}
+import io.netty.channel.EventLoopGroup
 import io.netty.channel.embedded.EmbeddedChannel
 import io.netty.util.ResourceLeakDetector
 import io.netty.util.concurrent.{Future => NettyFuture}
@@ -1770,6 +1771,36 @@ class StreamingShuffleSuite
     }
   }
 
+  private def clientWorkerGroup(factory: TransportClientFactory): EventLoopGroup = {
+    val field = classOf[TransportClientFactory].getDeclaredField("workerGroup")
+    field.setAccessible(true)
+    field.get(factory).asInstanceOf[EventLoopGroup]
+  }
+
+  test("SPARK-62807: reader constructed after task completion leaves no threads running") {
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", sparkConf)) { sc =>
+      val rdd = new MockRDD[Int, Int](sc, 1, Nil)
+      val dep = new ShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+      val handle = new StreamingShuffleHandle(shuffleId, dep)
+      val context = createTaskContext(sc.conf, 0)
+      context.markTaskCompleted(None)
+
+      val reader = new StreamingShuffleReader[Int, Int](handle, context, reducePartitionId = 0)
+      try {
+        reader.taskDiscoveryExecutor.getPoolSize should be(0)
+        reader.taskDiscoveryExecutor.isTerminated should be(true)
+        reader.clientCreationExecutor.isTerminated should be(true)
+        val workerGroup = clientWorkerGroup(reader.clientFactory)
+        workerGroup.isShuttingDown should be(true)
+        eventually(Timeout(10.seconds)) {
+          workerGroup.isTerminated should be(true)
+        }
+      } finally {
+        reader.cleanupResources()
+      }
+    }
+  }
+
   test("client factories are closed and EventLoopGroup threads are cleaned up after read") {
     withSpark(new SparkContext("local", "StreamingShuffleSuite", sparkConf)) { sc =>
       val g = new ShuffleGroup[Int](sc, 2, 1)
@@ -1784,10 +1815,7 @@ class StreamingShuffleSuite
       val channels = Seq(0L, 1L).map(id => reader.clientMap.get(id).getChannel)
       assert(channels.head.eventLoop() eq channels.last.eventLoop())
 
-      val workerGroupField = classOf[TransportClientFactory].getDeclaredField("workerGroup")
-      workerGroupField.setAccessible(true)
-      val workerGroup = workerGroupField.get(reader.clientFactory)
-        .asInstanceOf[_root_.io.netty.channel.EventLoopGroup]
+      val workerGroup = clientWorkerGroup(reader.clientFactory)
 
       eventually(Timeout(10.seconds)) {
         assert(channels.forall(channel => !channel.isOpen))
