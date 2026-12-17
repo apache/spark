@@ -234,6 +234,126 @@ public final class Variant {
     });
   }
 
+  // Compare variants by type, then by value. All numeric types share a rank so we can compare
+  // them by the numbers they represent.
+  public static int compare(Variant left, Variant right) {
+    Type leftType = left.getType();
+    Type rightType = right.getType();
+    int rankComparison = Integer.compare(typeRank(leftType), typeRank(rightType));
+    if (rankComparison != 0) return rankComparison;
+    return switch (leftType) {
+      case NULL -> 0;
+      case BOOLEAN -> Boolean.compare(left.getBoolean(), right.getBoolean());
+      case LONG, DECIMAL, FLOAT, DOUBLE -> compareNumbers(left, leftType, right, rightType);
+      case DATE, TIMESTAMP_NTZ, TIMESTAMP -> Long.compare(left.getLong(), right.getLong());
+      case UUID, BINARY, STRING -> Arrays.compareUnsigned(
+          left.value, left.payloadStart(), left.payloadEnd(),
+          right.value, right.payloadStart(), right.payloadEnd());
+      case ARRAY -> compareArrays(left, right);
+      case OBJECT -> Arrays.compare(left.sortedFields(), right.sortedFields(),
+          Variant::compareFields);
+    };
+  }
+
+  private static int typeRank(Type type) {
+    return switch (type) {
+      case NULL -> 0;
+      case BOOLEAN -> 1;
+      case LONG, DECIMAL, FLOAT, DOUBLE -> 2;
+      case DATE -> 3;
+      case TIMESTAMP_NTZ -> 4;
+      case TIMESTAMP -> 5;
+      case UUID -> 6;
+      case BINARY -> 7;
+      case STRING -> 8;
+      case ARRAY -> 9;
+      case OBJECT -> 10;
+    };
+  }
+
+  // Compare the exact values, breaking ties by type (LONG = DECIMAL < FLOAT < DOUBLE).
+  private static int compareNumbers(Variant left, Type leftType, Variant right, Type rightType) {
+    if (leftType == Type.LONG && rightType == Type.LONG) {
+      return Long.compare(left.getLong(), right.getLong());
+    }
+
+    boolean leftFloating = isFloating(leftType);
+    boolean rightFloating = isFloating(rightType);
+    if (leftFloating && rightFloating) {
+      int cmp = compareDoubles(left.floatingNumber(leftType), right.floatingNumber(rightType));
+      return cmp != 0 ? cmp : Boolean.compare(leftType == Type.DOUBLE, rightType == Type.DOUBLE);
+    }
+    if (leftFloating) {
+      return compareMixed(left.floatingNumber(leftType), right.exactNumber(rightType));
+    }
+    if (rightFloating) {
+      return -compareMixed(right.floatingNumber(rightType), left.exactNumber(leftType));
+    }
+    return left.exactNumber(leftType).compareTo(right.exactNumber(rightType));
+  }
+
+  private static int compareMixed(double floating, BigDecimal exact) {
+    // Rounding to double preserves order. Only a tie needs the exact value of `floating`.
+    int cmp = compareDoubles(floating, exact.doubleValue());
+    if (cmp != 0) return cmp;
+    return new BigDecimal(floating).compareTo(exact) < 0 ? -1 : 1;
+  }
+
+  private static boolean isFloating(Type type) {
+    return type == Type.FLOAT || type == Type.DOUBLE;
+  }
+
+  private BigDecimal exactNumber(Type type) {
+    return type == Type.LONG ? BigDecimal.valueOf(getLong()) : getDecimalWithOriginalScale();
+  }
+
+  private double floatingNumber(Type type) {
+    return type == Type.FLOAT ? getFloat() : getDouble();
+  }
+
+  // Treat both zeros as equal and use Double.compare for NaN.
+  private static int compareDoubles(double left, double right) {
+    return left == right ? 0 : Double.compare(left, right);
+  }
+
+  // The payload of a UUID, BINARY or STRING variant is the last part of the variant value. It
+  // follows the header byte and, in a binary or a long string, the 4-byte payload size.
+  private int payloadStart() {
+    boolean hasSize = value[pos] == primitiveHeader(BINARY) ||
+        value[pos] == primitiveHeader(LONG_STR);
+    return pos + 1 + (hasSize ? U32_SIZE : 0);
+  }
+
+  private int payloadEnd() {
+    int end = pos + valueSize(value, pos);
+    checkIndex(end - 1, value.length);
+    return end;
+  }
+
+  private static int compareArrays(Variant left, Variant right) {
+    int leftSize = left.arraySize();
+    int rightSize = right.arraySize();
+    int commonSize = Math.min(leftSize, rightSize);
+    for (int i = 0; i < commonSize; ++i) {
+      int comparison = compare(left.getElementAtIndex(i), right.getElementAtIndex(i));
+      if (comparison != 0) return comparison;
+    }
+    return Integer.compare(leftSize, rightSize);
+  }
+
+  private static int compareFields(ObjectField left, ObjectField right) {
+    if (!left.key.equals(right.key)) return compareKeys(encodeKey(left.key), encodeKey(right.key));
+    return compare(left.value, right.value);
+  }
+
+  // Older Spark versions sorted keys by UTF-16 code units. The Variant spec uses UTF-8 bytes.
+  private ObjectField[] sortedFields() {
+    ObjectField[] fields = new ObjectField[objectSize()];
+    Arrays.setAll(fields, this::getFieldAtIndex);
+    Arrays.sort(fields, Variant::compareFields);
+    return fields;
+  }
+
   // Stringify the variant in JSON format.
   // Throw `MALFORMED_VARIANT` if the variant is malformed.
   public String toJson(ZoneId zoneId) {
