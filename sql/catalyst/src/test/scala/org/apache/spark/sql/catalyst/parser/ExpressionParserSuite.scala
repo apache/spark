@@ -623,6 +623,14 @@ class ExpressionParserSuite extends AnalysisTest {
         + CaseWhen(Seq(($"a" > $"b", $"c".expr)), $"d".expr), $"f".expr)), $"g"))
   }
 
+  test("SPARK-62715: simple CASE does not mark a literal operand") {
+    val operand = defaultParser.parseExpression("CASE TRUE WHEN a > 0 THEN 1 END") match {
+      case CaseWhen(Seq((EqualTo(e, _), _)), _) => e
+    }
+    assert(operand eq Literal.TrueLiteral)
+    assert(operand.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND).isEmpty)
+  }
+
   test("dereference") {
     assertEqual("a.b", UnresolvedAttribute("a.b"))
     assertEqual("`select`.b", UnresolvedAttribute("select.b"))
