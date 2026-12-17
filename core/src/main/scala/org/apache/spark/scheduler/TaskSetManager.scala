@@ -1197,13 +1197,11 @@ private[spark] class TaskSetManager(
         val abortMessage =
           "Task %d in stage %s failed %d times, most recent failure: %s\nDriver stacktrace:"
             .format(index, taskSet.id, effectiveMaxTaskFailures, failureReasonString)
-        val abortException = reason match {
+        reason match {
           case _: ExecutorLostFailure | _: ExecutorShutdownFailure if taskSet.isPipelined =>
-            sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
-            Some(new PipelinedGroupLostException(abortMessage))
-          case _ => failureException
+            abortOnPipelinedExecutorLoss(abortMessage)
+          case _ => abort(abortMessage, failureException)
         }
-        abort(abortMessage, abortException)
         return
       }
     }
@@ -1218,6 +1216,11 @@ private[spark] class TaskSetManager(
     }
 
     maybeFinishTaskSet()
+  }
+
+  private[scheduler] def abortOnPipelinedExecutorLoss(message: String): Unit = {
+    sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
+    abort(message, Some(new PipelinedGroupLostException(message)))
   }
 
   def abort(message: String, exception: Option[Throwable] = None): Unit = sched.synchronized {
@@ -1344,7 +1347,9 @@ private[spark] class TaskSetManager(
     while (iter2.hasNext) {
       val tid = iter2.next()
       val info = taskInfos(tid)
-      if (info.running) {
+      // A terminal status removes the attempt from runningTasksSet before the result getter
+      // updates TaskInfo. Let it finish: pipelined tasks have no stored map output to invalidate.
+      if (info.running && (!taskSet.isPipelined || runningTasksSet.contains(tid))) {
         val exitCausedByApp: Boolean = reason match {
           case ExecutorExited(_, false, _) => false
           case ExecutorKilled | ExecutorDecommission(_, _) => false

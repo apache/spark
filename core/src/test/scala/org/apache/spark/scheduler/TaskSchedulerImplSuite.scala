@@ -3184,6 +3184,47 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       "a finished task set is no longer held by the task scheduler")
   }
 
+  for (state <- Seq(TaskState.FINISHED, TaskState.FAILED)) {
+    test(s"SPARK-63032: pending executor loss preserves a queued pipelined $state status") {
+      val scheduler = setupScheduler()
+      scheduler.submitTasks(pipelinedTaskSet(1, stageId = 0))
+      val tsm = scheduler.taskSetManagerForAttempt(0, 0).get
+      val task = scheduler.resourceOffers(IndexedSeq(WorkerOffer("exec", "host", 1))).flatten.head
+      val serializer = sc.env.closureSerializer.newInstance()
+      val data = if (state == TaskState.FINISHED) {
+        val value = sc.env.serializer.newInstance().serialize(42)
+        serializer.serialize(new DirectTaskResult[Int](value, Nil, Array.emptyLongArray))
+      } else {
+        val error = new SparkException("USER_RAISED_EXCEPTION", Map("errorMessage" -> "bad"), null)
+        serializer.serialize(new ExceptionFailure(error, Nil))
+      }
+
+      // The result getter needs this lock to apply the decoded status to TaskInfo.
+      scheduler.synchronized {
+        scheduler.statusUpdate(task.taskId, state, data)
+        assert(tsm.taskInfos(task.taskId).running)
+        scheduler.executorLost(task.executorId, LossReasonPending)
+        assert(!failedTaskSet)
+        assert(!scheduler.hasLostExecutorWithLiveTask(Set(0)))
+        scheduler.executorLost(task.executorId, ExecutorKilled)
+        assert(!failedTaskSet)
+      }
+
+      eventually(timeout(10.seconds)) {
+        assert(scheduler.taskSetManagerForAttempt(0, 0).isEmpty)
+      }
+      if (state == TaskState.FINISHED) {
+        assert(tsm.tasksSuccessful == 1)
+        assert(!failedTaskSet)
+      } else {
+        checkError(
+          exception = failedTaskSetException.get.asInstanceOf[SparkException],
+          condition = "USER_RAISED_EXCEPTION",
+          parameters = Map("errorMessage" -> "bad"))
+      }
+    }
+  }
+
   test("LossReasonPending immediately aborts live pipelined task sets with " +
       "PipelinedGroupLostException while leaving regular task sets running") {
     val taskScheduler = setupScheduler(numCores = 2)

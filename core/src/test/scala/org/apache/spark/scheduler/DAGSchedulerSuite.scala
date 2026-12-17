@@ -9081,6 +9081,45 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  test("SPARK-63032: pending executor loss aborts the pipelined group before YARN reports " +
+      "preemption but sends TaskEnd only with the final reason") {
+    val dep = new PipelinedShuffleDependency(new MyRDD(sc, 1, Nil), new HashPartitioner(1))
+    submit(new MyRDD(sc, 1, List(dep), tracker = mapOutputTracker), Array(0))
+    val producer = taskSets.head
+    val ends = new LinkedBlockingQueue[SparkListenerTaskEnd]()
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit = ends.add(event)
+    }
+    sc.addSparkListener(listener)
+    // Launch the captured producer through the real loss and result handling paths.
+    val tasks = new TaskSchedulerImpl(sc, maxTaskFailures = 4, isLocal = true)
+    tasks.initialize(new org.apache.spark.scheduler.FakeSchedulerBackend)
+    tasks.setDAGScheduler(scheduler)
+    try {
+      tasks.submitTasks(producer)
+      val task = tasks.resourceOffers(IndexedSeq(WorkerOffer("exec", "host", 1))).flatten.head
+      tasks.statusUpdate(task.taskId, TaskState.RUNNING, null)
+      tasks.executorLost(task.executorId, LossReasonPending)
+      dagEventProcessLoopTester.runEvents()
+      assert(failure.isInstanceOf[PipelinedGroupLostException])
+      assertDataStructuresEmpty()
+      sc.listenerBus.waitUntilEmpty(10000)
+      assert(ends.isEmpty)
+
+      val preempted = ExecutorExited(-102, exitCausedByApp = false, "Container was preempted.")
+      tasks.executorLost(task.executorId, preempted)
+      dagEventProcessLoopTester.runEvents()
+      sc.listenerBus.waitUntilEmpty(10000)
+      assert(ends.asScala.map(_.reason).toList == List(
+        ExecutorLostFailure(task.executorId, exitCausedByApp = false, Some(preempted.message))))
+      assert(ends.element().taskInfo.taskId == task.taskId)
+      assert(tasks.taskSetManagerForAttempt(producer.stageId, producer.stageAttemptId).isEmpty)
+    } finally {
+      tasks.stop()
+      sc.removeSparkListener(listener)
+    }
+  }
+
   test("pipelined shuffle: peer failure after a group executor with a live task goes inactive " +
       "surfaces PipelinedGroupLostException") {
     val producerRdd = new MyRDD(sc, 2, Nil)

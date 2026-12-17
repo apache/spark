@@ -1196,8 +1196,18 @@ private[spark] class TaskSchedulerImpl(
     executorIdToRunningTaskIds.remove(executorId).foreach { taskIds =>
       logDebug("Cleaning up TaskScheduler state for tasks " +
         s"${taskIds.mkString("[", ",", "]")} on failed executor $executorId")
-      // We do not notify the TaskSetManager of the task failures because that will
-      // happen below in the rootPool.executorLost() call.
+      if (reason == LossReasonPending) {
+        // Only these attempts still owe a terminal status. Abort their pipelined groups now,
+        // before peers fail on broken connections, but let rootPool.executorLost report each
+        // task's failure once the backend supplies the actual reason.
+        taskIds.foreach { tid =>
+          val tsm = taskIdToTaskSetManager.get(tid)
+          if (tsm.taskSet.isPipelined && !tsm.isZombie) {
+            tsm.abortOnPipelinedExecutorLoss(
+              s"Lost executor $executorId running ${tsm.taskName(tid)}")
+          }
+        }
+      }
       taskIds.foreach(cleanupTaskState)
     }
 
@@ -1220,17 +1230,6 @@ private[spark] class TaskSchedulerImpl(
     if (reason != LossReasonPending) {
       executorIdToHost -= executorId
       rootPool.executorLost(executorId, host, reason)
-    } else {
-      // A pipelined task set caps attempts at 1 and aborts on any executor loss regardless of
-      // exitCausedByApp, so fail its tasks immediately instead of waiting for the loss reason
-      // while surviving peers fail on broken streaming connections. Snapshot first because
-      // executorLost -> abort -> taskSetFinished can remove entries from
-      // taskSetsByStageIdAndAttempt.
-      val livePipelined = taskSetsByStageIdAndAttempt.valuesIterator
-        .flatMap(_.valuesIterator)
-        .filter(tsm => !tsm.isZombie && tsm.taskSet.isPipelined)
-        .toSeq
-      livePipelined.foreach(_.executorLost(executorId, host, reason))
     }
     healthTrackerOpt.foreach(_.handleRemovedExecutor(executorId))
   }
@@ -1276,13 +1275,12 @@ private[spark] class TaskSchedulerImpl(
     stageIds.exists { stageId =>
       pipelinedStagesLostExecutor.contains(stageId) ||
         taskSetsByStageIdAndAttempt.get(stageId).exists(_.values.exists { tsm =>
-          tsm.executorIdToTaskIds.exists { case (execId, taskIds) =>
+          tsm.runningTasksSet.iterator.flatMap(taskIdToExecutorId.get).exists { execId =>
             !SparkContext.isDriver(execId) &&
               (!isExecutorAlive(execId) || (backend match {
                 case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
                 case _ => false
-              })) &&
-              taskIds.iterator.exists(tid => tsm.taskInfos.get(tid).exists(_.running))
+              }))
           }
         })
     }
