@@ -4905,20 +4905,32 @@ class DataSourceV2SQLSuiteV1Filter
       val rowsAsOfTs2 = Seq(Row(7), Row(8))
       val ts2Literal = "TIMESTAMP '2021-01-29 00:00:00'"
       val asOfC = "TIMESTAMP AS OF (SELECT ts FROM c)"
+      // A CTE that the analyzer resolves only after the plan of a subquery that references it.
+      val flag = "flag AS (SELECT count(*) AS n FROM cfg)"
       // The definition of a CTE of the enclosing query is taken from a plan whose analysis is not
       // finished. The analysis of the evaluated subquery has to finish it, as the analysis of a
-      // subquery finishes a CTE of its own WITH clause.
+      // subquery finishes a CTE of its own WITH clause. This also holds for the plan of the
+      // subquery, in which the analyzer has not finished an operator above a reference to a CTE
+      // of the enclosing query.
       withUserDefinedFunction("epochToTs" -> true) {
         // A Scala UDF with a primitive parameter is called with 0 for NULL, unless the analyzer
         // has added a null check, which it does after the plan is resolved. Without it, the CTE
         // gives the epoch for the empty table, and the query reads the table as of the epoch.
         spark.udf.register("epochToTs", (secs: Long) => new Timestamp(secs * 1000L))
         val c = "c AS (SELECT epochToTs(max(secs)) AS ts FROM cfg)"
+        // The operator with the UDF is resolved before the reference to the CTE in the subquery
+        // expression of it, so the analyzer does not analyze it again when that is resolved.
+        val overFlag = "SELECT CASE WHEN EXISTS (SELECT 1 AS one FROM flag) THEN " +
+          "epochToTs(s.secs) END AS ts FROM (SELECT max(secs) AS secs FROM cfg) s"
         Seq(
           s"WITH $c SELECT * FROM t $asOfC",
           s"SELECT * FROM t TIMESTAMP AS OF (WITH $c SELECT ts FROM c)",
           s"WITH $c SELECT id FROM VALUES (1), (7) AS v(id) WHERE EXISTS " +
-            s"(SELECT 1 FROM t $asOfC AS tt WHERE tt.id = v.id)"
+            s"(SELECT 1 FROM t $asOfC AS tt WHERE tt.id = v.id)",
+          s"WITH $flag SELECT * FROM t TIMESTAMP AS OF ($overFlag)",
+          s"SELECT * FROM t TIMESTAMP AS OF (WITH $flag $overFlag)",
+          s"WITH $flag SELECT id FROM VALUES (1), (7) AS v(id) WHERE EXISTS " +
+            s"(SELECT 1 FROM t TIMESTAMP AS OF ($overFlag) AS tt WHERE tt.id = v.id)"
         ).foreach { query =>
           checkError(
             exception = analysisException(query),
@@ -4927,13 +4939,18 @@ class DataSourceV2SQLSuiteV1Filter
         }
         sql(s"INSERT INTO testcat.cfg VALUES (${ts2 / 1000000L})")
         checkAnswer(sql(s"WITH $c SELECT * FROM t $asOfC"), rowsAsOfTs2)
+        checkAnswer(sql(s"WITH $flag SELECT * FROM t TIMESTAMP AS OF ($overFlag)"), rowsAsOfTs2)
       }
       // A non-deterministic expression of an ORDER BY clause is not allowed where it is, and is
       // pulled out into a projection after the plan is resolved.
-      checkAnswer(
-        sql(s"WITH c AS (SELECT ts FROM (SELECT $ts2Literal AS ts) ORDER BY rand() LIMIT 1) " +
-          s"SELECT * FROM t $asOfC"),
-        rowsAsOfTs2)
+      Seq(
+        s"WITH c AS (SELECT ts FROM (SELECT $ts2Literal AS ts) ORDER BY rand() LIMIT 1) " +
+          s"SELECT * FROM t $asOfC",
+        s"WITH $flag SELECT * FROM t TIMESTAMP AS OF " +
+          s"(SELECT $ts2Literal AS ts FROM flag ORDER BY rand() LIMIT 1)"
+      ).foreach { query =>
+        checkAnswer(sql(query), rowsAsOfTs2)
+      }
       // A SQL function is replaced by its body, one nesting level of a call in each iteration of
       // the analyzer rules.
       withUserDefinedFunction("one" -> true, "idi" -> true, "tsp" -> true, "tsm" -> true) {
@@ -4943,7 +4960,8 @@ class DataSourceV2SQLSuiteV1Filter
           s"RETURN CASE WHEN x = 1 THEN $ts2Literal END")
         Seq(
           s"WITH c AS (SELECT tsp(idi(one())) AS ts) SELECT * FROM t $asOfC",
-          s"WITH c(ts) AS (SELECT tsp(one())) SELECT * FROM t $asOfC"
+          s"WITH c(ts) AS (SELECT tsp(one())) SELECT * FROM t $asOfC",
+          s"WITH $flag SELECT * FROM t TIMESTAMP AS OF (SELECT tsp(1) AS ts FROM flag)"
         ).foreach { query =>
           checkAnswer(sql(query), rowsAsOfTs2)
         }
@@ -4974,34 +4992,61 @@ class DataSourceV2SQLSuiteV1Filter
         "(6, TIMESTAMP '2021-01-29 00:00:00'), (7, TIMESTAMP '2021-01-29 00:00:00')")
       val outer = "SELECT id FROM VALUES (6), (7) AS o(id) WHERE EXISTS"
       val correlated = "c AS (SELECT ts FROM events e WHERE e.id = o.id)"
+      // The same without a table. The single-pass resolver does not analyze a plan with a DSv2
+      // table, so only with this CTE do both analyzers analyze the evaluated subquery in tests.
+      val correlatedWithoutTable = "c AS (SELECT TIMESTAMP '2021-01-29 00:00:00' AS ts " +
+        "WHERE o.id > 0)"
+      val correlatedMaterialized = "c AS MATERIALIZED (SELECT ts FROM events e WHERE e.id = o.id)"
       val asOf = "TIMESTAMP AS OF (SELECT max(ts) FROM c)"
+      val asOfWithoutAggregate = "TIMESTAMP AS OF (SELECT ts FROM c)"
+      val asOfUnread = "TIMESTAMP AS OF " +
+        "(WITH unread AS (SELECT ts FROM c) SELECT TIMESTAMP '2021-01-29 00:00:00')"
       // The timestamp is evaluated once, so it cannot depend on a row of the outer query. This
       // also holds when the subquery reads the CTE through another CTE, when the time travel is
-      // in a subquery expression of the query that defines the CTE, or in a LATERAL subquery, and
-      // when the timestamp does not use the column of the outer query.
+      // in a subquery expression of the query that defines the CTE, or in a LATERAL subquery,
+      // when the timestamp does not use the column of the outer query, when the CTE is
+      // MATERIALIZED, and when the reference to the outer query is under an aggregate, which
+      // fails with another error without the subquery.
       Seq(
         s"$outer (WITH $correlated SELECT 1 FROM t $asOf)",
+        s"$outer (WITH $correlatedWithoutTable SELECT 1 FROM t $asOfWithoutAggregate)",
         s"$outer (WITH c0 AS (SELECT ts FROM events e WHERE e.id = o.id), " +
           s"c AS (SELECT ts FROM c0) SELECT 1 FROM t $asOf)",
         s"$outer (WITH $correlated SELECT 1 FROM VALUES (1) AS x(a) WHERE EXISTS " +
           s"(SELECT 1 FROM t $asOf))",
         "SELECT o.id, l.id FROM VALUES (6), (7) AS o(id), " +
           s"LATERAL (WITH $correlated SELECT * FROM t $asOf) AS l",
-        s"$outer (WITH c AS (SELECT ts, o.id AS oid FROM events) SELECT 1 FROM t $asOf)"
+        "SELECT o.id, l.id FROM VALUES (6), (7) AS o(id), " +
+          s"LATERAL (WITH $correlatedWithoutTable SELECT * FROM t $asOfWithoutAggregate) AS l",
+        s"$outer (WITH c AS (SELECT ts, o.id AS oid FROM events) SELECT 1 FROM t $asOf)",
+        s"$outer (WITH $correlatedMaterialized SELECT 1 FROM t $asOf)",
+        s"$outer (WITH c AS (SELECT max(ts) AS ts, max(o.id) AS oid FROM events) " +
+          s"SELECT 1 FROM t $asOf)"
       ).foreach { query =>
         checkError(
           exception = analysisException(query),
           condition = "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.COLUMN_REFERENCE",
           parameters = Map("expr" -> "\"scalarsubquery()\""))
       }
+      // A parameter of a SQL function is a column of an outer query in the body of the function.
+      withUserDefinedFunction("maxIdAsOf" -> true) {
+        checkError(
+          exception = analysisException(
+            "CREATE TEMPORARY FUNCTION maxIdAsOf(d TIMESTAMP) RETURNS INT RETURN " +
+              "(WITH c AS (SELECT d AS ts) SELECT max(id) FROM testcat.t " +
+              "TIMESTAMP AS OF (SELECT ts FROM c))"),
+          condition = "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.COLUMN_REFERENCE",
+          parameters = Map("expr" -> "\"scalarsubquery()\""))
+      }
       // The subquery does not read the CTE if only an unread CTE of its own WITH clause reads it.
-      checkAnswer(
-        sql(s"$outer (WITH $correlated SELECT 1 FROM t TIMESTAMP AS OF " +
-          "(WITH unread AS (SELECT ts FROM c) SELECT TIMESTAMP '2021-01-29 00:00:00'))"),
-        Seq(Row(6), Row(7)))
-      // A MATERIALIZED CTE fails with its own error first.
-      val materialized = s"$outer (WITH c AS MATERIALIZED " +
-        s"(SELECT ts FROM events e WHERE e.id = o.id) SELECT 1 FROM t $asOf)"
+      Seq(correlated, correlatedWithoutTable).foreach { cte =>
+        checkAnswer(
+          sql(s"$outer (WITH $cte SELECT 1 FROM t $asOfUnread)"),
+          Seq(Row(6), Row(7)))
+      }
+      // A MATERIALIZED CTE that the subquery does not read fails with its own error, as it does
+      // without the time travel.
+      val materialized = s"$outer (WITH $correlatedMaterialized SELECT 1 FROM t $asOfUnread)"
       checkError(
         exception = analysisException(materialized),
         condition = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_WITH_OUTER_REFERENCE",
