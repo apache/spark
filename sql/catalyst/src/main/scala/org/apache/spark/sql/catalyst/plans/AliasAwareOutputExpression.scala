@@ -144,6 +144,7 @@ trait AliasAwareQueryOutputOrdering[T <: QueryPlan[T]]
   override protected def strip(expr: Expression): Expression = expr match {
     case e: Empty2Null => strip(e.child)
     case AssertNotNull(If(_, _: RaiseError, e), _) => strip(e)
+    case a: AssertNotNull => strip(a.child)
     case _ => expr
   }
 
