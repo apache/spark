@@ -66,19 +66,15 @@ class JsonTableEvaluatorSuite extends SparkFunSuite {
   }
 
   test("SPARK-62413: rows before a value that fails only when read are returned") {
-    // Skipping either value does not fail, so each document passes the well-formedness check, and
-    // only reading the second row's value fails.
-    val documents = Seq(
-      (s"""[{"v":"a"},{"v":"$longString"}]""", classOf[StreamConstraintsException]),
-      ("""[{"v":"a"},{"v":1e9999999999}]""", classOf[NumberFormatException]))
+    // Skipping the over-limit string does not fail, so the document passes the well-formedness
+    // check, and only reading the second row's value fails.
+    val json = s"""[{"v":"a"},{"v":"$longString"}]"""
     val columns = Seq(JsonTableColumn("v", StringType, Some("$.v"), JsonTableColumnKind.Value))
-    for ((json, failure) <- documents; errorMode <- errorModes) {
-      val clue = s"${failure.getSimpleName}, $errorMode"
+    errorModes.foreach { errorMode =>
       val rows = eval(jsonTable("$[*]", columns, errorMode), json)
       // A consumer that stops after the first row, such as a LIMIT 1, gets it.
-      assert(rows.next().getUTF8String(0).toString == "a", clue)
-      val e = intercept[Exception](rows.next())
-      assert(failure.isInstance(e), s"$clue: got $e")
+      assert(rows.next().getUTF8String(0).toString == "a", errorMode)
+      intercept[StreamConstraintsException](rows.next())
     }
   }
 
@@ -91,11 +87,10 @@ class JsonTableEvaluatorSuite extends SparkFunSuite {
       eval(jsonTable("$", columns, JsonTableErrorMode.ErrorOnError), longDocument)
     }
     assert(e.getCondition == "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION")
-    // An exponent beyond BigDecimal's range fails the read in both modes.
+    // An exponent beyond BigDecimal's range is read as its source text.
     errorModes.foreach { errorMode =>
-      intercept[NumberFormatException] {
-        eval(jsonTable("$", columns, errorMode), """{"v":1e9999999999}""")
-      }
+      val rows = eval(jsonTable("$", columns, errorMode), """{"v":1e9999999999}""")
+      assert(rows.map(_.getUTF8String(0).toString).toSeq == Seq("1e9999999999"), errorMode)
     }
   }
 

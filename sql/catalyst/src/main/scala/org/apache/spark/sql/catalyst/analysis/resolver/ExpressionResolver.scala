@@ -1681,10 +1681,10 @@ class ExpressionResolver(
       expression: Expression,
       expressionResolutionContext: ExpressionResolutionContext): Unit = {
     expression match {
-      case _: Attribute
+      case attribute: Attribute
           if expressionResolutionContext.resolvingPivotAggregates &&
           !expressionResolutionContext.resolvingTreeUnderAggregateExpression =>
-        throw QueryCompilationErrors.aggregateExpressionRequiredForPivotError(expression.sql)
+        throw QueryCompilationErrors.nonAggregatedColumnInPivotError(attribute)
       case _ =>
     }
   }
