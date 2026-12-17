@@ -3289,6 +3289,36 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     checkPipelinedGroupLost(job, tsm)
   }
 
+  test("SPARK-63032: pipelined indirect result lost after a peer failure made the set a zombie") {
+    val scheduler = setupScheduler(numCores = 3)
+    val (job, tsm) = submitPipelinedJob(numProducers = 2)
+    val tasks = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("A", "hostA", 1), WorkerOffer("B", "hostB", 1))).flatten
+    val producer = tasks.find(_.executorId == "A").get
+    val peer = tasks.find(_.executorId == "B").get
+    val result = IndirectTaskResult(TaskResultBlockId(producer.taskId), 1L)
+    val data = sc.env.closureSerializer.newInstance().serialize(result)
+    val error = new IOException("Connection reset by peer")
+
+    // Hold the getter at handleTaskGettingResult until the peer has aborted the set.
+    scheduler.synchronized {
+      scheduler.statusUpdate(producer.taskId, TaskState.FINISHED, data)
+      scheduler.executorLost(producer.executorId, LossReasonPending)
+      failTask(peer.taskId, TaskState.FAILED, new ExceptionFailure(error, Nil), tsm)
+      assert(tsm.isZombie)
+      assert(tsm.taskInfos(producer.taskId).running)
+      assert(!scheduler.hasLostExecutorWithLiveTask(Set(tsm.taskSet.stageId)))
+    }
+    // Both terminal statuses already retired the manager. Wait for the getter itself.
+    eventually(timeout(10.seconds)) {
+      scheduler.synchronized {
+        assert(tsm.taskInfos(producer.taskId).finished)
+      }
+    }
+    assert(failedTaskSetException.contains(error))
+    checkPipelinedGroupLost(job, tsm)
+  }
+
   test("SPARK-63032: late executor loss does not restore a cleaned-up pipelined stage") {
     val scheduler = setupScheduler(numCores = 2)
     scheduler.submitTasks(pipelinedTaskSet(2, stageId = 0))

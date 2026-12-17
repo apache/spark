@@ -1173,6 +1173,12 @@ private[spark] class TaskSetManager(
     emptyTaskInfoAccumulablesAndNotifyDagScheduler(tid, tasks(index), reason, null,
       accumUpdates, metricPeaks)
 
+    if (isZombie && taskSet.isPipelined && reason == TaskResultLost) {
+      // A peer may have aborted the set while the getter was fetching this indirect result.
+      // Record the loss for the queued TaskSetFailed without aborting the set again.
+      sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
+    }
+
     // A pipelined-group member's transient shuffle cannot be recovered per-task: the rest of the
     // group has already exchanged part of the stream with this attempt, so retrying the task in
     // the same stage attempt could deliver rows twice (a producer) or wait for a stream that is
