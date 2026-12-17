@@ -367,6 +367,25 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
     }
   }
 
+  test("alter table add columns: a view that replaced the table after the analysis") {
+    withView("v1") {
+      sql("CREATE VIEW v1 AS SELECT 1 AS c1")
+      // The analyzer rejects views first, so the command reaches this check only if a view
+      // replaced the table after the analysis.
+      checkError(
+        exception = intercept[AnalysisException] {
+          AlterTableAddColumnsCommand(
+            TableIdentifier("v1", Some("default")), Seq(StructField("c2", IntegerType)))
+            .run(spark)
+        },
+        condition = "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE",
+        sqlState = "42809",
+        parameters = Map(
+          "viewName" -> s"`$SESSION_CATALOG_NAME`.`default`.`v1`",
+          "operation" -> "ALTER TABLE ... ADD COLUMNS"))
+    }
+  }
+
   private def withEmptyDirInTablePath(dirName: String)(f : File => Unit): Unit = {
     val tableLoc =
       new File(spark.sessionState.catalog.defaultTablePath(TableIdentifier(dirName)))

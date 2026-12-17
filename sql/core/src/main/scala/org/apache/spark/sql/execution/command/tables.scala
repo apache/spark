@@ -270,7 +270,7 @@ case class AlterTableAddColumnsCommand(
     val catalogTable = catalog.getTempViewOrPermanentTableMetadata(table)
 
     if (catalogTable.isViewLike) {
-      throw QueryCompilationErrors.alterAddColNotSupportViewError(table)
+      throw QueryCompilationErrors.alterAddColNotSupportViewError(catalogTable.identifier)
     }
 
     if (DDLUtils.isDatasourceTable(catalogTable)) {

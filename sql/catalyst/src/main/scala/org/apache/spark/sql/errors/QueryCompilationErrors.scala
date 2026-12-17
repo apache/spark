@@ -3517,11 +3517,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def cannotFindColumnError(name: String, fieldNames: Array[String]): Throwable = {
-    new AnalysisException(
-      errorClass = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-      messageParameters = Map(
-        "objectName" -> toSQLId(Seq(name)),
-        "proposal" -> fieldNames.map(fieldName => toSQLId(Seq(fieldName))).mkString(", ")))
+    unresolvedColumnError(Seq(name), fieldNames)
   }
 
   def alterTableSetSerdeForSpecificPartitionNotSupportedError(
@@ -3649,8 +3645,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new NoSuchFunctionException(identifier.database.get, identifier.funcName)
   }
 
-  def alterAddColNotSupportViewError(table: TableIdentifier): Throwable = {
-    SparkException.internalError(s"ALTER TABLE ADD COLUMNS does not support views: $table.")
+  def alterAddColNotSupportViewError(view: TableIdentifier): Throwable = {
+    new AnalysisException(
+      errorClass = "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE",
+      messageParameters = Map(
+        "viewName" -> toSQLId(view.nameParts),
+        "operation" -> "ALTER TABLE ... ADD COLUMNS"))
   }
 
   def alterAddColNotSupportDatasourceTableError(
