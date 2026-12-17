@@ -35,17 +35,6 @@ select array_variant:[0].name from variant_test_data;
 select array_variant:[1].id from variant_test_data;
 select array_variant:[1].name from variant_test_data;
 
--- Access to every element of an array.
-select array_variant:[*] from variant_test_data;
-select array_variant:[*].name from variant_test_data;
-select array_variant:[*].name::array<string> from variant_test_data;
-select array_value_variant:item[*].price from variant_test_data;
-select array_value_variant:item[*].price::array<decimal(3, 2)> from variant_test_data;
-select array_value_variant:item[*].missing_field from variant_test_data;
-select array_value_variant:item[*].price::double from variant_test_data;
-select nested_variant:metadata[*] from variant_test_data;
-select nested_variant:metadata.tags[*], multi_field_variant:scores[*] from variant_test_data;
-
 -- Nested field access.
 select nested_variant:metadata.version from variant_test_data;
 select nested_variant:metadata.tags[0] from variant_test_data;

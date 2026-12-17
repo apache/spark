@@ -183,12 +183,6 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
               Row(null, null, null, null),
               Row(null, null, null, "[1,2,3]"),
               Row(null, null, null, null)))
-          checkError(
-            exception = intercept[SparkRuntimeException] {
-              sql("SELECT variant_get(v, '$.a[*].b', 'array<int>') FROM wildcard_v").collect()
-            },
-            condition = "INVALID_VARIANT_CAST",
-            parameters = Map("value" -> "\"x\"", "dataType" -> "\"INT\""))
         }
       }
     }

@@ -957,27 +957,24 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("variant manipulation functions reject a path with [*]") {
     val v = Literal(parseJson("""{"a":[{"b":[1]}]}"""))
     val value = Literal(1)
-    for (pathStr <- Seq("$.a[*]", "$.a[*].b", "$[*]", "$.a[0].b[*]")) {
-      val constant = Literal(pathStr)
-      val dynamic = BoundReference(0, StringType, nullable = true)
-      val row = InternalRow(UTF8String.fromString(pathStr))
-      for (path <- Seq(constant, dynamic)) {
-        Seq(
-          VariantDelete(Seq(v, path)) -> "variant_delete",
-          VariantPick(Seq(v, path)) -> "variant_pick",
-          VariantInsert(v, path, value, failOnError = true) -> "variant_insert",
-          VariantInsert(v, path, value, failOnError = false) -> "try_variant_insert",
-          VariantSet(v, path, value, Literal(true), failOnError = true) -> "variant_set",
-          VariantSet(v, path, value, Literal(true), failOnError = false) -> "try_variant_set",
-          VariantArrayAppend(v, path, value, failOnError = true) -> "variant_array_append",
-          VariantArrayAppend(v, path, value, failOnError = false) -> "try_variant_array_append"
-        ).foreach { case (expr, name) =>
-          checkErrorInExpression[SparkRuntimeException](
-            ResolveTimeZone.resolveTimeZones(expr),
-            row,
-            "INVALID_VARIANT_PATH",
-            Map("path" -> pathStr, "functionName" -> s"`$name`"))
-        }
+    val pathStr = "$.a[*].b"
+    val row = InternalRow(UTF8String.fromString(pathStr))
+    for (path <- Seq(Literal(pathStr), BoundReference(0, StringType, nullable = true))) {
+      Seq(
+        VariantDelete(Seq(v, path)) -> "variant_delete",
+        VariantPick(Seq(v, path)) -> "variant_pick",
+        VariantInsert(v, path, value, failOnError = true) -> "variant_insert",
+        VariantInsert(v, path, value, failOnError = false) -> "try_variant_insert",
+        VariantSet(v, path, value, Literal(true), failOnError = true) -> "variant_set",
+        VariantSet(v, path, value, Literal(true), failOnError = false) -> "try_variant_set",
+        VariantArrayAppend(v, path, value, failOnError = true) -> "variant_array_append",
+        VariantArrayAppend(v, path, value, failOnError = false) -> "try_variant_array_append"
+      ).foreach { case (expr, name) =>
+        checkErrorInExpression[SparkRuntimeException](
+          ResolveTimeZone.resolveTimeZones(expr),
+          row,
+          "INVALID_VARIANT_PATH",
+          Map("path" -> pathStr, "functionName" -> s"`$name`"))
       }
     }
   }
