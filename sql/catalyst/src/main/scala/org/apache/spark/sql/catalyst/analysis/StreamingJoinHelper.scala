@@ -453,8 +453,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       // WatermarkSupport.watermarkExpression.
       case GetStructField(a: AttributeReference, ordinal, _) if compared.contains(a.exprId) &&
           (a.dataType match {
+            // The analyzer runs on the driver, with the conf of the run.
             case struct: StructType =>
-              EventTimeWatermark.windowEndOrdinalByName(struct).getOrElse(1) == ordinal
+              EventTimeWatermark.windowEndOrdinalByName(struct,
+                SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END))
+                .getOrElse(1) == ordinal
             case _ => false
           }) =>
         Some(Nil)

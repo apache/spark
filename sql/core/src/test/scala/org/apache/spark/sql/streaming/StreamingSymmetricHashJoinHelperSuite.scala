@@ -89,7 +89,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     Seq(false -> expiry, true -> leftTime).foreach { case (legacyMode, column) =>
       val predicates = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(100000L), None,
-        rules(legacyMode))
+        rules(legacyMode), readWindowEnd = true)
       assert(predicates.left.get.expr.references === AttributeSet(column))
     }
   }
@@ -106,7 +106,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       rightTime <= expiry
     val predicates = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
       Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(200000L),
-      Some(100000L), defaultRules)
+      Some(100000L), defaultRules, readWindowEnd = true)
     val predicate = predicates.left.get.asInstanceOf[JoinStateValueWatermarkPredicate]
     assert(predicate.expr.references === AttributeSet(leftTime))
     assert(predicate.prevStateWatermark === Some(100000L))
@@ -122,7 +122,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
         : Option[JoinStateValueWatermarkPredicate] =
       StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(leftTime, expiry, leftDate), Seq(rightTime), Nil, Nil, Some(condition),
-        Some(200000L), Some(100000L), rules)
+        Some(200000L), Some(100000L), rules, readWindowEnd = true)
         .left.map(_.asInstanceOf[JoinStateValueWatermarkPredicate])
     assert(predicate(rightTime <= expiry, defaultRules).get.conditionBoundsColumn)
     assert(!predicate(rightTime <= expiry, JoinEvictionRules.legacy).get.conditionBoundsColumn)
@@ -146,7 +146,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
     def predicate(condition: Expression): JoinStateValueWatermarkPredicate =
       StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(leftTime, expiry), Seq(rightTime), Nil, Nil, Some(condition), Some(200000L), None,
-        restoredRules)
+        restoredRules, readWindowEnd = true)
         .left.get.asInstanceOf[JoinStateValueWatermarkPredicate]
     // Even when the condition bounds the event time, as earlier versions did, so that a batch
     // that the restart runs again evicts what its first attempt evicted.
@@ -315,7 +315,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       val rightKey = AttributeReference("rightKey", TimestampType, metadata = watermark)()
       val predicates = StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
         Seq(key, other), Seq(rightKey), Seq(key), Seq(rightKey), None,
-        Some(20000L), Some(10000L), defaultRules)
+        Some(20000L), Some(10000L), defaultRules, readWindowEnd = true)
       val expectedPrevious =
         if (watermarkColumn == WatermarkColumn.JoinKey) Some(10000L) else None
       assert(predicates.left.exists {

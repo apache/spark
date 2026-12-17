@@ -189,7 +189,10 @@ class StreamStreamJoinStatePartitionReader(
             endKeyToNumValuesStateStoreCkptId = endKeyToNumValuesStateStoreCkptId,
             endKeyWithIndexToValueStateStoreCkptId = endKeyWithIndexToValueStateStoreCkptId)),
         joinStoreGenerator = new JoinStateManagerStoreGenerator(),
-        readOnly = true
+        readOnly = true,
+        // Only appending rows and evicting them read their event times, which the reader does
+        // not do.
+        readWindowEnd = true
       )
     }
 

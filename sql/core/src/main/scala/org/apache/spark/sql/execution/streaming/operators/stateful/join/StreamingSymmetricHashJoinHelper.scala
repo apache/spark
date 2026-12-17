@@ -241,7 +241,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
-      rules: JoinEvictionRules): JoinStateWatermarkPredicates = {
+      rules: JoinEvictionRules,
+      readWindowEnd: Boolean): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -267,7 +268,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             keyOrdinal,
             oneSideJoinKeys(keyOrdinal).dataType,
             oneSideJoinKeys(keyOrdinal).nullable)
-          val expr = watermarkExpression(Some(keyExprWithWatermark), eventTimeWatermarkForEviction)
+          val expr = watermarkExpression(
+            Some(keyExprWithWatermark), eventTimeWatermarkForEviction, readWindowEnd)
           expr.map { e =>
             // V4 can skip keys at or below the previous watermark only if late-input filtering
             // rejects new rows in that range on this same key. A watermark on the other input's
@@ -318,7 +320,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               if (bounds) previousCutoff.map(math.min(_, lateWatermark))
               else previousCutoff.filter(_ <= lateWatermark)
             }
-            watermarkExpression(Some(column), Some(stateValueWatermark)).map { e =>
+            watermarkExpression(Some(column), Some(stateValueWatermark), readWindowEnd).map { e =>
               JoinStateValueWatermarkPredicate(
                 e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
             }
@@ -360,7 +362,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForLateEvents: Option[Long],
-      useFirstEventTimeColumn: Boolean): (Option[Expression], Option[Expression]) = {
+      useFirstEventTimeColumn: Boolean,
+      readWindowEnd: Boolean): (Option[Expression], Option[Expression]) = {
     // The column the left input's late filter compares with the late-events watermark.
     val leftLateFiltered = WatermarkSupport.findEventTimeColumn(leftAttributes,
       allowMultipleEventTimeColumns = useFirstEventTimeColumn)
@@ -372,7 +375,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         case ordinal if ordinal >= 0 =>
           val rightKey = BoundReference(
             ordinal, rightKeys(ordinal).dataType, rightKeys(ordinal).nullable)
-          watermarkExpression(Some(rightKey), eventTimeWatermarkForLateEvents)
+          watermarkExpression(Some(rightKey), eventTimeWatermarkForLateEvents, readWindowEnd)
         case _ => None
       }
     }
@@ -415,7 +418,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true,
           seesThroughUnixTimeFunctions = false, cutoffConjuncts = CutoffConjuncts.RisingOnly)
       }.maxOption
-      expr <- watermarkExpression(Some(right), Some(cutoff))
+      expr <- watermarkExpression(Some(right), Some(cutoff), readWindowEnd)
     } yield expr
 
     (keyCutoff, valueCutoff)
