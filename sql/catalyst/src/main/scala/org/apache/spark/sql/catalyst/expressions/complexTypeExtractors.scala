@@ -77,22 +77,38 @@ object ExtractValue {
    *
    *   `child`      |    `extraction`    |    concrete `ExtractValue`
    * ----------------------------------------------------------------
-   *    Struct      |   Literal String   |        GetStructField
+   *  Struct/File   |   Literal String   |        GetStructField
    * Array[Struct]  |   Literal String   |     GetArrayStructFields
    *    Array       |   Integral type    |         GetArrayItem
    *     Map        |   map key type     |         GetMapValue
+   *
+   * A FILE shares the GetStructField row because it is physically a struct of
+   * `FileType.FIELDS`: `GetStructField.childSchema` unwraps it, so evaluation and code
+   * generation handle it as a struct. A FILE is not pruned to the fields that are read, so code
+   * that walks GetStructField chains and assumes or builds a struct child, such as schema
+   * pruning, nested column aliasing and star EXCEPT, needs a FileType case that keeps the FILE
+   * whole.
    */
   def extractValue(
       child: Expression,
       extraction: Expression,
       resolver: Resolver): Either[Expression, Throwable] = {
+    def extractStructField(
+        fields: Array[StructField],
+        fieldName: String): Either[Expression, Throwable] = {
+      findField(fields, fieldName, resolver) match {
+        case Left(ordinal) => Left(GetStructField(child, ordinal, Some(fieldName)))
+        case Right(throwable) => Right(throwable)
+      }
+    }
+
     (child.dataType, extraction) match {
       case (StructType(fields), NonNullLiteral(v, _: StringType)) =>
-        val fieldName = v.toString
-        findField(fields, fieldName, resolver) match {
-          case Left(ordinal) => Left(GetStructField(child, ordinal, Some(fieldName)))
-          case Right(throwable) => Right(throwable)
-        }
+        extractStructField(fields, v.toString)
+
+      // The inline field is internal, so it cannot be accessed by name.
+      case (_: FileType, NonNullLiteral(v, _: StringType)) =>
+        extractStructField(FileType.PUBLIC_FIELDS, v.toString)
 
       case (ArrayType(StructType(fields), containsNull), NonNullLiteral(v, _: StringType)) =>
         val fieldName = v.toString
@@ -207,16 +223,19 @@ trait ExtractValue extends Expression with QueryErrorsBase {
  * For example, when get field `yEAr` from `<year: int, month: int>`, we should pass in `yEAr`.
  */
 case class GetStructField(child: Expression, ordinal: Int, name: Option[String] = None)
-  extends UnaryExpression with ExtractValue with ExpectsInputTypes {
+  extends UnaryExpression with ExtractValue with ExpectsInputTypes with NoThrow {
 
-  override def inputTypes: Seq[AbstractDataType] = Seq(StructType, IntegralType)
+  override def inputTypes: Seq[AbstractDataType] =
+    Seq(TypeCollection(StructType, FileType()), IntegralType)
 
   lazy val childSchema = child.dataType match {
     case st: StructType => st
+    // A FILE is physically a struct of FileType.FIELDS.
+    case _: FileType => FileType.asStruct
     case other =>
       throw SparkException.internalError(
-        s"GetStructField requires a StructType child, but got ${other.catalogString}. " +
-        s"The child type may have been changed by a plan transformation.")
+        s"GetStructField requires a StructType or FileType child, but got " +
+        s"${other.catalogString}. The child type may have been changed by a plan transformation.")
   }
 
   override lazy val canonicalized: Expression = {
@@ -274,7 +293,7 @@ case class GetArrayStructFields(
     field: StructField,
     ordinal: Int,
     numFields: Int,
-    containsNull: Boolean) extends UnaryExpression with ExtractValue {
+    containsNull: Boolean) extends UnaryExpression with ExtractValue with NoThrow {
 
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
     case ArrayType(_: StructType, _) => TypeCheckResult.TypeCheckSuccess
@@ -816,7 +835,7 @@ trait GetMapValueUtil extends BinaryExpression with ImplicitCastInputTypes {
  * We need to do type checking here as `key` expression maybe unresolved.
  */
 case class GetMapValue(child: Expression, key: Expression)
-  extends GetMapValueUtil with ExtractValue {
+  extends GetMapValueUtil with ExtractValue with NoThrow {
 
   @transient private lazy val ordering: Ordering[Any] =
     TypeUtils.getInterpretedOrdering(keyType)

@@ -35,6 +35,7 @@ import org.apache.spark.mllib.feature.{Word2Vec => OldWord2Vec, Word2VecModel =>
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.{Utils, VersionUtils}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.SizeEstimator
@@ -43,7 +44,8 @@ import org.apache.spark.util.SizeEstimator
  * Params for [[Word2Vec]] and [[Word2VecModel]].
  */
 private[feature] trait Word2VecBase extends Params
-  with HasInputCol with HasOutputCol with HasMaxIter with HasStepSize with HasSeed {
+  with HasInputCol with HasOutputCol with HasMaxIter with HasStepSize with HasSeed
+  with HasIntermediateStorageLevel {
 
   /**
    * The dimension of the code that you want to transform from words.
@@ -108,7 +110,8 @@ private[feature] trait Word2VecBase extends Params
   def getMaxSentenceLength: Int = $(maxSentenceLength)
 
   setDefault(vectorSize -> 100, windowSize -> 5, numPartitions -> 1, minCount -> 5,
-    maxSentenceLength -> 1000, stepSize -> 0.025, maxIter -> 1)
+    maxSentenceLength -> 1000, stepSize -> 0.025, maxIter -> 1,
+    intermediateStorageLevel -> "MEMORY_ONLY")
 
   /**
    * Validate and transform the input schema.
@@ -172,6 +175,15 @@ final class Word2Vec @Since("1.4.0") (
   @Since("2.0.0")
   def setMaxSentenceLength(value: Int): this.type = set(maxSentenceLength, value)
 
+  /**
+   * Sets the storage level for intermediate training data. Default is "MEMORY_ONLY".
+   *
+   * @group expertSetParam
+   */
+  @Since("4.5.0")
+  def setIntermediateStorageLevel(value: String): this.type =
+    set(intermediateStorageLevel, value)
+
   @Since("2.0.0")
   override def fit(dataset: Dataset[_]): Word2VecModel = {
     transformSchema(dataset.schema, logging = true)
@@ -186,7 +198,7 @@ final class Word2Vec @Since("1.4.0") (
       .setVectorSize($(vectorSize))
       .setWindowSize($(windowSize))
       .setMaxSentenceLength($(maxSentenceLength))
-      .fit(input)
+      .fit(input, StorageLevel.fromString($(intermediateStorageLevel)))
     copyValues(new Word2VecModel(
       uid, oldModel.wordIndex, oldModel.wordVectors).setParent(this))
   }

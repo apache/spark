@@ -66,13 +66,22 @@ private[pipelines] object Scd1VersionMap {
   def serializeKey(path: Seq[String]): String = QuotingUtils.quoteNameParts(path)
 
   /**
+   * The entry of the leaf at `path` in `versionMap`, or null if the map is null or the entry is
+   * absent or null.
+   *
+   * @param versionMap A version map of type `mapType(sequencingType)`.
+   * @param path The leaf's raw, unquoted name parts.
+   */
+  def entry(versionMap: Column, path: Seq[String]): Column = versionMap(serializeKey(path))
+
+  /**
    * Builds a version map of type `mapType(sequencingType)` with one entry per leaf.
    *
    * @param entries Each leaf's raw, unquoted name parts, paired with its authorship sequence. Keys
    *                are serialized with [[serializeKey]], and the leaf paths must be distinct.
    * @param sequencingType The data type the sequences are cast to.
    */
-  private def fromEntries(entries: Seq[(Seq[String], Column)], sequencingType: DataType): Column = {
+  def fromEntries(entries: Seq[(Seq[String], Column)], sequencingType: DataType): Column = {
     if (entries.isEmpty) {
       // Without arguments, `map()` is `map<string, string>` under
       // spark.sql.legacy.createEmptyCollectionUsingStringType, which cannot be cast to struct or
@@ -89,9 +98,9 @@ private[pipelines] object Scd1VersionMap {
   /**
    * Builds a column that computes a row's version map from that row's column values.
    *
-   * Every leaf in `schema` receives an entry of `authorshipSequence`, except that a leaf selected
-   * by `ignoreNullSelection` is read by path from the row and receives a null entry when its value
-   * is null.
+   * Every leaf in `schema` receives an entry of `authorshipSequence`, except that a leaf in
+   * `omittedLeafPaths` receives a null entry, and any other leaf selected by `ignoreNullSelection`
+   * is read by path from the row and receives a null entry when its value is null.
    *
    * @param schema The user-data schema, without keys or framework columns, whose leaves receive
    *               version-map entries. Keys take each name part's spelling verbatim from this
@@ -99,6 +108,8 @@ private[pipelines] object Scd1VersionMap {
    *               same across runs. Its leaves selected by `ignoreNullSelection` must resolve by
    *               path in the DataFrame on which the returned column is evaluated.
    * @param ignoreNullSelection The selection identifying leaves whose null values are unauthored.
+   * @param omittedLeafPaths The leaf paths of `schema`, spelled as in it, that are not authored at
+   *                         `authorshipSequence`, such as leaves the row's source did not carry.
    * @param authorshipSequence The sequence at which the leaves of `schema` are considered authored.
    * @param sequencingType The data type of `authorshipSequence`.
    * @param resolver The resolver used for column-name matching.
@@ -107,6 +118,7 @@ private[pipelines] object Scd1VersionMap {
   def buildVersionMap(
       schema: StructType,
       ignoreNullSelection: ColumnSelection,
+      omittedLeafPaths: Set[Seq[String]],
       authorshipSequence: Column,
       sequencingType: DataType,
       resolver: Resolver): Column = {
@@ -116,7 +128,9 @@ private[pipelines] object Scd1VersionMap {
 
     val entries = AutoCdcSchemaUtils.flattenStructFieldPaths(schema).map { path =>
       val leafSequence =
-        if (ignoreNullLeafPaths.contains(path)) {
+        if (omittedLeafPaths.contains(path)) {
+          F.lit(null)
+        } else if (ignoreNullLeafPaths.contains(path)) {
           F.when(F.col(QuotingUtils.quoteNameParts(path)).isNotNull, authorshipSequence)
         } else {
           authorshipSequence

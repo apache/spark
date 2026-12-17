@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -58,7 +59,7 @@ import org.apache.spark.sql.types._
   group = "conditional_funcs")
 // scalastyle:on line.size.limit
 case class Coalesce(children: Seq[Expression])
-  extends ComplexTypeMergingExpression with ConditionalExpression {
+  extends ComplexTypeMergingExpression with ConditionalExpression with NoThrow {
 
   /** Coalesce is nullable if all of its children are nullable, or if it has no children. */
   override def nullable: Boolean = children.forall(_.nullable)
@@ -195,7 +196,7 @@ case class Coalesce(children: Seq[Expression])
   since = "2.0.0",
   group = "conditional_funcs")
 case class NullIf(left: Expression, right: Expression, replacement: Expression)
-  extends RuntimeReplaceable with InheritAnalysisRules {
+  extends RuntimeReplaceable with InheritAnalysisRules with NoThrow {
 
   def this(left: Expression, right: Expression) = {
     this(left, right,
@@ -281,12 +282,147 @@ private case class NullIfResult(predicate: Expression, value: Expression)
   group = "conditional_funcs")
 case class NullIfZero(input: Expression, replacement: Expression)
   extends RuntimeReplaceable with InheritAnalysisRules {
-  def this(input: Expression) = this(input, If(EqualTo(input, Literal(0)), Literal(null), input))
+  // Read twice, a nondeterministic input could compare unequal to zero and still return zero;
+  // a deterministic one reads the same value both times, so it keeps the plain `If`.
+  def this(input: Expression) = this(input,
+    if (input.deterministic) {
+      If(EqualTo(input, Literal(0)), Literal(null), input)
+    } else {
+      NullIfZeroResult(EqualTo(input, Literal(0)), input)
+    })
 
   override def parameters: Seq[Expression] = Seq(input)
 
   override protected def withNewChildInternal(newInput: Expression): Expression =
     copy(replacement = newInput)
+}
+
+/**
+ * Carries [[NullIfZero]]'s comparison with zero and its nondeterministic input through analysis, as
+ * [[NullIfResult]] does for [[NullIf]], so that the comparison is coerced and checked as in the
+ * plain `If`. It then becomes [[NullIfZeroOnce]], which reads the input once where the function is
+ * evaluated. A `With` would move the input into a projection under the operator instead, which is
+ * nondeterministic and stops the other conditions of a filter from being pushed down.
+ */
+private case class NullIfZeroResult(predicate: Expression, value: Expression)
+    extends RuntimeReplaceable with BinaryLike[Expression] {
+  override def left: Expression = predicate
+
+  override def right: Expression = value
+
+  override def nullable: Boolean = true
+
+  override def dataType: DataType = value.dataType
+
+  override lazy val replacement: Expression = {
+    // In the optimizer's copy of the plan every reference to a lambda variable holds a value of
+    // its own, which takes part in equality, so both sides are compared without those values.
+    def withoutHolders(e: Expression): Expression = e.transform {
+      case l: NamedLambdaVariable => l.copy(value = null)
+    }
+    val input = withoutHolders(value)
+    val isZero = withoutHolders(predicate).transformDown {
+      case e if e.canonicalized == input.canonicalized => NullIfZeroInput(value.dataType)
+    }
+    // The copies of the input can differ in expression IDs, as the two copies of a subquery do,
+    // so they are matched by their canonical form. Should none match, the comparison still reads
+    // the input, and the plain `If` is kept.
+    if (isZero.deterministic && isZero.references.isEmpty) {
+      NullIfZeroOnce(value, isZero)
+    } else {
+      If(predicate, Literal.create(null, value.dataType), value)
+    }
+  }
+
+  override protected def withNewChildrenInternal(
+      newPredicate: Expression,
+      newValue: Expression): NullIfZeroResult = {
+    copy(predicate = newPredicate, value = newValue)
+  }
+}
+
+/**
+ * Evaluates `input` once and returns null if `isZero`, which reads that value through
+ * [[NullIfZeroInput]], holds for it, or the value otherwise.
+ */
+private case class NullIfZeroOnce(input: Expression, isZero: Expression)
+    extends BinaryExpression with ConditionalExpression {
+  override def left: Expression = input
+
+  override def right: Expression = isZero
+
+  override def nullable: Boolean = true
+
+  override def dataType: DataType = input.dataType
+
+  // `isZero` is evaluated only on a non-null input, and over that value rather than the operator's
+  // input row, so it is kept away from subexpression elimination.
+  override def alwaysEvaluatedInputs: Seq[Expression] = input :: Nil
+
+  override def withNewAlwaysEvaluatedInputs(
+      alwaysEvaluatedInputs: Seq[Expression]): NullIfZeroOnce = {
+    copy(input = alwaysEvaluatedInputs.head)
+  }
+
+  override def branchGroups: Seq[Seq[Expression]] = Nil
+
+  override def eval(row: InternalRow): Any = {
+    val value = input.eval(row)
+    if (value != null && isZero.eval(new GenericInternalRow(Array[Any](value))) == true) {
+      null
+    } else {
+      value
+    }
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val inputGen = input.genCode(ctx)
+    val javaType = CodeGenerator.javaType(dataType)
+    // A field rather than a local, so that code `isZero` splits off into a method still sees it.
+    val inputValue = ctx.addMutableState(javaType, "nullIfZeroInput")
+    val inputState = SubExprEliminationState(
+      ExprCode(FalseLiteral, JavaCode.global(inputValue, dataType)))
+    // Each `NullIfZeroInput` reads the field, and no subexpression of the operator is reused.
+    val isZeroGen = ctx.withSubExprEliminationExprs(
+        isZero.collect { case i: NullIfZeroInput => ExpressionEquals(i) -> inputState }.toMap) {
+      Seq(isZero.genCode(ctx))
+    }.head
+    ev.copy(code = code"""
+      |${inputGen.code}
+      |boolean ${ev.isNull} = ${inputGen.isNull};
+      |$javaType ${ev.value} = ${inputGen.value};
+      |if (!${ev.isNull}) {
+      |  $inputValue = ${ev.value};
+      |  ${isZeroGen.code}
+      |  ${ev.isNull} = !${isZeroGen.isNull} && ${isZeroGen.value};
+      |}
+      """.stripMargin)
+  }
+
+  override def toString: String = s"nullifzero($input)"
+
+  override def sql: String = s"nullifzero(${input.sql})"
+
+  override protected def withNewChildrenInternal(
+      newInput: Expression,
+      newIsZero: Expression): NullIfZeroOnce = {
+    copy(input = newInput, isZero = newIsZero)
+  }
+}
+
+/**
+ * The value of [[NullIfZeroOnce]]'s input inside its `isZero`, at ordinal 0 of the row that
+ * `isZero` is evaluated over. Generated code reads it from the field `NullIfZeroOnce` fills. It is
+ * never null, as `isZero` is evaluated on a non-null input only.
+ */
+private case class NullIfZeroInput(dataType: DataType) extends LeafExpression {
+  override def nullable: Boolean = false
+
+  override def eval(input: InternalRow): Any = input.get(0, dataType)
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    throw SparkException.internalError("NullIfZeroInput is generated by NullIfZeroOnce only")
+  }
 }
 
 @ExpressionDescription(
@@ -392,7 +528,7 @@ case class Nvl2(expr1: Expression, expr2: Expression, expr3: Expression, replace
   since = "1.5.0",
   group = "predicate_funcs")
 case class IsNaN(child: Expression) extends UnaryExpression
-  with Predicate with ImplicitCastInputTypes {
+  with Predicate with ImplicitCastInputTypes with NoThrow {
 
   override def inputTypes: Seq[AbstractDataType] = Seq(TypeCollection(DoubleType, FloatType))
 
@@ -529,7 +665,7 @@ case class NaNvl(left: Expression, right: Expression)
   """,
   since = "1.0.0",
   group = "predicate_funcs")
-case class IsNull(child: Expression) extends UnaryExpression with Predicate {
+case class IsNull(child: Expression) extends UnaryExpression with Predicate with NoThrow {
   override def nullable: Boolean = false
 
   override def contextIndependentFoldable: Boolean = child.contextIndependentFoldable
@@ -567,7 +703,8 @@ case class IsNull(child: Expression) extends UnaryExpression with Predicate {
   """,
   since = "1.0.0",
   group = "predicate_funcs")
-case class IsNotNull(child: Expression) extends UnaryExpression with Predicate {
+case class IsNotNull(child: Expression)
+  extends UnaryExpression with Predicate with NoThrow {
   override def nullable: Boolean = false
 
   final override val nodePatterns: Seq[TreePattern] = Seq(NULL_CHECK)

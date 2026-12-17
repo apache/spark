@@ -30,14 +30,15 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Table, TableCapability}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read._
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, ReadLimit, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, WriteBuilder}
 import org.apache.spark.sql.execution.streaming.checkpointing.HDFSMetadataLog
-import org.apache.spark.sql.internal.connector.SupportsMetadata
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.{EvaluatesAllPushedPredicates, SupportsMetadata}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.Utils
 
 /**
@@ -62,8 +63,16 @@ class ColumnarTable(
 
   override def schema(): StructType = tableSchema
 
-  private lazy val tableCapabilities =
-    createDataSource(withTableOptions(CaseInsensitiveStringMap.empty())).capabilities()
+  // The streams of the scans of the table return the columns of their read schemas: their stream
+  // readers get these columns, and return exactly them, see ColumnarScan. The native data sources,
+  // which implement ColumnarDataSource, check the schema of the data of each partition against it
+  // (see NativePartitionReader), and fail the read otherwise.
+  private lazy val tableCapabilities = {
+    val capabilities = new util.HashSet[TableCapability](
+      createDataSource(withTableOptions(CaseInsensitiveStringMap.empty())).capabilities())
+    capabilities.add(TableCapability.STREAMING_COLUMN_PRUNING)
+    util.Collections.unmodifiableSet(capabilities)
+  }
 
   override def capabilities(): util.Set[TableCapability] = tableCapabilities
 
@@ -91,6 +100,9 @@ class ColumnarScanBuilder(
     schema: StructType,
     createDataSource: () => ColumnarDataSource)
   extends ScanBuilder
+  with SupportsPushDownV2Filters
+  // Spark evaluates all the predicates after the scan, see `pushPredicates`.
+  with EvaluatesAllPushedPredicates
   with SupportsPushDownLimit
   with SupportsPushDownRequiredColumns {
 
@@ -100,11 +112,18 @@ class ColumnarScanBuilder(
   // batch, and its data source may not support batch scans at all.
   private var planner: ColumnarBatchPlanner = _
 
+  // Whether the predicates were pushed, which the scan does at most once, as the header promises
+  // for push_domains.
+  private var predicatesPushed = false
+  private var pushed: Array[Predicate] = Array.empty
+  private var usedDomains: Seq[ColumnDomain] = Nil
   private var pushedLimit: Option[Int] = None
   // The limit passed to the reader, and whether the reader applies it.
   private var limitResult: Option[(Int, Boolean)] = None
   // The top-level columns that the query needs, if fewer than those of the schema.
   private var requiredSchema: Option[StructType] = None
+  // Whether the columns were pruned.
+  private var pruned = false
 
   private def batchPlanner: ColumnarBatchPlanner = {
     if (planner == null) {
@@ -112,6 +131,34 @@ class ColumnarScanBuilder(
     }
     planner
   }
+
+  override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+    // Spark pushes all the predicates at once, since the builder does not support iterative
+    // pushdown.
+    if (predicatesPushed) {
+      throw SparkException.internalError("The predicates of a scan were pushed again.")
+    }
+    predicatesPushed = true
+    // A data source that takes no domain gets no planner for them: Spark would create its reader
+    // while it optimizes the query, and derive domains only to drop them.
+    if (SQLConf.get.nativeDataSourceFilterPushdownEnabled && dataSource.supportsDomainPushdown()) {
+      val derived = ColumnDomains.derive(predicates.toSeq, schema)
+      if (derived.domains.nonEmpty) {
+        val used = batchPlanner.pushDomains(derived.domains)
+        if (used.length != derived.domains.length) {
+          throw SparkException.internalError(
+            s"Expected ${derived.domains.length} answers for the domains, but got ${used.length}.")
+        }
+        usedDomains = derived.domains.zip(used).collect { case (domain, true) => domain }
+        pushed = derived.pushedPredicates(used)
+      }
+    }
+    // Spark evaluates all the predicates again after reading: a data source only skips data with
+    // the domains, and may return rows for which the predicates are not true.
+    predicates
+  }
+
+  override def pushedPredicates(): Array[Predicate] = pushed
 
   override def pushLimit(limit: Int): Boolean = limitResult match {
     // Spark can push a limit more than once, for example the limit of LIMIT ... OFFSET, but the
@@ -137,14 +184,24 @@ class ColumnarScanBuilder(
     // reader.
     val required =
       StructType(requiredSchema.fieldNames.flatMap(name => schema.find(_.name == name)))
-    if (required.length < schema.length) {
-      this.requiredSchema = Some(required)
+    if (!pruned) {
+      // The columns are pruned at most once, since the scan asks the reader once, as the header
+      // promises, though Spark prunes the columns of a scan builder once anyway.
+      pruned = true
+      if (required.length < schema.length) {
+        this.requiredSchema = Some(required)
+      }
+    } else if (!required.fieldNames.toSet.subsetOf(
+        this.requiredSchema.getOrElse(schema).fieldNames.toSet)) {
+      throw SparkException.internalError(
+        "The columns of a scan were pruned again, with columns that it does not read.")
     }
   }
 
   // The scan takes over the planner, so it is built once.
   private lazy val scan = new ColumnarScan(
-    shortName, schema, requiredSchema, dataSource, Option(planner), pushedLimit)
+    shortName, schema, requiredSchema, dataSource, Option(planner), pushed, usedDomains,
+    pushedLimit)
 
   override def build(): Scan = scan
 }
@@ -159,6 +216,8 @@ class ColumnarScanBuilder(
  *                       full schema
  * @param pushedDownPlanner the planner that the operations were pushed down to, if any. Otherwise,
  *                          the scan creates one when its batch is planned.
+ * @param pushedPredicates the predicates whose domains the data source uses
+ * @param pushedDomains the domains that the data source uses
  */
 class ColumnarScan(
     shortName: String,
@@ -166,6 +225,8 @@ class ColumnarScan(
     requiredSchema: Option[StructType],
     dataSource: ColumnarDataSource,
     pushedDownPlanner: Option[ColumnarBatchPlanner],
+    pushedPredicates: Array[Predicate],
+    pushedDomains: Seq[ColumnDomain],
     pushedLimit: Option[Int])
   extends Scan with SupportsMetadata {
 
@@ -193,8 +254,11 @@ class ColumnarScan(
   }
 
   override def getMetaData(): Map[String, String] = {
-    Map("ReadSchema" -> readSchema().simpleString) ++
-      pushedLimit.map(limit => "PushedLimit" -> s"LIMIT $limit")
+    Map(
+      "PushedFilters" -> pushedPredicates.mkString("[", ", ", "]"),
+      "ReadSchema" -> readSchema().simpleString
+    ) ++ pushedLimit.map(limit => "PushedLimit" -> s"LIMIT $limit") ++
+      Option.when(pushedDomains.nonEmpty)("PushedDomains" -> pushedDomains.mkString("[", "; ", "]"))
   }
 }
 
@@ -214,12 +278,12 @@ class ColumnarBatchScan(planner: ColumnarBatchPlanner) extends Batch {
 case class ColumnarStreamOffset(json: String) extends Offset
 
 /**
- * The micro-batch stream of a [[ColumnarDataSource]]. It supports admission control only so that
- * the reader gets the offset that each micro-batch starts after, the end of the last one, for
- * every trigger: its default read limit reads all the available data. With
- * `Trigger.AvailableNow`, Spark runs micro-batches up to the first latest offset that Spark asks
- * for, rather than wrapping the stream in one that asks for the latest offset from the initial
- * offset.
+ * The micro-batch stream of a [[ColumnarDataSource]]. The reader gets the starting progress
+ * boundary of each micro-batch, the end of the last one, for every trigger, and the limit on the
+ * data of a micro-batch, its default read limit, all the available data unless it limits it. With
+ * `Trigger.AvailableNow`, Spark runs micro-batches up to the first latest offset without a limit
+ * that Spark asks for, rather than wrapping the stream in one that asks for the latest offset from
+ * the initial offset: in one micro-batch, or within the limit in several.
  *
  * @param checkpointLocation the location of the checkpoint of the source, where the stream keeps
  *                           the initial offset, under `ColumnarMicroBatchStream.InitialOffsetLog`
@@ -237,11 +301,22 @@ class ColumnarMicroBatchStream(reader: ColumnarStreamReader, checkpointLocation:
   @GuardedBy("this")
   private var plannedPartitions: Try[Array[InputPartition]] = _
 
-  // The offset that the reader returned last, which the progress of the query reports.
+  // The latest offset without a limit that the reader returned last, which the progress of the
+  // query reports.
   @volatile private var lastLatestOffset: Offset = _
+  // The limit on the data of each micro-batch, asked once, when the query starts. Spark asks for
+  // it before it records the streams to stop when the query stops, so a stream whose limit fails
+  // stops its reader itself.
+  private lazy val readLimit = try {
+    reader.defaultReadLimit()
+  } catch {
+    case e: Throwable =>
+      try reader.stop() catch { case stopError: Throwable => e.addSuppressed(stopError) }
+      throw e
+  }
   // Whether the trigger is Trigger.AvailableNow.
   @volatile private var availableNow = false
-  // The end of the run with Trigger.AvailableNow: the first latest offset asked.
+  // The end of the run with Trigger.AvailableNow: the first latest offset without a limit asked.
   @volatile private var availableNowEnd: Offset = _
   // Spark asks for the initial offset for the start of the first latest offset, and again to plan
   // the first micro-batch, which both get the same offset. The reader is only asked when the
@@ -265,17 +340,27 @@ class ColumnarMicroBatchStream(reader: ColumnarStreamReader, checkpointLocation:
       "latestOffset(Offset, ReadLimit) should be called instead of latestOffset().")
   }
 
+  override def getDefaultReadLimit: ReadLimit = readLimit
+
   override def latestOffset(start: Offset, limit: ReadLimit): Offset = {
-    val latest = if (availableNow && availableNowEnd != null) {
-      availableNowEnd
+    def ask(limit: ReadLimit, runEnd: Option[Offset]): Offset =
+      ColumnarStreamOffset(reader.latestOffset(start.json(), limit, runEnd.map(_.json())))
+    // The latest offset without a limit, which the progress reports: with Trigger.AvailableNow,
+    // the end of the run, asked once, and otherwise asked for each micro-batch.
+    val latest = if (!availableNow) {
+      ask(ReadLimit.allAvailable(), None)
     } else {
-      ColumnarStreamOffset(reader.latestOffset(start.json()))
-    }
-    if (availableNow) {
-      availableNowEnd = latest
+      if (availableNowEnd == null) availableNowEnd = ask(ReadLimit.allAvailable(), None)
+      availableNowEnd
     }
     lastLatestOffset = latest
-    latest
+    // When the latest offset without a limit is the start, as Spark compares offsets, there is no
+    // data after the start to limit, so the reader is not asked again with the limit.
+    if (limit == ReadLimit.allAvailable() || latest.json() == start.json()) {
+      latest
+    } else {
+      ask(limit, Option(availableNowEnd))
+    }
   }
 
   override def prepareForTriggerAvailableNow(): Unit = {
@@ -295,9 +380,7 @@ class ColumnarMicroBatchStream(reader: ColumnarStreamReader, checkpointLocation:
     }
   }
 
-  override def createReaderFactory(): PartitionReaderFactory = {
-    new ColumnarStreamPartitionReaderFactory(reader)
-  }
+  override def createReaderFactory(): PartitionReaderFactory = reader.readerFactory()
 
   override def deserializeOffset(json: String): Offset = ColumnarStreamOffset(json)
 
@@ -356,11 +439,4 @@ abstract class ColumnarOnlyPartitionReaderFactory extends PartitionReaderFactory
   }
 
   override def supportColumnarReads(partition: InputPartition): Boolean = true
-}
-
-class ColumnarStreamPartitionReaderFactory(reader: ColumnarStreamReader)
-  extends ColumnarOnlyPartitionReaderFactory {
-  override def createColumnarReader(partition: InputPartition): PartitionReader[ColumnarBatch] = {
-    reader.read(partition)
-  }
 }

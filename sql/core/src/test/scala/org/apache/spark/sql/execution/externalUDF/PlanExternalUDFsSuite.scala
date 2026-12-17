@@ -24,8 +24,8 @@ import org.apache.spark.{SparkConf, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, QueryTest}
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayTransform, Attribute,
-  AttributeReference, AttributeSet, CreateArray, EqualTo, Expression,
-  ExternalUserDefinedFunction, GreaterThan, IsNull, Lag, LambdaFunction, Literal,
+  AttributeReference, AttributeSet, CreateArray, EqualTo, EvalOnlyWhen, Expression,
+  ExternalUserDefinedFunction, GreaterThan, If, IsNull, Lag, LambdaFunction, Literal,
   NamedArgumentExpression, NamedLambdaVariable, UnspecifiedFrame, WindowExpression,
   WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, BinaryNode, ExecuteExternalUDF,
   Filter, Join, JoinHint, LocalLimit, LocalRelation, LogicalPlan, MapPartitionsExternalUDF, Project,
   Range, Window}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, StructField,
@@ -349,11 +350,12 @@ class PlanExternalUDFsSuite extends QueryTest with SharedSparkSession {
     checkError(
       exception = exception,
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`tooFewInputTypes`",
         "expectedNum" -> "1",
         "actualNum" -> "2",
-        "docroot" -> "https://spark.apache.org/docs/latest"))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("external UDF input types reject more declarations than arguments") {
@@ -372,11 +374,12 @@ class PlanExternalUDFsSuite extends QueryTest with SharedSparkSession {
     checkError(
       exception = exception,
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`tooManyInputTypes`",
         "expectedNum" -> "2",
         "actualNum" -> "1",
-        "docroot" -> "https://spark.apache.org/docs/latest"))
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
   }
 
   test("an external UDF in a higher-order function lambda is rejected") {
@@ -830,5 +833,27 @@ class PlanExternalUDFsSuite extends QueryTest with SharedSparkSession {
         "joinType" -> Inner.sql,
         "leftPlan" -> "Range (0, 10, step=1, splits=Some(1))",
         "rightPlan" -> "Range (0, 10, step=1, splits=Some(1))"))
+  }
+
+  test("SPARK-61482: an external UDF inside an EvalOnlyWhen marker gets the condition") {
+    val u = udf("inv", workerSpec("inv"), Seq(input))
+    val cond = IsNull(input)
+    val plan = Project(
+      Seq(Alias(If(cond, EvalOnlyWhen(cond, u), Literal.create(null, IntegerType)), "r")()),
+      relation)
+    val node = singleEvalNode(extract(plan))
+    assert(node.evalCondition.contains(cond))
+  }
+
+  test("SPARK-61482: an external UDF also used outside a marker gets no condition") {
+    val u = udf("inv", workerSpec("inv"), Seq(input))
+    val cond = IsNull(input)
+    val plan = Project(
+      Seq(
+        Alias(If(cond, EvalOnlyWhen(cond, u), Literal.create(null, IntegerType)), "r")(),
+        Alias(u, "s")()),
+      relation)
+    val node = singleEvalNode(extract(plan))
+    assert(node.evalCondition.isEmpty)
   }
 }

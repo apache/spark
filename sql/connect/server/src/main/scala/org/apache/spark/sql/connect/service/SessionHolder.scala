@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connect.service
 
 import java.nio.file.Path
+import java.time.Duration
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap, TimeUnit}
 
 import scala.collection.mutable
@@ -105,14 +106,17 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   private val activeOperationIds: mutable.Set[String] = mutable.Set.empty
 
   // Cache of inactive operations for this session, either completed, interrupted or abandoned.
-  private lazy val inactiveOperations: Cache[String, TerminationInfo] =
+  private lazy val inactiveOperations: Cache[String, TerminationInfo] = {
+    val expirationMins =
+      SparkEnv.get.conf.get(Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS)
     CacheBuilder
       .newBuilder()
       .ticker(Ticker.systemTicker())
-      .expireAfterAccess(
-        SparkEnv.get.conf.get(Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS),
-        TimeUnit.MINUTES)
+      // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+      // the behavior of the old expireAfterAccess(duration, unit) overload.
+      .expireAfterAccess(Duration.ofNanos(TimeUnit.MINUTES.toNanos(expirationMins)))
       .build[String, TerminationInfo]()
+  }
 
   // The cache that maps an error id to a throwable. The throwable in cache is independent to
   // each other.
@@ -120,7 +124,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     .newBuilder()
     .ticker(Ticker.systemTicker())
     .maximumSize(ERROR_CACHE_SIZE)
-    .expireAfterAccess(ERROR_CACHE_TIMEOUT_SEC, TimeUnit.SECONDS)
+    .expireAfterAccess(Duration.ofSeconds(ERROR_CACHE_TIMEOUT_SEC))
     .build[String, Throwable]()
 
   val eventManager: SessionEventsManager = SessionEventsManager(this, new SystemClock())

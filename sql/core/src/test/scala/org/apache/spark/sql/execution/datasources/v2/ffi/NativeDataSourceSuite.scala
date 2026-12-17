@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.execution.datasources.v2.ffi
 
-import java.io.File
+import java.io.{ByteArrayOutputStream, File, ObjectOutputStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{AccessDeniedException, Files, NoSuchFileException, Paths}
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -30,37 +30,50 @@ import java.util.zip.{ZipException, ZipFile}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
+import scala.reflect.ClassTag
 
+import org.apache.arrow.c.{ArrowArray, ArrowArrayStream, ArrowSchema, CDataDictionaryProvider, Data}
+import org.apache.arrow.memory.BufferAllocator
+import org.apache.arrow.vector.{BigIntVector, VectorSchemaRoot}
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.{SPARK_VERSION, SparkClassNotFoundException, SparkFiles, SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException, TestUtils}
+import org.apache.spark.{SPARK_VERSION, SparkClassNotFoundException, SparkException, SparkFiles, SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException, TaskContext, TaskKilledException, TestUtils}
 import org.apache.spark.api.python.{PythonBroadcast, SimplePythonFunction}
 import org.apache.spark.broadcast.Broadcast
-import org.apache.spark.sql.{AnalysisException, IntegratedUDFTestUtils, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, Dataset, IntegratedUDFTestUtils, QueryTest, Row}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.classic.{DataFrame, SparkSession}
 import org.apache.spark.sql.connector.catalog.SupportsRead
-import org.apache.spark.sql.connector.read.SupportsPushDownRequiredColumns
-import org.apache.spark.sql.connector.read.streaming.{Offset, ReadLimit, SupportsAdmissionControl}
+import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, FieldReference, LiteralValue}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
+import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, SupportsArrowStreamRead, SupportsPushDownRequiredColumns}
+import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, ReadLimit, SupportsAdmissionControl}
+import org.apache.spark.sql.connector.write.PhysicalWriteInfoImpl
 import org.apache.spark.sql.execution.WholeStageCodegenExec
 import org.apache.spark.sql.execution.datasources.DataSource
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
-import org.apache.spark.sql.execution.datasources.v2.columnar.{ColumnarBatchScan, ColumnarMicroBatchStream, ColumnarScan, ColumnarStreamOffset}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, MicroBatchScanExec, V2TableWriteExec}
+import org.apache.spark.sql.execution.datasources.v2.columnar.{ColumnarBatchScan, ColumnarBatchWrite, ColumnarMicroBatchStream, ColumnarScan, ColumnarScanBuilder, ColumnarStreamingWrite, ColumnarStreamOffset}
 import org.apache.spark.sql.execution.datasources.v2.python.{PythonDataSourceV2, UserDefinedPythonDataSource}
+import org.apache.spark.sql.execution.python.ArrowEvalPythonExec
+import org.apache.spark.sql.execution.streaming.runtime.StreamingQueryWrapper
 import org.apache.spark.sql.execution.vectorized.ReusedArrowColumnVector
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.{ThreadUtils, Utils}
+import org.apache.spark.sql.util.{ArrowUtils, CaseInsensitiveStringMap}
+import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch}
+import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.unsafe.Platform
+import org.apache.spark.util.{TaskInputThreads, ThreadUtils, Utils}
 
 /**
  * Tests native data sources with the library in `native-datasource/test_native_datasource.cc`,
  * compiled with the C++ compiler of the machine by [[NativeDataSourceTestUtils]]. The tests that
  * load a library are skipped when there is no C++ compiler, or before Java 22.
  */
+@DataSourceV2Test
 class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
   import NativeDataSourceTestUtils._
 
@@ -83,6 +96,12 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     compile("test_native_datasource_ne", "-DNO_LAST_ERROR", "-DNAME_PREFIX=\"ne_\"")
   private lazy val smallTableLibrary = compile("test_native_datasource_small",
     "-DTABLE_SIZE=offsetof(SparkDsLibrary,read)", "-DNAME_PREFIX=\"small_\"")
+  // A library built against the header before default_read_limit, whose table ends before it.
+  private lazy val noReadLimitLibrary = compile("test_native_datasource_nrl",
+    "-DTABLE_SIZE=offsetof(SparkDsLibrary,default_read_limit)", "-DNAME_PREFIX=\"nrl_\"")
+  // Built as against a header without push_domains, the last function of the table.
+  private lazy val noDomainsLibrary = compile("test_native_datasource_nd",
+    "-DTABLE_SIZE=offsetof(SparkDsLibrary,push_domains)", "-DNAME_PREFIX=\"nd_\"")
   private lazy val failingInitLibrary =
     compile("test_native_datasource_if", "-DINIT_FAILURE=1", "-DNAME_PREFIX=\"if_\"")
   private lazy val noTableLibrary =
@@ -106,9 +125,50 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     session
   }
 
+  // The test libraries record the calls that the order of the calls of the header rules out,
+  // which fail the test that made them.
+  // Each test also checks that the buffers of its readers are freed, see checkReadersFreed, also
+  // when it fails, and only those of its own readers: a reader that a failing test leaves behind
+  // is reported with the failure of that test, and does not fail the next one.
   private def nativeTest(name: String)(f: => Unit): Unit = test(name) {
     assume(toolchain.isDefined, "A C++ compiler and Java 22 or later are required.")
-    try f finally SparkSession.setActiveSession(spark)
+    val earlierReaders = readerAllocators()
+    try {
+      try {
+        checkingOrderOfCalls(f)
+      } catch {
+        case e: Throwable =>
+          try {
+            checkReadersFreed(earlierReaders)
+          } catch {
+            case leak: Throwable => e.addSuppressed(leak)
+          }
+          throw e
+      }
+      checkReadersFreed(earlierReaders)
+    } finally {
+      SparkSession.setActiveSession(spark)
+    }
+  }
+
+  /**
+   * Checks that the buffers of the readers of native data sources are freed. A reader closed while
+   * the batch that it returned may still be read, as before the end of its stream in a task with a
+   * thread that the task does not wait for, or outside of a task, frees the buffers of the batch
+   * once it is unreachable. Each test checks that they are freed after it, so that a test that
+   * leaks a reader fails, and the readers of a test are freed before the next test, see
+   * readerAndAllocator, and before the suites that run next in this JVM, which may count the
+   * memory of Arrow. `earlierReaders` are those that were not freed before the test, which a
+   * failed test may have left behind, and which it does not check.
+   */
+  private def checkReadersFreed(earlierReaders: Set[BufferAllocator]): Unit = {
+    if ((readerAllocators() -- earlierReaders).nonEmpty) {
+      eventually(timeout(1.minute), interval(100.milliseconds)) {
+        System.gc()
+        val readers = readerAllocators() -- earlierReaders
+        assert(readers.isEmpty, readers.map(a => s"${a.getName}: ${a.getAllocatedMemory} bytes"))
+      }
+    }
   }
 
   // Checks the answer without converting the DataFrame to an RDD: a job outside of a SQL
@@ -128,6 +188,31 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     }.get
   }
 
+  /** The allocators of the readers of native data sources that are not freed yet. */
+  private def readerAllocators(): Set[BufferAllocator] = {
+    ArrowUtils.rootAllocator.getChildAllocators.asScala
+      .filter(_.getName.startsWith("native data source ")).toSet
+  }
+
+  /**
+   * Creates the reader of a partition of the batch scan of `df`, and returns it with the allocator
+   * of its buffers, which the reader closes once it frees them.
+   */
+  private def readerAndAllocator(
+      df: DataFrame,
+      partition: Int = 0): (PartitionReader[ColumnarBatch], BufferAllocator) = {
+    val batch = scan(df).toBatch
+    val (factory, partitions) = (batch.createReaderFactory(), batch.planInputPartitions())
+    val before = readerAllocators()
+    val reader = factory.createColumnarReader(partitions(partition))
+    val created = readerAllocators() -- before
+    if (created.size != 1) {
+      reader.close()
+      fail(s"The reader has ${created.size} allocators.")
+    }
+    (reader, created.head)
+  }
+
   private def expectedRow(id: Long): Row = Row(
     id,
     (id % 3).toInt,
@@ -136,6 +221,19 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     id % 2 == 0,
     Date.valueOf(LocalDate.ofEpochDay(id)),
     Timestamp.from(Instant.ofEpochSecond(id)))
+
+  /** Checks the failure of a next called once the reader of native_range was closed. */
+  private def checkClosed(e: Throwable): Unit = e match {
+    case e: SparkRuntimeException =>
+      checkError(
+        exception = e,
+        condition = "NATIVE_DATA_SOURCE_ERROR",
+        parameters = Map(
+          "action" -> "read",
+          "name" -> "native_range",
+          "msg" -> "The partition reader is closed."))
+    case _ => fail(s"Unexpected failure: $e", e)
+  }
 
   /** Finds the error with the given condition among the causes of a failure. */
   private def findError(e: Throwable, condition: String): SparkThrowable = {
@@ -263,7 +361,11 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     NativeStreamWriters.register("query", first)
     NativeStreamWriters.register("other query", other)
     assert(released.isEmpty)
+    // Closed before the query creates its next stream writer.
+    NativeStreamWriters.closePrevious("query")
+    assert(released == Seq(1L))
     NativeStreamWriters.register("query", second)
+    NativeStreamWriters.closePrevious("new query")
     assert(released == Seq(1L))
     second.close()
     other.close()
@@ -366,9 +468,11 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
       (0L until 6L).map(id => Row(id, if (id % 5 == 0) null else s"n$id")))
 
     // The Arrow schema does not have the collation, which applies to the data that Spark reads.
+    // A data source compares strings by their bytes, so the column has no domain.
     val collated = session.read.schema("id BIGINT, name STRING COLLATE UTF8_LCASE")
       .format("native_range").option("end", "6").load()
     checkRows(collated.filter("name = 'N1'"), Seq(Row(1L, "n1")))
+    assert(scan(collated.filter("name = 'N1'")).getMetaData()("PushedFilters") == "[]")
 
     val e = intercept[Exception] {
       session.read.schema("id INT").format("native_range").load().collect()
@@ -456,6 +560,121 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     assert(scan(pruned).toBatch.createReaderFactory().isInstanceOf[NativePartitionReaderFactory])
   }
 
+  nativeTest("push down the domains of filtered columns") {
+    val file = new File(Utils.createTempDir(), "domains")
+    def readIn(session: SparkSession, options: (String, String)*): DataFrame = {
+      file.delete()
+      range(session, Seq("end" -> "45", "domains_path" -> file.getPath) ++ options: _*)
+    }
+    def read(options: (String, String)*): DataFrame = {
+      readIn(newSession(defaultPackage), options: _*)
+    }
+    // The domains that the library got: for each, the path of the column, whether null and NaN are
+    // in the domain, and the ranges.
+    def received(): Seq[String] = Files.readAllLines(file.toPath, UTF_8).asScala.toSeq
+
+    // The library reads the blocks of 10 rows whose ids may match, [10, 20) and [20, 30), with all
+    // their rows, and Spark filters the rows after reading.
+    val df = read().filter("id > 13 AND id < 27")
+    checkRows(df, (14L until 27L).map(expectedRow))
+    assert(received() == Seq("0 - - (13,27)"))
+    assert(scan(df).toBatch.planInputPartitions().length == 2)
+    val pushed = scan(df).getMetaData()("PushedFilters")
+    assert(pushed.contains("id > 13") && pushed.contains("id < 27"), pushed)
+    assert(scan(df).getMetaData()("PushedDomains") == "[id: (13L, 27L)]")
+
+    // The library gets the domains of the other columns too, and only uses the one of id, so the
+    // filters on the others are not shown as pushed.
+    val other = read().filter("id < 5 AND name = 'n3'")
+    checkRows(other, Seq(expectedRow(3L)))
+    assert(received() == Seq("0 - - (-inf,5)", "2 - - [n3,n3]"))
+    assert(scan(other).getMetaData()("PushedDomains") == "[id: (-inf, 5L)]")
+    assert(!scan(other).getMetaData()("PushedFilters").contains("name"))
+    val all = read("use_domains" -> "all").filter("id < 5 AND name = 'n3'")
+    checkRows(all, Seq(expectedRow(3L)))
+    assert(scan(all).getMetaData()("PushedFilters").contains("name = 'n3'"))
+    // A library that uses no domain reads all the data.
+    val none = read("use_domains" -> "none").filter("id > 40")
+    checkRows(none, (41L until 45L).map(expectedRow))
+    assert(scan(none).getMetaData()("PushedFilters") == "[]")
+    assert(!scan(none).getMetaData().contains("PushedDomains"))
+    assert(scan(none).toBatch.planInputPartitions().length == 2)
+
+    // NaN is greater than any other value, so it is in the domain of value > 10.
+    val doubles = read().filter("value > 10.0")
+    checkRows(doubles, (21L until 45L).map(expectedRow))
+    assert(received() == Seq("3 - nan (10,+inf)"))
+    // LIKE 'n1%' is STARTS_WITH(name, 'n1'): the strings from 'n1', up to 'n2' excluded.
+    val prefixed = read().filter("name LIKE 'n1%'")
+    checkRows(prefixed, Seq(1L, 11L, 12L, 13L, 14L, 16L, 17L, 18L, 19L).map(expectedRow))
+    assert(received() == Seq("2 - - [n1,n2)"))
+    // A field of a struct, and timestamps, in microseconds.
+    val nested = read("extra" -> "struct").filter("st.a >= 40 AND ts < timestamp_seconds(42)")
+    checkRows(nested.select("id"), Seq(Row(40L), Row(41L)))
+    assert(received() == Seq("6 - - (-inf,42000000)", "7.0 - - [40,+inf)"))
+    // A domain without values: the library reads nothing.
+    val empty = read().filter("id < 5 AND id > 10")
+    checkRows(empty, Nil)
+    assert(received() == Seq("0 - - "))
+    assert(scan(empty).toBatch.planInputPartitions().isEmpty)
+    // Domains with null, and with more than one range: the library reads the blocks that one of
+    // the ranges of id may match.
+    val nullSafe = read().filter("NOT (id <=> 5)")
+    checkRows(nullSafe, (0L until 45L).filter(_ != 5).map(expectedRow))
+    assert(received() == Seq("0 null - (-inf,5) (5,+inf)"))
+    val nullNames = read().filter("name IS NULL")
+    checkRows(nullNames, (0L until 45L by 5).map(expectedRow))
+    assert(received() == Seq("2 null - "))
+    val notIn = read().filter("id NOT IN (5, 20)")
+    checkRows(notIn, (0L until 45L).filter(id => id != 5 && id != 20).map(expectedRow))
+    assert(received() == Seq("0 - - (-inf,5) (5,20) (20,+inf)"))
+    val between = read().filter("id < 3 OR (id > 22 AND id < 25)")
+    checkRows(between, Seq(0L, 1L, 2L, 23L, 24L).map(expectedRow))
+    assert(received() == Seq("0 - - (-inf,3) (22,25)"))
+    assert(scan(between).toBatch.planInputPartitions().length == 2)
+    // Filters on other expressions are not pushed: Spark evaluates them.
+    val functions = read().filter("id % 7 = 0 AND upper(name) = 'N14'")
+    checkRows(functions, Seq(expectedRow(14L)))
+    val notPushed = scan(functions).getMetaData()("PushedFilters")
+    assert(!notPushed.contains("%") && !notPushed.contains("UPPER"), notPushed)
+
+    // A library compares strings by their bytes, so a column of a non-binary collation gets no
+    // domain, even for a library that uses all the domains.
+    file.delete()
+    val collated = newSession(defaultPackage).read
+      .schema("id BIGINT, name STRING COLLATE UTF8_LCASE").format("native_range")
+      .options(Map("end" -> "6", "domains_path" -> file.getPath, "use_domains" -> "all")).load()
+      .filter("name = 'N1' AND id < 5")
+    checkRows(collated, Seq(Row(1L, "n1")))
+    assert(received() == Seq("0 - - (-inf,5)"))
+    assert(!scan(collated).getMetaData()("PushedFilters").contains("name"))
+
+    val session = newSession(defaultPackage)
+    session.conf.set(SQLConf.NATIVE_DATA_SOURCE_FILTER_PUSHDOWN_ENABLED.key, "false")
+    val disabled = readIn(session).filter("id > 40")
+    checkRows(disabled, (41L until 45L).map(expectedRow))
+    assert(!file.exists())
+    assert(scan(disabled).getMetaData()("PushedFilters") == "[]")
+  }
+
+  nativeTest("push no domain to a library built against a header without push_domains") {
+    val file = new File(Utils.createTempDir(), "domains")
+    val session = newSession(createPackage(noDomainsLibrary, dataSources("nd_")))
+    val df = session.read.format("nd_native_range")
+      .options(Map("end" -> "20", "domains_path" -> file.getPath)).load().filter("id > 15")
+    checkRows(df, (16L until 20L).map(expectedRow))
+    // push_domains is set in the table of the library, but after its end.
+    assert(!file.exists())
+    assert(scan(df).getMetaData()("PushedFilters") == "[]")
+    // Nor does Spark create a reader to push them down while it optimizes the query: a reader
+    // that the library cannot create only fails the read.
+    val noReader = session.read.format("nd_native_range")
+      .options(Map("end" -> "20", "zero" -> "create_reader")).load().filter("id > 15")
+    noReader.queryExecution.optimizedPlan
+    val e = intercept[Exception](noReader.collect())
+    assert(Utils.exceptionString(e).contains("create_reader returned a NULL handle."))
+  }
+
   nativeTest("read maps whose entry fields have other names") {
     // The library names the fields of the entries `keys` and `values`, as arrow-rs does.
     val df = range(newSession(defaultPackage), "end" -> "3", "extra" -> "map").select("id", "m")
@@ -490,20 +709,66 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     assert(scan(nested).readSchema() == StructType.fromDDL("st STRUCT<a: BIGINT, b: STRING>"))
   }
 
+  nativeTest("read the columns at the addresses of their buffers, and decimals as longs") {
+    val df = range(newSession(defaultPackage), "end" -> "10", "partitions" -> "1",
+      "extra" -> "decimal")
+    assert(df.schema("d").dataType == DecimalType(10, 2))
+    checkRows(df, (0L until 10L).map { id =>
+      Row.fromSeq(expectedRow(id).toSeq :+ java.math.BigDecimal.valueOf(id * 100, 2))
+    })
+    val batch = scan(df).toBatch
+    val reader = batch.createReaderFactory().createColumnarReader(batch.planInputPartitions().head)
+    try {
+      assert(reader.next())
+      val columns = (0 until reader.get().numCols()).map(reader.get().column)
+      // The columns of all these types read their buffers through a subclass of
+      // NativeColumnVector.
+      columns.foreach { column =>
+        assert(column.isInstanceOf[NativeColumnVector] &&
+          column.getClass != classOf[NativeColumnVector], column.getClass.getName)
+      }
+      // The decimals hold their unscaled longs, as those of Spark's own column vectors do.
+      (0 until reader.get().numRows()).foreach { row =>
+        assert(columns.last.getDecimal(row, 10, 2).toDebugString ===
+          s"Decimal(compact, ${row * 100}, 10, 2)")
+      }
+    } finally {
+      reader.close()
+    }
+  }
+
   nativeTest("reject the data that has nulls where the schema to read has none") {
     // The column name is null for the ids that are multiples of 5.
     val session = newSession(defaultPackage)
-    val e = intercept[Exception] {
-      session.read.schema("id BIGINT, name STRING NOT NULL").format("native_range")
-        .option("end", "4").load().collect()
-    }
-    checkError(
+    def checkNullError(e: Throwable): Unit = checkError(
       exception = findError(e, "NATIVE_DATA_SOURCE_ERROR"),
       condition = "NATIVE_DATA_SOURCE_ERROR",
       parameters = Map(
         "action" -> "read",
         "name" -> "native_range",
         "msg" -> "The column name has a null, but the schema to read declares it not nullable."))
+    checkNullError(intercept[Exception] {
+      session.read.schema("id BIGINT, name STRING NOT NULL").format("native_range")
+        .option("end", "4").load().collect()
+    })
+    // A batch that is rejected after others were read: the second partition reads the ids 6-7,
+    // 8-9 and 10-11, and the name of id 10 is null.
+    val df = session.read.schema("id BIGINT, name STRING NOT NULL").format("native_range")
+      .options(Map("end" -> "12", "partitions" -> "2", "batch_size" -> "2")).load()
+    val batch = scan(df).toBatch
+    val reader = batch.createReaderFactory().createColumnarReader(batch.planInputPartitions()(1))
+    try {
+      assert(reader.next() && reader.next())
+      assert(reader.get().numRows() == 2)
+      assert(reader.get().column(1).getUTF8String(1).toString == "n9")
+      checkNullError(intercept[Exception](reader.next()))
+      // The batch has no rows, and its column vectors read the buffers of the rejected batch,
+      // since the import released those of the previous one.
+      assert(reader.get().numRows() == 0)
+      assert(reader.get().column(1).getUTF8String(1).toString == "n11")
+    } finally {
+      reader.close()
+    }
     // The fields that are not nullable have no nulls.
     checkRows(
       session.read.schema("id BIGINT NOT NULL, st STRUCT<a: BIGINT NOT NULL, b: STRING NOT NULL>")
@@ -550,16 +815,26 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
       name = "native_str", returnType = Some(StringType))
     IntegratedUDFTestUtils.registerTestUDF(udf, session)
     // One batch, two, and many. The test UDF casts its input to string: on the string column
-    // name, the cast is removed, so the batches go to Python as they are.
-    Seq(100, 200, 200000).foreach { end =>
-      val rows = range(session, "end" -> end.toString, "partitions" -> "1", "batch_size" -> "100")
-        .selectExpr("id", "name", "native_str(name) AS udf_name").collect()
-      assert(rows.map(_.getLong(0)).toSeq == (0L until end))
-      rows.foreach { row =>
-        val id = row.getLong(0)
-        val name = if (id % 5 == 0) null else s"n$id"
-        assert(row.getString(1) == name, s"name mismatch for id $id")
-        assert(row.getString(2) == name, s"UDF mismatch for id $id")
+    // name, the cast is removed, so the batches go to Python as they are. With columnar input,
+    // the UDF reads the batches of the reader, whose column vectors are ReusedArrowColumnVectors,
+    // so it copies their pass-through columns rather than keep them past the next batch.
+    Seq(false, true).foreach { columnarInput =>
+      session.conf.set(
+        SQLConf.ARROW_PYSPARK_UDF_COLUMNAR_INPUT_ENABLED.key, columnarInput.toString)
+      Seq(100, 200, 200000).foreach { end =>
+        val df = range(session, "end" -> end.toString, "partitions" -> "1", "batch_size" -> "100")
+          .selectExpr("id", "name", "native_str(name) AS udf_name")
+        val plan = df.queryExecution.executedPlan
+        assert(plan.collectFirst { case e: ArrowEvalPythonExec => e.supportsColumnar }
+          .contains(columnarInput), plan)
+        val rows = df.collect()
+        assert(rows.map(_.getLong(0)).toSeq == (0L until end))
+        rows.foreach { row =>
+          val id = row.getLong(0)
+          val name = if (id % 5 == 0) null else s"n$id"
+          assert(row.getString(1) == name, s"name mismatch for id $id")
+          assert(row.getString(2) == name, s"UDF mismatch for id $id")
+        }
       }
     }
   }
@@ -650,9 +925,13 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     write("overwrite", 10 until 12)
     assert(written() == (10 until 12).map(i => s"$i,v$i").toSet)
 
-    // Nulls and the other types of the test library.
-    range(session, "end" -> "6").write.format("native_sink").option("path", dir.getPath)
-      .mode("overwrite").save()
+    // Nulls and the other types of the test library, from the Arrow batches of a native scan,
+    // which the write gets without a transition to rows.
+    val plans = QueryTest.withQueryExecutionsCaptured(session) {
+      range(session, "end" -> "6").write.format("native_sink").option("path", dir.getPath)
+        .mode("overwrite").save()
+    }.flatMap(_.executedPlan.collectFirst { case write: V2TableWriteExec => write.query })
+    assert(plans.length == 1 && plans.head.isInstanceOf[BatchScanExec], plans)
     assert(written() == (0 until 6).map { id =>
       val name = if (id % 5 == 0) "null" else s"n$id"
       s"$id,${id % 3},$name,${format(id * 0.5)},${id % 2 == 0},$id,${id * 1000000L}"
@@ -775,37 +1054,146 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
         "action" -> "write to",
         "name" -> "native_sink",
         "msg" -> "commit_data_writer returned 2 values instead of one."))
-    // The task failed without aborting the committed data writer, which it closed, and the driver
-    // aborted the write.
-    assert(!new File(dir, "_ABORTED_COMMITTED_DATA_WRITER").exists())
+    // The task failed without aborting the committed data writer, which the test library would
+    // record as a violation of the order of the calls, and closed it. The driver aborted the write.
     checkDataWritersClosed(dir)
     assert(Files.readString(new File(dir, "_ABORTED").toPath) == "1,1,0")
     assert(!dir.listFiles().exists(_.getName.startsWith("part-")))
   }
 
-  nativeTest("abort a micro-batch whose write failed") {
+  nativeTest("keep the order of the calls whatever the callers of the adapter do") {
     val session = newSession(defaultPackage)
-    val dir = Utils.createTempDir()
-    val e = intercept[Exception] {
-      val query = session.readStream.format("native_counter").option("max_offset", "4").load()
-        .writeStream
-        .format("native_sink")
-        .option("path", dir.getPath)
-        .option("fail", "write")
-        .option("checkpointLocation", Utils.createTempDir().getPath)
-        .start()
-      try query.processAllAvailable() finally query.stop()
+    def dataSource(name: String, options: (String, String)*): NativeDataSource = {
+      val (resolved, location) =
+        NativeDataSourceRegistry.lookup(name, session.sessionState.conf).get
+      new NativeDataSource(location, resolved, new CaseInsensitiveStringMap(options.toMap.asJava))
     }
-    checkError(
-      exception = findError(e, "NATIVE_DATA_SOURCE_ERROR"),
+    val schema = StructType.fromDDL("id BIGINT")
+    def newBatchWrite(dir: File, options: (String, String)*): ColumnarBatchWrite = {
+      val write = new ColumnarBatchWrite(
+        () => dataSource("native_sink", ("path" -> dir.getPath) +: options: _*)
+          .writer(schema, false),
+        schema)
+      write.createBatchWriterFactory(PhysicalWriteInfoImpl(1))
+      write
+    }
+    def newStreamWrite(dir: File, options: (String, String)*): ColumnarStreamingWrite = {
+      val write = new ColumnarStreamingWrite("native_sink",
+        () => dataSource("native_sink", ("path" -> dir.getPath) +: options: _*)
+          .streamWriter(schema, false, UUID.randomUUID().toString),
+        schema)
+      write.createStreamingWriterFactory(PhysicalWriteInfoImpl(1))
+      write
+    }
+    // The test library records each call that the header rules out, which fails the test.
+
+    // A write or a micro-batch that committed is not aborted, and its writer is closed right away.
+    val batchDir = Utils.createTempDir()
+    val batchWrite = newBatchWrite(batchDir)
+    batchWrite.commit(Array.empty)
+    batchWrite.abort(Array.empty)
+    assert(new File(batchDir, "_SUCCESS").isFile && !new File(batchDir, "_ABORTED").exists())
+    assert(new File(batchDir, "_CLOSED").isFile)
+    val streamDir = Utils.createTempDir()
+    val streamWrite = newStreamWrite(streamDir)
+    streamWrite.commit(0, Array.empty)
+    streamWrite.abort(0, Array.empty)
+    assert(new File(streamDir, "_EPOCH_0").isFile && !new File(streamDir, "_ABORTED_0").exists())
+    assert(new File(streamDir, "_CLOSED_0").isFile)
+
+    // A writer whose abort fails is closed all the same.
+    def checkAbortError(abort: => Unit): Unit = checkError(
+      exception = findError(intercept[Exception](abort), "NATIVE_DATA_SOURCE_ERROR"),
       condition = "NATIVE_DATA_SOURCE_ERROR",
       parameters = Map(
-        "action" -> "write to",
+        "action" -> "abort a write to",
         "name" -> "native_sink",
-        "msg" -> "injected failure in write"))
-    // Spark aborted the first epoch, with a null message for its task, which did not commit.
-    assert(Files.readString(new File(dir, "_ABORTED_0").toPath) == "1,1,0")
-    assert(!new File(dir, "_EPOCH_0").exists())
+        "msg" -> "injected failure in abort"))
+    val failingBatchDir = Utils.createTempDir()
+    val failingBatchWrite = newBatchWrite(failingBatchDir, "fail" -> "abort")
+    checkAbortError(failingBatchWrite.abort(Array.empty))
+    assert(!new File(failingBatchDir, "_ABORTED").exists())
+    assert(new File(failingBatchDir, "_CLOSED").isFile)
+    val failingStreamDir = Utils.createTempDir()
+    val failingStreamWrite = newStreamWrite(failingStreamDir, "fail" -> "abort")
+    checkAbortError(failingStreamWrite.abort(0, Array.empty))
+    assert(!new File(failingStreamDir, "_ABORTED_0").exists())
+    assert(new File(failingStreamDir, "_CLOSED_0").isFile)
+
+    // After a write fails, a data writer only aborts and closes the data writer of the library.
+    val failingDir = Utils.createTempDir()
+    val writer = dataSource("native_sink", "path" -> failingDir.getPath, "fail" -> "write")
+      .writer(schema, false)
+    val dataWriter = writer.createWriter(0, 0)
+    val allocator = ArrowUtils.rootAllocator.newChildAllocator("test", 0, Long.MaxValue)
+    val vector = new BigIntVector("id", allocator)
+    try {
+      vector.allocateNew(1)
+      vector.set(0, 1L)
+      vector.setValueCount(1)
+      val batch = new ColumnarBatch(Array(new ArrowColumnVector(vector)), 1)
+      val writeError = intercept[Exception](dataWriter.write(batch))
+      assert(findError(writeError, "NATIVE_DATA_SOURCE_ERROR").getMessageParameters
+        .get("msg") == "injected failure in write")
+      Seq(() => dataWriter.write(batch), () => dataWriter.commit()).foreach { call =>
+        checkError(
+          exception = intercept[SparkException](call()),
+          condition = "INTERNAL_ERROR",
+          parameters = Map("message" -> "A write or a commit of the data writer failed."))
+      }
+      dataWriter.abort()
+    } finally {
+      dataWriter.close()
+      vector.close()
+      allocator.close()
+      writer.abort(Array.empty)
+    }
+
+    // The reader of a scan prunes its columns once.
+    val rangeSource = dataSource("native_range")
+    val builder = new ColumnarScanBuilder("native_range", rangeSource.schema(), () => rangeSource)
+    builder.pruneColumns(StructType.fromDDL("id BIGINT"))
+    builder.pruneColumns(StructType.fromDDL("id BIGINT"))
+    checkError(
+      exception = intercept[SparkException] {
+        builder.pruneColumns(StructType.fromDDL("name STRING"))
+      },
+      condition = "INTERNAL_ERROR",
+      parameters = Map(
+        "message" ->
+          "The columns of a scan were pruned again, with columns that it does not read."))
+    // Plans the scan, which releases the reader.
+    builder.build().toBatch.planInputPartitions()
+  }
+
+  Seq(("write", "write to", "1,1,0"), ("commit", "commit a write to", "0,1,0")).foreach {
+    case (fail, action, aborted) =>
+      nativeTest(s"abort a micro-batch whose $fail failed") {
+        val session = newSession(defaultPackage)
+        val dir = Utils.createTempDir()
+        val e = intercept[Exception] {
+          val query = session.readStream.format("native_counter").option("max_offset", "4").load()
+            .writeStream
+            .format("native_sink")
+            .option("path", dir.getPath)
+            .option("fail", fail)
+            .option("checkpointLocation", Utils.createTempDir().getPath)
+            .start()
+          try query.processAllAvailable() finally query.stop()
+        }
+        checkError(
+          exception = findError(e, "NATIVE_DATA_SOURCE_ERROR"),
+          condition = "NATIVE_DATA_SOURCE_ERROR",
+          parameters = Map(
+            "action" -> action,
+            "name" -> "native_sink",
+            "msg" -> s"injected failure in $fail"))
+        // Spark aborted the first epoch with its writer, which it closed afterwards: with a null
+        // message for a task that did not commit, or the message of one that did.
+        assert(Files.readString(new File(dir, "_ABORTED_0").toPath) == aborted)
+        assert(!new File(dir, "_EPOCH_0").exists())
+        assert(new File(dir, "_CLOSED_0").isFile)
+      }
   }
 
   nativeTest("continuous processing fails with a native data source") {
@@ -855,14 +1243,19 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
       .start()
     try {
       query.processAllAvailable()
+      // A micro-batch writes the Arrow batches of the scan, without a transition to rows.
+      val plan =
+        query.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution.executedPlan
+      assert(plan.collectFirst { case write: V2TableWriteExec => write.query }
+        .exists(_.isInstanceOf[MicroBatchScanExec]), plan)
+      // Each micro-batch creates a new stream writer, which is closed once it committed, so the
+      // writer of the last micro-batch is closed too while the query still runs.
+      assert((0 to 2).forall(epoch => new File(dir, s"_CLOSED_$epoch").isFile))
     } finally {
       query.stop()
     }
     // Each micro-batch makes 5 more rows available after its start: [0, 5), [5, 10) and [10, 12).
     assert((0 to 2).forall(epoch => new File(dir, s"_EPOCH_$epoch").isFile))
-    // Each micro-batch creates a new stream writer, which closes the one of the previous
-    // micro-batch. The last one is closed once it is no longer referenced.
-    assert((0 to 1).forall(epoch => new File(dir, s"_CLOSED_$epoch").isFile))
     val written = dir.listFiles().filter(_.getName.startsWith("part-"))
       .flatMap(file => Files.readAllLines(file.toPath).asScala)
     assert(written.sorted.toSeq == (0 until 12).map(_.toString).sorted)
@@ -948,6 +1341,139 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     val written = out.listFiles().filter(_.getName.startsWith("part-"))
       .flatMap(file => Files.readAllLines(file.toPath).asScala)
     assert(written.map(_.toLong).sorted.toSeq == (0L until 10L))
+  }
+
+  nativeTest("limit the rows of each micro-batch with admission control") {
+    val session = newSession(defaultPackage)
+    // Runs the query with a trigger until it read the rows [0, 12), and returns the number of rows
+    // of each micro-batch, the latest offset that the first one reported, and the start, the limit
+    // and the end of the run of each call of latest_offset, as "limits_path" records them.
+    def run(
+        trigger: Option[Trigger],
+        options: (String, String)*): (Seq[Long], String, Seq[String]) = {
+      val limitsPath = new File(Utils.createTempDir(), "limits")
+      val writer = session.readStream.format("native_counter").option("max_offset", "12")
+        .option("limits_path", limitsPath.getPath)
+        .options(options.toMap).load()
+        .writeStream
+        .format("noop")
+        .option("checkpointLocation", Utils.createTempDir().getPath)
+      val query = trigger.map(writer.trigger).getOrElse(writer).start()
+      try {
+        if (trigger.isDefined) query.awaitTermination() else query.processAllAvailable()
+      } finally {
+        query.stop()
+      }
+      val batches = query.recentProgress.filter(_.numInputRows > 0).toSeq
+      (batches.map(_.numInputRows), batches.head.sources.head.latestOffset,
+        Files.readAllLines(limitsPath.toPath).asScala.toSeq)
+    }
+    // Each micro-batch reads at most 5 rows, all available from the start, while the progress
+    // reports the latest offset without the limit, which Spark asks for first. Spark only asks
+    // with the limit while there is data after the start.
+    val (rows, latest, calls) = run(None, "max_rows_per_trigger" -> "5")
+    assert((rows, latest) == ((Seq(5L, 5L, 2L), """{"offset":12}""")))
+    assert(calls.take(6) == Seq("0 all -", "0 5 -", "5 all -", "5 5 -", "10 all -", "10 5 -"))
+    assert(calls.drop(6).nonEmpty && calls.drop(6).forall(_ == "12 all -"), calls)
+    // A run of Trigger.AvailableNow reads the rows available when it starts, within the limit:
+    // Spark asks for the end of the run once, without a limit, and passes it with the limit.
+    assert(run(Some(Trigger.AvailableNow()), "max_rows_per_trigger" -> "5") ==
+      ((Seq(5L, 5L, 2L), """{"offset":12}""", Seq("0 all -", "0 5 12", "5 5 12", "10 5 12"))))
+    // Only the rows [0, 6) are available when the run starts, and native_counter makes 6 more
+    // rows available after each start: the run stops at the end that it got when it started,
+    // without asking again once it reached it.
+    assert(run(Some(Trigger.AvailableNow()), "max_rows_per_trigger" -> "5", "step" -> "6") ==
+      ((Seq(5L, 1L), """{"offset":6}""", Seq("0 all -", "0 5 6", "5 5 6"))))
+    // Trigger.Once ignores the limit, and reads all the available rows in one micro-batch.
+    assert(run(Some(Trigger.Once()), "max_rows_per_trigger" -> "5") ==
+      ((Seq(12L), """{"offset":12}""", Seq("0 all -"))))
+    // Without the capability, Spark asks for all the available rows, once for each micro-batch.
+    val (unlimitedRows, _, unlimitedCalls) = run(None, "max_rows_per_trigger" -> "5",
+      "capabilities" -> NativeLibrary.MICRO_BATCH_READ.toString)
+    assert(unlimitedRows == Seq(12L))
+    assert(unlimitedCalls.head == "0 all -" && unlimitedCalls.tail.forall(_ == "12 all -"),
+      unlimitedCalls)
+    // So it does with the capability, when the default read limit is all the available rows.
+    val limited = NativeLibrary.MICRO_BATCH_READ | NativeLibrary.ADMISSION_CONTROL
+    assert(run(None, "capabilities" -> limited.toString)._1 == Seq(12L))
+  }
+
+  nativeTest("start a new run of Trigger.AvailableNow with a limit when the query restarts") {
+    val session = newSession(defaultPackage)
+    val checkpoint = Utils.createTempDir()
+    val dir = Utils.createTempDir()
+    // The rows of each micro-batch that succeeded, with its ID.
+    val batches = ArrayBuffer.empty[(Long, Seq[Long])]
+    // Runs the query, which records the start, the limit and the end of the run of each call of
+    // latest_offset in the file `limits`.
+    def run(failingBatch: Long, limits: String): Unit = {
+      val writeBatch: (Dataset[Row], Long) => Unit = { (df, id) =>
+        if (id == failingBatch) throw new IllegalStateException(s"micro-batch $id fails")
+        batches += id -> df.collect().map(_.getLong(0)).toSeq.sorted
+      }
+      // A run from 0 ends at 6, since native_counter makes 6 more rows available after each start.
+      val query = session.readStream.format("native_counter")
+        .option("max_offset", "12").option("step", "6").option("max_rows_per_trigger", "5")
+        .option("limits_path", new File(dir, limits).getPath)
+        .load()
+        .writeStream
+        .trigger(Trigger.AvailableNow())
+        .option("checkpointLocation", checkpoint.getPath)
+        .foreachBatch(writeBatch)
+        .start()
+      try query.awaitTermination() finally query.stop()
+    }
+    def calls(limits: String): Seq[String] =
+      Files.readAllLines(new File(dir, limits).toPath).asScala.toSeq
+    // The second micro-batch, [5, 6), fails, so it is planned but not committed.
+    val e = intercept[Exception](run(failingBatch = 1, "first"))
+    assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+      .exists(_.getMessage == "micro-batch 1 fails"))
+    assert(batches.toSeq == Seq(0L -> (0L until 5L)))
+    assert(calls("first") == Seq("0 all -", "0 5 6", "5 5 6"))
+    // The new run first runs that micro-batch again, up to its end in the offset log, without
+    // asking for a latest offset, then asks for a new end, 12, and reads up to it within the limit.
+    run(failingBatch = -1, "second")
+    assert(batches.toSeq ==
+      Seq(0L -> (0L until 5L), 1L -> Seq(5L), 2L -> (6L until 11L), 3L -> Seq(11L)))
+    assert(calls("second") == Seq("6 all -", "6 5 12", "11 5 12"))
+  }
+
+  nativeTest("reject the read limits that a micro-batch cannot have") {
+    // Checks the error of a query, and returns whether its stream reader was closed then.
+    def check(format: String, options: Map[String, String], msg: String): Boolean = {
+      val packages = if (format.startsWith("nrl_")) {
+        createPackage(noReadLimitLibrary, dataSources("nrl_"))
+      } else {
+        defaultPackage
+      }
+      val closedPath = new File(Utils.createTempDir(), "closed")
+      val e = intercept[Exception] {
+        val query = newSession(packages).readStream.format(format).options(options)
+          .option("closed_path", closedPath.getPath)
+          .load()
+          .writeStream
+          .format("noop")
+          .option("checkpointLocation", Utils.createTempDir().getPath)
+          .start()
+        try query.processAllAvailable() finally query.stop()
+      }
+      checkError(
+        exception = findError(e, "NATIVE_DATA_SOURCE_ERROR"),
+        condition = "NATIVE_DATA_SOURCE_ERROR",
+        parameters = Map("action" -> "plan a scan of", "name" -> format, "msg" -> msg))
+      closedPath.isFile
+    }
+    // Spark asks for the limit before it records the streams to stop when the query stops, so the
+    // stream closes its reader itself when the limit fails.
+    assert(check("native_counter", Map("bad_read_limit" -> "kind"),
+      "default_read_limit returned the unknown kind of read limit 7."))
+    assert(check("native_counter", Map("bad_read_limit" -> "rows"),
+      "default_read_limit returned a maximum of 0 rows, but a micro-batch reads at least 1 row."))
+    // A data source must not declare a capability whose functions are NULL. Spark checks them
+    // before it creates the stream reader.
+    assert(!check("nrl_native_counter", Map("max_rows_per_trigger" -> "5"),
+      "The library does not implement default_read_limit."))
   }
 
   nativeTest("ask for the initial offset once, and keep it in the checkpoint") {
@@ -1162,6 +1688,31 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     check("plan a scan of", "injected failure in plan") { session =>
       range(session, "fail" -> "plan").collect()
     }
+    // Spark releases the ranges of the domains that it pushes down, after a failure of push_domains
+    // as after a success.
+    val allocated = ArrowUtils.rootAllocator.getAllocatedMemory
+    check("plan a scan of", "injected failure in push_domains") { session =>
+      range(session, "end" -> "5", "fail" -> "push_domains").where("id IN (1, 3)").collect()
+    }
+    assert(ArrowUtils.rootAllocator.getAllocatedMemory == allocated)
+    checkRows(range(newSession(defaultPackage), "end" -> "5").where("id IN (1, 3)").select("id"),
+      Seq(Row(1L), Row(3L)))
+    assert(ArrowUtils.rootAllocator.getAllocatedMemory == allocated)
+    // A library may also move the ranges to take ownership of them, and keep them in its reader:
+    // they stay allocated until the library releases them, here when its reader is closed, once
+    // the partitions are planned, which read them again.
+    val movingSession = newSession(defaultPackage)
+    val (rangeName, rangeLocation) =
+      NativeDataSourceRegistry.lookup("native_range", movingSession.sessionState.conf).get
+    val moving = new NativeDataSource(rangeLocation, rangeName,
+      new CaseInsensitiveStringMap(Map("end" -> "5", "move_domains" -> "true").asJava))
+    val builder = new ColumnarScanBuilder(rangeName, moving.schema(), () => moving)
+    val in = new Predicate("IN", Array[V2Expression](FieldReference("id"),
+      LiteralValue(1L, LongType), LiteralValue(3L, LongType)))
+    movingSession.withActive(builder.pushPredicates(Array(in)))
+    assert(ArrowUtils.rootAllocator.getAllocatedMemory > allocated)
+    assert(builder.build().toBatch.planInputPartitions().nonEmpty)
+    assert(ArrowUtils.rootAllocator.getAllocatedMemory == allocated)
     check("read", "injected failure in open") { session =>
       range(session, "fail" -> "open").collect()
     }
@@ -1233,6 +1784,38 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     assert(Files.readString(new File(streamDir, "_ABORTED").toPath) == "0,0,1")
     assert(!new File(streamDir, "_ABORTED_0").exists())
     assert(new File(streamDir, "_CLOSED").isFile)
+  }
+
+  nativeTest("call no other function on a reader whose call failed than its close function") {
+    def checkFailure(step: String)(f: => Unit): Unit = {
+      val e = intercept[Exception](f)
+      assert(findError(e, "NATIVE_DATA_SOURCE_ERROR").getMessageParameters.get("msg") ==
+        s"injected failure in $step")
+    }
+    // The test library records the calls after a failed one, which fail the test.
+    Seq("push_limit" -> ((df: DataFrame) => df.limit(1)),
+        "prune_columns" -> ((df: DataFrame) => df.select("id"))).foreach { case (step, query) =>
+      checkFailure(step) {
+        query(range(newSession(defaultPackage), "fail" -> step)).collect()
+      }
+    }
+    // A stream reader is closed after one of its functions failed, when the query stops. The
+    // offsets of the first micro-batch are committed when the second one runs.
+    Seq("initial_offset", "latest_offset", "stream_partitions", "commit_offset").foreach { step =>
+      val closedPath = new File(Utils.createTempDir(), "closed")
+      checkFailure(step) {
+        val query = newSession(defaultPackage).readStream.format("native_counter")
+          .option("max_offset", "12").option("step", "5").option("fail", step)
+          .option("closed_path", closedPath.getPath)
+          .load()
+          .writeStream
+          .format("noop")
+          .option("checkpointLocation", Utils.createTempDir().getPath)
+          .start()
+        try query.processAllAvailable() finally query.stop()
+      }
+      assert(closedPath.isFile, s"the stream reader is not closed after $step failed")
+    }
   }
 
   nativeTest("read and write without a state") {
@@ -1352,6 +1935,10 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     }
     assert(Utils.exceptionString(allColumns).contains("NATIVE_DATA_SOURCE_ERROR"))
     assert(Utils.exceptionString(allColumns).contains("but the expected schema is id BIGINT"))
+    // Nor does it push any filter down: Spark evaluates them after reading.
+    val filtered = df.filter("id > 6")
+    checkRows(filtered, (7L until 10L).map(expectedRow))
+    assert(scan(filtered).getMetaData()("PushedFilters") == "[]")
 
     def check(condition: String, parameters: Map[String, String])(f: => Unit): Unit = {
       val e = intercept[Exception](f)
@@ -1480,15 +2067,46 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
           "interface")))
 
     val logAppender = new LogAppender("native data source logs")
+    // The library records each call of log, with its level, in a file.
+    val logCalls = new File(Utils.createTempDir(), "log_calls")
     withLogAppender(logAppender, loggerNames = Seq(classOf[NativeLibrary].getName)) {
-      range(session, "log" -> "a message from native code")
+      range(session, "log" -> "a message from native code", "log_calls_path" -> logCalls.getPath)
     }
+    // Each data source that the read creates logs, at SPARK_DS_LOG_WARN.
+    assert(Files.readAllLines(logCalls.toPath).asScala.toSet == Set("2"))
     assert(logAppender.loggingEvents.exists { event =>
       val message = event.getMessage.getFormattedMessage
       event.getLevel == org.apache.logging.log4j.Level.WARN &&
         message.contains("a message from native code") &&
         message.contains(System.mapLibraryName("test_native_datasource"))
     })
+    // The library does not even call log for a warning when Spark logs errors only.
+    val errorAppender = new LogAppender("native data source error logs")
+    val errorLogCalls = new File(Utils.createTempDir(), "log_calls")
+    withLogAppender(errorAppender, loggerNames = Seq(classOf[NativeLibrary].getName),
+        level = Some(org.apache.logging.log4j.Level.ERROR)) {
+      range(session, "log" -> "a message that Spark does not log",
+        "log_calls_path" -> errorLogCalls.getPath)
+    }
+    assert(!errorLogCalls.exists())
+    assert(!errorAppender.loggingEvents.exists(
+      _.getMessage.getFormattedMessage.contains("a message that Spark does not log")))
+
+    // is_log_enabled follows the level of the log of Spark: the library gets whether Spark logs
+    // each level, from error to trace.
+    val levels = new File(Utils.createTempDir(), "levels")
+    Seq(
+      org.apache.logging.log4j.Level.TRACE -> "1,1,1,1,1",
+      org.apache.logging.log4j.Level.DEBUG -> "1,1,1,1,0",
+      org.apache.logging.log4j.Level.INFO -> "1,1,1,0,0",
+      org.apache.logging.log4j.Level.WARN -> "1,1,0,0,0",
+      org.apache.logging.log4j.Level.ERROR -> "1,0,0,0,0").foreach { case (level, expected) =>
+      withLogAppender(new LogAppender("native data source log levels"),
+          loggerNames = Seq(classOf[NativeLibrary].getName), level = Some(level)) {
+        range(session, "log_levels_path" -> levels.getPath)
+      }
+      assert(Files.readString(levels.toPath) == expected, level)
+    }
   }
 
   nativeTest("pass the task to reads and data writers") {
@@ -1518,6 +2136,497 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
       .mode("append")
       .save()
     check(writeTasks)
+
+    // A read gets the index of its partition in the scan, also when a task reads several
+    // partitions, or the partitions of several scans: the task attempt that read each partition.
+    def readers(dir: File): Map[Int, Long] = dir.listFiles().map { file =>
+      file.getName.toInt -> Files.readString(file.toPath).split(",")(5).toLong
+    }.toMap
+    val (first, second) = (Utils.createTempDir(), Utils.createTempDir())
+    checkRows(
+      range(session, "end" -> "6", "task_path" -> first.getPath).select("id")
+        .union(range(session, "end" -> "6", "task_path" -> second.getPath).select("id")),
+      (0L until 6L).flatMap(i => Seq(Row(i), Row(i))))
+    assert(readers(first).keySet == Set(0, 1) && readers(second).keySet == Set(0, 1))
+    val coalesced = Utils.createTempDir()
+    checkRows(range(session, "end" -> "6", "task_path" -> coalesced.getPath).select("id")
+      .coalesce(1), (0L until 6L).map(Row(_)))
+    assert(readers(coalesced).keySet == Set(0, 1) && readers(coalesced).values.toSet.size == 1)
+    // So does a read of a micro-batch.
+    val (firstStream, secondStream) = (Utils.createTempDir(), Utils.createTempDir())
+    def counter(dir: File): DataFrame = session.readStream.format("native_counter")
+      .option("max_offset", "4").option("task_path", dir.getPath).load()
+    val query = counter(firstStream).union(counter(secondStream)).writeStream.format("noop").start()
+    try query.processAllAvailable() finally query.stop()
+    assert(readers(firstStream).keySet == Set(0) && readers(secondStream).keySet == Set(0))
+  }
+
+  nativeTest("open the partitions of batch and micro-batch scans as Arrow C streams") {
+    val session = newSession(defaultPackage)
+    // The reader factory and the partitions of the batch scan of a query, which an engine gets
+    // from its plan.
+    def plannedScan(df: DataFrame): (SupportsArrowStreamRead, Seq[InputPartition]) = {
+      val scan = df.queryExecution.executedPlan.collectFirst { case s: BatchScanExec => s }.get
+      (scan.readerFactory.asInstanceOf[SupportsArrowStreamRead], scan.inputPartitions)
+    }
+    // The batch scan of only some of the columns from a library that does not prune the others
+    // still reads only them through its streams, since read returns exactly the columns of its
+    // schema to read.
+    val readOnly = newSession(defaultPackage, createPackage(readOnlyLibrary, dataSources("ro_")))
+    val (projectedFactory, projectedPartitions) =
+      plannedScan(readOnly.read.format("ro_native_range").option("end", "4").load().select("id"))
+    val projectedReads = readOnly.artifactManager.withResources {
+      readOnly.sparkContext.parallelize(Seq(0), 1).flatMap { _ =>
+        projectedPartitions.map { partition =>
+          val stream = ArrowArrayStream.allocateNew(ArrowUtils.rootAllocator)
+          try {
+            projectedFactory.openArrowStream(partition, stream.memoryAddress())
+            try TestArrowEngine.readNamesAndIdsInPlace(stream) finally stream.release()
+          } finally {
+            stream.close()
+          }
+        }
+      }.collect().toSeq
+    }
+    assert(projectedReads.map(_._1).distinct == Seq(Seq("id")))
+    assert(projectedReads.flatMap(_._2).sorted == (0L until 4L))
+    assert(NativeLibrary.openEngineStreams() == 0)
+    // Runs `f` in a task that only gets the files of the session. It is the task of the partition
+    // 1, so that the partition of the scan that a read gets is not the partition of its task.
+    def inTask[T: ClassTag](f: => T): T = session.artifactManager.withResources {
+      session.sparkContext.parallelize(Seq(0, 1), 2).flatMap(i => if (i == 1) Seq(f) else Nil)
+        .collect().head
+    }
+    import TestArrowEngine.{callbacks, readIds, readIdsInPlace}
+    // Reads the given partitions in a single task, as an engine does.
+    def readAll(factory: SupportsArrowStreamRead, partitions: Seq[InputPartition]): Seq[Long] = {
+      inTask {
+        partitions.flatMap { partition =>
+          val allocator = ArrowUtils.rootAllocator.newChildAllocator("engine", 0, Long.MaxValue)
+          try {
+            val stream = ArrowArrayStream.allocateNew(allocator)
+            try factory.openArrowStream(partition, stream.memoryAddress()) catch {
+              case e: Throwable =>
+                stream.close()
+                throw e
+            }
+            readIds(stream, allocator)
+          } finally {
+            allocator.close()
+          }
+        }
+      }
+    }
+    // Checks that `f` opens at most `delta` more task contexts than it closes. The count is global
+    // to the JVM, where the tasks of earlier tests may still close their contexts, so it is read
+    // right before `f`, and may be lower afterwards.
+    def checkContexts[T](delta: Int)(f: => T): T = {
+      val before = NativeLibrary.openTaskContexts()
+      val result = f
+      assert(NativeLibrary.openTaskContexts() <= before + delta)
+      result
+    }
+    // The size of struct ArrowArrayStream, which the layout test compares with the header.
+    val streamSize = NativeLibrary.layout().get("ArrowArrayStream").longValue
+
+    // An engine reads both partitions of the scan in a single task.
+    val taskDir = Utils.createTempDir()
+    val (factory, partitions) =
+      plannedScan(range(session, "end" -> "6", "task_path" -> taskDir.getPath).select("id"))
+    assert(partitions.length == 2)
+    assert(readAll(factory, partitions).sorted == (0L until 6L))
+    // The library got the partition of the scan that it reads, not the one of the task.
+    val tasks = taskDir.listFiles().map { file =>
+      file.getName.toInt -> Files.readString(file.toPath).split(",").map(_.toLong).toSeq
+    }.toMap
+    assert(tasks.keySet == Set(0, 1) && tasks.values.map(_(5)).toSet.size == 1, tasks)
+    assert(NativeLibrary.openEngineStreams() == 0)
+    // The reads of a task share the flag that tells them that the task ended, with a single pair
+    // of listeners, which remove it once the task ended. The tasks of earlier tests may still
+    // be ending.
+    eventually(timeout(1.minute))(assert(NativeTask.tasksWithEndedFlags == 0))
+    val flagsInTask = inTask {
+      val ids = partitions.flatMap { partition =>
+        val stream = ArrowArrayStream.allocateNew(ArrowUtils.rootAllocator)
+        try {
+          factory.openArrowStream(partition, stream.memoryAddress())
+          try readIdsInPlace(stream) finally stream.release()
+        } finally {
+          stream.close()
+        }
+      }
+      assert(ids.sorted == (0L until 6L))
+      NativeTask.tasksWithEndedFlags
+    }
+    assert(flagsInTask == 1 && NativeTask.tasksWithEndedFlags == 0)
+
+    // The engine may release the stream after its task ended, and on another thread: Spark frees
+    // the context of the task once the library released the stream.
+    val released = new File(Utils.createTempDir(), "released")
+    val (laterFactory, laterPartitions) =
+      plannedScan(range(session, "end" -> "6", "released_path" -> released.getPath).select("id"))
+    // Opens a stream in a task, and returns it unreleased, with what `read` returned from it in
+    // the task.
+    def openInTask[T: ClassTag](factory: SupportsArrowStreamRead, partition: InputPartition)(
+        read: ArrowArrayStream => T): (Long, T) = inTask {
+      val stream = Platform.allocateMemory(streamSize)
+      Platform.setMemory(stream, 0.toByte, streamSize)
+      factory.openArrowStream(partition, stream)
+      (stream, read(ArrowArrayStream.wrap(stream)))
+    }
+    // The engine reads the stream to its end in the task, but releases it later.
+    val (address, readInTask) =
+      checkContexts(1)(openInTask(laterFactory, laterPartitions.head)(readIdsInPlace))
+    // A copy of the stream, as an engine that moves the stream may leave behind.
+    val copy = Platform.allocateMemory(streamSize)
+    Utils.tryWithSafeFinally {
+      Platform.copyMemory(null, address, null, copy, streamSize)
+      assert(readInTask == (0L until 3L))
+      assert(NativeLibrary.openEngineStreams() == 1 && !released.exists())
+      checkContexts(-1) {
+        ArrowArrayStream.wrap(address).release()
+        assert(NativeLibrary.openEngineStreams() == 0 && released.exists())
+      }
+      // Once the stream is released, the callbacks of the copy fail with EINVAL, and its release
+      // only marks it released.
+      checkContexts(0) {
+        val array = ArrowArray.allocateNew(ArrowUtils.rootAllocator)
+        val stale = try intercept[Exception](ArrowArrayStream.wrap(copy).getNext(array)) finally {
+          array.close()
+        }
+        assert(Utils.exceptionString(stale)
+          .contains("The stream was released, or is not a stream of Spark."))
+        ArrowArrayStream.wrap(copy).release()
+        assert(ArrowArrayStream.wrap(copy).snapshot().release == 0)
+        assert(NativeLibrary.openEngineStreams() == 0)
+      }
+    } {
+      // A failure above may leave the stream open, which would keep the context of its task.
+      if (ArrowArrayStream.wrap(address).snapshot().release != 0) {
+        ArrowArrayStream.wrap(address).release()
+      }
+      Platform.freeMemory(address)
+      Platform.freeMemory(copy)
+    }
+
+    // Once the task ended, its context tells the library that it was interrupted, so that the
+    // library stops waiting.
+    val marker = new File(Utils.createTempDir(), "interrupted")
+    val (waitingFactory, waitingPartitions) = plannedScan(
+      range(session, "end" -> "6", "wait_for_interrupt" -> marker.getPath).select("id"))
+    checkContexts(0) {
+      val (waiting, _) = openInTask(waitingFactory, waitingPartitions.head)(_ => ())
+      val error = intercept[Exception] {
+        readIds(ArrowArrayStream.wrap(waiting), ArrowUtils.rootAllocator)
+      }
+      assert(Utils.exceptionString(error).contains("the task was killed"))
+      assert(Files.readString(marker.toPath) == "interrupted")
+      assert(NativeLibrary.openEngineStreams() == 0)
+      Platform.freeMemory(waiting)
+    }
+
+    // So does the context of a stream that an engine reads in its task once the task is killed,
+    // although the task did not end.
+    val killedMarker = new File(Utils.createTempDir(), "interrupted")
+    val (killedFactory, killedPartitions) = plannedScan(range(session, "end" -> "6",
+      "partitions" -> "1", "wait_for_interrupt" -> killedMarker.getPath).select("id"))
+    val contextsBeforeKill = NativeLibrary.openTaskContexts()
+    val jobGroup = s"native-data-source-${UUID.randomUUID()}"
+    val killError = new AtomicReference[Throwable]()
+    val engineThread = new Thread(() => {
+      session.sparkContext.setJobGroup(jobGroup, "an engine that waits", interruptOnCancel = true)
+      try {
+        inTask {
+          // Reads the stream on the thread of the task, which waits in get_next.
+          val stream = ArrowArrayStream.allocateNew(ArrowUtils.rootAllocator)
+          try {
+            killedFactory.openArrowStream(killedPartitions.head, stream.memoryAddress())
+            try readIdsInPlace(stream) finally stream.release()
+          } finally {
+            stream.close()
+          }
+        }
+      } catch {
+        case e: Throwable => killError.set(e)
+      }
+    })
+    engineThread.start()
+    eventually(timeout(1.minute)) {
+      assert(new File(killedMarker.getPath + ".waiting").isFile)
+    }
+    session.sparkContext.cancelJobGroup(jobGroup)
+    engineThread.join(TimeUnit.MINUTES.toMillis(1))
+    assert(!engineThread.isAlive && killError.get() != null)
+    eventually(timeout(1.minute)) {
+      assert(killedMarker.isFile && Files.readString(killedMarker.toPath) == "interrupted")
+      assert(NativeLibrary.openEngineStreams() == 0)
+      assert(NativeLibrary.openTaskContexts() <= contextsBeforeKill)
+    }
+
+    // So does the reader factory of a micro-batch scan, with the state of its micro-batch.
+    val streamTaskDir = Utils.createTempDir()
+    val query = session.readStream.format("native_counter").option("max_offset", "4")
+      .option("task_path", streamTaskDir.getPath).load()
+      .writeStream.format("noop").start()
+    val microBatchScan = try {
+      query.processAllAvailable()
+      query.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution.executedPlan
+        .collectFirst { case s: MicroBatchScanExec => s }.get
+    } finally {
+      query.stop()
+    }
+    // Only the reads of the engine record their tasks from now on.
+    streamTaskDir.listFiles().foreach(_.delete())
+    val streamFactory = microBatchScan.readerFactory.asInstanceOf[SupportsArrowStreamRead]
+    val streamPartitions = microBatchScan.inputPartitions.toSeq
+    checkContexts(0) {
+      assert(readAll(streamFactory, streamPartitions).sorted == (0L until 4L))
+    }
+    assert(NativeLibrary.openEngineStreams() == 0)
+    // The library got the partition of the scan, the only one of the micro-batch.
+    assert(streamTaskDir.listFiles().map(_.getName.toInt).toSet == Set(0))
+    // The partitions of a micro-batch keep the state that the stream reader returned with them:
+    // a reader factory that an engine keeps reads them with it, also once Spark planned the next
+    // micro-batch, and so does the reader of Spark.
+    def microBatchStream(options: (String, String)*): MicroBatchStream = {
+      val relation = session.readStream.format("native_counter").options(options.toMap).load()
+        .queryExecution.analyzed.collectFirst { case relation: StreamingRelationV2 => relation }.get
+      relation.table.asInstanceOf[SupportsRead].newScanBuilder(relation.extraOptions)
+        .build().toMicroBatchStream(Utils.createTempDir().getPath)
+    }
+    def plan(stream: MicroBatchStream, start: Int, end: Int): Seq[InputPartition] = {
+      def offset(i: Int): Offset = stream.deserializeOffset(s"""{"offset":$i}""")
+      stream.planInputPartitions(offset(start), offset(end)).toSeq
+    }
+    def serialized(partition: NativeMicroBatchPartition): Seq[Byte] = {
+      val bytes = new ByteArrayOutputStream()
+      Utils.tryWithResource(new ObjectOutputStream(bytes))(_.writeObject(partition))
+      bytes.toByteArray.toSeq
+    }
+    val padding = (NativeDataSourceStreamReader.maxInlineStateBytes + 1).toString
+    val stream = microBatchStream("max_offset" -> "4", "state_padding" -> padding)
+    try {
+      val first = plan(stream, 0, 2)
+      val keptFactory = stream.createReaderFactory()
+      val second = plan(stream, 2, 4)
+      // The executors get a state larger than 64 KiB once for the micro-batch, as a broadcast that
+      // its partitions keep, rather than with the partition of each task.
+      Seq(first, second).foreach { partitions =>
+        val partition = partitions.head.asInstanceOf[NativeMicroBatchPartition]
+        assert(partition.state.isRight && partition.readerState.length > padding.toInt)
+        assert(!serialized(partition).containsSlice(partition.readerState.toSeq))
+      }
+      checkContexts(0) {
+        assert(readAll(keptFactory.asInstanceOf[SupportsArrowStreamRead], first) == Seq(0L, 1L))
+        assert(readAll(keptFactory.asInstanceOf[SupportsArrowStreamRead], second) == Seq(2L, 3L))
+        val read = inTask {
+          first.flatMap { partition =>
+            val reader = keptFactory.createColumnarReader(partition)
+            try {
+              val ids = ArrayBuffer.empty[Long]
+              while (reader.next()) {
+                val batch = reader.get()
+                (0 until batch.numRows()).foreach(i => ids += batch.column(0).getLong(i))
+              }
+              ids.toSeq
+            } finally {
+              reader.close()
+            }
+          }
+        }
+        assert(read == Seq(0L, 1L))
+      }
+    } finally {
+      stream.stop()
+    }
+    // A smaller state, such as a few offsets, goes with the partition of each task, which costs
+    // less than a broadcast.
+    val small = microBatchStream("max_offset" -> "4")
+    try {
+      val partition = plan(small, 0, 2).head.asInstanceOf[NativeMicroBatchPartition]
+      assert(partition.state.isLeft && partition.readerState.nonEmpty)
+      assert(serialized(partition).containsSlice(partition.readerState.toSeq))
+      checkContexts(0) {
+        assert(readAll(small.createReaderFactory().asInstanceOf[SupportsArrowStreamRead],
+          Seq(partition)) == Seq(0L, 1L))
+      }
+    } finally {
+      small.stop()
+    }
+    // A micro-batch without partitions broadcasts no state, although the stream reader returned
+    // a large one.
+    val (counterName, counterLocation) =
+      NativeDataSourceRegistry.lookup("native_counter", session.sessionState.conf).get
+    val streamReader = new NativeDataSource(counterLocation, counterName,
+        new CaseInsensitiveStringMap(Map("max_offset" -> "4", "state_padding" -> padding).asJava))
+      .streamReader(StructType.fromDDL("id BIGINT"), Utils.createTempDir().getPath)
+      .asInstanceOf[NativeDataSourceStreamReader]
+    try {
+      def offset(i: Int): String = s"""{"offset":$i}"""
+      assert(streamReader.partitions(offset(0), offset(0)).isEmpty)
+      assert(streamReader.uncommittedStates.isEmpty)
+      // The broadcast of a micro-batch is destroyed once the micro-batch is committed, and those
+      // of the micro-batches after it stay.
+      assert(streamReader.partitions(offset(0), offset(2)).nonEmpty)
+      assert(streamReader.partitions(offset(2), offset(4)).nonEmpty)
+      assert(streamReader.partitions(offset(4), offset(6)).nonEmpty)
+      val states = streamReader.uncommittedStates
+      assert(states.length == 3 && states.forall(_.isValid))
+      streamReader.commit(offset(2))
+      assert(states.map(_.isValid) == Seq(false, true, true))
+      assert(streamReader.uncommittedStates == states.tail)
+      // Spark may not commit every micro-batch, as with async progress tracking, so a commit also
+      // destroys the broadcasts of the micro-batches before it, also when the committed one has no
+      // broadcast, as a micro-batch without partitions, here at an end not planned before.
+      assert(streamReader.partitions(offset(7), offset(7)).isEmpty)
+      streamReader.commit(offset(7))
+      assert(states.forall(!_.isValid) && streamReader.uncommittedStates.isEmpty)
+      // stop() destroys the broadcasts of the micro-batches that are not committed.
+      assert(streamReader.partitions(offset(7), offset(9)).nonEmpty)
+      val lastState = streamReader.uncommittedStates
+      assert(lastState.length == 1 && lastState.head.isValid)
+      streamReader.stop()
+      assert(!lastState.head.isValid && streamReader.uncommittedStates.isEmpty)
+    } finally {
+      streamReader.stop()
+    }
+    // A micro-batch without a state has no bytes to read the partitions with.
+    val stateless = microBatchStream("max_offset" -> "4", "states" -> "0")
+    try {
+      val partitions = plan(stateless, 0, 2).map(_.asInstanceOf[NativeMicroBatchPartition])
+      assert(partitions.map(_.state.isLeft) == Seq(true) && partitions.head.readerState.isEmpty)
+    } finally {
+      stateless.stop()
+    }
+
+    // It runs in the running task, with a stream whose release callback is NULL.
+    val outside = intercept[IllegalStateException] {
+      factory.openArrowStream(partitions.head, 0)
+    }
+    assert(outside.getMessage.contains("must be called in the running task"))
+    val completed = intercept[Exception] {
+      session.artifactManager.withResources {
+        session.sparkContext.parallelize(Seq(0), 1).foreach { _ =>
+          TaskContext.get().addTaskCompletionListener[Unit] { _ =>
+            factory.openArrowStream(partitions.head, 0)
+          }
+        }
+      }
+    }
+    assert(Utils.exceptionString(completed).contains("must be called in the running task"))
+    // Nor in a task that failed, while its failure listeners run.
+    val failed = intercept[Exception] {
+      session.artifactManager.withResources {
+        session.sparkContext.parallelize(Seq(0), 1).foreach { _ =>
+          TaskContext.get().addTaskFailureListener { (_, _) =>
+            factory.openArrowStream(partitions.head, 0)
+          }
+          throw new IllegalStateException("injected failure of the task")
+        }
+      }
+    }
+    assert(Utils.exceptionString(failed).contains("injected failure of the task"))
+    assert(Utils.exceptionString(failed).contains("must be called in the running task"))
+    // A task that was killed gets the error of its kill.
+    val killedContext = TaskContext.empty()
+    killedContext.markInterrupted("killed for the test")
+    TaskContext.setTaskContext(killedContext)
+    val killed = try intercept[TaskKilledException] {
+      factory.openArrowStream(partitions.head, 0)
+    } finally {
+      TaskContext.unset()
+    }
+    assert(killed.reason == "killed for the test")
+    val noStream = intercept[Exception](inTask(factory.openArrowStream(partitions.head, 0)))
+    assert(Utils.exceptionString(noStream).contains("whose release callback is NULL"))
+    // The arguments are checked before the partition, which must be of the kind of the scan of the
+    // factory: a partition of a micro-batch fails for a batch scan, and the other way around.
+    val outsideWithOtherKind = intercept[IllegalStateException] {
+      streamFactory.openArrowStream(partitions.head, 0)
+    }
+    assert(outsideWithOtherKind.getMessage.contains("must be called in the running task"))
+    val otherKinds = checkContexts(0) {
+      inTask {
+        Seq(streamFactory -> partitions.head, factory -> streamPartitions.head).map {
+          case (kindFactory, partition) =>
+            val stream = Platform.allocateMemory(streamSize)
+            try {
+              Platform.setMemory(stream, 0.toByte, streamSize)
+              kindFactory.openArrowStream(partition, stream)
+              None
+            } catch {
+              case e: IllegalArgumentException => Some(e.getMessage)
+            } finally {
+              Platform.freeMemory(stream)
+            }
+        }
+      }
+    }
+    assert(otherKinds == Seq(
+      Some("openArrowStream needs a partition of the scan of the reader factory, a " +
+        s"NativeMicroBatchPartition, but got ${classOf[NativeInputPartition].getName}."),
+      Some("openArrowStream needs a partition of the scan of the reader factory, a " +
+        s"NativeInputPartition, but got ${classOf[NativeMicroBatchPartition].getName}.")))
+    // A stream whose release callback is not NULL, such as an open one, is left as it is.
+    val (rejected, unchanged, ids) = checkContexts(0) {
+      inTask {
+        val allocator = ArrowUtils.rootAllocator.newChildAllocator("engine", 0, Long.MaxValue)
+        try {
+          val stream = ArrowArrayStream.allocateNew(allocator)
+          factory.openArrowStream(partitions.head, stream.memoryAddress())
+          val before = callbacks(stream)
+          val rejected = try {
+            factory.openArrowStream(partitions.head, stream.memoryAddress())
+            None
+          } catch {
+            case e: IllegalArgumentException => Some(e.getMessage)
+          }
+          (rejected, callbacks(stream) == before, readIds(stream, allocator))
+        } finally {
+          allocator.close()
+        }
+      }
+    }
+    assert(rejected.exists(_.contains("whose release callback is NULL")), rejected)
+    assert(unchanged && ids == (0L until 3L))
+
+    // If it fails, the stream is released, including the stream of the library that Spark rejects.
+    Seq(
+      "open" -> "injected failure in open",
+      "uninitialized" ->
+        "The library did not initialize the stream, or a callback of the stream is NULL.",
+      "null_get_next" ->
+        "The library did not initialize the stream, or a callback of the stream is NULL."
+    ).foreach { case (fail, msg) =>
+      val failReleased = new File(Utils.createTempDir(), "released")
+      val (failing, failingPartitions) =
+        plannedScan(range(session, "fail" -> fail, "released_path" -> failReleased.getPath))
+      val e = checkContexts(0) {
+        intercept[Exception] {
+          inTask {
+            val stream = ArrowArrayStream.allocateNew(ArrowUtils.rootAllocator)
+            try {
+              failing.openArrowStream(failingPartitions.head, stream.memoryAddress())
+            } catch {
+              // Keeps the failure, but not as the cause, which findError would find.
+              case e: Throwable if stream.snapshot().release != 0 =>
+                val notReleased = new IllegalStateException(
+                  s"The stream is not released after the failure $fail.")
+                notReleased.addSuppressed(e)
+                throw notReleased
+            } finally {
+              stream.close()
+            }
+          }
+        }
+      }
+      checkError(
+        exception = findError(e, "NATIVE_DATA_SOURCE_ERROR"),
+        condition = "NATIVE_DATA_SOURCE_ERROR",
+        parameters = Map("action" -> "read", "name" -> "native_range", "msg" -> msg))
+      assert(failReleased.exists() == (fail == "null_get_next"), fail)
+      assert(NativeLibrary.openEngineStreams() == 0)
+    }
   }
 
   nativeTest("tell a read that its task was killed") {
@@ -1527,6 +2636,7 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
       "wait_for_interrupt" -> marker.getPath)
     val jobGroup = s"native-data-source-${UUID.randomUUID()}"
     val error = new AtomicReference[Throwable]()
+    val contexts = NativeLibrary.openTaskContexts()
     val thread = new Thread(() => {
       session.sparkContext.setJobGroup(jobGroup, "a read that waits", interruptOnCancel = true)
       try df.collect() catch {
@@ -1543,9 +2653,12 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     thread.join(TimeUnit.MINUTES.toMillis(1))
     assert(!thread.isAlive)
     assert(error.get() != null)
-    // The job fails right away, and its task ends once the library sees that it was killed.
+    // The job fails right away, and its task ends once the library sees that it was killed. The
+    // test also waits until the task closed the context of its read, which the tests that count
+    // the contexts would otherwise count.
     eventually(timeout(1.minute)) {
       assert(marker.isFile && Files.readString(marker.toPath) == "interrupted")
+      assert(NativeLibrary.openTaskContexts() <= contexts)
     }
   }
 
@@ -1555,6 +2668,10 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     val marker = new File(Utils.createTempDir(), "released")
     val reading = marker.getPath + ".reading"
     val df = range(session, "end" -> "10", "partitions" -> "1", "slow_read" -> marker.getPath)
+    // The contexts of the tasks of earlier tests are closed first, so that the counts below are
+    // exactly those of this test, also the one of the context that stays open.
+    eventually(timeout(1.minute))(assert(NativeLibrary.openTaskContexts() == 0))
+    val contexts = 0
     try {
       // PipedRDD reads the scan on a thread of its own, which the task does not wait for. The
       // task completes without reading the output of the command, once that thread is in
@@ -1572,23 +2689,27 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
       assert(count == 0)
       assert(new File(reading).isFile, "get_next was not called.")
       if (marker.isFile) fail(s"The stream was released: ${Files.readString(marker.toPath)}.")
+      // The task completed, but its context stays valid until the stream is released.
+      assert(NativeLibrary.openTaskContexts() == contexts + 1)
     } finally {
       new File(marker.getPath + ".continue").createNewFile()
     }
-    // The thread in get_next releases the stream once get_next returns.
+    // The thread in get_next releases the stream once get_next returns, and then the context.
     eventually(timeout(1.minute)) {
       assert(marker.isFile && Files.readString(marker.toPath) == "after get_next")
+      assert(NativeLibrary.openTaskContexts() == contexts)
     }
-    // The task context was still valid once get_next continued: Spark answers that a context
-    // that it freed is interrupted, and this task was not.
-    assert(Files.readString(new File(marker.getPath + ".interrupted").toPath) == "false")
+    // The read learned that its task ended, so that it may stop reading.
+    assert(Files.readString(new File(marker.getPath + ".interrupted").toPath) == "true")
   }
 
   nativeTest("close a reader while another thread reads it") {
     val session = newSession(defaultPackage)
     val pool = ThreadUtils.newDaemonSingleThreadExecutor("native-reader")
     // Closes a reader while another thread is in get_next. The reader releases the stream once
-    // get_next returns, also when it fails, and then next returns false or throws.
+    // get_next returns, also when it fails, and then next throws: the error of its read, or the
+    // failure of a next once the reader is closed, so that the thread does not take the close for
+    // the end of the data.
     def closeWhileReading(failing: Boolean): Either[Throwable, Boolean] = {
       val marker = new File(Utils.createTempDir(), "released")
       val options = Seq("end" -> "10", "partitions" -> "1", "slow_read" -> marker.getPath) ++
@@ -1610,10 +2731,11 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
           case e: ExecutionException => Left(e.getCause)
         }
         assert(Files.readString(marker.toPath) == "after get_next")
-        // The task context was still valid once get_next continued, as in the test above.
+        // The context was still valid once get_next continued: Spark answers that a context that
+        // it freed is interrupted, and a read outside of a task never is.
         assert(Files.readString(new File(marker.getPath + ".interrupted").toPath) == "false")
         // A reader that was closed reads nothing more, and closing it again does not fail.
-        assert(!reader.next())
+        checkClosed(intercept[SparkRuntimeException](reader.next()))
         reader.close()
         result
       } finally {
@@ -1623,12 +2745,207 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
       }
     }
     try {
-      assert(closeWhileReading(failing = false) == Right(false))
+      checkClosed(closeWhileReading(failing = false).swap.getOrElse(fail("next did not fail")))
       val error = closeWhileReading(failing = true).swap.getOrElse(fail("next did not fail"))
       assert(error.getMessage.contains("injected failure after a slow get_next"))
     } finally {
       pool.shutdown()
     }
+  }
+
+  nativeTest("close a reader while another thread reads the batch that it returned") {
+    val session = newSession(defaultPackage)
+    val pool = ThreadUtils.newDaemonSingleThreadExecutor("native-reader")
+    def onPool[T](f: => T): T = pool.submit(new Callable[T] {
+      override def call(): T = f
+    }).get(1, TimeUnit.MINUTES)
+    // The contexts of the tasks of earlier tests are closed first, so that the counts below are
+    // exactly those of this test.
+    eventually(timeout(1.minute))(assert(NativeLibrary.openTaskContexts() == 0))
+    // Closes a reader on this thread once the other thread read a batch. With `nextAgain`, the
+    // other thread then calls next, which tells that it no longer reads the batch. Otherwise
+    // nativeTest checks that a Cleaner frees the buffers once the reader is unreachable.
+    def closeWhileRead(nextAgain: Boolean): Unit = {
+      val marker = new File(Utils.createTempDir(), "released")
+      // get_next does not wait: the file .continue exists.
+      new File(marker.getPath + ".continue").createNewFile()
+      val (reader, allocator) = readerAndAllocator(
+        range(session, "end" -> "10", "partitions" -> "1", "slow_read" -> marker.getPath)
+          .select("id"))
+      try {
+        assert(onPool(reader.next()))
+        assert(NativeLibrary.openTaskContexts() == 1)
+        reader.close()
+        // The stream and the task are released at once, but not the buffers of the batch, which
+        // the other thread may still read.
+        assert(Files.readString(marker.toPath) == "after get_next")
+        assert(NativeLibrary.openTaskContexts() == 0)
+        assert(readerAllocators().contains(allocator) && allocator.getAllocatedMemory > 0)
+        val rows = onPool((0 until reader.get().numRows()).map(reader.get().column(0).getLong))
+        assert(rows === (0L until 10L))
+        // Closing the reader again does nothing.
+        reader.close()
+        assert(readerAllocators().contains(allocator))
+        if (nextAgain) {
+          // A next then fails, and frees the buffers of the batch and the allocator at once: the
+          // test still references the reader, which a Cleaner would wait for.
+          checkClosed(intercept[ExecutionException](onPool(reader.next())).getCause)
+          assert(!readerAllocators().contains(allocator))
+          // The batch then has no rows, so that it is not read at the freed addresses.
+          assert(reader.get().numRows() == 0)
+          // So does a next on any thread after that.
+          checkClosed(intercept[SparkRuntimeException](reader.next()))
+        }
+      } finally {
+        reader.close()
+      }
+    }
+    try {
+      closeWhileRead(nextAgain = false)
+      closeWhileRead(nextAgain = true)
+    } finally {
+      pool.shutdown()
+    }
+  }
+
+  nativeTest("keep the buffers of a closed reader while its batch is held without the reader") {
+    val session = newSession(defaultPackage)
+    // Closes a reader once it returned a batch, and returns the batch and the allocator of the
+    // reader, but not the reader, as `DataSourceRDD` drops it once it closes it.
+    def closedBatch(): (ColumnarBatch, BufferAllocator) = {
+      val (reader, allocator) = readerAndAllocator(
+        range(session, "end" -> "10", "partitions" -> "1").select("id"))
+      try {
+        assert(reader.next())
+      } finally {
+        reader.close()
+      }
+      (reader.get(), allocator)
+    }
+    // Reads the batch after garbage collections.
+    def readAfterGC(): Unit = {
+      val (batch, allocator) = closedBatch()
+      // An object that a Cleaner action marks once a garbage collection found it unreachable,
+      // after which the reader would be freed too if only the reader referred to it.
+      val collected = new CountDownLatch(1)
+      NativeHandle.cleaner.register(new Object, () => collected.countDown())
+      eventually(timeout(1.minute), interval(100.milliseconds)) {
+        System.gc()
+        assert(collected.getCount == 0)
+      }
+      // The column vectors of the batch keep the reader reachable, so that the Cleaner does not
+      // free the buffers that a consumer still reads.
+      assert(readerAllocators().contains(allocator) && allocator.getAllocatedMemory > 0)
+      assert((0 until batch.numRows()).map(batch.column(0).getLong) === (0L until 10L))
+    }
+    // nativeTest checks that the Cleaner frees them once the batch is dropped too.
+    readAfterGC()
+  }
+
+  nativeTest("free the buffers of a reader closed at the end of its stream without a GC") {
+    val session = newSession(defaultPackage)
+    // The ids 0-3, 4-7 and 8-9.
+    val (reader, allocator) = readerAndAllocator(
+      range(session, "end" -> "10", "partitions" -> "1", "batch_size" -> "4").select("id"))
+    try {
+      val ids = ArrayBuffer.empty[Long]
+      while (reader.next()) {
+        ids ++= (0 until reader.get().numRows()).map(reader.get().column(0).getLong)
+      }
+      assert(ids.toSeq === (0L until 10L))
+      // The buffers of the last batch stay allocated until the reader is closed.
+      assert(allocator.getAllocatedMemory > 0)
+      reader.close()
+      // Consumers no longer read a batch once next was called again, here at the end of the
+      // stream, so the close frees its buffers and the allocator at once: the test still
+      // references the reader, which a Cleaner would wait for.
+      assert(!readerAllocators().contains(allocator))
+      // The batch then has no rows, so that it is not read at the freed addresses.
+      assert(reader.get().numRows() == 0)
+    } finally {
+      reader.close()
+    }
+    // So does the close of a reader whose next failed, also after an import: the name of id 10, in
+    // the third batch of the second partition, is null.
+    val (failed, failedAllocator) = readerAndAllocator(
+      session.read.schema("id BIGINT, name STRING NOT NULL").format("native_range")
+        .options(Map("end" -> "12", "partitions" -> "2", "batch_size" -> "2")).load(),
+      partition = 1)
+    try {
+      assert(failed.next() && failed.next())
+      findError(intercept[Exception](failed.next()), "NATIVE_DATA_SOURCE_ERROR")
+      failed.close()
+      assert(!readerAllocators().contains(failedAllocator))
+    } finally {
+      failed.close()
+    }
+  }
+
+  nativeTest("SPARK-62031: free the buffers of a reader closed in a task, unless a thread that " +
+    "the task does not wait for reads its input") {
+    val session = newSession(defaultPackage)
+    // The ids 0-3, 4-7 and 8-9. The scan is planned outside of the tasks, on the driver.
+    val batch = scan(
+      range(session, "end" -> "10", "partitions" -> "1", "batch_size" -> "4").select("id")).toBatch
+    val (factory, partition) = (batch.createReaderFactory(), batch.planInputPartitions().head)
+    // Reads a batch in a task and closes the reader before the end of its stream, as the
+    // completion listener of `DataSourceRDD` does for a query that stops early. Returns whether
+    // the close freed the buffers of the batch.
+    def freedAtClose(
+        beforeReader: TaskContext => Unit = _ => (),
+        beforeClose: TaskContext => Unit = _ => ()): Boolean = {
+      val context = TaskContext.empty()
+      TaskContext.setTaskContext(context)
+      try {
+        beforeReader(context)
+        val allocators = readerAllocators()
+        val reader = factory.createColumnarReader(partition)
+        try {
+          val allocator = (readerAllocators() -- allocators).head
+          assert(reader.next())
+          val ids = reader.get()
+          assert((0 until ids.numRows()).map(ids.column(0).getLong) === (0L until 4L))
+          beforeClose(context)
+          reader.close()
+          val freed = !readerAllocators().contains(allocator)
+          if (freed) {
+            // The batch then has no rows, so that it is not read at the freed addresses.
+            assert(ids.numRows() == 0)
+          } else {
+            // The batch can still be read.
+            assert(allocator.getAllocatedMemory > 0)
+            assert((0 until ids.numRows()).map(ids.column(0).getLong) === (0L until 4L))
+          }
+          freed
+        } finally {
+          reader.close()
+        }
+      } finally {
+        TaskContext.unset()
+        context.markTaskCompleted(None)
+      }
+    }
+    // The consumers of a task without such a thread are done with the batch when the reader is
+    // closed, which frees the buffers at once: the test still references the reader and the
+    // batch, which a Cleaner would wait for.
+    assert(freedAtClose())
+    // Such a thread may still read the batch, whether it is registered before the reader is
+    // created, as the stdin writer thread of PipedRDD, which creates the reader, or after, as the
+    // writer thread of script transformation, whose first batch the task thread gets. nativeTest
+    // checks that a Cleaner frees the buffers once the reader is unreachable.
+    assert(!freedAtClose(beforeReader = TaskInputThreads.registerUnawaited))
+    assert(!freedAtClose(beforeClose = TaskInputThreads.registerUnawaited))
+  }
+
+  nativeTest("SPARK-62031: free the buffers of a scan when its task completes before its end") {
+    val session = newSession(defaultPackage)
+    val readers = readerAllocators()
+    // The task of a query that stops before the end of a partition closes the reader when it
+    // completes, which frees the buffers of the batch that it read last, without a garbage
+    // collection.
+    val ids = range(session, "end" -> "100", "partitions" -> "1", "batch_size" -> "4")
+    checkRows(ids.select("id").limit(1), Seq(Row(0L)))
+    assert((readerAllocators() -- readers).isEmpty)
   }
 
   nativeTest("load libraries that export the same functions side by side") {
@@ -1861,7 +3178,7 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
         pythonExec = "python3",
         pythonVer = "3",
         broadcastVars = java.util.Collections.emptyList[Broadcast[PythonBroadcast]](),
-        accumulator = null))
+        accumulator = null), implementsLookupReader = false, implementsReader = false)
       session.dataSource.registerPython("installed_native_range", pythonDataSource)
       assert(DataSource.lookupDataSource("installed_native_range", conf) ==
         classOf[PythonDataSourceV2])
@@ -2403,5 +3720,81 @@ class NativeDataSourceSuite extends QueryTest with SharedSparkSession {
     } == 1)
     check(noTableLibrary, "nt_", "spark_ds_init returned no function table.")
     check(noInitLibrary, "ni_", "The library does not export the function spark_ds_init.")
+  }
+}
+
+/** What an engine does with the Arrow C stream of a partition of a native scan. */
+object TestArrowEngine {
+  /** The callbacks and the private data of a stream. */
+  def callbacks(stream: ArrowArrayStream): Seq[Long] = {
+    val snapshot = stream.snapshot()
+    Seq(snapshot.get_schema, snapshot.get_next, snapshot.get_last_error, snapshot.release,
+      snapshot.private_data)
+  }
+
+  /**
+   * Reads the ids of a stream to its end on the calling thread, without moving or releasing it, as
+   * an engine that releases the stream later does.
+   */
+  def readIdsInPlace(stream: ArrowArrayStream): Seq[Long] = readNamesAndIdsInPlace(stream)._2
+
+  /** The names of the columns of a stream and its ids, read as `readIdsInPlace` reads them. */
+  def readNamesAndIdsInPlace(stream: ArrowArrayStream): (Seq[String], Seq[Long]) = {
+    val allocator = ArrowUtils.rootAllocator.newChildAllocator("engine", 0, Long.MaxValue)
+    val dictionaries = new CDataDictionaryProvider()
+    try {
+      val schema = ArrowSchema.allocateNew(allocator)
+      val root = try {
+        stream.getSchema(schema)
+        VectorSchemaRoot.create(Data.importSchema(allocator, schema, dictionaries), allocator)
+      } finally {
+        schema.close()
+      }
+      try {
+        val ids = ArrayBuffer.empty[Long]
+        var more = true
+        while (more) {
+          // A new array for each batch, since the import closes it, as in NativePartitionReader.
+          val array = ArrowArray.allocateNew(allocator)
+          try {
+            stream.getNext(array)
+            // The stream ends with a released array.
+            more = array.snapshot().release != 0
+            if (more) {
+              Data.importIntoVectorSchemaRoot(allocator, array, root, dictionaries)
+              val vector = root.getVector("id").asInstanceOf[BigIntVector]
+              (0 until root.getRowCount).foreach(i => ids += vector.get(i))
+            }
+          } finally {
+            array.close()
+          }
+        }
+        (root.getSchema.getFields.asScala.map(_.getName).toSeq, ids.toSeq)
+      } finally {
+        root.close()
+      }
+    } finally {
+      dictionaries.close()
+      allocator.close()
+    }
+  }
+
+  /** Reads the ids of a stream on another thread, as an engine may, and releases the stream. */
+  def readIds(stream: ArrowArrayStream, allocator: BufferAllocator): Seq[Long] = {
+    // Moves the stream into a reader, which releases it once closed.
+    val reader = Data.importArrayStream(allocator, stream)
+    try {
+      ThreadUtils.runInNewThread("engine") {
+        val ids = ArrayBuffer.empty[Long]
+        while (reader.loadNextBatch()) {
+          val root = reader.getVectorSchemaRoot
+          val vector = root.getVector("id").asInstanceOf[BigIntVector]
+          (0 until root.getRowCount).foreach(i => ids += vector.get(i))
+        }
+        ids.toSeq
+      }
+    } finally {
+      reader.close()
+    }
   }
 }

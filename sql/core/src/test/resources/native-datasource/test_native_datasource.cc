@@ -22,33 +22,42 @@
 //   native_range    Reads rows [0, end) with columns of several types. Supports column and limit
 //                   pushdown. With the option "extra", the schema has one more column: "map" adds a
 //                   map whose entry fields are named "keys" and "values", as arrow-rs names them,
-//                   "struct" adds a struct, "decimal256" adds a decimal256, "listview" adds a list
-//                   view, "largelist" adds a large list, and "dictionary" adds a dictionary-encoded
-//                   string column, whose data Spark rejects before reading it. With the option
-//                   "slice", the columns of the batches have an offset of 1. With the option
-//                   "short", an array of the batches has one value fewer than its parent refers to,
-//                   although its buffers hold them all: "id" shortens the column id, "entries" the
-//                   entries of the map and their fields, and "values" the values of the entries.
-//                   "children" exports the batches without their columns, with n_children = 0,
-//                   "buffers" exports the map with a NULL pointer to its buffers, and
-//                   "batch_buffers" the batches with one. With the option "null_rows", the struct
-//                   of a batch has a validity buffer that marks its first row as null, and a
-//                   null_count of 1 for "count" or -1 for "unknown"; "unknown_valid" has one
-//                   without nulls and a null_count of -1, and "no_buffer" a null_count of -1
-//                   without a validity buffer. "column" gives the first column, which has no
-//                   validity buffer, a null_count of -1 instead. With the option
+//                   "struct" adds a struct, "decimal" adds a decimal128, "decimal256" adds a
+//                   decimal256, "listview" adds a list view, "largelist" adds a large list, and
+//                   "dictionary" adds a dictionary-encoded string column, whose data Spark rejects
+//                   before reading it. With the option "slice", the columns of the batches have an
+//                   offset of 1. With the option "short", an array of the batches has one value
+//                   fewer than its parent refers to, although its buffers hold them all: "id"
+//                   shortens the column id, "entries" the entries of the map and their fields, and
+//                   "values" the values of the entries. "children" exports the batches without
+//                   their columns, with n_children = 0, "buffers" exports the map with a NULL
+//                   pointer to its buffers, and "batch_buffers" the batches with one. With the
+//                   option "null_rows", the struct of a batch has a validity buffer that marks its
+//                   first row as null, and a null_count of 1 for "count" or -1 for "unknown";
+//                   "unknown_valid" has one without nulls and a null_count of -1, and "no_buffer" a
+//                   null_count of -1 without a validity buffer. "column" gives the first column,
+//                   which has no validity buffer, a null_count of -1 instead. With the option
 //                   "wait_for_interrupt", the stream of a partition creates the file
 //                   <wait_for_interrupt>.waiting, waits until its task is killed, and then creates
-//                   the file <wait_for_interrupt> and fails. With the option "slow_read", the
-//                   get_next that creates the file <slow_read>.reading, the first one, then waits
-//                   until the file <slow_read>.continue exists, for at most a minute; with the
-//                   option "fail" set to "slow_read", each get_next then fails. After the wait,
-//                   it creates the file <slow_read>.interrupted with what is_interrupted returns
-//                   for the task context, "true" for one that Spark freed meanwhile. Releasing
-//                   the stream creates the file <slow_read>, which says whether Spark released it
-//                   "during get_next", which it must not, or "after get_next" otherwise. With
-//                   the option "ignore_read_schema", read returns all the columns of the reader,
-//                   rather than only those of the schema to read.
+//                   the file <wait_for_interrupt> and fails. With the option "released_path",
+//                   releasing the stream of a partition creates that file. With the option
+//                   "slow_read", the get_next that creates the file <slow_read>.reading, the first
+//                   one, then waits until the file <slow_read>.continue exists, for at most a
+//                   minute; with the option "fail" set to "slow_read", each get_next then fails.
+//                   After the wait, it creates the file <slow_read>.interrupted with what
+//                   is_interrupted returns for the task context, "true" once the task ended.
+//                   Releasing the stream creates the file <slow_read>, which says whether Spark
+//                   released it "during get_next", which it must not, or "after get_next"
+//                   otherwise. With the option "ignore_read_schema", read returns all the columns
+//                   of the reader, rather than only those of the schema to read.
+//                   It uses the domain of id that Spark pushes to skip the blocks of "block"
+//                   rows, 10 by default, whose ids are not in it: it then reads one partition
+//                   for each block that may match, with all its rows. With the option
+//                   "use_domains", it uses "all" the domains, or "none". With the option
+//                   "domains_path", it writes the domains to that file, one per line: the path
+//                   of the column, "null" or "-", "nan" or "-", and the ranges, or "*". With the
+//                   option "move_domains", it moves the ranges of the domains, checks them again
+//                   when it plans the partitions, and releases them when the reader is closed.
 //   native_sink     Writes the rows as CSV files under the directory in the option "path". With
 //                   the option "commit_messages", a data writer passes its commit message that
 //                   many times. Creating and closing a data writer create a file named after
@@ -60,31 +69,41 @@
 //                   "closed_path", closing the stream reader creates that file. With the option
 //                   "checkpoint_path", creating the stream reader writes its checkpoint location to
 //                   that file, and with "starts_path", each call to latest_offset appends its start
-//                   offset to that file, as a line. With "initial_offsets_path", each call to
-//                   initial_offset appends a line to that file, and returns the number of calls
-//                   before it as the offset, as an initial offset that depends on when it is asked
-//                   does. With "columns_path", creating the stream reader writes the columns to
-//                   read to that file, and with "ranges_path", each call to stream_partitions
-//                   appends the start and the end offsets that it got to that file, as a line.
-//                   The partitions and the state that stream_partitions returns have the number of
-//                   the call, which read checks.
+//                   offset to that file, as a line. With the option "max_rows_per_trigger", it
+//                   declares the capability SPARK_DS_ADMISSION_CONTROL, and its default read limit
+//                   is that many rows, or with "bad_read_limit", an unknown "kind" of limit or a
+//                   maximum of 0 "rows". With "limits_path", each call to latest_offset appends its
+//                   start, its limit, "all" or the maximum number of rows, and its end of the run
+//                   or "-" to that file, as a line, such as "0 5 12". With "initial_offsets_path",
+//                   each call to initial_offset appends a line to that file, and returns the number
+//                   of calls before it as the offset, as an initial offset that depends on when it
+//                   is asked does. With "columns_path", creating the stream reader writes the
+//                   columns to read to that file, and with "ranges_path", each call to
+//                   stream_partitions appends the start and the end offsets that it got to that
+//                   file, as a line. The partitions and the state that stream_partitions returns
+//                   have the number of the call, which read checks. With the option
+//                   "state_padding", the state has that many more bytes.
 //
 // native_range supports batch reads, native_counter micro-batch streaming reads and native_sink
 // batch and streaming writes, which may replace the existing data. With the option
 // "capabilities", a data source declares these capabilities instead, a number. With the option
 // "task_path", the reads and the data writers of native_range and native_sink record their task
 // in a file named after its partition, in that directory. With the option "log", creating a data
-// source logs its value as a warning, and with the option "spark_version", it fails unless Spark
-// has that version.
+// source logs its value as a warning, and with "log_calls_path" also appends the level to that
+// file when it calls log. With the option "log_levels_path", it writes to that file whether Spark
+// logs each level, from error to trace, such as "1,1,1,0,0", and with the option "spark_version",
+// it fails unless Spark has that version.
 //
-// With the option "fail", a step fails with an error. With the option "zero", a function that
-// creates a handle succeeds without setting it: "create", "create_reader",
-// "create_stream_reader", "create_writer" or "create_data_writer". With the option "states", the
-// functions that return a state pass it that many times. With the option "stateless", readers and
-// writers have no state: partitions, stream_partitions and create_writer do not call set_state.
-// read then fails unless it gets a state of length 0, and takes the columns from the schema to
-// read. A data writer that gets a state of length 0 passes its rows to commit in its message,
-// and commit fails unless the messages have rows.
+// With the option "fail", a step fails with an error, such as a function of a reader:
+// "push_limit", "prune_columns", "plan", "initial_offset", "latest_offset", "stream_partitions"
+// or "commit_offset". With the option "zero", a function that creates a handle succeeds without
+// setting it: "create", "create_reader", "create_stream_reader", "create_writer" or
+// "create_data_writer". With the option "states", the functions that return a state pass it that
+// many times. With the option "stateless", readers and writers have no state: partitions,
+// stream_partitions and create_writer do not call set_state. read then fails unless it gets a
+// state of length 0, and takes the columns from the schema to read. A data writer that gets a
+// state of length 0 passes its rows to commit in its message, and commit fails unless the
+// messages have rows.
 //
 // read fails unless it gets the kind of read of its reader and a schema to read whose columns
 // are columns of the reader, with the names and the formats that the reader got them with, and
@@ -104,6 +123,10 @@
 //                   the functions after it.
 //   INIT_FAILURE    1 to make spark_ds_init fail, after logging why, 2 to make it succeed without
 //                   a table.
+//   ORDER_VIOLATIONS_PATH
+//                   A file to which the calls that the order of the calls of the header rules out
+//                   are appended, as lines, which the suites check at the end of each test, with
+//                   checkingOrderOfCalls.
 //   NO_INIT         Leaves out spark_ds_init, which makes the library invalid.
 
 #include "spark_datasource.h"
@@ -174,6 +197,7 @@ const ColumnType kColumns[] = {
 const std::map<std::string, ColumnType> kExtraColumns = {
     {"map", {"m", "+m"}},                   // map<string, bigint>: {"k<id>": id}
     {"struct", {"st", "+s"}},               // struct<a: bigint, b: string>: {id, "s<id>"}
+    {"decimal", {"d", "d:10,2"}},           // decimal(10, 2): id
     {"decimal256", {"dec", "d:10,2,256"}},  // decimal256(10, 2): id
     {"listview", {"lv", "+vl"}},            // list_view<bigint>: [id]
     {"largelist", {"ll", "+L"}},            // large_list<bigint>, without data
@@ -442,13 +466,15 @@ void exportColumn(const std::string& name, int64_t lo, int64_t hi, ArrowArray* o
     initArray(addChild(out), n, 0, {no_validity, toBytes(ids)});
     initArray(addChild(out), n, 0,
               {no_validity, toBytes(offsets), std::vector<uint8_t>(chars.begin(), chars.end())});
-  } else if (name == "dec") {
-    // 256-bit little-endian unscaled values of the scale 2.
+  } else if (name == "d" || name == "dec") {
+    // 128-bit or 256-bit little-endian unscaled values of the scale 2.
     std::vector<int64_t> words;
     for (int64_t id = lo; id < hi; id++) {
       int64_t unscaled = id * 100;
       int64_t sign = unscaled < 0 ? -1 : 0;
-      words.insert(words.end(), {unscaled, sign, sign, sign});
+      words.push_back(unscaled);
+      size_t high_words = name == "d" ? 1 : 3;
+      words.insert(words.end(), high_words, sign);
     }
     initArray(out, n, 0, {no_validity, toBytes(words)});
   } else if (name == "lv") {
@@ -689,11 +715,11 @@ std::string join(const std::vector<std::string>& values) {
   return result;
 }
 
-std::vector<std::string> split(const std::string& text) {
+std::vector<std::string> split(const std::string& text, char separator = ',') {
   std::vector<std::string> values;
   std::string value;
   std::istringstream stream(text);
-  while (std::getline(stream, value, ',')) values.push_back(value);
+  while (std::getline(stream, value, separator)) values.push_back(value);
   return values;
 }
 
@@ -706,12 +732,41 @@ thread_local std::string last_error;
 // Spark, as spark_ds_init got it.
 const SparkDsHost* host = nullptr;
 
-// Logs with the log of Spark. A library must only use the fields that fit in the size of the
-// struct that Spark passes, which may be of another version of the header.
-void hostLog(int32_t level, const std::string& message) {
+// Whether the struct that Spark passes has is_log_enabled, which an earlier version of the header
+// does not have.
+bool hasIsLogEnabled() {
+  return host->size >= static_cast<int64_t>(offsetof(SparkDsHost, is_log_enabled) +
+                                            sizeof(host->is_log_enabled));
+}
+
+// Appends a line to a file, or fails.
+void appendLine(const std::string& path, const std::string& line) {
+  FILE* file = std::fopen(path.c_str(), "a");
+  if (file == nullptr) throw std::runtime_error("cannot write " + path);
+  std::fputs((line + "\n").c_str(), file);
+  std::fclose(file);
+}
+
+// Logs with the log of Spark, unless it does not write the level. A library must only use the
+// fields that fit in the size of the struct that Spark passes, which may be of another version of
+// the header. With `calls_path`, appends the level to that file right before it calls log.
+void hostLog(int32_t level, const std::string& message, const std::string& calls_path = "") {
+  if (hasIsLogEnabled() && !host->is_log_enabled(level)) return;
   if (host->size >= static_cast<int64_t>(offsetof(SparkDsHost, log) + sizeof(host->log))) {
+    if (!calls_path.empty()) appendLine(calls_path, std::to_string(level));
     host->log(level, message.c_str());
   }
+}
+
+// Whether Spark logs each level, from error to trace, such as "1,1,1,0,0".
+std::string logLevels() {
+  if (!hasIsLogEnabled()) throw std::runtime_error("the host has no is_log_enabled");
+  std::string levels;
+  for (int32_t level = SPARK_DS_LOG_ERROR; level <= SPARK_DS_LOG_TRACE; level++) {
+    if (level > SPARK_DS_LOG_ERROR) levels += ",";
+    levels += host->is_log_enabled(level) ? "1" : "0";
+  }
+  return levels;
 }
 
 // Runs `f`, and turns a C++ exception into an error: none may cross the boundary.
@@ -792,6 +847,30 @@ void writeFile(const std::string& path, const std::string& content) {
   std::fclose(file);
 }
 
+// Records a call that the order of the calls of the header rules out. Unlike the files of the
+// options, a failure to record it is ignored: it is called outside of `guarded`, by the checks at
+// the start of the functions on a handle, before `tracked`.
+std::mutex order_violations_lock;
+void orderViolation(const std::string& call) {
+#ifdef ORDER_VIOLATIONS_PATH
+  std::lock_guard<std::mutex> guard(order_violations_lock);
+  try {
+    appendLine(ORDER_VIOLATIONS_PATH, call);
+  } catch (...) {
+  }
+#else
+  (void)call;
+#endif
+}
+
+// Runs a function on a handle with `guarded`, and records in `failed` whether it failed.
+template <typename F>
+int tracked(bool* failed, F&& f) {
+  int status = guarded(f);
+  if (status != 0) *failed = true;
+  return status;
+}
+
 void makeDirs(const std::string& path) {
   for (size_t pos = path.find('/', 1); pos != std::string::npos; pos = path.find('/', pos + 1)) {
     mkdir(path.substr(0, pos).c_str(), 0755);
@@ -816,6 +895,28 @@ void recordTask(const Options& options, const SparkDsTaskContext* task) {
 struct Reader {
   Options state;  // Serialized to the executors, unless the reader is stateless.
   int64_t stream_partitions_calls = 0;
+  // Whether a function failed, and which functions of a batch reader were called, for the order of
+  // the calls.
+  bool failed = false;
+  bool domains_pushed = false;
+  bool limited = false;
+  bool pruned = false;
+  bool planned = false;
+  // With the option "move_domains", the ranges of the domains that push_domains moved, and how
+  // they read then, which partitions checks again: a library may keep the ranges that it moves.
+  std::vector<ArrowArray> moved_ranges;
+  std::vector<ArrowSchema> moved_schemas;
+  std::vector<std::string> moved_formats;
+  std::vector<std::string> moved_descriptions;
+
+  ~Reader() {
+    for (auto& ranges : moved_ranges) {
+      if (ranges.release != nullptr) ranges.release(&ranges);
+    }
+    for (auto& schema : moved_schemas) {
+      if (schema.release != nullptr) schema.release(&schema);
+    }
+  }
 };
 
 // Whether a reader or a writer has no state, with the option "stateless".
@@ -852,6 +953,7 @@ struct Stream {
   const SparkDsTaskContext* task;
   std::string wait_for_interrupt;
   std::string last_error;
+  std::string released_path;
   std::string slow_read;
   bool fail_slow_read;
   // task->is_interrupted, kept to call it without reading the task context, which a regression
@@ -909,9 +1011,8 @@ int streamGetNext(ArrowArrayStream* stream, ArrowArray* out) {
         for (int i = 0; i < 6000 && stat(go.c_str(), &info) != 0; i++) {
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        // The task context must still be valid, as a library that checks it here expects. Spark
-        // only looks its address up, and answers true for a context that it freed, unless a new
-        // one got the same address, which no other read in these tests creates meanwhile.
+        // The task context must still be valid, as a library that checks it here expects, and
+        // it tells a read that its task ended.
         bool interrupted = state->is_interrupted(state->task);
         writeFile(state->slow_read + ".interrupted", interrupted ? "true" : "false");
       }
@@ -935,6 +1036,11 @@ const char* streamGetLastError(ArrowArrayStream* stream) {
 
 void streamRelease(ArrowArrayStream* stream) {
   auto* state = static_cast<Stream*>(stream->private_data);
+  try {
+    if (!state->released_path.empty()) writeFile(state->released_path, "");
+  } catch (...) {
+    // No exception may cross the interface, and release cannot fail.
+  }
   stream->release = nullptr;
   if (!state->slow_read.empty()) {
     bool during = state->in_get_next;
@@ -955,6 +1061,10 @@ struct Writer {
   // The file that closeWriter creates, so that the tests can check that the writer of a committed
   // or aborted write is closed: _CLOSED for a batch write, _CLOSED_<epoch> for a streaming one.
   std::string closed_marker;
+  // The calls of commit and abort, and whether commit succeeded, for the order of the calls.
+  bool commit_called = false;
+  bool abort_called = false;
+  bool committed = false;
 };
 
 [[maybe_unused]] std::string closedMarker(int64_t epoch_id) {
@@ -972,7 +1082,19 @@ struct DataWriter {
   // rather than writing them to a file.
   bool stateless;
   std::string rows;
+  // Whether write or commit_data_writer failed, and the calls of commit_data_writer and
+  // abort_data_writer, for the order of the calls.
+  bool failed = false;
+  bool commit_called = false;
+  bool abort_called = false;
 };
+
+// Records a write or a commit of a data writer that the order of the calls rules out.
+[[maybe_unused]] void checkWriteOrCommit(const DataWriter* writer, const std::string& function) {
+  if (writer->failed) orderViolation(function + " after a failed call");
+  if (writer->commit_called) orderViolation(function + " after commit_data_writer");
+  if (writer->abort_called) orderViolation(function + " after abort_data_writer");
+}
 
 // The data writers that Spark closed, with the path of their write, so that using one of them
 // afterwards, which the header forbids, is recorded in the file _DATA_WRITER_USED_AFTER_CLOSE
@@ -1040,7 +1162,11 @@ uint64_t capabilitiesOf(const DataSource& source) {
   if (!declared.empty()) return std::stoull(declared);
   if (source.name == name("native_range")) return SPARK_DS_BATCH_READ;
 #ifndef READ_ONLY
-  if (source.name == name("native_counter")) return SPARK_DS_MICRO_BATCH_READ;
+  if (source.name == name("native_counter")) {
+    bool limited = !get(source.options, "max_rows_per_trigger", "").empty() ||
+                   !get(source.options, "bad_read_limit", "").empty();
+    return SPARK_DS_MICRO_BATCH_READ | (limited ? SPARK_DS_ADMISSION_CONTROL : 0);
+  }
   if (source.name == name("native_sink")) {
     return SPARK_DS_BATCH_WRITE | SPARK_DS_STREAMING_WRITE | SPARK_DS_BATCH_TRUNCATE |
            SPARK_DS_STREAMING_TRUNCATE;
@@ -1067,7 +1193,11 @@ int createSource(const SparkDsCreateInfo* info, uint64_t* capabilities, void** h
       throw std::runtime_error("unknown data source " + source->name);
     }
     std::string message = get(source->options, "log", "");
-    if (!message.empty()) hostLog(SPARK_DS_LOG_WARN, message);
+    if (!message.empty()) {
+      hostLog(SPARK_DS_LOG_WARN, message, get(source->options, "log_calls_path", ""));
+    }
+    std::string levels_path = get(source->options, "log_levels_path", "");
+    if (!levels_path.empty()) writeFile(levels_path, logLevels());
     std::string version = get(source->options, "spark_version", "");
     if (!version.empty() && version != host->spark_version) {
       throw std::runtime_error("the version of Spark is " + std::string(host->spark_version) +
@@ -1108,13 +1238,17 @@ int createReader(void* handle, struct ArrowSchema* schema, const SparkDsReaderIn
     reader->state = fields;
     reader->state["kind"] = std::to_string(SPARK_DS_READ_BATCH);
     reader->state["columns"] = join(columns);
+    for (int64_t i = 0; i < schema->n_children; i++) {
+      reader->state["format." + columns[i]] = schema->children[i]->format;
+    }
     reader->state["lo"] = "0";
     reader->state["hi"] = get(source->options, "end", "10");
     reader->state["partitions"] = get(source->options, "partitions", "2");
     reader->state["batch_size"] = get(source->options, "batch_size", "1000");
     for (const char* option : {"fail", "slice", "short", "null_rows", "wait_for_interrupt",
-                               "task_path", "states", "stateless", "slow_read",
-                               "ignore_read_schema"}) {
+                               "task_path", "states", "stateless", "slow_read", "released_path",
+                               "ignore_read_schema", "use_domains", "domains_path", "block",
+                               "move_domains"}) {
       reader->state[option] = get(source->options, option, "");
     }
     *out = reader;
@@ -1159,28 +1293,158 @@ int createStreamReader(void* handle, struct ArrowSchema* schema,
     reader->state["batch_size"] = get(source->options, "batch_size", "1000");
     for (const char* option :
          {"commit_path", "bad_offset", "bad_initial_offset", "closed_path", "starts_path",
-          "initial_offsets_path", "ranges_path", "states", "stateless", "fail"}) {
+          "initial_offsets_path", "ranges_path", "states", "stateless", "task_path",
+          "max_rows_per_trigger", "bad_read_limit", "limits_path", "fail"}) {
       reader->state[option] = get(source->options, option, "");
     }
+    std::string padding = get(source->options, "state_padding", "");
+    if (!padding.empty()) reader->state["padding"] = std::string(std::stoll(padding), 'x');
     *out = reader;
   });
 }
 
 int pushLimit(void* handle, int32_t limit, bool* applied) {
-  return guarded([&] {
-    auto* reader = fromHandle<Reader>(handle);
-    // Spark calls push_limit at most once.
-    if (reader->state.count("limit") > 0) throw std::runtime_error("pushLimit was called twice");
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("push_limit after a failed call");
+  if (reader->limited) orderViolation("push_limit called twice");
+  // Spark pushes the limit before it prunes the columns.
+  if (reader->pruned) orderViolation("push_limit after prune_columns");
+  reader->limited = true;
+  return tracked(&reader->failed, [&] {
+    maybeFail(reader->state, "push_limit");
     reader->state["limit"] = std::to_string(limit);
     *applied = true;
   });
 }
 
 int pruneColumns(void* handle, const char* const* columns, int64_t count) {
-  return guarded([&] {
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("prune_columns after a failed call");
+  if (reader->pruned) orderViolation("prune_columns called twice");
+  reader->pruned = true;
+  return tracked(&reader->failed, [&] {
+    maybeFail(reader->state, "prune_columns");
     auto names = toStrings(columns, count);
     for (const auto& column : names) findColumn(column);
-    fromHandle<Reader>(handle)->state["columns"] = join(names);
+    reader->state["columns"] = join(names);
+  });
+}
+
+bool boolAt(const ArrowArray* array, int64_t i) {
+  int64_t bit = array->offset + i;
+  return (static_cast<const uint8_t*>(array->buffers[1])[bit / 8] >> (bit % 8)) & 1;
+}
+
+// Formats the ranges of a domain, such as "[1,5) (7,+inf)", after checking their schema.
+std::string formatRanges(const ArrowSchema* schema, const ArrowArray* array,
+                         const std::string& format);
+
+std::string formatRanges(const SparkDsDomain* domain, const std::string& format) {
+  return formatRanges(domain->ranges_schema, domain->ranges, format);
+}
+
+std::string formatRanges(const ArrowSchema* schema, const ArrowArray* array,
+                         const std::string& format) {
+  if (schema == nullptr || std::string(schema->format) != "+s" || schema->n_children != 4 ||
+      array->n_children != 4) {
+    throw std::runtime_error("the ranges are not a struct array of 4 fields");
+  }
+  const char* names[] = {"low", "high", "low_inclusive", "high_inclusive"};
+  for (int i = 0; i < 4; i++) {
+    std::string expected = i < 2 ? format : "b";
+    if (std::string(schema->children[i]->name) != names[i] ||
+        (!expected.empty() && std::string(schema->children[i]->format) != expected)) {
+      throw std::runtime_error(std::string("unexpected field ") + schema->children[i]->name +
+                               " of format " + schema->children[i]->format);
+    }
+  }
+  std::string ranges;
+  for (int64_t r = 0; r < array->length; r++) {
+    bool low_inclusive = boolAt(array->children[2], r);
+    bool high_inclusive = boolAt(array->children[3], r);
+    std::string low = isValid(array->children[0], r)
+                          ? formatValue(schema->children[0], array->children[0], r) : "-inf";
+    std::string high = isValid(array->children[1], r)
+                           ? formatValue(schema->children[1], array->children[1], r) : "+inf";
+    ranges += std::string(r > 0 ? " " : "") + (low_inclusive ? "[" : "(") + low + "," + high +
+              (high_inclusive ? "]" : ")");
+  }
+  return ranges;
+}
+
+// The ids [lo, hi) that the domain of id has, as "lo,hi;lo,hi".
+std::string idRanges(const SparkDsDomain* domain) {
+  if (domain->ranges == nullptr) return std::to_string(INT64_MIN) + "," + std::to_string(INT64_MAX);
+  const ArrowArray* array = domain->ranges;
+  std::string result;
+  for (int64_t r = 0; r < array->length; r++) {
+    const ArrowArray* low = array->children[0];
+    const ArrowArray* high = array->children[1];
+    int64_t lo = INT64_MIN;
+    int64_t hi = INT64_MAX;
+    if (isValid(low, r)) {
+      lo = static_cast<const int64_t*>(low->buffers[1])[low->offset + r];
+      if (!boolAt(array->children[2], r) && lo < INT64_MAX) lo++;
+    }
+    if (isValid(high, r)) {
+      hi = static_cast<const int64_t*>(high->buffers[1])[high->offset + r];
+      if (boolAt(array->children[3], r) && hi < INT64_MAX) hi++;
+    }
+    result += (result.empty() ? "" : ";") + std::to_string(lo) + "," + std::to_string(hi);
+  }
+  return result;
+}
+
+int pushDomains(void* handle, const SparkDsDomain* const* domains, int64_t count, bool* used) {
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("push_domains after a failed call");
+  if (reader->domains_pushed) orderViolation("push_domains called twice");
+  // Spark pushes the domains before the limit and the columns.
+  if (reader->limited) orderViolation("push_domains after push_limit");
+  if (reader->pruned) orderViolation("push_domains after prune_columns");
+  reader->domains_pushed = true;
+  return tracked(&reader->failed, [&] {
+    maybeFail(reader->state, "push_domains");
+    if (count == 0) throw std::runtime_error("push_domains was called without domains");
+    auto columns = split(get(reader->state, "columns", ""));
+    std::string use = get(reader->state, "use_domains", "");
+    std::string lines;
+    for (int64_t i = 0; i < count; i++) {
+      const SparkDsDomain* domain = domains[i];
+      if (domain->size < static_cast<int64_t>(sizeof(SparkDsDomain))) {
+        throw std::runtime_error("a domain of " + std::to_string(domain->size) + " bytes");
+      }
+      if (domain->path_length < 1 || domain->path[0] < 0 ||
+          domain->path[0] >= static_cast<int32_t>(columns.size())) {
+        throw std::runtime_error("a domain of an unknown column");
+      }
+      std::string column = columns[domain->path[0]];
+      std::string path;
+      for (int64_t j = 0; j < domain->path_length; j++) {
+        path += (j > 0 ? "." : "") + std::to_string(domain->path[j]);
+      }
+      // The format of the bounds is checked for the top-level columns.
+      std::string format =
+          domain->path_length == 1 ? get(reader->state, "format." + column, "") : "";
+      std::string ranges = domain->ranges == nullptr ? "*" : formatRanges(domain, format);
+      lines += path + " " + (domain->null_allowed ? "null" : "-") + " " +
+               (domain->nan_allowed ? "nan" : "-") + " " + ranges + "\n";
+      if (get(reader->state, "move_domains", "") == "true" && domain->ranges != nullptr) {
+        // Moves the ranges and their schema, as importers of the C data interface do.
+        reader->moved_ranges.push_back(*domain->ranges);
+        domain->ranges->release = nullptr;
+        reader->moved_schemas.push_back(*domain->ranges_schema);
+        domain->ranges_schema->release = nullptr;
+        reader->moved_formats.push_back(format);
+        reader->moved_descriptions.push_back(ranges);
+      }
+      bool is_id = domain->path_length == 1 && column == "id" && ID_SIGN == 1;
+      used[i] = use == "all" || (use.empty() && is_id);
+      // Nulls are not ids: the ids are never null.
+      if (is_id && use != "none") reader->state["id_ranges"] = idRanges(domain);
+    }
+    std::string path = get(reader->state, "domains_path", "");
+    if (!path.empty()) writeFile(path, lines);
   });
 }
 
@@ -1188,24 +1452,58 @@ int pruneColumns(void* handle, const char* const* columns, int64_t count) {
 
 int planPartitions(void* handle, const SparkDsPartitionsInfo* info, SparkDsSink add_partition,
                    SparkDsSink set_state, void* sink) {
-  return guarded([&] {
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("partitions after a failed call");
+  if (reader->planned) orderViolation("partitions called twice");
+  reader->planned = true;
+  return tracked(&reader->failed, [&] {
     checkSize("SparkDsPartitionsInfo", info->size, sizeof(SparkDsPartitionsInfo));
-    auto* reader = fromHandle<Reader>(handle);
     maybeFail(reader->state, "plan");
+#ifndef READ_ONLY
+    for (size_t i = 0; i < reader->moved_ranges.size(); i++) {
+      if (formatRanges(&reader->moved_schemas[i], &reader->moved_ranges[i],
+                       reader->moved_formats[i]) != reader->moved_descriptions[i]) {
+        throw std::runtime_error("the ranges that push_domains moved changed");
+      }
+    }
+#endif  // READ_ONLY
     int64_t lo = getLong(reader->state, "lo", 0);
     int64_t hi = getLong(reader->state, "hi", 0);
     int64_t count = getLong(reader->state, "partitions", 1);
-    if (reader->state.count("limit") > 0) {
-      // A pushed limit is applied by reading a single partition with at most `limit` rows.
-      hi = std::min(hi, lo + getLong(reader->state, "limit", 0));
-      count = 1;
-    }
-    int64_t step = std::max<int64_t>(1, (hi - lo + count - 1) / count);
     // The partitions of a reader without a state say so, for read.
     std::string prefix = stateless(reader->state) ? "stateless," : "";
-    for (int64_t start = lo; start < hi; start += step) {
-      int64_t stop = std::min(hi, start + step);
-      sendBytes(add_partition, sink, prefix + std::to_string(start) + "," + std::to_string(stop));
+    if (reader->state.count("id_ranges") > 0) {
+      // Reads the blocks whose ids may be in the domain of id: [start, stop) has the ids from
+      // start to stop - 1, as the statistics of a block would say.
+      std::string block_option = get(reader->state, "block", "");
+      int64_t block = std::max<int64_t>(1, block_option.empty() ? 10 : std::stoll(block_option));
+      std::vector<std::pair<int64_t, int64_t>> ranges;
+      for (const auto& range : split(get(reader->state, "id_ranges", ""), ';')) {
+        auto bounds = split(range);
+        ranges.emplace_back(std::stoll(bounds[0]), std::stoll(bounds[1]));
+      }
+      for (int64_t start = lo; start < hi; start += block) {
+        int64_t stop = std::min(hi, start + block);
+        bool may_match = std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+          return range.first < stop && start < range.second;
+        });
+        if (may_match) {
+          sendBytes(add_partition, sink,
+                    prefix + std::to_string(start) + "," + std::to_string(stop));
+        }
+      }
+    } else {
+      if (reader->state.count("limit") > 0) {
+        // A pushed limit is applied by reading a single partition with at most `limit` rows.
+        hi = std::min(hi, lo + getLong(reader->state, "limit", 0));
+        count = 1;
+      }
+      int64_t step = std::max<int64_t>(1, (hi - lo + count - 1) / count);
+      for (int64_t start = lo; start < hi; start += step) {
+        int64_t stop = std::min(hi, start + step);
+        sendBytes(add_partition, sink,
+                  prefix + std::to_string(start) + "," + std::to_string(stop));
+      }
     }
     if (!stateless(reader->state)) {
       sendState(reader->state, set_state, sink, serialize(reader->state));
@@ -1235,9 +1533,12 @@ void sendOffset(const Options& state, const std::string& bad_option, SparkDsSink
 
 int initialOffset(void* handle, const SparkDsInitialOffsetInfo* info, SparkDsSink set_offset,
                   void* sink) {
-  return guarded([&] {
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("initial_offset after a failed call");
+  return tracked(&reader->failed, [&] {
     checkSize("SparkDsInitialOffsetInfo", info->size, sizeof(SparkDsInitialOffsetInfo));
-    const Options& state = fromHandle<Reader>(handle)->state;
+    const Options& state = reader->state;
+    maybeFail(state, "initial_offset");
     int64_t offset = 0;
     std::string path = get(state, "initial_offsets_path", "");
     if (!path.empty()) {
@@ -1256,29 +1557,48 @@ int initialOffset(void* handle, const SparkDsInitialOffsetInfo* info, SparkDsSin
 // Makes `step` more rows available after the start of the micro-batch, up to `max_offset`.
 int latestOffset(void* handle, const SparkDsLatestOffsetInfo* info, SparkDsSink set_offset,
                  void* sink) {
-  return guarded([&] {
-    const Options& state = fromHandle<Reader>(handle)->state;
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("latest_offset after a failed call");
+  return tracked(&reader->failed, [&] {
+    const Options& state = reader->state;
     checkSize("SparkDsLatestOffsetInfo", info->size, sizeof(SparkDsLatestOffsetInfo));
+    maybeFail(state, "latest_offset");
     if (info->start == nullptr) throw std::runtime_error("no start offset");
     std::string starts_path = get(state, "starts_path", "");
-    if (!starts_path.empty()) {
-      FILE* file = std::fopen(starts_path.c_str(), "a");
-      if (file == nullptr) throw std::runtime_error("cannot write " + starts_path);
-      std::fputs((std::string(info->start) + "\n").c_str(), file);
-      std::fclose(file);
-    }
+    if (!starts_path.empty()) appendLine(starts_path, info->start);
     auto start = static_cast<int64_t>(JsonParser(info->start).parse()["offset"].number);
     int64_t latest =
         std::min(getLong(state, "max_offset", 10), start + getLong(state, "step", 10));
+    // Within the limit, and up to the end of a run of Trigger.AvailableNow.
+    if (info->limit == nullptr) throw std::runtime_error("no read limit");
+    checkSize("SparkDsReadLimit", info->limit->size, sizeof(SparkDsReadLimit));
+    std::string limit = "all";
+    if (info->limit->kind == SPARK_DS_READ_MAX_ROWS) {
+      latest = std::min(latest, start + info->limit->max_rows);
+      limit = std::to_string(info->limit->max_rows);
+    } else if (info->limit->kind != SPARK_DS_READ_ALL_AVAILABLE) {
+      throw std::runtime_error("unknown kind of read limit " + std::to_string(info->limit->kind));
+    }
+    std::string run_end = "-";
+    if (info->run_end != nullptr) {
+      auto end = static_cast<int64_t>(JsonParser(info->run_end).parse()["offset"].number);
+      latest = std::min(latest, end);
+      run_end = std::to_string(end);
+    }
+    std::string limits_path = get(state, "limits_path", "");
+    if (!limits_path.empty()) {
+      appendLine(limits_path, std::to_string(start) + " " + limit + " " + run_end);
+    }
     sendOffset(state, "bad_offset", set_offset, sink, latest);
   });
 }
 
 int streamPartitions(void* handle, const SparkDsStreamPartitionsInfo* info,
                      SparkDsSink add_partition, SparkDsSink set_state, void* sink) {
-  return guarded([&] {
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("stream_partitions after a failed call");
+  return tracked(&reader->failed, [&] {
     checkSize("SparkDsStreamPartitionsInfo", info->size, sizeof(SparkDsStreamPartitionsInfo));
-    auto* reader = fromHandle<Reader>(handle);
     maybeFail(reader->state, "stream_partitions");
     std::string ranges_path = get(reader->state, "ranges_path", "");
     if (!ranges_path.empty()) {
@@ -1307,9 +1627,12 @@ int streamPartitions(void* handle, const SparkDsStreamPartitionsInfo* info,
 }
 
 int commitOffset(void* handle, const SparkDsCommitOffsetInfo* info) {
-  return guarded([&] {
+  auto* reader = fromHandle<Reader>(handle);
+  if (reader->failed) orderViolation("commit_offset after a failed call");
+  return tracked(&reader->failed, [&] {
     checkSize("SparkDsCommitOffsetInfo", info->size, sizeof(SparkDsCommitOffsetInfo));
-    std::string path = get(fromHandle<Reader>(handle)->state, "commit_path", "");
+    maybeFail(reader->state, "commit_offset");
+    std::string path = get(reader->state, "commit_path", "");
     if (!path.empty()) writeFile(path, info->end);
   });
 }
@@ -1391,8 +1714,11 @@ int readPartition(const SparkDsTaskContext* task, const SparkDsReadInfo* info,
                                       get(state, "slice", "") == "true", get(state, "short", ""),
                                       get(state, "null_rows", ""), task,
                                       get(state, "wait_for_interrupt", ""), "",
+                                      get(state, "released_path", ""),
                                       get(state, "slow_read", ""),
                                       get(state, "fail", "") == "slow_read", task->is_interrupted};
+    // Initializes the stream without get_next, which Spark must reject, and release.
+    if (get(state, "fail", "") == "null_get_next") stream->get_next = nullptr;
   });
 }
 
@@ -1443,11 +1769,14 @@ int createWriter(void* handle, struct ArrowSchema* schema, const SparkDsWriteInf
 }
 
 int commitWrite(void* handle, const SparkDsFinishWriteInfo* info) {
+  auto* writer = fromHandle<Writer>(handle);
+  if (writer->commit_called) orderViolation("commit called twice");
+  if (writer->abort_called) orderViolation("commit after abort");
+  writer->commit_called = true;
   return guarded([&] {
     checkSize("SparkDsFinishWriteInfo", info->size, sizeof(SparkDsFinishWriteInfo));
     int64_t epoch_id = info->epoch_id;
     if (info->rejected) throw std::runtime_error("commit of a rejected writer");
-    auto* writer = fromHandle<Writer>(handle);
     std::string path = writer->state["path"];
     maybeFail(writer->state, "commit");
     bool has_null = false;
@@ -1474,19 +1803,25 @@ int commitWrite(void* handle, const SparkDsFinishWriteInfo* info) {
     writeFile(path + (epoch_id < 0 ? "/_SUCCESS" : "/_EPOCH_" + std::to_string(epoch_id)),
               std::to_string(messages.size()));
     writer->closed_marker = closedMarker(epoch_id);
+    writer->committed = true;
   });
 }
 
 // Records the aborted write in _ABORTED for a batch write or a rejected writer, or
 // _ABORTED_<epoch> for a streaming one, as "<NULL messages>,<messages>,<rejected>": the number of
 // tasks that did not commit, the number of messages, and 1 for a writer whose create_writer
-// Spark rejected.
+// Spark rejected. With the option "fail" set to "abort", it fails before it records anything,
+// but its writer still records that it is closed.
 int abortWrite(void* handle, const SparkDsFinishWriteInfo* info) {
+  auto* writer = fromHandle<Writer>(handle);
+  if (writer->abort_called) orderViolation("abort called twice");
+  if (writer->committed) orderViolation("abort after a successful commit");
+  writer->abort_called = true;
   return guarded([&] {
     checkSize("SparkDsFinishWriteInfo", info->size, sizeof(SparkDsFinishWriteInfo));
     int64_t epoch_id = info->epoch_id;
-    auto* writer = fromHandle<Writer>(handle);
     writer->closed_marker = closedMarker(epoch_id);
+    maybeFail(writer->state, "abort");
     bool has_null = false;
     for (const auto& message :
          toByteStrings(info->messages, info->message_lengths, info->num_messages, &has_null)) {
@@ -1572,8 +1907,9 @@ int createDataWriter(const SparkDsTaskContext* task, const SparkDsDataWriterInfo
 }
 
 int writeBatch(void* handle, struct ArrowArray* array) {
-  return guarded([&] {
-    auto* writer = fromHandle<DataWriter>(handle);
+  auto* writer = fromHandle<DataWriter>(handle);
+  checkWriteOrCommit(writer, "write");
+  return tracked(&writer->failed, [&] {
     // The batch is released here, so Spark does not release it after the call.
     std::unique_ptr<ArrowArray, void (*)(ArrowArray*)> array_owner(
         array, [](ArrowArray* a) { a->release(a); });
@@ -1603,9 +1939,11 @@ int writeBatch(void* handle, struct ArrowArray* array) {
 int commitDataWriter(void* handle, const SparkDsFinishDataWriterInfo* info,
                      SparkDsSink set_message, void* sink) {
   if (usedAfterClose(handle)) return 0;
-  return guarded([&] {
+  auto* writer = fromHandle<DataWriter>(handle);
+  checkWriteOrCommit(writer, "commit_data_writer");
+  writer->commit_called = true;
+  return tracked(&writer->failed, [&] {
     checkSize("SparkDsFinishDataWriterInfo", info->size, sizeof(SparkDsFinishDataWriterInfo));
-    auto* writer = fromHandle<DataWriter>(handle);
     // If the commit fails, Spark aborts the data writer.
     maybeFail(writer->state, "commitDataWriter");
     if (writer->stateless) {
@@ -1624,17 +1962,19 @@ int commitDataWriter(void* handle, const SparkDsFinishDataWriterInfo* info,
 
 int abortDataWriter(void* handle, const SparkDsFinishDataWriterInfo* info) {
   if (usedAfterClose(handle)) return 0;
+  auto* writer = fromHandle<DataWriter>(handle);
+  if (writer->abort_called) orderViolation("abort_data_writer called twice");
+  writer->abort_called = true;
+  // Spark does not abort a data writer that committed: records it if it does, and keeps its file.
+  if (writer->committed) {
+    orderViolation("abort_data_writer after a successful commit");
+    return 0;
+  }
   return guarded([&] {
     checkSize("SparkDsFinishDataWriterInfo", info->size, sizeof(SparkDsFinishDataWriterInfo));
-    auto* writer = fromHandle<DataWriter>(handle);
-    // A data writer without a state has no file, nor a path to record anything under.
+    // A data writer without a state has no file.
     if (writer->stateless) {
       writer->rows.clear();
-      return;
-    }
-    // Spark does not abort a data writer that committed: records it if it does.
-    if (writer->committed) {
-      writeFile(writer->state["path"] + "/_ABORTED_COMMITTED_DATA_WRITER", "");
       return;
     }
     if (writer->file != nullptr) {
@@ -1642,6 +1982,23 @@ int abortDataWriter(void* handle, const SparkDsFinishDataWriterInfo* info) {
       writer->file = nullptr;
     }
     unlink(writer->temp_path.c_str());
+  });
+}
+
+int defaultReadLimit(void* handle, SparkDsReadLimit* limit) {
+  return guarded([&] {
+    checkSize("SparkDsReadLimit", limit->size, sizeof(SparkDsReadLimit));
+    const Options& state = fromHandle<Reader>(handle)->state;
+    std::string bad = get(state, "bad_read_limit", "");
+    if (bad == "kind") {
+      limit->kind = 7;
+    } else if (bad == "rows") {
+      limit->kind = SPARK_DS_READ_MAX_ROWS;
+      limit->max_rows = 0;
+    } else if (!get(state, "max_rows_per_trigger", "").empty()) {
+      limit->kind = SPARK_DS_READ_MAX_ROWS;
+      limit->max_rows = getLong(state, "max_rows_per_trigger", 0);
+    }
   });
 }
 
@@ -1684,6 +2041,7 @@ void closeDataWriter(void* handle) {
   table.create_writer = createWriter;
   table.push_limit = pushLimit;
   table.prune_columns = pruneColumns;
+  table.push_domains = pushDomains;
   table.initial_offset = initialOffset;
   table.latest_offset = latestOffset;
   table.stream_partitions = streamPartitions;
@@ -1697,6 +2055,7 @@ void closeDataWriter(void* handle) {
   table.commit_data_writer = commitDataWriter;
   table.abort_data_writer = abortDataWriter;
   table.close_data_writer = closeDataWriter;
+  table.default_read_limit = defaultReadLimit;
 #endif
   return table;
 }

@@ -22,7 +22,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAdd, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, IdentityProjection, IntegerLiteral, Literal, MutableProjection, NamedExpression, NullsFirst, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnsafeProjection, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, IdentityProjection, IntegerLiteral, InterpolateFunction, Literal, MutableProjection, NamedExpression, NullsFirst, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnixDate, UnsafeProjection, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, DeclarativeAggregate, Max, Min}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -129,6 +129,29 @@ trait WindowEvaluatorFactoryBase {
           ascending = sortExpr.direction == Ascending,
           nullsFirst = sortExpr.nullOrdering == NullsFirst)
 
+      case (RangeFrame, offset: Expression) if orderSpec.size == 1 &&
+          orderSpec.head.dataType == DateType &&
+          (offset.dataType == IntegerType || offset.dataType == DayTimeIntervalType(DAY, DAY)) =>
+        // Compare the dates and the bound as numbers of days since the epoch in a BIGINT, where
+        // the bound cannot overflow. A DATE bound would not fit past the ends of the DATE range,
+        // where the frame still has a meaning: `2147483647 FOLLOWING` reaches all the following
+        // rows, and `1 FOLLOWING AND 2 FOLLOWING` is empty for the maximum DATE.
+        val sortExpr = orderSpec.head
+        val days = Cast(UnixDate(sortExpr.child), LongType)
+        val offsetDays = offset.dataType match {
+          case IntegerType => Cast(offset, LongType)
+          case _ => Cast(ExtractANSIIntervalDays(offset), LongType)
+        }
+        val boundOffset = sortExpr.direction match {
+          case Descending => UnaryMinus(offsetDays)
+          case Ascending => offsetDays
+        }
+        val current = MutableProjection.create(days :: Nil, childOutput)
+        val bound = MutableProjection.create(Add(days, boundOffset) :: Nil, childOutput)
+        val boundSortExprs =
+          sortExpr.copy(BoundReference(0, LongType, sortExpr.child.nullable)) :: Nil
+        RangeBoundOrdering(RowOrdering.create(boundSortExprs, Nil), current, bound)
+
       case (RangeFrame, offset: Expression) if orderSpec.size == 1 =>
         // Use only the first order expression when the offset is non-null.
         val sortExpr = orderSpec.head
@@ -145,10 +168,7 @@ trait WindowEvaluatorFactoryBase {
 
         // Create the projection which returns the current 'value' modified by adding the offset.
         val boundExpr = (expr.dataType, boundOffset.dataType) match {
-          case (DateType, IntegerType) => DateAdd(expr, boundOffset)
           case (DateType, _: YearMonthIntervalType) => DateAddYMInterval(expr, boundOffset)
-          case (DateType, DayTimeIntervalType(DAY, DAY)) =>
-            DateAdd(expr, ExtractANSIIntervalDays(boundOffset))
           case (TimestampType | TimestampNTZType, CalendarIntervalType) =>
             TimestampAddInterval(expr, boundOffset, Some(timeZone))
           case (TimestampType | TimestampNTZType, _: YearMonthIntervalType) =>
@@ -238,6 +258,7 @@ trait WindowEvaluatorFactoryBase {
                 case _ => collect("AGGREGATE", frame, e, f)
               }
             case f: AggregateWindowFunction => collect("AGGREGATE", frame, e, f)
+            case f: InterpolateFunction => collect("INTERPOLATE", frame, e, f)
             case f => throw SparkException.internalError(s"Unsupported window function: $f")
           }
         case _ =>
@@ -321,6 +342,17 @@ trait WindowEvaluatorFactoryBase {
                 offset,
                 expr.nonEmpty)
             }
+
+          // One frame for all the INTERPOLATE functions of the window.
+          case ("INTERPOLATE", _, _, _, _) =>
+            target: InternalRow =>
+              new InterpolateWindowFunctionFrame(
+                target,
+                ordinal,
+                functions.map(_.asInstanceOf[InterpolateFunction]),
+                childOutput,
+                (expressions, schema) =>
+                  MutableProjection.create(expressions, schema))
 
           // Entire Partition Frame.
           case ("AGGREGATE", _, UnboundedPreceding, UnboundedFollowing, _) =>
