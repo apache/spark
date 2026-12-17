@@ -33,7 +33,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder, Transform}
 import org.apache.spark.sql.connector.metric.CustomMetric
-import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, DeleteSummaryImpl, DeltaWrite, DeltaWriter, InsertSummaryImpl, MergeSummaryImpl, PhysicalWriteInfoImpl, RowLevelOperation, RowLevelOperationTable, UpdateSummaryImpl, Write, WriterCommitMessage, WriteSummary}
+import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, DeleteSummary, DeleteSummaryImpl, DeltaWrite, DeltaWriter, InsertSummary, InsertSummaryImpl, MergeSummary, MergeSummaryImpl, PhysicalWriteInfoImpl, RowLevelOperation, RowLevelOperationTable, UpdateSummary, UpdateSummaryImpl, Write, WriterCommitMessage, WriteSummary}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{EmptyRDDWithPartitions, QueryExecution, SparkPlan, SQLExecution, UnaryExecNode}
@@ -74,6 +74,7 @@ case class WriteToDataSourceV2(
  * CreateTableAsSelectStagingExec.
  */
 case class CreateTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: TableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -94,7 +95,7 @@ case class CreateTableAsSelectExec(
   override protected def run(): Seq[InternalRow] = {
     if (catalog.tableExists(ident)) {
       if (ifNotExists) {
-        return Nil
+        return Seq(InternalRow(0L, 0L))
       }
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
@@ -123,6 +124,7 @@ case class CreateTableAsSelectExec(
  * write fails, the table is instructed to roll back all staged changes.
  */
 case class AtomicCreateTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: StagingTableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -142,7 +144,7 @@ case class AtomicCreateTableAsSelectExec(
   override protected def run(): Seq[InternalRow] = {
     if (catalog.tableExists(ident)) {
       if (ifNotExists) {
-        return Nil
+        return Seq(InternalRow(0L, 0L))
       }
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
@@ -170,6 +172,7 @@ case class AtomicCreateTableAsSelectExec(
  * ReplaceTableAsSelectStagingExec.
  */
 case class ReplaceTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: TableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -243,6 +246,7 @@ case class ReplaceTableAsSelectExec(
  * is left untouched.
  */
 case class AtomicReplaceTableAsSelectExec(
+    override val output: Seq[Attribute],
     catalog: StagingTableCatalog,
     ident: Identifier,
     partitioning: Seq[Transform],
@@ -307,6 +311,7 @@ case class AtomicReplaceTableAsSelectExec(
  * Rows in the output data set are appended.
  */
 case class AppendDataExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -326,6 +331,7 @@ case class AppendDataExec(
  * as a MERGE, with all output rows accounted for as inserts.
  */
 case class InsertOnlyMergeExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -359,6 +365,7 @@ case class InsertOnlyMergeExec(
  * AlwaysTrue to delete all rows.
  */
 case class OverwriteByExpressionExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -368,6 +375,9 @@ case class OverwriteByExpressionExec(
     copy(transaction = txn)
   override protected def withNewChildInternal(newChild: SparkPlan): OverwriteByExpressionExec =
     copy(query = newChild)
+
+  override protected def outputRows(
+      writeSummary: Option[WriteSummary]): Seq[InternalRow] = insertOutputRows
 }
 
 /**
@@ -380,6 +390,7 @@ case class OverwriteByExpressionExec(
  * are not modified.
  */
 case class OverwritePartitionsDynamicExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     write: Write,
@@ -389,6 +400,9 @@ case class OverwritePartitionsDynamicExec(
     copy(transaction = txn)
   override protected def withNewChildInternal(newChild: SparkPlan): OverwritePartitionsDynamicExec =
     copy(query = newChild)
+
+  override protected def outputRows(
+      writeSummary: Option[WriteSummary]): Seq[InternalRow] = insertOutputRows
 }
 
 /**
@@ -401,6 +415,7 @@ case class OverwritePartitionsDynamicExec(
  *                             replace this node.
  */
 case class ReplaceDataExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     projections: ReplaceDataProjections,
@@ -434,10 +449,11 @@ case class ReplaceDataExec(
         getMetricValue(b.metrics, "numOutputRows")
     }
     val numCopiedRows = getMetricValue(sparkMetrics, "numCopiedRows")
-    val numDeletedRows = if (numScannedRows.exists(_ >= 0) && numCopiedRows >= 0) {
+    val numDeletedRows = if (numCopiedRows >= 0 && numScannedRows.exists(_ >= numCopiedRows)) {
       numScannedRows.get - numCopiedRows
     } else {
-      // One of the metrics couldn't be found, also mark numDeletedRows as not found.
+      // One of the metrics couldn't be found, or the scan count is below the copied count because
+      // the scan metric wasn't fully updated. Either way, mark numDeletedRows as not found.
       -1L
     }
 
@@ -451,6 +467,7 @@ case class ReplaceDataExec(
  * Physical plan node to write a delta of rows to an existing table.
  */
 case class WriteDeltaExec(
+    override val output: Seq[Attribute],
     query: SparkPlan,
     refreshCache: () => Unit,
     projections: WriteDeltaProjections,
@@ -677,6 +694,7 @@ trait V2TableWriteExec
       PhysicalWriteInfoImpl(rdd.getNumPartitions))
     val useCommitCoordinator = batchWrite.useCommitCoordinator
     val messages = new Array[WriterCommitMessage](rdd.partitions.length)
+    var writeSummary: Option[WriteSummary] = None
 
     logInfo(log"Start processing data source write support: " +
       log"${MDC(LogKeys.BATCH_WRITE, batchWrite)}. The input RDD has " +
@@ -707,7 +725,7 @@ trait V2TableWriteExec
       val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
       SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, Seq(numOutputRowsMetric))
 
-      val writeSummary = getWriteSummary()
+      writeSummary = getWriteSummary()
       logInfo(log"Data source write support ${MDC(LogKeys.BATCH_WRITE, batchWrite)} is committing.")
       writeSummary match {
         case Some(summary) => batchWrite.commit(messages, summary)
@@ -732,7 +750,36 @@ trait V2TableWriteExec
         throw cause
     }
 
-    Nil
+    outputRows(writeSummary)
+  }
+
+  protected def outputRows(writeSummary: Option[WriteSummary]): Seq[InternalRow] = {
+    writeSummary match {
+      case Some(_: InsertSummary) =>
+        insertOutputRows
+
+      case Some(summary: UpdateSummary) =>
+        Seq(InternalRow(summary.numUpdatedRows()))
+
+      case Some(summary: DeleteSummary) =>
+        Seq(InternalRow(summary.numDeletedRows()))
+
+      case Some(summary: MergeSummary) =>
+        val numUpdatedRows = summary.numTargetRowsUpdated()
+        val numDeletedRows = summary.numTargetRowsDeleted()
+        val numInsertedRows = summary.numTargetRowsInserted()
+        val affectedCounts = Seq(numUpdatedRows, numDeletedRows, numInsertedRows)
+        val numAffectedRows = if (affectedCounts.forall(_ >= 0L)) affectedCounts.sum else -1L
+        Seq(InternalRow(numAffectedRows, numUpdatedRows, numDeletedRows, numInsertedRows))
+
+      case _ =>
+        Seq.empty
+    }
+  }
+
+  protected def insertOutputRows: Seq[InternalRow] = {
+    val numInsertedRows = numOutputRowsMetric.value
+    Seq(InternalRow(numInsertedRows, numInsertedRows))
   }
 
   protected def getWriteSummary(): Option[WriteSummary] = None
@@ -1126,13 +1173,23 @@ private[v2] trait V2CreateTableAsSelectBaseExec extends LeafV2CommandExec {
       } else {
         AppendData.byPosition(relation, query, writeOptions)
       }
-      QueryExecution.runCommand(
+      val (_, result) = QueryExecution.runCommand(
         session,
         writeCommand,
         "inner data writing for CTAS/RTAS",
         refreshPhaseEnabled)
-      DataSourceV2Utils.commitStagedChanges(sparkContext, table, metrics)
-      Nil
+      val reportedMetrics = DataSourceV2Utils.commitStagedChanges(sparkContext, table, metrics)
+      // We don't use `metrics` here, because a catalog might declare the numOutputRows metric for
+      // every table it stages and if a staged table does not report the metric its value stays 0.
+      reportedMetrics.find(_.name() == "numOutputRows") match {
+        case Some(numOutputRows) =>
+          // num_affected_rows, num_inserted_rows
+          Seq(InternalRow(numOutputRows.value(), numOutputRows.value()))
+        case None if result.isEmpty =>
+          Seq(InternalRow(-1L, -1L))
+        case None =>
+          result.toImmutableArraySeq
+      }
     })(catchBlock = {
       table match {
         // Failure rolls back the staged writes and metadata changes.

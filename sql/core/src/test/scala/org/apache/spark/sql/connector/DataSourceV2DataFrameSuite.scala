@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, Filter, LogicalPlan, ReplaceTableAsSelect}
-import org.apache.spark.sql.catalyst.util.V2ExpressionBuilder
+import org.apache.spark.sql.catalyst.util.{GenericArrayData, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CachingInMemoryTableCatalog, CatalogV2Util, Column, ColumnDefaultValue, DefaultValue, GenerationExpression, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MixedColumnIdTableCatalog, NullColumnIdInMemoryTableCatalog, NullTableIdAndNullColumnIdInMemoryTableCatalog, NullTableIdInMemoryTableCatalog, SupportsV1OverwriteWithSaveAsTable, TableCatalog, TableInfo, TypeChangeResetsColIdTableCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.TableChange.{AddColumn, UpdateColumnDefaultValue}
@@ -252,21 +252,16 @@ class DataSourceV2DataFrameSuite
           Array.empty[Transform], Collections.emptyMap[String, String])
         val df = sql(s"select interval 1 millisecond as i")
         val v2Writer = df.writeTo("testcat.table_name")
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.append()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwrite(df("i"))),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwritePartitions()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
+        Seq(
+          () => v2Writer.append(),
+          () => v2Writer.overwrite(df("i")),
+          () => v2Writer.overwritePartitions()).foreach { write =>
+          checkError(
+            exception = intercept[AnalysisException](write()),
+            condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+            sqlState = "0A000",
+            parameters = Map("columnName" -> "`i`", "columnType" -> "\"INTERVAL\""))
+        }
       }
     }
   }
@@ -1983,7 +1978,32 @@ class DataSourceV2DataFrameSuite
     }
   }
 
-  test("refresh recreates a captured nested schema without nested pruning or filter pushdown") {
+  test("refresh checks only the captured CHAR/VARCHAR fields of an array element") {
+    val t = "testcat.ns1.ns2.tbl"
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, n ARRAY<STRUCT<c: CHAR(3)>>) USING foo")
+        val captured = spark.table(t)
+        assert(captured.queryExecution.analyzed.resolved)
+
+        sql(s"ALTER TABLE $t ADD COLUMN n.element.bad VARCHAR(1)")
+        // Bypass write-side normalization so the fresh read has to reject this row.
+        val element = InternalRow(UTF8String.fromString("x"), UTF8String.fromString("long"))
+        val row = InternalRow(1, new GenericArrayData(Seq(element)))
+        externalAppend(catalog("testcat"), testIdent, row)
+
+        checkAnswer(captured, Row(1, Seq(Row("x  "))))
+        checkError(
+          exception = intercept[SparkRuntimeException] { spark.table(t).collect() },
+          condition = "EXCEED_LIMIT_LENGTH",
+          parameters = Map("limit" -> "1"))
+      }
+    }
+  }
+
+  test("refresh recreates a captured nested schema with nested pruning but no filter pushdown") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
       sql(s"CREATE TABLE $t (id INT, person STRUCT<name: STRING, city: STRING>) USING foo")
@@ -2024,12 +2044,13 @@ class DataSourceV2DataFrameSuite
       assert(personFieldsRead(fresh) == Seq("name"))
       assert(filtersReachingSource(fresh).nonEmpty)
 
-      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))`, which
-      // the extraction, schema-pruning and pushdown rules cannot see through, so the captured plan
-      // reads the whole current struct and its predicate never reaches the source. Results stay
-      // correct, only wider than necessary. Tighten both assertions to match `fresh` once the
-      // projection uses an optimizer-friendly null-preserving form.
-      assert(personFieldsRead(captured) == Seq("age", "name", "city"))
+      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))` over
+      // `KnownNotNull(person)` field accesses. The field extraction folds through it to the plain
+      // `person.name`, so the captured plan prunes like `fresh`, but its predicate stays
+      // `if (isnull(person)) false else ...`, which pushdown cannot translate. Results stay
+      // correct. Tighten the second assertion to match `fresh` once the projection uses a
+      // null-preserving form that pushdown can see through.
+      assert(personFieldsRead(captured) == Seq("name"))
       assert(filtersReachingSource(captured).isEmpty)
     }
   }
@@ -4343,8 +4364,8 @@ class DataSourceV2DataFrameSuite
       // the command. If it did, it would fail with TableAlreadyExistsException.
       df.cache()
 
-      // The cached result should be empty (CTAS returns no rows)
-      checkAnswer(df, Seq.empty)
+      // The cached result should preserve the CTAS output without re-executing the command.
+      checkAnswer(df, Row(1L, 1L))
     }
   }
 

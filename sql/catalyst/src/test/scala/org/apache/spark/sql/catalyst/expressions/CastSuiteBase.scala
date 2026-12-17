@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.sql.{Date, Timestamp}
-import java.time.{Duration, LocalDate, LocalDateTime, LocalTime, Period}
+import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period}
 import java.time.temporal.ChronoUnit
 import java.util.{Calendar, Locale, TimeZone}
 
@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils._
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.catalyst.util.IntervalUtils.microsToDuration
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, MINUTE, SECOND}
@@ -329,6 +329,70 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast("abcdef", DecimalType(4, 2)).nullable)
     assert(cast("abcdef", DoubleType).nullable)
     assert(cast("abcdef", FloatType).nullable)
+  }
+
+  test("SPARK-59182: cast from string trims the characters that String.trim removes") {
+    import org.apache.spark.unsafe.types.CalendarInterval
+
+    Seq(
+      ("1", ByteType, 1.toByte),
+      ("1", ShortType, 1.toShort),
+      ("1", IntegerType, 1),
+      ("1", LongType, 1L),
+      ("1.5", FloatType, 1.5f),
+      ("1.5", DoubleType, 1.5),
+      ("1.5", DecimalType(2, 1), Decimal(1.5)),
+      ("true", BooleanType, true),
+      ("2024-01-02", DateType, LocalDate.of(2024, 1, 2)),
+      ("2024-01-02 03:04:05", TimestampType, Instant.parse("2024-01-02T03:04:05Z")),
+      ("2024-01-02 03:04:05", TimestampNTZType, LocalDateTime.of(2024, 1, 2, 3, 4, 5)),
+      ("2024-01-02 03:04:05.123456789", TimestampLTZNanosType(9),
+        instantToNanosVal(Instant.parse("2024-01-02T03:04:05.123456789Z"))),
+      ("2024-01-02 03:04:05.123456789", TimestampNTZNanosType(9),
+        localDateTimeToNanosVal(LocalDateTime.of(2024, 1, 2, 3, 4, 5, 123456789))),
+      ("03:04:05", TimeType(), localTime(3, 4, 5)),
+      ("1-2", YearMonthIntervalType(), 14),
+      ("1 02:03:04", DayTimeIntervalType(), 93784000000L),
+      ("1 day", CalendarIntervalType, new CalendarInterval(0, 1, 0L))
+    ).foreach { case (value, to, expected) =>
+      // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
+      checkEvaluation(cast("\u0000\u001F \t" + value + "\n \u0001", to, UTC_OPT), expected)
+
+      // DEL (U+007F) is not trimmed, so the input is malformed.
+      Seq(value + "\u007F", "\u007F" + value).foreach { input =>
+        to match {
+          case _: YearMonthIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING",
+              Map(
+                "typeName" -> "interval year to month",
+                "intervalStr" -> "year-month",
+                "supportedFormat" -> "`[+|-]y-m`, `INTERVAL [+|-]'[+|-]y-m' YEAR TO MONTH`",
+                "input" -> input))
+          case _: DayTimeIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE",
+              Map(
+                "typeName" -> "interval day to second",
+                "intervalStr" -> "day-time",
+                "supportedFormat" ->
+                  "`[+|-]d h:m:s.n`, `INTERVAL [+|-]'[+|-]d h:m:s.n' DAY TO SECOND`",
+                "input" -> input))
+          case CalendarIntervalType =>
+            // A cast to CalendarIntervalType returns NULL for a malformed string in every mode.
+            checkEvaluation(cast(input, to), null)
+          case _ if evalMode == EvalMode.LEGACY =>
+            checkEvaluation(cast(input, to, UTC_OPT), null)
+          case _ =>
+            checkExceptionInExpression[RuntimeException](
+              cast(input, to, UTC_OPT),
+              s"The value ${toSQLValue(input, StringType)} of the type ${toSQLType(StringType)} " +
+                s"cannot be cast to ${toSQLType(to)} because it is malformed.")
+        }
+      }
+    }
   }
 
   test("SPARK-60118: cast string of zero with a large exponent to decimal") {
@@ -3256,10 +3320,16 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("cast struct to FILE: null uri fails with CAST_TO_FILE_TYPE.NULL_URI") {
-    checkErrorInExpression[SparkRuntimeException](
-      cast(publicFileLiteral(uri = null), FileType()),
-      "CAST_TO_FILE_TYPE.NULL_URI",
-      Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS))))
+    val c = cast(publicFileLiteral(uri = null), FileType())
+    val parameters = Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS)))
+    checkErrorInExpression[SparkRuntimeException](c, "CAST_TO_FILE_TYPE.NULL_URI", parameters)
+    if (evalMode != EvalMode.TRY) {
+      checkError(
+        exception = intercept[SparkRuntimeException](c.eval(InternalRow.empty)),
+        condition = "CAST_TO_FILE_TYPE.NULL_URI",
+        sqlState = "22023",
+        parameters = parameters)
+    }
   }
 
   test("cast nested structs to FILE") {
@@ -3462,5 +3532,28 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       """"checksum":"v1"},null]""")
     checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
+  }
+
+  test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
+    // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
+    // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.
+    val cases = Seq(
+      (LocalDate.of(-1, 1, 1), "-0001-01-01", "0002-01-01"),
+      (LocalDate.of(0, 1, 1), "0000-01-01", "0001-01-01"),
+      (LocalDate.of(1, 1, 1), "0001-01-01", "0001-01-01"),
+      (LocalDate.of(999, 1, 1), "0999-01-01", "0999-01-01"),
+      (LocalDate.of(2021, 1, 1), "2021-01-01", "2021-01-01"),
+      (LocalDate.of(9999, 12, 31), "9999-12-31", "9999-12-31"),
+      (LocalDate.of(10000, 1, 1), "+10000-01-01", "10000-01-01"))
+
+    LegacyBehaviorPolicy.values.foreach { policy =>
+      withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> policy.toString) {
+        cases.foreach { case (date, expected, legacyExpected) =>
+          val dateLiteral = Literal.create(localDateToDays(date), DateType)
+          val expectedStr = if (policy == LegacyBehaviorPolicy.LEGACY) legacyExpected else expected
+          checkEvaluation(cast(dateLiteral, StringType), expectedStr)
+        }
+      }
+    }
   }
 }

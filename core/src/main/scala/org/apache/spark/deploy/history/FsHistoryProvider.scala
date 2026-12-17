@@ -22,6 +22,7 @@ import java.lang.{Long => JLong}
 import java.nio.charset.CharacterCodingException
 import java.util.{Date, NoSuchElementException, ServiceLoader}
 import java.util.concurrent.{ConcurrentHashMap, ExecutorService, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipOutputStream
 
 import scala.collection.mutable
@@ -443,12 +444,23 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         return None
     }
 
-    val ui = SparkUI.create(None, new HistoryAppStatusStore(conf, kvstore), conf, secManager,
-      app.info.name, HistoryServer.getAttemptURI(appId, attempt.info.attemptId),
-      attempt.info.startTime.getTime(), attempt.info.appSparkVersion)
+    val ui = try {
+      val ui = SparkUI.create(None, new HistoryAppStatusStore(conf, kvstore), conf, secManager,
+        app.info.name, HistoryServer.getAttemptURI(appId, attempt.info.attemptId),
+        attempt.info.startTime.getTime(), attempt.info.appSparkVersion)
 
-    // place the tab in UI based on the display order
-    loadPlugins().toSeq.sortBy(_.displayOrder).foreach(_.setupUI(ui))
+      // place the tab in UI based on the display order
+      loadPlugins().toSeq.sortBy(_.displayOrder).foreach(_.setupUI(ui))
+      ui
+    } catch {
+      case e: Throwable if !Utils.isFatalError(e) =>
+        // onUIDetached() only cleans up a UI in activeUIs, so close the store and release it in
+        // the disk manager here. Otherwise it stays open and leased, and later loads fail. This
+        // also covers a LinkageError, e.g. from a plugin built for another Spark version.
+        Utils.tryLogNonFatalError(kvstore.close())
+        Utils.tryLogNonFatalError(diskManager.foreach(_.release(appId, attemptId)))
+        throw e
+    }
 
     val loadedUI = LoadedAppUI(ui)
     synchronized {
@@ -1585,8 +1597,26 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       appId: String,
       attempt: AttemptInfoWrapper,
       metadata: AppStatusStoreMetadata): KVStore = {
+    class LeasedHybridStore extends HybridStore {
+      private val released = new AtomicBoolean(false)
+
+      def releaseMemory(): Unit = {
+        if (released.compareAndSet(false, true)) {
+          memoryManager.release(appId, attempt.info.attemptId)
+        }
+      }
+
+      override def close(): Unit = {
+        try {
+          super.close()
+        } finally {
+          releaseMemory()
+        }
+      }
+    }
+
     var retried = false
-    var hybridStore: HybridStore = null
+    var hybridStore: LeasedHybridStore = null
     val (logFs, logPath) = resolveLogPath(attempt.logPath, attempt.logSourceFullPath)
     val reader = EventLogFileReader(logFs, logPath,
       attempt.lastIndex)
@@ -1596,9 +1626,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       // A RuntimeException will be thrown if the heap memory is not sufficient
       memoryManager.lease(appId, attempt.info.attemptId, reader.totalSize,
         reader.compressionCodec)
-      var store: HybridStore = null
+      var store: LeasedHybridStore = null
       try {
-        store = new HybridStore()
+        store = new LeasedHybridStore()
         rebuildAppStore(store, reader, attempt.info.lastUpdated.getTime())
         hybridStore = store
       } catch {
@@ -1609,11 +1639,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
             log"${MDC(PATH, attempt.logPath)} - " +
             log"trying again...", ioe)
           store.close()
-          memoryManager.release(appId, attempt.info.attemptId)
           retried = true
         case e: Exception =>
           store.close()
-          memoryManager.release(appId, attempt.info.attemptId)
           throw e
       }
     }
@@ -1633,7 +1661,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
           diskStore.close()
           val newStorePath = lease.commit(appId, attempt.info.attemptId)
           hybridStore.setDiskStore(KVUtils.open(newStorePath, metadata, conf, live = false))
-          memoryManager.release(appId, attempt.info.attemptId)
+          hybridStore.releaseMemory()
         }
         override def onSwitchToDiskStoreFail(e: Exception): Unit = {
           logWarning(log"Failed to switch to diskStore for app ${MDC(APP_ID, appId)} / " +
@@ -1645,7 +1673,6 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     } catch {
       case e: Exception =>
         hybridStore.close()
-        memoryManager.release(appId, attempt.info.attemptId)
         if (lease != null) {
           lease.rollback()
         }

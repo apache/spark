@@ -418,6 +418,12 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     @volatile var executorsHeldForTest: Boolean = false
     override protected def executorsHeld: Boolean = executorsHeldForTest
 
+    @volatile var hasLostExecutorWithLiveTaskForTest: scala.collection.Set[Int] => Boolean =
+      _ => false
+    override protected def hasLostExecutorWithLiveTask(
+        stageIds: scala.collection.Set[Int]): Boolean =
+      hasLostExecutorWithLiveTaskForTest(stageIds)
+
     /**
      * Schedules shuffle merge finalize.
      */
@@ -8469,6 +8475,39 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
+  test("SPARK-62875: pipelined shuffle: admission reads the outstanding tasks before the " +
+      "capacity") {
+    // An executor can start decommissioning while admission runs. The count of outstanding tasks
+    // leaves out the tasks of a decommissioning executor, and the capacity leaves out its slots.
+    // Reading the capacity first could count that executor's slots while its tasks are already
+    // left out, and admit a group that does not fit. Here the capacity becomes sufficient only
+    // when the outstanding tasks are read, so the group is admitted only if that read comes first.
+    val producerRdd = new MyRDD(sc, 2, Nil)
+    val myScheduler = scheduler.asInstanceOf[MyDAGScheduler]
+    myScheduler.maxConcurrentTasksForTest = 0
+    myScheduler.outstandingTasksForOtherWorkForTest = (_, _) => {
+      myScheduler.maxConcurrentTasksForTest = 4
+      0
+    }
+    val prev = sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)
+    sc.conf.set(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+    try {
+      val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+      val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+      submit(consumerRdd, Array(0, 1))
+      assert(taskSets.size === 2,
+        "the group fits the capacity that is read after the outstanding tasks")
+      completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+      complete(taskSets(1), Seq((Success, 42), (Success, 43)))
+      assert(results === Map(0 -> 42, 1 -> 43))
+      assertDataStructuresEmpty()
+    } finally {
+      myScheduler.maxConcurrentTasksForTest = 1000
+      myScheduler.outstandingTasksForOtherWorkForTest = (_, _) => 0
+      sc.conf.set(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED, prev)
+    }
+  }
+
   test("pipelined shuffle: admission counts a reused producer once (diamond rejected for " +
       "fan-out, not for slots)") {
     // Fan-out/diamond: ONE PipelinedShuffleDependency (one producer, one shuffle id) is read by TWO
@@ -9042,6 +9081,28 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  test("pipelined shuffle: peer failure after a group executor with a live task goes inactive " +
+      "surfaces PipelinedGroupLostException") {
+    val producerRdd = new MyRDD(sc, 2, Nil)
+    val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+    val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+    submit(consumerRdd, Array(0, 1))
+    val producerTs = taskSets.head
+    val consumerTs =
+      taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
+    val myScheduler = scheduler.asInstanceOf[MyDAGScheduler]
+    myScheduler.hasLostExecutorWithLiveTaskForTest = _.contains(consumerTs.stageId)
+    try {
+      failed(producerTs, "Connection reset by peer")
+      assert(failure.isInstanceOf[PipelinedGroupLostException],
+        s"expected PipelinedGroupLostException when a group executor is lost, got: $failure")
+    } finally {
+      myScheduler.hasLostExecutorWithLiveTaskForTest = _ => false
+    }
+    sc.listenerBus.waitUntilEmpty(10000)
+    assertDataStructuresEmpty()
+  }
+
   test("pipelined shuffle: a multi-producer consumer's buffered successes are dropped when one " +
       "producer fails (no stale replay via a sibling)") {
     // Group-atomic drop across MULTIPLE producers. Consumer C reads TWO pipelined producers P1 and
@@ -9602,6 +9663,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // confirm nothing new is launched.
     scheduler.resubmitFailedStages()
     assert(failure != null, "a FetchFailed on a pipelined group member must fail the job")
+    assert(failure.isInstanceOf[PipelinedGroupLostException],
+      s"expected PipelinedGroupLostException on FetchFailed, got: $failure")
     assert(taskSets.size === taskSetsBeforeFetchFailure,
       "a pipelined group member's FetchFailed must NOT resubmit a single stage")
     assert(!scheduler.runningStages.exists(_.isInstanceOf[ShuffleMapStage]),
@@ -9635,6 +9698,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // member). This must fail the whole group and tear down the still-running producer.
     failed(consumerTs, "consumer result task threw")
     assert(failure != null, "a consumer task failure must fail the group's job")
+    assert(!failure.isInstanceOf[PipelinedGroupLostException],
+      "a task exception must not be reported as PipelinedGroupLostException")
     assert(!scheduler.runningStages.contains(producerStage),
       "the still-running pipelined producer must be torn down when the consumer fails the group")
     sc.listenerBus.waitUntilEmpty()
