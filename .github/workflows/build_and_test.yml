@@ -870,6 +870,11 @@ jobs:
       shell: 'script -q -e -c "bash {0}"'
       run: |
         python3.12 ./dev/structured_logging_style.py
+    # GitHub only runs scheduled workflows from the default branch, so the image only describes
+    # the real schedule on master. Branches cut from master set their own `branch` default.
+    - name: Scheduled CI image check
+      if: inputs.branch == 'master'
+      run: python3.12 ./dev/visualize_ci_schedule.py --check
     - name: Java linter
       env:
         SKIP_SCALA_BUILD: true
