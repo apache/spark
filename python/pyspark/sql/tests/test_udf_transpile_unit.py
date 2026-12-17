@@ -1087,22 +1087,23 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
         # Python's `None and x` short-circuits to None; Spark's three-valued
         # `null AND false` is false. A literal None operand must force a
         # fallback rather than silently diverge.
-        import warnings as _warnings
-
         from pyspark.sql.types import StructField, StructType
 
         def none_and(x):
             return None and (x > 0)
 
+        # Same for an operand that can be None without being the literal. At x = -5 Python
+        # returns None; a lowered AND would give NULL AND false = False.
+        def maybe_none_and(x):
+            return (True if x > 0 else None) and (x > 5)
+
         long_schema = StructType([StructField("a", LongType(), nullable=True)])
         with self.sql_conf(_TRANSPILE_ON):
-            with _warnings.catch_warnings(record=True):
-                _warnings.simplefilter("always")
-                pudf = UserDefinedFunction(none_and, BooleanType())
-            self.assertEqual([], pudf.transpiled, "literal None in and/or must not transpile")
-            df = self.spark.createDataFrame([Row(a=-5)], schema=long_schema)
-            [result] = df.select(pudf("a")).collect()
-            self.assertIsNone(result[0])
+            for func in (none_and, maybe_none_and):
+                pudf, _ = self._fallback_reason(func, BooleanType())
+                df = self.spark.createDataFrame([Row(a=-5)], schema=long_schema)
+                [result] = df.select(pudf("a")).collect()
+                self.assertIsNone(result[0])
 
     def test_udf_transpile_falls_back_for_uncastable_return_type(self):
         # The lowered expression is cast to the declared return type; a return
@@ -2496,16 +2497,11 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
     def test_udf_transpile_known_value_divergences(self):
         # Transpile but DIVERGE from Python (documented in transpile.py; pinned so
         # a future fix is noticed): unguarded arithmetic on NULL yields NULL
-        # (Python raises TypeError), and NaN > 0 is True (Python False; Spark
-        # orders NaN highest). Mixed str/numeric arithmetic is handled or falls
+        # (Python raises TypeError). Mixed str/numeric arithmetic is handled or falls
         # back -- see test_udf_transpile_string_operands{,_fall_back}.
         unguarded = lambda x: x + 1  # noqa: E731
-        nan_gt = lambda x: (x > 0) if x is not None else None  # noqa: E731
         eq_strlit = lambda x: (x == "5") if x is not None else None  # noqa: E731
         self.assertEqual(self._vals(unguarded, LongType(), "a long", [(None,), (5,)]), [None, 6])
-        self.assertEqual(
-            self._vals(nan_gt, BooleanType(), "a double", [(float("nan"),), (1.0,)]), [True, True]
-        )
         # `x == "5"` used to be pinned as a coercion divergence (int == "5" -> True).
         # The eq category gate now drops the numeric variant, so on a long column the
         # string option is pruned, nothing is left to lower (hence require_lowered
@@ -3093,6 +3089,117 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
                         [r[0] for r in df.select(u("a")).collect()],
                         name,
                     )
+
+    def test_udf_transpile_ordering_matches_python_on_nan(self):
+        # SPARK-61913: every ordering comparison with NaN is False in Python.
+        def gt(x, y):
+            return x > y
+
+        # The NaN check must not hide an error in the other operand.
+        def gt_mod(x, y, z):
+            return x > y % z
+
+        nan = float("nan")
+        rows = [(nan, 1.0), (1.0, nan), (nan, nan), (2.0, 1.0), (1.0, 2.0)]
+        self.assertEqual(
+            [gt(*r) for r in rows], self._vals(gt, BooleanType(), "x double, y double", rows)
+        )
+        self._raises(
+            gt_mod, "x double, y long, z long", [(nan, 7, 0)], "remainder_by_zero", BooleanType()
+        )
+
+    def test_udf_transpile_loose_keeps_null(self):
+        # SPARK-61913: in loose mode a NULL operand stays NULL through the NaN guard and
+        # through an `and` / `or` whose later operand can raise.
+        def gt(x, y):
+            return x > y
+
+        def and_chain(x, y):
+            return x > 0 and y + 1 > 0
+
+        def or_chain(x, y):
+            return x > 0 or y + 1 > 0
+
+        nan = float("nan")
+        with self.sql_conf({"spark.sql.experimental.optimizer.transpileNullStrictness": "loose"}):
+            for func, schema, rows, expected in [
+                (gt, "x double, y double", [(nan, None), (nan, 1.0)], [None, False]),
+                (and_chain, "x long, y long", [(None, 1), (0, None)], [None, False]),
+                (or_chain, "x long, y long", [(None, -2), (1, None)], [None, True]),
+            ]:
+                with self.subTest(func=func.__name__):
+                    self.assertEqual(expected, self._vals(func, BooleanType(), schema, rows))
+
+    def test_udf_transpile_and_or_skip_what_python_skips(self):
+        # SPARK-61913: a subexpression repeated in later operands (a len or str-method
+        # NULL guard, the remainder) must not be evaluated up front on rows Python
+        # short-circuits.
+        def or_len(x, s):
+            return x > 0 or len(s) > 3 or len(s) < 2
+
+        def and_mod(x, y):
+            return y != 0 and x % y > 1 and x % y < 5
+
+        def and_starts(x, s):
+            return x == 1 and (s.startswith("a") or x > 5) and (s.startswith("a") or x > 7)
+
+        for func, schema, rows in [
+            (or_len, "x long, s string", [(1, None), (0, "hi")]),
+            (and_mod, "x long, y long", [(7, 0), (7, 4)]),
+            (and_starts, "x long, s string", [(0, None), (1, "ab")]),
+        ]:
+            with self.subTest(func=func.__name__):
+                self.assertEqual(
+                    [func(*r) for r in rows], self._vals(func, BooleanType(), schema, rows)
+                )
+
+    def test_udf_transpile_and_or_stay_plain_when_nothing_can_raise(self):
+        # SPARK-61913: the lazy CASE WHEN is only for chains that can raise.
+        def narrowed(x):
+            return x is not None and x > 0 and x < 10
+
+        def two_columns(x, y):
+            return x > 0 and y < 5
+
+        loose = {"spark.sql.experimental.optimizer.transpileNullStrictness": "loose"}
+        df = self.spark.range(3).selectExpr("id as x", "id as y")
+        for func, conf, cols in [(narrowed, {}, ["x"]), (two_columns, loose, ["x", "y"])]:
+            with self.subTest(func=func.__name__), self.sql_conf({**_TRANSPILE_ON, **conf}):
+                u = self._transpiled_udf(func, BooleanType())
+                self.assertNotIn("CASE WHEN", self._optimized_plan(df.select(u(*cols))))
+
+    def test_udf_transpile_null_narrowing_through_and_or(self):
+        # Earlier `and` / `or` operands narrow the later ones, so no NULL guard is left...
+        def and_guard(x):
+            return x is not None and x + 1 > 0
+
+        def or_guard(x):
+            return x is None or x > 0
+
+        # ...unless they prove nothing about the rows that get that far.
+        def wrong_way(x):
+            return x is None and x > 0
+
+        with self.sql_conf(_TRANSPILE_ON):
+            df = self.spark.createDataFrame([(1,), (-2,), (None,)], "x long")
+            for func in (and_guard, or_guard):
+                with self.subTest(func=func.__name__):
+                    projected = df.select(self._transpiled_udf(func, BooleanType())("x"))
+                    self.assertNotIn("raise_error", self._optimized_plan(projected))
+                    self.assertEqual(
+                        [func(1), func(-2), func(None)], [r[0] for r in projected.collect()]
+                    )
+            with self.assertRaisesRegex(Exception, "cannot compare NULL"):
+                df.select(self._transpiled_udf(wrong_way, BooleanType())("x")).collect()
+
+    def test_udf_transpile_bool_repeat_count(self):
+        # A bool repeats a string once or not at all, as in Python.
+        def starred(s):
+            return s + "*" * (len(s) > 1)
+
+        self.assertEqual(
+            ["h", "hi*"], self._vals(starred, StringType(), "s string", [("h",), ("hi",)])
+        )
 
 
 if __name__ == "__main__":
