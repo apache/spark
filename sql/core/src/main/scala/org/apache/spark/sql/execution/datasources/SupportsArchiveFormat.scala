@@ -21,6 +21,7 @@ import java.io.{Closeable, File, FileOutputStream, InputStream, PushbackInputStr
 import java.nio.ByteBuffer
 import java.nio.channels.{NonWritableChannelException, SeekableByteChannel}
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.Pattern
 import java.util.zip.GZIPInputStream
 
@@ -29,7 +30,7 @@ import scala.util.control.NonFatal
 
 import org.apache.commons.compress.archivers.ArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
-import org.apache.commons.compress.archivers.tar.{TarArchiveEntry, TarArchiveInputStream}
+import org.apache.commons.compress.archivers.tar.{TarArchiveEntry, TarArchiveInputStream, TarConstants}
 import org.apache.commons.compress.archivers.zip.{ZipArchiveEntry, ZipFile}
 import org.apache.commons.io.ByteOrderMark
 import org.apache.commons.io.input.{BOMInputStream, CloseShieldInputStream}
@@ -45,7 +46,7 @@ import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.catalyst.{ArchivePathFilter, InternalRow}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.util.{HadoopFSUtils, Utils}
+import org.apache.spark.util.{HadoopFSUtils, TaskCompletionListener, Utils}
 
 /**
  * Mixed into a file-based data source to let it read tar/zip/7z archives of its files, treating an
@@ -302,16 +303,19 @@ object SupportsArchiveFormat {
   /**
    * Opens an archive nested inside an already-open entry, reading from that entry's stream.
    *
-   * @param name the entry's name, which selects the container by extension
-   * @param in   the entry's byte stream, positioned at the entry start; closing the result closes
-   *             it, so pass a close-shielded stream
-   * @param conf Hadoop configuration used to open a spilled container
+   * @param name        the entry's full name (`outer!/inner` when it is itself nested), which
+   *                    selects the container by extension
+   * @param in          the entry's byte stream, positioned at the entry start; closing the result
+   *                    closes it, so pass a close-shielded stream
+   * @param conf        Hadoop configuration used to open a spilled container
+   * @param archivePath the top-level archive path, reported when the entry is not a readable tar
    * @return the nested archive's entries; closing it releases the container and any spilled file
    */
   private def openNestedArchiveStream(
       name: String,
       in: InputStream,
-      conf: Configuration): ArchiveEntries = {
+      conf: Configuration,
+      archivePath: Path): ArchiveEntries = {
     val n = name.toLowerCase(Locale.ROOT)
     if (n.endsWith(".tar") || n.endsWith(".tar.gz") || n.endsWith(".tgz")) {
       // No codec layer decompresses `in` here, unlike the path-based tar open, so unwrap gzip
@@ -320,12 +324,24 @@ object SupportsArchiveFormat {
       val gzipped = n.endsWith(".tar.gz") || n.endsWith(".tgz")
       val tar = new TarArchiveInputStream(
         if (gzipped) new GZIPInputStream(new ReadAheadAvailableInputStream(in)) else in)
-      val entries = Iterator.continually(tar.getNextEntry).takeWhile(_ != null)
-        .map((_, tar: InputStream))
+      var first = true
+      val entries = Iterator.continually {
+        val entry = tar.getNextEntry
+        // TarArchiveInputStream reads 1 to 511 bytes, too few for a tar header, as an empty
+        // archive, which would drop such an entry without an error.
+        val read = tar.getBytesRead
+        if (first && entry == null && read > 0 && read < TarConstants.DEFAULT_RCDSIZE) {
+          throw QueryExecutionErrors.cannotReadNestedTarArchive(name, archivePath.toString, read)
+        }
+        first = false
+        entry
+      }.takeWhile(_ != null).map((_, tar: InputStream))
       closeable(entries, () => tar.close())
     } else {
       // Unlike tar, zip and 7z read their index by seeking, which an entry stream cannot do, so the
-      // entry is spilled to a local file and opened from there.
+      // entry is spilled to a local file and opened from there. The copy takes local disk equal to
+      // the nested archive's size while it is read, and a chain of nested zip or 7z archives holds
+      // one copy per level.
       val localDir = Utils.createTempDir(Utils.getLocalDir(SparkEnv.get.conf), "nested-archive")
       try {
         val local = copyEntryToLocalFile(in, localDir, name)
@@ -516,7 +532,8 @@ object SupportsArchiveFormat {
     // One listener for the whole read: TaskContext keeps a listener until the task ends, so one
     // per nested archive would keep every closed nested container referenced until then.
     val openLevels = new OpenArchiveLevels
-    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => openLevels.closeAll()))
+    Option(TaskContext.get())
+      .foreach(_.addTaskCompletionListener(new CloseArchiveLevelsListener(openLevels)))
     streamEntries(
       archive, path, conf, "", 1, maxDepth, keepNestedArchivesAsEntries,
       ignoredPathSegmentRegex, archivePathFilter, openLevels)(parseEntry)
@@ -550,9 +567,9 @@ object SupportsArchiveFormat {
       openLevels: OpenArchiveLevels)(
       parseEntry: (ArchiveEntry, InputStream) => Iterator[T]): Iterator[T] = {
     val level = new Closeable {
-      private var closed = false
-      override def close(): Unit = if (!closed) {
-        closed = true
+      // The task-completion listener may close the level from another thread.
+      private val closed = new AtomicBoolean(false)
+      override def close(): Unit = if (closed.compareAndSet(false, true)) {
         openLevels.remove(this)
         try archive.close() catch { case NonFatal(_) => }
       }
@@ -601,7 +618,7 @@ object SupportsArchiveFormat {
                   entry.getName, path.toString, maxDepth)
               }
               streamEntries(
-                openNestedArchiveStream(next._1.getName, stream, conf),
+                openNestedArchiveStream(entry.getName, stream, conf, path),
                 path, conf, s"${entry.getName}!/", depth + 1, maxDepth,
                 keepNestedArchivesAsEntries, ignoredPathSegmentRegex, archivePathFilter,
                 openLevels)(parseEntry)
@@ -612,9 +629,11 @@ object SupportsArchiveFormat {
         }
       }
 
+      // `advance` returns only once `done` is set or `currentIter.hasNext` has returned true, so
+      // each level asks its child once: asking again would double the calls per nesting level.
       override def hasNext: Boolean = {
         advance()
-        !done && currentIter.hasNext
+        !done
       }
 
       override def next(): T = {
@@ -715,22 +734,50 @@ private class PrefixedArchiveEntry(entry: ArchiveEntry, prefix: String) extends 
 /**
  * The archive levels one read holds open, at most one per nesting level: the top-level archive and
  * the nested archives being read inside it. A level leaves when it is closed, so the read's single
- * task-completion listener closes only the levels still open, innermost first.
+ * task-completion listener closes only the levels still open, innermost first. The listener can run
+ * on another thread than the one reading (rdd.pipe and SQL TRANSFORM read their input on a writer
+ * thread the task does not wait for), so the levels are guarded by this object's lock, and a level
+ * added after the listener ran is closed at once.
  */
 private class OpenArchiveLevels {
   // Innermost first: a nested level opens after the level holding it and closes before it.
   private val levels = new java.util.ArrayDeque[Closeable]()
+  private var closed = false
 
-  def add(level: Closeable): Unit = levels.push(level)
-
-  def remove(level: Closeable): Unit = levels.removeFirstOccurrence(level)
-
-  def closeAll(): Unit = {
-    while (!levels.isEmpty) {
-      val level = levels.pop()
-      try level.close() catch { case NonFatal(_) => }
+  def add(level: Closeable): Unit = {
+    val closeNow = synchronized {
+      if (!closed) levels.push(level)
+      closed
     }
+    if (closeNow) closeQuietly(level)
   }
+
+  def remove(level: Closeable): Unit = synchronized { levels.removeFirstOccurrence(level) }
+
+  /** Closes the levels still open, innermost first; a level added afterwards is closed at once. */
+  def closeAll(): Unit = {
+    val drained = synchronized {
+      closed = true
+      Iterator.continually(levels.poll()).takeWhile(_ != null).toList
+    }
+    // Closing a level removes it from the registry, so no lock is held while it closes.
+    drained.foreach(closeQuietly)
+  }
+
+  /** The number of levels still open. */
+  def openLevelCount: Int = synchronized { levels.size }
+
+  private def closeQuietly(level: Closeable): Unit = try level.close() catch { case NonFatal(_) => }
+}
+
+/**
+ * Closes a read's open archive levels when its task completes.
+ *
+ * @param levels the levels the read holds open
+ */
+private class CloseArchiveLevelsListener(val levels: OpenArchiveLevels)
+  extends TaskCompletionListener {
+  override def onTaskCompletion(context: TaskContext): Unit = levels.closeAll()
 }
 
 /**
@@ -771,9 +818,10 @@ private class HadoopSeekableByteChannel(in: FSDataInputStream, length: Long)
 }
 
 /**
- * Reports a byte as available whenever one can still be read, reading ahead by one byte. On
- * JDK 17, [[GZIPInputStream]] stops at the end of a gzip member when `available()` is 0, as it is
- * for a zip or 7z entry stream, so a multi-member gzip would decode only partway (JDK-7036144).
+ * Reports a byte as available whenever one can still be read, reading ahead by one byte. On JDKs
+ * with the JDK-7036144 behavior, such as JDK 17.0.15 and JDK 21.0.7, [[GZIPInputStream]] stops at
+ * the end of a gzip member when `available()` is 0, as it is for a zip or 7z entry stream, so a
+ * multi-member gzip would decode only partway.
  *
  * @param in the stream to read
  */

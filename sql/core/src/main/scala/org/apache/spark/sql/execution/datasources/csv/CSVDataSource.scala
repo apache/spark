@@ -106,11 +106,12 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       options: CSVOptions): Iterator[Array[String]]
 
   /**
-   * Streams an archive entry by entry through the CSV parser without unpacking it to disk. The
-   * whole archive is a single split (see `CSVFileFormat.isSplitable`); a fresh header checker and
-   * parser are built per entry so each entry is parsed exactly like a standalone CSV file -- its
-   * header, if any, validated and dropped independently. The mode-specific implementation turns one
-   * entry into rows via `parseStream` / `parseIterator`.
+   * Streams an archive entry by entry through the CSV parser without unpacking it to disk, except
+   * that a nested .zip or .7z archive is copied to a temp file in Spark's local directory while it
+   * is read. The whole archive is a single split (see `CSVFileFormat.isSplitable`); a fresh header
+   * checker and parser are built per entry so each entry is parsed exactly like a standalone CSV
+   * file -- its header, if any, validated and dropped independently. The mode-specific
+   * implementation turns one entry into rows via `parseStream` / `parseIterator`.
    *
    * @param getParser builds a fresh [[UnivocityParser]].
    * @param getHeaderChecker builds a fresh [[CSVHeaderChecker]] for `(isStartOfFile, source)`.
@@ -154,12 +155,13 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
   }
 
   /**
-   * Infers a CSV schema when at least one input is an archive. Every archive entry is streamed
-   * (never unpacked to disk) and every loose file is read, each tokenized the same way this mode's
-   * scan reads it (see [[tokenizeForInference]]), and all of them feed a single [[CSVInferSchema]]
-   * pass keyed on the first input's header. The column count is fixed by the first header and
-   * `NullType` columns survive to the final `toStructFields`, so the inferred schema matches what
-   * the scan returns for the same inputs. A corrupt/missing input is skipped when
+   * Infers a CSV schema when at least one input is an archive. Every archive entry is streamed (a
+   * nested .zip or .7z archive is copied to a temp file in Spark's local directory while it is
+   * read) and every loose file is read, each tokenized the same way this mode's scan reads it (see
+   * [[tokenizeForInference]]), and all of them feed a single [[CSVInferSchema]] pass keyed on the
+   * first input's header. The column count is fixed by the first header and `NullType` columns
+   * survive to the final `toStructFields`, so the inferred schema matches what the scan returns for
+   * the same inputs. A corrupt/missing input is skipped when
    * `ignoreCorruptFiles`/`ignoreMissingFiles` are set (see [[skipInputOnError]]). Both the header
    * and sampling passes honor those flags, so archive inference is strictly more forgiving here
    * than [[MultiLineCSVDataSource.infer]], whose sampling pass has no such guard.

@@ -71,11 +71,12 @@ abstract class XmlDataSource extends Serializable with Logging with SupportsArch
       schema: StructType): Iterator[InternalRow]
 
   /**
-   * Streams an archive entry by entry through the XML parser without unpacking it to disk. The
-   * whole archive is a single split (see `XmlFileFormat.isSplitable`); each entry's bytes are
-   * parsed exactly like a standalone XML file via [[readStream]], which each mode overrides
-   * (single-line splits into lines, multi-line parses the whole entry). Each entry is parsed with
-   * its own parser -- matching the per-file parser of a non-archive read.
+   * Streams an archive entry by entry through the XML parser without unpacking it to disk, except
+   * that a nested .zip or .7z archive is copied to a temp file in Spark's local directory while it
+   * is read. The whole archive is a single split (see `XmlFileFormat.isSplitable`); each entry's
+   * bytes are parsed exactly like a standalone XML file via [[readStream]], which each mode
+   * overrides (single-line splits into lines, multi-line parses the whole entry). Each entry is
+   * parsed with its own parser -- matching the per-file parser of a non-archive read.
    *
    * Kept separate from [[readFile]] (rather than dispatched inside it) because only the V1
    * `XmlFileFormat` read path supports archives; XML has no DSv2 reader.
@@ -362,13 +363,14 @@ object MultiLineXmlDataSource extends XmlDataSource {
 
   /**
    * Infers a multi-line XML schema when at least one input is an archive. Every archive entry
-   * (streamed through `SupportsArchiveFormat`, never unpacked to disk) and every loose file is
-   * tokenized into `rowTag`-delimited records and fed to a single [[XmlInferSchema]] pass, exactly
-   * as a directory of the same files would infer. Single-line archive inference does not come here:
-   * the Text data source reads archives directly, so it flows through
-   * [[TextInputXmlDataSource.infer]] like any directory read. Corrupt/missing inputs are skipped
-   * when the ignore flags are set (see [[skipInputOnError]]). Uses the legacy tokenizer because the
-   * optimized parser re-opens its input, which a single-use archive entry stream does not support.
+   * (streamed through `SupportsArchiveFormat`; a nested .zip or .7z archive is copied to a temp
+   * file in Spark's local directory while it is read) and every loose file is tokenized into
+   * `rowTag`-delimited records and fed to a single [[XmlInferSchema]] pass, exactly as a directory
+   * of the same files would infer. Single-line archive inference does not come here: the Text data
+   * source reads archives directly, so it flows through [[TextInputXmlDataSource.infer]] like any
+   * directory read. Corrupt/missing inputs are skipped when the ignore flags are set (see
+   * [[skipInputOnError]]). Uses the legacy tokenizer because the optimized parser re-opens its
+   * input, which a single-use archive entry stream does not support.
    */
   private def inferWithArchives(
       sparkSession: SparkSession,

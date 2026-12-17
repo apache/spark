@@ -190,7 +190,8 @@ object FileSourceOptions {
 class ArchivePathFilter(glob: String) {
   private val pattern = new GlobPattern(glob)
 
-  // Characters that match only themselves wherever they appear in a glob.
+  // Characters that match only themselves outside a character class. The leading run stops
+  // at every other character, including the [ that opens a class, so it never enters one.
   private val literalPrefix =
     glob.takeWhile(c => c.isLetterOrDigit || "/._-:!".indexOf(c.toInt) >= 0)
 

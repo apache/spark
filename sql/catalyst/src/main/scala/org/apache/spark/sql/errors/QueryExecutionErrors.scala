@@ -1068,6 +1068,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("entry" -> entry, "path" -> path))
   }
 
+  def cannotReadNestedTarArchive(entry: String, path: String, size: Long): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CANNOT_READ_NESTED_TAR_ARCHIVE",
+      messageParameters = Map("entry" -> entry, "path" -> path, "size" -> size.toString))
+  }
+
   def archiveEntrySizeMismatchError(status: FileStatus): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "ARCHIVE_ENTRY_SIZE_MISMATCH",

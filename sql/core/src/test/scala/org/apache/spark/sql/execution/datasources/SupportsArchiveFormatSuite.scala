@@ -25,6 +25,7 @@ import java.util.regex.Pattern
 import java.util.zip.GZIPOutputStream
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
 
 import org.apache.commons.compress.archivers.sevenz.{SevenZArchiveEntry, SevenZOutputFile}
 import org.apache.commons.compress.archivers.tar.{TarArchiveEntry, TarArchiveOutputStream}
@@ -240,18 +241,29 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
       Iterator.single(entry.getName)
     }.toList
 
-  /** A task context to run a read in, as an executor would. */
-  private def newTaskContext(): TaskContextImpl = new TaskContextImpl(
-    stageId = 0,
-    stageAttemptNumber = 0,
-    partitionId = 0,
-    taskAttemptId = 1L,
-    attemptNumber = 0,
-    numPartitions = 0,
-    taskMemoryManager = null,
-    localProperties = new Properties,
-    metricsSystem = null,
-    cpuAmount = 1)
+  /**
+   * A task context to run a read in, as an executor would.
+   *
+   * @param listeners collects the task-completion listeners added to the context
+   */
+  private def newTaskContext(
+      listeners: ArrayBuffer[TaskCompletionListener] = ArrayBuffer.empty): TaskContextImpl =
+    new TaskContextImpl(
+        stageId = 0,
+        stageAttemptNumber = 0,
+        partitionId = 0,
+        taskAttemptId = 1L,
+        attemptNumber = 0,
+        numPartitions = 0,
+        taskMemoryManager = null,
+        localProperties = new Properties,
+        metricsSystem = null,
+        cpuAmount = 1) {
+      override def addTaskCompletionListener(listener: TaskCompletionListener): this.type = {
+        listeners += listener
+        super.addTaskCompletionListener(listener)
+      }
+    }
 
   /** Names of the nested zip/7z spill directories now under Spark's local directory. */
   private def nestedSpillDirs(): Set[String] = {
@@ -714,8 +726,12 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
       ("top.csv", "inner.zip!/", false),
       ("inner.zip!/sub/*", "inner.zip!/", true),
       ("*.csv", "backups/old.zip!/", true),
-      // Only the part before the first glob character counts: `{` ends the literal prefix.
-      ("a{b,c}/*", "ad.zip!/", true)
+      // Only the part before the first glob character counts: `{`, `?`, `[` and a backslash end
+      // the literal prefix. The backslash escapes the dot here; an escaped letter is not literal.
+      ("a{b,c}/*", "ad.zip!/", true),
+      ("dat?/*.csv", "data/new.zip!/", true),
+      ("[d]ata/*.csv", "data/new.zip!/", true),
+      ("data/new\\.zip!/*.csv", "data/new.zip!/", true)
     ).foreach { case (glob, prefix, expected) =>
       assert(FileSourceOptions.compileArchivePathFilter(glob).mayMatchUnder(prefix) == expected,
         s"glob $glob under $prefix")
@@ -807,6 +823,92 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("readArchiveEntries: archivePathFilter selects an entry two nested archives down") {
+    withTempDir { dir =>
+      val level3 = archiveBytes(dir, "l3.tar", writeTar, Seq(textEntry("a.csv", "a")))
+      val level2 = archiveBytes(dir, "l2.tar", writeTar,
+        Seq(textEntry("b.csv", "b"), Entry("l3.tar", level3)))
+      val outer = new File(dir, "outer.tar")
+      writeTar(outer, Seq(Entry("l2.tar", level2)))
+      // l3.tar is tested against the glob under its full name l2.tar!/l3.tar!/, not its own name.
+      assert(collectFiltered(outer, "l2.tar!/l3.tar!/*.csv") == Seq("l2.tar!/l3.tar!/a.csv"))
+    }
+  }
+
+  test("readArchiveEntries: a nested tar too short for a tar header fails the read") {
+    withTempDir { dir =>
+      // An error body saved under a tar name, and a gzip whose content is a short CSV: both hold
+      // fewer than 512 bytes, which TarArchiveInputStream would read as an empty archive.
+      val body = "{\"error\": \"not found\"}"
+      val csv = "id,name\n1,a\n"
+      val gzippedCsv = {
+        val out = new ByteArrayOutputStream()
+        val gz = new GZIPOutputStream(out)
+        gz.write(csv.getBytes(StandardCharsets.UTF_8))
+        gz.close()
+        out.toByteArray
+      }
+      Seq(
+        Entry("status.tar", body.getBytes(StandardCharsets.UTF_8)) -> body.length,
+        Entry("short.tgz", gzippedCsv) -> csv.length
+      ).foreach { case (bad, size) =>
+        val outer = new File(dir, s"outer-${bad.name}.tar")
+        writeTar(outer, Seq(textEntry("a.csv", "a"), bad, textEntry("b.csv", "b")))
+        val entries = SupportsArchiveFormat.readArchiveEntries(
+            new Path(outer.toURI), new Configuration(), archivePathFilter = None) {
+          (entry, _) => Iterator.single(entry.getName)
+        }
+        // The read fails after its first entry and outside a task, so no task completion closes
+        // the top-level archive.
+        try {
+          checkError(
+            exception = intercept[SparkRuntimeException](entries.toList),
+            condition = "CANNOT_READ_NESTED_TAR_ARCHIVE",
+            sqlState = Some("KD003"),
+            parameters = Map(
+              "entry" -> bad.name, "path" -> new Path(outer.toURI).toString,
+              "size" -> size.toString))
+        } finally {
+          entries match {
+            case c: Closeable => c.close()
+            case _ =>
+          }
+        }
+      }
+      // A zero-byte entry and a valid empty tar still read as empty nested archives.
+      val emptyTar = archiveBytes(dir, "empty.tar", writeTar, Seq.empty)
+      val outer = new File(dir, "outer-empty.tar")
+      writeTar(outer, Seq(textEntry("a.csv", "a"), Entry("zero.tar", Array.emptyByteArray),
+        Entry("empty.tar", emptyTar), textEntry("b.csv", "b")))
+      assert(collect(outer) == Seq("a.csv" -> "a", "b.csv" -> "b"))
+    }
+  }
+
+  test("readArchiveEntries: each nesting level asks the level below it once per hasNext") {
+    withTempDir { dir =>
+      // A top-level tar and four nested tars above the entry: five archive levels.
+      var bytes = archiveBytes(dir, "l5.tar", writeTar, Seq(textEntry("leaf.csv", "x")))
+      (4 to 2 by -1).foreach { level =>
+        bytes = archiveBytes(dir, s"l$level.tar", writeTar, Seq(Entry(s"l${level + 1}.tar", bytes)))
+      }
+      val outer = new File(dir, "outer.tar")
+      writeTar(outer, Seq(Entry("l2.tar", bytes)))
+      val rows = 1000
+      var hasNextCalls = 0
+      val read = SupportsArchiveFormat.readArchiveEntries(
+          new Path(outer.toURI), new Configuration(), archivePathFilter = None) { (_, _) =>
+        new Iterator[Int] {
+          private var i = 0
+          override def hasNext: Boolean = { hasNextCalls += 1; i < rows }
+          override def next(): Int = { i += 1; i }
+        }
+      }.size
+      assert(read == rows)
+      // Asking each child twice per hasNext doubles the calls per level: 94 per row at this depth.
+      assert(hasNextCalls <= 10 * rows, s"$hasNextCalls hasNext calls for $rows rows")
+    }
+  }
+
   test("readArchiveEntries: recursion past the depth limit throws a clear error") {
     withTempDir { dir =>
       val level3 = archiveBytes(dir, "l3.tar", writeTar, Seq(textEntry("leaf.csv", "deep")))
@@ -876,8 +978,9 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
       val body = (0 until 20000).mkString(",")
       val tar = archiveBytes(dir, "inner.tar", writeTar,
         Seq(textEntry("a.csv", body), textEntry("b.csv", body.reverse)))
-      // Several hundred gzip members, concatenated, as bgzip and appending writers produce. Only
-      // on JDK 17 does GZIPInputStream stop at a member's end inside a zip or 7z entry.
+      // Several hundred gzip members, concatenated, as bgzip and appending writers produce. On JDKs
+      // with the JDK-7036144 behavior, such as JDK 17.0.15 and JDK 21.0.7, GZIPInputStream stops
+      // at a member's end inside a zip or 7z entry.
       val gzipped = new ByteArrayOutputStream()
       tar.grouped(512).foreach { chunk =>
         val member = new GZIPOutputStream(gzipped)
@@ -953,6 +1056,58 @@ class SupportsArchiveFormatSuite extends QueryTest with SharedSparkSession {
         // The iterator is never closed, so only the task's completion releases the nested zip.
         ctx.markTaskCompleted(None)
         assert((nestedSpillDirs() -- before).isEmpty)
+      } finally {
+        TaskContext.unset()
+      }
+    }
+  }
+
+  test("readArchiveEntries: a read that starts after its task completed leaves no spill dir") {
+    withTempDir { dir =>
+      val nested = archiveBytes(dir, "n.zip", writeZip, Seq(textEntry("a.csv", "a")))
+      // A zip, not a tar: the codec stream a tar is opened through closes itself on completion.
+      val outer = new File(dir, "outer.zip")
+      writeZip(outer, Seq(Entry("n.zip", nested)))
+      val before = nestedSpillDirs()
+      val ctx = newTaskContext()
+      ctx.markTaskCompleted(None)
+      TaskContext.setTaskContext(ctx)
+      try {
+        // A writer thread of SQL TRANSFORM can read after its task completed. The completion
+        // listener then has already run, so the read may fail on a closed archive; the iterator
+        // is abandoned without being closed either way.
+        try {
+          val it = SupportsArchiveFormat.readArchiveEntries(
+            new Path(outer.toURI), new Configuration(), archivePathFilter = None) {
+            (entry, _) => Iterator.single(entry.getName)
+          }
+          if (it.hasNext) it.next()
+        } catch {
+          case NonFatal(_) =>
+        }
+        assert((nestedSpillDirs() -- before).isEmpty)
+      } finally {
+        TaskContext.unset()
+      }
+    }
+  }
+
+  test("readArchiveEntries: a closed nested archive leaves the read's open levels") {
+    withTempDir { dir =>
+      val nested = archiveBytes(dir, "n.tar", writeTar, Seq(textEntry("a.csv", "a")))
+      val outer = new File(dir, "outer.tar")
+      writeTar(outer, (0 until 50).map(i => Entry(s"n$i.tar", nested)))
+      val listeners = ArrayBuffer[TaskCompletionListener]()
+      val ctx = newTaskContext(listeners)
+      TaskContext.setTaskContext(ctx)
+      try {
+        assert(collect(outer).size == 50)
+        // Closed levels that stayed in the registry would hold their containers until the task
+        // ends.
+        val levels = listeners.collect { case l: CloseArchiveLevelsListener => l.levels }
+        assert(levels.size == 1)
+        assert(levels.head.openLevelCount == 0)
+        ctx.markTaskCompleted(None)
       } finally {
         TaskContext.unset()
       }

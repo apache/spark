@@ -18,12 +18,13 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.regex.Pattern
 
 import org.apache.hadoop.fs.Path
 
-import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{DataFrame, DataFrameReader, QueryTest, Row}
 import org.apache.spark.sql.functions.{col, input_file_name, struct}
 import org.apache.spark.sql.internal.SQLConf
@@ -732,6 +733,35 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         // A nested zip or 7z that fails to open must not leave its spilled copy behind.
         assert((nestedSpillDirs() -- before).isEmpty,
           "a corrupt nested archive left its spill dir behind")
+      }
+    }
+  }
+
+  Seq(true, false).foreach { ignoreCorrupt =>
+    test(s"ignoreCorruptFiles=$ignoreCorrupt: a nested tar under one tar header is corrupt") {
+      // Fewer than 512 bytes, such as an error body saved under a tar name, would otherwise read
+      // as an empty nested tar and drop the entry without an error.
+      val alive = sampleDf((1, "Alice"), (2, "Bob"))
+      val beforeCorrupt = sampleDf((3, "Carol"))
+      withTempDir { dir =>
+        writeArchive(new File(dir, s"good.${archiveExtensions.head}"),
+          Seq(entryName(0) -> encodeFile(alive)))
+        writeArchive(new File(dir, s"bad.${archiveExtensions.head}"), Seq(
+          entryName(0) -> encodeFile(beforeCorrupt),
+          "status.tar" -> "{\"error\": \"not found\"}".getBytes(StandardCharsets.UTF_8),
+          entryName(1) -> encodeFile(sampleDf((4, "Dan")))))
+        withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+          if (ignoreCorrupt) {
+            checkAnswer(read(dir.getCanonicalPath), alive.union(beforeCorrupt))
+          } else {
+            // Schema inference or the scan fails, whichever reads the entry first.
+            val e = intercept[Exception](read(dir.getCanonicalPath).collect())
+            assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
+              case t: SparkThrowable => t.getCondition == "CANNOT_READ_NESTED_TAR_ARCHIVE"
+              case _ => false
+            }, s"got $e")
+          }
+        }
       }
     }
   }
