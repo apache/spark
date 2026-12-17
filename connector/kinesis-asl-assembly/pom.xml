@@ -32,6 +32,8 @@
 
   <properties>
     <sbt.project.name>streaming-kinesis-asl-assembly</sbt.project.name>
+    <!-- Should match the Guava version declared by the Kinesis client -->
+    <kinesis.guava.version>32.1.1-jre</kinesis.guava.version>
   </properties>
 
   <dependencies>
@@ -45,6 +47,23 @@
       <artifactId>spark-streaming_${scala.binary.version}</artifactId>
       <version>${project.version}</version>
       <scope>provided</scope>
+    </dependency>
+    <!--
+      The Kinesis client needs a newer Guava than the 14.0.1 that Spark ships (for example
+      Stopwatch.createUnstarted). Bundle it here and relocate it below, so it does not
+      clash with the Guava on Spark's classpath. This overrides the managed provided scope.
+    -->
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>${kinesis.guava.version}</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>failureaccess</artifactId>
+      <version>${guava.failureaccess.version}</version>
+      <scope>compile</scope>
     </dependency>
     <!--
       Demote already included in the Spark assembly.
@@ -62,11 +81,10 @@
     <dependency>
       <groupId>com.google.protobuf</groupId>
       <artifactId>protobuf-java</artifactId>
-      <version>2.6.1</version>
-      <!-- 
-         We are being explicit about version here and overriding the 
-         spark default of 2.5.0 because KCL appears to have introduced 
-         a dependency on protobuf 2.6.1 somewhere between KCL 1.4.0 and 1.6.1.
+      <version>${protobuf.version}</version>
+      <!--
+         KCL 1.14+ ships protobuf code generated with protoc 3.x, so it needs
+         a protobuf 3.x runtime (protobuf 2.6.1 has known CVEs and is not compatible).
        -->
     </dependency>
     <dependency>
@@ -179,6 +197,20 @@
             <shadedPattern>kinesis.protobuf</shadedPattern>
             <includes>
               <include>com.google.protobuf.**</include>
+            </includes>
+          </relocation>
+          <relocation>
+            <pattern>com.google.common</pattern>
+            <shadedPattern>kinesis.guava</shadedPattern>
+            <includes>
+              <include>com.google.common.**</include>
+            </includes>
+          </relocation>
+          <relocation>
+            <pattern>com.google.thirdparty</pattern>
+            <shadedPattern>kinesis.guava.thirdparty</shadedPattern>
+            <includes>
+              <include>com.google.thirdparty.**</include>
             </includes>
           </relocation>
         </relocations>

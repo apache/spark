@@ -23,12 +23,20 @@ import scala.collection.JavaConverters._
 import scala.collection.mutable
 
 import org.apache.kafka.clients.admin.Admin
-import org.apache.kafka.clients.consumer.{Consumer, KafkaConsumer}
-import org.apache.kafka.clients.consumer.internals.NoOpConsumerRebalanceListener
+import org.apache.kafka.clients.consumer.{Consumer, ConsumerRebalanceListener, KafkaConsumer}
 import org.apache.kafka.common.TopicPartition
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.kafka010.{KafkaConfigUpdater, KafkaRedactionUtil}
+
+/**
+ * A rebalance listener that does nothing. Kafka's internal `NoOpConsumerRebalanceListener`
+ * is not available in recent Kafka clients, so we keep our own.
+ */
+private class NoOpConsumerRebalanceListener extends ConsumerRebalanceListener {
+  override def onPartitionsRevoked(partitions: ju.Collection[TopicPartition]): Unit = {}
+  override def onPartitionsAssigned(partitions: ju.Collection[TopicPartition]): Unit = {}
+}
 
 /**
  * Subscribe allows you to subscribe to a fixed collection of topics.

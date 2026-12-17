@@ -89,7 +89,7 @@ object BuildCommons {
 
   // Google Protobuf version used for generating the protobuf.
   // SPARK-41247: needs to be consistent with `protobuf.version` in `pom.xml`.
-  val protoVersion = "3.23.4"
+  val protoVersion = "3.25.5"
   // GRPC version used for Spark Connect.
   val grpcVersion = "1.56.0"
 }
@@ -1105,7 +1105,21 @@ object DependencyOverrides {
     dependencyOverrides += "xerces" % "xercesImpl" % "2.12.2",
     dependencyOverrides += "jline" % "jline" % "2.14.6",
     dependencyOverrides += "org.apache.avro" % "avro" % "1.11.5",
-    dependencyOverrides += "org.apache.commons" % "commons-compress" % "1.23.0")
+    dependencyOverrides += "org.apache.commons" % "commons-compress" % "1.26.0",
+    dependencyOverrides += "commons-io" % "commons-io" % "2.16.1",
+    // Needs to be consistent with the jettison and jdom2 versions in `pom.xml`.
+    dependencyOverrides += "org.codehaus.jettison" % "jettison" % "1.5.4",
+    dependencyOverrides += "org.jdom" % "jdom2" % "2.0.6.1",
+    // Keep every netty module on one version. Arrow 12 needs netty 4.1.101 or older, but sbt
+    // ignores the netty exclusion on ZooKeeper and would pick a newer, mixed netty version.
+    // Needs to be consistent with `netty.version` in `pom.xml`.
+    dependencyOverrides ++= Seq(
+      "netty-all", "netty-buffer", "netty-codec", "netty-codec-http", "netty-codec-http2",
+      "netty-codec-socks", "netty-common", "netty-handler", "netty-handler-proxy",
+      "netty-resolver", "netty-transport", "netty-transport-classes-epoll",
+      "netty-transport-classes-kqueue", "netty-transport-native-epoll",
+      "netty-transport-native-kqueue", "netty-transport-native-unix-common"
+    ).map(m => "io.netty" % m % "4.1.101.Final"))
 }
 
 /**
@@ -1128,7 +1142,10 @@ object ExcludedDependencies {
     excludeDependencies ++= Seq(
       ExclusionRule(organization = "com.sun.jersey"),
       ExclusionRule("javax.servlet", "javax.servlet-api"),
-      ExclusionRule("javax.ws.rs", "jsr311-api"))
+      ExclusionRule("javax.ws.rs", "jsr311-api"),
+      // ZooKeeper 3.8+ depends on logback, which conflicts with Spark's log4j2 SLF4J binding.
+      // Maven excludes it on the ZooKeeper dependency, but sbt only supports global exclusions.
+      ExclusionRule(organization = "ch.qos.logback"))
   )
 }
 
