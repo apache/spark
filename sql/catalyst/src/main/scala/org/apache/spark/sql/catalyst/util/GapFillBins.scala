@@ -326,7 +326,7 @@ object GapFillBins {
    * time. A DATE grid is whole days, which no time zone changes, so it gets UTC too. Any other
    * type, and a time zone that does not fit the type, is an internal error.
    */
-  def gridZone(timeType: DataType, timeZoneId: Option[String]): ZoneId =
+  private def gridZone(timeType: DataType, timeZoneId: Option[String]): ZoneId =
     (timeType, timeZoneId) match {
       case (TimestampType, Some(sessionZone)) => DateTimeUtils.getZoneId(sessionZone)
       case (TimestampType, None) => throw SparkException.internalError(

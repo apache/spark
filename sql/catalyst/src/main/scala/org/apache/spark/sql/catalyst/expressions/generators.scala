@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, GapFillMethod, InputParameter}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{GAP_FILL_ROWS, GENERATOR, TreePattern}
-import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CollationFactory, DateFormatter, GapFillBins, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
+import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CollationFactory, DateFormatter, DateTimeUtils, GapFillBins, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.SQLKeywordUtils._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -500,7 +500,9 @@ object GapFillRows {
 
   /**
    * Returns the arguments of a GAP FILL clause in a readable form for EXPLAIN, with the times in
-   * the time zone of the grid.
+   * `timeZoneId`, or in UTC without it, which is the time zone of the grid of every time that GAP
+   * FILL takes. It raises no error, also for a time zone that does not match the time type, which
+   * the grid rejects when the query runs.
    */
   def clauseArgs(
       timeColumn: Expression,
@@ -515,9 +517,8 @@ object GapFillRows {
     val maxFields = SQLConf.get.maxToStringFields
     def interval(micros: Long): String = IntervalUtils.toDayTimeIntervalString(
       micros, IntervalStringStyles.ANSI_STYLE, DayTimeIntervalType.DAY, DayTimeIntervalType.SECOND)
-    // The zone of the grid also rejects a time type that GAP FILL does not take, so a time that
-    // is not a DATE is a TIMESTAMP or a TIMESTAMP_NTZ.
-    val zone = GapFillBins.gridZone(timeColumn.dataType, timeZoneId)
+    // As in the EXPLAIN text of BIN BY, the text of every plan is built when its query starts.
+    val zone = DateTimeUtils.getZoneId(timeZoneId.getOrElse("UTC"))
     val formatTime: Any => String = if (timeColumn.dataType == DateType) {
       val formatter = DateFormatter()
       days => formatter.format(days.asInstanceOf[Int])

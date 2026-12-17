@@ -2045,28 +2045,35 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         "A GAP FILL clause value must be a number of days or microseconds, but got 15 minutes."))
   }
 
-  test("the GAP FILL grid and its EXPLAIN text have a time zone only for a TIMESTAMP time") {
-    // The analyzer sets the session time zone only for a TIMESTAMP time column.
+  test("the GAP FILL grid has a time zone only for a TIMESTAMP time, its EXPLAIN text raises no " +
+      "error") {
+    // The analyzer sets the session time zone only for a TIMESTAMP time column. The grid, which
+    // is made when the query runs, rejects any other pair. The EXPLAIN text, which is made when
+    // the query starts, shows the times in UTC without a time zone, and the time zone it has.
     val binWidth = Literal(MICROS_PER_MINUTE)
-    val alignTo = Literal(0L)
     Seq(
-      (TimestampType, None, "A GAP FILL time of type TIMESTAMP needs the session time zone."),
+      (TimestampType, None, "A GAP FILL time of type TIMESTAMP needs the session time zone.",
+        "1970-01-01 00:00:00"),
       (TimestampNTZType, Some("UTC"),
-        "A GAP FILL time of type TIMESTAMP_NTZ has no time zone, but got UTC."),
-      (DateType, Some("UTC"), "A GAP FILL time of type DATE has no time zone, but got UTC."),
-      (LongType, None, "GAP FILL has no time of type BIGINT.")).foreach {
-      case (timeType, timeZoneId, message) =>
-        val grid =
-          () => GapFillBins(timeType, binWidth, alignTo, None, None, None, timeZoneId, null)
-        val explainText = () => GapFillRows.clauseArgs(AttributeReference("ts", timeType)(),
+        "A GAP FILL time of type TIMESTAMP_NTZ has no time zone, but got UTC.",
+        "1970-01-01 00:00:00"),
+      (DateType, Some("UTC"), "A GAP FILL time of type DATE has no time zone, but got UTC.",
+        "1970-01-01"),
+      (LongType, None, "GAP FILL has no time of type BIGINT.", "1970-01-01 00:00:00")).foreach {
+      case (timeType, timeZoneId, message, alignToText) =>
+        val alignTo = if (timeType == DateType) Literal(0) else Literal(0L)
+        checkError(
+          exception = intercept[SparkException] {
+            GapFillBins(timeType, binWidth, alignTo, None, None, None, timeZoneId, null)
+          },
+          condition = "INTERNAL_ERROR",
+          sqlState = "XX000",
+          parameters = Map("message" -> message))
+        val explainText = GapFillRows.clauseArgs(AttributeReference("ts", timeType)(),
           Nil, Nil, binWidth, alignTo, None, None, None, timeZoneId)
-        Seq(grid, explainText).foreach { build =>
-          checkError(
-            exception = intercept[SparkException](build()),
-            condition = "INTERNAL_ERROR",
-            sqlState = "XX000",
-            parameters = Map("message" -> message))
-        }
+        assert(explainText.contains(s"alignTo=$alignToText"), explainText)
+        assert(explainText.filter(_.startsWith("zone=")) == timeZoneId.map(z => s"zone=$z").toSeq,
+          explainText)
     }
   }
 
