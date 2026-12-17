@@ -222,7 +222,8 @@ object OffsetSeqMetadata extends Logging {
     STREAMING_WATERMARK_READ_WINDOW_END,
     REGEX_PATTERN_COST_ESTIMATE_VERSION,
     AVOID_DOUBLE_FILTER_EVAL,
-    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF,
+    INSERT_VARIANT_CANONICALIZATION_ENABLED
   )
 
   /**
@@ -312,7 +313,9 @@ object OffsetSeqMetadata extends Logging {
     // stored dedup expiries and join state format 4 time indexes come from that read.
     STREAMING_WATERMARK_READ_WINDOW_END.key -> "false",
     REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
-    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false"
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false",
+    // The state of a checkpoint written before this config holds Variants as they were stored.
+    INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "false"
   )
 
   /**
