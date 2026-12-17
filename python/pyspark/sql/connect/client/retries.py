@@ -437,7 +437,9 @@ class NoProgressBackoff:
     """
 
     def __init__(self, policies: List[RetryPolicy]) -> None:
-        policy = next((p for p in policies if isinstance(p, DefaultPolicy)), None)
+        policy: Optional[RetryPolicy] = next(
+            (p for p in policies if isinstance(p, DefaultPolicy)), None
+        )
         if policy is None:
             policy = policies[0] if policies else DefaultPolicy()
         max_backoff = policy.max_backoff
