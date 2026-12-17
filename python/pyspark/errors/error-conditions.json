@@ -1269,6 +1269,12 @@
       "Unsupported signature: <signature>."
     ]
   },
+  "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED": {
+    "message": [
+      "`<operation>` does not support a user-specified schema. Remove the call of schema() from the reader."
+    ],
+    "sqlState": "0A000"
+  },
   "VALUE_ALLOWED": {
     "message": [
       "Value for `<arg_name>` does not allow <disallowed_value>."
