@@ -56,7 +56,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendColumns, Assignment, B
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.{Catalog, DataFrameWriter, Dataset, MergeIntoWriter, RelationalGroupedDataset, SparkSession, TypedAggUtils, UserDefinedFunctionUtils}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.connect.client.arrow.ArrowSerializer
@@ -1744,10 +1744,8 @@ class SparkConnectPlanner(
     }
 
     // A FILE in uploaded data or in the requested schema needs the same flag as in a query.
-    if (!session.sessionState.conf.isFileTypeEnabled &&
-      (structType +: schemaOpt.toSeq).exists(_.existsRecursively(_.isInstanceOf[FileType]))) {
-      throw QueryCompilationErrors.unsupportedFileTypeError()
-    }
+    (structType +: schemaOpt.toSeq).foreach(
+      TypeUtils.failIfFileTypeDisabled(_, session.sessionState.conf))
 
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)
