@@ -4368,9 +4368,21 @@ class DataSourceV2SQLSuiteV1Filter
       val sql2 = s"CREATE index i1 ON $t(id)"
       checkError(
         exception = analysisException(sql2),
-        condition = "_LEGACY_ERROR_TEMP_1332",
-        parameters = Map(
-          "errorMessage" -> "CreateIndex is not supported in this table testcat.tbl."))
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        sqlState = "0A000",
+        parameters = Map("tableName" -> "`testcat`.`tbl`", "operation" -> "CREATE INDEX"))
+    }
+  }
+
+  test("DROP INDEX should fail on a table that does not support indexes") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, data string) USING foo")
+      checkError(
+        exception = analysisException(s"DROP INDEX i1 ON $t"),
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        sqlState = "0A000",
+        parameters = Map("tableName" -> "`testcat`.`tbl`", "operation" -> "DROP INDEX"))
     }
   }
 

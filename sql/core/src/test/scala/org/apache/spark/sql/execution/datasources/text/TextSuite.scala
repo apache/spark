@@ -75,6 +75,24 @@ abstract class TextSuite extends SharedSparkSession with CommonFileDataSourceSui
     intercept[AnalysisException] {
       spark.range(2).select(df("id"), df("id") + 1).write.text(tempFile.getCanonicalPath)
     }
+
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.range(2).selectExpr("CAST(id AS STRING) AS a", "CAST(id AS STRING) AS b")
+          .write.text(tempFile.getCanonicalPath)
+      },
+      condition = "TEXT_DATA_SOURCE_NOT_SINGLE_COLUMN",
+      sqlState = "42K09",
+      parameters = Map("numColumns" -> "2"))
+
+    spark.range(2).selectExpr("CAST(id AS STRING)").write.text(tempFile.getCanonicalPath)
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema("a STRING, b STRING").text(tempFile.getCanonicalPath).collect()
+      },
+      condition = "TEXT_DATA_SOURCE_NOT_SINGLE_COLUMN",
+      sqlState = "42K09",
+      parameters = Map("numColumns" -> "2"))
   }
 
   test("reading partitioned data using read.textFile()") {

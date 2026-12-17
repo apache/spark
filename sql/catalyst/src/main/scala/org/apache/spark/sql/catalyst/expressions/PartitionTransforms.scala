@@ -93,16 +93,16 @@ case class Hours(child: Expression) extends PartitionTransformExpression {
  */
 case class Bucket(numBuckets: Literal, child: Expression) extends PartitionTransformExpression {
   def this(numBuckets: Expression, child: Expression) =
-    this(Bucket.expressionToNumBuckets(numBuckets, child), child)
+    this(Bucket.expressionToNumBuckets(numBuckets), child)
 
   override def dataType: DataType = IntegerType
   override protected def withNewChildInternal(newChild: Expression): Bucket = copy(child = newChild)
 }
 
 private[sql] object Bucket {
-  def expressionToNumBuckets(numBuckets: Expression, e: Expression): Literal = numBuckets match {
+  def expressionToNumBuckets(numBuckets: Expression): Literal = numBuckets match {
     case l @ Literal(_, IntegerType) => l
     case _ =>
-      throw QueryCompilationErrors.invalidBucketsNumberError(numBuckets.toString, e.toString)
+      throw QueryCompilationErrors.invalidBucketsNumberError(numBuckets)
   }
 }

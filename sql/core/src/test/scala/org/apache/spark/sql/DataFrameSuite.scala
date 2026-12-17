@@ -1798,8 +1798,11 @@ class DataFrameSuite extends SharedSparkSession
     // invalid table names
     Seq("11111", "t~", "#$@sum", "table!#").foreach { name =>
       withTempView(name) {
-        val m = intercept[AnalysisException](df.createOrReplaceTempView(name)).getMessage
-        assert(m.contains(s"Invalid view name: $name"))
+        checkError(
+          exception = intercept[AnalysisException](df.createOrReplaceTempView(name)),
+          condition = "INVALID_IDENTIFIER",
+          sqlState = "42602",
+          parameters = Map("ident" -> name))
       }
     }
 
@@ -2755,8 +2758,9 @@ class DataFrameSuite extends SharedSparkSession
         exception = intercept[AnalysisException] {
           spark.range(1).createTempView("AUTHORIZATION")
         },
-        condition = "_LEGACY_ERROR_TEMP_1321",
-        parameters = Map("viewName" -> "AUTHORIZATION"))
+        condition = "INVALID_IDENTIFIER",
+        sqlState = "42602",
+        parameters = Map("ident" -> "AUTHORIZATION"))
     }
   }
 
