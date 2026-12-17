@@ -602,8 +602,8 @@ abstract class ProgressContext(
     assert(lastExecution != null, "lastExecution is not available")
     StreamingQueryPlanTraverseHelper
       .collectFromUnfoldedPlan(lastExecution.executedPlan) {
-        case p if p.isInstanceOf[StateStoreWriter] =>
-          p.asInstanceOf[StateStoreWriter].getProgress()
+        case p: StateStoreWriter if p.holdsStreamingState =>
+          p.getProgress()
       }
   }
 

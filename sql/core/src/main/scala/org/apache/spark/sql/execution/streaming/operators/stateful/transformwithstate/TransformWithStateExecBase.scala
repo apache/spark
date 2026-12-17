@@ -16,7 +16,9 @@
  */
 package org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate
 
-import org.apache.spark.SparkThrowable
+import java.io.File
+
+import org.apache.spark.{SparkThrowable, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{EventTime, ProcessingTime}
@@ -25,11 +27,11 @@ import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.LowLatencyClock
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorPartitioning, StateStoreWriter, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor.ImplicitGroupingKeyTracker
-import org.apache.spark.sql.execution.streaming.state.{OperatorStateMetadata, RocksDBStateStoreProvider, StateStoreErrors, TransformWithStateUserFunctionException}
+import org.apache.spark.sql.execution.streaming.state.{OperatorStateMetadata, RocksDBStateStoreProvider, StateStoreErrors, StateStoreProvider, TransformWithStateUserFunctionException}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{OutputMode, TimeMode}
 import org.apache.spark.sql.types.{BinaryType, StructType}
-import org.apache.spark.util.NextIterator
+import org.apache.spark.util.{NextIterator, Utils}
 
 /**
  * This is the base class for physical node that execute `TransformWithState`.
@@ -55,6 +57,11 @@ abstract class TransformWithStateExecBase(
   with TransformWithStateMetadataUtils {
 
   override def operatorStateMetadataVersion: Int = 2
+
+  /** Whether this operator is planned for a streaming input, with checkpointed state. */
+  def isStreaming: Boolean
+
+  override def holdsStreamingState: Boolean = isStreaming
 
   // Supported state store providers for TransformWithState.
   // TransformWithState currently supports only RocksDBStateStoreProvider.
@@ -256,6 +263,21 @@ abstract class TransformWithStateExecBase(
     if (isStreaming && !SUPPORTED_STATE_STORE_PROVIDERS.contains(providerName)) {
       throw StateStoreErrors.storeBackendNotSupportedForTWS(providerName)
     }
+  }
+
+  /**
+   * Closes the throwaway state store provider of a batch partition and deletes its temp
+   * directory when the task completes, also when the task stops before consuming all the output.
+   * A static input of a streaming query runs this in every micro-batch, so the directories would
+   * otherwise pile up until the JVM exits. Closing the provider again is a no-op.
+   */
+  protected def cleanUpBatchStateStoreOnTaskCompletion(
+      provider: StateStoreProvider,
+      tempDir: File): Unit = {
+    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit] { _ =>
+      Utils.tryLogNonFatalError(provider.close())
+      Utils.tryLogNonFatalError(Utils.deleteRecursively(tempDir))
+    })
   }
 
   /**

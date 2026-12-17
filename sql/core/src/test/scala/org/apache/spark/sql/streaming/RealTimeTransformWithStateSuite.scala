@@ -30,10 +30,11 @@ import org.apache.spark.sql.execution.SortExec
 import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, RealTimeStreamScanExec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
+import org.apache.spark.sql.execution.streaming.runtime.AsyncProgressTrackingMicroBatchExecution
 import org.apache.spark.sql.execution.streaming.sources.{ContinuousMemorySink, LowLatencyMemoryStream}
 import org.apache.spark.sql.execution.streaming.state.{
   EnableStateStoreRowChecksum, RocksDBConf, RocksDBStateStoreProvider}
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{broadcast, col}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.{GlobalSingletonManualClock, StreamManualClock}
 import org.apache.spark.tags.StreamingSQLTest
@@ -1763,6 +1764,40 @@ class RealTimeTransformWithStateSuite extends StreamRealTimeModeE2ESuiteBase {
           )
         }
       }
+    }
+  }
+
+  test("SPARK-XXXXX: a transformWithState with initial state on a static input runs in the " +
+      "first long-running batch under the default confs") {
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.STATEFUL_OPERATOR_LEGACY_PLAN_STATIC_INPUT_AS_STREAMING.key -> "false") {
+      val (input, clock) = createMemoryStream(numPartitions = 2)
+      val initialState = Seq(("a", 10L)).toDS().groupByKey(_._1).mapValues(_._2)
+      val staticCounts = Seq("a", "b").toDS().groupByKey(identity)
+        .transformWithState(
+          new RunningCountProcessor[String], TimeMode.None(), OutputMode.Update(), initialState)
+        .toDF("key", "count")
+      val result = input.toDS().map(_._1).toDF("key")
+        .join(broadcast(staticCounts), Seq("key"))
+        .as[(String, Long)]
+
+      testStream(result, OutputMode.Update(), sink = new ContinuousMemorySink())(
+        AddData(input, ("a", 1)),
+        StartStream(),
+        CheckAnswerWithTimeout(60.seconds.toMillis, ("a", 11L)),
+        Execute { q =>
+          // An initial-state bootstrap batch would read no input and leave the row to batch 1.
+          assert(q.lastExecution.currentBatchId == 0L)
+          // Async progress tracking is on by default for a stateless real-time query.
+          assert(q.isInstanceOf[AsyncProgressTrackingMicroBatchExecution])
+        },
+        advanceClock(clock),
+        WaitUntilBatchProcessed(0),
+        AddData(input, ("a", 2)),
+        CheckAnswerWithTimeout(60.seconds.toMillis, ("a", 11L), ("a", 11L)),
+        StopStream
+      )
     }
   }
 

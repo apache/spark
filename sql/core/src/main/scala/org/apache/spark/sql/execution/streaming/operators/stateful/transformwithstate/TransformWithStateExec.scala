@@ -586,11 +586,9 @@ case class TransformWithStateExec(
     (f: StateStore => CompletionIterator[InternalRow, Iterator[InternalRow]]):
     CompletionIterator[InternalRow, Iterator[InternalRow]] = {
 
-    val providerId = {
-      val tempDirPath = Utils.createTempDir().getAbsolutePath
-      new StateStoreProviderId(
-        StateStoreId(tempDirPath, 0, partitionId), getStateInfo.queryRunId)
-    }
+    val tempDir = Utils.createTempDir()
+    val providerId = new StateStoreProviderId(
+      StateStoreId(tempDir.getAbsolutePath, 0, partitionId), getStateInfo.queryRunId)
 
     val sqlConf = new SQLConf()
     sqlConf.setConfString(SQLConf.STATE_STORE_PROVIDER_CLASS.key,
@@ -608,6 +606,8 @@ case class TransformWithStateExec(
       hadoopConf = hadoopConfBroadcast.value.value,
       useMultipleValuesPerKey = true,
       stateSchemaProvider = stateInfo.get.stateSchemaMetadata)
+
+    cleanUpBatchStateStoreOnTaskCompletion(stateStoreProvider, tempDir)
 
     val store = stateStoreProvider.getStore(0, None)
     val outputIterator = f(store)

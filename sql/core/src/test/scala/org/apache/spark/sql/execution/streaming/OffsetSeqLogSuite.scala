@@ -214,6 +214,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key).contains("false"))
   }
 
+  test("SPARK-XXXXX: old checkpoints plan a stateful operation on a static input as streaming") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STATEFUL_OPERATOR_LEGACY_PLAN_STATIC_INPUT_AS_STREAMING
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-XXXXX: new checkpoints plan a stateful operation on a static input as batch") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.STATEFUL_OPERATOR_LEGACY_PLAN_STATIC_INPUT_AS_STREAMING.key).contains("false"))
+  }
+
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

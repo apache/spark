@@ -110,6 +110,15 @@ object StatefulOperatorStateInfo {
 trait StatefulOperator extends SparkPlan {
   def stateInfo: Option[StatefulOperatorStateInfo]
 
+  /**
+   * Whether this operator keeps state in the checkpoint of a streaming query. False only for a
+   * transformWithState planned for a batch input, including the static side of a streaming
+   * query, which keeps its state in a throwaway store under a placeholder `stateInfo`. Code that
+   * handles the checkpointed state of a streaming query skips the operators for which this is
+   * false.
+   */
+  def holdsStreamingState: Boolean = true
+
   def getStateInfo: StatefulOperatorStateInfo = {
     stateInfo.getOrElse {
       throw new IllegalStateException("State location not present for execution")

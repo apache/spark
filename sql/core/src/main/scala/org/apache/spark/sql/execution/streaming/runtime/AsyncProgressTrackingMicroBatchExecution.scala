@@ -503,7 +503,7 @@ class AsyncProgressTrackingMicroBatchExecution(
   private def checkNotStatefulStreamingQuery: Unit = {
     if (isFirstBatch) {
       lastExecution.executedPlan.collect {
-        case p if p.isInstanceOf[StateStoreWriter] =>
+        case p: StateStoreWriter if p.holdsStreamingState =>
           throw new IllegalArgumentException(
             "Stateful streaming queries does not support async progress tracking at this moment."
           )

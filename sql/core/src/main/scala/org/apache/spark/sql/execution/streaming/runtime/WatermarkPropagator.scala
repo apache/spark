@@ -223,7 +223,7 @@ class PropagateWatermarkSimulator extends WatermarkPropagator with Logging {
 
           nodeToOutputWatermark.put(node.id, Some(originWatermark))
 
-        case node: StateStoreWriter =>
+        case node: StateStoreWriter if node.holdsStreamingState =>
           val stOpId = node.stateInfo.get.operatorId
 
           val inputWatermarks = getInputWatermarks(node, nodeToOutputWatermark)

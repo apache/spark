@@ -5074,6 +5074,23 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STATEFUL_OPERATOR_LEGACY_PLAN_STATIC_INPUT_AS_STREAMING =
+    buildConf("spark.sql.streaming.statefulOperator.legacy.planStaticInputAsStreaming")
+      .internal()
+      .doc("When true, a mapGroupsWithState, flatMapGroupsWithState or transformWithState " +
+        "whose input is not streaming, such as the static side of a stream-static join, is " +
+        "planned in a streaming query as a streaming stateful operator, as Spark 4.4 and " +
+        "earlier do. Its state then carries over between micro-batches, so each micro-batch " +
+        "processes the static input again on top of the state of the earlier ones. When false, " +
+        "it is planned as in a batch query and processes its input afresh in every " +
+        "micro-batch. A new checkpoint records false. A checkpoint written before this conf " +
+        "existed restores true, so that a query restarted from it keeps its planning until it " +
+        "starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION =
     buildConf("spark.sql.streaming.statefulOperator.useStrictDistribution")
       .internal()

@@ -819,7 +819,7 @@ abstract class StreamExecution(
   protected def purgeStatefulMetadata(plan: SparkPlan): Unit = {
     plan.collect { case statefulOperator: StatefulOperator =>
       statefulOperator match {
-        case ssw: StateStoreWriter =>
+        case ssw: StateStoreWriter if ssw.holdsStreamingState =>
           ssw.operatorStateMetadataVersion match {
             case 2 =>
               // checkpointLocation of the operator is runId/state, and commitLog path is

@@ -1566,7 +1566,7 @@ class MicroBatchExecution(
       execCtx: MicroBatchExecutionContext,
       latestExecPlan: SparkPlan): Unit = {
     latestExecPlan.collect {
-      case e: StateStoreWriter =>
+      case e: StateStoreWriter if e.holdsStreamingState =>
         assert(e.stateInfo.isDefined, "StateInfo should not be empty in StateStoreWriter")
         updateStateStoreCkptIdForOperator(
           execCtx,
@@ -1585,7 +1585,7 @@ class MicroBatchExecution(
     try {
       // Collect stateful operators from the executed plan
       val statefulOps = execCtx.executionPlan.executedPlan.collect {
-        case s: StateStoreWriter => s
+        case s: StateStoreWriter if s.holdsStreamingState => s
       }
 
       if (statefulOps.nonEmpty &&
