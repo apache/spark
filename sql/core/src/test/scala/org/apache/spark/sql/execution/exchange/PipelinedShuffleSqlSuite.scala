@@ -1604,11 +1604,19 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
   }
 
   test("SPARK-63032: a sort-free window retains its prepared buckets on both action paths") {
+    checkBucketedWindow(orderedScan = true)
+  }
+
+  test("SPARK-63032: a window with a sort reads newly added bucket files on both action paths") {
+    checkBucketedWindow(orderedScan = false)
+  }
+
+  private def checkBucketedWindow(orderedScan: Boolean): Unit = {
     withCluster(2) { spark =>
       withSQLConf(
           SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
           SQLConf.BUCKETING_ENABLED.key -> "true",
-          SQLConf.LEGACY_BUCKETED_TABLE_SCAN_OUTPUT_ORDERING.key -> "true") {
+          SQLConf.LEGACY_BUCKETED_TABLE_SCAN_OUTPUT_ORDERING.key -> orderedScan.toString) {
         withTempDir { dir =>
           spark.sql(s"""CREATE TABLE buckets (k BIGINT, v BIGINT) USING parquet
                        |CLUSTERED BY (k) SORTED BY (k, v) INTO 2 BUCKETS
@@ -1626,21 +1634,44 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
           }
           val df = spark.sql(query)
           val root = df.queryExecution.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
-          assert(!root.regularPlan.exists(_.isInstanceOf[SortExec]))
+          assert(root.regularPlan.exists(_.isInstanceOf[SortExec]) == !orderedScan)
           val Seq(scan) = root.regularPlan.collect { case f: FileSourceScanExec => f }
-          assert(scan.outputOrdering.nonEmpty)
+          assert(scan.bucketedScan)
+          assert(scan.outputOrdering.nonEmpty == orderedScan)
+          val initialFiles = scan.relation.location.listFiles(Nil, Nil).flatMap(_.files)
+          assert(initialFiles.size == 1)
           spark.sql("""INSERT INTO buckets
                       |SELECT /*+ COALESCE(1) */ 0L, v FROM VALUES (1L), (3L) AS data(v)
                       |""".stripMargin)
-          assert(scan.relation.location.listFiles(Nil, Nil).flatMap(_.files).size == 2)
+          val currentFiles = scan.relation.location.listFiles(Nil, Nil).flatMap(_.files)
+          assert(currentFiles.size == 2)
+          val expectedFiles = if (orderedScan) initialFiles else currentFiles
           val expected = control.collect().sortBy(_.getLong(1)).toSeq
-          assert(expected == Seq(Row(0L, 0L, 1), Row(0L, 2L, 2)))
+          if (orderedScan) {
+            assert(expected == Seq(Row(0L, 0L, 1), Row(0L, 2L, 2)))
+          } else {
+            assert(expected == Seq(Row(0L, 0L, 1), Row(0L, 1L, 2), Row(0L, 2L, 3), Row(0L, 3L, 4)))
+          }
 
           def checkRanks(pipelined: Boolean): Unit = {
             assert(df.collect().sortBy(_.getLong(1)).toSeq == expected)
             assert(root.executedPlan ne root.regularPlan)
             val Seq(exchange) = root.executedPlan.collect { case s: ShuffleExchangeExec => s }
             assert(exchange.pipelined == pipelined)
+
+            // Only the first collect uses the original query ID. Identify each execution by
+            // its scan clone's accumulator, which must not be shared across actions.
+            val Seq(executedScan) = root.executedPlan.collect { case f: FileSourceScanExec => f }
+            val numFilesId = executedScan.metrics("numFiles").id
+            spark.sparkContext.listenerBus.waitUntilEmpty(30000)
+            val store = spark.sharedState.statusStore
+            val Seq(execution) = store.executionsList().filter { execution =>
+              execution.metrics.exists(_.accumulatorId == numFilesId)
+            }
+            val metrics = store.executionMetrics(execution.executionId)
+            assert(metrics(numFilesId) == expectedFiles.size.toString)
+            assert(metrics(executedScan.metrics("filesSize").id) ==
+              Utils.bytesToString(expectedFiles.map(_.getLen).sum))
           }
           checkRanks(pipelined = true)
           withOneSlotOccupied(spark) { checkRanks(pipelined = false) }
