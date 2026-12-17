@@ -867,7 +867,7 @@ object IntervalUtils extends SparkIntervalUtils {
       d: Decimal, p: Int, s: Int, startField: Byte, endField: Byte): Int = {
     try {
       // Multiply exactly: Scala's `*` rounds to the decimal's math context (34 digits by
-      // default), so HALF_UP below would round a 35 to 38 digit value twice.
+      // default), so HALF_UP below would round a product with more digits twice.
       val value = d.toJavaBigDecimal
       val months = if (endField == YEAR) {
         value.multiply(java.math.BigDecimal.valueOf(MONTHS_PER_YEAR))
