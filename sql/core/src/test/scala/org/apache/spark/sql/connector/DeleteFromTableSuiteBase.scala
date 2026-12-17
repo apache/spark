@@ -19,10 +19,12 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.internal.config
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.CheckInvariant
-import org.apache.spark.sql.catalyst.plans.logical.Filter
+import org.apache.spark.sql.catalyst.plans.logical.{BatchEvalPython, Filter}
 import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.{Aborted, Committed, InMemoryRowLevelOperationTable, InMemoryTable, InMemoryTruncatableOnlyTable, InMemoryTruncatableOnlyTableCatalog, TableWritePrivilege}
 import org.apache.spark.sql.connector.write.DeleteSummary
 import org.apache.spark.sql.execution.datasources.v2.{DeleteFromTableExec, ReplaceDataExec, TruncateTableExec, WriteDeltaExec}
@@ -412,24 +414,25 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Nil)
   }
 
-  test("SPARK-61462: delete with a condition on a CHAR column stored with and without padding") {
+  gridTest("SPARK-61462, SPARK-62532: delete from a CHAR partition with and without padding")(
+      Seq(false, true)) { inScan =>
     createTable("pk INT NOT NULL, id INT, dep CHAR(8)")
-    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
-      append("pk INT NOT NULL, id INT, dep STRING",
-        """{ "pk": 1, "id": 1, "dep": "hr" }
-          |{ "pk": 2, "id": 2, "dep": "software" }
-          |""".stripMargin)
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, id INT, dep STRING",
+          """{ "pk": 1, "id": 1, "dep": "hr" }
+            |{ "pk": 2, "id": 2, "dep": "software" }
+            |""".stripMargin)
+      }
+      append("pk INT NOT NULL, id INT, dep STRING", """{ "pk": 3, "id": 3, "dep": "hr" }""")
+
+      // A filter comparing the padded literal with the stored partition value would miss pk 1.
+      val result = executeAndCheckTargetReadMode(
+        s"DELETE FROM $tableNameAsString WHERE dep = 'hr'",
+        Option.when(inScan)(CharVarcharReadMode.Padding))
+      validateDelete(result, numDeletedRows = 2, numCopiedRows = 0)
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
     }
-    append("pk INT NOT NULL, id INT, dep STRING", """{ "pk": 3, "id": 3, "dep": "hr" }""")
-
-    // the data source cannot delete these rows with filters that compare the padded literal with
-    // the stored values, so this delete must be executed as a row-level operation
-    validateDelete(
-      sql(s"DELETE FROM $tableNameAsString WHERE dep = 'hr'"),
-      numDeletedRows = 2,
-      numCopiedRows = 0)
-
-    checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(2, 2, "software") :: Nil)
   }
 
   test("SPARK-61462: delete with a CHAR condition in an OR with a partition condition") {
@@ -1497,6 +1500,28 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
         checkAnswer(spark.table("trunccat.ns.tbl"), Nil)
       }
     }
+  }
+
+  test("SPARK-62908: delete evaluates a Python UDF in the condition once") {
+    assume(shouldTestPythonUDFs)
+    createAndInitTable("pk INT NOT NULL, id INT, dep STRING",
+      """{ "pk": 1, "id": 1, "dep": "hr" }
+        |{ "pk": 2, "id": 2, "dep": "hr" }
+        |{ "pk": 3, "id": 3, "dep": "software" }
+        |""".stripMargin)
+
+    withUserDefinedFunction("pyudf" -> true) {
+      registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+      val Seq(qe) = withQueryExecutionsCaptured(spark) {
+        sql(s"DELETE FROM $tableNameAsString WHERE pyudf(pk) = 2")
+      }
+      val evals = qe.optimizedPlan.collect { case e: BatchEvalPython => e }
+      assert(evals.size === 1, qe.optimizedPlan)
+    }
+
+    checkAnswer(
+      sql(s"SELECT * FROM $tableNameAsString"),
+      Row(1, 1, "hr") :: Row(3, 3, "software") :: Nil)
   }
 
   private def executeDeleteWithRewrite(

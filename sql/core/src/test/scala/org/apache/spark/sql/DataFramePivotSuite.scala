@@ -484,7 +484,9 @@ class DataFramePivotSuite extends SharedSparkSession {
   test("ORDER BY on a column dropped by PIVOT fails name resolution") {
     // PIVOT drops the pivoted measure column, so `t.v` fails name resolution with
     // UNRESOLVED_COLUMN: the dropped column is never appended to a lower operator.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       checkError(
         exception = intercept[AnalysisException] {
           spark.sql(
@@ -505,7 +507,9 @@ class DataFramePivotSuite extends SharedSparkSession {
     // The Column reference carries the dropped column's id, so unlike the SQL case above it
     // reaches hidden-output insertion rather than failing name resolution, and analysis fails
     // with MISSING_ATTRIBUTES.
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       val df = Seq((1, 1, 100), (2, 2, 200)).toDF("id", "m", "v")
       val pivoted = df.groupBy("id").pivot("m", Seq(1, 2)).agg(sum($"v"))
 
@@ -588,6 +592,18 @@ class DataFramePivotSuite extends SharedSparkSession {
           checkAnswer(df, Row(10L, 10L))
       }
     }
+  }
+
+  test("a column outside of an aggregate function in PIVOT keeps its name") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT * FROM (SELECT 1 AS `a.b`, 2 AS c) PIVOT (`a.b` FOR c IN (2))").collect()
+      },
+      condition = "NON_AGGREGATED_COLUMN_IN_PIVOT",
+      sqlState = "42803",
+      parameters = Map("columnName" -> "`a.b`"),
+      context = ExpectedContext(
+        fragment = "PIVOT (`a.b` FOR c IN (2))", start = 42, stop = 67))
   }
 
   test("SPARK-58959: pivot values that compare as equal share an output value") {
