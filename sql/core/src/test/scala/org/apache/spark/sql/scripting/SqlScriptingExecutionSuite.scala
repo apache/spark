@@ -19,10 +19,15 @@ package org.apache.spark.sql.scripting
 
 import scala.collection.mutable.ListBuffer
 
-import org.apache.spark.{SparkArithmeticException, SparkConf}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException}
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager}
+import org.apache.spark.sql.catalyst.catalog.SQLStoredProcedureVariableDefinition
+import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical.CompoundBody
+import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.SQLConf
@@ -83,7 +88,605 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     }
   }
 
+  private def procedureSpec(
+      mode: Mode,
+      value: Int,
+      target: Option[VariableReference] = None): SqlStoredProcedureFrameSpec = {
+    val identifier = Identifier.of(Array("proc"), "p")
+    val parameter = SQLStoredProcedureVariableDefinition(identifier, "0", Literal(value), mode)
+    SqlStoredProcedureFrameSpec(
+      FunctionIdentifier("proc"), "proc", Map("p" -> parameter),
+      target.map(t => Map("p" -> t)).getOrElse(Map.empty))
+  }
+
+  private def sessionTarget(name: String): VariableReference = {
+    val manager = spark.sessionState.catalogManager.tempVariableManager
+    val resolved = manager.qualify(name)
+    VariableReference(Seq(name), resolved.catalog, resolved.identifier,
+      manager.get(Seq(name)).get, canFold = false)
+  }
+
+  private def procedureBody(text: String): CompoundBody =
+    spark.sessionState.sqlParser.parsePlan(text).asInstanceOf[CompoundBody]
+
+  private def runProcedure(text: String, spec: SqlStoredProcedureFrameSpec): Array[Row] = {
+    val result = SqlScriptingExecution.executeSqlStoredProcedure(spark, procedureBody(text), spec)
+    Dataset.ofRows(spark, result).collect()
+  }
+
+  private def appendProcedure(text: String, spec: SqlStoredProcedureFrameSpec): Unit = {
+    val context = SqlScriptingContextManager.get().get.getContext
+      .asInstanceOf[SqlScriptingExecutionContext]
+    val plan = SqlScriptingInterpreter(spark).buildExecutionPlan(
+      procedureBody(text), Map.empty, context)
+    SqlScriptingExecution.appendStoredProcedureFrame(spark, context, plan, spec)
+  }
+
+  private def drain(sse: SqlScriptingExecution): Seq[Seq[Row]] = {
+    val results = ListBuffer.empty[Seq[Row]]
+    var df = sse.getNextResult
+    while (df.isDefined) {
+      sse.withErrorHandling { results += df.get.collect().toSeq }
+      df = sse.getNextResult
+    }
+    results.toSeq
+  }
+
+  test("procedure nesting counts procedure frames and enforces the hard cap") {
+    assert(SQLConf.SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT.defaultValue.contains(64))
+    Seq((2, 2), (0, 64), (-1, 64), (128, 64)).foreach { case (configured, expected) =>
+      withSQLConf(SQLConf.SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT.key -> configured.toString) {
+        val context = new SqlScriptingExecutionContext
+        val body = procedureBody("BEGIN SELECT 1; END")
+        val interpreter = SqlScriptingInterpreter(spark)
+        def plan(): CompoundBodyExec = interpreter.buildExecutionPlan(body, Map.empty, context)
+        val spec = procedureSpec(Mode.IN, 0)
+        (0 until expected).foreach { index =>
+          SqlScriptingExecution.appendStoredProcedureFrame(spark, context, plan(), spec)
+          if (index == 0) {
+            val handler = new SqlScriptingExecutionFrame(
+              plan(), SqlScriptingFrameType.CONTINUE_HANDLER, Some("handler"))
+            handler.invokedFrom = Some(context.currentFrame)
+            context.frames.append(handler)
+          }
+        }
+        val size = context.frames.size
+        checkError(
+          exception = intercept[SparkException] {
+            SqlScriptingExecution.appendStoredProcedureFrame(spark, context, plan(), spec)
+          },
+          condition = "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED",
+          sqlState = "54000",
+          parameters = Map("procedureName" -> "proc", "limit" -> expected.toString))
+        assert(context.frames.size == size)
+      }
+    }
+  }
+
+  test("procedure parameter scope and session variables") {
+    sql("DECLARE OR REPLACE VARIABLE frame_session INT DEFAULT 10")
+    try {
+      val rows = runProcedure(
+        "BEGIN SET proc.p = proc.p + 1; " +
+          "SET session.frame_session = session.frame_session + proc.p; " +
+          "SELECT proc.p, session.frame_session; END",
+        procedureSpec(Mode.IN, 3))
+      assert(rows.toSeq == Seq(Row(4, 14)))
+      checkAnswer(sql("SELECT session.frame_session"), Row(14))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_session")
+    }
+  }
+
+  test("procedure body can declare a local with the parameter name") {
+    val rows = runProcedure(
+      "BEGIN DECLARE p INT DEFAULT 9; SELECT p, proc.p; END",
+      procedureSpec(Mode.IN, 3))
+    assert(rows.toSeq == Seq(Row(9, 3)))
+    checkError(
+      exception = intercept[AnalysisException] {
+        runProcedure("BEGIN DECLARE OR REPLACE p = 9; END", procedureSpec(Mode.IN, 3))
+      },
+      condition = "INVALID_VARIABLE_DECLARATION.REPLACE_LOCAL_VARIABLE",
+      parameters = Map("varName" -> "`p`"))
+  }
+
+  test("procedure hides caller locals and can update session variables") {
+    sql("DECLARE OR REPLACE VARIABLE frame_shared INT DEFAULT 5")
+    try {
+      val caller = procedureBody(
+        "BEGIN DECLARE frame_shared INT DEFAULT 1; SELECT 100; SELECT frame_shared; END")
+      val sse = new SqlScriptingExecution(caller, spark, Map.empty)
+      sse.withContextManager {
+        assert(sse.getNextResult.get.collect().toSeq == Seq(Row(100)))
+        appendProcedure("BEGIN SET frame_shared = frame_shared + 1; SELECT frame_shared; END",
+          procedureSpec(Mode.IN, 0))
+        assert(drain(sse) == Seq(Seq(Row(6)), Seq(Row(1))))
+      }
+      checkAnswer(sql("SELECT frame_shared"), Row(6))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_shared")
+    }
+  }
+
+  test("procedure output is written back only after a successful body") {
+    sql("DECLARE OR REPLACE VARIABLE frame_output INT DEFAULT 1")
+    try {
+      val target = sessionTarget("frame_output")
+      val spec = procedureSpec(Mode.INOUT, 3, Some(target))
+      val execution = new SqlStoredProcedureExecution(
+        procedureBody("BEGIN SET p = 8; SELECT p; END"), spark, Map.empty, spec)
+      execution.withContextManager {
+        val context = SqlScriptingContextManager.get().get.getContext
+          .asInstanceOf[SqlScriptingExecutionContext]
+        val frame = context.currentFrame
+        assert(execution.getNextResult.get.collect().toSeq == Seq(Row(8)))
+        assert(frame.scopes.head.variables("p").currentValue.value == 8)
+        assert(frame.scopes.head.variables("p")
+          .asInstanceOf[SQLStoredProcedureVariableDefinition].paramType == Mode.INOUT)
+        assert(frame.setOutputParameters)
+        assert(execution.getNextResult.isEmpty)
+        assert(frame.scopes.head.variables("p").currentValue.value == 8)
+      }
+      checkAnswer(sql("SELECT frame_output"), Row(8))
+      sql("SET VAR frame_output = 1")
+      intercept[SparkArithmeticException] {
+        runProcedure("BEGIN SET p = 8; SELECT 1 / 0; END", spec)
+      }
+      checkAnswer(sql("SELECT frame_output"), Row(1))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output")
+    }
+  }
+
+  test("procedure output can update a caller local variable") {
+    val caller = procedureBody(
+      "BEGIN DECLARE caller_output INT DEFAULT 1; SELECT 100; SELECT caller_output; END")
+    val sse = new SqlScriptingExecution(caller, spark, Map.empty)
+    sse.withContextManager {
+      assert(sse.getNextResult.get.collect().toSeq == Seq(Row(100)))
+      val manager = SqlScriptingContextManager.get().get.getVariableManager.get
+      val resolved = manager.qualify("caller_output")
+      val target = VariableReference(Seq("caller_output"), resolved.catalog, resolved.identifier,
+        manager.get(Seq("caller_output")).get, canFold = false)
+      appendProcedure("BEGIN SET p = 9; END", procedureSpec(Mode.OUT, 0, Some(target)))
+      assert(drain(sse) == Seq(Seq(Row(9))))
+    }
+  }
+
+  test("a failed procedure writes back none of its output parameters") {
+    sql("DECLARE OR REPLACE VARIABLE frame_output_a INT DEFAULT 1")
+    sql("DECLARE OR REPLACE VARIABLE frame_output_b INT DEFAULT 2")
+    try {
+      val p = SQLStoredProcedureVariableDefinition(
+        Identifier.of(Array("proc"), "p"), "0", Literal(0), Mode.OUT)
+      val q = SQLStoredProcedureVariableDefinition(
+        Identifier.of(Array("proc"), "q"), "0", Literal(0), Mode.INOUT)
+      val spec = SqlStoredProcedureFrameSpec(FunctionIdentifier("proc"), "proc",
+        Map("p" -> p, "q" -> q), Map(
+          "p" -> sessionTarget("frame_output_a"), "q" -> sessionTarget("frame_output_b")))
+      intercept[SparkArithmeticException] {
+        runProcedure("BEGIN SET p = 8; SET q = 9; SELECT 1 / 0; END", spec)
+      }
+      checkAnswer(sql("SELECT frame_output_a, frame_output_b"), Row(1, 2))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output_a")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output_b")
+    }
+  }
+
+  test("a missing procedure output target leaves other targets unchanged") {
+    Seq(("frame_output_a", "frame_output_b", 2),
+      ("frame_output_b", "frame_output_a", 1)).foreach { case (removed, retained, expected) =>
+      sql("DECLARE OR REPLACE VARIABLE frame_output_a INT DEFAULT 1")
+      sql("DECLARE OR REPLACE VARIABLE frame_output_b INT DEFAULT 2")
+      sql("DECLARE OR REPLACE VARIABLE frame_effect INT DEFAULT 0")
+      try {
+        val p = SQLStoredProcedureVariableDefinition(
+          Identifier.of(Array("proc"), "p"), "0", Literal(0), Mode.OUT)
+        val q = SQLStoredProcedureVariableDefinition(
+          Identifier.of(Array("proc"), "q"), "0", Literal(0), Mode.OUT)
+        val spec = SqlStoredProcedureFrameSpec(FunctionIdentifier("proc"), "proc",
+          Map("p" -> p, "q" -> q), Map(
+            "p" -> sessionTarget("frame_output_a"), "q" -> sessionTarget("frame_output_b")))
+        sql(s"DROP TEMPORARY VARIABLE $removed")
+        val error = intercept[AnalysisException] {
+          runProcedure("BEGIN SET p = 8; SET q = 9; SET session.frame_effect = 1; END", spec)
+        }
+        assert(error.getCondition == "UNRESOLVED_VARIABLE")
+        checkAnswer(sql(s"SELECT session.$retained, session.frame_effect"), Row(expected, 1))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output_a")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output_b")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_effect")
+      }
+    }
+  }
+
+  test("procedure handlers preserve successful writeback") {
+    sql("DECLARE OR REPLACE VARIABLE frame_output INT DEFAULT 1")
+    try {
+      val body = """
+        |BEGIN
+        |  DECLARE CONTINUE HANDLER FOR DIVIDE_BY_ZERO SET p = 7;
+        |  SELECT 1 / 0;
+        |  SELECT p;
+        |END
+        |""".stripMargin
+      val spec = procedureSpec(Mode.OUT, 0, Some(sessionTarget("frame_output")))
+      assert(runProcedure(body, spec).toSeq == Seq(Row(7)))
+      checkAnswer(sql("SELECT frame_output"), Row(7))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output")
+    }
+  }
+
+  test("procedure FETCH preserves output parameter mode for writeback") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      sql("DECLARE OR REPLACE VARIABLE frame_output INT DEFAULT 1")
+      try {
+        val body = """
+          |BEGIN
+          |  DECLARE c CURSOR FOR SELECT 42;
+          |  OPEN c;
+          |  FETCH c INTO p;
+          |  CLOSE c;
+          |END
+          |""".stripMargin
+        val spec = procedureSpec(Mode.OUT, 0, Some(sessionTarget("frame_output")))
+        assert(runProcedure(body, spec).isEmpty)
+        checkAnswer(sql("SELECT frame_output"), Row(42))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output")
+      }
+    }
+  }
+
+  test("procedure errors unwind to caller handlers without output writeback") {
+    sql("DECLARE OR REPLACE VARIABLE frame_output INT DEFAULT 1")
+    try {
+      Seq("CONTINUE", "EXIT").foreach { handlerType =>
+        val caller = procedureBody(s"""
+          |BEGIN
+          |  DECLARE flag INT DEFAULT 0;
+          |  BEGIN
+          |    DECLARE $handlerType HANDLER FOR SQLEXCEPTION SET flag = 3;
+          |    SELECT 100;
+          |    SELECT 200;
+          |  END;
+          |  SELECT flag;
+          |END
+          |""".stripMargin)
+        val sse = new SqlScriptingExecution(caller, spark, Map.empty)
+        sse.withContextManager {
+          assert(sse.getNextResult.get.collect().toSeq == Seq(Row(100)))
+          appendProcedure("BEGIN SET p = 9; SELECT 1 / 0; END",
+            procedureSpec(Mode.INOUT, 3, Some(sessionTarget("frame_output"))))
+          val rows = drain(sse)
+          val expected = if (handlerType == "CONTINUE") {
+            Seq(Seq(Row(200)), Seq(Row(3)))
+          } else {
+            Seq(Seq(Row(3)))
+          }
+          assert(rows == expected)
+        }
+        checkAnswer(sql("SELECT frame_output"), Row(1))
+      }
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output")
+    }
+  }
+
+  test("caller NOT FOUND handler unwinds a procedure frame") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      sql("DECLARE OR REPLACE VARIABLE frame_output INT DEFAULT 1")
+      try {
+        val caller = procedureBody("""
+          |BEGIN
+          |  DECLARE flag INT DEFAULT 0;
+          |  DECLARE CONTINUE HANDLER FOR NOT FOUND SET flag = 3;
+          |  SELECT 100;
+          |  SELECT flag;
+          |END
+          |""".stripMargin)
+        val sse = new SqlScriptingExecution(caller, spark, Map.empty)
+        sse.withContextManager {
+          assert(sse.getNextResult.get.collect().toSeq == Seq(Row(100)))
+          appendProcedure("""
+            |BEGIN
+            |  DECLARE c CURSOR FOR SELECT 9;
+            |  OPEN c;
+            |  FETCH c INTO p;
+            |  FETCH c INTO p;
+            |END
+            |""".stripMargin,
+            procedureSpec(Mode.INOUT, 3, Some(sessionTarget("frame_output"))))
+          assert(drain(sse) == Seq(Seq(Row(3))))
+        }
+        checkAnswer(sql("SELECT frame_output"), Row(1))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output")
+      }
+    }
+  }
+
+  test("a completed EXIT handler does not leave a block that reuses its label") {
+    val sqlScript =
+      """
+        |BEGIN
+        |  DECLARE c INT DEFAULT 0;
+        |  BEGIN
+        |    DECLARE EXIT HANDLER FOR CAST_INVALID_INPUT
+        |      clash: BEGIN SET c = c + 1; END;
+        |    BEGIN
+        |      DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |      BEGIN
+        |        clash: BEGIN SELECT CAST('bad' AS INT); END;
+        |        SET c = c + 10;
+        |      END;
+        |      SELECT 1 / 0;
+        |    END;
+        |  END;
+        |  SELECT c;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(sqlScript, Seq(Seq(Row(1))))
+  }
+
+  test("a completed CONTINUE handler does not leave a block that reuses its label") {
+    val sqlScript =
+      """
+        |BEGIN
+        |  DECLARE c INT DEFAULT 0;
+        |  DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT
+        |    clash: BEGIN SET c = c + 1; END;
+        |  BEGIN
+        |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |    BEGIN
+        |      DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |      BEGIN
+        |        SELECT CAST('bad' AS INT);
+        |        SET c = c + 10;
+        |      END;
+        |      clash: BEGIN SELECT 1 / 0; END;
+        |      SET c = c + 100;
+        |    END;
+        |    SELECT 1 / 0;
+        |  END;
+        |  SELECT c;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(sqlScript, Seq(Seq(Row(11))))
+  }
+
+  test("a handler resolves a local that shadows a parameter before the parameter") {
+    sql("DECLARE OR REPLACE VARIABLE frame_in INT DEFAULT 4")
+    sql("DECLARE OR REPLACE VARIABLE frame_seen INT DEFAULT 0")
+    try {
+      val x = SQLStoredProcedureVariableDefinition(
+        Identifier.of(Array("proc"), "x"), "0", Literal(4), Mode.INOUT)
+      val seen = SQLStoredProcedureVariableDefinition(
+        Identifier.of(Array("proc"), "seen"), "0", Literal(0), Mode.OUT)
+      val spec = SqlStoredProcedureFrameSpec(FunctionIdentifier("proc"), "proc",
+        Map("x" -> x, "seen" -> seen),
+        Map("x" -> sessionTarget("frame_in"), "seen" -> sessionTarget("frame_seen")))
+      val body = """
+        |BEGIN
+        |  DECLARE x INT DEFAULT 10;
+        |  BEGIN
+        |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |      BEGIN SET seen = x; SET x = 9; SET proc.x = 7; END;
+        |    SELECT 1 / 0;
+        |  END;
+        |  SELECT x;
+        |END
+        |""".stripMargin
+      // The handler reads and assigns the local through the bare name, the parameter only
+      // through its qualified name.
+      assert(runProcedure(body, spec).toSeq == Seq(Row(9)))
+      checkAnswer(sql("SELECT frame_in, frame_seen"), Row(7, 10))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_in")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_seen")
+    }
+  }
+
+  test("a caller NOT FOUND handler unwinds the procedure before it runs") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      sql("DECLARE OR REPLACE VARIABLE frame_output INT DEFAULT 1")
+      try {
+        val caller = procedureBody("""
+          |BEGIN
+          |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 1 AS outer_handler;
+          |  BEGIN
+          |    DECLARE CONTINUE HANDLER FOR NOT FOUND SELECT 1 / 0;
+          |    SELECT 100;
+          |  END;
+          |END
+          |""".stripMargin)
+        val sse = new SqlScriptingExecution(caller, spark, Map.empty)
+        sse.withContextManager {
+          assert(sse.getNextResult.get.collect().toSeq == Seq(Row(100)))
+          appendProcedure("""
+            |BEGIN
+            |  DECLARE c CURSOR FOR SELECT 9;
+            |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 2 AS callee_handler;
+            |  OPEN c;
+            |  FETCH c INTO p;
+            |  FETCH c INTO p;
+            |END
+            |""".stripMargin,
+            procedureSpec(Mode.INOUT, 3, Some(sessionTarget("frame_output"))))
+          // The error of the caller's handler is not visible to the unwound procedure.
+          assert(drain(sse) == Seq(Seq(Row(1))))
+        }
+        checkAnswer(sql("SELECT frame_output"), Row(1))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_output")
+      }
+    }
+  }
+
+  test("a session output target replaced with another type during the call is rejected") {
+    sql("DECLARE OR REPLACE VARIABLE frame_a INT DEFAULT 1")
+    sql("DECLARE OR REPLACE VARIABLE frame_b INT DEFAULT 2")
+    try {
+      val p = SQLStoredProcedureVariableDefinition(
+        Identifier.of(Array("proc"), "p"), "0", Literal(0), Mode.OUT)
+      val q = SQLStoredProcedureVariableDefinition(
+        Identifier.of(Array("proc"), "q"), "0", Literal(0), Mode.OUT)
+      val spec = SqlStoredProcedureFrameSpec(FunctionIdentifier("proc"), "proc",
+        Map("p" -> p, "q" -> q),
+        Map("p" -> sessionTarget("frame_a"), "q" -> sessionTarget("frame_b")))
+      val error = intercept[SparkException] {
+        runProcedure(
+          """
+            |BEGIN
+            |  SET p = 1000;
+            |  SET q = 2000;
+            |  EXECUTE IMMEDIATE 'DECLARE OR REPLACE VARIABLE session.frame_a TINYINT DEFAULT 9';
+            |END
+            |""".stripMargin, spec)
+      }
+      assert(error.getCondition == "VARIABLE_TYPE_CHANGED")
+      // Nothing was written: the replaced variable is untouched and the other target keeps its
+      // value.
+      checkAnswer(sql("SELECT typeof(frame_a), frame_a, frame_b"), Row("tinyint", 9, 2))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_a")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_b")
+    }
+  }
+
+  test("a session output target replaced with the same type keeps its new default") {
+    sql("DECLARE OR REPLACE VARIABLE frame_a INT DEFAULT 1")
+    try {
+      val spec = procedureSpec(Mode.OUT, 0, Some(sessionTarget("frame_a")))
+      runProcedure(
+        """
+          |BEGIN
+          |  SET p = 1000;
+          |  EXECUTE IMMEDIATE 'DECLARE OR REPLACE VARIABLE session.frame_a INT DEFAULT 5';
+          |END
+          |""".stripMargin, spec)
+      checkAnswer(sql("SELECT frame_a"), Row(1000))
+      sql("SET VAR frame_a = DEFAULT")
+      checkAnswer(sql("SELECT frame_a"), Row(5))
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS frame_a")
+    }
+  }
+
   // Handler tests
+  test("EXIT handlers leave on each loop iteration and consecutive blocks") {
+    val loop = """
+      |BEGIN
+      |  DECLARE c INT DEFAULT 0;
+      |  FOR r AS (SELECT * FROM VALUES (1), (2) t(x)) DO
+      |    lbl: BEGIN
+      |      DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SET c = c + 1;
+      |      SELECT 1 / 0;
+      |      SET c = c + 100;
+      |    END;
+      |  END FOR;
+      |  SELECT c;
+      |END
+      |""".stripMargin
+    verifySqlScriptResult(loop, Seq(Seq(Row(2))))
+    val blocks = """
+      |BEGIN
+      |  DECLARE c INT DEFAULT 0;
+      |  BEGIN
+      |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SET c = c + 1;
+      |    SELECT 1 / 0;
+      |    SET c = c + 100;
+      |  END;
+      |  BEGIN
+      |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SET c = c + 1;
+      |    SELECT 1 / 0;
+      |    SET c = c + 100;
+      |  END;
+      |  SELECT c;
+      |END
+      |""".stripMargin
+    verifySqlScriptResult(blocks, Seq(Seq(Row(2))))
+  }
+
+  test("generic handlers survive later declarations") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      val script = """
+        |BEGIN
+        |  DECLARE c INT DEFAULT 0;
+        |  DECLARE cur CURSOR FOR SELECT 1 WHERE false;
+        |  DECLARE CONTINUE HANDLER FOR NOT FOUND SET c = c + 1;
+        |  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET c = c + 10;
+        |  DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT SET c = c + 100;
+        |  OPEN cur;
+        |  FETCH cur INTO c;
+        |  SELECT 1 / 0;
+        |  SELECT c;
+        |END
+        |""".stripMargin
+      verifySqlScriptResult(script, Seq(Seq(Row(11))))
+    }
+  }
+
+  test("handler lookup includes intermediate handler frames during EXIT unwind") {
+    val script = """
+      |BEGIN
+      |  DECLARE c INT DEFAULT 0;
+      |  BEGIN
+      |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+      |    BEGIN
+      |      DECLARE EXIT HANDLER FOR CAST_INVALID_INPUT SET c = c + 10;
+      |      BEGIN
+      |        DECLARE CONTINUE HANDLER FOR DIVIDE_BY_ZERO
+      |        BEGIN
+      |          SELECT CAST('bad' AS INT);
+      |          SET c = c + 1000;
+      |        END;
+      |        SELECT 1 / 0;
+      |      END;
+      |      SET c = c + 100;
+      |    END;
+      |    SELECT 1 / 0;
+      |    SET c = c + 10000;
+      |  END;
+      |  SELECT c;
+      |END
+      |""".stripMargin
+    verifySqlScriptResult(script, Seq(Seq(Row(10))))
+  }
+
+  test("handler frame exit cleans up its open cursors") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      val body = procedureBody("""
+        |BEGIN
+        |  DECLARE CONTINUE HANDLER FOR DIVIDE_BY_ZERO
+        |  BEGIN
+        |    DECLARE cur CURSOR FOR SELECT 1;
+        |    OPEN cur;
+        |    SELECT 10;
+        |  END;
+        |  SELECT 1 / 0;
+        |  SELECT 20;
+        |END
+        |""".stripMargin)
+      val execution = new SqlScriptingExecution(body, spark, Map.empty)
+      execution.withContextManager {
+        val failed = execution.getNextResult.get
+        execution.withErrorHandling { failed.collect() }
+        assert(execution.getNextResult.get.collect().toSeq == Seq(Row(10)))
+        val context = SqlScriptingContextManager.get().get.getContext
+          .asInstanceOf[SqlScriptingExecutionContext]
+        val scope = context.currentFrame.scopes.last
+        assert(scope.cursorStates("cur").isInstanceOf[CursorOpened])
+        assert(drain(execution) == Seq(Seq(Row(20))))
+        assert(scope.cursorStates("cur") == CursorClosed)
+      }
+    }
+  }
+
   test("duplicate EXIT/EXIT handler for the same condition") {
     val sqlScript =
       """
