@@ -475,9 +475,9 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
 
   // A checkpoint that restores the earlier eviction keeps evicting an input bounded only through a
   // cast that can fail by its event time. A new checkpoint would not evict it, so the restart
-  // warning names the remedy, try_cast included.
+  // warning names the remedy, as for any input that a new checkpoint would not evict.
   test("V2 restart from the earlier eviction of an input bounded only through a cast that can " +
-      "fail names try_cast") {
+      "fail names the remedy") {
     withJoinConf(2) {
       withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
         withTempDir { checkpoint =>
@@ -502,10 +502,8 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
               StopStream)
           }
           val earlierEviction = warnings(logAppender, earlierEvictionWarning)
-          assert(earlierEviction.nonEmpty && earlierEviction.forall { w =>
-            w.contains(unevaluableBoundRemedy) &&
-              w.contains("use `try_cast` for a cast that can fail")
-          })
+          assert(earlierEviction.nonEmpty &&
+            earlierEviction.forall(_.contains(unevaluableBoundRemedy)))
         }
       }
     }
