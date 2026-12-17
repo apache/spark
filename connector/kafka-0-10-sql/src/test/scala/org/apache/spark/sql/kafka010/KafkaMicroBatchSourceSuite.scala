@@ -2349,8 +2349,8 @@ abstract class KafkaSourceSuiteBase extends KafkaSourceTest {
 
   private def assertQueryFailOnStartOffsetStrategyAsError(df: Dataset[_]): Unit = {
     // Start the query directly rather than through `testStream`: in continuous mode the query
-    // fails before its first execution is created, and `testStream` would only notice that
-    // after waiting for `streamingTimeout` several times.
+    // fails before its first execution is created, so `testStream` times out waiting for it
+    // instead of surfacing the error.
     val query = df.writeStream
       .format("memory")
       .queryName("assertQueryFailOnStartOffsetStrategyAsError")
