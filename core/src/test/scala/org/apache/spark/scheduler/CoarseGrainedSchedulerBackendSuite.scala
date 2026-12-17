@@ -45,7 +45,7 @@ import org.apache.spark.resource.TestResourceIDs._
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcEnv, RpcTimeout}
 import org.apache.spark.scheduler.cluster.{CoarseGrainedSchedulerBackend, ExecutorInfo}
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages._
-import org.apache.spark.util.{RpcUtils, SerializableBuffer, ThreadUtils, Utils}
+import org.apache.spark.util.{ManualClock, RpcUtils, SerializableBuffer, ThreadUtils, Utils}
 
 class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkContext
     with Eventually {
@@ -898,27 +898,71 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
       parameters = Map("numTasks" -> "2", "numSlots" -> "1"))
   }
 
-  test("pipelined slot check: a group is admitted while another task runs on an excluded executor") {
+  for (excludeNode <- Seq(false, true)) {
+    val excluded = if (excludeNode) "node-excluded sibling executor" else "excluded executor"
+    test(s"pipelined slot check: another task on the $excluded does not block admission") {
+      val conf = new SparkConf()
+        .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+        .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+        .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+        .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+        .set(SHUFFLE_SERVICE_ENABLED, excludeNode)
+      val backend = createDecommissionBackend(conf)
+      val executor1 = registerDecommissionExecutor(backend, "1")
+      val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
+      eventually(timeout(10.seconds)) {
+        assert(outstandingTasksOfDecommissionTest(backend) === 1)
+      }
+      backend.driverEndpoint.send(ReviveOffers)
+      val otherTask = executor1.nextTask()
+      if (excludeNode) {
+        registerDecommissionExecutor(backend, "4")
+      }
+      val executor2 = registerDecommissionExecutor(backend, "2", host = "other-host")
+      val executor3 = registerDecommissionExecutor(backend, "3", host = "other-host")
+
+      val scheduler = backend.taskScheduler
+      scheduler.synchronized {
+        val tracker = scheduler.healthTrackerOpt.get
+        tracker.updateExcludedForFetchFailure("localhost", if (excludeNode) "4" else "1")
+        assert(tracker.isNodeExcluded("localhost") === excludeNode)
+        assert(tracker.isExecutorExcluded("1") === !excludeNode)
+      }
+
+      val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+      eventually(timeout(10.seconds)) {
+        pipelinedJob.value.foreach { result =>
+          assert(result.isSuccess, s"the group fits the two idle slots but was rejected: $result")
+        }
+        assert(outstandingTasksOfDecommissionTest(backend) === 2)
+      }
+      backend.driverEndpoint.send(ReviveOffers)
+      val tasks = Seq(executor2.nextTask(), executor3.nextTask())
+      tasks.foreach(completeDecommissionTestTask(backend, _))
+      ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+
+      completeDecommissionTestTask(backend, otherTask)
+      ThreadUtils.awaitResult(otherJob, 10.seconds)
+    }
+  }
+
+  test("pipelined slot check: an expired exclusion is cleared at admission") {
     val conf = new SparkConf()
       .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
       .set(EXCLUDE_ON_FAILURE_ENABLED, true)
       .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(SHUFFLE_SERVICE_ENABLED, false)
     val backend = createDecommissionBackend(conf)
     val executor1 = registerDecommissionExecutor(backend, "1")
-    val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
-    eventually(timeout(10.seconds)) {
-      assert(outstandingTasksOfDecommissionTest(backend) === 1)
-    }
-    backend.driverEndpoint.send(ReviveOffers)
-    val otherTask = executor1.nextTask()
     val executor2 = registerDecommissionExecutor(backend, "2")
-    val executor3 = registerDecommissionExecutor(backend, "3")
-
     val scheduler = backend.taskScheduler
     scheduler.synchronized {
-      scheduler.healthTrackerOpt.get.updateExcludedForFetchFailure("localhost", "1")
+      val tracker = scheduler.healthTrackerOpt.get
+      tracker.updateExcludedForFetchFailure("localhost", "1")
+      scheduler.exclusionClock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+      assert(tracker.isExecutorExcluded("1"))
     }
-    assert(outstandingTasksOfDecommissionTest(backend) === 0)
 
     val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
     eventually(timeout(10.seconds)) {
@@ -928,11 +972,9 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
       assert(outstandingTasksOfDecommissionTest(backend) === 2)
     }
     backend.driverEndpoint.send(ReviveOffers)
-    Seq(executor2.nextTask(), executor3.nextTask()).foreach(completeDecommissionTestTask(backend, _))
+    val tasks = Seq(executor1.nextTask(), executor2.nextTask())
+    tasks.foreach(completeDecommissionTestTask(backend, _))
     ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
-
-    completeDecommissionTestTask(backend, otherTask)
-    ThreadUtils.awaitResult(otherJob, 10.seconds)
   }
 
   test("SPARK-62875: pipelined slot check: a running task is left out only while its " +
@@ -1384,7 +1426,7 @@ private class CSMockExternalClusterManager extends ExternalClusterManager {
     masterURL match {
       case MOCK_REGEX(backendClassName)
           if backendClassName == classOf[DecommissionTestSchedulerBackend].getName =>
-        ts = new TaskSchedulerImpl(sc, sc.conf.get(TASK_MAX_FAILURES))
+        ts = new DecommissionTestTaskScheduler(sc)
       case _ =>
         ts = mock[TaskSchedulerImpl]
         when(ts.sc).thenReturn(sc)
@@ -1400,8 +1442,10 @@ private class CSMockExternalClusterManager extends ExternalClusterManager {
       sc: SparkContext,
       masterURL: String,
       scheduler: TaskScheduler): SchedulerBackend = {
-    masterURL match {
-      case MOCK_REGEX(backendClassName) =>
+    (masterURL, scheduler) match {
+      case (_, s: DecommissionTestTaskScheduler) =>
+        new DecommissionTestSchedulerBackend(s, sc.env.rpcEnv)
+      case (MOCK_REGEX(backendClassName), _) =>
         val backendClass = Utils.classForName(backendClassName)
         val ctor = backendClass.getConstructor(classOf[TaskSchedulerImpl], classOf[RpcEnv])
         ctor.newInstance(scheduler, sc.env.rpcEnv).asInstanceOf[SchedulerBackend]
@@ -1420,8 +1464,25 @@ class TestCoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, override v
   def getTaskSchedulerImpl(): TaskSchedulerImpl = scheduler
 }
 
-private[spark] class DecommissionTestSchedulerBackend(
-    scheduler: TaskSchedulerImpl,
+private class DecommissionTestTaskScheduler(sc: SparkContext)
+  extends TaskSchedulerImpl(sc, sc.conf.get(TASK_MAX_FAILURES)) {
+
+  val exclusionClock = new ManualClock()
+
+  override private[scheduler] lazy val healthTrackerOpt: Option[HealthTracker] =
+    if (HealthTracker.isExcludeOnFailureEnabled(sc.conf)) {
+      val allocationClient = sc.schedulerBackend match {
+        case client: ExecutorAllocationClient => Some(client)
+        case _ => None
+      }
+      Some(new HealthTracker(sc.listenerBus, sc.conf, allocationClient, exclusionClock))
+    } else {
+      None
+    }
+}
+
+private class DecommissionTestSchedulerBackend(
+    scheduler: DecommissionTestTaskScheduler,
     override val rpcEnv: RpcEnv)
   extends CoarseGrainedSchedulerBackend(scheduler, rpcEnv) {
 
