@@ -24,12 +24,15 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
 import org.apache.spark.sql.catalyst.analysis.ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, ListAgg}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, FileTypeDeduplicatingAggregates, ListAgg, Measure}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.streaming.WriteToStream
+import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, StringUtils, TypeUtils}
-import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogV2Util, LookupCatalog}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
+import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -66,26 +69,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       messageParameters = messageParameters)
   }
 
-  /**
-   * Search path shown in TABLE_OR_VIEW_NOT_FOUND for DDL (e.g. ALTER TABLE, COMMENT ON TABLE).
-   * Contains system.session and the current catalog namespace only. Not from SQLConf.
-   */
-  private def ddlSearchPathForError(catalogPath: Seq[String]): Seq[String] = {
-    val sessionPath = Seq(
-      CatalogManager.SYSTEM_CATALOG_NAME,
-      CatalogManager.SESSION_NAMESPACE)
-    Seq(toSQLId(sessionPath), toSQLId(catalogPath))
-  }
+  /** Search path for a DDL target in a not-found error. */
+  private def ddlSearchPathForError(catalogPath: Seq[String]): Seq[String] =
+    NotFoundErrorSearchPath.ddl(catalogPath, errors = this)
 
-  /**
-   * Formats [[CatalogManager.sqlResolutionPathEntries]] with [[toSQLId]]
-   * for TABLE_OR_VIEW_NOT_FOUND error messages.
-   */
-  private def fullSearchPathForError(catalogPath: Seq[String]): Seq[String] = {
-    val catalog = catalogPath.head
-    val ns = catalogPath.tail.toSeq
-    catalogManager.sqlResolutionPathEntries(catalog, ns).map(toSQLId)
-  }
+  /** Configured SQL resolution scopes for a not-found error. */
+  private def fullSearchPathForError(catalogPath: Seq[String]): Seq[String] =
+    NotFoundErrorSearchPath.full(
+      catalogManager = catalogManager,
+      catalogPath = catalogPath,
+      errors = this)
 
   /**
    * Catalog + namespace path for error messages. When resolving inside a view body,
@@ -98,28 +91,13 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     else (currentCatalog.name +: catalogManager.currentNamespace).toSeq
   }
 
-  /**
-   * Search path for TABLE_OR_VIEW_NOT_FOUND when the command targets only temp views
-   * (e.g. DROP TEMPORARY VIEW). Contains system.session only.
-   */
-  private def tempViewOnlySearchPathForError(): Seq[String] = {
-    Seq(toSQLId(Seq(
-      CatalogManager.SYSTEM_CATALOG_NAME,
-      CatalogManager.SESSION_NAMESPACE)))
-  }
-
-  /**
-   * Search path for TABLE_OR_VIEW_NOT_FOUND on unresolved relations in SELECT/DML/INSERT/time
-   * travel. Three-part `system.session.name` resolves only to session temp views, so only that
-   * scope is listed. Other names use [[fullSearchPathForError]] (sqlResolutionPathEntries order).
-   */
-  private def searchPathForUnresolvedRelation(multipartIdentifier: Seq[String]): Seq[String] = {
-    if (CatalogManager.isFullyQualifiedSystemSessionViewName(multipartIdentifier)) {
-      tempViewOnlySearchPathForError()
-    } else {
-      fullSearchPathForError(catalogPathForError)
-    }
-  }
+  /** Search path for an unresolved query relation. */
+  private def searchPathForUnresolvedRelation(multipartIdentifier: Seq[String]): Seq[String] =
+    NotFoundErrorSearchPath.forUnresolvedRelation(
+      catalogManager = catalogManager,
+      multipartIdentifier = multipartIdentifier,
+      catalogPath = catalogPathForError,
+      errors = this)
 
   /**
    * Returns the first UnresolvedTableOrView in the plan tree, if any.
@@ -242,6 +220,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
   } else {
     false
   }
+
+  /**
+   * The PARTITION BY, ORDER BY and FILL columns of a GAP FILL clause that are not resolved. Names
+   * in the values, such as BIN WIDTH or a CONSTANT, are left out, because they can also name a
+   * function such as `current_date` or a session variable, which are not input columns.
+   */
+  private def unresolvedClauseColumns(g: UnresolvedGapFill): Seq[UnresolvedAttribute] =
+    (g.partitionColumns ++ (g.timeColumn +: g.fillColumns.map(_.column))).collect {
+      case a: UnresolvedAttribute => a
+    }
 
   private def failUnresolvedAttribute(
       operator: LogicalPlan,
@@ -485,17 +473,11 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         }
 
       case u: UnresolvedTableOrView =>
-        val catalogPath = catalogPathForError
-        val searchPath = u.tableNotFoundSearchPathMode match {
-          case UnresolvedTableOrViewSearchPathMode.QueryLike =>
-            if (CatalogManager.isFullyQualifiedSystemSessionViewName(u.multipartIdentifier)) {
-              tempViewOnlySearchPathForError()
-            } else {
-              fullSearchPathForError(catalogPath)
-            }
-          case UnresolvedTableOrViewSearchPathMode.Ddl =>
-            ddlSearchPathForError(catalogPath)
-        }
+        val searchPath = NotFoundErrorSearchPath.forUnresolvedTableOrView(
+          catalogManager = catalogManager,
+          unresolvedTableOrView = u,
+          catalogPath = catalogPathForError,
+          errors = this)
         u.tableNotFound(u.multipartIdentifier, searchPath)
 
       case u: UnresolvedRelation =>
@@ -520,6 +502,25 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         throw SparkException.internalError(
           s"V2Reference should be resolved during analysis: ${r.name}")
 
+      // ResolveGapFill runs only in the Resolution batch. With the gate on, an input that
+      // resolves in a later batch leaves the node here with unresolved PARTITION BY, ORDER BY or
+      // FILL columns that the input has, and GAP FILL is not supported. Such a column that the
+      // input does not have is then reported as unresolved. Over an input that resolved in time,
+      // every clause error goes on to the checks below. Each of their two passes reports the first
+      // error it finds in the field order of UnresolvedGapFill: PARTITION BY, ORDER BY,
+      // BIN WIDTH, ALIGN TO, the range bounds, FILL, then MAX GAP, whatever order the query
+      // writes ALIGN TO, RANGE, FILL and MAX GAP in. So an error of the first pass, such as
+      // UNRESOLVED_MAP_KEY, comes before an error of the second, such as UNRESOLVED_COLUMN, even
+      // when the second is in an earlier clause.
+      case g: UnresolvedGapFill if g.childrenResolved && unresolvedClauseColumns(g).exists(
+          a => g.child.resolve(a.nameParts, g.conf.resolver).isDefined) =>
+        unresolvedClauseColumns(g).find { a =>
+          g.child.resolve(a.nameParts, g.conf.resolver).isEmpty
+        } match {
+          case Some(column) => failUnresolvedAttribute(g, column, "UNRESOLVED_COLUMN")
+          case None => throw QueryCompilationErrors.gapFillNotSupportedError()
+        }
+
       case u: UnresolvedInlineTable
           if !SQLConf.get.getConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED) &&
             unresolvedInlineTableContainsScalarSubquery(u) =>
@@ -532,6 +533,22 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         o.deleteExpr.failAnalysis (
           errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
           messageParameters = Map.empty)
+
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(_.exists(_.isInstanceOf[SubqueryExpression])) =>
+        i.replaceWhere.get.failAnalysis(
+          errorClass = "UNSUPPORTED_FEATURE.OVERWRITE_BY_SUBQUERY",
+          messageParameters = Map.empty)
+
+      case i: InsertIntoSuppliedRelation
+          if i.replaceWhere.exists(c => c.resolved && c.dataType != BooleanType) =>
+        val condition = i.replaceWhere.get
+        condition.failAnalysis(
+          errorClass = "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
+          messageParameters = Map(
+            "sqlExpr" -> toSQLExpr(condition),
+            "filter" -> toSQLExpr(condition),
+            "type" -> toSQLType(condition.dataType)))
 
       case p: PlanWithUnresolvedIdentifier if !p.identifierExpr.resolved =>
         p.identifierExpr.failAnalysis(
@@ -682,6 +699,12 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case g: GroupingID =>
             if (stagedError.isEmpty) stagedError = Some(() => g.failAnalysis(
               errorClass = "UNSUPPORTED_GROUPING_EXPRESSION", messageParameters = Map.empty))
+          // `ResolveMetricView` replaces each `measure()` that reads a measure of a metric view, so
+          // a remaining one cannot be evaluated. Like `Grouping`, it has a lower priority.
+          case m: Measure =>
+            if (stagedError.isEmpty) stagedError = Some(() => m.failAnalysis(
+              errorClass = "INVALID_MEASURE_FUNCTION_USAGE",
+              messageParameters = Map("sqlExpr" -> toSQLExpr(m))))
 
           case e: Expression if e.children.exists(_.isInstanceOf[WindowFunction]) &&
               !e.isInstanceOf[WindowExpression] && e.resolved =>
@@ -693,6 +716,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case agg @ AggregateExpression(listAgg: ListAgg, _, _, _, _)
             if agg.isDistinct && listAgg.hasDistinctOrderAmbiguity =>
               listAgg.throwDistinctOrderError()
+
+          case expr @ FileTypeDeduplicatingAggregates.RejectedDistinct(mismatch) =>
+            expr.dataTypeMismatch(expr, mismatch)
+
+          // Like GAP FILL, INTERPOLATE rejects every streaming input, also a window per
+          // micro-batch, because the rows around a value can arrive in a later batch.
+          case w @ WindowExpression(f: InterpolateFunction, _)
+              if operator.children.exists(_.isStreaming) =>
+            throw QueryCompilationErrors.interpolateStreamingNotSupportedError(
+              f.prettyName, w.origin)
 
           case w: WindowExpression =>
             WindowResolution.validateResolvedWindowExpression(w)
@@ -829,6 +862,55 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               messageParameters = Map(
                 "expression" -> toSQLExpr(rankingExpression),
                 "type" -> toSQLType(rankingExpression.dataType)))
+
+          case g @ Generate(gapFill: GapFillRows, _, _, _, _, window: Window) =>
+            val child = window.child
+            // A subquery of the input can refer to the input itself. Only a reference that leaves
+            // the input, here or from such a subquery, refers to an outer query.
+            if (child.exists(_.expressions.exists(_.exists {
+              case _: OuterReference | _: OuterScopeReference => true
+              case _ => false
+            }))) {
+              g.failAnalysis(
+                errorClass = "GAP_FILL_CORRELATED_INPUT",
+                messageParameters = Map.empty)
+            }
+            if (child.isStreaming) {
+              g.failAnalysis(
+                errorClass = "GAP_FILL_STREAMING_NOT_SUPPORTED",
+                messageParameters = Map.empty)
+            }
+            // GAP FILL reads every input column, so a metadata column that it does not read was
+            // added under the Generate after GAP FILL was resolved. Such a column also moves the
+            // columns that pass through, so this check must stay before the next one. A metadata
+            // column that the input already selects can still reach the Project above the
+            // Generate through metadata output, and the next case rejects it there.
+            val read = gapFill.references ++ AttributeSet(window.partitionSpec)
+            child.output.find(c => c.isMetadataCol && !read.contains(c)).foreach { column =>
+              g.failAnalysis(
+                errorClass = "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
+                messageParameters = Map("columnName" -> toSQLId(Seq(column.name))))
+            }
+            // An added row copies its passed columns from an input row of its partition, so only
+            // partition columns can pass through.
+            val partitionColumns = AttributeSet(window.partitionSpec)
+            g.requiredChildOutput.find(!partitionColumns.contains(_)).foreach { column =>
+              throw SparkException.internalError(
+                s"GAP FILL passes the input column $column through, but it is not a PARTITION BY " +
+                  "column.")
+            }
+
+          // When a select above GAP FILL drops the column that GAP FILL outputs for a metadata
+          // column that the input selects, a later reference resolves to the column of the input
+          // through metadata output, and AddMetadataColumns adds it to this Project. The Generate
+          // does not pass it through. The error is raised on the Generate, which keeps the origin
+          // of the GAP FILL clause.
+          case p @ Project(_, g @ Generate(_: GapFillRows, _, _, _, _, _))
+              if p.missingInput.exists(_.isMetadataCol) =>
+            val column = p.missingInput.find(_.isMetadataCol).get
+            g.failAnalysis(
+              errorClass = "GAP_FILL_METADATA_COLUMN_NOT_SUPPORTED",
+              messageParameters = Map("columnName" -> toSQLId(Seq(column.name))))
 
           case z: Zip =>
             // ResolveZip succeeded for all valid inputs, so a surviving Zip means the two
@@ -996,6 +1078,15 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
 
           case create: V2CreateTablePlan =>
             CreateTableValidation.validateV2CreateTablePlan(create, SQLConf.get)
+            val constraints = create match {
+              case CreateTable(_, _, _, s: TableSpec, _, _, _) => s.constraints
+              case ReplaceTable(_, _, _, s: TableSpec, _, _, _) => s.constraints
+              case _ => Nil
+            }
+            constraints.foreach {
+              case c: Check => failIfSessionDependent(c.predicateSql, create)
+              case _ =>
+            }
 
           // A view can hold a FILE without a qualifier, which a table cannot store. When the
           // target and source are both in the session catalog, `ResolveSessionCatalog` has
@@ -1004,17 +1095,35 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case CreateTableLike(_: ResolvedIdentifier, source, _, _, _, _, _) =>
             source match {
               case ResolvedTable(_, _, table, _) =>
-                TypeUtils.checkNoUnknownFileTypeInTableSchema(
+                TypeUtils.checkNoUnknownFileTypeWrite(
                   CatalogV2Util.v2ColumnsToStructType(table.columns))
               case view: ResolvedPersistentView =>
-                TypeUtils.checkNoUnknownFileTypeInTableSchema(view.info.schema)
+                TypeUtils.checkNoUnknownFileTypeWrite(view.info.schema)
               case ResolvedTempView(_, metadata) =>
-                TypeUtils.checkNoUnknownFileTypeInTableSchema(metadata.schema)
+                TypeUtils.checkNoUnknownFileTypeWrite(metadata.schema)
               case _ =>
             }
 
           case write: V2WriteCommand if write.resolved =>
-            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
+            write match {
+              case rowLevelWrite: RowLevelWrite => rowLevelWrite.checkProjectionOrdinals()
+              case _ =>
+            }
+            write.query.schema.foreach(f => TypeUtils.failWithIntervalType(Seq(f.name), f.dataType))
+            // A table that accepts any schema skips the check that the query matches the table,
+            // so a FILE without a qualifier in the query would reach the connector, which may
+            // evolve its schema from the data and store it.
+            if (write.table.skipSchemaResolution) {
+              TypeUtils.checkNoUnknownFileTypeWrite(write.query.schema)
+            }
+
+          // A streaming write also hands the schema of its query to the connector without
+          // matching it to the table, so the same applies to a sink that accepts any schema. A V1
+          // sink does not implement SupportsWrite and does not report capabilities.
+          case write: WriteToStream
+              if write.sink.isInstanceOf[SupportsWrite] &&
+                write.sink.capabilities.contains(TableCapability.ACCEPT_ANY_SCHEMA) =>
+            TypeUtils.checkNoUnknownFileTypeWrite(write.inputQuery.schema)
 
           case a: AddCheckConstraint if !a.checkConstraint.deterministic =>
             a.checkConstraint.child.failAnalysis(
@@ -1024,6 +1133,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
 
           case a: AddCheckConstraint =>
             a.checkConstraint.failIfCallsUserDefinedFunction()
+            failIfSessionDependent(a.checkConstraint.condition, a.checkConstraint.child)
 
           case alter: AlterTableCommand =>
             AlterTableValidation.validate(alter, this)
@@ -1039,12 +1149,51 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               varName,
               c.defaultExpr.originalSQL)
 
-          case c: Call if c.resolved && c.bound && c.checkArgTypes().isFailure =>
+          case c: Call if c.resolved =>
+            if (!c.bound) {
+              val readingChild = c.args.map {
+                case NamedArgumentExpression(_, value) => value
+                case arg => arg
+              }.filter(_.references.nonEmpty)
+              // A rule such as `TimeWindowing` put an operator under the CALL for these arguments.
+              if (readingChild.nonEmpty) {
+                val invalidExprSqls = (readingChild ++
+                  PlanHelper.specialExpressionsInUnsupportedOperator(c)).map(toSQLExpr).distinct
+                c.failAnalysis(
+                  errorClass = "UNSUPPORTED_EXPR_FOR_OPERATOR",
+                  messageParameters = Map(
+                    "operator" -> c.nodeName,
+                    "invalidExprSqls" -> invalidExprSqls.mkString(", ")))
+              }
+              throw SparkException.internalError(
+                s"CALL is resolved but not bound: ${c.procedure.nodeName}")
+            }
             c.checkArgTypes() match {
+              case TypeCheckResult.TypeCheckSuccess =>
               case mismatch: TypeCheckResult.DataTypeMismatch =>
                 c.dataTypeMismatch("CALL", mismatch)
               case _ =>
                 throw SparkException.internalError("Invalid input for procedure")
+            }
+            // Reject a subquery in an argument: pass the value directly instead. Whether such an
+            // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
+            // folding a one-row scalar subquery into a literal. `InvokeProcedures` leaves such a
+            // `Call` for this check, so it fails before the procedure runs and also when it would
+            // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
+            // The legacy config keeps accepting such an argument.
+            c.procedure match {
+              case ResolvedBoundProcedure(_, _, procedure)
+                  if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
+                c.args.iterator
+                  .filter(_.containsPattern(PLAN_EXPRESSION))
+                  .flatMap(_.collectFirst { case s: SubqueryExpression => s })
+                  .nextOption()
+                  .foreach { subquery =>
+                    throw QueryCompilationErrors.subqueryInCallError(
+                      procedure.name, subquery.origin)
+                  }
+              // The legacy config is set. An unbound procedure has failed the analysis above.
+              case _ =>
             }
 
           case _ => // Falls back to the following checks
@@ -1250,7 +1399,8 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * routine is registered. This covers routines whose signature is not checked when they are
    * created, such as UDFs that are not registered and UDAF classes registered with
    * `CREATE FUNCTION ... AS`. SQL functions are checked by `CREATE FUNCTION`. V2 catalog functions
-   * are covered only when they are bound as an [[ApplyFunctionExpression]]. A non-scalar Python
+   * are checked when they are bound, whichever way they are invoked; an
+   * [[ApplyFunctionExpression]] is checked here too. A non-scalar Python
    * UDF is skipped, as its data type is the schema of the rows it returns. As in
    * `checkAnalysis0`, sub-plans that are already analyzed are skipped, as they were checked when
    * they were analyzed.
@@ -1319,6 +1469,23 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       })
     }
     check(plan)
+  }
+
+  /**
+   * Fails a DDL with a CHECK condition that the parser reads differently under the settings a
+   * later write reads it with. This covers a condition with a predicate too, because a connector
+   * may store only the text. The comparison takes the ANSI value of the session, so a write can
+   * still analyze an accepted condition differently, such as with an implicit cast under ANSI
+   * mode, or fail to resolve it.
+   */
+  private def failIfSessionDependent(condition: String, node: TreeNode[_]): Unit = {
+    if (!conf.getConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT) &&
+        !StoredExpressionText.readsAsInSession(catalogManager.v1SessionCatalog.parser, condition,
+          StoredExpressionText.fixedConf(conf))) {
+      node.failAnalysis(
+        errorClass = "SESSION_DEPENDENT_CHECK_CONSTRAINT",
+        messageParameters = Map("checkCondition" -> condition))
+    }
   }
 
   private def unresolvedInlineTableContainsScalarSubquery(

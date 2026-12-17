@@ -85,7 +85,11 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
       singleRowDF.createOrReplaceTempView("single")
 
       Seq("true", "false").foreach { orcConversion =>
-        withSQLConf(HiveUtils.CONVERT_METASTORE_ORC.key -> orcConversion) {
+        // Single-pass does not yet apply Hive ORC metastore conversion; pin to the fixed-point
+        // analyzer.
+        withSQLConf(
+          HiveUtils.CONVERT_METASTORE_ORC.key -> orcConversion,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
           withTable("dummy_orc") {
             withTempPath { dir =>
               val path = dir.getCanonicalPath
