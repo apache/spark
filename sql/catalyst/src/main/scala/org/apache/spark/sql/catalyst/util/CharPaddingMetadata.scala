@@ -43,10 +43,7 @@ import org.apache.spark.sql.types._
  *    state, `NoCommonDeclaration` behaves like no state, so batch results are unaffected.
  */
 private[sql] object CharPaddingMetadata extends Enumeration {
-  import SparkCharVarcharUtils.{hasCharVarcharMetadata, hasRuntimeMetadata}
-
-  private val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY =
-    SparkCharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+  import CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
 
   val Raw, Padded, Mixed, NoCommonDeclaration = Value
 
@@ -105,7 +102,7 @@ private[sql] object CharPaddingMetadata extends Enumeration {
 
   // A schema describes values, not the read that produced them.
   def publicSchema(s: StructType): StructType = {
-    if (!s.hasRuntimeMetadata) s else {
+    if (!hasRuntimeMetadata(s)) s else {
       mapFields(s, s, s)((m, _, _) => unmark(m)).asInstanceOf[StructType]
     }
   }
@@ -146,6 +143,20 @@ private[sql] object CharPaddingMetadata extends Enumeration {
     }
     mapFields(result, left, right)((md, l, r) => mergePolicies(md, l, r, nested = true))
   }
+
+  // Checks declarations, not policies: two differently declared fields must be merged even
+  // when neither carries a policy yet.
+  private def hasCharVarcharMetadata(dt: DataType): Boolean =
+    existsField(dt)(_.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
+
+  private def hasRuntimeMetadata(dt: DataType): Boolean =
+    existsField(dt)(_.metadata.hasRuntimeValues)
+
+  private def existsField(dt: DataType)(p: StructField => Boolean): Boolean =
+    dt.existsRecursively {
+      case s: StructType => s.fields.exists(p)
+      case _ => false
+    }
 
   private def mapFields(out: DataType, left: DataType, right: DataType)(
       f: (Metadata, Metadata, Metadata) => Metadata): DataType = (out, left, right) match {

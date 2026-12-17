@@ -30,7 +30,7 @@ import org.apache.spark.annotation.Stable
 import org.apache.spark.sql.catalyst.analysis.SqlApiAnalysis
 import org.apache.spark.sql.catalyst.parser.{DataTypeParser, LegacyTypeStringParser}
 import org.apache.spark.sql.catalyst.trees.Origin
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, SparkCharVarcharUtils, StringConcat}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, StringConcat}
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.internal.SqlApiConf
@@ -502,19 +502,6 @@ case class StructType(fields: Array[StructField]) extends DataType with Seq[Stru
    * @since 4.0.0
    */
   def toNullable: StructType = asNullable
-
-  // Skip per-field annotation walks on ordinary schemas. Runtime companions are driver-only.
-  @transient private[sql] lazy val hasRuntimeMetadata: Boolean =
-    fields.exists { f =>
-      f.metadata.runtimeMap != null || SparkCharVarcharUtils.hasRuntimeMetadata(f.dataType)
-    }
-
-  // Checks declarations, not policies: two differently declared fields must be merged even
-  // when neither carries a runtime policy yet.
-  @transient private[sql] lazy val hasCharVarcharMetadata: Boolean = fields.exists { f =>
-    f.metadata.contains(SparkCharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) ||
-    SparkCharVarcharUtils.hasCharVarcharMetadata(f.dataType)
-  }
 
   override private[spark] def existsRecursively(f: (DataType) => Boolean): Boolean = {
     f(this) || fields.exists(field => field.dataType.existsRecursively(f))

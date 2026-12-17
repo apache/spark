@@ -150,6 +150,8 @@ sealed class Metadata private[types] (private[types] val map: Map[String, Any])
   private[sql] def getRuntimeValue[T](key: String): Option[T] =
     if (runtimeMap == null) None else runtimeMap.get(key).map(_.asInstanceOf[T])
 
+  private[sql] def hasRuntimeValues: Boolean = runtimeMap != null
+
   private[sql] def jsonValue: JValue = Metadata.toJsonValue(this)
 }
 
