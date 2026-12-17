@@ -36,7 +36,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, DataSourceV2Strategy, FileScan, V2ScanRelationPushDown}
 import org.apache.spark.sql.execution.vectorized.{ConstantColumnVector, OnHeapColumnVector}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SimpleTableProvider, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1921,11 +1921,17 @@ class CharVarcharInferredFilterTableProvider extends SimpleTableProvider {
   override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharColumnarTable {
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
       new ScanBuilder with SupportsPushDownCatalystFilters {
-        override def pushFilters(filters: Seq[Expression]): Seq[Expression] = filters
+        private var originalFilters = Seq.empty[Expression]
 
-        override def inferredFilters: Seq[Expression] = Seq(
+        override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+          originalFilters = filters
+          filters
+        }
+
+        override def inferredFilters: Seq[InferredFilter] = Seq(
           IsNotNull(AttributeReference("id", IntegerType)()),
           IsNotNull(AttributeReference("c", StringType)()))
+          .map(InferredFilter(_, originalFilters))
 
         override def pushedFilters: Array[Predicate] = Array.empty
 
