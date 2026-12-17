@@ -3082,6 +3082,42 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62946: legacy resolution of outer references of a subquery in ORDER BY and " +
+      "HAVING over an aggregate") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES.key -> "true") {
+      withTempView("orders", "fx") {
+        sql("CREATE TEMPORARY VIEW orders(store, region, qty) AS VALUES " +
+          "(1, 'eu', 2), (1, 'us', 3), (2, 'eu', 5), (2, NULL, 1)")
+        sql("CREATE TEMPORARY VIEW fx(region, w) AS VALUES ('eu', 2), ('us', 3)")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("SELECT store FROM orders o GROUP BY store " +
+              "ORDER BY sum(qty * (SELECT max(w) FROM fx WHERE fx.region = o.region))").collect()
+          },
+          condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+          parameters = Map("objectName" -> "`o`.`region`", "proposal" -> "`fx`.`region`, `fx`.`w`"),
+          context = ExpectedContext(fragment = "o.region", start = 102, stop = 109))
+        try {
+          sql("DECLARE VARIABLE qty INT DEFAULT 2")
+          checkAnswer(
+            sql("SELECT store FROM orders o GROUP BY store " +
+              "ORDER BY (SELECT max(w) FROM fx WHERE fx.w > qty), store"),
+            Row(1) :: Row(2) :: Nil)
+          sql("DECLARE OR REPLACE VARIABLE qty INT DEFAULT 100")
+          checkAnswer(
+            sql("SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p " +
+              "GROUP BY o.store, o.qty HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0"),
+            Nil)
+        } finally {
+          sql("DROP TEMPORARY VARIABLE IF EXISTS qty")
+        }
+      }
+    }
+  }
+
   // The SPARK-58481 SQL cases below must reach the physical InSubqueryExec, whose nullability and
   // multi-column evaluation are under test. A deterministic IN referencing only one join input
   // of an inner join is pushed into that input by PushPredicateThroughJoin and then rewritten

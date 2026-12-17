@@ -123,5 +123,30 @@ GROUP BY o.store, o.qty
 ORDER BY sum((SELECT max(w) FROM fx WHERE w > qty));
 
 -- A correlated subquery outside an aggregate function is not allowed in ORDER BY.
-SELECT store FROM orders o
+SELECT store, region FROM orders o
 ORDER BY (SELECT max(rate) FROM fx WHERE fx.region = o.region);
+
+-- An input column of the aggregation takes precedence over a session variable of the same name.
+DECLARE VARIABLE id INT DEFAULT 2;
+
+SELECT store FROM orders o
+GROUP BY store
+ORDER BY sum(amount * (SELECT max(rate) FROM fx WHERE fx.w > id)) NULLS FIRST, store;
+
+SELECT store FROM orders o
+GROUP BY store
+ORDER BY (SELECT max(rate) FROM fx WHERE fx.w > id);
+
+SELECT store FROM orders o
+GROUP BY store
+ORDER BY (SELECT max(rate) FROM fx WHERE fx.w > session.id), store;
+
+DROP TEMPORARY VARIABLE id;
+
+DECLARE VARIABLE qty INT DEFAULT 100;
+
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0;
+
+DROP TEMPORARY VARIABLE qty;

@@ -330,24 +330,112 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT store FROM orders o
+SELECT store, region FROM orders o
 ORDER BY (SELECT max(rate) FROM fx WHERE fx.region = o.region)
 -- !query schema
 struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "objectName" : "`o`.`region`",
-    "proposal" : "`fx`.`region`, `fx`.`w`, `fx`.`rate`"
+    "treeNode" : "Sort [scalar-subquery#x [region#x] ASC NULLS FIRST], true\n:  +- Aggregate [max(rate#x) AS max(rate)#x]\n:     +- Filter (region#x = outer(region#x))\n:        +- SubqueryAlias fx\n:           +- View (`fx`, [region#x, w#x, rate#x])\n:              +- Project [cast(col1#x as string) AS region#x, cast(col2#x as int) AS w#x, cast(col3#x as decimal(6,2)) AS rate#x]\n:                 +- LocalRelation [col1#x, col2#x, col3#x]\n+- Project [store#x, region#x]\n   +- SubqueryAlias o\n      +- SubqueryAlias orders\n         +- View (`orders`, [id#x, store#x, region#x, qty#x, amount#x])\n            +- Project [cast(col1#x as int) AS id#x, cast(col2#x as int) AS store#x, cast(col3#x as string) AS region#x, cast(col4#x as int) AS qty#x, cast(col5#x as decimal(10,2)) AS amount#x]\n               +- LocalRelation [col1#x, col2#x, col3#x, col4#x, col5#x]\n"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 81,
-    "stopIndex" : 88,
-    "fragment" : "o.region"
+    "startIndex" : 36,
+    "stopIndex" : 97,
+    "fragment" : "ORDER BY (SELECT max(rate) FROM fx WHERE fx.region = o.region)"
   } ]
 }
+
+
+-- !query
+DECLARE VARIABLE id INT DEFAULT 2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT store FROM orders o
+GROUP BY store
+ORDER BY sum(amount * (SELECT max(rate) FROM fx WHERE fx.w > id)) NULLS FIRST, store
+-- !query schema
+struct<store:int>
+-- !query output
+2
+1
+
+
+-- !query
+SELECT store FROM orders o
+GROUP BY store
+ORDER BY (SELECT max(rate) FROM fx WHERE fx.w > id)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.UNSUPPORTED_CORRELATED_SCALAR_SUBQUERY",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "treeNode" : "!Sort [scalar-subquery#x [id#x] ASC NULLS FIRST], true\n:  +- Aggregate [max(rate#x) AS max(rate)#x]\n:     +- Filter (w#x > outer(id#x))\n:        +- SubqueryAlias fx\n:           +- View (`fx`, [region#x, w#x, rate#x])\n:              +- Project [cast(col1#x as string) AS region#x, cast(col2#x as int) AS w#x, cast(col3#x as decimal(6,2)) AS rate#x]\n:                 +- LocalRelation [col1#x, col2#x, col3#x]\n+- Aggregate [store#x], [store#x]\n   +- SubqueryAlias o\n      +- SubqueryAlias orders\n         +- View (`orders`, [id#x, store#x, region#x, qty#x, amount#x])\n            +- Project [cast(col1#x as int) AS id#x, cast(col2#x as int) AS store#x, cast(col3#x as string) AS region#x, cast(col4#x as int) AS qty#x, cast(col5#x as decimal(10,2)) AS amount#x]\n               +- LocalRelation [col1#x, col2#x, col3#x, col4#x, col5#x]\n"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 43,
+    "stopIndex" : 93,
+    "fragment" : "ORDER BY (SELECT max(rate) FROM fx WHERE fx.w > id)"
+  } ]
+}
+
+
+-- !query
+SELECT store FROM orders o
+GROUP BY store
+ORDER BY (SELECT max(rate) FROM fx WHERE fx.w > session.id), store
+-- !query schema
+struct<store:int>
+-- !query output
+1
+2
+
+
+-- !query
+DROP TEMPORARY VARIABLE id
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE VARIABLE qty INT DEFAULT 100
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY o.store, o.qty
+HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0
+-- !query schema
+struct<store:int,qty:int>
+-- !query output
+1	2
+2	1
+
+
+-- !query
+DROP TEMPORARY VARIABLE qty
+-- !query schema
+struct<>
+-- !query output
+
