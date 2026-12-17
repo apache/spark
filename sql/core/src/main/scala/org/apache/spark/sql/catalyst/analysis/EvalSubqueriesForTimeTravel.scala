@@ -43,8 +43,9 @@ import org.apache.spark.sql.execution.QueryExecution
  *
  * A subquery is evaluated once for the plan, not for each row of an outer query, and apart from
  * the rest of the query. A CTE that is added to it and that it reads, directly or through
- * another CTE that it reads, therefore cannot reference a column of an outer query. And a
- * subquery that a CTE is added to cannot evaluate a MATERIALIZED CTE, wherever it is defined:
+ * another CTE that it reads, therefore cannot reference a column of an outer query. And if a
+ * CTE is added to a subquery of a timestamp, no subquery of that timestamp can evaluate a
+ * MATERIALIZED CTE, wherever it is defined:
  * - One of a query around the subquery would be evaluated once for the subquery and once more
  *   for the other reads of it, also when it is defined inside a CTE that the subquery reads,
  *   e.g. in a subquery expression of it. It fails whether or not the query has such a read, as
@@ -52,17 +53,19 @@ import org.apache.spark.sql.execution.QueryExecution
  *   lookup of a relation named by an IDENTIFIER clause with a non-literal name, and a subquery
  *   expression of an operator above the time travel, e.g. in its SELECT list, is resolved only
  *   after the time travel, which is resolved after its timestamp is evaluated.
- * - One that the plan of the subquery defines can be a CTE of the subquery's own WITH clause,
+ * - One that the plan of a subquery defines can be a CTE of the subquery's own WITH clause,
  *   which nothing outside the subquery can read, or a copy of a definition that the rest of the
  *   query has too, see the TODO below. This rule cannot tell them apart, so it fails too.
  * A CTE that is added only because an unread CTE references it, such as an unread CTE of the
- * subquery's own WITH clause, is not evaluated, so neither restriction applies to it. The
- * subqueries of a timestamp are all analyzed and checked before one of them is executed, so a
- * timestamp that fails a check executes none of them.
+ * subquery's own WITH clause, is not evaluated, so it can reference a column of an outer query
+ * and can be MATERIALIZED. The subqueries of a timestamp are all analyzed and checked before
+ * one of them is executed, so a timestamp that fails a check executes none of them. A time
+ * travel in the plan of one of them is evaluated before, when that plan is analyzed.
  *
- * A subquery that no CTE is added to, as it references no CTE of a query around it, is
- * evaluated as it is, and can evaluate a MATERIALIZED CTE that its plan defines. A CTE of its
- * own WITH clause is then evaluated once for each evaluation of the subquery.
+ * The subqueries of a timestamp that no CTE is added to, as they reference no CTE of a query
+ * around them, are evaluated as they are, and can evaluate a MATERIALIZED CTE that their plan
+ * defines. A CTE of the own WITH clause of such a subquery is then evaluated once for each
+ * evaluation of the subquery.
  *
  * TODO: The plan of such a subquery can also define a copy of a MATERIALIZED CTE of a query
  * around it. CTE substitution inlines the CTEs of some statements into their references, e.g.
@@ -73,7 +76,9 @@ import org.apache.spark.sql.execution.QueryExecution
  * once more for the other copies, which share one evaluation without the time travel. This rule
  * cannot search for the other copies: one can be in the query around the plan of a subquery
  * expression that holds the time travel, which is analyzed on its own, or be added later, for
- * an IDENTIFIER clause with a non-literal name.
+ * an IDENTIFIER clause with a non-literal name. This is also the case in a statement with
+ * another time travel whose timestamp references a CTE of a query around it, which fails
+ * without the definitions that this rule adds to that timestamp.
  */
 class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -97,12 +102,15 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
           // query, or fails as before if no plan defines the CTE.
           r
         } else {
+          // If a definition is added to one subquery of the timestamp, every subquery of it is
+          // checked, see the class doc.
+          val checked = readCTEDefs.values.exists { case (defs, _) => defs.nonEmpty }
           // Analyze and check every subquery before one of them is executed, so that a timestamp
           // that fails a check executes none of them.
           val executions = ts.collect {
             case s: ScalarSubquery =>
               val (defs, _) = readCTEDefs(s.exprId)
-              s.exprId -> analyzeScalarSubquery(s, defs, ts)
+              s.exprId -> analyzeScalarSubquery(s, defs, ts, checked)
           }.toMap
           val subqueryEvaluated = ts.transform {
             case s: ScalarSubquery =>
@@ -117,13 +125,14 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   /**
    * Returns the execution of the scalar subquery `s` of the timestamp `ts` as a query of its
    * own, with the definitions `defs` of the CTEs that it references. Its plan is analyzed, and
-   * then the CTE definitions that it evaluates are checked, so the errors of the analysis come
-   * before those of the check. Nothing is executed.
+   * then, if `checked`, the CTE definitions that it evaluates are checked, so the errors of the
+   * analysis come before those of the check. Nothing is executed.
    */
   private def analyzeScalarSubquery(
       s: ScalarSubquery,
       defs: Seq[CTERelationDef],
-      ts: Expression): QueryExecution = {
+      ts: Expression,
+      checked: Boolean): QueryExecution = {
     // `RelationTimeTravel` is a leaf node, so a subquery in it cannot be correlated with the plan
     // around it. The definitions of the CTEs that it reads can be, and are checked by
     // `checkEvaluatedCTEDefs` below.
@@ -147,8 +156,9 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
       // The errors of the analysis of the evaluated plan come first, e.g. the one for a
       // MATERIALIZED definition that references a column of an outer query.
       val analyzed = qe.analyzed
-      // A subquery that no definition is added to is evaluated as it is, see the class doc.
-      if (defs.nonEmpty) checkEvaluatedCTEDefs(analyzed, ts)
+      // The subqueries of a timestamp that no definition is added to are evaluated as they are,
+      // see the class doc.
+      if (checked) checkEvaluatedCTEDefs(analyzed, ts)
       qe
     }
   }

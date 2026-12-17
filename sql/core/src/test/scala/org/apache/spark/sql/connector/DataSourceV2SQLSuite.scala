@@ -5148,7 +5148,7 @@ class DataSourceV2SQLSuiteV1Filter
         // The second one fails its check before the first one is executed and fails for more
         // than one row.
         checkRejected(
-          s"WITH two AS (SELECT $ts2Literal AS ts UNION ALL SELECT $ts2Literal), $materialized " +
+          s"WITH two AS (SELECT ts FROM $counted UNION ALL SELECT $ts2Literal), $materialized " +
             "SELECT * FROM t TIMESTAMP AS OF greatest((SELECT ts FROM two), (SELECT ts FROM m))",
           materialized,
           "`m`")
@@ -5184,13 +5184,17 @@ class DataSourceV2SQLSuiteV1Filter
         ).foreach(checkRejected(_, own, "`cutoff`"))
         // It also holds for one that does not read the CTE of the enclosing query, when the
         // subquery reads that CTE next to it, or references it only in a CTE that it does not
-        // read.
+        // read, and when another subquery of the timestamp reads that CTE.
         val base = s"base AS (SELECT $ts2Literal AS ts)"
         Seq(
           s"WITH $base SELECT * FROM t TIMESTAMP AS OF " +
             s"(WITH $cutoff SELECT greatest(cutoff.ts, base.ts) FROM cutoff, base)",
           s"WITH $base SELECT * FROM t TIMESTAMP AS OF " +
-            s"(WITH unread AS (SELECT ts FROM base), $cutoff SELECT ts FROM cutoff)"
+            s"(WITH unread AS (SELECT ts FROM base), $cutoff SELECT ts FROM cutoff)",
+          s"WITH $base SELECT * FROM t TIMESTAMP AS OF " +
+            s"greatest((SELECT ts FROM base), (WITH $cutoff SELECT ts FROM cutoff))",
+          s"WITH $base SELECT * FROM t TIMESTAMP AS OF " +
+            s"greatest((WITH $cutoff SELECT ts FROM cutoff), (SELECT ts FROM base))"
         ).foreach(checkRejected(_, cutoff, "`cutoff`"))
 
         // A subquery that references no CTE of the enclosing query evaluates a MATERIALIZED CTE
@@ -5309,12 +5313,16 @@ class DataSourceV2SQLSuiteV1Filter
             assert(evaluations(
               s"WITH $nestedCutoff ${statement(s"SELECT id FROM t $asOfCutoff")}") == 1)
           }
-          // A CTE of the WITH clause of a subquery expression is not inlined. A timestamp
+          // A CTE of the WITH clause of a subquery expression is not inlined. A timestamp with a
           // subquery that reads one, here `c`, cannot evaluate a MATERIALIZED CTE: here the copy
           // of the one that is defined inside the inlined CTE, of which the rest of the statement
-          // has another copy. The statement fails before anything is evaluated or deleted.
+          // has another copy. This holds when one subquery of the timestamp reads both CTEs, and
+          // when one subquery reads `c` and another one the inlined CTE. The statement fails
+          // before anything is evaluated or deleted.
           val inSubquery = "(WITH c AS (SELECT 1 AS x) SELECT tt.id FROM t " +
             "TIMESTAMP AS OF (SELECT ts FROM cutoff, c) AS tt"
+          val twoSubqueries = s"(WITH c AS (SELECT $ts2Literal AS ts) SELECT tt.id FROM t " +
+            "TIMESTAMP AS OF greatest((SELECT ts FROM cutoff), (SELECT ts FROM c)) AS tt"
           Seq(
             s"WITH $nestedCutoff DELETE FROM $target WHERE id IN $inSubquery, cutoff " +
               "WHERE cutoff.ts IS NOT NULL)",
@@ -5322,7 +5330,9 @@ class DataSourceV2SQLSuiteV1Filter
               "AND EXISTS (SELECT 1 FROM cutoff WHERE ts IS NOT NULL)",
             s"WITH $nestedCutoff MERGE INTO $target AS t USING (SELECT v.id FROM VALUES (7), (8) " +
               s"AS v(id), cutoff WHERE cutoff.ts IS NOT NULL AND v.id IN $inSubquery)) AS s " +
-              "ON t.id = s.id WHEN MATCHED THEN DELETE"
+              "ON t.id = s.id WHEN MATCHED THEN DELETE",
+            s"WITH $nestedCutoff DELETE FROM $target WHERE id IN $twoSubqueries, cutoff " +
+              "WHERE cutoff.ts IS NOT NULL)"
           ).foreach { statement =>
             resetTarget()
             checkError(
