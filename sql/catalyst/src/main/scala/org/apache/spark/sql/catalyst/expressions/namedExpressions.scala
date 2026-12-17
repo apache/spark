@@ -267,9 +267,11 @@ case class Alias(child: Expression, name: String)(
 // Singleton tree pattern BitSet for all AttributeReference instances.
 object AttributeReferenceTreeBits {
   val bits: BitSet = new ImmutableBitSet(TreePattern.maxId, ATTRIBUTE_REFERENCE.id)
-  private[sql] val capturedChar = TreeNodeTag[Unit]("capturedCharAttribute")
-  private[expressions] val capturedCharBits: BitSet =
-    new ImmutableBitSet(TreePattern.maxId, ATTRIBUTE_REFERENCE.id, CAPTURED_CHAR_ATTRIBUTE.id)
+  // Marks a reference built from a Dataset Column, which is resolved before the analyzer sees it
+  // and which the analyzer must rebind to the input attribute with the same ExprId.
+  private[sql] val datasetColumn = TreeNodeTag[Unit]("datasetColumnReference")
+  private[expressions] val datasetColumnBits: BitSet =
+    new ImmutableBitSet(TreePattern.maxId, ATTRIBUTE_REFERENCE.id, DATASET_COLUMN_REFERENCE.id)
 }
 
 /**
@@ -295,8 +297,8 @@ case class AttributeReference(
   extends Attribute with Unevaluable {
 
   override lazy val treePatternBits: BitSet =
-    if (containsTag(AttributeReferenceTreeBits.capturedChar)) {
-      AttributeReferenceTreeBits.capturedCharBits
+    if (containsTag(AttributeReferenceTreeBits.datasetColumn)) {
+      AttributeReferenceTreeBits.datasetColumnBits
     } else {
       AttributeReferenceTreeBits.bits
     }

@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{ATTRIBUTE_REFERENCE, CAPTURED_CHAR_ATTRIBUTE}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{ATTRIBUTE_REFERENCE, DATASET_COLUMN_REFERENCE}
 import org.apache.spark.sql.catalyst.util.CharPaddingMetadata
 
 /**
@@ -31,14 +31,14 @@ import org.apache.spark.sql.catalyst.util.CharPaddingMetadata
  */
 object BindCapturedCharReferences extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = {
-    if (plan.analyzed || !plan.containsPattern(CAPTURED_CHAR_ATTRIBUTE)) return plan
+    if (plan.analyzed || !plan.containsPattern(DATASET_COLUMN_REFERENCE)) return plan
     val p = plan.mapChildrenWithReferenceEquality(apply)
     if (p.children.isEmpty || !p.childrenResolved || hasConflictingInputs(p)) return p
     // A reference resolved by name copies the child's output attribute, including its policy,
     // so while the children are unchanged only captured columns can be stale. Rebinding a
     // child changes the policy of its output, which makes every reference to it stale,
     // including those resolved by name in a previous iteration.
-    val pattern = if (p eq plan) CAPTURED_CHAR_ATTRIBUTE else ATTRIBUTE_REFERENCE
+    val pattern = if (p eq plan) DATASET_COLUMN_REFERENCE else ATTRIBUTE_REFERENCE
     lazy val inputs = AttributeMap(p.children.flatMap(_.output).map(a => a -> a))
     def bind(e: Expression): Expression = e match {
       case a: AttributeReference if a.containsPattern(pattern) =>
