@@ -4862,9 +4862,10 @@ object ResolveExpressionsWithNamePlaceholders extends Rule[LogicalPlan] {
  *
  * [[ResolveLateralColumnAliasReference]] and `ResolveSQLFunctions` can rewrite the Aggregate under
  * a HAVING Filter into a chain of Projects over the Aggregate, and a DataFrame can filter a select
- * of an aggregation. For such a chain, this rule updates the outer references that the Projects
+ * of an aggregation, which `ExtractGenerator` turns into a Project over a Generate when the select
+ * holds a generator. For such a chain, this rule updates the outer references that the chain
  * cannot evaluate, such as aggregates of the outer query and renamed grouping columns, to point to
- * the outputs of the Projects that carry the outputs of the Aggregate.
+ * the outputs of the chain that carry the outputs of the Aggregate.
  *
  * An updated subquery expression gets the outer references of its updated plan as its outer
  * attributes. An aggregate without outer references, such as count(1) in `count(1) + outer(k)`,
@@ -4910,8 +4911,9 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
    * which `legacy` holds is updated in the legacy way, which keeps its outer attributes and
    * compares every expression of its plan with `refExprs`. For another one, an expression that
    * holds an aggregate without outer references is not compared, though its children are, and if
-   * its plan changes, it gets the outer references of its new plan as outer attributes, so that
-   * the operators above it keep the attributes it references.
+   * its plan changes, its outer attributes become the outer references of the new plan plus its
+   * references to outer scopes, so that `filter` references the attributes that the new plan reads
+   * and the operators under `filter` keep them.
    */
   private def updateOuterReferences(
       filter: Filter,
@@ -4939,18 +4941,22 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
     }
   }
 
-  /** Whether `plan` is an Aggregate or a chain of Projects ending at an Aggregate. */
+  /**
+   * Whether `plan` is an Aggregate or a chain of Projects and Generates ending at an Aggregate.
+   */
   private def endsAtAggregate(plan: LogicalPlan): Boolean = plan match {
     case _: Aggregate => true
     case p: Project => endsAtAggregate(p.child)
+    case g: Generate => endsAtAggregate(g.child)
     case _ => false
   }
 
   /**
-   * If `plan` is an Aggregate or a chain of Projects ending at an Aggregate, returns each output
-   * of `plan` that carries an output of the Aggregate, paired with the expression that the
-   * Aggregate computes for it. A Project carries the attributes of its child that it passes
-   * through or renames. Returns no pairs for any other plan.
+   * If `plan` is an Aggregate or a chain of Projects and Generates ending at an Aggregate, returns
+   * each output of `plan` that carries an output of the Aggregate, paired with the expression that
+   * the Aggregate computes for it. A Project carries the attributes of its child that it passes
+   * through or renames, and a Generate the attributes of its child that it outputs. Returns no
+   * pairs for any other plan.
    */
   private def aggregateOutputs(plan: LogicalPlan): Seq[(Expression, Attribute)] = {
     plan match {
@@ -4966,19 +4972,22 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
           case alias @ Alias(attr: Attribute, _) if carried.contains(attr) =>
             (carried(attr), alias.toAttribute)
         }
+      case g: Generate =>
+        val output = g.outputSet
+        aggregateOutputs(g.child).filter { case (_, attr) => output.contains(attr) }
       case _ => Nil
     }
   }
 
   /**
    * Returns the pairs of `aggregateOutputs(chain)` that can update an outer reference that the
-   * chain of Projects `chain` cannot evaluate as written: a pair whose expression contains an
-   * aggregate; a column pair, whose expression is a column, when `chain` does not output that
-   * column, such as a renamed grouping column; and any other pair when its expression reads a
-   * column that no column pair carries, such as a grouping expression over a column that `chain`
-   * does not pass up under any name. So an outer reference to an expression over carried columns
-   * is updated through the pairs of those columns, and every pair contains an aggregate or reads a
-   * column outside the output of `chain`.
+   * chain of Projects and Generates `chain` cannot evaluate as written: a pair whose expression
+   * contains an aggregate; a column pair, whose expression is a column, when `chain` does not
+   * output that column, such as a renamed grouping column; and any other pair when its expression
+   * reads a column that no column pair carries, such as a grouping expression over a column that
+   * `chain` does not pass up under any name. So an outer reference to an expression over carried
+   * columns is updated through the pairs of those columns, and every pair contains an aggregate or
+   * reads a column outside the output of `chain`.
    */
   private def chainPairs(chain: Project): Seq[(Expression, Attribute)] = {
     val pairs = aggregateOutputs(chain)

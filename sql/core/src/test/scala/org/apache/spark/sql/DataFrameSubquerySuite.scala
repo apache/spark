@@ -260,6 +260,47 @@ class DataFrameSubquerySuite extends SharedSparkSession {
     }
   }
 
+  test("EXISTS predicate subquery over a select of an aggregation with a generator") {
+    // A select that holds a generator is a Project over a Generate, which passes through md, so
+    // `max(dept.outer())` is still pointed at md, and the filter returns the rows of filtering
+    // before the select.
+    val data = Seq((1, 10), (1, 20), (2, 30), (3, 40)).toDF("dept", "v")
+    val s = Seq(2, 3).toDF("x")
+    val agg = data.groupBy($"dept").agg(max($"dept").as("md"))
+    def exists: Column = s.where($"x" > max($"dept".outer())).exists()
+    def generator: Column = explode(array(lit(1), lit(2))).as("e")
+    val expected = Row(1, 1, 1) :: Row(1, 1, 2) :: Row(2, 2, 1) :: Row(2, 2, 2) :: Nil
+    def outerAttrNames(df: DataFrame): Seq[String] = {
+      val subquery = df.queryExecution.analyzed.collectFirst { case Filter(e: Exists, _) => e }.get
+      assert(subquery.outerAttrs === SubExprUtils.getOuterReferences(subquery.plan))
+      subquery.outerAttrs.map(_.asInstanceOf[Attribute].name)
+    }
+    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "true") {
+      val filteredFirst =
+        agg.select($"dept", $"md").where(exists).select($"dept", $"md", generator)
+      Seq(
+        agg.select($"dept", $"md", generator).where(exists),
+        agg.withColumn("e", explode(array(lit(1), lit(2)))).where(exists)
+      ).foreach { df =>
+        checkAnswer(df, filteredFirst)
+        checkAnswer(df, expected)
+        assert(outerAttrNames(df) === Seq("md"))
+      }
+      // A subquery that references only a column that the select outputs is left as written.
+      val overDept = agg.select($"dept", $"md", generator)
+        .where(s.where($"x" === $"dept".outer() + 1).exists())
+      checkAnswer(overDept, expected)
+      assert(outerAttrNames(overDept) === Seq("dept"))
+    }
+    withSQLConf(SQLConf.UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED.key -> "false") {
+      val e = intercept[AnalysisException] {
+        agg.select($"dept", $"md", generator).where(exists)
+      }
+      assert(e.getCondition === "INVALID_WHERE_CONDITION")
+      assert(e.getMessageParameters.get("expressionList") === "max(outer(dept))")
+    }
+  }
+
   test("EXISTS predicate subquery over a select of an aggregation that carries an outer " +
     "aggregate") {
     // count(*) without outer columns is an aggregate of the subquery, which its condition cannot
