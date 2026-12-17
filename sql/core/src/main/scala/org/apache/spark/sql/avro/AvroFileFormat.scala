@@ -70,8 +70,8 @@ private[sql] class AvroFileFormat extends FileFormat
       sparkSession: SparkSession,
       options: Map[String, String],
       path: Path): Boolean = {
-    // Runs for every file on the driver, so it avoids AvroOptions, which copies the Hadoop conf
-    // and loads the schema.
+    // Runs for every file on the driver, so it skips AvroOptions: building them here would copy
+    // the session's Hadoop conf, and they parse any `avroSchema` or read any `avroSchemaUrl` file.
     if (SupportsArchiveFormat.isArchivePath(path) &&
         new FileSourceOptions(options).archiveFormatEnabled) {
       // An archive is read whole by one reader, entry by entry, so it is never split.

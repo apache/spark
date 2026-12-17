@@ -4180,6 +4180,9 @@ class AvroV1Suite extends AvroSuite {
       // if it builds them.
       val options = Map("avroSchemaUrl" -> missing.toURI.toString)
       assert(format.isSplitable(spark, options, new Path("a.avro")))
+      withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "false") {
+        assert(format.isSplitable(spark, options, new Path("a.tar")))
+      }
       withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "true") {
         assert(!format.isSplitable(spark, options, new Path("a.tar")))
         assert(format.isSplitable(spark, options, new Path("a.avro")))
