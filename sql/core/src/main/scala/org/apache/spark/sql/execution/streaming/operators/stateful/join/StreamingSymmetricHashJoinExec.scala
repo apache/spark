@@ -368,10 +368,9 @@ case class StreamingSymmetricHashJoinExec(
    *    condition bounds that input only through a column or expression that eviction does not
    *    accept, or only through conjuncts whose bound does not rise with the other input's
    *    watermark, which earlier versions took;
-   *  - it warns when such an input's unmatched rows are not emitted and the condition bounds it
-   *    only through a column or expression that eviction does not accept, as its state then grows
-   *    without limit; an input bounded only by conjuncts whose bound does not rise keeps its
-   *    state without a warning, as in earlier versions;
+   *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
+   *    without limit: the condition bounds it only through a column or expression that eviction
+   *    does not accept, or only through conjuncts whose bound does not rise;
    *  - an input that the condition does not bound at all, which the analysis accepts for one
    *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
