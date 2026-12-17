@@ -134,8 +134,7 @@ case class ClusteredDistribution(
    * rather than branching on the flag. It is not the whole of what the flag governs:
    * `KeyedPartitioning` reads it in `keysSatisfy` and again in `subsetProjectablePositions`,
    * where the other branch is about projecting keys down to the cluster keys rather than about
-   * naming them.
-   * Do not fold those into this.
+   * naming them. Do not fold those into this.
    */
   def matchesClusterKeys(expressions: Seq[Expression]): Boolean =
     if (requireAllClusterKeys) areAllClusterKeysMatched(expressions)
@@ -674,8 +673,8 @@ case class KeyLayout(
  *   (`keysSortedFor()`), and the two pairing roles are refused, built as they are for a
  *   clustering.
  * - `keysCanSatisfy()`: `keysSatisfy()`, or the keys co-locate them after a node has projected
- *   away the expressions that carry none. Only
- *   `spark.sql.sources.v2.bucketing.allowJoinKeysSubsetOfPartitionKeys` admits the second half.
+ *   onto `projectablePositions`. Only the subset permission admits the second half:
+ *   `spark.sql.sources.v2.bucketing.allowJoinKeysSubsetOfPartitionKeys`.
  * - `mayGroupToSatisfy()`: may `EnsureRequirements` insert a `GroupPartitionsExec` to meet the
  *   distribution? It is asked of non-grouped partitionings only, where such a node coalesces the
  *   duplicate keys. So the answer is `keysCanSatisfy()`, plus whether that coalescing is allowed.
@@ -1050,8 +1049,9 @@ case class KeyedPartitioning(
       keysSatisfy(required)
 
   /**
-   * The positions of the partition expressions that cover a cluster key of `required`, and so
-   * have to survive a projection. An expression covers one in three ways:
+   * The positions of the partition expressions that cover a cluster key of `required`. A
+   * projection keeps only those that are also functions of the cluster keys, see
+   * `projectablePositions`. An expression covers one in three ways:
    *
    *  - one of its *references* is a cluster key, as a `bucket(4, a)` covers `a`;
    *  - the expression *itself* is a cluster key, as a `years(ts)` under a clustering that names
@@ -1794,10 +1794,10 @@ object PartitioningCollection {
   /**
    * The specs `p` offers for `distribution`, one per member that may serve it, each of them the
    * layout that member reports (`reportedSpecOf`): the partitions it has, in the order it reports
-   * them, with the partition expressions that carry no cluster key left out. Leaving those out is
-   * what lets two members pair when the operation clusters on part of what they are partitioned
-   * on, and it invents nothing: a kept key is that partition's own, the count is the member's own,
-   * and the order is the member's own.
+   * them, with the partition expressions outside `projectablePositions` left out. Leaving those
+   * out is what lets two members pair when the operation clusters on part of what they are
+   * partitioned on, and it invents nothing: a kept key is that partition's own, the count is the
+   * member's own, and the order is the member's own.
    *
    * A keyed member is admitted as it stands: on `satisfies`, the strict question, or, since a
    * clustering is what a pair owes together, on the alignment stamp that vouches for exactly
@@ -1823,19 +1823,17 @@ object PartitioningCollection {
 
   /**
    * The spec for a member a finished plan reports: its own layout with the partition expressions
-   * that carry no cluster key left out. No key is deduped and no key is re-sorted, so a side offers
-   * a view of the partitions the plan has rather than the layout
+   * outside `projectablePositions` left out. No key is deduped and no key is re-sorted, so a side
+   * offers a view of the partitions the plan has rather than the layout
    * `KeyedPartitioning.createShuffleSpec` builds for a node a planner would insert: that one dedups
    * and sorts, and its count is the grouped one, which the plan does not hold.
    *
    * A projection here is a relabelling of the member's partitions, and this leans on the caller for
    * that: only `keysSatisfy`'s projecting half admits such a member, and it holds the projection to
-   * one that merges no partition. A position whose expression is not a function of the cluster
-   * keys is left out (`projectablePositions`). The projecting half excludes a marked member, so a
-   * marked one is admitted only with its keys covering the clustering structurally, and the
-   * position count below comes out full for it: it leaves here unprojected, which its claim needs,
-   * since it routes the rows of an undeclared key by a hash over these keys in this order and
-   * dropping one breaks it.
+   * one that merges no partition. The projecting half excludes a marked member, so a marked one
+   * is admitted only with its keys covering the clustering structurally, and the position count
+   * below comes out full for it: it leaves unprojected, which its claim needs, since it routes the
+   * rows of an undeclared key by a hash over these keys in this order and dropping one breaks it.
    */
   private def reportedSpecOf(
       k: KeyedPartitioning,

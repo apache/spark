@@ -1161,11 +1161,11 @@ case class EnsureRequirements(
         // expressions, so they are composed rather than replaced. The two index spaces differ
         // whenever `g` already projects, which happens on two paths. `resolveChild` projects a
         // co-partitioned child onto its cluster keys before the pairing declines, and the two
-        // derivations disagree about which positions those are. `positionsCoveringClusterKeys`
-        // keeps more than `KeyedShuffleSpec.keyPositions` reads: an expression that *is* a cluster
-        // key, or a transform whose argument is one, where `keyPositions` reads the expression's
-        // references. And a re-run reads the positions off a report an earlier pass already
-        // projected.
+        // derivations disagree about which positions those are. `projectablePositions` keeps only
+        // the covering positions that are functions of the cluster keys: an expression whose
+        // reference is a cluster key, the expression itself, or a transform argument, where
+        // `KeyedShuffleSpec.keyPositions` reads only references. And a re-run reads the positions
+        // off a report an earlier pass already projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
         val newGroupPartitions = GroupPartitionsExec(
           g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)
@@ -1347,8 +1347,8 @@ case class EnsureRequirements(
    * A [[KeyedPartitioning]] that can satisfy the distribution, and how it gets there.
    *
    * @param satisfiesAsIs whether it satisfies with no [[GroupPartitionsExec]] at all
-   * @param positions the partition expression positions covering a cluster key, which is what a
-   *                  node would project it to
+   * @param positions the partition expression positions `projectablePositions` keeps; a node
+   *                  projects the member onto them
    */
   private case class AdmittedMember(
       partitioning: KeyedPartitioning,
@@ -1363,7 +1363,7 @@ case class EnsureRequirements(
       keyedPartitionings: Seq[KeyedPartitioning],
       distribution: Distribution): Option[KeyedResolution] = {
     // Which members can satisfy the distribution at all, and which of their partition expression
-    // positions cover a cluster key. Nothing here touches a partition key.
+    // positions `projectablePositions` keeps. Nothing here touches a partition key.
     //
     // Both questions are asked, because neither implies the other. `satisfies` is the strict one,
     // and it also enforces `requiredNumPartitions`. `keysMaySatisfy` ignores the count and allows a

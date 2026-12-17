@@ -3611,11 +3611,11 @@ class KeyGroupedPartitioningSuite
     createPlain2Table()
     val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
 
-    // A one-side shuffle builds its partition expression over the other side's join key. That is
-    // `b + c` here, or `bucket(4, b + c)` over a bucketed side; either pairs at the key it takes
-    // as its argument. The second join of the second query clusters on `b` and `c` separately,
-    // so `bucket(4, b + c)` takes no cluster key as its argument and is no layout to shuffle
-    // onto. The second join asks what to shuffle onto.
+    // `b + c` here, or `bucket(4, b + c)` over a bucketed side. The identity form (`b + c`) pairs
+    // as it stands, and the transform form at the key it takes as its argument. The second join
+    // of the second query clusters on `b` and `c` separately, so `bucket(4, b + c)` takes no
+    // cluster key as its argument and is no layout to shuffle onto. The second join asks what to
+    // shuffle onto.
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
@@ -4638,8 +4638,7 @@ class KeyGroupedPartitioningSuite
         withSQLConf(
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
-            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString,
-            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString) {
           val df = sql(
             """SELECT p.x, p.y, row_number() OVER (PARTITION BY p.x, p.y ORDER BY k.id2)
               |FROM testcat.ns.identPair2 k
