@@ -157,6 +157,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       case _ => None
     }
 
+  // The FILE grouping key of a Python stateful processor (transformWithState,
+  // transformWithStateInPandas and applyInPandasWithState), if any.
+  protected def fileTransformWithStateKey(plan: LogicalPlan): Option[Attribute] = plan match {
+    case t: TransformWithStateInPySpark =>
+      t.child.output.take(t.groupingAttributesLen).find(a => hasFileType(a.dataType))
+    case f: FlatMapGroupsInPandasWithState =>
+      f.groupingAttributes.find(a => hasFileType(a.dataType))
+    case _ => None
+  }
+
   // Covers both REPARTITION / DISTRIBUTE BY and the REBALANCE hint.
   protected def fileExprInPartitionExpression(plan: LogicalPlan): Option[Expression] =
     plan match {
@@ -1307,6 +1317,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               messageParameters = Map(
                 "expr" -> toSQLExpr(variantExpr),
                 "dataType" -> toSQLType(variantExpr.dataType)))
+
+          // FILE has no defined equality, so, as in GROUP BY, it cannot be the grouping key of
+          // a Python stateful processor.
+          case t if fileTransformWithStateKey(t).isDefined =>
+            val key = fileTransformWithStateKey(t).get
+            t.failAnalysis(
+              errorClass = "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+              messageParameters = Map(
+                "sqlExpr" -> toSQLExpr(key),
+                "dataType" -> toSQLType(key.dataType)))
 
           // FILE is not comparable, so it cannot be a partitioning/DISTRIBUTE BY key.
           case o if fileExprInPartitionExpression(o).isDefined =>

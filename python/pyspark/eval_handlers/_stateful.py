@@ -43,6 +43,7 @@ from pyspark.sql.conversion import (
     ArrowBatchTransformer,
     ArrowToPandasConversion,
     PandasToArrowConversion,
+    RowFileRefConversion,
 )
 from pyspark.sql.pandas.types import to_arrow_type
 from pyspark.sql.pandas.utils import (
@@ -827,12 +828,16 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             """
             for batch in data:
                 DataRow = Row(*batch.schema.names)
+                file_converters = RowFileRefConversion.input_converters(batch.schema.types)
 
                 # Iterate row by row without converting the whole batch.
                 num_cols = batch.num_columns
                 for row_idx in range(batch.num_rows):
                     row_key = tuple(batch[o][row_idx].as_py() for o in self._key_offsets)
-                    row = DataRow(*(batch.column(i)[row_idx].as_py() for i in range(num_cols)))
+                    values = [batch.column(i)[row_idx].as_py() for i in range(num_cols)]
+                    if file_converters is not None:
+                        values = RowFileRefConversion.convert_row(file_converters, values)
+                    row = DataRow(*values)
                     yield row_key, row
 
         def convert_results(result_rows: Iterable[Any]) -> Iterator[pa.RecordBatch]:
@@ -848,6 +853,9 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             )
 
             rows_as_dict = [row.asDict(True) for row in result_rows]
+            output_converter = RowFileRefConversion.output_converter(self._udf_desc.return_type)
+            if output_converter is not None:
+                rows_as_dict = [output_converter(row) for row in rows_as_dict]
 
             pdf_schema = pa.schema(list(arrow_type))
             record_batch = pa.RecordBatch.from_pylist(rows_as_dict, schema=pdf_schema)
@@ -954,12 +962,15 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
             if table.num_rows == 0:
                 return None
 
+            file_converters = RowFileRefConversion.input_converters(table.schema.types)
+
             def row_iterator() -> Iterator[tuple[Any, Any]]:
                 for row_idx in range(table.num_rows):
                     key = tuple(table.column(o)[row_idx].as_py() for o in offsets)
-                    row = DataRow(
-                        *(table.column(i)[row_idx].as_py() for i in range(table.num_columns))
-                    )
+                    values = [table.column(i)[row_idx].as_py() for i in range(table.num_columns)]
+                    if file_converters is not None:
+                        values = RowFileRefConversion.convert_row(file_converters, values)
+                    row = DataRow(*values)
                     yield (key, row)
 
             return row_iterator()
@@ -1026,6 +1037,9 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
             )
 
             rows_as_dict = [row.asDict(True) for row in result_rows]
+            output_converter = RowFileRefConversion.output_converter(self._udf_desc.return_type)
+            if output_converter is not None:
+                rows_as_dict = [output_converter(row) for row in rows_as_dict]
 
             pdf_schema = pa.schema(list(arrow_type))
             record_batch = pa.RecordBatch.from_pylist(rows_as_dict, schema=pdf_schema)

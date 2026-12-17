@@ -594,6 +594,10 @@ object SchemaConverters extends Logging {
         // Make map types nullable
         Schema.createUnion(nullSchema, mapSchema)
 
+      // A FILE is stored as the struct of its fields, so its state schema is that struct's.
+      case _: FileType =>
+        toAvroTypeWithDefaults(FileType.asStruct, recordName, namespace, nestingLevel)
+
       case other => throw new IncompatibleSchemaException(s"Unexpected type $other.")
     }
 

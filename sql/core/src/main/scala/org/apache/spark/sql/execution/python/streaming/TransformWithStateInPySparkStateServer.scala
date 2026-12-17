@@ -36,17 +36,18 @@ import org.apache.spark.SparkEnv
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.Python.PYTHON_UNIX_DOMAIN_SOCKET_ENABLED
 import org.apache.spark.security.SocketAuthHelper
-import org.apache.spark.sql.{Encoders, Row}
+import org.apache.spark.sql.{AnalysisException, Encoders, Row}
 import org.apache.spark.sql.api.python.PythonSQLUtils
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.StateVariableType
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor.{ImplicitGroupingKeyTracker, StatefulProcessorHandleImpl, StatefulProcessorHandleImplBase, StatefulProcessorHandleState}
 import org.apache.spark.sql.execution.streaming.state.StateMessage.{HandleState, ImplicitGroupingKeyRequest, ListStateCall, MapStateCall, StatefulProcessorCall, StateRequest, StateResponse, StateResponseWithLongTypeVal, StateResponseWithMapIterator, StateResponseWithMapKeysOrValues, StateResponseWithStringTypeVal, StateResponseWithTimer, StateVariableRequest, TimerInfo, TimerRequest, TimerStateCallCommand, TimerValueRequest, UtilsRequest, ValueStateCall}
 import org.apache.spark.sql.execution.streaming.state.StateMessage.KeyAndValuePair
 import org.apache.spark.sql.execution.streaming.state.StateMessage.StateResponseWithListGet
 import org.apache.spark.sql.streaming.{ListState, MapState, TTLConfig, ValueState}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{FileType, StructType}
 import org.apache.spark.util.Utils
 
 /**
@@ -735,6 +736,7 @@ class TransformWithStateInPySparkStateServer(
       }
 
       case StateVariableType.MapState => if (!mapStates.contains(stateName)) {
+        rejectFileMapStateKey(schema)
         val valueSchema = StructType.fromString(mapStateValueSchemaString)
         val valueExpressionEncoder = ExpressionEncoder(valueSchema).resolveAndBind()
         val state = if (ttlDurationMs.isEmpty) {
@@ -752,6 +754,19 @@ class TransformWithStateInPySparkStateServer(
       } else {
         sendResponse(1, s"Map state $stateName already exists")
       }
+    }
+  }
+
+  // FILE has no defined equality, so, as in GROUP BY and transformWithState grouping keys, it
+  // cannot be in a map state key.
+  private def rejectFileMapStateKey(keySchema: StructType): Unit = {
+    keySchema.fields.find(_.dataType.existsRecursively(_.isInstanceOf[FileType])).foreach {
+      field =>
+        throw new AnalysisException(
+          errorClass = "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+          messageParameters = Map(
+            "sqlExpr" -> DataTypeErrors.toSQLId(field.name),
+            "dataType" -> DataTypeErrors.toSQLType(field.dataType)))
     }
   }
 
