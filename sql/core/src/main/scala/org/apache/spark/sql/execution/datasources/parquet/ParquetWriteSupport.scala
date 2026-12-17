@@ -35,6 +35,7 @@ import org.apache.spark.sql.{SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_IN
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{SpecializedGetters, UnsafeArrayData, UnsafeRow}
 import org.apache.spark.sql.catalyst.util.{DateTimeUtils, STUtils}
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
@@ -68,6 +69,9 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
 
   // `ValueWriter`s for all fields of the schema
   private var rootFieldWriters: Array[ValueWriter] = _
+
+  // The path of the top level for the NULL check, or null if all fields of the schema are nullable
+  private var rootPath: Seq[String] = _
 
   // The Parquet `RecordConsumer` to which all `InternalRow`s are written
   private var recordConsumer: RecordConsumer = _
@@ -122,8 +126,9 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
       SQLConf.ParquetOutputTimestampType.withName(configuration.get(key))
     }
 
-    this.rootFieldWriters =
-      shreddedSchema.map(_.dataType).map(makeWriter(_, inShredded = false)).toArray[ValueWriter]
+    this.rootFieldWriters = shreddedSchema
+      .map(f => makeWriter(f.dataType, inShredded = false, Seq(f.name))).toArray[ValueWriter]
+    this.rootPath = if (shreddedSchema.forall(_.nullable)) null else Nil
 
     val messageType = new SparkToParquetSchemaConverter(configuration).convert(shreddedSchema)
     val metadata = Map(
@@ -173,18 +178,23 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
 
   override def write(row: InternalRow): Unit = {
     consumeMessage {
-      writeFields(row, shreddedSchema, rootFieldWriters)
+      writeFields(row, shreddedSchema, rootFieldWriters, rootPath)
     }
   }
 
   private def writeFields(
-      row: InternalRow, schema: StructType, fieldWriters: Array[ValueWriter]): Unit = {
+      row: InternalRow,
+      schema: StructType,
+      fieldWriters: Array[ValueWriter],
+      path: Seq[String]): Unit = {
     var i = 0
     while (i < row.numFields) {
       if (!row.isNullAt(i)) {
         consumeField(schema(i).name, i) {
           fieldWriters(i).apply(row, i)
         }
+      } else if ((path ne null) && !schema(i).nullable) {
+        throw notNullAssertViolation(path :+ schema(i).name)
       }
       i += 1
     }
@@ -192,7 +202,8 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
 
   // `inShredded` indicates whether the current traversal is nested within a shredded Variant
   // schema. This affects how timestamp values are written.
-  private def makeWriter(dataType: DataType, inShredded: Boolean): ValueWriter = {
+  private def makeWriter(
+      dataType: DataType, inShredded: Boolean, path: Seq[String]): ValueWriter = {
     // Types Framework: framework FIRST, original match as fallback.
     // The recursive callback passes makeWriter (framework-first) so that sub-fields of
     // struct-backed types also go through the framework, consistent with schema conversion.
@@ -201,11 +212,12 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
     // over `this.recordConsumer` (a var field) capture the var reference, not its value.
     // We wrap in a lambda to achieve the same lazy evaluation for the ops method.
     ParquetTypeOps(dataType)
-      .map(_.makeWriter(() => recordConsumer, makeWriter(_, inShredded)))
-      .getOrElse(makeWriterDefault(dataType, inShredded))
+      .map(_.makeWriter(() => recordConsumer, makeWriter(_, inShredded, path)))
+      .getOrElse(makeWriterDefault(dataType, inShredded, path))
   }
 
-  private def makeWriterDefault(dataType: DataType, inShredded: Boolean): ValueWriter =
+  private def makeWriterDefault(
+      dataType: DataType, inShredded: Boolean, path: Seq[String]): ValueWriter =
     dataType match {
       case NullType => // No values of NullType should ever be written, as all values are null.
         (_: SpecializedGetters, _: Int) => throw SparkUnsupportedOperationException()
@@ -340,30 +352,31 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
           }
 
       case s: StructType if SparkShreddingUtils.isVariantShreddingStruct(s) =>
-        val fieldWriters =
-          s.map(_.dataType).map(makeWriter(_, inShredded = true)).toArray[ValueWriter]
+        val fieldWriters = s
+          .map(f => makeWriter(f.dataType, inShredded = true, path :+ f.name)).toArray[ValueWriter]
         val variantShreddingSchema = SparkShreddingUtils.buildVariantSchema(s)
         (row: SpecializedGetters, ordinal: Int) =>
           val v = row.getVariant(ordinal)
           val variant = new Variant(v.getValue, v.getMetadata)
           val shreddedValues = SparkShreddingUtils.castShredded(variant, variantShreddingSchema)
           consumeGroup {
-            writeFields(shreddedValues, s, fieldWriters)
+            writeFields(shreddedValues, s, fieldWriters, null)
           }
 
       case t: StructType =>
         val fieldWriters =
-          t.map(_.dataType).map(makeWriter(_, inShredded)).toArray[ValueWriter]
+          t.map(f => makeWriter(f.dataType, inShredded, path :+ f.name)).toArray[ValueWriter]
+        val structPath = if (inShredded || t.forall(_.nullable)) null else path
         (row: SpecializedGetters, ordinal: Int) =>
           consumeGroup {
-            writeFields(row.getStruct(ordinal, t.length), t, fieldWriters)
+            writeFields(row.getStruct(ordinal, t.length), t, fieldWriters, structPath)
           }
 
-      case t: ArrayType => makeArrayWriter(t, inShredded)
+      case t: ArrayType => makeArrayWriter(t, inShredded, path)
 
-      case t: MapType => makeMapWriter(t, inShredded)
+      case t: MapType => makeMapWriter(t, inShredded, path)
 
-      case t: UserDefinedType[_] => makeWriter(t.sqlType, inShredded)
+      case t: UserDefinedType[_] => makeWriter(t.sqlType, inShredded, path)
 
       case _ => throw SparkException.internalError(s"Unsupported data type $dataType.")
     }
@@ -441,9 +454,11 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
     }
   }
 
-  def makeArrayWriter(arrayType: ArrayType, inShredded: Boolean): ValueWriter = {
+  def makeArrayWriter(
+      arrayType: ArrayType, inShredded: Boolean, path: Seq[String]): ValueWriter = {
     // The shredded schema should not have an array inside
-    val elementWriter = makeWriter(arrayType.elementType, inShredded)
+    val elementPath = path :+ "element"
+    val elementWriter = makeWriter(arrayType.elementType, inShredded, elementPath)
 
     def threeLevelArrayWriter(repeatedGroupName: String, elementFieldName: String): ValueWriter =
       (row: SpecializedGetters, ordinal: Int) => {
@@ -460,6 +475,32 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
                     consumeField(elementFieldName, 0) {
                       elementWriter.apply(array, i)
                     }
+                  }
+                }
+                i += 1
+              }
+            }
+          }
+        }
+      }
+
+    // Same as `threeLevelArrayWriter`, but fails on a NULL element.
+    def threeLevelArrayWriterWithNullCheck(
+        repeatedGroupName: String, elementFieldName: String): ValueWriter =
+      (row: SpecializedGetters, ordinal: Int) => {
+        val array = row.getArray(ordinal)
+        consumeGroup {
+          // Only creates the repeated field if the array is non-empty.
+          if (array.numElements() > 0) {
+            consumeField(repeatedGroupName, 0) {
+              var i = 0
+              while (i < array.numElements()) {
+                if (array.isNullAt(i)) {
+                  throw notNullAssertViolation(elementPath)
+                }
+                consumeGroup {
+                  consumeField(elementFieldName, 0) {
+                    elementWriter.apply(array, i)
                   }
                 }
                 i += 1
@@ -486,7 +527,32 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
         }
       }
 
+    // Same as `twoLevelArrayWriter`, but fails on a NULL element.
+    def twoLevelArrayWriterWithNullCheck(repeatedFieldName: String): ValueWriter =
+      (row: SpecializedGetters, ordinal: Int) => {
+        val array = row.getArray(ordinal)
+        consumeGroup {
+          // Only creates the repeated field if the array is non-empty.
+          if (array.numElements() > 0) {
+            consumeField(repeatedFieldName, 0) {
+              var i = 0
+              while (i < array.numElements()) {
+                if (array.isNullAt(i)) {
+                  throw notNullAssertViolation(elementPath)
+                }
+                elementWriter.apply(array, i)
+                i += 1
+              }
+            }
+          }
+        }
+      }
+
     (writeLegacyParquetFormat, arrayType.containsNull) match {
+      case (legacyMode @ false, nullableElements @ false) if !inShredded =>
+        // Standard mode, with non-nullable elements, in the same layout as below
+        threeLevelArrayWriterWithNullCheck(repeatedGroupName = "list", elementFieldName = "element")
+
       case (legacyMode @ false, _) =>
         // Standard mode:
         //
@@ -511,6 +577,10 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
         //   }
         threeLevelArrayWriter(repeatedGroupName = "bag", elementFieldName = "array")
 
+      case (legacyMode @ true, nullableElements @ false) if !inShredded =>
+        // Legacy mode, with non-nullable elements, in the same layout as below
+        twoLevelArrayWriterWithNullCheck(repeatedFieldName = "array")
+
       case (legacyMode @ true, nullableElements @ false) =>
         // Legacy mode, with non-nullable elements:
         //
@@ -522,12 +592,14 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
     }
   }
 
-  private def makeMapWriter(mapType: MapType, inShredded: Boolean): ValueWriter = {
+  private def makeMapWriter(
+      mapType: MapType, inShredded: Boolean, path: Seq[String]): ValueWriter = {
     // TODO: If maps are ever supported in the shredded schema, we should add a test in
     //  `ParquetVariantShreddingSuite` to make sure that timestamps within maps are shredded
     //  correctly as INT64.
-    val keyWriter = makeWriter(mapType.keyType, inShredded)
-    val valueWriter = makeWriter(mapType.valueType, inShredded)
+    val keyWriter = makeWriter(mapType.keyType, inShredded, path :+ "key")
+    val valuePath = path :+ "value"
+    val valueWriter = makeWriter(mapType.valueType, inShredded, valuePath)
     val repeatedGroupName = if (writeLegacyParquetFormat) {
       // Legacy mode:
       //
@@ -552,30 +624,61 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
       "key_value"
     }
 
-    (row: SpecializedGetters, ordinal: Int) => {
-      val map = row.getMap(ordinal)
-      val keyArray = map.keyArray()
-      val valueArray = map.valueArray()
+    if (mapType.valueContainsNull) {
+      (row: SpecializedGetters, ordinal: Int) => {
+        val map = row.getMap(ordinal)
+        val keyArray = map.keyArray()
+        val valueArray = map.valueArray()
 
-      consumeGroup {
-        // Only creates the repeated field if the map is non-empty.
-        if (map.numElements() > 0) {
-          consumeField(repeatedGroupName, 0) {
-            var i = 0
-            while (i < map.numElements()) {
-              consumeGroup {
-                consumeField("key", 0) {
-                  keyWriter.apply(keyArray, i)
+        consumeGroup {
+          // Only creates the repeated field if the map is non-empty.
+          if (map.numElements() > 0) {
+            consumeField(repeatedGroupName, 0) {
+              var i = 0
+              while (i < map.numElements()) {
+                consumeGroup {
+                  consumeField("key", 0) {
+                    keyWriter.apply(keyArray, i)
+                  }
+
+                  // Only creates the "value" field if the value if non-empty
+                  if (!map.valueArray().isNullAt(i)) {
+                    consumeField("value", 1) {
+                      valueWriter.apply(valueArray, i)
+                    }
+                  }
                 }
+                i += 1
+              }
+            }
+          }
+        }
+      }
+    } else {
+      (row: SpecializedGetters, ordinal: Int) => {
+        val map = row.getMap(ordinal)
+        val keyArray = map.keyArray()
+        val valueArray = map.valueArray()
 
-                // Only creates the "value" field if the value if non-empty
-                if (!map.valueArray().isNullAt(i)) {
+        consumeGroup {
+          // Only creates the repeated field if the map is non-empty.
+          if (map.numElements() > 0) {
+            consumeField(repeatedGroupName, 0) {
+              var i = 0
+              while (i < map.numElements()) {
+                if (valueArray.isNullAt(i)) {
+                  throw notNullAssertViolation(valuePath)
+                }
+                consumeGroup {
+                  consumeField("key", 0) {
+                    keyWriter.apply(keyArray, i)
+                  }
                   consumeField("value", 1) {
                     valueWriter.apply(valueArray, i)
                   }
                 }
+                i += 1
               }
-              i += 1
             }
           }
         }
@@ -600,6 +703,9 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
     f
     recordConsumer.endField(field, index)
   }
+
+  private def notNullAssertViolation(path: Seq[String]): Throwable =
+    QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
 }
 
 object ParquetWriteSupport {

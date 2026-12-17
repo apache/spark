@@ -54,7 +54,7 @@ import org.mockito.Mockito.{mock, times, verify}
 import org.scalatest.concurrent.{Signaler, ThreadSignaler}
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, TestUtils}
+import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkRuntimeException, TestUtils}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
@@ -2047,6 +2047,31 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
       spark.range(1).select(from_json(lit(jsonData), jsonSchema) as "input")
         .write.parquet(file.getAbsolutePath)
       checkAnswer(spark.read.parquet(file.getAbsolutePath), Seq(Row(Row(1, null, "foo"))))
+    }
+  }
+
+  test("SPARK-62912: Fail to write a NULL value to a non-nullable field") {
+    Seq(false, true).foreach { legacyFormat =>
+      Seq(
+        (StructField("v", IntegerType, nullable = false), null, "\nv\n"),
+        (StructField("v", new StructType().add("x", IntegerType, nullable = false)),
+          InternalRow(null), "\nv\nx\n"),
+        (StructField("v", ArrayType(IntegerType, containsNull = false)),
+          new GenericArrayData(Array[Any](null)), "\nv\nelement\n"),
+        (StructField("v", MapType(IntegerType, IntegerType, valueContainsNull = false)),
+          ArrayBasedMapData(Array[Any](1), Array[Any](null)), "\nv\nvalue\n")
+      ).foreach { case (field, value, walkedTypePath) =>
+        val conf = parquetWriterConf(new StructType(Array(field)))
+        conf.set(SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key, legacyFormat.toString)
+        val support = new ParquetWriteSupport
+        support.init(conf)
+        // The write fails within the record, so it needs no real Parquet output.
+        support.prepareForWrite(mock(classOf[RecordConsumer]))
+        checkError(
+          exception = intercept[SparkRuntimeException](support.write(InternalRow(value))),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> walkedTypePath))
+      }
     }
   }
 

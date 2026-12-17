@@ -25,9 +25,10 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchViewException, ViewAlreadyExistsException}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog, Relation, RelationCatalog, TableCatalog, TableDependency, TableSummary, View}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, Constants, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.Metadata
+import org.apache.spark.sql.types.{Metadata, StringType}
 import org.apache.spark.tags.DataSourceV2Test
 
 /**
@@ -751,6 +752,36 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
           "GROUP BY region ORDER BY region"),
         sql(s"SELECT region, sum(count) FROM $fullSourceTableName " +
           "GROUP BY region ORDER BY region"))
+    }
+  }
+
+  test("SPARK-62436: v2 metric view over a CHAR column reads with and without the legacy config") {
+    val src = "spark_catalog.default.mv_char_src"
+    withTestCatalogTables {
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_AS_VARCHAR.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "false",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        withTable(src) {
+          sql(s"CREATE TABLE $src (region CHAR(10), count INT) USING parquet")
+          sql(s"INSERT INTO $src VALUES ('region_1', 1), ('region_2', 2)")
+          createMetricView(fullMetricViewName,
+            MetricView("0.1", AssetSource(src), where = None, select = metricViewColumns))
+          // The output of a metric view comes from its rewritten body, not from the stored
+          // schema that the View case re-types, so it is the same either way.
+          Seq("false", "true").foreach { legacy =>
+            withSQLConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> legacy) {
+              val df = sql(s"SELECT region, measure(count_sum) FROM $fullMetricViewName " +
+                "GROUP BY region ORDER BY region")
+              assert(df.schema(0).dataType === StringType, legacy)
+              checkAnswer(df, Seq(Row("region_1  ", 1L), Row("region_2  ", 2L)))
+            }
+          }
+        }
+      }
     }
   }
 
