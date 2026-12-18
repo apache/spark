@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.QueryPlanningTracker
+import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction.SQL_CONFIG_PREFIX
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Measure}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -214,30 +214,84 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
           // add an alias to the source column so they are stable with DeduplicateRelation
           Alias(attr, attr.name)()
         }
+        val analyzer = RunningAnalyzerRegistry.get().getOrElse(session.sessionState.analyzer)
+        val metadata = metricView.metadata
+        def resolveDefinitions(definition: LogicalPlan): LogicalPlan = {
+          SQLConf.withExistingConf(View.effectiveSQLConf(
+            metadata.viewSQLConfigs,
+            isTempView = false,
+            createSparkVersion = metadata.createVersion)) {
+            AnalysisContext.withMetricViewDefinition {
+              // Resolve SQL function calls here; expand their bodies in the reading query.
+              SQLFunctionContext.withSQLFunction {
+                val analyzed = analyzer.executeSameContext(definition)
+                analyzer.checkAnalysis(analyzed)
+                analyzed.transformAllExpressions {
+                  case f: SQLFunctionExpression =>
+                    val functionConf = Analyzer.buildSQLFunctionConf(
+                      f.function, applySessionOverrides = true, alwaysSetAnsiValue = false)
+                    // Keep calls with different effective settings distinct during rewriting.
+                    val properties = f.function.properties ++ functionConf.getAllConfs.map {
+                      case (key, value) => (SQL_CONFIG_PREFIX + key) -> value
+                    }
+                    f.setTagValue(
+                      SQLFunctionExpression.METRIC_VIEW_DEFINITION_CONF, SQLConf.get)
+                    val resolved = f.copy(
+                      function = f.function.copy(properties = properties))
+                    resolved.copyTagsFrom(f)
+                    resolved
+                }
+              }
+            }
+          }
+        }
+        // Bind definitions without revisiting the reading query under stored settings.
+        val dimensionInput = LocalRelation(sourceOutput)
+        val resolvedDimensions = resolveDefinitions(
+          Project(sourceProjList ++ dimensionExprs, dimensionInput))
         val withDimensions = node.transformDownWithPruning(
           _.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
           case mv: MetricViewPlaceholder
             if mv.metadata.identifier == metricView.metadata.identifier =>
             ResolvedMetricView(
               mv.metadata.fullIdent,
-              Project(sourceProjList ++ dimensionExprs, mv.child)
+              resolvedDimensions.transformDown {
+                case input if input eq dimensionInput => mv.child
+              }
             )
         }
 
         // step 3: resolve the measure references in Aggregate node
         withDimensions match {
           case aggregate: Aggregate =>
-            val expanded = transformAggregateWithMeasures(aggregate, measures)
-            val metadata = metricView.metadata
-            SQLConf.withExistingConf(View.effectiveSQLConf(
-              metadata.viewSQLConfigs,
-              isTempView = false,
-              createSparkVersion = metadata.createVersion)) {
-              // Each reference needs this extra pass: definitions use the aliased source and
-              // measures bind in the reading aggregate, after source resolution has finished.
-              // Keep the running analyzer's catalog manager for transactional reads.
-              val analyzer = RunningAnalyzerRegistry.get().getOrElse(session.sessionState.analyzer)
-              analyzer.executeAndCheck(expanded, new QueryPlanningTracker)
+            val referencedIds = aggregate.aggregateExpressions.flatMap(_.collect {
+              case AggregateExpression(Measure(a: AttributeReference), _, _, _, _) => a.exprId
+            }).toSet
+            val referencedMeasures = measures.filter(m => referencedIds.contains(m.exprId))
+            if (referencedMeasures.isEmpty) {
+              aggregate
+            } else {
+              val measureInput = LocalRelation(aggregate.child.output)
+              val definition = Aggregate(
+                aggregate.groupingExpressions,
+                referencedMeasures.map(_.namedExpr),
+                measureInput)
+              resolveDefinitions(definition) match {
+                case a: Aggregate =>
+                  val resolvedMeasures = referencedMeasures.zip(a.aggregateExpressions).map {
+                    case (measure, alias: Alias) => measure.copy(expr = alias.child)
+                    case (_, other) => throw SparkException.internalError(
+                      "Unexpected metric measure expression: " + other)
+                  }
+                  val child = a.child.transformDown {
+                    case input if input eq measureInput => aggregate.child
+                  }
+                  transformAggregateWithMeasures(
+                    aggregate.copy(groupingExpressions = a.groupingExpressions, child = child),
+                    resolvedMeasures)
+                case other => throw SparkException.internalError(
+                  "Unexpected metric measure plan: " + other)
+              }
             }
           case other =>
             throw SparkException.internalError("ran into unexpected node: " + other)
@@ -294,7 +348,7 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
         // `CheckAnalysis` reports it with INVALID_MEASURE_FUNCTION_USAGE.
         case AggregateExpression(Measure(a: AttributeReference), _, _, _, _)
           if measuresMap.contains(a.exprId) =>
-          UpCast(measuresMap(a.exprId).expr, a.dataType)
+          measuresMap(a.exprId).expr
       }.asInstanceOf[NamedExpression]
     }
     aggregate.copy(aggregateExpressions = newAggExprs)

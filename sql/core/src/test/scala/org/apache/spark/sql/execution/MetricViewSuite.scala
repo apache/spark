@@ -546,6 +546,243 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  gridTest("SPARK-63014: definition and reader arithmetic keep separate ANSI modes")(
+    Seq(false, true)) { storedAnsi =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> storedAnsi.toString) {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1, 9223372036854775807L), (2, 1L) AS t(k, v)")
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression("k"), 0),
+              Column("total", MeasureExpression("sum(v)"), 1))))
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> (!storedAnsi).toString) {
+            Seq(
+              "SELECT MEASURE(total) FROM mv_scope_metrics" -> storedAnsi,
+              "SELECT MEASURE(total) + 1L FROM mv_scope_metrics WHERE key = 1" ->
+                !storedAnsi).foreach { case (query, shouldOverflow) =>
+              if (shouldOverflow) {
+                val e = intercept[SparkArithmeticException](sql(query).collect())
+                assert(e.getCondition == "ARITHMETIC_OVERFLOW")
+              } else {
+                checkAnswer(sql(query), Row(Long.MinValue))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: missing definitions cannot capture reader variables")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+      SQLConf.CASE_SENSITIVE.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1L, 10L), (2L, 20L) AS t(k, mv_scope_missing)")
+          val dimension = if (scenario == "dimension") "mv_scope_missing" else "k"
+          val measure = if (scenario == "measure") "sum(mv_scope_missing)" else "sum(k)"
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression(dimension), 0),
+              Column("total", MeasureExpression(measure), 1))))
+          sql("DROP TABLE mv_scope_source")
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1L, 10L), (2L, 20L) AS t(k, other_v)")
+          sql("DECLARE VARIABLE mv_scope_missing BIGINT DEFAULT 7")
+          try {
+            Seq(
+              "SELECT MEASURE(total) FROM mv_scope_metrics",
+              "SELECT o.mv_scope_missing, (SELECT MEASURE(total) FROM mv_scope_metrics) " +
+                "FROM VALUES (1L), (2L) AS o(mv_scope_missing)").foreach { query =>
+              val e = intercept[AnalysisException](sql(query).collect())
+              assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+              assert(e.getMessageParameters.get("objectName") == "`mv_scope_missing`")
+            }
+          } finally {
+            sql("DROP TEMPORARY VARIABLE mv_scope_missing")
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: wrapper views retain temporary dependency and variable rules")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics", "mv_scope_wrapper") {
+          withUserDefinedFunction("mv_scope_identity" -> true) {
+            spark.udf.register("mv_scope_identity", (x: Long) => x)
+            sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+              "(1L, 10L), (2L, 20L) AS t(k, v)")
+            val dimension = if (scenario == "dimension") "mv_scope_identity(k)" else "k"
+            val measure = if (scenario == "measure") "sum(mv_scope_identity(v))" else "sum(v)"
+            createMetricView("mv_scope_metrics", MetricView(
+              "0.1", AssetSource("mv_scope_source"), None, Seq(
+                Column("key", DimensionExpression(dimension), 0),
+                Column("total", MeasureExpression(measure), 1))))
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql("CREATE VIEW mv_scope_wrapper AS " +
+                  "SELECT key, MEASURE(total) FROM mv_scope_metrics GROUP BY key")
+              },
+              condition = "INVALID_TEMP_OBJ_REFERENCE",
+              parameters = Map(
+                "obj" -> "VIEW",
+                "objName" -> s"`$SESSION_CATALOG_NAME`.`default`.`mv_scope_wrapper`",
+                "tempObj" -> "FUNCTION",
+                "tempObjName" -> "`mv_scope_identity`"))
+            sql("DECLARE VARIABLE mv_scope_increment BIGINT DEFAULT 7")
+            try {
+              withTempView("mv_scope_temp_wrapper") {
+                sql("CREATE TEMPORARY VIEW mv_scope_temp_wrapper AS " +
+                  "SELECT key, MEASURE(total) + mv_scope_increment AS total " +
+                  "FROM mv_scope_metrics WHERE key = 2 GROUP BY key")
+                checkAnswer(sql("SELECT * FROM mv_scope_temp_wrapper"), Row(2L, 27L))
+              }
+            } finally {
+              sql("DROP TEMPORARY VARIABLE mv_scope_increment")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: SQL functions retain definition scope across aggregate expansion")(
+    Seq("mv_scope_step(sum(v))", "sum(mv_scope_step(v))")) { measure =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key -> "true",
+      SQLConf.ANSI_ENABLED.key -> "false") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          withUserDefinedFunction("mv_scope_step" -> true) {
+            sql("CREATE TEMPORARY FUNCTION mv_scope_step(x BIGINT) " +
+              "RETURNS BIGINT RETURN x + 1L")
+            sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+              "(1L, 9223372036854775807L), (2L, 1L) AS t(k, v)")
+            createMetricView("mv_scope_metrics", MetricView(
+              "0.1", AssetSource("mv_scope_source"), None, Seq(
+                Column("key", DimensionExpression("mv_scope_step(k)"), 0),
+                Column("total", MeasureExpression(measure), 1))))
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+              val expected = if (measure.startsWith("mv_scope_step")) {
+                Long.MinValue + 1
+              } else {
+                Long.MinValue + 2
+              }
+              checkAnswer(sql("SELECT MEASURE(total) FROM mv_scope_metrics"), Row(expected))
+              checkAnswer(
+                sql("SELECT key, MEASURE(total) FROM mv_scope_metrics GROUP BY key"),
+                Seq(Row(2L, Long.MinValue), Row(3L, 2L)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: deferred SQL functions retain definition configuration overrides")(
+    Seq(false, true)) { applyOverrides =>
+    val shadow = SQLConf.LEGACY_ALLOW_UDF_PARAMETER_TO_SHADOW_PARAMETERLESS_FUNCTION.key
+    val overrides = SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      shadow -> "false",
+      overrides -> "true") {
+      withView("mv_scope_metrics") {
+        withUserDefinedFunction("mv_scope_date" -> true) {
+          sql("CREATE TEMPORARY FUNCTION mv_scope_date(`current_date` DATE) " +
+            "RETURNS DATE RETURN `current_date`")
+          withSQLConf(shadow -> "true", overrides -> applyOverrides.toString) {
+            createMetricView("mv_scope_metrics", MetricView(
+              "0.1", AssetSource(testTableName), None, Seq(
+                Column("key", DimensionExpression("region"), 0),
+                Column("total", MeasureExpression(
+                  "max(mv_scope_date(DATE '2000-01-01'))"), 1))))
+            spark.conf.unset(shadow)
+            spark.conf.unset(overrides)
+            val expected = if (applyOverrides) "DATE '2000-01-01'" else "current_date()"
+            checkAnswer(
+              sql("SELECT MEASURE(total) FROM mv_scope_metrics"), sql(s"SELECT $expected"))
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: definition expansion retains time-window child plans")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_LTZ",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(TIMESTAMP '2020-01-01 00:10:00', 1L), " +
+            "(TIMESTAMP '2020-01-01 00:20:00', 2L) AS t(ts, v)")
+          val dimension = if (scenario == "dimension") "window(ts, '1 hour')" else "hour(ts)"
+          val measure = if (scenario == "measure") "max(window(ts, '1 hour').start)" else "sum(v)"
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression(dimension), 0),
+              Column("total", MeasureExpression(measure), 1))))
+          if (scenario == "dimension") {
+            checkAnswer(
+              sql("SELECT key, MEASURE(total) FROM mv_scope_metrics GROUP BY key"),
+              sql("SELECT window(ts, '1 hour'), sum(v) FROM mv_scope_source " +
+                "GROUP BY window(ts, '1 hour')"))
+          } else {
+            checkAnswer(
+              sql("SELECT MEASURE(total) FROM mv_scope_metrics"),
+              sql("SELECT TIMESTAMP '2020-01-01 00:00:00'"))
+          }
+        }
+      }
+    }
+  }
+
   gridTest("SPARK-63014: unrelated source columns preserve the stored output")(
     for {
       sqlSource <- Seq(false, true)
