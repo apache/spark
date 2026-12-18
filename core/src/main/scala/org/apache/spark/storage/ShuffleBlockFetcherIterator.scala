@@ -81,6 +81,10 @@ import org.apache.spark.util.{Clock, CompletionIterator, SystemClock, TaskComple
  * @param shuffleMetrics used to report shuffle metrics.
  * @param doBatchFetch fetch continuous shuffle blocks from same executor in batch if the server
  *                     side supports.
+ * @param requestsInMapIndexOrder send the remote requests in map index order instead of a random
+ *                                order, so that the blocks arrive close to map index order, for
+ *                                a caller that returns them in map index order, such as
+ *                                `BlockStoreShuffleReader.readMapOutputs`.
  */
 private[spark]
 final class ShuffleBlockFetcherIterator(
@@ -101,6 +105,7 @@ final class ShuffleBlockFetcherIterator(
     checksumAlgorithm: String,
     shuffleMetrics: ShuffleReadMetricsReporter,
     doBatchFetch: Boolean,
+    requestsInMapIndexOrder: Boolean = false,
   clock: Clock = new SystemClock())
   extends Iterator[(BlockId, InputStream)] with DownloadFileManager with Logging {
 
@@ -760,8 +765,13 @@ final class ShuffleBlockFetcherIterator(
     // remote blocks.
     val remoteRequests = partitionBlocksByFetchMode(
       blocksByAddress, localBlocks, hostLocalBlocksByExecutor, pushMergedLocalBlocks)
-    // Add the remote requests into our queue in a random order
-    fetchRequests ++= Utils.randomize(remoteRequests)
+    // Add the remote requests into our queue in a random order, or in map index order if the
+    // caller reads the blocks in that order.
+    fetchRequests ++= (if (requestsInMapIndexOrder) {
+      remoteRequests.sortBy(_.blocks.map(_.mapIndex).min)
+    } else {
+      Utils.randomize(remoteRequests)
+    })
     assert ((0 == reqsInFlight) == (0 == bytesInFlight),
       "expected reqsInFlight = 0 but found reqsInFlight = " + reqsInFlight +
       ", expected bytesInFlight = 0 but found bytesInFlight = " + bytesInFlight)
