@@ -77,7 +77,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
   self: SparkPlanner =>
 
   override def plan(plan: LogicalPlan): Iterator[SparkPlan] = {
-    super.plan(plan).map { p =>
+    super.plan(plan).map { candidate =>
+      val p = RemoveInferredFilters(candidate)
       val logicalPlan = plan match {
         case ReturnAnswer(rootPlan) => rootPlan
         case _ => plan
@@ -1174,6 +1175,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.UnionExec(union.children.map(planLater)) :: Nil
       case u @ logical.UnionLoop(id, anchor, recursion, _, limit, maxDepth) =>
         execution.UnionLoopExec(id, anchor, recursion, u.output, limit, maxDepth) :: Nil
+      case logical.Generate(_: GapFillRows, _, _, _, _, _) =>
+        // TODO(SPARK-62457): remove this case once GapFillRows and GapFillNeighbors can execute.
+        throw new SparkUnsupportedOperationException("UNSUPPORTED_FEATURE.GAP_FILL")
       case g @ logical.Generate(generator, _, outer, _, _, child) =>
         execution.GenerateExec(
           generator, g.requiredChildOutput, outer,

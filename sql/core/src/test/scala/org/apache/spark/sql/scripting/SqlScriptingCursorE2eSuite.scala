@@ -585,6 +585,17 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     checkAnswer(result, Seq(Row(45)))
   }
 
+  test("OPEN rejects a subquery in USING as an unsupported parameter expression") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("BEGIN DECLARE c CURSOR FOR SELECT ?; OPEN c USING (SELECT 1); END")
+      },
+      condition = "UNSUPPORTED_EXPR_FOR_PARAMETER",
+      sqlState = "42K0E",
+      parameters = Map("invalidExprSql" -> "\"scalarsubquery()\""),
+      context = ExpectedContext(fragment = "(SELECT 1)", start = 50, stop = 59))
+  }
+
   test("Test 25: USING clause - various data types (matching EXECUTE IMMED...") {
     val result = sql(
       """
@@ -627,6 +638,35 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
         |END;
         |""".stripMargin)
     checkAnswer(result, Seq(Row("BOOLEAN", true)))
+  }
+
+  for (legacy <- Seq(false, true)) {
+    test(s"OPEN USING bare NULL and complex typed NULLs (legacy=$legacy)") {
+      withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> legacy.toString) {
+        val result = sql(
+          """BEGIN
+            |  DECLARE types ARRAY<STRING>;
+            |  DECLARE n INT;
+            |  DECLARE a ARRAY<INT>;
+            |  DECLARE m MAP<INT, BIGINT>;
+            |  DECLARE s STRUCT<f: INT>;
+            |  DECLARE c CURSOR FOR
+            |    SELECT array(typeof(:n), typeof(:a), typeof(:m), typeof(:s)), :n, :a, :m, :s;
+            |  OPEN c USING NULL AS n, CAST(NULL AS ARRAY<INT>) AS a,
+            |    CAST(NULL AS MAP<INT, BIGINT>) AS m, CAST(NULL AS STRUCT<f: INT>) AS s;
+            |  FETCH c INTO types, n, a, m, s;
+            |  CLOSE c;
+            |  SELECT types, n, a, m, s;
+            |END""".stripMargin)
+        // Text substitution renders a complex NULL as bare NULL; legacy binds the typed literal.
+        val types = if (legacy) {
+          Seq("void", "array<int>", "map<int,bigint>", "struct<f:int>")
+        } else {
+          Seq.fill(4)("void")
+        }
+        checkAnswer(result, Row(types, null, null, null, null))
+      }
+    }
   }
 
   test("Test 26: USING clause - positional vs named parameters") {

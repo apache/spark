@@ -135,14 +135,19 @@ class SaveLoadSuite extends DataSourceTest with SharedSparkSession with BeforeAn
       val path = dir.getCanonicalPath
       val unknown = "unknownColumn"
       val df = Seq(1L -> "a").toDF("i", "j")
-      val schemaCatalog = df.schema.catalogString
       val e = intercept[AnalysisException] {
         df.write
           .format("parquet")
           .partitionBy(unknown)
           .save(path)
-      }.getMessage
-      assert(e.contains(s"Partition column `$unknown` not found in schema $schemaCatalog"))
+      }
+      checkError(
+        exception = e,
+        condition = "PARTITION_COLUMN_NOT_FOUND_IN_SCHEMA",
+        parameters = Map(
+          "column" -> s"`$unknown`",
+          "schema" -> "\"STRUCT<i: BIGINT NOT NULL, j: STRING>\""),
+        sqlState = "42000")
     }
   }
 

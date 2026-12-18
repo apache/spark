@@ -48,7 +48,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, Adapti
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
 import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
-import org.apache.spark.sql.execution.exchange.{EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
+import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqMetadata
 import org.apache.spark.sql.execution.streaming.runtime.{IncrementalExecution, InsertShuffleBeforeStatefulCartesianProduct, WatermarkPropagator}
@@ -383,6 +383,8 @@ class QueryExecution(
 
   def assertSparkPlanPrepared(): Unit = sparkPlan
 
+  @volatile private var executedPlanPrepared = false
+
   private val lazyExecutedPlan = LazyTry {
     // We need to materialize the optimizedPlan here, before tracking the planning phase, to ensure
     // that the optimization time is not counted as part of the planning phase.
@@ -397,6 +399,7 @@ class QueryExecution(
     // Note: For eagerly executed command it might have already been called in
     // `eagerlyExecutedCommand` and is a noop here.
     tracker.setReadyForExecution()
+    executedPlanPrepared = true
     plan
   }
 
@@ -415,26 +418,34 @@ class QueryExecution(
    * Closing that session here would stop the shared SparkContext.
    */
   private val lazyRegularShuffle = LazyTry {
-    def hasShuffle(plan: SparkPlan): Boolean = plan match {
-      case _: ShuffleExchangeExec => true
-      case a: AdaptiveSparkPlanExec => hasShuffle(a.executedPlan)
-      case q: QueryStageExec => hasShuffle(q.plan)
-      case other => other.children.exists(hasShuffle)
+    val plan = executedPlan
+    val mayPipeline =
+      PipelinedShuffleEligibility.enabled(plan, sparkSession.sessionState.conf)
+    def needsRegularShuffle(plan: SparkPlan): Boolean = plan match {
+      case s: ShuffleExchangeExec =>
+        s.pipelined || mayPipeline || needsRegularShuffle(s.child)
+      case a: AdaptiveSparkPlanExec => needsRegularShuffle(a.executedPlan)
+      case q: QueryStageExec => needsRegularShuffle(q.plan)
+      case other => other.children.exists(needsRegularShuffle)
     }
-    if (!sparkSession.sessionState.conf.localPipelinedShuffleEnabled ||
-        !PipelinedShuffleEligibility.enabled(executedPlan, sparkSession.sessionState.conf) ||
-        !hasShuffle(executedPlan)) {
+    if (!needsRegularShuffle(plan)) {
       this
     } else {
-      val session = SparkSession.getOrCloneSessionWithConfigsOff(
-        sparkSession, Seq(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED))
+      val session = sparkSession.cloneSession()
+      session.sessionState.conf.setConf(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED, false)
       new QueryExecution(session, commandExecuted, mode = mode,
         shuffleCleanupModeOpt = shuffleCleanupModeOpt,
         refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))
     }
   }
 
-  private[sql] def withRegularShuffle: QueryExecution = lazyRegularShuffle.get
+  private[sql] def withRegularShuffle: QueryExecution = {
+    if (!sparkSession.sessionState.conf.localPipelinedShuffleEnabled && !executedPlanPrepared) {
+      this
+    } else {
+      lazyRegularShuffle.get
+    }
+  }
 
   val lazyToRdd = LazyTry {
     new SQLExecutionRDD(
@@ -468,7 +479,8 @@ class QueryExecution(
   protected def preparations: Seq[Rule[SparkPlan]] = {
     QueryExecution.preparations(sparkSession,
       Option(InsertAdaptiveSparkPlan(AdaptiveExecutionContext(sparkSession, this))), false,
-      verifyCTEReuse = hasCTEReuse)
+      verifyCTEReuse = hasCTEReuse,
+      inTransaction = transactionOpt.isDefined)
   }
 
   /**
@@ -841,7 +853,8 @@ object QueryExecution {
       sparkSession: SparkSession,
       adaptiveExecutionRule: Option[InsertAdaptiveSparkPlan] = None,
       subquery: Boolean,
-      verifyCTEReuse: Boolean = false): Seq[Rule[SparkPlan]] = {
+      verifyCTEReuse: Boolean = false,
+      inTransaction: Boolean = false): Seq[Rule[SparkPlan]] = {
     // Read once here so that both union barriers below, and the codegen gate they stamp for, answer
     // from the same values however long preparation takes.
     val unionConf = UnionConfSnapshot(sparkSession.sessionState.conf)
@@ -926,7 +939,7 @@ object QueryExecution {
               sparkSession.sessionState.conf.getConf(SQLConf.FAIL_ON_CTE_REUSE_WITHOUT_AQE)))
           } else {
             Nil
-          })
+          }) :+ DistributedPipelinedShuffle(inTransaction = inTransaction)
       }) ++
       // Opt-in (SPARK-57399): runs last so it observes the final reuse decision (a reused
       // exchange means fan-out, which it refuses to make pipelined).

@@ -49,7 +49,7 @@ import org.apache.spark.sql.vectorized.ColumnarBatch;
  * that get the same filter share one instance, which is not thread-safe. A reader must not copy
  * or serialize it, since an evaluated instance may have released what a copy would be built from.
  *
- * @since 5.0.0
+ * @since 4.5.0
  */
 @Evolving
 public abstract class StorageFilter implements Serializable {

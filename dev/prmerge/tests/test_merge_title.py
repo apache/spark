@@ -203,12 +203,30 @@ def _wrapped(title):
     line = said.splitlines()[1]
     if not line.startswith("  JIRA update") or said.count("JIRA update") != 1:
         raise AssertionError(said)
-    if "a revert, which offers to remove fix versions" in line:
-        taken = "a revert"
-    elif "a re-land, which resolves the ticket or adds fix versions" in line:
-        taken = "a re-land"
-    else:
-        taken = line
+    takes = (
+        (
+            "a revert",
+            "a revert, which will offer to remove the unreleased fix versions of the revert's "
+            "branches from a ticket entered at the prompt, and to reopen it if resolved (",
+        ),
+        (
+            "a re-land",
+            "a re-land, which will resolve a ticket entered at the prompt, or offer to add fix "
+            "versions to it (",
+        ),
+        (
+            "a revert",
+            "would be a revert, which would offer to remove the unreleased fix versions of the "
+            "revert's branches from the reverted change's ticket, if any, and to reopen it if "
+            "resolved (",
+        ),
+        (
+            "a re-land",
+            "would be a re-land, which would resolve the change's ticket, if any, or offer to "
+            "add fix versions to it (",
+        ),
+    )
+    taken = next((name for name, text in takes if text in line), line)
     return f"confirm: {taken} ({shape})"
 
 
@@ -226,6 +244,8 @@ class CheckWrappedTitleTests(unittest.TestCase):
             ('Revert "Revert to using comma-delimited split"', "confirm: a revert (word)"),
             ('Reapply "Revert to using comma-delimited split"', "confirm: a re-land (word)"),
             ('Revert "Revert "Revert "[SPARK-1234][SQL] Fix""', "confirm: a re-land (word)"),
+            ('Revert "Revert [SPARK-1234][SQL][FOLLOWUP] Fix"', "confirm: a revert (word)"),
+            ('Revert ""[MINOR][SQL] Fix""', "confirm: a revert (quote)"),
         )
         for title, expected in cases:
             with self.subTest(title=title):
@@ -263,42 +283,51 @@ class CheckWrappedTitleTests(unittest.TestCase):
                 """
                 The innermost title of Revert "Reaply "[SPARK-1234][SQL] Fix"" starts with one
                 word and a quote.
-                  JIRA update: a revert, which offers to remove fix versions (decided by the
-                  outer wrappers alone; no JIRA id or skip tag is read from the innermost title).
+                  JIRA update: a revert, which will offer to remove the unreleased fix versions
+                  of the revert's branches from a ticket entered at the prompt, and to reopen it
+                  if resolved (decided by the outer wrappers alone; no JIRA id or skip tag is
+                  read from the innermost title).
                   If a quote is doubled or a wrapper misspelled, e.g. Revert ""..."" or
                   Reaply "...", fix it so that each layer is Revert "..." or Reapply "...", e.g.
                   Reapply "[SPARK-N] ..." for a revert of a revert.
                   If the subject only quotes something, as in Rename "jobs" to ... or "launch"
-                  ..., keep the title, and enter the JIRA id at the prompt after the merge, or
-                  leave it blank to skip.
+                  ..., keep the title, and at the end of the run, enter the JIRA id at that
+                  prompt or leave it blank to skip.
                 """
             ),
         )
 
-    def test_disabled_jira_says_to_reconcile_by_hand(self):
+    def test_disabled_jira_says_to_reconcile_manually(self):
         said = []
-        title = 'Revert "Revert to using comma-delimited split"'
+        cases = (
+            ('Revert "Revert to using comma-delimited split"', "confirm: a revert (word)"),
+            ('Reapply "Revert to using comma-delimited split"', "confirm: a re-land (word)"),
+            ('Revert "Reaply "[SPARK-1234][SQL] Fix""', "confirm: a revert (one word)"),
+        )
         with patch.dict(
             script.check_wrapped_title.__globals__,
             print_error=lambda msg: said.append(msg) or print(msg),
             jira_disabled=True,
         ):
-            self.assertEqual(_wrapped(title), "confirm: a revert (word)")
+            for title, expected in cases:
+                with self.subTest(title=title):
+                    self.assertEqual(_wrapped(title), expected)
         self.assertEqual(
             _squashed(said[0]),
             _squashed(
                 """
                 The innermost title of Revert "Revert to using comma-delimited split" still
                 starts with Revert or Reapply.
-                  JIRA update (disabled for this run): would be a revert, which offers to remove
-                  fix versions (decided by the outer wrappers alone; no JIRA id or skip tag is
-                  read from the innermost title).
+                  JIRA update (disabled for this run): would be a revert, which would offer to
+                  remove the unreleased fix versions of the revert's branches from the reverted
+                  change's ticket, if any, and to reopen it if resolved (decided by the outer
+                  wrappers alone; no JIRA id or skip tag is read from the innermost title).
                   If a quote was dropped, or the innermost title is the subject of a revert
                   commit, e.g. Revert [SPARK-N] ..., retitle the PR so that each layer is
                   Revert "..." or Reapply "...", e.g. Reapply "[SPARK-N] ..." for a revert of a
                   revert.
                   If it only starts with the word, as in Revert to using ..., keep the title,
-                  and reconcile the ticket by hand after the merge.
+                  and reconcile the ticket manually at the end of the run.
                 """
             ),
         )

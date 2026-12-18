@@ -35,7 +35,7 @@ import org.apache.spark.annotation.Evolving;
  * never decided on. Its error condition, {@code STORAGE_FILTER_NOT_APPLIED}, then points at the
  * data source's reader.
  *
- * @since 5.0.0
+ * @since 4.5.0
  */
 @Evolving
 public class StorageFilterNotAppliedException extends Exception implements SparkThrowable {
