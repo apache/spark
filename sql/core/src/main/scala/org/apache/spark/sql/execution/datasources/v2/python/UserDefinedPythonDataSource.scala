@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.PythonUDF
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, TypeUtils}
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, NamedReference, NullOrdering, SortDirection, SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.filter.{Predicate => V2Predicate}
@@ -440,6 +440,8 @@ private class UserDefinedPythonDataSourceRunner(
     if (!schema.isInstanceOf[StructType]) {
       throw QueryCompilationErrors.schemaIsNotStructTypeError(schemaStr, schema)
     }
+    // A FILE in the schema of a Python data source needs the same flag as in a query.
+    TypeUtils.failIfFileTypeDisabled(schema, SQLConf.get)
 
     PythonDataSourceCreationResult(
       dataSource = pickledDataSourceInstance,

@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql.catalyst
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, BindReferences, DirectShufflePartitionID, Expression, GetStructField, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Ascending, Attribute, AttributeReference, BindReferences, DirectShufflePartitionID, Expression, GetStructField, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
@@ -110,10 +112,430 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     assert(bucket.reducers(counted).isEmpty)
     assert(counted.reducers(bucket).isEmpty)
 
-    // The same function on both sides with no count on either side: `isSameFunction` admits the
-    // pair, and `reducersBothWays` still asks for a reducer.
+    // The same function on both sides with no count on either side: a lookup in one direction
+    // asks the one-argument overload, which the bucket function does not implement.
     val unbucketed = TransformExpression(new FakeBucket, Seq(a), None)
     assert(unbucketed.reducers(unbucketed).isEmpty)
+  }
+
+  /**
+   * A bucket-like reducible function that reduces from the finer side onto the greatest common
+   * divisor of the two bucket counts, and implements no reducer from the coarser side. That reduce
+   * is two-sided when neither count divides the other, as for 12 and 8. Local to the suite for the
+   * same reason as `FakeBucket`.
+   */
+  private class FinerSideBucket extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.finerSideBucket"
+    override def canonicalName(): String = name()
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(1)
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] = {
+      if (thisNumBuckets < otherNumBuckets) {
+        throw new UnsupportedOperationException("no reducer from the coarser side")
+      }
+      val gcd = BigInt(thisNumBuckets).gcd(BigInt(otherNumBuckets)).toInt
+      new Reducer[java.lang.Long, java.lang.Long] {
+        override def reduce(v: java.lang.Long): java.lang.Long = v % gcd
+        override def resultType(): DataType = LongType
+      }
+    }
+  }
+
+  /**
+   * A non-bucket reducible function with a reducer onto any other function, through the
+   * one-argument overload. Local to the suite for the same reason as `FakeBucket`.
+   */
+  private class FakeHours extends FakeDays {
+    override def name(): String = "test.fakeHours"
+    override def reducer(other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] =
+      new Reducer[java.lang.Long, java.lang.Long] {
+        override def reduce(v: java.lang.Long): java.lang.Long = v / 24
+        override def resultType(): DataType = LongType
+      }
+  }
+
+  /** A reducible function that implements neither `reducer` overload. */
+  private class FakeNoReducer extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    override def inputTypes(): Array[DataType] = Array(LongType)
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.fakeNoReducer"
+    override def canonicalName(): String = name()
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(0)
+  }
+
+  test("SPARK-62858: a reducer from one direction does not pair with one that implements none") {
+    val a = $"a".long
+    val fn = new FinerSideBucket
+    val bucket12 = TransformExpression(fn, Seq(a), Some(12))
+    val bucket8 = TransformExpression(fn, Seq(a), Some(8))
+    assert(bucket12.reducers(bucket8).isDefined, "test setup: the finer side has a reducer")
+    assert(bucket8.reducers(bucket12).isEmpty, "test setup: the coarser side implements none")
+    def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
+      ClusteredDistribution(Seq(a)))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      // The reducer is two-sided, so reducing only the finer side would pair keys from two key
+      // spaces. With no answer from the coarser side, Spark cannot tell, and the pair has no
+      // reducer in either order, for the compatibility check and the reduce alike.
+      Seq((bucket12, bucket8), (bucket8, bucket12)).foreach { case (left, right) =>
+        assert(!left.isCompatible(right), s"$left vs $right")
+        assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
+        assert(!spec(left).areKeysCompatible(spec(right), allowReduce = true), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+        // The matching across positions (SPARK-62737) asks the same compatibility check.
+        withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+          assert(spec(left).pairedProjections(spec(right)).isEmpty, s"$left vs $right")
+        }
+      }
+      // With two positions against one, only the matching across positions could pair them:
+      // the pairing at equal indices is refused on master too. The pair of `bucket(4)` and
+      // `bucket(8)` is refused by the veto as well, although 8 onto 4 is one-sided, because
+      // `FinerSideBucket` implements no reducer from 4 back to 8.
+      withSQLConf(
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false") {
+        val bucket4 = TransformExpression(fn, Seq(a), Some(4))
+        def specOf(expressions: Expression*): KeyedShuffleSpec = KeyedShuffleSpec(
+          KeyedPartitioning(expressions, Seq(InternalRow.fromSeq(expressions.map(_ => 0L)),
+            InternalRow.fromSeq(expressions.map(_ => 1L)))),
+          ClusteredDistribution(Seq(a)))
+        assert(specOf(bucket12, bucket4).pairedProjections(specOf(bucket8)).isEmpty)
+        assert(specOf(bucket8).pairedProjections(specOf(bucket12, bucket4)).isEmpty)
+      }
+
+      // The same through the one-argument overload, for functions without a bucket count.
+      val hours = TransformExpression(new FakeHours, Seq(a))
+      val noReducer = TransformExpression(new FakeNoReducer, Seq(a))
+      assert(hours.reducers(noReducer).isDefined, "test setup: the hours side has a reducer")
+      Seq((hours, noReducer), (noReducer, hours)).foreach { case (left, right) =>
+        assert(!left.isCompatible(right), s"$left vs $right")
+        assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
+        assert(!spec(left).areKeysCompatible(spec(right), allowReduce = true), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+      }
+      // Positive control for the one-argument overload: `FakeDays` returns `null`.
+      val days = TransformExpression(new FakeDays, Seq(a))
+      assert(hours.isCompatible(days))
+      val (hoursReducer, daysReducer) = hours.pairReducers(days)
+      assert(hoursReducer.isDefined && daysReducer.isEmpty)
+
+      // Positive control for the bucket overload: `FakeBucket(4)` returns `null` onto 8.
+      val bucket8Fake = TransformExpression(new FakeBucket, Seq(a), Some(8))
+      val bucket4Fake = TransformExpression(new FakeBucket, Seq(a), Some(4))
+      assert(bucket8Fake.isCompatible(bucket4Fake))
+      assert(bucket4Fake.isCompatible(bucket8Fake))
+      val (finer, coarser) = bucket8Fake.pairReducers(bucket4Fake)
+      assert(finer.isDefined && coarser.isEmpty)
+      assert(spec(bucket8Fake).reducersBothWays(spec(bucket4Fake))._1.isDefined)
+    }
+  }
+
+  /**
+   * Two bucket-like functions that share a canonical name, so a pair of them with one bucket count
+   * is the same function to Spark. `HalvingBucket` reduces onto any other bucket function by % 2,
+   * which is two-sided, and `SilentBucket` implements neither `reducer` overload.
+   */
+  private class HalvingBucket extends FakeBucket {
+    override def name(): String = "test.sameBucket"
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] =
+      new Reducer[java.lang.Long, java.lang.Long] {
+        override def reduce(v: java.lang.Long): java.lang.Long = v % 2
+        override def resultType(): DataType = LongType
+      }
+  }
+
+  private class SilentBucket extends FakeNoReducer {
+    override def name(): String = "test.sameBucket"
+  }
+
+  /** A `SilentBucket` that answers `null` from the bucket overload instead of implementing none. */
+  private class NullBucket extends SilentBucket {
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] = null
+  }
+
+  test("SPARK-62858: a same-function pair keeps its keys when one direction implements none") {
+    // `readsAsItStands` admits the pair, so its two sides' keys share one key space already, and
+    // `reducersBothWays` asks the connector nothing for it. A one-side reduce would pair keys
+    // reduced by % 2 with raw keys. With `null` back, `pairReducers` reads the % 2 as one-sided,
+    // so asking it at all would do that.
+    val a = $"a".long
+    def bucket(function: ScalarFunction[_], numBuckets: Int = 4): TransformExpression =
+      TransformExpression(function, Seq(a), Some(numBuckets))
+    val halving = bucket(new HalvingBucket)
+    val silent = bucket(new SilentBucket)
+    val answersNull = bucket(new NullBucket)
+    def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
+      ClusteredDistribution(Seq(a)))
+    assert(halving.isSameFunction(silent), "test setup: one function to Spark")
+    assert(halving.reducers(silent).isDefined, "test setup: one direction has a reducer")
+    assert(halving.pairReducers(answersNull)._1.isDefined,
+      "test setup: with `null` back, the reducer reads as one-sided")
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      Seq((halving, silent), (silent, halving)).foreach { case (left, right) =>
+        assert(left.pairReducers(right) == ((None, None)), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+      }
+      Seq((halving, answersNull), (answersNull, halving)).foreach { case (left, right) =>
+        assert(left.isCompatible(right), s"$left vs $right")
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
+      }
+
+      // Since nothing asks the connector for such a pair, nothing logs a reducer it does not
+      // use. Bucket counts no other test uses, since the line is logged once per JVM.
+      val appender = new LogAppender("a same-function pair")
+      val logger = TransformExpression.getClass.getName.stripSuffix("$")
+      withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+        val (left, right) = (bucket(new HalvingBucket, 6), bucket(new SilentBucket, 6))
+        assert(left.isCompatible(right))
+        assert(spec(left).reducersBothWays(spec(right)) == ((None, None)))
+      }
+      assert(!appender.loggingEvents.exists(
+        _.getMessage.getFormattedMessage.contains("does not use the reducer")))
+    }
+  }
+
+  /**
+   * A `SilentBucket` that reports `reported` as its result type, for `isCompatible`'s comparison
+   * of result types. Never evaluated.
+   */
+  private class SilentBucketOf(reported: DataType) extends SilentBucket {
+    override def resultType(): DataType = reported
+  }
+
+  test("SPARK-62858: a same-function pair is read as it stands when its result types are alike") {
+    val a = $"a".long
+    def bucket(function: ScalarFunction[_]): TransformExpression =
+      TransformExpression(function, Seq(a), Some(4))
+    // Result types that differ only in naming and nullability compare alike as partition key types,
+    // so the pair is read as it stands. Neither side implements a reducer, so asking the connector
+    // would refuse it.
+    val named = bucket(new SilentBucketOf(new StructType().add("x", IntegerType)))
+    val renamed =
+      bucket(new SilentBucketOf(new StructType().add("y", IntegerType, nullable = false)))
+    assert(named.isCompatible(renamed))
+    assert(renamed.isCompatible(named))
+
+    // Result types that differ cannot be read as they stand, so the pair asks for reducers. The
+    // `LONG` side's reducer is not used, since the `INT` side implements none back.
+    val halving = bucket(new HalvingBucket)
+    val intSide = bucket(new SilentBucketOf(IntegerType))
+    assert(halving.isSameFunction(intSide), "test setup: one function to Spark")
+    Seq((halving, intSide), (intSide, halving)).foreach { case (left, right) =>
+      assert(!left.isCompatible(right), s"$left vs $right")
+    }
+    // Positive control: the same function with one result type is read as it stands.
+    assert(halving.isCompatible(bucket(new SilentBucket)))
+  }
+
+  test("SPARK-62877: with no reduce, a same-function pair is read as it stands only when its " +
+      "result types are alike") {
+    val a = $"a".long
+    def spec(reported: DataType, key: Any): KeyedShuffleSpec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(TransformExpression(new SilentBucketOf(reported), Seq(a), Some(4))),
+        Seq(InternalRow(key))),
+      ClusteredDistribution(Seq(a)))
+    // Without compatible transforms, and under partial clustering, nothing reduces the keys.
+    Seq(
+      Seq(SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "false"),
+      Seq(SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true")
+    ).foreach { confs =>
+      withSQLConf((SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true") +: confs: _*) {
+        // Naming and nullability aside, the types are alike, so the keys compare as they stand.
+        val named = spec(new StructType().add("x", IntegerType), InternalRow(0))
+        val renamed =
+          spec(new StructType().add("y", IntegerType, nullable = false), InternalRow(0))
+        assert(named.areKeysCompatible(renamed, allowReduce = true), confs)
+        assert(renamed.areKeysCompatible(named, allowReduce = true), confs)
+        assert(named.isCompatibleWith(renamed), confs)
+        // Two result types: nothing reduces them onto one, so the pair is refused.
+        val long = spec(LongType, 0L)
+        val int = spec(IntegerType, 0)
+        assert(!long.areKeysCompatible(int, allowReduce = true), confs)
+        assert(!int.areKeysCompatible(long, allowReduce = true), confs)
+
+        // With the subset permission, the matching across positions (SPARK-62737) leaves that
+        // pair out and pairs the two layouts on the column they share as it stands.
+        withSQLConf(
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false") {
+          val (b, c, d) = ($"b".long, $"c".int, $"d".int)
+          def twoPositions(
+              reported: DataType,
+              column: Attribute,
+              other: Attribute,
+              key: Long => Any): KeyedShuffleSpec = KeyedShuffleSpec(
+            KeyedPartitioning(
+              Seq(TransformExpression(new SilentBucketOf(reported), Seq(column), Some(4)), other),
+              Seq(InternalRow(key(0L), 1), InternalRow(key(1L), 2))),
+            ClusteredDistribution(Seq(column, other)))
+          val longSide = twoPositions(LongType, a, c, identity)
+          val intSide = twoPositions(IntegerType, b, d, _.toInt)
+          Seq((longSide, intSide, c, d), (intSide, longSide, d, c)).foreach {
+            case (left, right, leftColumn, rightColumn) =>
+              val projected = left.pairedProjections(right).map { case (l, r) =>
+                (l.partitioning.expressions, r.partitioning.expressions)
+              }
+              assert(projected == Some((Seq(leftColumn), Seq(rightColumn))), confs)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * A `FinerSideBucket` that keeps the default `canonicalName()`, which is a fresh random name on
+   * every call.
+   */
+  private class DefaultNameBucket extends ScalarFunction[java.lang.Long]
+      with ReducibleFunction[java.lang.Long, java.lang.Long] {
+    private val finerSide = new FinerSideBucket
+    override def inputTypes(): Array[DataType] = finerSide.inputTypes()
+    override def resultType(): DataType = LongType
+    override def name(): String = "test.defaultNameBucket"
+    override def produceResult(input: InternalRow): java.lang.Long = input.getLong(1)
+    override def reducer(
+        thisNumBuckets: Int,
+        other: ReducibleFunction[_, _],
+        otherNumBuckets: Int): Reducer[java.lang.Long, java.lang.Long] =
+      finerSide.reducer(thisNumBuckets, other, otherNumBuckets)
+  }
+
+  test("SPARK-62858: an unused reducer of a function with the default canonical name logs once") {
+    // Each query binds the function and builds its transforms again, and each transform asks for
+    // a fresh random canonical name. Three rounds of fresh transforms stand for three queries. A
+    // line keyed by canonical name would be logged, and its key kept for the JVM, in each.
+    val a = $"a".long
+    val appender = new LogAppender("an unused reducer of a function with the default name")
+    val logger = TransformExpression.getClass.getName.stripSuffix("$")
+    val names = scala.collection.mutable.ArrayBuffer.empty[String]
+    withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+      (1 to 3).foreach { _ =>
+        val bucket18 = TransformExpression(new DefaultNameBucket, Seq(a), Some(18))
+        val bucket12 = TransformExpression(new DefaultNameBucket, Seq(a), Some(12))
+        assert(bucket18.pairReducers(bucket12) == ((None, None)))
+        names += bucket18.functionId.canonicalName
+      }
+    }
+    assert(names.distinct.size == 3, s"test setup: a fresh canonical name per round: $names")
+    val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("does not use the reducer"))
+    assert(lines.size == 1, lines.mkString("\n"))
+    // The line names the function by `name()`, not by its random canonical name.
+    Seq("test.defaultNameBucket(18)", "test.defaultNameBucket(12)").foreach { text =>
+      assert(lines.head.contains(text), s"$text in ${lines.head}")
+    }
+  }
+
+  /**
+   * A reducible function without a bucket count, one class bound under several names: it reduces
+   * onto a function of a higher `rank` and implements no reducer onto any other.
+   */
+  private class RankedFunction(val rank: Int, functionName: String) extends FakeNoReducer {
+    override def name(): String = functionName
+    override def reducer(other: ReducibleFunction[_, _]): Reducer[java.lang.Long, java.lang.Long] =
+      other match {
+        case o: RankedFunction if o.rank > rank =>
+          new Reducer[java.lang.Long, java.lang.Long] {
+            override def reduce(v: java.lang.Long): java.lang.Long = v
+            override def resultType(): DataType = LongType
+          }
+        case _ => throw new UnsupportedOperationException()
+      }
+  }
+
+  /** A `RankedFunction` of another class, for a pair that differs from another only in class. */
+  private class OtherRankedFunction(rank: Int, functionName: String)
+    extends RankedFunction(rank, functionName)
+
+  test("SPARK-62858: an unused reducer is logged once per pair of transforms by name and class") {
+    // One class bound as three functions, none with a bucket count: hours onto days and days onto
+    // months, each with nothing back. A line keyed by class and bucket count alone would log only
+    // the first pair. The same names under another class are a pair of their own. Names no other
+    // test uses, since each line is logged once per JVM.
+    val a = $"a".long
+    def ranked(rank: Int, name: String): TransformExpression =
+      TransformExpression(new RankedFunction(rank, name), Seq(a))
+    val (hours, days, months) =
+      (ranked(1, "test.rankedHours"), ranked(2, "test.rankedDays"), ranked(3, "test.rankedMonths"))
+    val appender = new LogAppender("an unused reducer of one class under several names")
+    val logger = TransformExpression.getClass.getName.stripSuffix("$")
+    withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+      assert(hours.pairReducers(days) == ((None, None)))
+      assert(days.pairReducers(months) == ((None, None)))
+      val otherHours = TransformExpression(new OtherRankedFunction(1, "test.rankedHours"), Seq(a))
+      val otherDays = TransformExpression(new OtherRankedFunction(2, "test.rankedDays"), Seq(a))
+      assert(otherHours.pairReducers(otherDays) == ((None, None)))
+    }
+    val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("does not use the reducer"))
+    assert(lines.size == 3, lines.mkString("\n"))
+    assert(lines(2).contains(classOf[OtherRankedFunction].getName), lines(2))
+    assert(lines.head.contains("test.rankedHours") && lines.head.contains("test.rankedDays"),
+      lines.head)
+    assert(lines(1).contains("test.rankedDays") && lines(1).contains("test.rankedMonths"), lines(1))
+  }
+
+  test("SPARK-62858: a reducer that is not used is logged once per pair of bucket counts") {
+    // Pairs of bucket counts no other test uses, since each line is logged once per JVM. Four
+    // pairs of one class give four lines, so the line is keyed by both sides' bucket counts, not
+    // only the classes.
+    val a = $"a".long
+    val fn = new FinerSideBucket
+    val bucket18 = TransformExpression(fn, Seq(a), Some(18))
+    val bucket12 = TransformExpression(fn, Seq(a), Some(12))
+    val bucket27 = TransformExpression(fn, Seq(a), Some(27))
+    val bucket9 = TransformExpression(fn, Seq(a), Some(9))
+    val bucket24 = TransformExpression(fn, Seq(a), Some(24))
+    val appender = new LogAppender("a reducer that is not used")
+    val logger = TransformExpression.getClass.getName.stripSuffix("$")
+    withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
+      assert(bucket18.pairReducers(bucket12) == ((None, None)))
+      assert(bucket12.pairReducers(bucket18) == ((None, None)))
+      assert(bucket27.pairReducers(bucket18) == ((None, None)))
+      // The same reducing side onto another count is a pair of its own.
+      assert(bucket18.pairReducers(bucket9) == ((None, None)))
+      // Another reducing side onto the same count is a pair of its own as well.
+      assert(bucket24.pairReducers(bucket12) == ((None, None)))
+    }
+    val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("does not use the reducer"))
+    assert(lines.size == 4, lines.mkString("\n"))
+    Seq(
+      "test.finerSideBucket(18)",
+      "test.finerSideBucket(12)",
+      classOf[FinerSideBucket].getName,
+      "returning it restores the reduce",
+      "returning null").foreach { text =>
+      assert(lines.head.contains(text), s"$text in ${lines.head}")
+    }
+    assert(lines(1).contains("test.finerSideBucket(27)"), lines(1))
+    assert(lines(2).contains("test.finerSideBucket(9)"), lines(2))
+    assert(lines(3).contains("test.finerSideBucket(24)"), lines(3))
   }
 
   test("SPARK-59289: createShuffleSpec keeps a member that only satisfies after a projection") {
@@ -1663,13 +2085,57 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       ClusteredDistribution(Seq(bucketB)))
     assert(byBucket.isCompatibleWith(byBucketOther))
 
-    // A transform over an argument that is not a bare column is out of scope so far, even when it
-    // is its own key: `canPairAsItsKey` refuses it, so it pairs with nothing.
+    // A transform over an argument that is not a bare column does not pair as its own key:
+    // `canPairAsItsKey` refuses it. It would pair through the transform's argument when that
+    // argument is a cluster key, which this distribution does not name.
     val overExpression = TransformExpression(TestBucketFunction, Seq(key), Some(4))
     val byOverExpression = KeyedShuffleSpec(
       KeyedPartitioning(Seq(overExpression), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(overExpression)))
     assert(!byOverExpression.isCompatibleWith(byOverExpression))
+  }
+
+  test("SPARK-62615: a transform pairs through the key it is applied to") {
+    val a = $"a".int
+    val b = $"b".int
+    val x = $"x".int
+    val y = $"y".int
+    def bucketOf(e: Expression): TransformExpression =
+      TransformExpression(TestBucketFunction, Seq(e), Some(4))
+    def specOf(transform: TransformExpression, key: Expression): KeyedShuffleSpec =
+      KeyedShuffleSpec(
+        KeyedPartitioning(Seq(transform), Seq(InternalRow(1))),
+        ClusteredDistribution(Seq(key)))
+
+    // Both take the shared key as the transform's argument, so one function of one key space.
+    val overSum = specOf(bucketOf(a + b), a + b)
+    val overSumOther = specOf(bucketOf(x + y), x + y)
+    assert(overSum.isCompatibleWith(overSumOther))
+    assert(overSumOther.isCompatibleWith(overSum))
+
+    // The argument is not the key, so the same function is not one key space.
+    assert(!specOf(bucketOf(b + 1), b).isCompatibleWith(specOf(bucketOf(x), x)))
+
+    // The key positions differ: the first is a function of position 0 and the second of
+    // position 1, so they are not compatible at either index.
+    val first = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(bucketOf(b - 1)), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(b - 1, b)))
+    val second = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(bucketOf(x + 1)), Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(x, x + 1)))
+    assert(!first.areKeysCompatible(second, allowReduce = true))
+
+    // A function of the key that is not the key itself is not admitted: the positional
+    // predicates do not recognize it either, so `satisfies` stays false and no consumer keeps a
+    // layout it cannot project.
+    val c = $"c".int
+    val nested = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(TransformExpression(TestBucketFunction, Seq(Abs(b + c)), Some(4))),
+        Seq(InternalRow(1))),
+      ClusteredDistribution(Seq(b + c)))
+    assert(!nested.partitioning.satisfies(nested.distribution))
+    assert(nested.partitioning.positionsCoveringClusterKeys(nested.distribution).isEmpty)
   }
 
   test("SPARK-62561: a side placed by its own key does not pair with a function of the other key") {
