@@ -40,7 +40,9 @@ import org.apache.spark.util.ArrayImplicits._
  *    such a later call, the row does not satisfy the assumption that each field is set once, so
  *    `skipRow` returns `false` without the steps below for the rest of the row, and the pushed
  *    down filters that are applied again after the scan decide on the last values. A repeated
- *    field that no predicate refers to changes nothing.
+ *    field that no predicate refers to changes nothing. A pushed down filter that refers to no
+ *    column, such as `AlwaysTrue`, is in the group of every field, so with such a filter every
+ *    field counts as a field that a predicate refers to.
  *    3.1 `skipRow` finds a group of predicates that refers to this JSON field.
  *    3.2 Per each predicate from the group, `skipRow` decrements its reference counter.
  *    3.2.1 If predicate reference counter becomes 0, it means that all predicate attributes have
@@ -119,6 +121,11 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
     // Apply predicates w/o references like `AlwaysTrue` and `AlwaysFalse` to all fields.
     // We cannot set such predicates to a particular position because skipRow() can
     // be invoked for any index due to unpredictable order of JSON fields in JSON records.
+    // TODO: The handling of repeated JSON keys in skipRow() covers only pushed down filters that
+    // refer to columns. A pushed down filter that refers to no column, such as the `AlwaysTrue`
+    // that a boolean scalar subquery can become on the V1 JSON scan, is put in the group of every
+    // field with one reference, so a true one can still drive its reference counter below zero
+    // at the second field of a row that skipRow() counts, and fail the assertion in skipRow().
     val withLiterals: Map[Set[String], JsonPredicate] = groupedByRefSet.map {
       case (refSet, pred) if refSet.isEmpty =>
         (schema.fields.map(_.name).toSet, pred.copy(totalRefs = 1))
@@ -155,10 +162,12 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
    * Applies predicates (compiled filters) associated with the row field value
    * at the position `index` only if other predicates dependencies are already
    * set in the given row. A call for a field that no predicate refers to returns `false`
-   * at once. For a field that a predicate refers to, if `skipRow()` has already been called for
-   * `index` in the current row (a repeated JSON key), it returns `false` without updating
-   * the reference counters, and from then on every call returns `false` without updating
-   * the reference counters or applying predicates, until `reset()`.
+   * at once. With a pushed down filter that refers to no column, such as `AlwaysTrue`, every
+   * field counts as a field that a predicate refers to. For a field that a predicate refers to,
+   * if `skipRow()` has already been called for `index` in the current row (a repeated JSON key),
+   * it returns `false` without updating the reference counters, and from then on every call
+   * returns `false` without updating the reference counters or applying predicates, until
+   * `reset()`.
    *
    * Note: If the function returns `true`, `refCount` of some predicates can be not decremented.
    *
