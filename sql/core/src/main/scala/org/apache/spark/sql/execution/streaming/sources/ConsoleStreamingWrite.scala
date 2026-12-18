@@ -66,8 +66,9 @@ class ConsoleWrite(schema: StructType, options: CaseInsensitiveStringMap)
     println(printMessage)
     println("-------------------------------------------")
     // scalastyle:off println
-    Dataset.ofRows(spark, LocalRelation(toAttributes(schema), rows.toImmutableArraySeq))
-      .show(numRowsToShow, isTruncated)
+    val result = LocalRelation(toAttributes(schema), rows.toImmutableArraySeq)
+    result.setAnalyzed()
+    Dataset.ofRows(spark, result).show(numRowsToShow, isTruncated)
   }
 
   override def toString(): String = {

@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{createStringRPad, padComparedChar}
 import org.apache.spark.sql.types.{CharType, DataType, Metadata, StringType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -174,11 +174,12 @@ object ApplyCharTypePaddingHelper {
             val targetLen = (c.length +: literalCharLengths.flatten).max
             Some(
               i.copy(
-                value = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
+                value = padComparedChar(e, c.length, targetLen, padCharCol, attr.metadata)
+                  .getOrElse(e),
                 list = i.list.zip(literalCharLengths).map {
-                  case (lit, Some(charLength)) =>
-                    addPadding(lit, charLength, targetLen, alwaysPad = false)
-                  case (lit, None) => lit
+                  case (lit, Some(charLength)) if charLength < targetLen =>
+                    createStringRPad(lit, Literal(targetLen))
+                  case (lit, _) => lit
                 }
               )
             )
@@ -302,19 +303,12 @@ object ApplyCharTypePaddingHelper {
       CharVarcharUtils.getRawType(metadata).flatMap {
         case c: CharType =>
           literalCharLength(lit).flatMap { stringLitLen =>
-            if (c.length < stringLitLen) {
-              Some(Seq(createStringRPad(expr, Literal(stringLitLen)), lit))
-            } else if (c.length > stringLitLen) {
-              val paddedExpr = if (padCharCol) {
-                createStringRPad(expr, Literal(c.length))
-              } else {
-                expr
-              }
-              Some(Seq(paddedExpr, createStringRPad(lit, Literal(c.length))))
-            } else if (padCharCol) {
-              Some(Seq(createStringRPad(expr, Literal(c.length)), lit))
+            val target = math.max(c.length, stringLitLen)
+            val padded = padComparedChar(expr, c.length, target, padCharCol, metadata)
+            if (stringLitLen < target) {
+              Some(Seq(padded.getOrElse(expr), createStringRPad(lit, Literal(target))))
             } else {
-              None
+              padded.map(Seq(_, lit))
             }
           }
         case _ => None
@@ -322,17 +316,5 @@ object ApplyCharTypePaddingHelper {
     } else {
       None
     }
-  }
-
-  private def addPadding(
-      expr: Expression,
-      charLength: Int,
-      targetLength: Int,
-      alwaysPad: Boolean): Expression = {
-    if (targetLength > charLength) {
-      createStringRPad(expr, Literal(targetLength))
-    } else if (alwaysPad) {
-      createStringRPad(expr, Literal(charLength))
-    } else expr
   }
 }

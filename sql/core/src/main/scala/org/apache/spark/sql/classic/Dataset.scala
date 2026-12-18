@@ -110,7 +110,7 @@ private[sql] object Dataset {
     sparkSession.withActive {
       val qe = sparkSession.sessionState.executePlan(logicalPlan)
       if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.schemaForDataset))
     }
 
   def ofRows(
@@ -121,7 +121,7 @@ private[sql] object Dataset {
       val qe = new QueryExecution(
         sparkSession, logicalPlan, shuffleCleanupModeOpt = Some(shuffleCleanupMode))
       if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.schemaForDataset))
     }
 
   /** A variant of ofRows that allows passing in a tracker so we can track query parsing time. */
@@ -134,7 +134,7 @@ private[sql] object Dataset {
     val qe = new QueryExecution(
       sparkSession, logicalPlan, tracker, shuffleCleanupModeOpt = Some(shuffleCleanupMode))
     if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-    new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+    new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.schemaForDataset))
   }
 }
 
@@ -299,7 +299,7 @@ class Dataset[T] private[sql](
   // The resolved `ExpressionEncoder` which can be used to turn rows to objects of type T, after
   // collecting rows to the driver side.
   private lazy val resolvedEnc = exprEnc.resolveAndBind(
-    queryExecution.commandExecuted.output, sparkSession.sessionState.analyzer)
+    queryExecution.commandExecuted.output, sparkSession.sessionState.analyzer, inputAnalyzed = true)
 
 
   private implicit def classTag: ClassTag[T] = encoder.clsTag
@@ -532,7 +532,7 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def schema: StructType = sparkSession.withActive {
-    queryExecution.analyzed.schema
+    queryExecution.schemaForDataset
   }
 
   /** @inheritdoc */

@@ -105,6 +105,14 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private[sql] val V2_CHAR_READ_SIDE_PADDING = "CHAR_READ_SIDE_PADDING"
 
   /**
+   * V2 scan predicate operand under standard semantics. On valid values it is equivalent
+   * to trimming trailing ASCII spaces and padding to n characters, preserving NULL.
+   * Unlike the identity-eligible padding above, it may admit an invalid row, so Spark
+   * still checks the length of values that pass the pushed predicate.
+   */
+  private[sql] val V2_CHAR_READ_SIDE_CHECK = "CHAR_READ_SIDE_CHECK"
+
+  /**
    * Like [[hasCharVarchar]], but also inspects [[UserDefinedType]] storage types.
    * Python/Arrow host checks must match PySpark `_has_type`, which unwraps UDTs.
    */
@@ -800,6 +808,30 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
+  /** The top-level column and declared CHAR type of a read check, not a cast or padding. */
+  private[sql] object CheckedCharColumn {
+    def unapply(e: Expression): Option[(AttributeReference, CharType)] = e match {
+      case s @ StaticInvoke(_, result: StringType, CHAR_TYPE_READ_SIDE_CHECK,
+          Seq(a: AttributeReference, Literal(n: Int, IntegerType)), _, true, false, true, None)
+          if s.staticObject == classOf[CharVarcharCodegenUtils] && n >= 0 =>
+        // The raw attribute below a restored projection normally has its bound metadata cleaned.
+        // The check itself retains the width. Reject a conflicting type, collation or declaration.
+        def matches(dt: DataType): Boolean = dt match {
+          case t: StringType => t.collationId == result.collationId &&
+            (t.constraint == NoConstraint || t.constraint == FixedLength(n))
+          case _ => false
+        }
+        val declarationMatches = getRawType(a.metadata).forall {
+          case c: CharType => matches(c)
+          case _ => false
+        }
+        Option.when(matches(a.dataType) && matches(result) && declarationMatches) {
+          a -> CharType(n, result.collationId)
+        }
+      case _ => None
+    }
+  }
+
   /**
    * Matches what [[addPaddingForScan]] wraps a column in: the read-side CHAR padding, or under
    * standard CHAR/VARCHAR semantics one of the read-side checks. Extracts the wrapped expression,
@@ -848,7 +880,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     } else {
       val typeWithTargetCharLength = rawTypes.map(_.get).reduce(typeWithWiderCharLength)
       attrs.zip(rawTypes.map(_.get)).map { case (attr, rawType) =>
-        padCharToTargetLength(attr, rawType, typeWithTargetCharLength, alwaysPad).getOrElse(attr)
+        padCharToTargetLength(attr, rawType, typeWithTargetCharLength, alwaysPad, attr.metadata)
+          .getOrElse(attr)
       }
     }
   }
@@ -872,10 +905,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       expr: Expression,
       rawType: DataType,
       typeWithTargetCharLength: DataType,
-      alwaysPad: Boolean): Option[Expression] = {
+      alwaysPad: Boolean,
+      metadata: Metadata): Option[Expression] = {
     (rawType, typeWithTargetCharLength) match {
-      case (c: CharType, t: CharType) if alwaysPad || t.length > c.length =>
-        Some(createStringRPad(expr, Literal(t.length)))
+      case (c: CharType, t: CharType) =>
+        padComparedChar(expr, c.length, t.length, alwaysPad, metadata)
 
       case (StructType(fields), StructType(targets)) =>
         assert(fields.length == targets.length)
@@ -886,7 +920,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           val field = fields(i)
           val fieldExpr = GetStructField(expr, i, Some(field.name))
           val padded = padCharToTargetLength(
-            fieldExpr, field.dataType, targets(i).dataType, alwaysPad)
+            fieldExpr, field.dataType, targets(i).dataType, alwaysPad, metadata)
           // Accumulate: any single field needing padding means the struct must be rebuilt,
           // otherwise the padding computed for earlier fields would be discarded.
           needPadding |= padded.isDefined
@@ -907,7 +941,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case (ArrayType(et, containsNull), ArrayType(target, _)) =>
         val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
-        padCharToTargetLength(param, et, target, alwaysPad).map { padded =>
+        padCharToTargetLength(param, et, target, alwaysPad, metadata).map { padded =>
           val func = LambdaFunction(padded, Seq(param))
           ArrayTransform(expr, func)
         }
@@ -915,6 +949,30 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       // We don't handle MapType here as it's not comparable.
 
       case _ => None
+    }
+  }
+
+  private[sql] def padComparedChar(
+      expr: Expression,
+      length: Int,
+      target: Int,
+      padCharCol: Boolean,
+      metadata: Metadata): Option[Expression] = {
+    val policy = CharPaddingMetadata.get(metadata)
+    val pad = policy match {
+      case Some(CharPaddingMetadata.Padded) => false
+      case Some(CharPaddingMetadata.Raw | CharPaddingMetadata.Mixed) =>
+        !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE)
+      case _ => padCharCol
+    }
+    if (length >= target && !pad) {
+      None
+    } else if (policy.contains(CharPaddingMetadata.Mixed)) {
+      // Some rows need padding, but rpad would truncate an already padded overlength row.
+      Some(StaticInvoke(classOf[CharVarcharCodegenUtils], expr.dataType, READ_SIDE_PADDING,
+        Seq(expr, Literal(target)), returnNullable = false))
+    } else {
+      Some(createStringRPad(expr, Literal(target)))
     }
   }
 }

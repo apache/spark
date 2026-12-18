@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types._
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharUtils, METADATA_COL_ATTR_KEY}
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharPaddingMetadata, CharVarcharUtils, METADATA_COL_ATTR_KEY}
 import org.apache.spark.sql.connector.catalog.MetadataColumn
 import org.apache.spark.sql.types._
 import org.apache.spark.util.collection.BitSet
@@ -267,6 +267,11 @@ case class Alias(child: Expression, name: String)(
 // Singleton tree pattern BitSet for all AttributeReference instances.
 object AttributeReferenceTreeBits {
   val bits: BitSet = new ImmutableBitSet(TreePattern.maxId, ATTRIBUTE_REFERENCE.id)
+  // Marks a reference built from a Dataset Column, which is resolved before the analyzer sees it
+  // and which the analyzer must rebind to the input attribute with the same ExprId.
+  private[sql] val datasetColumn = TreeNodeTag[Unit]("datasetColumnReference")
+  private[expressions] val datasetColumnBits: BitSet =
+    new ImmutableBitSet(TreePattern.maxId, ATTRIBUTE_REFERENCE.id, DATASET_COLUMN_REFERENCE.id)
 }
 
 /**
@@ -291,7 +296,16 @@ case class AttributeReference(
     val qualifier: Seq[String] = Seq.empty[String])
   extends Attribute with Unevaluable {
 
-  override lazy val treePatternBits: BitSet = AttributeReferenceTreeBits.bits
+  // The Dataset Column tag must be set before this node is placed in a tree or its pattern bits
+  // are read, because the bits, and those of any parent, are computed once. Copies such as
+  // `withNullability` or `newInstance` do not carry the tag. That only skips rebinding, which
+  // leaves the read policy captured with the Column.
+  override lazy val treePatternBits: BitSet =
+    if (containsTag(AttributeReferenceTreeBits.datasetColumn)) {
+      AttributeReferenceTreeBits.datasetColumnBits
+    } else {
+      AttributeReferenceTreeBits.bits
+    }
 
   /**
    * Returns true iff the expression id is the same for both attributes.
@@ -466,8 +480,10 @@ case class OuterReference(e: NamedExpression)
   // Forward only the raw CHAR/VARCHAR type when aliased. Other keys are not forwarded; some,
   // such as the SQL UDF parameter and auto-generated alias markers, must not leak.
   override lazy val metadata: Metadata = CharVarcharUtils.getRawTypeString(e.metadata) match {
-    case Some(rawType) => new MetadataBuilder()
-      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType).build()
+    case Some(rawType) =>
+      val raw = new MetadataBuilder()
+        .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType).build()
+      CharPaddingMetadata.get(e.metadata).fold(raw)(CharPaddingMetadata.mark(raw, _))
     case None => Metadata.empty
   }
   override def prettyName: String = "outer"
