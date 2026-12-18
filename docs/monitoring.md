@@ -43,13 +43,6 @@ To view the web UI after the fact, set `spark.eventLog.enabled` to true before s
 application. This configures Spark to log Spark events that encode the information displayed
 in the UI to persisted storage.
 
-Task-end events also include `Disk Spill Write Time` in `Task Metrics`, available to listeners
-as `TaskMetrics.diskSpillWriteTime`: the time, in nanoseconds, spent writing the JVM spill files
-counted in `diskBytesSpilled`, including flushes, closes and syncs when `spark.shuffle.sync` is
-enabled. It excludes sorting, serialization, compression and Python worker spills, whose bytes
-`diskBytesSpilled` does count. The operating system may buffer writes, so this is not device
-service time. It is not exposed by the REST API or the Web UI. Older event logs read it as 0.
-
 ## Viewing After the Fact
 
 It is still possible to construct the UI of an application through Spark's history server,

@@ -109,9 +109,6 @@ class TaskMetrics private[spark] () extends Serializable {
 
   /**
    * Time spent writing the JVM spill files that contribute to diskBytesSpilled, in nanoseconds.
-   * Includes writes, flushes, closes and explicit syncs, but not sorting, serialization,
-   * compression or reading spill files. Writes can be buffered by the operating system, so this
-   * is not a measure of physical device service time.
    *
    * diskBytesSpilled also counts spill bytes reported by Python workers, which this time does
    * not cover.
