@@ -448,17 +448,22 @@ object VariantPathParser extends RegexParsers {
     result.append(quote).append(']').toString
   }
 
-  private val escapedParser = phrase(root ~> rep(escapedKey | index | wildcard))
-  private val literalBackslashParser =
+  private val escapedParser = phrase(root ~> rep(escapedKey | index))
+  private val literalBackslashParser = phrase(root ~> rep(literalBackslashKey | index))
+  // Used only for a path that contains `[*]`, so that parsing other paths costs what it did
+  // without the wildcard.
+  private val escapedWildcardParser = phrase(root ~> rep(escapedKey | index | wildcard))
+  private val literalBackslashWildcardParser =
     phrase(root ~> rep(literalBackslashKey | index | wildcard))
 
   def parse(
       str: String,
       legacyPathBackslashAsLiteral: Boolean): Option[Array[VariantPathSegment]] = {
+    val hasWildcard = str.contains("[*]")
     val parser = if (legacyPathBackslashAsLiteral) {
-      literalBackslashParser
+      if (hasWildcard) literalBackslashWildcardParser else literalBackslashParser
     } else {
-      escapedParser
+      if (hasWildcard) escapedWildcardParser else escapedParser
     }
     try {
       this.parseAll(parser, str) match {
@@ -1102,11 +1107,11 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches. Throws an exception if the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches, which is empty if no value matches. Returns null if there is no array at the first `[*]`. Throws an exception if the cast fails.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
-      * path - A string literal in JSONPath format that identifies the sub-variant to extract.
+      * path - A string expression in JSONPath format that identifies the sub-variant to extract.
       * type - An optional string literal naming the SQL type to cast the extracted sub-variant to.
           When omitted, it defaults to `variant`.
   """,
@@ -1133,11 +1138,11 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches, which is empty if no value matches. Returns null if there is no array at the first `[*]`.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
-      * path - A string literal in JSONPath format that identifies the sub-variant to extract.
+      * path - A string expression in JSONPath format that identifies the sub-variant to extract.
       * type - An optional string literal naming the SQL type to cast the extracted sub-variant to.
           When omitted, it defaults to `variant`.
   """,
