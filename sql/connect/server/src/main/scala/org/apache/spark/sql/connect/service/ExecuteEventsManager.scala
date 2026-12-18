@@ -184,11 +184,12 @@ case class ExecuteEventsManager(executeHolder: ExecuteHolder, clock: Clock) {
   def postStarted(): Unit = {
     assertStatus(List(ExecuteStatus.Pending), ExecuteStatus.Started)
     val request = executeHolder.request
+    val redactedPlan = executeHolder.redactedRequest.getPlan
     val plan: Message =
-      request.getPlan.getOpTypeCase match {
-        case proto.Plan.OpTypeCase.COMMAND => request.getPlan.getCommand
-        case proto.Plan.OpTypeCase.ROOT => request.getPlan.getRoot
-        case _ => request.getPlan
+      redactedPlan.getOpTypeCase match {
+        case proto.Plan.OpTypeCase.COMMAND => redactedPlan.getCommand
+        case proto.Plan.OpTypeCase.ROOT => redactedPlan.getRoot
+        case _ => redactedPlan
       }
 
     val event = SparkListenerConnectOperationStarted(

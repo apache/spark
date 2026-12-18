@@ -17,18 +17,22 @@
 
 package org.apache.spark.sql.execution.command
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2, KEY, VALUE}
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.VariableResolution
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
+import org.apache.spark.util.Utils
 
 /**
  * Command that runs
@@ -208,6 +212,38 @@ case class SetCommand(kv: Option[(String, Option[String])])
 
 object SetCommand {
   val VariableName = """hivevar:([^=]+)""".r
+
+  private val SetStatementPrefix = """(?i)\s*SET\b""".r
+
+  /**
+   * Returns the value of a `SET key=value` command whose key or value matches the redaction
+   * regexes.
+   */
+  private[sql] def valueToRedact(plan: LogicalPlan, conf: SQLConf): Option[String] = plan match {
+    case SetCommand(Some((key, Some(value))))
+        if value.nonEmpty && conf.redactOptions(Seq((key, value))).head._2 != value =>
+      Some(value)
+    case _ => None
+  }
+
+  /**
+   * Returns the given SQL text with the value of its `SET key=value` command redacted when the
+   * key or the value matches the redaction regexes. Only the text starting with `SET` is parsed.
+   */
+  private[sql] def redactValue(sparkSession: SparkSession, sqlText: String): String = {
+    val value = if (SetStatementPrefix.findPrefixOf(sqlText).isDefined) {
+      try {
+        valueToRedact(
+          sparkSession.sessionState.sqlParser.parsePlan(sqlText),
+          sparkSession.sessionState.conf)
+      } catch {
+        case NonFatal(_) => None
+      }
+    } else {
+      None
+    }
+    value.fold(sqlText)(sqlText.replace(_, Utils.REDACTION_REPLACEMENT_TEXT))
+  }
 }
 
 /**

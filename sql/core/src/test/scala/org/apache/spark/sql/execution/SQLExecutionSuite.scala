@@ -18,12 +18,13 @@
 package org.apache.spark.sql.execution
 
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.{ConcurrentLinkedQueue, Executors}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.collection.parallel.immutable.ParRange
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkConf, SparkContext, SparkEnv, SparkFunSuite}
 import org.apache.spark.launcher.SparkLauncher
@@ -422,6 +423,48 @@ class SQLExecutionSuite extends SparkFunSuite with SQLConfHelper {
         spark.sql(sqlStatement).collect()
         spark.sparkContext.listenerBus.waitUntilEmpty()
         assert(sqlExecutionDescription === s"SELECT '$REDACTION_REPLACEMENT_TEXT")
+      }
+    } finally {
+      spark.stop()
+    }
+  }
+
+  test("SPARK-63099: SQL execution description and details should redact the value of a " +
+      "SET command whose key matches spark.redaction.regex") {
+    val spark = SparkSession.builder().master("local[*]").appName("test").getOrCreate()
+    try {
+      val events = new ConcurrentLinkedQueue[SparkListenerSQLExecutionStart]()
+      spark.sparkContext.addSparkListener(new SparkListener {
+        override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+          case e: SparkListenerSQLExecutionStart => events.add(e)
+          case _ =>
+        }
+      })
+
+      def run(sqlStatement: String): Seq[SparkListenerSQLExecutionStart] = {
+        events.clear()
+        spark.sparkContext.setJobDescription(sqlStatement)
+        spark.sparkContext.setLocalProperty("callSite.long", sqlStatement)
+        spark.sql(sqlStatement).collect()
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+        events.asScala.toSeq
+      }
+
+      // One execution runs the command and the other collects its result.
+      val redacted = run("SET spark.my.password=hunter2value")
+      assert(redacted.size === 2)
+      redacted.foreach { e =>
+        assert(e.description === s"SET spark.my.password=$REDACTION_REPLACEMENT_TEXT")
+        assert(e.details === s"SET spark.my.password=$REDACTION_REPLACEMENT_TEXT")
+      }
+
+      Seq("SET spark.my.key=hunter2value", "SET spark.my.password=").foreach { sqlStatement =>
+        val kept = run(sqlStatement)
+        assert(kept.size === 2)
+        kept.foreach { e =>
+          assert(e.description === sqlStatement)
+          assert(e.details === sqlStatement)
+        }
       }
     } finally {
       spark.stop()

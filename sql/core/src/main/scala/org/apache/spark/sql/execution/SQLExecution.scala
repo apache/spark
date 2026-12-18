@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
+import scala.util.matching.Regex
 
 import org.apache.spark.{ErrorMessageFormat, JobArtifactSet, JobArtifactState, SparkContext, SparkEnv, SparkException, SparkThrowable, SparkThrowableHelper}
 import org.apache.spark.SparkContext.{SPARK_JOB_DESCRIPTION, SPARK_JOB_INTERRUPT_ON_CANCEL}
@@ -31,7 +32,7 @@ import org.apache.spark.internal.config.{SPARK_DRIVER_PREFIX, SPARK_EXECUTOR_PRE
 import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
-import org.apache.spark.sql.execution.command.DataWritingCommandExec
+import org.apache.spark.sql.execution.command.{DataWritingCommandExec, SetCommand}
 import org.apache.spark.sql.execution.datasources.v2.V2CommandExec
 import org.apache.spark.sql.execution.exchange.{PipelinedShuffleResultExec, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLExecutionEnd, SparkListenerSQLExecutionStart}
@@ -338,12 +339,16 @@ object SQLExecution extends Logging {
       val callSite = sc.getCallSite()
 
       val truncateLength = sc.conf.get(SQL_EVENT_TRUNCATE_LENGTH)
+      val setValuePattern = SetCommand
+        .valueToRedact(queryExecution.logical, sparkSession.sessionState.conf)
+        .map(value => Regex.quote(value).r)
 
       val desc = Option(sc.getLocalProperty(SPARK_JOB_DESCRIPTION))
         .filter(_ => truncateLength > 0)
         .map { sqlStr =>
-          val redactedStr = Utils
-            .redact(sparkSession.sessionState.conf.stringRedactionPattern, sqlStr)
+          val redactedStr = Utils.redact(
+            sparkSession.sessionState.conf.stringRedactionPattern,
+            Utils.redact(setValuePattern, sqlStr))
           redactedStr.substring(0, Math.min(truncateLength, redactedStr.length))
         }.getOrElse(callSite.shortForm)
 
@@ -367,7 +372,7 @@ object SQLExecution extends Logging {
               executionId = executionId,
               rootExecutionId = Some(rootExecutionId),
               description = desc,
-              details = callSite.longForm,
+              details = Utils.redact(setValuePattern, callSite.longForm),
               physicalPlanDescription = "",
               sparkPlanInfo = SparkPlanInfo.EMPTY,
               time = System.currentTimeMillis(),

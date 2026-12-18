@@ -18,14 +18,17 @@
 package org.apache.spark.sql.hive.thriftserver
 
 import java.sql.{ResultSet, SQLException}
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.hive.service.cli.{GetInfoType, HiveSQLException, OperationHandle}
 
 import org.apache.spark.{ErrorMessageFormat, TaskKilled}
-import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerTaskEnd}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.util.Utils.REDACTION_REPLACEMENT_TEXT
 
 trait ThriftServerWithSparkContextSuite extends SharedThriftServer {
 
@@ -268,6 +271,27 @@ trait ThriftServerWithSparkContextSuite extends SharedThriftServer {
         val owner = spark.sessionState.catalog.getTableMetadata(TableIdentifier(tableName)).owner
         assert(owner === testOwner)
       }
+    }
+  }
+
+  test("SPARK-63099: The statement of the operation events should redact the value of a " +
+      "SET command whose key matches spark.redaction.regex") {
+    val statements = new ConcurrentLinkedQueue[String]()
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case e: SparkListenerThriftServerOperationStart => statements.add(e.statement)
+        case _ =>
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      withJdbcStatement() { statement =>
+        statement.execute("SET spark.my.password=hunter2value")
+      }
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+      assert(statements.contains(s"SET spark.my.password=$REDACTION_REPLACEMENT_TEXT"))
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
     }
   }
 }
