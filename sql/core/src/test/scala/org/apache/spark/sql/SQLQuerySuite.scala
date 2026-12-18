@@ -3808,17 +3808,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-33084: Add jar support Ivy URI in SQL") {
     val sc = spark.sparkContext
     // transitive=false, only download specified jar
-    sql(s"ADD JAR ivy://org.springframework:spring-core:6.1.6?transitive=false")
+    sql("ADD JAR " +
+      withAdditionalRemoteRepos("ivy://org.springframework:spring-core:6.1.6?transitive=false"))
     assert(sc.listJars().exists(_.contains("org.springframework_spring-core-6.1.6.jar")))
     assert(!sc.listJars().exists(_.contains("org.springframework_spring-jcl-6.1.6.jar")))
 
     // default transitive=true, test download ivy URL jar return multiple jars
-    sql("ADD JAR ivy://org.awaitility:awaitility:4.2.1")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.awaitility:awaitility:4.2.1"))
     assert(sc.listJars().exists(_.contains("org.awaitility_awaitility-4.2.1.jar")))
     assert(sc.listJars().exists(_.contains("org.hamcrest_hamcrest-2.1.jar")))
 
-    sql("ADD JAR ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
-      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
+      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true"))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-api-5.10.2.jar")))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-params-5.10.2.jar")))
     assert(!sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-engine-5.10.2.jar")))
