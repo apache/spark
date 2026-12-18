@@ -376,16 +376,18 @@ object GeneratorNestedColumnAliasing {
         plan, attrToExtractValuesNotOnGenerator)
 
       // A FILE is not pruned, so a field extractor cannot be pushed into a FILE that the
-      // generator produces, such as an element of an `ARRAY<FILE>`, or a FILE that a lookup
-      // reads out of a field of the element, such as `d.files[0].uri`. Only a generator whose
-      // output holds a FILE can produce one, so the project list is walked only then. A FILE
-      // reached through struct fields alone is different: the collected chain ends at the FILE
-      // (see `collectNestedGetStructFields`), so `d.f.uri` pushes `d.f` into the generator.
+      // generator produces directly, such as an element of an `ARRAY<FILE>`: there is no field
+      // of the element to push the FILE out of. A FILE read out of a field of the element is
+      // different, even when a lookup reads it, such as `d.files[0].uri`: the pushed field is
+      // the one that holds the FILE (`docs.files`), the reads above the generator are redirected
+      // onto the retyped output, which then holds the array of FILEs, and the `hasStaleRead`
+      // check below keeps the input whole if a read is left on the old type. The project list is
+      // walked only when the generator output holds a FILE.
       val accessesGeneratorFileField =
         g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(_.isInstanceOf[FileType])) &&
           projectList.exists(_.exists {
             case GetStructField(c, _, _) if c.dataType.isInstanceOf[FileType] =>
-              !c.isInstanceOf[GetStructField] && c.references.intersect(generatorOutputSet).nonEmpty
+              c.isInstanceOf[Attribute] && c.references.subsetOf(generatorOutputSet)
             case _ => false
           })
       if (accessesGeneratorFileField) {

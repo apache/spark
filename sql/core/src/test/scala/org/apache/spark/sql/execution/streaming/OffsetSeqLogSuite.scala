@@ -126,6 +126,20 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
   }
 
+  test("SPARK-61985: old checkpoints take join cutoffs from conjuncts of any sign") {
+    val entry = SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS
+    val (_, offsets) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsets.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    val restored = new SQLConf
+    restored.setConf(entry, false)
+    OffsetSeqMetadata.setSessionConf(metadata, restored)
+    assert(restored.getConf(entry))
+
+    assert(!spark.sessionState.conf.getConf(entry))
+    assert(OffsetSeqMetadata(0, 0, spark.conf).conf.get(entry.key).contains("false"))
+  }
+
   test("streaming EXCEPT compatibility defaults to legacy behavior for old checkpoints") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
@@ -219,6 +233,25 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62947: old checkpoints keep reading a window struct as a timestamp") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END
+    assert(!metadata.conf.contains(entry.key))
+    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+    // The restored value replaces the session value.
+    val sessionConf = spark.sessionState.conf.clone()
+    sessionConf.setConf(entry, true)
+    OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
+    assert(!sessionConf.getConf(entry))
+  }
+
+  test("SPARK-62947: new checkpoints record reading the end of a window struct") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains("true"))
+  }
+
   test("SPARK-60632: regex pattern cost estimate is version 0 for old checkpoints") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
@@ -258,6 +291,19 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     sessionConf.setConfString(key.key, "true")
     OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
     assert(sessionConf.getConfString(key.key) === "true")
+  }
+
+  test("SPARK-60338: old checkpoints keep comparing Variants by their stored bytes") {
+    val entry = SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry) === "false")
+
+    val sessionConf = new SQLConf
+    sessionConf.setConfString(entry.key, "true")
+    OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
+    assert(sessionConf.getConfString(entry.key) === "false")
   }
 
   test("SPARK-60905: Python UDFs are expensive only for checkpoints that record it") {
