@@ -108,6 +108,20 @@ private[graph] object GraphErrors {
         "expectedType" -> toSQLType(expectedType)))
   }
 
+  def parameterTypeMismatchError(
+      parameter: String,
+      operation: String,
+      actualType: DataType,
+      expectedType: DataType): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_PARAMETER_TYPE_MISMATCH",
+      messageParameters = Map(
+        "parameter" -> parameter,
+        "operation" -> operation,
+        "actualType" -> toSQLType(actualType),
+        "expectedType" -> toSQLType(expectedType)))
+  }
+
   def columnAlreadyExistsError(columnName: String): AnalysisException = {
     new AnalysisException(
       errorClass = "COLUMN_ALREADY_EXISTS",
