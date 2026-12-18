@@ -17,8 +17,8 @@
 
 package org.apache.spark.sql.streaming
 
-import org.apache.spark.SparkException
-import org.apache.spark.sql.{AnalysisException, Dataset, KeyValueGroupedDataset}
+import org.apache.spark.{SparkException, SparkRuntimeException}
+import org.apache.spark.sql.{AnalysisException, Dataset, Encoder, KeyValueGroupedDataset}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.Update
 import org.apache.spark.sql.execution.streaming.operators.stateful.flatmapgroupswithstate.FlatMapGroupsWithStateExecHelper
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -309,6 +309,161 @@ class FlatMapGroupsWithStateWithInitialStateSuite extends StateStoreMetricsTest 
       assertNumStateRows(total = 2, updated = 2),
       StopStream
     )
+  }
+
+  // The key of the data is not nullable, while that of the initial state is NULL for one group.
+  private def nullKeyInitialState[K: Encoder]: KeyValueGroupedDataset[K, Long] =
+    spark.sql("SELECT IF(id = 3, NULL, id) AS k, id * 10 AS s FROM range(4)")
+      .groupBy("k").as[K, (java.lang.Long, Long)].mapValues(_._2)
+
+  private val nullKeyFunc =
+    (key: java.lang.Long, values: Iterator[java.lang.Long], state: GroupState[Long]) =>
+      Iterator((String.valueOf(key), values.size, state.get))
+
+  test("SPARK-63078: flatMapGroupsWithState - initial state - batch mode - " +
+      "NULL key only in the initial state") {
+    Seq(("true", "200"), ("false", "200"), ("false", "1")).foreach { case (aqe, partitions) =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.SHUFFLE_PARTITIONS.key -> partitions) {
+        val result = spark.range(3).select($"id".as("k"))
+          .groupBy("k").as[java.lang.Long, java.lang.Long]
+          .flatMapGroupsWithState(Update, NoTimeout(), nullKeyInitialState[java.lang.Long])(
+            nullKeyFunc)
+        checkAnswer(result.toDF(),
+          Seq(("0", 1, 0L), ("1", 1, 10L), ("2", 1, 20L), ("null", 0, 30L)).toDF())
+        val mapped = spark.range(3).select($"id".as("k"))
+          .groupBy("k").as[java.lang.Long, java.lang.Long]
+          .mapGroupsWithState(NoTimeout(), nullKeyInitialState[java.lang.Long]) {
+            (key: java.lang.Long, values: Iterator[java.lang.Long], state: GroupState[Long]) =>
+              (String.valueOf(key), values.size, state.get)
+          }
+        checkAnswer(mapped.toDF(),
+          Seq(("0", 1, 0L), ("1", 1, 10L), ("2", 1, 20L), ("null", 0, 30L)).toDF())
+
+        // A key of a primitive type cannot hold the NULL key of the initial state.
+        val primitive = spark.range(3).select($"id".as("k"))
+          .groupBy("k").as[Long, java.lang.Long]
+          .flatMapGroupsWithState(Update, NoTimeout(), nullKeyInitialState[Long]) {
+            (key: Long, values: Iterator[java.lang.Long], state: GroupState[Long]) =>
+              Iterator((key.toString, values.size, state.get))
+          }
+        checkError(
+          exception = intercept[SparkRuntimeException](primitive.collect()),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          sqlState = "42000",
+          parameters = Map("walkedTypePath" -> "\n- root class: \"long\"\n"))
+      }
+    }
+  }
+
+  test("SPARK-63078: flatMapGroupsWithState and mapGroupsWithState - initial state - " +
+      "batch mode - keys equal but stored differently") {
+    Seq(("true", "200"), ("false", "200"), ("false", "1")).foreach { case (aqe, partitions) =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.SHUFFLE_PARTITIONS.key -> partitions) {
+        // 0.0 and -0.0 are equal, but their bits differ.
+        val data = Seq(0.0, 1.0).toDF("k").groupBy("k").as[Double, Double]
+        val initialState = Seq((-0.0, 5L), (1.0, 7L), (2.0, 9L)).toDF("k", "s")
+          .groupBy("k").as[Double, (Double, Long)].mapValues(_._2)
+        val expected = Seq(("0.0", 1, Some(5L)), ("1.0", 1, Some(7L)), ("2.0", 0, Some(9L))).toDF()
+        val flatMapped = data.flatMapGroupsWithState(Update, NoTimeout(), initialState) {
+          (key: Double, values: Iterator[Double], state: GroupState[Long]) =>
+            Iterator((key.toString, values.size, state.getOption))
+        }
+        checkAnswer(flatMapped.toDF(), expected)
+        val mapped = data.mapGroupsWithState(NoTimeout(), initialState) {
+          (key: Double, values: Iterator[Double], state: GroupState[Long]) =>
+            (key.toString, values.size, state.getOption)
+        }
+        checkAnswer(mapped.toDF(), expected)
+      }
+    }
+  }
+
+  Seq(true, false).foreach { alwaysNullable =>
+    test("SPARK-63078: flatMapGroupsWithState - initial state - NULL key only in the " +
+        s"initial state - stateful operator output always nullable: $alwaysNullable") {
+      // Unless the stateful operator's output is always nullable, the key of the data is not.
+      withSQLConf(
+          SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> alwaysNullable.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+        val inputData = MemoryStream[Long]
+        val result = inputData.toDF().select($"value".as("k"))
+          .groupBy("k").as[java.lang.Long, java.lang.Long]
+          .flatMapGroupsWithState(Update, NoTimeout(), nullKeyInitialState[java.lang.Long])(
+            nullKeyFunc)
+        testStream(result, Update)(
+          AddData(inputData, 0L, 1L, 2L),
+          CheckNewAnswer(("0", 1, 0L), ("1", 1, 10L), ("2", 1, 20L), ("null", 0, 30L)),
+          StopStream
+        )
+      }
+    }
+  }
+
+  Seq(true, false).foreach { alwaysNullable =>
+    test("SPARK-63078: flatMapGroupsWithState - initial state - NULL key only in the initial " +
+        s"state, primitive key - stateful operator output always nullable: $alwaysNullable") {
+      withSQLConf(
+          SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> alwaysNullable.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+        val inputData = MemoryStream[Long]
+        val result = inputData.toDF().select($"value".as("k"))
+          .groupBy("k").as[Long, java.lang.Long]
+          .flatMapGroupsWithState(Update, NoTimeout(), nullKeyInitialState[Long]) {
+            (key: Long, values: Iterator[java.lang.Long], state: GroupState[Long]) =>
+              Iterator((key.toString, values.size, state.get))
+          }
+        testStream(result, Update)(
+          AddData(inputData, 0L, 1L, 2L),
+          ExpectFailure[SparkRuntimeException](e =>
+            assert(e.asInstanceOf[SparkRuntimeException].getCondition ==
+              "NOT_NULL_ASSERT_VIOLATION")))
+      }
+    }
+  }
+
+  Seq(true, false).foreach { alwaysNullable =>
+    test("SPARK-63078: flatMapGroupsWithState - initial state - NULL key only in the " +
+        s"initial state times out - stateful operator output always nullable: $alwaysNullable") {
+      // The NULL key's state times out in a later batch, which reads the key from the state
+      // store, and no longer cogroups the data with the initial state.
+      val stateFunc =
+        (key: java.lang.Long, values: Iterator[java.lang.Long], state: GroupState[Long]) => {
+          if (state.hasTimedOut) {
+            state.remove()
+            Iterator((String.valueOf(key), "timeout"))
+          } else {
+            state.update(state.getOption.getOrElse(0L) + values.size)
+            state.setTimeoutDuration("10 seconds")
+            Iterator((String.valueOf(key), state.get.toString))
+          }
+        }
+      withSQLConf(
+          SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> alwaysNullable.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+        val clock = new StreamManualClock
+        val inputData = MemoryStream[Long]
+        val result = inputData.toDF().select($"value".as("k"))
+          .groupBy("k").as[java.lang.Long, java.lang.Long]
+          .flatMapGroupsWithState(Update, ProcessingTimeTimeout(),
+            nullKeyInitialState[java.lang.Long])(stateFunc)
+        testStream(result, Update)(
+          StartStream(Trigger.ProcessingTime("1 second"), triggerClock = clock),
+          AddData(inputData, 0L, 1L, 2L),
+          AdvanceManualClock(1 * 1000),
+          CheckNewAnswer(("0", "1"), ("1", "11"), ("2", "21"), ("null", "30")),
+          AdvanceManualClock(10 * 1000),
+          AddData(inputData, 5L), // the states of the other keys time out
+          AdvanceManualClock(1 * 1000),
+          CheckNewAnswer(("5", "1"), ("0", "timeout"), ("1", "timeout"), ("2", "timeout"),
+            ("null", "timeout")),
+          StopStream
+        )
+      }
+    }
   }
 
   testWithAllStateVersions("flatMapGroupsWithState - initial state - processing time timeout") {

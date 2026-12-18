@@ -928,7 +928,8 @@ class SparkConnectPlanner private (
         new FlatMapGroupsWithState(
           udf.function
             .asInstanceOf[(Any, Iterator[Any], LogicalGroupState[Any]) => Iterator[Any]],
-          udf.inputDeserializer(ds.groupingAttributes),
+          // The key of a group may come from the initial state, as in a cogroup.
+          CoGroup.keyDeserializer(udf.inEnc.deserializer, ds.groupingAttributes),
           ds.valueDeserializer,
           ds.groupingAttributes,
           ds.dataAttributes,
@@ -1034,9 +1035,7 @@ class SparkConnectPlanner private (
 
     val mapped = CoGroup(
       udf.function.asInstanceOf[(Any, Iterator[Any], Iterator[Any]) => IterableOnce[Any]],
-      // The `leftGroup` and `rightGroup` are guaranteed te be of same schema, so it's safe to
-      // resolve the `keyDeserializer` based on either of them, here we pick the left one.
-      udf.inputDeserializer(left.groupingAttributes),
+      CoGroup.keyDeserializer(udf.inEnc.deserializer, left.groupingAttributes),
       left.valueDeserializer,
       right.valueDeserializer,
       left.groupingAttributes,

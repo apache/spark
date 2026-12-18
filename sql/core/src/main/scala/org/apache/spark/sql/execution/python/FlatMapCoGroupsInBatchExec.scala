@@ -81,7 +81,7 @@ trait FlatMapCoGroupsInBatchExec extends SparkPlan with BinaryExecNode with Pyth
 
         val leftGrouped = groupAndProject(leftData, leftGroup, left.output, leftDedup)
         val rightGrouped = groupAndProject(rightData, rightGroup, right.output, rightDedup)
-        val data = new CoGroupedIterator(leftGrouped, rightGrouped, leftGroup)
+        val data = new CoGroupedIterator(leftGrouped, rightGrouped, leftGroup, rightGroup)
           .map { case (_, l, r) => (l, r) }
 
         val runner = new CoGroupedArrowPythonRunner(
