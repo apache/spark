@@ -48,7 +48,7 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
 abstract class StreamingJoinSuite
@@ -4033,42 +4033,42 @@ abstract class StreamingLeftSemiJoinSuite extends StreamingLeftSemiJoinBase {
 
 // Concrete single-mode suites for parallel CI execution and failure isolation.
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithoutVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithoutVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithoutVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithoutVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }

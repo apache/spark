@@ -263,7 +263,7 @@ private[sql] object CharVarcharReadNormalization {
       trustNestedNotNull: Boolean = CharVarcharUtils.trustsNestedNotNull(SQLConf.get))
       : Option[CharVarcharReadNormalization] = {
     val columns = output.zipWithIndex.flatMap { case (attr, ordinal) =>
-      CharVarcharUtils.getRawType(attr.metadata)
+      CharVarcharUtils.getRawType(attr.dataType, attr.metadata)
         .map(pruneRawType(_, attr.dataType))
         .filter(needsNormalization(_, mode))
         .map(NormalizedColumn(ordinal, _))

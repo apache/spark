@@ -71,19 +71,14 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
   final def inferSchema(
       sparkSession: SparkSession,
       inputPaths: Seq[FileStatus],
-      parsedOptions: CSVOptions,
-      supportsArchiveScan: Boolean): Option[StructType] = {
+      parsedOptions: CSVOptions): Option[StructType] = {
     parsedOptions.singleVariantColumn match {
       case Some(columnName) => Some(StructType(Array(StructField(columnName, VariantType))))
       case None =>
         val hasArchive = parsedOptions.archiveFormatEnabled &&
           inputPaths.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-        if (hasArchive && supportsArchiveScan) {
+        if (hasArchive) {
           Some(inferWithArchives(sparkSession, inputPaths, parsedOptions))
-        } else if (hasArchive) {
-          // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
-          // mis-read raw archive bytes as CSV.
-          None
         } else if (inputPaths.nonEmpty) {
           Some(infer(sparkSession, inputPaths, parsedOptions))
         } else {
