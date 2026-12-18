@@ -54,10 +54,8 @@ class IsIgnoredFileTests(unittest.TestCase):
     def test_agent_docs_are_ignored(self):
         for path in [
             "AGENTS.md",
-            "AGENTS.override.md",
             "CLAUDE.md",
             "python/pyspark/ml/connect/AGENTS.md",
-            "python/pyspark/ml/connect/AGENTS.override.md",
             ".agents/pr-workflow.md",
             "sql/core/.agents/x.md",
             ".ignore",
@@ -283,10 +281,14 @@ class ModuleDefinitionsTests(unittest.TestCase):
         for directory, name in itertools.product(dirs, sorted(names)):
             path = directory + name
             with self.subTest(path=path):
-                is_instruction = os.path.basename(path) in agent_docs_lint.NAMES
+                basename = os.path.basename(path)
+                is_instruction = basename in agent_docs_lint.NAMES
                 is_input = is_instruction or agent_docs_lint.is_detail_file(path)
                 self.assertEqual(modules.lint_agent_docs.contains_file(path), is_input)
-                self.assertEqual(modules.is_ignored_file(path), is_input)
+                self.assertEqual(
+                    modules.is_ignored_file(path),
+                    is_input and basename != "AGENTS.override.md",
+                )
 
     def test_udf_worker_changes_select_core_catalyst_sql_and_root(self):
         changed_modules = determine_modules_for_files(
