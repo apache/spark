@@ -51,9 +51,10 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                             checkpoint keeps, turns it off: such a checkpoint keeps the earlier
  *                             eviction in every batch, so that a batch that it runs again evicts
  *                             what its first attempt evicted.
- * @param evictByOppositeKey with a watermark in the equality keys, the left input is evicted by
- *                           the first watermarked key of the right input, see
- *                           [[StreamingJoinHelper.stateKeyOrdinalForWatermark]].
+ * @param evictByOppositeKey with a watermark in the equality keys, the left input can move from
+ *                           the shared key to the right input's watermarked key at another
+ *                           position, as [[StreamingJoinHelper.stateKeyOrdinalForWatermark]]
+ *                           decides.
  *                           `spark.sql.streaming.join.legacy.evictBothInputsBySharedKey`, which a
  *                           restored checkpoint keeps, turns it off.
  * @param inexactTermsAsExact the cutoffs count whole days and casts to numbers as exact, see
@@ -389,9 +390,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
 
   /**
    * Find the ordinal of the equality key whose watermark evicts the state of the right input, of
-   * the left input too when the right keys have no watermarked column, and of both inputs in the
-   * legacy mode and in a restored checkpoint; see [[stateKeyOrdinalForWatermark]]. State format
-   * version 4 orders the state of both inputs by it.
+   * the left input too unless [[stateKeyOrdinalForWatermark]] moves it to another key, and of
+   * both inputs in the legacy mode and in a restored checkpoint. State format version 4 orders
+   * the state of both inputs by it.
    *
    * Join keys of both sides generate rows of the same fields, that is, same sequence of data
    * types. If one side (say left side) has a column (say timestamp) that has a watermark on it,
@@ -430,6 +431,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * TODO: [SPARK-62883] A right input whose left keys carry no watermark keeps its own watermarked
    *  key, which the left input's later rows are not late-filtered on, so the join can still lose
    *  matches.
+   * TODO: [SPARK-62002] When the right input's watermarked column is in the right keys only
+   *  shifted or truncated, as in `lb = rb + INTERVAL 1 HOUR`, no right key is that column, so the
+   *  left input keeps the shared key and can still lose matches.
    */
   def stateKeyOrdinalForWatermark(
       forLeftInput: Boolean,
@@ -520,8 +524,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   }
 
   /**
-   * The signs of the fields of each constant by which `e` shifts a column that late-row filtering
-   * of `other` compares, or the end of such a window, if `e` is such a shift.
+   * The signs of the fields of each constant by which `e` shifts a column of `otherOutput` that
+   * late-row filtering compares, or the end of such a window, if `e` is such a shift.
    */
   private def shiftOfLateFilteredColumn(
       e: Expression,

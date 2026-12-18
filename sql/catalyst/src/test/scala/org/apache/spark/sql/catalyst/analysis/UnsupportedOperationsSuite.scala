@@ -1112,9 +1112,10 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       }
     }
 
-    // Eviction evicts both inputs by `la`, the first watermarked key, so a later right row with
-    // `rb` above the watermark can match an evicted left row. The check does not decide a key on
-    // a column without a watermark yet, see SPARK-62794 and SPARK-61989.
+    // A new checkpoint evicts the left input by `lb = rb` and the right input by `la = ra`, which
+    // the check accepts. A checkpoint that keeps the shared key evicts both inputs by `la = ra`,
+    // which can lose matches of the left input; for such a checkpoint the check does not decide
+    // the key on `ra`, a column without a watermark, yet, see SPARK-62794.
     val la = AttributeReference("la", TimestampType)().withMetadata(watermarkMetadata)
     val lb = AttributeReference("lb", TimestampType)()
     val ra = AttributeReference("ra", TimestampType)()
@@ -1946,7 +1947,7 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
   // With watermarks on la and rb, the left input of `lb = rb AND la = rb` keeps the shared key
   // la = rb, as the right key there is the right watermarked column: a later right row matches
   // only left rows above the watermark, so the left input has a cutoff on la and the check
-  // accepts the aggregation, as it does in the base branch. The same holds when that right key is
+  // accepts the aggregation, as earlier versions did. The same holds when that right key is
   // the watermarked column shifted forward, but not shifted backward.
   test("join output watermark: a left input that keeps the shared key") {
     val lb = AttributeReference("lb", TimestampType)()

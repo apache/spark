@@ -916,8 +916,10 @@ case class StreamingSymmetricHashJoinExec(
 
     // Without the setting, only a NULL in a key that eviction reads is skipped: the watermarked key
     // that orders the state, as before Spark 4.5, and the key that evicts this input when it is
-    // another one, see StreamingJoinHelper.stateKeyOrdinalForWatermark. A NULL there is never at
-    // or below the watermark, so eviction would never remove such a row.
+    // another one, see StreamingJoinHelper.stateKeyOrdinalForWatermark. A NULL there never
+    // satisfies `key <= watermark`, so such a row is handled as one that fails the pre-join filter
+    // instead of being stored. The predicates that evict by the other key also remove such a row
+    // that the legacy mode stored, see anotherKeyValuePredicateFunc.
     private[this] val hasNullKey: UnsafeRow => Boolean =
       if (!conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)) {
         key => (joinKeyOrdinalForWatermark ++ evictionKeyOrdinal).exists(key.isNullAt)

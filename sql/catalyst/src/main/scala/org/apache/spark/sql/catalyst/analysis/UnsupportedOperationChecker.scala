@@ -199,11 +199,11 @@ object UnsupportedOperationChecker extends Logging {
    * constant that moves it forward, the join's output watermark accounts for the shift
    * (SPARK-62839), and other keys are not checked yet (SPARK-62766). The exception is a left input
    * that a new checkpoint evicts by the right input's watermarked key at another position, whose
-   * side of that key is not its event time or a shift of it that the join accounts for, see
-   * [[StreamingJoinHelper.keyBoundsEventTime]]: it is rejected as `EVICTED_BY_ANOTHER_KEY`. For a
-   * query restarted from a checkpoint that keeps the join reporting the watermark itself for such a
-   * key, it logs a warning, as a later stateful operator can drop joined rows of that input as
-   * late.
+   * side of that key [[StreamingJoinHelper.keyBoundsEventTime]] rejects, such as a shift of its
+   * event time by months: it is rejected as `EVICTED_BY_ANOTHER_KEY`. For a query restarted from
+   * a checkpoint that keeps the join reporting the watermark itself for a key that is the input's
+   * event time plus one constant that moves it forward, it logs a warning, as a later stateful
+   * operator can drop joined rows of that input as late.
    */
   def checkStreamStreamJoinOutputWatermark(plan: LogicalPlan): Unit = {
     // Only a stream-stream join can be reported, and one without an equality predicate fails in
@@ -276,9 +276,9 @@ object UnsupportedOperationChecker extends Logging {
   // not decide such an input: when the key is the input's event time plus one constant, the
   // join's output watermark is lowered by the shift (SPARK-62839), and other keys are not checked
   // yet (SPARK-62766). A left input evicted by another key, the right input's watermarked one,
-  // has no cutoff on its event time unless its side of that key is the event time, or a shift of
-  // it whose state watermark the join reports exactly, see
-  // [[StreamingJoinHelper.keyBoundsEventTime]].
+  // has no cutoff on its event time unless [[StreamingJoinHelper.keyBoundsEventTime]] accepts its
+  // side of that key: a watermarked column of it, or its event time shifted by one constant that
+  // never moves it forward or by which the join lowers the state watermark that it reports.
   // Otherwise, an input that eviction removes by its event time has a cutoff on it. One that
   // eviction removes by another column, which the condition bounds, has none, since
   // its state keeps rows of any event time, and neither has one that eviction never removes.

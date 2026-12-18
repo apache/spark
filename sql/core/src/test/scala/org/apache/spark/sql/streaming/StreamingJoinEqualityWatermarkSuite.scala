@@ -44,14 +44,16 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
   }
 
   // The watermarks are on different equality keys: la on the left and rb on the right. A
-  // negative left b gives a NULL lb.
-  private def crossedKeyJoin(joinType: String = "full_outer")
+  // negative left b gives a NULL lb. With `lbFirst`, the left input outputs lb before la, so its
+  // columns are not in join-key order.
+  private def crossedKeyJoin(joinType: String = "full_outer", lbFirst: Boolean = false)
       : (MemoryStream[(Int, Int)], MemoryStream[(Int, Int)], DataFrame) = {
     val leftInput = MemoryStream[(Int, Int)]
     val rightInput = MemoryStream[(Int, Int)]
+    val la = timestamp_seconds($"a").as("la")
+    val lb = when($"b" >= 0, timestamp_seconds($"b")).as("lb")
     val left = leftInput.toDF().toDF("a", "b")
-      .select(timestamp_seconds($"a").as("la"),
-        when($"b" >= 0, timestamp_seconds($"b")).as("lb"))
+      .select((if (lbFirst) Seq(lb, la) else Seq(la, lb)): _*)
       .withWatermark("la", "10 seconds")
     val right = rightInput.toDF().toDF("a", "b")
       .select(timestamp_seconds($"a").as("ra"), timestamp_seconds($"b").as("rb"))
@@ -90,12 +92,16 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
   // (5, 50) at watermark 40, although a later right row (5, 50) still matches it. The restart
   // variant matters only for state format 4, whose first micro-batch after a restart reads its
   // state differently, see SPARK-62038; state formats 2 and 3 read their state the same way.
+  // State format 4 evicts the left input by a scan that tests lb in each stored row, which the
+  // variant whose left input outputs lb before la tells apart from testing the second column.
   for {
-    (version, restart) <- Seq((2, false), (3, false), (4, false), (4, true))
+    (version, restart, lbFirst) <- Seq((2, false, false), (3, false, false), (4, false, false),
+      (4, true, false), (4, false, true))
   } {
-    test(s"equality eviction follows the opposite watermark, V$version restart=$restart") {
+    val order = if (lbFirst) " lbFirst" else ""
+    test(s"equality eviction follows the opposite watermark, V$version restart=$restart$order") {
       withJoinConf(version) {
-        val (leftInput, rightInput, joined) = crossedKeyJoin()
+        val (leftInput, rightInput, joined) = crossedKeyJoin(lbFirst = lbFirst)
         withTempDir { checkpoint =>
           val restartActions = if (restart) {
             Seq(StopStream, StartStream(checkpointLocation = checkpoint.getCanonicalPath))
@@ -124,6 +130,26 @@ class StreamingJoinEqualityWatermarkSuite extends StreamTest {
               Row(70, 100, null, null), Row(null, null, 80, 50), Row(null, null, 70, 50))
           )): _*)
         }
+      }
+    }
+  }
+
+  // The right input is evicted by la = ra, the left input's watermarked key, not by its own
+  // watermarked rb: at eviction watermark 60, right (80, 50) stays, and the later left row
+  // (80, 50), which is not late on la, matches it. Eviction by rb would have emitted that right
+  // row as unmatched and lost the match.
+  for (version <- Seq(2, 3)) {
+    test(s"the right input is evicted by the left input's watermarked key, V$version") {
+      withJoinConf(version) {
+        val (leftInput, rightInput, joined) = crossedKeyJoin()
+        testStream(joined)(
+          MultiAddData(leftInput, (70, 70))(rightInput, (80, 50), (90, 70)),
+          CheckNewAnswer(),
+          // The watermark is 60 here, so this micro-batch evicts with it.
+          AddData(leftInput, (75, 75)),
+          CheckNewAnswer(),
+          AddData(leftInput, (80, 50)),
+          CheckNewAnswer(Row(80, 50, 80, 50)))
       }
     }
   }

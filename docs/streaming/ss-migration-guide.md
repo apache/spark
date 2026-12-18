@@ -173,9 +173,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   including a key column that the input computes from its event time, are not checked yet (see
   [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)), except a left input evicted
   by another key, as the entry below on equality keys of different watermarks describes. A query
-  restarted from a
-  checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
-  logs a warning for it that names the input and the key; starting the query from a new checkpoint
+  restarted from a checkpoint written before Spark 4.5 keeps the earlier output watermark for a key
+  that is the input's event-time column plus one constant that moves it forward, so Spark logs a
+  warning for it that names the input and the key; starting the query from a new checkpoint
   location fixes it. Nor is an input whose event time reaches the later operator only through an
   operator that computes it, such as a typed map or mapInPandas, through a value computed from
   columns of both inputs of the join, such as `least(leftTime, rightTime)` or a struct of both
@@ -304,9 +304,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     at its first micro-batch when it follows such a join and its event time can come from the
     left input, as that input's state keeps rows of any event time, with
     `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.EVICTED_BY_ANOTHER_KEY`, unless the left
-    input's side of that key is its event time, or that event time shifted by a constant that
-    the join's output watermark accounts for. Move the right input's watermark to its side of the
-    equality on which the left watermark is set, such as `ra` for `la = ra`.
+    input's side of that key is a watermarked column of it, such as its event time or window, or
+    its event time shifted by one constant of known length, as the entry above on such keys lists,
+    that never moves it forward or that the join's output watermark accounts for. A shift by
+    months or by `timestampadd` in `DAY` or a longer unit fails. Move the right input's watermark
+    to its side of the equality on which the left watermark is set, such as `ra` for `la = ra`.
   - Restarted queries: a query restarted from a checkpoint of an earlier version keeps evicting
     both inputs by the same key in every micro-batch. Start it from a new checkpoint to use the
     new eviction.

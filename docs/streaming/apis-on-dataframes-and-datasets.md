@@ -1920,12 +1920,17 @@ Some of them are as follows.
     its event time, are not checked yet (see
     [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). The exception is a left
     input that the join evicts by the right input's watermarked key at another position than the
-    left input's watermarked key, whose side of that key is not its event time or such a shift
-    of it: it fails, so move the right input's watermark to its side of the equality on which the
-    left input's watermark is set. A query restarted from a
-    checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
-    logs a warning for it that names the input and the key; starting the query from a new checkpoint
-    location fixes it. Nor is an input whose event time reaches the later operator only through an
+    left input's watermarked key. It passes when its side of that key is a watermarked column of
+    it, such as its event time or window, or its event time shifted by one day-time interval,
+    calendar interval without months or `timestampadd` in a unit up to `HOUR` that never moves it
+    forward, or that moves it forward, as the join's output watermark accounts for such a shift.
+    Any other side of that key, such as a shift by months or by `timestampadd` in `DAY` or a longer
+    unit, or an expression that can take another column, such as `coalesce(lc, lt)`, fails; move
+    the right input's watermark to its side of the equality on which the left input's watermark is
+    set. A query restarted from a checkpoint written before Spark 4.5 keeps the earlier output
+    watermark for a key that is the input's event-time column plus one constant that moves it
+    forward, so Spark logs a warning for it that names the input and the key; starting the query
+    from a new checkpoint location fixes it. Nor is an input whose event time reaches the later operator only through an
     operator that computes it, such as a typed map or mapInPandas, through a value computed from
     columns of both inputs of the join, such as `least(leftTime, rightTime)` or a struct of both
     inputs' columns, or through a stateful operator that does not drop late rows by it, such as
