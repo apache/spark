@@ -1161,10 +1161,11 @@ case class EnsureRequirements(
         // expressions, so they are composed rather than replaced. The two index spaces differ
         // whenever `g` already projects, which happens on two paths. `resolveChild` projects a
         // co-partitioned child onto its cluster keys before the pairing declines, and the two
-        // derivations disagree about which positions those are. `positionsCoveringClusterKeys`
-        // also keeps an expression that *is* a cluster key, where `KeyedShuffleSpec.keyPositions`
-        // reads an expression's reference. And a re-run reads the positions off a report an
-        // earlier pass already projected.
+        // derivations disagree about which positions those are. `projectablePositions` keeps only
+        // the covering positions that are functions of the cluster keys: an expression whose
+        // reference is a cluster key, the expression itself, or a transform argument, where
+        // `KeyedShuffleSpec.keyPositions` reads only references. And a re-run reads the positions
+        // off a report an earlier pass already projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
         val newGroupPartitions = GroupPartitionsExec(
           g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)
@@ -1346,8 +1347,8 @@ case class EnsureRequirements(
    * A [[KeyedPartitioning]] that can satisfy the distribution, and how it gets there.
    *
    * @param satisfiesAsIs whether it satisfies with no [[GroupPartitionsExec]] at all
-   * @param positions the partition expression positions covering a cluster key, which is what a
-   *                  node would project it to
+   * @param positions the partition expression positions `projectablePositions` keeps; a node
+   *                  projects the member onto them
    */
   private case class AdmittedMember(
       partitioning: KeyedPartitioning,
@@ -1362,7 +1363,7 @@ case class EnsureRequirements(
       keyedPartitionings: Seq[KeyedPartitioning],
       distribution: Distribution): Option[KeyedResolution] = {
     // Which members can satisfy the distribution at all, and which of their partition expression
-    // positions cover a cluster key. Nothing here touches a partition key.
+    // positions `projectablePositions` keeps. Nothing here touches a partition key.
     //
     // Both questions are asked, because neither implies the other. `satisfies` is the strict one,
     // and it also enforces `requiredNumPartitions`. `keysMaySatisfy` ignores the count and allows a
@@ -1375,22 +1376,22 @@ case class EnsureRequirements(
     // only for a member this loop then rejects. Every other case short-circuits: a non-grouped one
     // never reaches it through `satisfies0`, a wrong partition count stops before `satisfies0`, and
     // when either `keysSatisfy` or `keysCanSatisfy`'s projection question says yes the `||` above
-    // stops. What is left is a grouped member whose keys match neither way, and the second
-    // derivation there reads a partition key only in the shape where the two position derivations
-    // disagree, an expression that *is* a cluster key while its references are not.
+    // stops. What is left is a grouped member whose keys match neither way. `keysCanSatisfy`
+    // found no positions to project onto, so neither derivation reads a partition key for it.
     //
     // The positions are only computed for a member that can satisfy. For one that cannot, no
     // position would be covered, and an empty set means something else there.
     val admitted = keyedPartitionings.flatMap { k =>
       val satisfies = k.satisfies(distribution)
       if (satisfies || k.keysMaySatisfy(distribution)) {
-        // Every position survives when the distribution names no cluster keys, since then
-        // nothing needs projecting. Keeping a position is only sound because `keysSatisfy`'s
-        // subset branch also requires one reference per expression, so a kept expression is a
-        // function of a single cluster key and coalescing on the projected keys cannot put rows
-        // that share a cluster key on different partitions.
+        // Every position survives when the distribution names no cluster keys, since then nothing
+        // needs projecting. For a clustering, only `projectablePositions` survive: a covering
+        // position that also reads a non-key column, e.g. `bucket(4, x + y)` under a clustering on
+        // `x` and `b`, is dropped. A member admitted without a projection has every expression a
+        // function of the keys, so all its covering positions survive. Coalescing on the projected
+        // keys then cannot put rows sharing a cluster key on different partitions.
         val positions = distribution match {
-          case c: ClusteredDistribution => k.positionsCoveringClusterKeys(c)
+          case c: ClusteredDistribution => k.projectablePositions(c)
           case _ => k.expressions.indices.to(BitSet)
         }
         // A member covering no position is skipped rather than projected onto nothing, which would
