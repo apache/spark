@@ -179,8 +179,14 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // inserting into (i.e. using the same compression).
       // If the one of the provider is [[FileDataSourceV2]] and the other one is its corresponding
       // [[FileFormat]], the two providers are considered compatible.
+      // SPARK-44677: native ORC can also append to a table created with a Hive ORC data source
+      // name, for a seamless migration from the deprecated Hive ORC implementation.
       val existingV1Provider = fallBackV2ToV1(existingProvider)
-      if (!isCompatibleFileFormat(existingV1Provider, fallBackV2ToV1(specifiedProvider))) {
+      val specifiedV1Provider = fallBackV2ToV1(specifiedProvider)
+      val isHiveOrcMigrationAppend =
+        DataSource.isHiveOrcDataSourceName(existingTable.provider.get) &&
+          DataSource.isHiveOrcMigrationAppend(existingV1Provider, specifiedV1Provider)
+      if (existingV1Provider != specifiedV1Provider && !isHiveOrcMigrationAppend) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
           tableIdentWithDB.nameParts, existingTable.provider.get, tableDesc.provider.get)
       }
@@ -309,9 +315,6 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       case f: FileDataSourceV2 => f.fallbackFileFormat
       case _ => cls
     }
-
-  private def isCompatibleFileFormat(existing: Class[_], specified: Class[_]): Boolean =
-    existing == specified || DataSource.isHiveOrcMigrationAppend(existing, specified)
 
   // FILE is not comparable, so it cannot be a partition, bucket, bucket sort or clustering column.
   private def checkNoFileTypeInComparableColumns(
