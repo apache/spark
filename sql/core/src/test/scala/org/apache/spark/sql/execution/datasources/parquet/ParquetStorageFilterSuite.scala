@@ -42,7 +42,7 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.{ParquetFileReader, ParquetFileWriter, ParquetInputFormat, ParquetOutputFormat, ParquetWriter}
 import org.apache.parquet.hadoop.metadata.{ColumnChunkMetaData, CompressionCodecName, ParquetMetadata}
 import org.apache.parquet.hadoop.util.{HadoopInputFile, HadoopOutputFile}
-import org.apache.parquet.schema.MessageTypeParser
+import org.apache.parquet.schema.{MessageType, MessageTypeParser}
 import org.mockito.ArgumentMatchers.{any, anyInt}
 import org.mockito.Mockito.{doAnswer, doThrow, spy}
 import org.mockito.invocation.InvocationOnMock
@@ -651,7 +651,7 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
         createFilter(Seq(GreaterThanOrEqual(key, Literal(10L))), requested)
       def read(key: Expression): Unit = readAll(path, filterOn(key))._2.close()
       def assertPropagates(thrown: SparkException, original: Class[_]): Unit = {
-        assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown),
+        assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown, skipUpgradeErrors = false),
           s"ignoreCorruptFiles must not be able to read this as a corrupt file; got $thrown")
         assert(original.isInstance(thrown.getCause) &&
           thrown.getCause.getMessage.contains("refuses 7"),
@@ -682,7 +682,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       val internal = intercept[UnknownError] {
         read(OnKey(bound, at = 7L, error = new InternalError(_)))
       }
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(internal) &&
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(internal,
+          skipUpgradeErrors = false) &&
         internal.getCause.isInstanceOf[InternalError], s"got $internal")
 
       // An AssertionError is not fatal, so the reader falls back on it as on any other error.
@@ -747,7 +748,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
     Seq(new InternalError("expression"), under(1, new InternalError("expression"))).foreach { e =>
       val thrown = intercept[UnknownError](rethrow(e, fromRead = false))
       assert(thrown.getCause.isInstanceOf[InternalError], s"got $thrown")
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown), s"got $thrown")
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown,
+          skipUpgradeErrors = false), s"got $thrown")
     }
     fallsBack(new AssertionError("not fatal"), fromRead = false)
 
@@ -826,7 +828,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
           }
         }
         assert(killed.getMessage.contains("task kill") &&
-          !DataSourceUtils.shouldIgnoreCorruptFileException(killed), s"got $killed")
+          !DataSourceUtils.shouldIgnoreCorruptFileException(killed,
+              skipUpgradeErrors = false), s"got $killed")
       }
     }
   }
@@ -881,7 +884,7 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       }
       assert(thrown.getCause.isInstanceOf[TaskKilledException],
         s"the kill must reach the task; got $thrown")
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown),
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown, skipUpgradeErrors = false),
         s"and ignoreCorruptFiles must not be able to swallow it; got $thrown")
     }
   }
@@ -1392,13 +1395,20 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
     val hadoopPath = new Path(file.getAbsolutePath)
     val writer = new ParquetFileWriter(
       HadoopOutputFile.fromPath(hadoopPath, spark.sessionState.newHadoopConf()),
-      schema, ParquetFileWriter.Mode.CREATE, 128L * 1024 * 1024, 8)
+      schema, ParquetFileWriter.Mode.CREATE, 128L * 1024 * 1024, 8,
+      ParquetProperties.DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH,
+      ParquetProperties.DEFAULT_STATISTICS_TRUNCATE_LENGTH,
+      ParquetProperties.DEFAULT_PAGE_WRITE_CHECKSUM_ENABLED)
     writer.start()
     blocks.zipWithIndex.foreach { case (block, blockIdx) =>
       writer.startBlock(block.size)
       schema.getColumns.asScala.zipWithIndex.foreach { case (cd, colIdx) =>
         val pageStore = new MemPageStore(block.size)
-        val writeStore = new ColumnWriteStoreV1(pageStore,
+        // The store writes every column of its schema, so it gets this column alone. A nested
+        // column would come out at the top level with a different path.
+        assert(cd.getPath.length == 1, s"$cd is not a top-level column")
+        val columnSchema = new MessageType(schema.getName, schema.getType(cd.getPath: _*))
+        val writeStore = new ColumnWriteStoreV1(columnSchema, pageStore,
           // The row-count check is what decides when a page is flushed, so without lowering it a
           // block of a few hundred rows comes out as one page and no column index can narrow it.
           ParquetProperties.builder().withPageSize(256).withMinRowCountForPageSizeCheck(1)
@@ -1685,7 +1695,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       assert(killed.isInstanceOf[SparkException] && killed.getMessage.contains("task kill") &&
         killed.getCause != null && killed.getCause.getClass == plainError.getClass,
         s"the kill must go out from the decoding catch, around the decoding error; got $killed")
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(killed), s"got $killed")
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(killed,
+          skipUpgradeErrors = false), s"got $killed")
     }
   }
 
@@ -2515,7 +2526,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
         }
         assert(thrown.getClass == expected && (thrown.getCause eq error),
           s"expected $error inside ${expected.getSimpleName}; got $thrown")
-        assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown), s"got $thrown")
+        assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown,
+            skipUpgradeErrors = false), s"got $thrown")
       }
       val deep = new OutOfMemoryError("deep")
       val thrownDeep = readBesideFailing(new RuntimeException("spill", deep))
@@ -2527,7 +2539,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       val thrown = intercept[Throwable](readInTask(path, evicting))
       assert(thrown.getClass == classOf[SparkException] && (thrown.getCause eq full),
         s"expected $full inside a SparkException; got $thrown")
-      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown), s"got $thrown")
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(thrown,
+          skipUpgradeErrors = false), s"got $thrown")
     }
   }
 
@@ -3115,7 +3128,8 @@ class ParquetStorageFilterSuite extends QueryTest with SharedSparkSession
       assert(!ParquetStorageFilter.isSupportedKeyType(dt),
         s"$dt should NOT be a supported key type")
       val e = intercept[SparkException](ValueCopier.forType(dt))
-      assert(e.isInternalError && !DataSourceUtils.shouldIgnoreCorruptFileException(e),
+      assert(e.isInternalError && !DataSourceUtils.shouldIgnoreCorruptFileException(e,
+          skipUpgradeErrors = false),
         s"an unsupported key type is the reader's bug, which must fail loudly; got $e")
     }
   }

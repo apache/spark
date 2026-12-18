@@ -38,6 +38,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{IdentifierHelp
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.metricview.logical.{MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.{MetadataBuilder, StructType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -631,20 +632,27 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       plan: LogicalPlan,
       path: Seq[Seq[String]],
       viewIdent: Seq[String]): Unit = {
-    plan match {
-      case v: View =>
-        val ident = v.desc.fullIdent
+    // A metric view read by the plan is a `ResolvedMetricView`, or a `MetricViewPlaceholder`
+    // when it is the source of another metric view, not a `View`.
+    val viewRef = plan match {
+      case v: View => Some(v.desc.fullIdent)
+      case mv: ResolvedMetricView => Some(mv.identifier)
+      case mv: MetricViewPlaceholder => Some(mv.metadata.fullIdent)
+      case _ => None
+    }
+    viewRef match {
+      case Some(ident) =>
         val newPath = path :+ ident
         // If the table identifier equals to the `viewIdent`, current view node is the same with
         // the altered view. We detect a view reference cycle, should throw an AnalysisException.
         if (ident == viewIdent) {
           throw QueryCompilationErrors.recursiveViewDetectedError(viewIdent, newPath)
         } else {
-          v.children.foreach { child =>
+          plan.children.foreach { child =>
             checkCyclicViewReference(child, newPath, viewIdent)
           }
         }
-      case _ =>
+      case None =>
         plan.children.foreach(child => checkCyclicViewReference(child, path, viewIdent))
     }
 
@@ -951,6 +959,10 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
    * already preserves `attr.metadata` transitively via `child.metadata` on the new `Alias`;
    * the comment branch needs an explicit merge because it sets `explicitMetadata` to a
    * freshly constructed metadata object.
+   *
+   * When `retainMetadata` is false, the comment branch still keeps the raw CHAR/VARCHAR type of
+   * the analyzed attribute, so that a column with a comment keeps its CHAR/VARCHAR type as a
+   * column without a comment does.
    */
   def aliasPlan(
       session: SparkSession,
@@ -966,6 +978,13 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
           val builder = new MetadataBuilder()
           if (retainMetadata) {
             builder.withMetadata(attr.metadata)
+          } else {
+            // Unless CHAR/VARCHAR are first-class types, the declared type of a CHAR/VARCHAR
+            // column is kept only in this entry. In every mode, getRawSchema reads the entry
+            // to apply CHAR_AS_VARCHAR, so the comment must not replace it.
+            CharVarcharUtils.getRawTypeString(attr.metadata).foreach { rawType =>
+              builder.putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
+            }
           }
           val meta = builder.putString("comment", colComment).build()
           Alias(attr, colName)(explicitMetadata = Some(meta))
