@@ -1362,11 +1362,13 @@ abstract class RDD[T: ClassTag](
       combOp: (U, U) => U,
       finish: U => V): V = withScope {
     require(depth >= 1, s"Depth must be greater than or equal to 1 but got $depth.")
+    // Clean (and check serializability of) finish even when it will run on the driver, so
+    // that a finish that cannot be serialized fails the same way for every RDD.
+    val cleanFinish = context.clean(finish)
     if (partitions.length == 0) {
-      finish(Utils.clone(zeroValue, context.env.closureSerializer.newInstance()))
+      cleanFinish(Utils.clone(zeroValue, context.env.closureSerializer.newInstance()))
     } else {
       val cleanCombOp = context.clean(combOp)
-      val cleanFinish = context.clean(finish)
       val aggregated = treeAggregatePartially(
         zeroValue, seqOp, cleanCombOp, depth, finalAggregateOnExecutor = true)
       // `aggregated` has one partition. Reduce it without zeroValue: in a single-stage job
