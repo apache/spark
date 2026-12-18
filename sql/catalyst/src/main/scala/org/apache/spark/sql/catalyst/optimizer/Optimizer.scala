@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -40,6 +41,7 @@ import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.Utils
@@ -234,6 +236,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
       ReplaceExceptWithFilter,
       ReplaceExceptWithAntiJoin,
       ReplaceDistinctWithAggregate),
+    // "Replace Operators" turns Intersect and Except into joins on null-safe equalities. Those
+    // equalities are canonicalized here, before operator optimization can fold or evaluate them.
+    Batch("Insert Variant Canonicalization after Replace Operators", Once,
+      InsertVariantCanonicalizationInExpressions),
     Batch("Aggregate", fixedPoint,
       RemoveLiteralFromGroupExpressions,
       RemoveRepetitionFromGroupExpressions),
@@ -299,6 +305,15 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators),
+    // This batch must run after "Replace Operators", "Distinct Aggregate Rewrite" and
+    // "RewriteSubquery". They turn Distinct, Deduplicate and set operations into Aggregates,
+    // split distinct aggregates into an Expand with two Aggregates, and turn subqueries into
+    // joins, with the Aggregates and equalities of their domain joins. Here every grouping key,
+    // partitioning key and join equality exists in its final form.
+    Batch("Insert Variant Canonicalization", Once,
+      InsertVariantCanonicalizationInExpressions,
+      InsertVariantCanonicalizationInAggregate,
+      InsertVariantCanonicalizationInKeys),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression),
@@ -335,6 +350,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RewriteExceptAll.ruleName,
       RewriteIntersectAll.ruleName,
       ReplaceDistinctWithAggregate.ruleName,
+      InsertVariantCanonicalizationInExpressions.ruleName,
+      InsertVariantCanonicalizationInAggregate.ruleName,
+      InsertVariantCanonicalizationInKeys.ruleName,
       PullupCorrelatedPredicates.ruleName,
       RewriteCorrelatedScalarSubquery.ruleName,
       RewritePredicateSubquery.ruleName,
@@ -375,6 +393,13 @@ abstract class Optimizer(catalogManager: CatalogManager)
       SpecialDatetimeValues,
       RewriteAsOfJoin,
       RewriteNearestByJoin,
+      // Canonicalize the Variant comparisons a query writes before a later rule, such as
+      // EvalInlineTables, ConvertToLocalRelation or ConstantFolding, can evaluate them. Analysis
+      // has already evaluated the constant expressions of an inline table, so a comparison in
+      // them is not canonicalized. The exception is a table that holds a CURRENT_LIKE expression
+      // and no expression that only the running query can evaluate: EvalInlineTables evaluates
+      // it, after this rule.
+      InsertVariantCanonicalizationInExpressions,
       EvalInlineTables,
       EvalGapFillCurrentTimeValues,
       ReplaceTranspose,
@@ -2940,6 +2965,15 @@ object PruneFilters extends Rule[LogicalPlan] with PredicateHelper {
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
     case Filter(Literal(false, BooleanType), child) if shouldApply(child) =>
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
+    // Unwrap literals only in filter conditions to preserve typed inferred scan metadata.
+    // Simplify and prune immediately, since this rule also runs in Once batches.
+    case f @ Filter(fc, _) if fc.containsPattern(INFERRED_FILTER) && fc.exists {
+        case InferredFilter(_: Literal, _) => true
+        case _ => false
+      } =>
+      val unwrapped = fc.transform { case InferredFilter(l: Literal, _) => l }
+      val simplified = unwrapped.transformUp(BooleanSimplification.actualExprTransformer)
+      apply(f.copy(condition = simplified))
     // If any deterministic condition is guaranteed to be true given the constraints on the child's
     // output, remove the condition
     case f @ Filter(fc, p: LogicalPlan) =>
@@ -3216,6 +3250,19 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
         .filter(e => NormalizeFloatingNumbers.needNormalize(e.dataType))
         .map(trimAliases)
     }
+    val variantKeys = if (aggregate.isStreaming || !conf.insertVariantCanonicalizationEnabled) {
+      Nil
+    } else {
+      val candidates = aggregate.groupingExpressions
+        .filter(InsertVariantCanonicalization.variantTypeExistsRecursively)
+        .map(trimAliases)
+      if (candidates.isEmpty) {
+        Nil
+      } else {
+        val known = InsertVariantCanonicalization.canonicalizedOutputAttributes(aggregate.child)
+        candidates.filterNot(InsertVariantCanonicalization.isCanonicalized(_, known))
+      }
+    }
     val mayChangeKeyForm = NormalizeFloatingNumbers.mayChangeKeyForm(aggregate)
     // (condition, condition with aliases expanded, pushed form or None if it cannot be pushed)
     val candidates = conds.map { cond =>
@@ -3227,7 +3274,9 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       } else {
         replaced
       }
-      val canPush = pushable && (!mayChangeKeyForm || normalized.fastEquals(replaced))
+      val canPush = pushable &&
+        (!mayChangeKeyForm || normalized.fastEquals(replaced)) &&
+        (variantKeys.isEmpty || !readsRawVariantKey(replaced, variantKeys))
       (cond, replaced, if (canPush) Some(normalized) else None)
     }
     // The aliases are expanded in the pushed conjunct, so a conjunct over a throwable alias is
@@ -3236,6 +3285,20 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       canPush = _._3.isDefined,
       throwable = { case (_, replaced, _) => replaced.throwable })
     (pushDown.map(_._3.get), stayUp.map(_._1))
+  }
+
+  // Returns true if `e` reads a Variant grouping key outside of its canonicalized form or a
+  // null check. Pushing such a conjunct below the aggregate would evaluate it on the raw bytes
+  // before grouping merges equal Variants into one canonical value.
+  private def readsRawVariantKey(e: Expression, variantKeys: Seq[Expression]): Boolean = e match {
+    case _: CanonicalizeVariant | _: KnownVariantCanonicalized
+        if variantKeys.exists(k =>
+          InsertVariantCanonicalization.canonicalizeVariantsRecursively(k)
+            .semanticEquals(e)) => false
+    case IsNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case IsNotNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case _ if variantKeys.exists(_.semanticEquals(e)) => true
+    case _ => e.children.exists(readsRawVariantKey(_, variantKeys))
   }
 
   // Rewrites `e` so that it gives the same result on the raw values of `grouping` as `e` gives on
