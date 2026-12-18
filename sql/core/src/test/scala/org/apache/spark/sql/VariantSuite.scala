@@ -1279,6 +1279,34 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     }
   }
 
+  test("mode breaks ties using Variant ordering") {
+    val df = Seq("2", "2.0", "10", "10", "1", "20").toDF("json")
+      .selectExpr("parse_json(json) AS v")
+
+    withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "true") {
+      checkAnswer(
+        df.selectExpr(
+          "to_json(mode(v, true))",
+          "to_json(mode() WITHIN GROUP (ORDER BY v))",
+          "to_json(mode() WITHIN GROUP (ORDER BY v DESC))"),
+        Row("2", "2", "10"))
+      checkAnswer(
+        df.selectExpr(
+          "to_json(mode(array(v), true)[0])",
+          "to_json(mode(struct(v), true).v)",
+          "to_json(mode(map(1, v), true)[1])"),
+        Row("2", "2", "2"))
+    }
+  }
+
+  test("deterministic mode ignores SQL nulls and counts Variant nulls") {
+    val df = Seq(null, null, "null", "1").toDF("json").selectExpr("parse_json(json) AS v")
+    val expr = "to_json(mode(v, true))"
+    checkAnswer(df.limit(0).selectExpr(expr), Row(null))
+    checkAnswer(df.where("v IS NULL").selectExpr(expr), Row(null))
+    checkAnswer(df.selectExpr(expr), Row("null"))
+  }
+
   test("equality-based aggregates canonicalize only the Variants that they read") {
     // A Variant of a primitive type that Spark does not define cannot be canonicalized.
     val unknownType = new VariantVal(
@@ -1401,22 +1429,6 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         "sqlExpr" -> "\"(v = v)\""),
       context = ExpectedContext(fragment = "t1.v = t2.v", start = 80, stop = 90)
     )
-  }
-
-  test("mode cannot break ties on a variant or a type containing a variant") {
-    val df = sql("SELECT parse_json('1') AS v")
-    Seq("v", "array(v)", "struct(v)", "map(1, v)").foreach { input =>
-      Seq(
-        s"mode($input, true)",
-        s"mode() WITHIN GROUP (ORDER BY $input)",
-        s"mode() WITHIN GROUP (ORDER BY $input DESC)").foreach { expr =>
-        val e = intercept[AnalysisException] {
-          df.selectExpr(expr)
-        }
-        assert(e.getCondition == "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE", e.getMessage)
-        assert(e.getMessageParameters.get("functionName") == toSQLId("mode"), e.getMessage)
-      }
-    }
   }
 
   test("recursive variant_explode reuses its iterator") {

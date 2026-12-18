@@ -35,10 +35,21 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     builder.result()
   }
 
+  private def checkComparison(left: Variant, right: Variant, expected: Int): Unit = {
+    val result = Variant.compare(left, right)
+    assert(Integer.signum(result) == expected)
+
+    val a = VariantBuilder.canonicalize(left)
+    val b = VariantBuilder.canonicalize(right)
+    val sameBytes = a.getValue.sameElements(b.getValue) &&
+      a.getMetadata.sameElements(b.getMetadata)
+    assert((result == 0) == sameBytes)
+  }
+
   private def checkOrder(values: Variant*): Unit = {
     for (i <- values.indices; j <- values.indices) {
       withClue(s"Comparing values at indices $i and $j: ") {
-        assert(Integer.signum(Variant.compare(values(i), values(j))) == Integer.compare(i, j))
+        checkComparison(values(i), values(j), Integer.compare(i, j))
       }
     }
   }
@@ -68,9 +79,9 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       build(_.appendDouble(Double.PositiveInfinity)),
       build(_.appendFloat(Float.NaN)), build(_.appendDouble(Double.NaN)))
 
-    assert(Variant.compare(json("1"), json("1.00")) == 0)
-    assert(Variant.compare(build(_.appendFloat(-0.0f)), build(_.appendFloat(0.0f))) == 0)
-    assert(Variant.compare(build(_.appendDouble(-0.0)), build(_.appendDouble(0.0))) == 0)
+    checkComparison(json("1"), json("1.00"), 0)
+    checkComparison(build(_.appendFloat(-0.0f)), build(_.appendFloat(0.0f)), 0)
+    checkComparison(build(_.appendDouble(-0.0)), build(_.appendDouble(0.0)), 0)
   }
 
   test("compare numbers at the limits of long and decimal precision") {
@@ -104,7 +115,7 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
         val cmp = x.compareTo(y)
         val expected = if (cmp == 0) Integer.compare(xRank, yRank) else cmp
         withClue(s"${left.getType}($x) vs ${right.getType}($y): ") {
-          assert(Integer.signum(Variant.compare(left, right)) == expected)
+          checkComparison(left, right, expected)
         }
       }
     }
@@ -113,12 +124,12 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
   test("different physical encodings of the same value compare as equal") {
     val one = json("1")
     val int8 = Array[Byte](VariantUtil.primitiveHeader(VariantUtil.INT8), 1, 0, 0, 0, 0, 0, 0, 0)
-    assert(Variant.compare(one, new Variant(int8, one.getMetadata)) == 0)
+    checkComparison(one, new Variant(int8, one.getMetadata), 0)
 
     val shortString = build(_.appendString("a"))
     val longString = Array[Byte](
       VariantUtil.primitiveHeader(VariantUtil.LONG_STR), 1, 0, 0, 0, 'a'.toByte)
-    assert(Variant.compare(shortString, new Variant(longString, shortString.getMetadata)) == 0)
+    checkComparison(shortString, new Variant(longString, shortString.getMetadata), 0)
   }
 
   test("a binary prefix sorts before a longer value") {
@@ -139,7 +150,7 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       json("""{"a":[1],"b":0}"""),
       json("""{"a":[2]}"""),
       json("""{"b":0}"""))
-    assert(Variant.compare(json("""{"a":1,"b":2}"""), json("""{"b":2,"a":1.0}""")) == 0)
+    checkComparison(json("""{"a":1,"b":2}"""), json("""{"b":2,"a":1.0}"""), 0)
     checkOrder(
       json("""[{"a":1,"b":2},9]"""),
       json("""[{"a":1.0,"b":3},0]"""),
@@ -176,7 +187,7 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       // key IDs and offsets and keep the three one-byte values in place.
       val header = Array[Byte](VariantUtil.objectHeader(false, 1, 1), 3, 0, 2, 1, 0, 2, 1, 3)
       val legacy = new Variant(header ++ current.getValue.takeRight(3), current.getMetadata)
-      assert(Variant.compare(legacy, current) == 0)
+      checkComparison(legacy, current, 0)
       Seq(current, legacy)
     }
 
