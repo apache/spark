@@ -121,14 +121,14 @@ trait BaseGenericInternalRow extends InternalRow {
             if (!o2.isInstanceOf[Double] || ! java.lang.Double.isNaN(o2.asInstanceOf[Double])) {
               return false
             }
-          // Compare by bits, as hashCode does, so that -0.0 and 0.0 are not equal.
-          case f1: Float =>
-            if (!o2.isInstanceOf[Float] || java.lang.Float.floatToIntBits(f1) !=
+          // Compare same-type values by bits, as hashCode does, so that -0.0 and 0.0 are not equal.
+          case f1: Float if o2.isInstanceOf[Float] =>
+            if (java.lang.Float.floatToIntBits(f1) !=
                 java.lang.Float.floatToIntBits(o2.asInstanceOf[Float])) {
               return false
             }
-          case d1: Double =>
-            if (!o2.isInstanceOf[Double] || java.lang.Double.doubleToLongBits(d1) !=
+          case d1: Double if o2.isInstanceOf[Double] =>
+            if (java.lang.Double.doubleToLongBits(d1) !=
                 java.lang.Double.doubleToLongBits(o2.asInstanceOf[Double])) {
               return false
             }
