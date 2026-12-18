@@ -396,7 +396,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   - Cost, extra micro-batches: after a micro-batch that advances the watermark, the join runs one
     more micro-batch without new data to evict by the new watermark, so a join of this kind can run
     up to about twice as many micro-batches. Each of the extra ones plans the query, writes its
-    logs and loads and commits the state of every partition.
+    logs and loads and commits the state of every partition. Setting
+    `spark.sql.streaming.noDataMicroBatches.enabled` to `false` skips micro-batches without new
+    data for the whole query, so the join evicts its state, and emits the outer join rows that the
+    eviction gives, only in the next micro-batch with data.
   - Cost, state format 4: such an input's rows are stored in random buckets, so one stored entry
     holds rows of every time, and an eviction rewrites the kept rows of each entry that loses a
     row. For a key that gains many rows in every micro-batch, nearly all kept rows are written
