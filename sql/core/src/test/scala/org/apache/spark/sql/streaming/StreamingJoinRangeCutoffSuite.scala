@@ -384,6 +384,37 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
     }
   }
 
+  // The only range condition bounds a LONG column of the left input with a negative sign of the
+  // right event time, so only the cutoff solved over the whole input finds it. An inner join does
+  // not emit unmatched rows, so it logs that the left input grows without limit. The condition
+  // does not bound the right input through the left watermark, so that input gets no warning.
+  test("a new inner join whose only range condition bounds a LONG column with a negative sign " +
+      "logs that its left input grows without limit") {
+    withJoinStateVersion(2) {
+      val leftInput = MemoryStream[(Int, Long, Long)]
+      val (_, rightInput, _, right) = inputs()
+      val left = leftInput.toDF().toDF("leftKey", "time", "leftEnd")
+        .select($"leftKey", timestamp_seconds($"time").as("lt"), $"leftEnd")
+        .withWatermark("lt", "1 second")
+      val joined = left.join(right,
+        expr("leftKey = rightKey AND leftEnd + CAST(rt AS LONG) > 100"), "inner")
+        .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+      val logAppender = new LogAppender("never evicted input")
+      withLogAppender(logAppender, level = Some(Level.WARN)) {
+        testStream(joined)(
+          StreamProgressLockedActions(Seq(
+            AddData(leftInput, (1, 50L, 60L)), AddData(rightInput, (1, 60L)))),
+          CheckNewAnswer(Row(1, 50L, 60L)))
+      }
+      val warnings = logAppender.loggingEvents.map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("is never evicted, so its state grows without limit"))
+      assert(warnings.size == 1, warnings)
+      assert(warnings.head.contains("The left input of a stream-stream INNER join"))
+      assert(warnings.head.contains("does not rise with the other input's watermark"))
+      assert(warnings.head.contains("such as leftTime >= rightTime - INTERVAL 10 MINUTES"))
+    }
+  }
+
   // An input whose unmatched rows the join does not emit is not rejected, but no conjunct evicts
   // it, so the query logs that its state grows without limit. The negative-sign conjunct bounds
   // both inputs. A constant-only conjunct on one input of such a join is pushed into that input,
