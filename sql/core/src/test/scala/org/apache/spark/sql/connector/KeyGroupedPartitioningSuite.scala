@@ -3611,6 +3611,7 @@ class KeyGroupedPartitioningSuite
     createPlain2Table()
     val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))
 
+    // A one-side shuffle builds its partition expression over the other side's join key. That is
     // `b + c` here, or `bucket(4, b + c)` over a bucketed side. The identity form (`b + c`) pairs
     // as it stands, and the transform form at the key it takes as its argument. The second join
     // of the second query clusters on `b` and `c` separately, so `bucket(4, b + c)` takes no
