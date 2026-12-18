@@ -43,7 +43,6 @@ ignored_file_patterns = (
     # is_detail_file in dev/lint/agent_docs/agent_docs_lint.py.
     ".agents/*.md",
     "AGENTS.md",
-    "AGENTS.override.md",
     "CLAUDE.md",
     "CONTRIBUTING.md",
     "PULL_REQUEST_TEMPLATE",
@@ -850,6 +849,7 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_types",
         "pyspark.sql.tests.test_geo_utils",
         "pyspark.sql.tests.test_geographytype",
+        "pyspark.sql.tests.test_filetype",
         "pyspark.sql.tests.test_geometrytype",
         "pyspark.sql.tests.test_python_worker_env",
         "pyspark.sql.tests.test_udf",
@@ -1436,6 +1436,7 @@ pyspark_connect = Module(
         "pyspark.sql.tests.connect.test_connect_local_server_pool",
         "pyspark.sql.tests.connect.test_connect_stat",
         "pyspark.sql.tests.connect.test_parity_geographytype",
+        "pyspark.sql.tests.connect.test_parity_filetype",
         "pyspark.sql.tests.connect.test_parity_geometrytype",
         "pyspark.sql.tests.connect.test_parity_datasources",
         "pyspark.sql.tests.connect.test_parity_errors",

@@ -20,10 +20,10 @@ import os
 import subprocess
 from argparse import ArgumentTypeError
 from collections.abc import Sequence
+from graphlib import TopologicalSorter
 
 from sparktestsupport import modules
 from sparktestsupport.shellutils import run_cmd
-from sparktestsupport.toposort import toposort_flatten
 
 # -------------------------------------------------------------------------------------------------
 # Functions for traversing module dependency graph
@@ -118,9 +118,16 @@ def determine_modules_to_test(changed_modules, deduplicated=True):
     # If we need to run all of the tests, then we should short-circuit and return 'root'
     if modules.root in modules_to_test:
         return [modules.root]
-    return toposort_flatten(
-        {m: set(m.dependencies).intersection(modules_to_test) for m in modules_to_test}, sort=True
+    sorter = TopologicalSorter(
+        {m: set(m.dependencies).intersection(modules_to_test) for m in modules_to_test}
     )
+    sorter.prepare()
+    ordered_modules = []
+    while sorter.is_active():
+        ready = sorted(sorter.get_ready())
+        ordered_modules.extend(ready)
+        sorter.done(*ready)
+    return ordered_modules
 
 
 def parse_test_modules(value: str) -> list[modules.Module]:

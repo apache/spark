@@ -157,7 +157,6 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             # the module that owns its directory.
             "AGENTS.md": {modules.lint_agent_docs},
             "python/pyspark/ml/connect/CLAUDE.md": {modules.lint_agent_docs},
-            "python/pyspark/ml/connect/AGENTS.override.md": {modules.lint_agent_docs},
             "sql/core/.agents/x.md": {modules.lint_agent_docs},
             "dev/lint-agent-docs": {modules.lint_agent_docs},
             "dev/lint/agent_docs/agent_docs_lint.py": {
@@ -331,6 +330,32 @@ class DetermineModulesToTestTests(unittest.TestCase):
         }
         result = determine_modules_to_test([modules.sql, modules.core], deduplicated=False)
         self.assertCountEqual([module.name for module in result], expected)
+
+    def test_empty_input_returns_empty_list(self):
+        self.assertEqual(determine_modules_to_test([]), [])
+
+    def test_topological_order_and_tie_breaking(self):
+        # Construct an isolated graph to verify topological ordering and alphabetical tie-breaking.
+        with mock.patch.object(modules, "all_modules", []):
+            base = modules.Module("base", [], [])
+            mid_b = modules.Module("mid-b", [base], [])
+            mid_a = modules.Module("mid-a", [base], [])
+            leaf = modules.Module("leaf", [mid_b, mid_a], [])
+            self.assertEqual(
+                determine_modules_to_test([base]),
+                [base, mid_a, mid_b, leaf],
+            )
+
+        sql_order = determine_modules_to_test([modules.sql])
+        positions = {module: index for index, module in enumerate(sql_order)}
+        for module in sql_order:
+            for dependency in module.dependencies:
+                if dependency in positions:
+                    self.assertLess(
+                        positions[dependency],
+                        positions[module],
+                        f"{dependency.name} should appear before {module.name}",
+                    )
 
 
 class ParseTestModulesTests(unittest.TestCase):
