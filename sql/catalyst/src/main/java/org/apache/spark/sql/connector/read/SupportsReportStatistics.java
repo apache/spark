@@ -71,7 +71,7 @@ public interface SupportsReportStatistics extends Scan {
    * after the scan.
    * <p>
    * The adjustment Spark performs when this returns {@code false} is best-effort: by default,
-   * Spark re-applies a fully pushed filter only when every column the filter references is
+   * Spark adds a fully pushed filter back for statistics only when every column it references is
    * still present in {@link Scan#readSchema()}. If {@code pruneColumns} removes a pushed-filter
    * column, Spark drops that filter from the adjustment, so the reported statistics will not
    * reflect it.
