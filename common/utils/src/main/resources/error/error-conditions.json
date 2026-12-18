@@ -3809,8 +3809,8 @@
   },
   "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID" : {
     "message" : [
-      "A DEFAULT keyword for the identity column <colName> is only supported in every row of a VALUES list, or in the SELECT list, directly under an INSERT without BY NAME or REPLACE that writes at least one other column.",
-      "To generate the values of <colName>, omit it from the INSERT and list the other columns instead."
+      "The DEFAULT keyword for the identity column <colName> is only supported in an INSERT without BY NAME that can have a column list, in every row of a VALUES list without an alias, or in a SELECT list without ORDER BY, LIMIT or OFFSET, that is the input of the INSERT. The VALUES rows or the SELECT list must have one item for each column of the column list of the INSERT, if it has one, and give at least one other column. A static PARTITION value does not count as another column.",
+      "Leave <colName> out of the statement instead. The data source generates the values of <colName> for an INSERT that omits it, for example one that lists only the other columns, partition columns included, in its column list."
     ],
     "sqlState" : "42608"
   },

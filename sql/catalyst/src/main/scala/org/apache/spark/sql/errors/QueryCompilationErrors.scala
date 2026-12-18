@@ -4480,12 +4480,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
-  // An INSERT gives DEFAULT for an identity column whose value the data source generates where
-  // the INSERT cannot omit the column.
+  // A DEFAULT for an identity column whose values the data source generates, where an INSERT cannot
+  // omit the column, or in an UPDATE. `colName` is the name of a top-level column, so it is quoted
+  // as one name part.
   def identityColumnDefaultPlacementInvalidError(colName: String): Throwable = {
     new AnalysisException(
       errorClass = "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID",
-      messageParameters = Map("colName" -> toSQLId(colName)))
+      messageParameters = Map("colName" -> toSQLId(Seq(colName))))
   }
 
   def nonBooleanMergeCondition(cond: Expression): Throwable = {

@@ -290,7 +290,7 @@ private[sql] object InsertionResolution {
         input
     }
 
-  private def partitionColumnNames(table: Table): Seq[String] = {
+  private[analysis] def partitionColumnNames(table: Table): Seq[String] = {
     // get partition column names. in v2, partition columns are columns that are stored using an
     // identity partition transform because the partition values and the column values are
     // identical. otherwise, partition values are produced by transforming one or more source
