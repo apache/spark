@@ -83,7 +83,7 @@ class SQLHistoryServerStaticResourceSuite extends SparkFunSuite {
     withHistoryServer { server =>
       val ui = server.getAppUI(appId, None).getOrElse(fail(s"Failed to load $appId")).ui
       // The SQL tab no longer registers its own /static/sql handler.
-      assert(!ui.getHandlers.exists(_.getContextPath == "/static/sql"))
+      assert(!ui.getDelegatingHandlers.exists(_.getContextPath() == "/static/sql"))
 
       server.attachSparkUI(appId, None, ui, completed = true)
       server.detachSparkUI(appId, None, ui)
