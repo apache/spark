@@ -376,15 +376,15 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // as-is: reparse re-derives implicit FORMAT JSON.
     val spliced = JsonArray(
       Seq(inner), Seq(true), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
-    // Both levels carry a default `RETURNING STRING`: a bare nested splice reparses as a routable
+    // Both levels render the default `ABSENT ON NULL`: a bare nested splice reparses as a routable
     // (shadowable) clause-free call, so each level needs the clause to stay bound to the built-in.
-    assert(spliced.sql == "JSON_ARRAY(JSON_ARRAY(1 RETURNING STRING) RETURNING STRING)")
+    assert(spliced.sql == "JSON_ARRAY(JSON_ARRAY(1 ABSENT ON NULL) ABSENT ON NULL)")
     // But a constructor inlined into a quoted (formatJson = false) position must be wrapped so
     // reparse keeps it quoted -- otherwise ["[1]"] would round-trip to [[1]].
     val quoted = JsonArray(
       Seq(inner), Seq(false), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
     assert(quoted.sql ==
-      "JSON_ARRAY(CAST(JSON_ARRAY(1 RETURNING STRING) AS STRING) RETURNING STRING)")
+      "JSON_ARRAY(CAST(JSON_ARRAY(1 ABSENT ON NULL) AS STRING) ABSENT ON NULL)")
   }
 
   test("SPARK-59243: SQL of a spliced aliased child drops the alias") {
@@ -393,17 +393,17 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     val aliased = JsonArray(
       Seq(Alias(inner, "x")()), Seq(true), Seq(false), JsonConstructorNullBehavior.Absent,
       StringType)
-    assert(aliased.sql == "JSON_ARRAY(JSON_ARRAY(1 RETURNING STRING) RETURNING STRING)")
+    assert(aliased.sql == "JSON_ARRAY(JSON_ARRAY(1 ABSENT ON NULL) ABSENT ON NULL)")
     checkAnswer(sql(s"SELECT ${aliased.sql}"), Row("[[1]]"))
     val literal = JsonArray(
       Seq(Alias(Literal("[1]"), "x")()), Seq(true), Seq(true), JsonConstructorNullBehavior.Absent,
       StringType)
-    assert(literal.sql == "JSON_ARRAY('[1]' FORMAT JSON)")
+    assert(literal.sql == "JSON_ARRAY('[1]' FORMAT JSON ABSENT ON NULL)")
     val collated = JsonArray(
       Seq(Collate(Alias(inner, "x")(), ResolvedCollation("UTF8_LCASE"))), Seq(true), Seq(false),
       JsonConstructorNullBehavior.Absent, StringType)
     assert(collated.sql ==
-      "JSON_ARRAY(collate(JSON_ARRAY(1 RETURNING STRING), UTF8_LCASE) FORMAT JSON)")
+      "JSON_ARRAY(collate(JSON_ARRAY(1 ABSENT ON NULL), UTF8_LCASE) FORMAT JSON ABSENT ON NULL)")
     // The column name drops the alias too; a user cast still quotes and keeps it.
     val df = spark.range(1).select(call_function("json_array", expr("json_array(1)").as("x")))
     assert(df.columns.toSeq == Seq("JSON_ARRAY(JSON_ARRAY(1))"))
@@ -415,7 +415,7 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
 
   test("emitted SQL reparses and evaluates with raw-vs-quoted semantics preserved") {
     // The .sql renderings above are round-trip contracts: reparsing and evaluating the actual
-    // emitted SQL -- including any default RETURNING STRING clauses it carries -- must reproduce
+    // emitted SQL -- including any default `ABSENT ON NULL` clauses it carries -- must reproduce
     // the original splicing. A bare nested constructor stays spliced; a cast-neutralized one stays
     // quoted.
     val inner = JsonArray(
@@ -429,7 +429,7 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // An explicit FORMAT JSON string literal round-trips through the emitted SQL too.
     val splicedLiteral = JsonArray(
       Seq(Literal("[1,2]")), Seq(true), Seq(true), JsonConstructorNullBehavior.Absent, StringType)
-    assert(splicedLiteral.sql == "JSON_ARRAY('[1,2]' FORMAT JSON)")
+    assert(splicedLiteral.sql == "JSON_ARRAY('[1,2]' FORMAT JSON ABSENT ON NULL)")
     checkAnswer(sql(s"SELECT ${splicedLiteral.sql}"), Row("[[1,2]]"))
   }
 
@@ -452,19 +452,19 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       Literal("""{"a":{"x":1}}"""), "$.a", StringType, JsonQueryWrapper.Without, quotes,
       JsonQueryBehavior.Null, JsonQueryBehavior.Null)
     // KEEP QUOTES emits JSON text, so a nested JSON_QUERY stays spliced: reparse re-derives the
-    // implicit FORMAT JSON. Each clause-free level carries a default RETURNING STRING.
+    // implicit FORMAT JSON. The outer level renders the default `ABSENT ON NULL`.
     val keep = jsonQuery(JsonQueryQuotes.Keep)
     val splicedKeep = JsonArray(
       Seq(keep), Seq(true), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
     assert(splicedKeep.sql ==
-      """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a' RETURNING STRING) RETURNING STRING)""")
+      """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a' RETURNING STRING) ABSENT ON NULL)""")
     // A KEEP QUOTES JSON_QUERY inlined into a quoted position must be neutralized with a cast so
     // reparse keeps it quoted rather than re-deriving implicit FORMAT JSON.
     val quotedKeep = JsonArray(
       Seq(keep), Seq(false), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
     assert(quotedKeep.sql ==
       """JSON_ARRAY(CAST(JSON_QUERY('{"a":{"x":1}}', """ +
-        """'$.a' RETURNING STRING) AS STRING) RETURNING STRING)""")
+        """'$.a' RETURNING STRING) AS STRING) ABSENT ON NULL)""")
     // OMIT QUOTES emits an ordinary string, so it is not implicit: in a quoted position it renders
     // as-is, and in a spliced position it must render an explicit FORMAT JSON (it does not
     // round-trip implicitly).
@@ -472,15 +472,14 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     val quotedOmit = JsonArray(
       Seq(omit), Seq(false), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
     assert(quotedOmit.sql ==
-      """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a' OMIT QUOTES) RETURNING STRING)""")
+      """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a' OMIT QUOTES) ABSENT ON NULL)""")
     val splicedOmit = JsonArray(
       Seq(omit), Seq(true), Seq(true), JsonConstructorNullBehavior.Absent, StringType)
     assert(
       splicedOmit.sql ==
-        """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a' OMIT QUOTES) FORMAT JSON)""")
-    // Each emitted rendering must reparse and evaluate the same as its clause-free equivalent, so
-    // any default RETURNING STRING it carries is semantically inert (splicedOmit, whose spliced
-    // element forces the direct grammar branch, carries none).
+        """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a' OMIT QUOTES) FORMAT JSON ABSENT ON NULL)""")
+    // Each emitted rendering must reparse and evaluate the same as its clause-free equivalent; the
+    // default `ABSENT ON NULL` it carries is semantically inert.
     checkAnswer(sql(s"SELECT ${splicedKeep.sql}"),
       sql("""SELECT JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a'))""").collect().toSeq)
     checkAnswer(sql(s"SELECT ${quotedKeep.sql}"),
@@ -505,23 +504,60 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       Seq(query), Seq(true), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
     assert(
       spliced.sql ==
-        """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', """ +
-          """'$.a' RETURNING STRING COLLATE UTF8_BINARY) RETURNING STRING)""")
+        """JSON_ARRAY(JSON_QUERY('{"a":{"x":1}}', '$.a' """ +
+          """RETURNING STRING COLLATE UTF8_BINARY) ABSENT ON NULL)""")
     // Reparsing and evaluating the emitted SQL reproduces the raw splice.
     checkAnswer(sql(s"SELECT ${spliced.sql}"), Row("""[{"x":1}]"""))
   }
 
-  test("SQL renders an explicit collated RETURNING and omits only the default") {
+  test("SQL renders an explicit collated RETURNING and omits only the default RETURNING") {
     val collated = JsonArray(
       Seq(Literal(1)), Seq(false), Seq(false),
       JsonConstructorNullBehavior.Absent, StringType("UTF8_LCASE"))
-    assert(collated.sql.contains("RETURNING STRING COLLATE UTF8_LCASE"))
+    // The ON NULL clause renders before RETURNING, the order the grammar requires on reparse.
+    assert(collated.sql == "JSON_ARRAY(1 ABSENT ON NULL RETURNING STRING COLLATE UTF8_LCASE)")
+    checkAnswer(sql(s"SELECT ${collated.sql}"), Row("[1]"))
     // The omitted default is the companion StringType (by reference) and renders no RETURNING.
     val default = JsonArray(
       Seq(Literal(1)), Seq(false), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
-    // A clause-free built-in renders the default `RETURNING STRING` so its canonical SQL stays
+    // A clause-free built-in renders the default `ABSENT ON NULL` so its canonical SQL stays
     // bound to the built-in on reparse.
-    assert(default.sql == "JSON_ARRAY(1 RETURNING STRING)")
+    assert(default.sql == "JSON_ARRAY(1 ABSENT ON NULL)")
+  }
+
+  test("SPARK-59728: canonical SQL always renders the ON NULL clause, matching JSON_OBJECT") {
+    // Both the default `ABSENT ON NULL` and the non-default `NULL ON NULL` render under canonical
+    // `sql`, mirroring JSON_OBJECT's clause.
+    val absent = JsonArray(
+      Seq(Literal(1)), Seq(false), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
+    assert(absent.sql == "JSON_ARRAY(1 ABSENT ON NULL)")
+    val keepNull = JsonArray(
+      Seq(Literal(1)), Seq(false), Seq(false), JsonConstructorNullBehavior.Null, StringType)
+    assert(keepNull.sql == "JSON_ARRAY(1 NULL ON NULL)")
+    // A zero-element array renders the clause alone, with no stray leading space.
+    val empty = JsonArray(
+      Seq.empty, Seq.empty, Seq.empty, JsonConstructorNullBehavior.Absent, StringType)
+    assert(empty.sql == "JSON_ARRAY(ABSENT ON NULL)")
+    val emptyKeepNull = JsonArray(
+      Seq.empty, Seq.empty, Seq.empty, JsonConstructorNullBehavior.Null, StringType)
+    assert(emptyKeepNull.sql == "JSON_ARRAY(NULL ON NULL)")
+    // The pretty column name has no stray space either, and the reparse evaluates the same.
+    val df = sql("SELECT json_array(NULL ON NULL)")
+    assert(df.schema.head.name == "JSON_ARRAY(NULL ON NULL)")
+    checkAnswer(df, Row("[]"))
+    checkAnswer(sql(s"SELECT ${emptyKeepNull.sql}"), Row("[]"))
+    val emptyCollated = JsonArray(
+      Seq.empty, Seq.empty, Seq.empty, JsonConstructorNullBehavior.Absent, StringType("UTF8_LCASE"))
+    assert(emptyCollated.sql == "JSON_ARRAY(ABSENT ON NULL RETURNING STRING COLLATE UTF8_LCASE)")
+    checkAnswer(sql(s"SELECT ${emptyCollated.sql}"), Row("[]"))
+  }
+
+  test("SPARK-59728: auto-generated column names keep whitespace of edge values") {
+    val names = sql(
+      "SELECT json_array(' a'), json_array('a '), json_array(' a' NULL ON NULL), " +
+        "json_array(' '), json_array()").columns.toSeq
+    assert(names == Seq("JSON_ARRAY( a)", "JSON_ARRAY(a )", "JSON_ARRAY( a NULL ON NULL)",
+      "JSON_ARRAY( )", "JSON_ARRAY()"))
   }
 
   test("a constant JSON_ARRAY is foldable unless it has an explicit FORMAT JSON") {
@@ -646,8 +682,8 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       try {
         sql("CREATE TEMPORARY FUNCTION json_array(a INT) RETURNS STRING RETURN 'shadowed'")
         sql("SET PATH = system.session, system.builtin")
-        // A built-in JSON_ARRAY whose only clause is the default RETURNING STRING: the clause makes
-        // it the built-in even under the shadow, but its canonical `sql` would drop the default.
+        // A built-in JSON_ARRAY extracted via an explicit clause so it stays the built-in even
+        // under the shadow; its canonical `sql` then renders the default `ABSENT ON NULL` clause.
         val jsonArray = sql("SELECT json_array(1 RETURNING STRING)")
           .queryExecution.analyzed.expressions
           .flatMap(_.collect { case ja: JsonArray => ja }).head
@@ -672,8 +708,8 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       try {
         sql("CREATE TEMPORARY FUNCTION json_array() RETURNS STRING RETURN 'shadowed'")
         sql("SET PATH = system.session, system.builtin")
-        // A zero-arg built-in JSON_ARRAY renders the distinct clause-only `JSON_ARRAY( RETURNING
-        // STRING)`: it has no values, so the default clause is its sole marker on reparse.
+        // A zero-arg built-in JSON_ARRAY renders the distinct clause-only `JSON_ARRAY(ABSENT ON
+        // NULL)`: it has no values, so the default clause is its sole marker on reparse.
         val jsonArray = sql("SELECT json_array(RETURNING STRING)")
           .queryExecution.analyzed.expressions
           .flatMap(_.collect { case ja: JsonArray => ja }).head
@@ -692,12 +728,14 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
 
   test("SPARK-59685: a default JSON_ARRAY keeps a clean auto-generated column name") {
     val name = sql("SELECT json_array(1)").schema.head.name
-    assert(!name.contains("RETURNING"), s"column name leaked the ownership clause: $name")
+    // The pretty (display) form omits the ownership clause the canonical `sql` appends.
+    assert(!name.contains("RETURNING") && !name.contains("ABSENT ON NULL"),
+      s"column name leaked the ownership clause: $name")
   }
 
   test("SPARK-59685: a nested JSON constructor keeps a clean auto-generated column name") {
     // Children are rendered in place for display names, so a nested constructor neither leaks the
-    // round-trip RETURNING clause nor gains a synthetic FORMAT JSON that the outer would emit if
+    // round-trip ownership clause nor gains a synthetic FORMAT JSON that the outer would emit if
     // the child were flattened to a plain attribute first.
     val splicedArray = sql("SELECT json_array(json_array(1, 2), 3)").schema.head.name
     assert(splicedArray === "JSON_ARRAY(JSON_ARRAY(1, 2), 3)", s"unexpected name: $splicedArray")
@@ -756,7 +794,9 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
 
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val analyzed =
           sql("SELECT json_array(builtin.json_array(1) FORMAT JSON NULL ON NULL)")
             .queryExecution.analyzed
@@ -782,7 +822,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     val keys = Seq("json_array(a)", "builtin.json_array(a)", "json_array(a NULL ON NULL)",
       "json_object('k', a)")
     Seq(false, true).foreach { singlePass =>
-      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         keys.foreach { key =>
           assert(keyFlags(s"$select, $key") == Seq(true), s"singlePass=$singlePass for $key")
         }
@@ -983,11 +1026,15 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       sql("CREATE TEMPORARY FUNCTION json_array(a STRING) RETURNS STRING RETURN 'shadowed'")
       sql("CREATE FUNCTION perm_json_fn() RETURNS STRING RETURN json_array(json_array(1))")
       checkAnswer(sql("SELECT perm_json_fn()"), Row("[[1]]"))
-      // The flat call is still rejected by name, as before.
-      val e = intercept[AnalysisException] {
-        sql("CREATE OR REPLACE FUNCTION perm_json_fn() RETURNS STRING RETURN json_array(1)")
+      // The built-in owns the flat call too. Earlier versions rejected it by name, as the legacy
+      // flag does.
+      val flat = "CREATE OR REPLACE FUNCTION perm_json_fn() RETURNS STRING RETURN json_array(1)"
+      sql(flat)
+      checkAnswer(sql("SELECT perm_json_fn()"), Row("[1]"))
+      withSQLConf(SQLConf.LEGACY_ALLOW_TEMP_FUNCTION_IN_PERSISTED_SQL_FUNCTION.key -> "true") {
+        val e = intercept[AnalysisException](sql(flat))
+        assert(e.getCondition == "INVALID_TEMP_OBJ_REFERENCE")
       }
-      assert(e.getCondition == "INVALID_TEMP_OBJ_REFERENCE")
     } finally {
       sql("DROP FUNCTION IF EXISTS perm_json_fn")
       sql("DROP TEMPORARY FUNCTION IF EXISTS json_array")
@@ -1221,7 +1268,9 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // must be rejected, even when it sits next to a count(*).
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val e = intercept[AnalysisException] {
           sql("SELECT json_array(count(*), *) FROM VALUES (1, 'x') AS t(a, b)")
             .queryExecution.analyzed
@@ -1237,7 +1286,9 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // than being expanded.
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
-        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val e = intercept[AnalysisException] {
           sql("SELECT json_array(*, json_array(1)) FROM VALUES (1, 'x') AS t(a, b)")
             .queryExecution.analyzed
@@ -1306,6 +1357,7 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // once, so two nested calls cost no more than two flat calls.
     withSQLConf(
       SQLConf.PATH_ENABLED.key -> "true",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
       "spark.sql.catalog.lookup_cnt_cat" -> classOf[LookupCountingFunctionCatalog].getName) {
       val catalog = spark.sessionState.catalogManager.catalog("lookup_cnt_cat")
@@ -1332,6 +1384,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
 
   test("nested JSON_ARRAY with star can be shadowed by a V2 function in PATH") {
     withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
       SQLConf.PATH_ENABLED.key -> "true",
       "spark.sql.catalog.path_json_array_cat" -> classOf[InMemoryCatalog].getName) {
       val catalog = spark.sessionState.catalogManager.catalog("path_json_array_cat")
@@ -1344,8 +1400,7 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
         // The clause keeps the inner call built-in, so the shadow receives its JSON text.
         val query =
           "SELECT json_array(*, json_array(1 NULL ON NULL)) FROM VALUES (1, 'x') AS t(a, b)"
-        // Default mode runs the dual-run comparison, so this also asserts the single-pass resolver
-        // routes to the V2 owner identically to fixed-point before the result is produced.
+        // Dual run checks that the single-pass resolver routes to the V2 owner like fixed-point.
         checkAnswer(sql(query), Row("v2 persistent"))
         // Analyze only under strict single-pass: the collect() action path needs operators the
         // single-pass analyzer cannot yet resolve, so assert the direct star expanded, the wrapper
@@ -1384,7 +1439,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
           "json_array", _ => Range(0, 1, 1, 1), "scala_udf")
         sql("SET PATH = system.session, system.builtin")
         Seq(false, true).foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             Seq("SELECT json_array(*) FROM VALUES (1, 'x') AS t(a, b)", "SELECT json_array(1)")
               .foreach { query =>
                 val e = intercept[AnalysisException] {
@@ -1434,7 +1492,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       try {
         sql("SET PATH = missing_ns_cat.some_ns, system.builtin")
         Seq(false, true).foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             val e = intercept[AnalysisException] {
               sql("SELECT json_array(*) FROM VALUES (1, 'x') AS t(a, b)").queryExecution.analyzed
             }
@@ -1494,7 +1555,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
       try {
         sql("SET PATH = vanishing_cat.some_ns, system.builtin")
         Seq(false, true).foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             Seq(
               "SELECT json_array(*) FROM VALUES (1, 'x') AS t(a, b)",
               "SELECT json_array(*, json_array(1)) FROM VALUES (1, 'x') AS t(a, b)"
@@ -1549,7 +1613,12 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
   test("SPARK-59243: routed/qualified nested JSON_ARRAY splices under a view default collation") {
     // Reading the view re-analyzes it (under dual-run in tests), so both analyzers must see
     // through their own default-collation casts, including one under a user COLLATE.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1599,9 +1668,15 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-59243: a routed nested JSON_ARRAY keeps the ABSENT ON NULL default") {
-    // The routed wrapper supplies the clause-free default itself (dual-run covers both analyzers).
-    checkAnswer(sql("SELECT json_array(json_array(1), NULL)"), Row("[[1]]"))
-    checkAnswer(sql("SELECT json_array(json_array(1), CAST(NULL AS INT), 2)"), Row("[[1],2]"))
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
+      // The routed wrapper supplies the clause-free default; dual-run covers both analyzers.
+      checkAnswer(sql("SELECT json_array(json_array(1), NULL)"), Row("[[1]]"))
+      checkAnswer(sql("SELECT json_array(json_array(1), CAST(NULL AS INT), 2)"), Row("[[1],2]"))
+    }
   }
 
   test("SPARK-59243: a user cast stays quoted when a sibling defers the splice decision") {
@@ -1647,7 +1722,12 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // RETURNING collation must survive the view's default collation. Runs under dual-run so the
     // single-pass resolver's default-collation coercion (which wraps the constructor in a Cast to
     // the view collation) is exercised for parity with the fixed-point analyzer.
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withView("v") {
         sql(
           """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS
@@ -1664,7 +1744,12 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     // The scalar subquery resolves after ResolveFunctions, so the default-collation rule sees the
     // unmaterialized wrapper, which must report the RETURNING type.
     val select = "SELECT json_array((SELECT 1) RETURNING STRING COLLATE UTF8_BINARY) AS j"
-    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
       withTable("t") {
         sql(s"CREATE TABLE t DEFAULT COLLATION UTF8_LCASE AS $select")
         assert(spark.table("t").schema("j").dataType === StringType("UTF8_BINARY"))
@@ -1755,9 +1840,10 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
   }
 
   test("a spatial type is accepted when it appears only as a map key") {
-    // JacksonGenerator writes map keys via toString, so a spatial *key* is serializable; only map
-    // values (and struct fields / array elements / top-level) go through a typed writer. The guard
-    // must therefore mirror verifyType and not over-reject a spatial map key.
+    // JacksonGenerator writes map keys as strings, a BINARY key in base64 and other keys with
+    // `toString`, so a spatial *key* is serializable; only map values (and struct fields / array
+    // elements / top-level) go through a typed writer. The guard must therefore mirror verifyType
+    // and not over-reject a spatial map key.
     val ok = JsonArray(
       Seq(Literal.create(null, MapType(GeometryType(4326), IntegerType))),
       Seq(false), Seq(false), JsonConstructorNullBehavior.Absent, StringType)
@@ -1875,10 +1961,13 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
     val lambdaCases = Seq("JSON_ARRAY(x NULL ON NULL)", "JSON_ARRAY(JSON_ARRAY(x))",
       "JSON_OBJECT('d' VALUE JSON_OBJECT('e' VALUE x))")
       .map(ctor => (lambda.format(ctor), lambda.format("CAST(x AS STRING)")))
-    (cases ++ lambdaCases)
-      .foreach { case (query, baseline) =>
-        assert(iterations(query) <= iterations(baseline), s"for $query")
-      }
+    // Counts invocations of the fixed-point analyzer's rules; pin to the fixed-point analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      (cases ++ lambdaCases)
+        .foreach { case (query, baseline) =>
+          assert(iterations(query) <= iterations(baseline), s"for $query")
+        }
+    }
   }
 
 }

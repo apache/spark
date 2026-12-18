@@ -21,6 +21,7 @@ import java.io.InputStream
 import java.sql.Timestamp
 
 import com.google.common.io.Closeables
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.mapreduce.Job
@@ -124,10 +125,15 @@ case class BinaryFileFormat() extends FileFormat
             path, broadcastedHadoopConf.value.value,
             fileSourceOptions.ignoredPathSegmentRegexPattern,
             fileSourceOptions.archivePathFilterPattern) { (entry, in) =>
+          val size = entry match {
+            case tarEntry: TarArchiveEntry => tarEntry.getRealSize
+            case _ => entry.getSize
+          }
           val entryStatus = new FileStatus(
-            entry.getSize, false, 0, 0, status.getModificationTime,
+            size, false, 0, 0, status.getModificationTime,
             new Path(s"${status.getPath}!/${entry.getName}"))
-          BinaryFileFormat.parse(() => in, entryStatus, requiredSchema, maxLength, filterFuncs)
+          BinaryFileFormat.parse(
+            () => in, entryStatus, requiredSchema, maxLength, filterFuncs, isArchiveEntry = true)
         }
       } else {
         BinaryFileFormat.parse(
@@ -156,7 +162,8 @@ object BinaryFileFormat {
       status: FileStatus,
       schema: StructType,
       maxLength: Int,
-      filterFuncs: Seq[FileStatus => Boolean]): Iterator[InternalRow] = {
+      filterFuncs: Seq[FileStatus => Boolean],
+      isArchiveEntry: Boolean = false): Iterator[InternalRow] = {
     if (filterFuncs.forall(_.apply(status))) {
       val writer = new UnsafeRowWriter(schema.length)
       writer.resetRowWriter()
@@ -166,15 +173,13 @@ object BinaryFileFormat {
         case (MODIFICATION_TIME, i) =>
           writer.write(i, DateTimeUtils.millisToMicros(status.getModificationTime))
         case (CONTENT, i) =>
-          // Skipped when the size is unknown (`status.getLen < 0`), which is the case for a
-          // streaming-zip entry sized only by a trailing data descriptor; such an entry is read
-          // unbounded until zip reads move to ZipFile (which exposes entry sizes up front).
           if (status.getLen > maxLength) {
             throw QueryExecutionErrors.fileLengthExceedsMaxLengthError(status, maxLength)
           }
           val content = getContent()
           try {
-            writer.write(i, content.readAllBytes())
+            writer.write(i,
+              if (isArchiveEntry) readArchiveEntry(content, status) else content.readAllBytes())
           } finally {
             Closeables.close(content, true)
           }
@@ -185,6 +190,15 @@ object BinaryFileFormat {
     } else {
       Iterator.empty
     }
+  }
+
+  /** Reads the bytes of an archive entry, failing unless there are `status.getLen` of them. */
+  private def readArchiveEntry(in: InputStream, status: FileStatus): Array[Byte] = {
+    val bytes = in.readNBytes(math.min(status.getLen + 1, Int.MaxValue).toInt)
+    if (bytes.length != status.getLen) {
+      throw QueryExecutionErrors.archiveEntrySizeMismatchError(status)
+    }
+    bytes
   }
 
   /**

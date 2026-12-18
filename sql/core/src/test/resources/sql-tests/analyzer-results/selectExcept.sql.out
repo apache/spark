@@ -344,6 +344,48 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
+SELECT * EXCEPT (m.k) FROM VALUES (map('k', 1)) AS t(m)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+  "sqlState" : "428H2",
+  "messageParameters" : {
+    "columnName" : "t.m['k']",
+    "dataType" : "\"INT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 21,
+    "fragment" : "* EXCEPT (m.k)"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (a.x) FROM VALUES (array(named_struct('x', 1))) AS t(a)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+  "sqlState" : "428H2",
+  "messageParameters" : {
+    "columnName" : "t.a.`x`",
+    "dataType" : "\"ARRAY<INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 21,
+    "fragment" : "* EXCEPT (a.x)"
+  } ]
+}
+
+
+-- !query
 DROP VIEW tbl_view
 -- !query analysis
 DropTempViewCommand tbl_view, false
@@ -530,3 +572,246 @@ Project [x#x]
          +- Project [cast(c1#x as int) AS c1#x, cast(c2#x as int) AS c2#x, cast(c3#x as void) AS c3#x, cast(c4#x as int) AS c4#x, cast(c5#x as int) AS c5#x]
             +- SubqueryAlias T
                +- LocalRelation [c1#x, c2#x, c3#x, c4#x, c5#x]
+
+
+-- !query
+CREATE TEMPORARY VIEW nullable_struct AS SELECT * FROM VALUES
+  (0, CAST(NULL AS STRUCT<a: INT, b: INT, s2: STRUCT<c: INT, d: INT>>)),
+  (1, named_struct("a", 1, "b", 11, "s2", CAST(NULL AS STRUCT<c: INT, d: INT>))),
+  (2, named_struct("a", 2, "b", 22, "s2", named_struct("c", 222, "d", 2222)))
+AS nullable_struct(id, data)
+-- !query analysis
+CreateViewCommand `nullable_struct`, SELECT * FROM VALUES
+  (0, CAST(NULL AS STRUCT<a: INT, b: INT, s2: STRUCT<c: INT, d: INT>>)),
+  (1, named_struct("a", 1, "b", 11, "s2", CAST(NULL AS STRUCT<c: INT, d: INT>))),
+  (2, named_struct("a", 2, "b", 22, "s2", named_struct("c", 222, "d", 2222)))
+AS nullable_struct(id, data), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [id#x, data#x]
+      +- SubqueryAlias nullable_struct
+         +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct
+-- !query analysis
+Project [id#x, if (isnull(data#x)) null else named_struct(b, data#x.b, s2, data#x.s2) AS data#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT id, data IS NULL FROM (SELECT * EXCEPT (data.a) FROM nullable_struct)
+-- !query analysis
+Project [id#x, isnull(data#x) AS (data IS NULL)#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [id#x, if (isnull(data#x)) null else named_struct(b, data#x.b, s2, data#x.s2) AS data#x]
+      +- SubqueryAlias nullable_struct
+         +- View (`nullable_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias nullable_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT id, data IS NULL, data.s2 IS NULL FROM (SELECT * EXCEPT (data.s2.c) FROM nullable_struct)
+-- !query analysis
+Project [id#x, isnull(data#x) AS (data IS NULL)#x, isnull(data#x.s2) AS (data.s2 IS NULL)#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [id#x, if (isnull(data#x)) null else named_struct(a, data#x.a, b, data#x.b, s2, if (isnull(data#x.s2)) null else named_struct(d, data#x.s2.d)) AS data#x]
+      +- SubqueryAlias nullable_struct
+         +- View (`nullable_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias nullable_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT data.* EXCEPT (s2.c) FROM nullable_struct
+-- !query analysis
+Project [data#x.a AS a#x, data#x.b AS b#x, if (isnull(data#x.s2)) null else named_struct(d, data#x.s2.d) AS s2#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a, data.b, data.s2) FROM nullable_struct
+-- !query analysis
+Project [id#x, named_struct() AS data#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT id, data IS NULL FROM (SELECT * EXCEPT (data.a, data.b, data.s2) FROM nullable_struct)
+-- !query analysis
+Project [id#x, isnull(data#x) AS (data IS NULL)#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [id#x, named_struct() AS data#x]
+      +- SubqueryAlias nullable_struct
+         +- View (`nullable_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias nullable_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.s2.c, data.s2.d) FROM nullable_struct
+-- !query analysis
+Project [id#x, if (isnull(data#x)) null else named_struct(a, data#x.a, b, data#x.b, s2, named_struct()) AS data#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data.b, data.s2
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"data\"",
+    "expressionAnyValue" : "\"any_value(data)\""
+  }
+}
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data IS NULL, data.b, data.s2
+-- !query analysis
+Aggregate [id#x, isnull(data#x), data#x.b, data#x.s2], [id#x, if (isnull(data#x)) null else named_struct(b, data#x.b, s2, data#x.s2) AS data#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct GROUP BY id, data IS NULL, data.a, data.b, data.s2.d
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"data\"",
+    "expressionAnyValue" : "\"any_value(data)\""
+  }
+}
+
+
+-- !query
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct
+  GROUP BY id, data IS NULL, data.s2 IS NULL, data.a, data.b, data.s2.d
+-- !query analysis
+Aggregate [id#x, isnull(data#x), isnull(data#x.s2), data#x.a, data#x.b, data#x.s2.d], [id#x, if (isnull(data#x)) null else named_struct(a, data#x.a, b, data#x.b, s2, if (isnull(data#x.s2)) null else named_struct(d, data#x.s2.d)) AS data#x]
++- SubqueryAlias nullable_struct
+   +- View (`nullable_struct`, [id#x, data#x])
+      +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+         +- Project [id#x, data#x]
+            +- SubqueryAlias nullable_struct
+               +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY ROLLUP (id, data)
+-- !query analysis
+Aggregate [id#x, data#x, spark_grouping_id#xL], [id#x, if (isnull(data#x)) null else named_struct(b, data#x.b, s2, data#x.s2) AS data#x]
++- Expand [[id#x, data#x, id#x, data#x, 0], [id#x, data#x, id#x, null, 1], [id#x, data#x, null, null, 3]], [id#x, data#x, id#x, data#x, spark_grouping_id#xL]
+   +- Project [id#x, data#x, id#x AS id#x, data#x AS data#x]
+      +- SubqueryAlias nullable_struct
+         +- View (`nullable_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int,s2:struct<c:int,d:int>>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias nullable_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+DROP VIEW nullable_struct
+-- !query analysis
+DropTempViewCommand nullable_struct, false
+
+
+-- !query
+CREATE TEMPORARY VIEW not_null_struct AS SELECT * FROM VALUES
+  (1, named_struct("a", 1, "b", 11)),
+  (2, named_struct("a", 2, "b", 22))
+AS not_null_struct(id, data)
+-- !query analysis
+CreateViewCommand `not_null_struct`, SELECT * FROM VALUES
+  (1, named_struct("a", 1, "b", 11)),
+  (2, named_struct("a", 2, "b", 22))
+AS not_null_struct(id, data), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [id#x, data#x]
+      +- SubqueryAlias not_null_struct
+         +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY ROLLUP (id, data)
+-- !query analysis
+Aggregate [id#x, data#x, spark_grouping_id#xL], [id#x, named_struct(b, data#x.b) AS data#x]
++- Expand [[id#x, data#x, id#x, data#x, 0], [id#x, data#x, id#x, null, 1], [id#x, data#x, null, null, 3]], [id#x, data#x, id#x, data#x, spark_grouping_id#xL]
+   +- Project [id#x, data#x, id#x AS id#x, data#x AS data#x]
+      +- SubqueryAlias not_null_struct
+         +- View (`not_null_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias not_null_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY CUBE (id, data)
+-- !query analysis
+Aggregate [id#x, data#x, spark_grouping_id#xL], [id#x, named_struct(b, data#x.b) AS data#x]
++- Expand [[id#x, data#x, id#x, data#x, 0], [id#x, data#x, id#x, null, 1], [id#x, data#x, null, data#x, 2], [id#x, data#x, null, null, 3]], [id#x, data#x, id#x, data#x, spark_grouping_id#xL]
+   +- Project [id#x, data#x, id#x AS id#x, data#x AS data#x]
+      +- SubqueryAlias not_null_struct
+         +- View (`not_null_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias not_null_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY GROUPING SETS ((id, data), ())
+-- !query analysis
+Aggregate [id#x, data#x, spark_grouping_id#xL], [id#x, named_struct(b, data#x.b) AS data#x]
++- Expand [[id#x, data#x, id#x, data#x, 0], [id#x, data#x, null, null, 3]], [id#x, data#x, id#x, data#x, spark_grouping_id#xL]
+   +- Project [id#x, data#x, id#x AS id#x, data#x AS data#x]
+      +- SubqueryAlias not_null_struct
+         +- View (`not_null_struct`, [id#x, data#x])
+            +- Project [cast(id#x as int) AS id#x, cast(data#x as struct<a:int,b:int>) AS data#x]
+               +- Project [id#x, data#x]
+                  +- SubqueryAlias not_null_struct
+                     +- LocalRelation [id#x, data#x]
+
+
+-- !query
+DROP VIEW not_null_struct
+-- !query analysis
+DropTempViewCommand not_null_struct, false

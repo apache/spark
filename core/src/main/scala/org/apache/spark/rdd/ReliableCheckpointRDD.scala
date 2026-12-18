@@ -19,6 +19,7 @@ package org.apache.spark.rdd
 
 import java.io.{DataInputStream, DataOutputStream, FileNotFoundException}
 import java.nio.ByteBuffer
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.zip.CRC32
 
@@ -110,8 +111,10 @@ private[spark] class ReliableCheckpointRDD[T: ClassTag](
   // Cache of preferred locations of checkpointed files.
   @transient private[spark] lazy val cachedPreferredLocations = CacheBuilder.newBuilder()
     .expireAfterWrite(
-      SparkEnv.get.conf.get(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME).get,
-      TimeUnit.MINUTES)
+      // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+      // the behavior of the old expireAfterWrite(duration, unit) overload.
+      Duration.ofNanos(TimeUnit.MINUTES.toNanos(
+        SparkEnv.get.conf.get(CACHE_CHECKPOINT_PREFERRED_LOCS_EXPIRE_TIME).get)))
     .build(
       new CacheLoader[Partition, Seq[String]]() {
         override def load(split: Partition): Seq[String] = {

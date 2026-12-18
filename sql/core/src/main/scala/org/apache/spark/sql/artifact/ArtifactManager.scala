@@ -101,8 +101,14 @@ class ArtifactManager(session: SparkSession) extends AutoCloseable with Logging 
   private lazy val sessionIsolated =
     session.conf.get(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key).toBoolean
 
-  protected[sql] lazy val state: JobArtifactState =
-    if (sessionIsolated) JobArtifactState(session.sessionUUID, Some(replClassURI)) else null
+  protected[sql] def state: JobArtifactState =
+    if (!sessionIsolated) {
+      null
+    } else if (alwaysApplyClassLoader || Files.isDirectory(classDir)) {
+      JobArtifactState(session.sessionUUID, Some(replClassURI))
+    } else {
+      JobArtifactState(session.sessionUUID, None)
+    }
 
   /**
    * Whether any artifact has been added to this artifact manager. We use this to determine whether
@@ -384,7 +390,8 @@ class ArtifactManager(session: SparkSession) extends AutoCloseable with Logging 
             existingBlock.release(blockManager)
           }
         } else {
-          logWarning(s"Cache artifact with hash $hash already exists in this session, skipping.")
+          logWarning(log"Cache artifact with hash ${MDC(LogKeys.ARTIFACT_ID, hash)} already " +
+            log"exists in this session, skipping.")
         }
       }(finallyBlock = { tmpFile.delete() })
     } else if (normalizedRemoteRelativePath.startsWith(s"classes${File.separator}")) {

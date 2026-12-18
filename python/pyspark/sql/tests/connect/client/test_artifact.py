@@ -19,6 +19,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import uuid
 import zipfile
 import zlib
 
@@ -177,6 +178,246 @@ class ArtifactTestsMixin:
                 f"sc://localhost:{DefaultChannelBuilder.default_port()}"
             ).create()
         )
+
+    def check_list_files_and_archives(self, spark_session):
+        with tempfile.TemporaryDirectory(prefix="check_list_files_and_archives") as d:
+            file_path = os.path.join(d, "my_listed_file.txt")
+            with open(file_path, "w") as f:
+                f.write("listed")
+            pyfile_path = os.path.join(d, "my_listed_pyfile.py")
+            with open(pyfile_path, "w") as f:
+                f.write("my_func = lambda: 1")
+            archive_dir = os.path.join(d, "my_listed_archive")
+            os.mkdir(archive_dir)
+            with open(os.path.join(archive_dir, "my_file.txt"), "w") as f:
+                f.write("listed")
+            archive_path = shutil.make_archive(archive_dir, "zip", d, "my_listed_archive")
+
+            spark_session.addArtifacts(file_path, file=True)
+            spark_session.addArtifacts(pyfile_path, pyfile=True)
+            spark_session.addArtifacts(f"{archive_path}#my_listed_files", archive=True)
+            # Adding a file again does not list it twice.
+            spark_session.addArtifacts(file_path, file=True)
+
+            files = spark_session.listFiles()
+            archives = spark_session.listArchives()
+            # Python files are files, and archives are not.
+            self.assertEqual(
+                sorted(os.path.basename(p) for p in files if "my_listed_" in p),
+                ["my_listed_file.txt", "my_listed_pyfile.py"],
+            )
+            listed_archives = [p for p in archives if "my_listed_" in p]
+            self.assertEqual(len(listed_archives), 1)
+            # The fragment that names the directory of the unpacked archive is kept.
+            self.assertTrue(
+                listed_archives[0].endswith("/my_listed_archive.zip#my_listed_files"),
+                listed_archives[0],
+            )
+
+    def test_list_files_and_archives(self):
+        self.check_list_files_and_archives(self.spark)
+
+        # A session does not list the files and archives of the other sessions, and can add the
+        # same ones.
+        other_session = SparkSession.builder.remote(
+            f"sc://localhost:{DefaultChannelBuilder.default_port()}"
+        ).create()
+        self.assertFalse(any("my_listed_" in p for p in other_session.listFiles()))
+        self.assertFalse(any("my_listed_" in p for p in other_session.listArchives()))
+        # With the legacy flag, as before Spark 4.5, it lists those of every session.
+        other_session.conf.set("spark.sql.legacy.listAllSessionsResources", "true")
+        try:
+            self.assertTrue(any("my_listed_file" in p for p in other_session.listFiles()))
+            self.assertTrue(any("my_listed_archive" in p for p in other_session.listArchives()))
+        finally:
+            other_session.conf.unset("spark.sql.legacy.listAllSessionsResources")
+        self.check_list_files_and_archives(other_session)
+
+    def test_list_files_and_archives_added_with_sql(self):
+        spark_session = SparkSession.builder.remote(
+            f"sc://localhost:{DefaultChannelBuilder.default_port()}"
+        ).create()
+        with tempfile.TemporaryDirectory(prefix="test_list_files_added_with_sql") as d:
+            file_path = os.path.join(d, "my_sql_file.txt")
+            with open(file_path, "w") as f:
+                f.write("listed")
+            archive_dir = os.path.join(d, "my_sql_archive")
+            os.mkdir(archive_dir)
+            with open(os.path.join(archive_dir, "my_file.txt"), "w") as f:
+                f.write("listed")
+            archive_path = shutil.make_archive(archive_dir, "zip", d, "my_sql_archive")
+
+            spark_session.sql(f"ADD FILE '{file_path}'")
+            spark_session.sql(f"ADD ARCHIVE '{archive_path}'")
+
+            self.assertEqual(
+                [os.path.basename(p) for p in spark_session.listFiles() if "my_sql_" in p],
+                ["my_sql_file.txt"],
+            )
+            self.assertEqual(
+                [os.path.basename(p) for p in spark_session.listArchives() if "my_sql_" in p],
+                ["my_sql_archive.zip"],
+            )
+            self.assertFalse(any("my_sql_" in p for p in self.spark.listFiles()))
+            self.assertFalse(any("my_sql_" in p for p in self.spark.listArchives()))
+
+
+# A server that the tests do not start, as with a remote-only client, lacks these files.
+requires_global_py_files = unittest.skipIf(
+    is_remote_only(), "Requires a server started with the test's spark.submit.pyFiles"
+)
+
+
+class GlobalPyFilesSetupMixin:
+    """
+    Starts the application with Python files (spark.submit.pyFiles, as with --py-files).
+    """
+
+    @classmethod
+    def with_global_py_files(cls, conf):
+        cls.global_py_files_dir = tempfile.mkdtemp(prefix="global_py_files")
+        paths = []
+        for name, value in [
+            ("global_py_files_module.py", "global module"),
+            ("global_py_files_clash.py", "global clash"),
+        ]:
+            path = os.path.join(cls.global_py_files_dir, name)
+            with open(path, "w") as f:
+                f.write(f"value = {value!r}")
+            paths.append(path)
+        package = os.path.join(cls.global_py_files_dir, "global_py_files_pkg.zip")
+        with zipfile.ZipFile(package, "w") as zf:
+            zf.writestr("global_py_files_pkg/__init__.py", "value = 'global package'")
+        paths.append(package)
+        # As spark-submit does with --py-files outside YARN.
+        return conf.set("spark.files", ",".join(paths)).set("spark.submit.pyFiles", ",".join(paths))
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            super().tearDownClass()
+        finally:
+            try:
+                cls.clear_global_py_files_properties()
+            finally:
+                shutil.rmtree(cls.global_py_files_dir, ignore_errors=True)
+
+    @classmethod
+    def clear_global_py_files_properties(cls):
+        # If this class started the JVM, spark-submit made its conf system properties of the
+        # JVM, which the later Spark contexts in it would read. spark-submit rewrites the
+        # values, so match them by this class's directory.
+        if is_remote_only():
+            return
+        from pyspark.core.context import SparkContext
+
+        if SparkContext._jvm is None:
+            return
+        system = SparkContext._jvm.java.lang.System
+        for key in ["spark.files", "spark.submit.pyFiles"]:
+            value = system.getProperty(key)
+            if value is not None and cls.global_py_files_dir in value:
+                system.clearProperty(key)
+
+    @staticmethod
+    def global_py_files_udf():
+        @udf("string")
+        def func(x):
+            import global_py_files_clash
+            import global_py_files_module
+
+            return f"{global_py_files_module.value}, {global_py_files_clash.value}"
+
+        return func
+
+
+class GlobalPyFilesTestsMixin(GlobalPyFilesSetupMixin):
+    """
+    The Python files that the application was started with stay importable in Python UDFs.
+    """
+
+    @requires_global_py_files
+    def test_global_py_files_batch_udf(self):
+        func = self.global_py_files_udf()
+        rows = self.spark.range(1).select(func("id")).collect()
+        self.assertEqual([r[0] for r in rows], ["global module, global clash"])
+
+    @requires_global_py_files
+    def test_global_py_files_batch_udf_package(self):
+        # A package is imported from its archive, also on executors in their own JVMs.
+        @udf("string")
+        def func(x):
+            import global_py_files_pkg
+
+            return global_py_files_pkg.value
+
+        rows = self.spark.range(1).select(func("id")).collect()
+        self.assertEqual([r[0] for r in rows], ["global package"])
+
+    @requires_global_py_files
+    def test_global_py_files_streaming_udf(self):
+        func = self.global_py_files_udf()
+        with tempfile.TemporaryDirectory(prefix="test_global_py_files_streaming_udf") as d:
+            with open(os.path.join(d, "input.json"), "w") as f:
+                f.write('{"id": 0}\n')
+            query_name = f"global_py_files_{uuid.uuid4().hex}"
+            q = (
+                self.spark.readStream.schema("id BIGINT")
+                .json(d)
+                .select(func("id"))
+                .writeStream.format("memory")
+                .queryName(query_name)
+                .trigger(availableNow=True)
+                .start()
+            )
+            try:
+                q.awaitTermination()
+            finally:
+                q.stop()
+            rows = self.spark.table(query_name).collect()
+            self.assertEqual([r[0] for r in rows], ["global module, global clash"])
+
+
+class GlobalPyFilesPrecedenceTestsMixin:
+    """With artifact isolation, the Python files of the session come first."""
+
+    @requires_global_py_files
+    def test_global_py_files_session_precedence(self):
+        session = SparkSession.builder.remote(
+            f"sc://localhost:{DefaultChannelBuilder.default_port()}"
+        ).create()
+        with tempfile.TemporaryDirectory(prefix="test_global_py_files_precedence") as d:
+            path = os.path.join(d, "global_py_files_clash.py")
+            with open(path, "w") as f:
+                f.write("value = 'session clash'")
+            session.addArtifacts(path, pyfile=True)
+            func = self.global_py_files_udf()
+            rows = session.range(1).select(func("id")).collect()
+            self.assertEqual([r[0] for r in rows], ["global module, session clash"])
+
+    @requires_global_py_files
+    def test_global_py_files_session_archive_precedence(self):
+        # A session's archive is added in front of the application's files.
+        session = SparkSession.builder.remote(
+            f"sc://localhost:{DefaultChannelBuilder.default_port()}"
+        ).create()
+        with tempfile.TemporaryDirectory(prefix="test_global_py_files_archive_precedence") as d:
+            path = os.path.join(d, "session_clash.zip")
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("global_py_files_clash.py", "value = 'session zip clash'")
+            session.addArtifacts(path, pyfile=True)
+            func = self.global_py_files_udf()
+            rows = session.range(1).select(func("id")).collect()
+            self.assertEqual([r[0] for r in rows], ["global module, session zip clash"])
+
+
+@unittest.skipIf(is_remote_only(), "Requires JVM access")
+class GlobalPyFilesTests(
+    GlobalPyFilesTestsMixin, GlobalPyFilesPrecedenceTestsMixin, ReusedConnectTestCase
+):
+    @classmethod
+    def conf(cls):
+        return cls.with_global_py_files(super().conf())
 
 
 @unittest.skipIf(is_remote_only(), "Requires JVM access")

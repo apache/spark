@@ -240,6 +240,32 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * Adds a number of days to a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateAddDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.addExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateAddDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
+   * Subtracts a number of days from a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateSubtractDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateSubtractDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
    * Adds an year-month interval to a date represented as days since 1970-01-01.
    * @return a date value, expressed in days since 1970-01-01.
    */
@@ -852,16 +878,30 @@ object DateTimeUtils extends SparkDateTimeUtils {
    *         successfully otherwise None.
    */
   def convertSpecialTimestamp(input: String, zoneId: ZoneId): Option[Long] = {
+    specialTimestampInstant(input, zoneId).map(instantToMicros)
+  }
+
+  /**
+   * Nanosecond variant of [[convertSpecialTimestamp]] for `TIMESTAMP_LTZ(precision)`, with
+   * `precision` in [7, 9]. `now` is floored to `precision`.
+   */
+  def convertSpecialTimestampLTZNanos(
+      input: String,
+      zoneId: ZoneId,
+      precision: Int): Option[TimestampNanosVal] = {
+    specialTimestampInstant(input, zoneId).map(instantToTimestampNanos(_, precision))
+  }
+
+  private def specialTimestampInstant(input: String, zoneId: ZoneId): Option[Instant] = {
     extractSpecialValue(input.trim).flatMap {
-      case "epoch" => Some(0)
-      case "now" => Some(instantToMicros(Instant.now()))
-      case "today" => Some(instantToMicros(today(zoneId).toInstant))
-      case "tomorrow" => Some(instantToMicros(today(zoneId).plusDays(1).toInstant))
-      case "yesterday" => Some(instantToMicros(today(zoneId).minusDays(1).toInstant))
+      case "epoch" => Some(Instant.EPOCH)
+      case "now" => Some(Instant.now())
+      case "today" => Some(today(zoneId).toInstant)
+      case "tomorrow" => Some(today(zoneId).plusDays(1).toInstant)
+      case "yesterday" => Some(today(zoneId).minusDays(1).toInstant)
       case _ => None
     }
   }
-
 
   /**
    * Converts notational shorthands that are converted to ordinary timestamps without time zone.
@@ -872,7 +912,22 @@ object DateTimeUtils extends SparkDateTimeUtils {
    *         successfully otherwise None.
    */
   def convertSpecialTimestampNTZ(input: String, zoneId: ZoneId): Option[Long] = {
-    val localDateTime = extractSpecialValue(input.trim).flatMap {
+    specialLocalDateTime(input, zoneId).map(localDateTimeToMicros)
+  }
+
+  /**
+   * Nanosecond variant of [[convertSpecialTimestampNTZ]] for `TIMESTAMP_NTZ(precision)`, with
+   * `precision` in [7, 9]. `now` is floored to `precision`.
+   */
+  def convertSpecialTimestampNTZNanos(
+      input: String,
+      zoneId: ZoneId,
+      precision: Int): Option[TimestampNanosVal] = {
+    specialLocalDateTime(input, zoneId).map(localDateTimeToTimestampNanos(_, precision))
+  }
+
+  private def specialLocalDateTime(input: String, zoneId: ZoneId): Option[LocalDateTime] = {
+    extractSpecialValue(input.trim).flatMap {
       case "epoch" => Some(LocalDateTime.of(1970, 1, 1, 0, 0))
       case "now" => Some(LocalDateTime.now(zoneId))
       case "today" => Some(LocalDateTime.now(zoneId).`with`(LocalTime.MIDNIGHT))
@@ -882,7 +937,6 @@ object DateTimeUtils extends SparkDateTimeUtils {
         Some(LocalDateTime.now(zoneId).`with`(LocalTime.MIDNIGHT).minusDays(1))
       case _ => None
     }
-    localDateTime.map(localDateTimeToMicros)
   }
 
   /**
@@ -903,9 +957,8 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
-   * Whether `input` is the special value 'epoch', the only one that `convertSpecialDate`,
-   * `convertSpecialTimestamp` and `convertSpecialTimestampNTZ` convert without reading the
-   * current date or time.
+   * Whether `input` is the special value 'epoch', the only one that the `convertSpecial*`
+   * functions convert without reading the current date or time.
    *
    * @param input A string to check. It can contain trailing or leading whitespaces.
    */
@@ -943,6 +996,39 @@ object DateTimeUtils extends SparkDateTimeUtils {
     val months = Math.toIntExact(period.toTotalMonths)
     val days = period.getDays
     new CalendarInterval(months, days, 0)
+  }
+
+  /**
+   * Returns the number of days from `startDay` to `endDay`, both expressed as days since
+   * 1970-01-01.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the number
+   *         of days does not fit in an `Int`.
+   */
+  def daysBetween(endDay: Int, startDay: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(endDay, startDay)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
+  }
+
+  /**
+   * Subtracts two dates expressed as days since 1970-01-01, and returns the difference in
+   * microseconds, as a day-time interval stores it.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the
+   *         difference does not fit in a `Long` number of microseconds.
+   */
+  def subtractDatesToMicros(endDay: Int, startDay: Int, context: QueryContext): Long = {
+    try {
+      // The difference of two Ints always fits in a Long.
+      Math.multiplyExact(endDay.toLong - startDay, MICROS_PER_DAY)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
   }
 
   /**
