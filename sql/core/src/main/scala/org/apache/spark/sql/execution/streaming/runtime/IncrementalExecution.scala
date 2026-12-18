@@ -42,7 +42,7 @@ import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ShuffleExch
 import org.apache.spark.sql.execution.python.streaming.{FlatMapGroupsInPandasWithStateExec, TransformWithStateInPySparkExec}
 import org.apache.spark.sql.execution.streaming.{ProjectAggregationBufferExec, StatefulStreamlineAggregateExec, StreamingErrors, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, OffsetSeqMetadata, OffsetSeqMetadataBase}
-import org.apache.spark.sql.execution.streaming.operators.stateful.{SessionWindowStateStoreRestoreExec, SessionWindowStateStoreSaveExec, StatefulOperator, StatefulOperatorStateInfo, StateStoreRestoreExec, StateStoreSaveExec, StateStoreWriter, StreamingDeduplicateExec, StreamingDeduplicateWithinWatermarkExec, StreamingGlobalLimitExec, StreamingLocalLimitExec, UpdateEventTimeColumnExec}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{SessionWindowStateStoreRestoreExec, SessionWindowStateStoreSaveExec, StatefulOperator, StatefulOperatorStateInfo, StateStoreRestoreExec, StateStoreSaveExec, StateStoreWriter, StreamingDeduplicateExec, StreamingDeduplicateWithinWatermarkExec, StreamingGlobalLimitExec, StreamingLocalLimitExec, StreamingStateStoreWriter, UpdateEventTimeColumnExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.flatmapgroupswithstate.FlatMapGroupsWithStateExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.{StreamingSymmetricHashJoinExec, StreamingSymmetricHashJoinHelper}
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
@@ -449,7 +449,7 @@ class IncrementalExecution(
           hasInitialState = hasInitialState
         )
 
-      case t: TransformWithStateExec if t.isStreaming =>
+      case t: TransformWithStateExec if t.holdsStreamingState =>
         val hasInitialState = (currentBatchId == 0L && t.hasInitialState)
         t.copy(
           stateInfo = Some(nextStatefulOperationStateInfo()),
@@ -461,7 +461,7 @@ class IncrementalExecution(
           hasInitialState = hasInitialState
         )
 
-      case t: TransformWithStateInPySparkExec if t.isStreaming =>
+      case t: TransformWithStateInPySparkExec if t.holdsStreamingState =>
         val hasInitialState = (currentBatchId == 0L && t.hasInitialState)
         t.copy(
           stateInfo = Some(nextStatefulOperationStateInfo()),
@@ -556,7 +556,7 @@ class IncrementalExecution(
       // to propagate watermark to both UpdateEventTimeColumnExec and transformWithStateExec.
       case UpdateEventTimeColumnExec(eventTime, delay, None,
         SerializeFromObjectExec(serializer,
-        t: TransformWithStateExec)) if t.isStreaming && t.stateInfo.isDefined =>
+        t: TransformWithStateExec)) if t.holdsStreamingState && t.stateInfo.isDefined =>
 
         val stateInfo = t.stateInfo.get
         val iwLateEvents = inputWatermarkForLateEvents(stateInfo)
@@ -576,7 +576,7 @@ class IncrementalExecution(
       // The only difference is TransformWithStateInPySparkExec is analysed slightly different
       // with no SerializeFromObjectExec wrapper.
       case UpdateEventTimeColumnExec(eventTime, delay, None, t: TransformWithStateInPySparkExec)
-        if t.isStreaming && t.stateInfo.isDefined =>
+        if t.holdsStreamingState && t.stateInfo.isDefined =>
         val stateInfo = t.stateInfo.get
         val iwLateEvents = inputWatermarkForLateEvents(stateInfo)
         val iwEviction = inputWatermarkForEviction(stateInfo)
@@ -587,13 +587,13 @@ class IncrementalExecution(
             eventTimeWatermarkForEviction = iwEviction)
         )
 
-      case t: TransformWithStateExec if t.isStreaming && t.stateInfo.isDefined =>
+      case t: TransformWithStateExec if t.holdsStreamingState && t.stateInfo.isDefined =>
         t.copy(
           eventTimeWatermarkForLateEvents = inputWatermarkForLateEvents(t.stateInfo.get),
           eventTimeWatermarkForEviction = inputWatermarkForEviction(t.stateInfo.get)
         )
 
-      case t: TransformWithStateInPySparkExec if t.isStreaming && t.stateInfo.isDefined =>
+      case t: TransformWithStateInPySparkExec if t.holdsStreamingState && t.stateInfo.isDefined =>
         t.copy(
           eventTimeWatermarkForLateEvents = inputWatermarkForLateEvents(t.stateInfo.get),
           eventTimeWatermarkForEviction = inputWatermarkForEviction(t.stateInfo.get)
@@ -680,7 +680,7 @@ class IncrementalExecution(
         batchId: Long): Unit = {
       // get stateful operators for current batch
       val opMapInPhysicalPlan: Map[Long, String] = planWithStateOpId.collect {
-        case stateStoreWriter: StateStoreWriter if stateStoreWriter.holdsStreamingState =>
+        case StreamingStateStoreWriter(stateStoreWriter) =>
           stateStoreWriter.getStateInfo.operatorId -> stateStoreWriter.shortName
       }.toMap
 
@@ -767,7 +767,7 @@ class IncrementalExecution(
     isRealTimeMode && currentBatchId == 0 && logicalPlan.exists {
       case tws: TransformWithState =>
         tws.hasInitialState &&
-          SparkStrategies.planAsStatefulOperator(tws, sparkSession.sessionState.conf)
+          SparkStrategies.planAsStreamingStatefulOperator(tws, sparkSession.sessionState.conf)
       case _ => false
     }
   }
@@ -900,7 +900,7 @@ class IncrementalExecution(
     watermarkPropagator.propagate(tentativeBatchId, executedPlan, newMetadata.batchWatermarkMs)
     StreamingQueryPlanTraverseHelper
       .collectFromUnfoldedPlan(executedPlan) {
-        case p: StateStoreWriter if p.holdsStreamingState => p.shouldRunAnotherBatch(
+        case StreamingStateStoreWriter(p) => p.shouldRunAnotherBatch(
           watermarkPropagator.getInputWatermarkForEviction(tentativeBatchId,
             p.stateInfo.get.operatorId))
       }.exists(_ == true)

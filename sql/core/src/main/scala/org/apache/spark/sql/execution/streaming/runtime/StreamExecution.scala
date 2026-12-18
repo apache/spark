@@ -45,7 +45,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.command.StreamingExplainCommand
 import org.apache.spark.sql.execution.streaming.{ContinuousTrigger, RealTimeTrigger}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CommitLog, OffsetSeqLog, OffsetSeqMetadata}
-import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperator, StateStoreWriter}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperator, StreamingStateStoreWriter}
 import org.apache.spark.sql.execution.streaming.sources.{ForeachBatchUserFuncException, ForeachUserFuncException}
 import org.apache.spark.sql.execution.streaming.state.{RocksDBConf, RocksDBStateStoreProvider}
 import org.apache.spark.sql.execution.streaming.state.OperatorStateMetadataV2FileManager
@@ -819,7 +819,7 @@ abstract class StreamExecution(
   protected def purgeStatefulMetadata(plan: SparkPlan): Unit = {
     plan.collect { case statefulOperator: StatefulOperator =>
       statefulOperator match {
-        case ssw: StateStoreWriter if ssw.holdsStreamingState =>
+        case StreamingStateStoreWriter(ssw) =>
           ssw.operatorStateMetadataVersion match {
             case 2 =>
               // checkpointLocation of the operator is runId/state, and commitLog path is

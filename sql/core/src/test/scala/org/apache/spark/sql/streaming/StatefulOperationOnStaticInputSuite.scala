@@ -19,18 +19,22 @@ package org.apache.spark.sql.streaming
 
 import java.io.File
 import java.sql.Timestamp
+import java.util.concurrent.ConcurrentLinkedQueue
+
+import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetMap, OffsetSeq, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperator
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
-import org.apache.spark.sql.functions.{broadcast, sum}
+import org.apache.spark.sql.functions.{broadcast, count, sum, window}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.streaming.util.StreamManualClock
 
 /**
  * Tests a mapGroupsWithState, flatMapGroupsWithState or transformWithState on a static input of a
@@ -47,7 +51,10 @@ class StatefulOperationOnStaticInputSuite extends StreamTest {
 
   private val operations = Seq("mapGroupsWithState", "flatMapGroupsWithState", "transformWithState")
 
-  private def staticCounts(operation: String, initialCountOfA: Option[Long] = None): DataFrame = {
+  private def staticCounts(
+      operation: String,
+      initialCountOfA: Option[Long] = None,
+      timeMode: TimeMode = TimeMode.None()): DataFrame = {
     val keys = Seq("a", "b").toDS().groupByKey(identity)
     val initialState = initialCountOfA.map { count =>
       Seq(("a", count)).toDS().groupByKey(_._1).mapValues(_._2)
@@ -71,11 +78,10 @@ class StatefulOperationOnStaticInputSuite extends StreamTest {
             Iterator(count(key, rows, state))
         }
       case ("transformWithState", None) =>
-        keys.transformWithState(
-          new RunningCountProcessor[String], TimeMode.None(), OutputMode.Update())
+        keys.transformWithState(new RunningCountProcessor[String], timeMode, OutputMode.Update())
       case ("transformWithState", Some(state)) =>
         keys.transformWithState(
-          new RunningCountProcessor[String], TimeMode.None(), OutputMode.Update(), state)
+          new RunningCountProcessor[String], timeMode, OutputMode.Update(), state)
       case other =>
         throw new IllegalArgumentException(s"Unsupported test operation $other")
     }
@@ -167,6 +173,43 @@ class StatefulOperationOnStaticInputSuite extends StreamTest {
     }
   }
 
+  for (timeMode <- Seq(TimeMode.ProcessingTime(), TimeMode.EventTime())) {
+    test(s"SPARK-XXXXX: a static transformWithState with the time mode $timeMode fails") {
+      withSQLConf(legacyKey -> "false") {
+        val input = MemoryStream[String]
+        val staticSide = staticCounts("transformWithState", timeMode = timeMode)
+        testStream(joinedWithStaticCounts(input, staticSide), OutputMode.Update())(
+          AddData(input, "a"),
+          ExpectFailure[AnalysisException] { e =>
+            checkError(
+              exception = e.asInstanceOf[AnalysisException],
+              condition = "UNSUPPORTED_FEATURE.TRANSFORM_WITH_STATE_TIME_MODE_ON_STATIC_INPUT",
+              parameters = Map(
+                "timeMode" -> timeMode.toString,
+                "config" -> ("\"" + legacyKey + "\"")))
+          })
+      }
+    }
+
+    test(s"SPARK-XXXXX: a static transformWithState with the time mode $timeMode runs in the " +
+        "legacy planning") {
+      withSQLConf(legacyKey -> "true") {
+        val input = MemoryStream[String]
+        val clock = new StreamManualClock
+        val staticSide = staticCounts("transformWithState", timeMode = timeMode)
+        testStream(joinedWithStaticCounts(input, staticSide), OutputMode.Update())(
+          StartStream(Trigger.ProcessingTime("1 second"), triggerClock = clock),
+          AddData(input, "a"),
+          AdvanceManualClock(1000),
+          CheckNewAnswer(Row("a", 1L)),
+          AddData(input, "a"),
+          AdvanceManualClock(1000),
+          CheckNewAnswer(Row("a", 2L)),
+          StopStream)
+      }
+    }
+  }
+
   for (operation <- Seq("flatMapGroupsWithState", "transformWithState")) {
     test(s"SPARK-XXXXX: $operation with initial state on a static input starts from the " +
         "initial state in every micro-batch") {
@@ -228,35 +271,105 @@ class StatefulOperationOnStaticInputSuite extends StreamTest {
     }
   }
 
-  test("SPARK-XXXXX: a streaming transformWithState keeps its state across a restart beside a " +
-      "static one") {
+  for (checkpointFormatVersion <- Seq(1, 2)) {
+    test("SPARK-XXXXX: a streaming transformWithState keeps its state across a restart beside a " +
+        s"static one, with checkpoint format version $checkpointFormatVersion") {
+      withSQLConf(
+          legacyKey -> "false",
+          SQLConf.STATE_STORE_CHECKPOINT_FORMAT_VERSION.key -> checkpointFormatVersion.toString) {
+        withTempDir { checkpoint =>
+          val input = MemoryStream[String]
+          val streamingCounts = input.toDS().groupByKey(identity)
+            .transformWithState(
+              new RunningCountProcessor[String], TimeMode.None(), OutputMode.Update())
+            .toDF("key", "streamingCount")
+          val joined = streamingCounts.join(
+            broadcast(staticCounts("transformWithState")), Seq("key"))
+          testStream(joined, OutputMode.Update())(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(input, "a"),
+            CheckNewAnswer(Row("a", 1L, 1L)),
+            Execute { q =>
+              val transformWithStates = q.lastExecution.executedPlan.collect {
+                case t: TransformWithStateExec => t.isStreaming
+              }
+              assert(transformWithStates.sorted == Seq(false, true))
+              assert(q.lastProgress.stateOperators.length == 1)
+            },
+            StopStream)
+          testStream(joined, OutputMode.Update())(
+            StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+            AddData(input, "a"),
+            CheckNewAnswer(Row("a", 2L, 1L)),
+            StopStream)
+        }
+      }
+    }
+  }
+
+  test("SPARK-XXXXX: a static transformWithState under a foreachBatch sink") {
     withSQLConf(legacyKey -> "false") {
       withTempDir { checkpoint =>
         val input = MemoryStream[String]
-        val streamingCounts = input.toDS().groupByKey(identity)
-          .transformWithState(
-            new RunningCountProcessor[String], TimeMode.None(), OutputMode.Update())
-          .toDF("key", "streamingCount")
-        val joined = streamingCounts.join(
-          broadcast(staticCounts("transformWithState")), Seq("key"))
-        testStream(joined, OutputMode.Update())(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(input, "a"),
-          CheckNewAnswer(Row("a", 1L, 1L)),
-          Execute { q =>
-            val transformWithStates = q.lastExecution.executedPlan.collect {
-              case t: TransformWithStateExec => t.isStreaming
-            }
-            assert(transformWithStates.sorted == Seq(false, true))
-            assert(q.lastProgress.stateOperators.length == 1)
-          },
-          StopStream)
-        testStream(joined, OutputMode.Update())(
-          StartStream(checkpointLocation = checkpoint.getCanonicalPath),
-          AddData(input, "a"),
-          CheckNewAnswer(Row("a", 2L, 1L)),
-          StopStream)
+        val batches = new ConcurrentLinkedQueue[Seq[Row]]()
+        val query = joinedWithStaticCounts(input, staticCounts("transformWithState"))
+          .writeStream
+          .option("checkpointLocation", checkpoint.getCanonicalPath)
+          .foreachBatch { (batch: DataFrame, _: Long) =>
+            batches.add(batch.collect().toSeq)
+            ()
+          }
+          .start()
+        try {
+          input.addData("a")
+          query.processAllAvailable()
+          input.addData("a")
+          query.processAllAvailable()
+        } finally {
+          query.stop()
+        }
+        assert(batches.asScala.toSeq == Seq(Seq(Row("a", 1L)), Seq(Row("a", 1L))))
       }
+    }
+  }
+
+  test("SPARK-XXXXX: a streaming aggregation in append mode beside a static transformWithState") {
+    withSQLConf(legacyKey -> "false") {
+      val input = MemoryStream[(Timestamp, String)]
+      val windowCounts = input.toDF().toDF("time", "key")
+        .withWatermark("time", "10 seconds")
+        .groupBy(window($"time", "10 seconds"), $"key")
+        .agg(count("*").as("windowCount"))
+        .select($"key", $"window.start".as("start"), $"windowCount")
+      val joined = windowCounts.join(broadcast(staticCounts("transformWithState")), Seq("key"))
+      testStream(joined, OutputMode.Append())(
+        AddData(input, (new Timestamp(1000L), "a"), (new Timestamp(2000L), "a")),
+        CheckNewAnswer(),
+        AddData(input, (new Timestamp(25000L), "b")),
+        CheckNewAnswer(Row("a", new Timestamp(0L), 2L, 1L)))
+    }
+  }
+
+  test("SPARK-XXXXX: a static transformWithState deletes the temp directories of its stores") {
+    def tempDirs(): Set[String] =
+      Option(new File(System.getProperty("java.io.tmpdir")).listFiles()).toSeq.flatten
+        .filter(dir => dir.isDirectory && dir.getName.startsWith("spark-"))
+        .map(_.getName)
+        .toSet
+    withSQLConf(legacyKey -> "false", SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      val input = MemoryStream[String]
+      // With one partition for both keys, the limit stops reading the store's output early.
+      val staticSide = staticCounts("transformWithState").limit(1)
+      val dirsBefore = tempDirs()
+      testStream(joinedWithStaticCounts(input, staticSide), OutputMode.Update())(
+        AddData(input, "a"),
+        ProcessAllAvailable(),
+        AddData(input, "a"),
+        ProcessAllAvailable(),
+        Execute { _ =>
+          val leftOver = tempDirs() -- dirsBefore
+          assert(leftOver.isEmpty, s"Temp directories left over: $leftOver")
+        })
     }
   }
 

@@ -111,11 +111,12 @@ trait StatefulOperator extends SparkPlan {
   def stateInfo: Option[StatefulOperatorStateInfo]
 
   /**
-   * Whether this operator keeps state in the checkpoint of a streaming query. False only for a
-   * transformWithState planned for a batch input, including the static side of a streaming
-   * query, which keeps its state in a throwaway store under a placeholder `stateInfo`. Code that
-   * handles the checkpointed state of a streaming query skips the operators for which this is
-   * false.
+   * Whether this operator keeps state in the checkpoint of a streaming query. False for an
+   * operator planned as in a batch query, including on the static side of a streaming query,
+   * which keeps its state in a throwaway store under a placeholder `stateInfo` whose operator ID
+   * 0 can be the ID of a streaming stateful operator in the same plan. Code that handles the
+   * checkpointed state of a streaming query must skip such an operator, for example by matching
+   * [[StreamingStateStoreWriter]].
    */
   def holdsStreamingState: Boolean = true
 
@@ -592,6 +593,14 @@ trait StateStoreWriter
    * new input watermark.
    */
   def shouldRunAnotherBatch(newInputWatermark: Long): Boolean = false
+}
+
+/** Matches a [[StateStoreWriter]] that keeps state in the checkpoint of a streaming query. */
+object StreamingStateStoreWriter {
+  def unapply(plan: SparkPlan): Option[StateStoreWriter] = plan match {
+    case writer: StateStoreWriter if writer.holdsStreamingState => Some(writer)
+    case _ => None
+  }
 }
 
 /** An operator that supports watermark. */

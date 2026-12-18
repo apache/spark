@@ -31,7 +31,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, StreamingErrors}
 import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog, CommitMetadataBase, OffsetSeqBase, OffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
+import org.apache.spark.sql.execution.streaming.operators.stateful.StreamingStateStoreWriter
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.util.{Clock, ErrorNotifier, ThreadUtils}
 
@@ -503,7 +503,7 @@ class AsyncProgressTrackingMicroBatchExecution(
   private def checkNotStatefulStreamingQuery: Unit = {
     if (isFirstBatch) {
       lastExecution.executedPlan.collect {
-        case p: StateStoreWriter if p.holdsStreamingState =>
+        case StreamingStateStoreWriter(_) =>
           throw new IllegalArgumentException(
             "Stateful streaming queries does not support async progress tracking at this moment."
           )

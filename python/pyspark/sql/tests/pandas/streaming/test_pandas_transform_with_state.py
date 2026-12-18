@@ -782,6 +782,61 @@ class TransformWithStateTestsMixin:
             Row(id="1", value=str(146 + 346)),
         }
 
+    def test_transform_with_state_static_side_of_stream_static_join(self):
+        data = [("0", 123), ("0", 46), ("1", 146), ("1", 346)]
+        df = self.spark.createDataFrame(data, "id string, temperature int")
+        init_data = [("0", 789), ("3", 987)]
+        initial_state = self.spark.createDataFrame(init_data, "id string, initVal int").groupBy(
+            "id"
+        )
+        output_schema = StructType(
+            [
+                StructField("id", StringType(), True),
+                StructField("value", StringType(), True),
+            ]
+        )
+        stateful_processor = self.get_processor(SimpleStatefulProcessorWithInitialStateFactory())
+        if self.use_pandas():
+            static_side = df.groupBy("id").transformWithStateInPandas(
+                statefulProcessor=stateful_processor,
+                outputStructType=output_schema,
+                outputMode="Update",
+                timeMode="None",
+                initialState=initial_state,
+            )
+        else:
+            static_side = df.groupBy("id").transformWithState(
+                statefulProcessor=stateful_processor,
+                outputStructType=output_schema,
+                outputMode="Update",
+                timeMode="None",
+                initialState=initial_state,
+            )
+
+        input_path = tempfile.mkdtemp()
+        self._prepare_test_resource1(input_path)
+        time.sleep(2)
+        self._prepare_test_resource2(input_path)
+        joined = self._build_test_df(input_path).select("id").join(static_side, "id")
+
+        def check_results(batch_df, batch_id):
+            # Every micro-batch starts again from the initial state, as in a batch query.
+            assert set(batch_df.collect()) == {
+                Row(id="0", value=str(789 + 123 + 46)),
+                Row(id="1", value=str(146 + 346)),
+            }
+
+        q = (
+            joined.writeStream.option("checkpointLocation", tempfile.mkdtemp())
+            .foreachBatch(check_results)
+            .start()
+        )
+        q.processAllAvailable()
+        self.assertEqual(q.lastProgress.batchId, 1)
+        q.stop()
+        q.awaitTermination(10)
+        self.assertTrue(q.exception() is None)
+
     def test_transform_with_state_in_pandas_composite_type(self):
         def check_results(batch_df, batch_id):
             if batch_id == 0:

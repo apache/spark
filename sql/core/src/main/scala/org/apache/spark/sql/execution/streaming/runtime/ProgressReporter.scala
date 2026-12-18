@@ -40,7 +40,7 @@ import org.apache.spark.sql.execution.datasources.v2.{MicroBatchScanExec, Stream
 import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
 import org.apache.spark.sql.execution.streaming.StreamingQueryPlanTraverseHelper
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqMetadataBase
-import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeWatermarkExec, StateStoreWriter}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeWatermarkExec, StreamingStateStoreWriter}
 import org.apache.spark.sql.execution.streaming.state.StateStoreCoordinatorRef
 import org.apache.spark.sql.streaming._
 import org.apache.spark.sql.streaming.StreamingQueryListener.{QueryIdleEvent, QueryProgressEvent}
@@ -602,7 +602,7 @@ abstract class ProgressContext(
     assert(lastExecution != null, "lastExecution is not available")
     StreamingQueryPlanTraverseHelper
       .collectFromUnfoldedPlan(lastExecution.executedPlan) {
-        case p: StateStoreWriter if p.holdsStreamingState =>
+        case StreamingStateStoreWriter(p) =>
           p.getProgress()
       }
   }

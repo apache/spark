@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, Real
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, Offset, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, Sink, Source, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CheckpointVersionManager, CommitLog, CommitLogType, CommitMetadataV3, OffsetLogType, OffsetSeqBase, OffsetSeqLog, OffsetSeqMetadata, OffsetSeqMetadataBase, OffsetSeqMetadataV2, SinkMetadataInfo}
-import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StatefulOpStateStoreCheckpointInfo, StateStoreWriter}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StatefulOpStateStoreCheckpointInfo, StreamingStateStoreWriter}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingCheckpointConstants.{DIR_NAME_COMMITS, DIR_NAME_OFFSETS, DIR_NAME_STATE}
 import org.apache.spark.sql.execution.streaming.sources.{ForeachBatchSink, WriteToMicroBatchDataSource, WriteToMicroBatchDataSourceV1}
 import org.apache.spark.sql.execution.streaming.state.{OfflineStateRepartitionUtils, RocksDBStateStoreProvider, StateSchemaBroadcast, StateStoreErrors}
@@ -1566,7 +1566,7 @@ class MicroBatchExecution(
       execCtx: MicroBatchExecutionContext,
       latestExecPlan: SparkPlan): Unit = {
     latestExecPlan.collect {
-      case e: StateStoreWriter if e.holdsStreamingState =>
+      case StreamingStateStoreWriter(e) =>
         assert(e.stateInfo.isDefined, "StateInfo should not be empty in StateStoreWriter")
         updateStateStoreCkptIdForOperator(
           execCtx,
@@ -1585,7 +1585,7 @@ class MicroBatchExecution(
     try {
       // Collect stateful operators from the executed plan
       val statefulOps = execCtx.executionPlan.executedPlan.collect {
-        case s: StateStoreWriter if s.holdsStreamingState => s
+        case StreamingStateStoreWriter(s) => s
       }
 
       if (statefulOps.nonEmpty &&

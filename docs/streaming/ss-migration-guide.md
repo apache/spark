@@ -311,7 +311,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   starting from its initial state, if any. Earlier versions planned it as a streaming stateful
   operator whose state carried over between micro-batches, so every micro-batch processed the
   static input again on top of the state of the earlier ones: for example, a running count of
-  each key grew by the static row count in every micro-batch. A query restarted from a
+  each key grew by the static row count in every micro-batch. Such a `transformWithState` with
+  `TimeMode.ProcessingTime()` or `TimeMode.EventTime()` now fails the query, because its timers
+  cannot fire across micro-batches; use `TimeMode.None()` for it. A query restarted from a
   checkpoint written by an earlier version keeps the previous planning. To restore the previous
   behavior for a new query, set
   `spark.sql.streaming.statefulOperator.legacy.planStaticInputAsStreaming` to `true` before it
