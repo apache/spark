@@ -21,6 +21,7 @@ import java.time.ZoneId
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
+import scala.util.control.NonFatal
 import scala.util.matching.Regex
 import scala.util.parsing.combinator.RegexParsers
 
@@ -606,12 +607,17 @@ case class VariantGet(
     }
   }
 
-  // Whether `path` is a constant that contains `[*]`.
-  @transient lazy val hasWildcardPath: Boolean = path.foldable && (path.eval() match {
-    case null => false
-    case p => VariantPathParser.parse(p.toString, legacyPathBackslashAsLiteral)
-      .exists(_.contains(ArrayWildcardExtraction))
-  })
+  // Whether `path` is a constant that contains `[*]`. A path that fails to evaluate is reported
+  // when the expression is evaluated.
+  @transient lazy val hasWildcardPath: Boolean = path.foldable && {
+    try {
+      val p = path.eval()
+      p != null && p.toString.contains("[*]") && VariantPathParser
+        .parse(p.toString, legacyPathBackslashAsLiteral).exists(_.contains(ArrayWildcardExtraction))
+    } catch {
+      case NonFatal(_) => false
+    }
+  }
 
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(VARIANT_GET)
 
@@ -756,15 +762,23 @@ case object VariantGet {
       dataType: DataType,
       castArgs: VariantCastArgs): Any = {
     var v = new Variant(input.getValue, input.getMetadata)
-    for (i <- parsedPath.indices) {
+    var i = 0
+    while (i < parsedPath.length) {
       v = parsedPath(i) match {
         case ObjectExtraction(key) if v.getType == Type.OBJECT => v.getFieldByKey(key)
         case ArrayExtraction(index) if v.getType == Type.ARRAY => v.getElementAtIndex(index)
         case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
-          return VariantGet.cast(wildcardMatches(v, parsedPath, i), dataType, castArgs)
+          val matches = wildcardMatches(v, parsedPath, i, castArgs.failOnError)
+          // The array is already built with only the metadata it needs.
+          return if (dataType == VariantType) {
+            new VariantVal(matches.getValue, matches.getMetadata)
+          } else {
+            VariantGet.cast(matches, dataType, castArgs)
+          }
         case _ => null
       }
       if (v == null) return null
+      i += 1
     }
     VariantGet.cast(v, dataType, castArgs)
   }
@@ -776,7 +790,8 @@ case object VariantGet {
   private def wildcardMatches(
       v: Variant,
       parsedPath: Array[VariantPathSegment],
-      start: Int): Variant = {
+      start: Int,
+      failOnError: Boolean): Variant = {
     val builder = new VariantBuilder(false)
     val arrayStart = builder.getWritePos
     val offsets = new java.util.ArrayList[Integer]()
@@ -798,9 +813,15 @@ case object VariantGet {
         }
       }
     }
-    collect(v, start)
-    builder.finishWritingArray(arrayStart, offsets)
-    builder.result()
+    try {
+      collect(v, start)
+      builder.finishWritingArray(arrayStart, offsets)
+      builder.result()
+    } catch {
+      case _: VariantSizeLimitException =>
+        throw QueryExecutionErrors.variantSizeLimitError(
+          VariantUtil.SIZE_LIMIT, if (failOnError) "variant_get" else "try_variant_get")
+    }
   }
 
   /**

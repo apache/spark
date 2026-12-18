@@ -925,6 +925,7 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     testVariantGet("[[1,2],[3],4,[[5]]]", "$[*][*][*]", StringType, "[5]")
     testVariantGet("[[1,2],[3],4,[]]", "$[*][0]", StringType, "[1,3]")
     testVariantGet("[[1,2],[3],4,[]]", "$[*][1]", StringType, "[2]")
+    testVariantGet("""[[{"a":1}],[{"b":2}],[{"a":1}]]""", "$[*][0].a", StringType, "[1,1]")
     testVariantGet("""[{"a":[1,2]},{"a":[3]}]""", "$[1].a[*]", StringType, "[3]")
     testVariantGet("""[{"a.b":1},{"*":2}]""", "$[*]['a.b']", StringType, "[1]")
     testVariantGet("""[{"a.b":1},{"*":2}]""", """$[*]["*"]""", StringType, "[2]")
@@ -943,6 +944,24 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       Map("value" -> "\"bad\"", "dataType" -> "\"INT\""), Array(1, null, null))
     testInvalidVariantGet("""[1,"bad",null]""", "$[*]", IntegerType)
     testInvalidVariantGet("[1]", "$[*]", IntegerType)
+
+    // The matches of several `[*]` can need more space than the input.
+    val nested =
+      Seq.fill(60000)(Seq.fill(80)("1").mkString("[", ",", "]")).mkString("[", ",", "]")
+    Seq(
+      variantGet(nested, "$[*][*]", VariantType) -> "variant_get",
+      tryVariantGet(nested, "$[*][*]", VariantType) -> "try_variant_get"
+    ).foreach { case (expr, name) =>
+      checkErrorInExpression[SparkRuntimeException](
+        expr,
+        "VARIANT_SIZE_LIMIT",
+        Map("sizeLimit" -> "16.0 MiB", "functionName" -> s"`$name`"))
+    }
+
+    // A constant path that fails to evaluate.
+    val failingPath = Cast(Cast(Literal("a"), IntegerType, None, EvalMode.ANSI), StringType)
+    assert(!VariantGet(Literal(parseJson("1")), failingPath, StringType, failOnError = true)
+      .hasWildcardPath)
 
     // Non-literal path.
     val path = BoundReference(0, StringType, nullable = true)

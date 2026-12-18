@@ -950,7 +950,9 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
             """(1, parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}], "x": 7}'))""",
             """(2, parse_json('{"a": 5, "x": 8}'))""",
             """(3, parse_json('{"x": 9}'))""") {
-          withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
+          withSQLConf(
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PUSH_VARIANT_INTO_SCAN_PULL_OUT_EXTRACTIONS.key -> "true") {
             def rows(query: String): Seq[Seq[Any]] =
               sql(query).collect().toSeq.map(_.toSeq)
             assert(rows(
