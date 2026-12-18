@@ -441,9 +441,6 @@ case class GetArrayItem(
         } else {
           assignment
         }
-        // `$eval2` keeps the Java type of the index, so a TINYINT, SMALLINT or INT index binds
-        // to the int overload of `checkArrayIndex`, and a BIGINT index to the long overload,
-        // which checks it before narrowing it.
         s"""
            |int $index = $utils.checkArrayIndex($eval1.numElements(), $eval2, $errorContext);
            |$body

@@ -155,8 +155,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("GetArrayItem with an integral index from the input row with ANSI mode on") {
-    // The generated code checks a TINYINT, SMALLINT or INT index as an int and a BIGINT index as
-    // a long, and the interpreted evaluation checks every index as a long: they must agree.
+    // Interpreted evaluation and generated code must agree for an index of each integral type.
     val array = Literal.create(Seq("a", "b", "c"), ArrayType(StringType))
     Seq[(DataType, Long => Any)](
       (ByteType, (i: Long) => i.toByte),
