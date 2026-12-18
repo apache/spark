@@ -24,10 +24,10 @@ import org.apache.spark.graph.{GraphFrame, GraphUtils, IndexedGraph}
 import org.apache.spark.graph.GraphFrame.{DST, ID, SRC}
 import org.apache.spark.graph.IndexedGraph.{LONG_DST, LONG_ID, LONG_SRC}
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.graph.PermuteLong
 import org.apache.spark.sql.classic.ExpressionUtils.{column, expression}
 import org.apache.spark.sql.functions.{array, coalesce, col, greatest, inline, least, min, struct}
 import org.apache.spark.sql.graph.{GraphCheckpointer, ParquetCheckpointer}
-import org.apache.spark.sql.graph.expressions.PermuteLong
 import org.apache.spark.storage.StorageLevel
 
 /**

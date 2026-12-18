@@ -174,11 +174,12 @@ class VariableResolution(
   private def lookupScriptLocal(
       nameParts: Seq[String],
       namePartsCaseAdjusted: Seq[String]): Option[VariableReference] = {
-    SqlScriptingContextManager
-      .get()
-      .flatMap(_.getVariableManager)
-      .filter(_ => maybeScriptLocalName(nameParts))
-      .flatMap(_.get(namePartsCaseAdjusted))
+    val manager = SqlScriptingContextManager.get().flatMap(_.getVariableManager)
+    if (manager.isEmpty && SuppliedLocalScopeRegistry.get().isEmpty) return None
+    if (!maybeScriptLocalName(nameParts)) return None
+
+    manager.flatMap(_.get(namePartsCaseAdjusted))
+      .orElse(SuppliedLocalScopeRegistry.lookup(namePartsCaseAdjusted))
       .map { varDef =>
         VariableReference(
           nameParts,
@@ -293,13 +294,12 @@ class VariableResolution(
    * scope, i.e. of a compound statement or a FOR statement.
    */
   def isVariableQualifier(qualifier: Seq[String], includeScopeLabels: Boolean): Boolean = {
+    lazy val label = normalizeNameParts(qualifier).head
     isSessionVariableQualifier(qualifier) ||
     includeScopeLabels && qualifier.length == 1 &&
     !isForbiddenLabelOrForVariableName(qualifier.head) &&
-    SqlScriptingContextManager
-      .get()
-      .flatMap(_.getVariableManager)
-      .exists(_.isScopeLabel(normalizeNameParts(qualifier).head))
+    (SqlScriptingContextManager.get().flatMap(_.getVariableManager).exists(_.isScopeLabel(label)) ||
+      SuppliedLocalScopeRegistry.get().exists(_.exists(_.label == label)))
   }
 
   // Variable names and scope labels are case insensitive unless the analysis is case sensitive.
