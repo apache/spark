@@ -3822,6 +3822,64 @@ abstract class JsonSuite
     }
   }
 
+  // Reads the malformed JSON `record` with `schema` and `condition` in every parse mode, and in
+  // the PERMISSIVE mode with a corrupt record column, with and without the filter pushdown.
+  // The PERMISSIVE reads must return `expected` (with `record` in the corrupt record column), the
+  // DROPMALFORMED read no rows, and the FAILFAST read must fail on the partial result `badRecord`
+  // without an `AssertionError`. If `skippedWithPushdown` is `true`, the pushed down filters must
+  // skip the record instead when the filter pushdown is enabled, so that every read returns no
+  // rows.
+  private def checkFilterPushdownWithMalformedRecord(
+      record: String,
+      schema: String,
+      condition: Column,
+      expected: Seq[Row],
+      badRecord: String,
+      skippedWithPushdown: Boolean = false): Unit = {
+    withTempPath { path =>
+      Seq(record).toDF("data").repartition(1).write.text(path.getAbsolutePath)
+      Seq(true, false).foreach { filterPushdown =>
+        withSQLConf(SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> filterPushdown.toString) {
+          val skipped = filterPushdown && skippedWithPushdown
+          def read(mode: String, readSchema: String = schema): DataFrame = spark.read
+            .option("mode", mode)
+            .schema(readSchema)
+            .json(path.getAbsolutePath)
+            .where(condition)
+          withClue(s"mode = PERMISSIVE, filterPushdown = $filterPushdown: ") {
+            checkAnswer(read("PERMISSIVE"), if (skipped) Seq.empty else expected)
+          }
+          withClue("mode = PERMISSIVE with _corrupt_record, " +
+            s"filterPushdown = $filterPushdown: ") {
+            checkAnswer(
+              read("PERMISSIVE", s"$schema, _corrupt_record STRING"),
+              if (skipped) Seq.empty else expected.map(row => Row.fromSeq(row.toSeq :+ record)))
+          }
+          withClue(s"mode = DROPMALFORMED, filterPushdown = $filterPushdown: ") {
+            checkAnswer(read("DROPMALFORMED"), Seq.empty)
+          }
+          withClue(s"mode = FAILFAST, filterPushdown = $filterPushdown: ") {
+            if (skipped) {
+              checkAnswer(read("FAILFAST"), Seq.empty)
+            } else {
+              val e = intercept[SparkException](read("FAILFAST").collect())
+              val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
+              assert(!causes.exists(_.isInstanceOf[AssertionError]), causes)
+              checkErrorMatchPVals(
+                exception = e,
+                condition = "FAILED_READ_FILE.NO_HINT",
+                parameters = Map("path" -> s".*${path.getName}.*"))
+              checkError(
+                exception = e.getCause.asInstanceOf[SparkException],
+                condition = "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION",
+                parameters = Map("badRecord" -> badRecord, "failFastMode" -> "FAILFAST"))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("filters push down with repeated keys") {
     // A JSON record can repeat a key, and its last value wins. In the records below that repeat
     // a key, a key that a pushed down predicate refers to repeats before any pushed down predicate
@@ -3862,14 +3920,25 @@ abstract class JsonSuite
 
   test("filters push down skip a record when a predicate fails before its key repeats") {
     // This test documents a known limitation: the parser stops reading a record as soon as
-    // a pushed down predicate returns `false`, so a later occurrence of the key cannot bring
-    // the record back. Without the filter pushdown, the last value wins.
+    // a pushed down predicate returns `false`, so it does not read a later occurrence of a key of
+    // that predicate, and that occurrence can neither satisfy the predicate nor make the record
+    // malformed. Without the filter pushdown, the last value wins.
     checkFilterPushdownWithRepeatedKeys(
       Seq("""{"id": 0, "id": 1}""", """{"id": 2}"""),
       "id INT",
       $"id" === 1,
       expected = Seq(Row(1)),
       expectedWithPushdown = Seq.empty)
+    // Without the filter pushdown, the later value of `id` cannot be parsed, so the record is
+    // malformed: the FAILFAST read fails, and the partial result keeps the first value of `id`,
+    // which the filter rejects.
+    checkFilterPushdownWithMalformedRecord(
+      """{"id": 0, "id": "bad"}""",
+      "id INT",
+      $"id" === 1,
+      expected = Seq.empty,
+      badRecord = "[0]",
+      skippedWithPushdown = true)
     checkFilterPushdownWithRepeatedKeys(
       Seq("""{"a": 1, "b": 3, "a": 5}""", """{"a": 3, "b": 4}"""),
       "a INT, b INT",
@@ -3941,6 +4010,25 @@ abstract class JsonSuite
         }
       }
     }
+  }
+
+  test("filters push down with a malformed field after a repeated key") {
+    // Once a key that a pushed down predicate refers to repeats, the parser reads the rest of
+    // the record as it does with the filter pushdown disabled, so the parse mode handles
+    // a malformed later field in the same way.
+    checkFilterPushdownWithMalformedRecord(
+      """{"a": 1, "a": 1, "x": "bad", "b": 2}""",
+      "a INT, x INT, b INT",
+      $"a" === 5 || $"b" === 2,
+      expected = Seq(Row(1, null, 2)),
+      badRecord = "[1,null,2]")
+    // The filter that Spark applies after the scan rejects the values read.
+    checkFilterPushdownWithMalformedRecord(
+      """{"a": 1, "a": 1, "x": "bad", "b": 3}""",
+      "a INT, x INT, b INT",
+      $"a" === 5 || $"b" === 2,
+      expected = Seq.empty,
+      badRecord = "[1,null,3]")
   }
 
   test("apply filters to malformed rows") {
