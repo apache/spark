@@ -1815,8 +1815,13 @@ case class KeyedShuffleSpec(
       (left, right) match {
         case (_: LeafExpression, _: LeafExpression) => true
         case (left: TransformExpression, right: TransformExpression) =>
-          if (allowReduce && canReduceKeys) left.isCompatible(right)
-          else left.isSameFunction(right)
+          if (allowReduce && canReduceKeys) {
+            left.isCompatible(right)
+          } else {
+            // With no reduce, a pair is read as it stands or not at all. Two result types leave
+            // the two sides' keys of two types, which nothing reduces onto one.
+            left.readsAsItStands(right)
+          }
         case (_: AttributeReference, _: TransformExpression) |
              (_: TransformExpression, _: AttributeReference) => allowReduce && canReduceKeys
         case _ => false
@@ -1880,9 +1885,11 @@ case class KeyedShuffleSpec(
   /**
    * Compute the reducers for both sides of a join between this shuffle spec and `other`, in a
    * single pass over the two sides' partition expressions. A pair's reducer lookups
-   * (`TransformExpression.reducers`) are shared between the two directions: the reverse lookup a
-   * direction needs to detect a single-side reduce is exactly the other direction's reducer, so
-   * this materializes each catalog `Reducer` once per direction.
+   * (`TransformExpression.pairReducers`) are shared between the two directions: the reverse lookup
+   * a direction needs to detect a single-side reduce is exactly the other direction's reducer, so
+   * this materializes each catalog `Reducer` once per direction. How the other direction answered
+   * also decides whether there is a reduce at all: a reducer counts only if the other direction
+   * returned a reducer or `null`, not if it implements none.
    * <p>
    * A [[Reducer]] exists for a partition expression of one side if it is 'reducible' on the
    * corresponding partition expression of the other side. If a side's value is returned, there
@@ -1907,9 +1914,15 @@ case class KeyedShuffleSpec(
           if TransformExpression.hasReducedKeys(e1) || TransformExpression.hasReducedKeys(e2) =>
         (None, None)
 
+      // `readsAsItStands` admits this pair as it stands, with or without a reduce allowed, and
+      // asks the connector nothing, so there is nothing to reduce. Asking anyway would run a
+      // function's reducer onto itself: one side reduced when the other answers `null`, both
+      // sides reduced and marked when both answer.
+      case (e1: TransformExpression, e2: TransformExpression) if e1.readsAsItStands(e2) =>
+        (None, None)
+
       case (e1: TransformExpression, e2: TransformExpression) =>
-        val thisReducer = e1.reducers(e2)
-        val otherReducer = e2.reducers(e1)
+        val (thisReducer, otherReducer) = e1.pairReducers(e2)
 
         val thisResult = thisReducer.map { reducer =>
           if (otherReducer.isEmpty) {
