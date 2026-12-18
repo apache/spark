@@ -41,7 +41,7 @@ import org.apache.spark.sql.execution.datasources.v2.TableCapabilityCheck
 import org.apache.spark.sql.execution.streaming.runtime.ResolveWriteToStream
 import org.apache.spark.sql.hive.HiveShim.HiveFunctionWrapper
 import org.apache.spark.sql.hive.client.HiveClient
-import org.apache.spark.sql.hive.execution.PruneHiveTablePartitions
+import org.apache.spark.sql.hive.execution.{InsertIntoHiveTable, PruneHiveTablePartitions}
 import org.apache.spark.sql.internal.{BaseSessionStateBuilder, SessionResourceLoader, SessionState, SparkUDFExpressionBuilder, SQLConf}
 import org.apache.spark.util.Utils
 
@@ -166,6 +166,7 @@ class HiveSessionStateBuilder(
         CheckExternalLookupJoin +:
         CommandCheck +:
         CheckViewReferences +:
+        new MultiInsertReadAfterWriteCheck({ case i: InsertIntoHiveTable => i.table.identifier }) +:
         ViewSyncSchemaToMetaStore +:
         customCheckRules
   }

@@ -18,6 +18,7 @@
 package org.apache.spark.sql
 
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkThrowable}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
@@ -557,6 +558,133 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  // Creates t1 = (1), (2), t2 = (3) and an empty t3 for the multi-insert read-after-write tests.
+  protected def withMultiInsertTables(f: => Unit): Unit = {
+    withTable("t1", "t2", "t3") {
+      Seq("t1", "t2", "t3").foreach(createTable(_, Seq("i"), Seq("int")))
+      sql("INSERT INTO t1 VALUES (1), (2)")
+      sql("INSERT INTO t2 VALUES (3)")
+      f
+    }
+  }
+
+  // The clauses of a multi-insert run one after another, so a clause reading `t1` after an earlier
+  // clause wrote it can see that write. Such a statement must fail before any clause runs.
+  protected def checkMultiInsertReadsEarlierTarget(
+      query: String,
+      readingClause: Int,
+      writingClause: Int): Unit = {
+    checkError(
+      exception = intercept[AnalysisException](sql(query)),
+      condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+      sqlState = Some("42809"),
+      parameters = Map(
+        "relationId" -> ".*`t1`",
+        "readingClause" -> readingClause.toString,
+        "writingClause" -> writingClause.toString),
+      matchPVals = true)
+    checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+    checkAnswer(spark.table("t2"), Row(3))
+    checkAnswer(spark.table("t3"), Nil)
+  }
+
+  test("multi-insert rejects a clause that reads the source an earlier clause appends to") {
+    withMultiInsertTables {
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
+  test("multi-insert rejects a clause whose subquery reads a table an earlier clause writes") {
+    withMultiInsertTables {
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t2 INSERT INTO t1 SELECT i " +
+          "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads an earlier clause's target through a view") {
+    withMultiInsertTables {
+      withTempView("v") {
+        sql("CREATE TEMPORARY VIEW v AS SELECT i FROM t1")
+        // The first clause writes t3, which the third clause writes again without reading it.
+        checkMultiInsertReadsEarlierTarget(
+          "FROM t2 INSERT INTO t3 SELECT i INSERT INTO t1 SELECT i " +
+            "INSERT INTO t3 SELECT i WHERE EXISTS (SELECT 1 FROM v)",
+          readingClause = 3,
+          writingClause = 2)
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads an earlier clause's target through a CTE") {
+    withMultiInsertTables {
+      // A recursive CTE is not inlined into the clauses, which reference its definition.
+      checkMultiInsertReadsEarlierTarget(
+        """WITH RECURSIVE r(i) AS (SELECT i FROM t1 UNION ALL SELECT i + 10 FROM r WHERE i < 10)
+          |FROM r
+          |INSERT INTO t1 SELECT i
+          |INSERT INTO t3 SELECT i
+          |""".stripMargin,
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a table an earlier dynamic overwrite writes") {
+    withSQLConf(SQLConf.PARTITION_OVERWRITE_MODE.key -> "dynamic") {
+      withTable("p", "snap") {
+        createTable("p", Seq("id", "d"), Seq("int", "string"), Seq("d"))
+        createTable("snap", Seq("id", "d"), Seq("int", "string"))
+        sql("INSERT INTO p VALUES (1, 'a'), (2, 'b')")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("FROM p INSERT OVERWRITE TABLE p PARTITION (d) SELECT id * 10, d " +
+              "INSERT INTO snap SELECT id, d")
+          },
+          condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+          sqlState = Some("42809"),
+          parameters = Map(
+            "relationId" -> ".*`p`",
+            "readingClause" -> "2",
+            "writingClause" -> "1"),
+          matchPVals = true)
+        checkAnswer(spark.table("p"), Seq(Row(1, "a"), Row(2, "b")))
+        checkAnswer(spark.table("snap"), Nil)
+      }
+    }
+  }
+
+  test("multi-insert allows a clause to read a table that only a later clause writes") {
+    withMultiInsertTables {
+      sql("FROM t1 INSERT INTO t3 SELECT i INSERT INTO t1 SELECT i + 10")
+      checkAnswer(spark.table("t3"), Seq(Row(1), Row(2)))
+      checkAnswer(spark.table("t1"), Seq(Row(1), Row(2), Row(11), Row(12)))
+    }
+  }
+
+  test("multi-insert allows several clauses to write the same table") {
+    withMultiInsertTables {
+      sql("FROM t1 INSERT INTO t3 SELECT i WHERE i < 2 INSERT INTO t3 SELECT i * 10 WHERE i >= 2")
+      checkAnswer(spark.table("t3"), Seq(Row(1), Row(20)))
+    }
+  }
+
+  test("multi-insert runs a clause that reads an earlier clause's target under the legacy conf") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE.key -> "true") {
+      withMultiInsertTables {
+        // The second clause reads t1 after the first clause appended to it, as it did before the
+        // check was added, so the contents of t3 are not checked.
+        sql("FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i")
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(1), Row(2), Row(2)))
+      }
+    }
+  }
+
   test("SPARK-50340: unwrap UDT before insertion") {
     withTempView("v") {
       Seq((1, MyInt(2))).toDF("c1", "c2").createTempView("v")
@@ -724,6 +852,17 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, format)
   }
 
+  test("multi-insert rejects a clause that reads by path a table an earlier clause writes") {
+    withMultiInsertTables {
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t1")).location
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t2 INSERT INTO t1 SELECT i " +
+          s"INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM parquet.`$location`)",
+        readingClause = 2,
+        writingClause = 1)
+    }
+  }
+
 }
 
 @DataSourceV2Test
@@ -755,6 +894,39 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
         },
         condition = "STATIC_PARTITION_COLUMN_IN_INSERT_COLUMN_LIST",
         parameters = Map("staticName" -> "c"))
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a table an earlier INSERT OVERWRITE writes") {
+    withTable("events", "events_archive") {
+      sql("CREATE TABLE events (id INT, d STRING) USING foo")
+      sql("CREATE TABLE events_archive (id INT, d STRING) USING foo")
+      sql("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-06-01')")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            """FROM events
+              |INSERT OVERWRITE events SELECT * WHERE d >= '2026-03-01'
+              |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+              |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+        sqlState = Some("42809"),
+        parameters = Map(
+          "relationId" -> "`testcat`.`events`",
+          "readingClause" -> "2",
+          "writingClause" -> "1"))
+      checkAnswer(spark.table("events"), Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01")))
+      checkAnswer(spark.table("events_archive"), Nil)
+
+      // The archiving clause reads the rows before the overwrite removes them when it comes first.
+      sql(
+        """FROM events
+          |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+          |INSERT OVERWRITE events SELECT * WHERE d >= '2026-03-01'
+          |""".stripMargin)
+      checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
+      checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
     }
   }
 

@@ -11060,6 +11060,11 @@
       "Can't insert into the target."
     ],
     "subClass" : {
+      "MULTI_INSERT_READ_AFTER_WRITE" : {
+        "message" : [
+          "INSERT clause <readingClause> of the multi-insert statement reads <relationId>, which the earlier INSERT clause <writingClause> writes. The clauses run one after another, so clause <readingClause> can read the data that clause <writingClause> wrote instead of the data at the start of the statement. Reorder the INSERT clauses so that no clause reads a table that an earlier clause writes, or split the statement into separate statements."
+        ]
+      },
       "MULTI_PATH" : {
         "message" : [
           "Can only write data to relations with a single path but given paths are <paths>."
