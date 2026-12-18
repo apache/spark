@@ -20,7 +20,9 @@ package org.apache.spark.sql.catalyst.plans.logical
 import scala.annotation.tailrec
 
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.trees.TreePattern.INFERRED_FILTER
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable
+import org.apache.spark.sql.internal.connector.InferredFilter
 
 
 trait QueryPlanConstraints extends ConstraintHelper { self: LogicalPlan =>
@@ -80,7 +82,7 @@ trait ConstraintHelper {
       case _ => // No inference
     }
 
-    inferredConstraints -- constraints
+    inferredConstraints -- constraints -- constraints.map(unwrapInferredFilters)
   }
 
   /**
@@ -123,24 +125,33 @@ trait ConstraintHelper {
     bindings.foreach { case (attr, lit) =>
       inferred ++= replaceConstraints(targets, attr, lit)
     }
-    inferred -- constraints
+    inferred -- constraints -- constraints.map(unwrapInferredFilters)
   }
+
+  private def unwrapInferredFilters(expression: Expression): Expression =
+    expression.transformWithPruning(_.containsPattern(INFERRED_FILTER)) {
+      case InferredFilter(child, _) => child
+    }
 
   private def replaceConstraints(
       constraints: ExpressionSet,
       source: Expression,
       destination: Expression): ExpressionSet = {
+    def unwrapChanged(before: Expression, after: Expression): Expression = {
+      // A substituted constraint must be evaluated on the inputs where it is inferred.
+      if (after.fastEquals(before)) after else unwrapInferredFilters(after)
+    }
     if (isBinaryStable(source.dataType)) {
-      constraints.map(_ transform {
+      constraints.map(c => unwrapChanged(c, c transform {
         case e: Expression if e.semanticEquals(source) => destination
-      })
+      }))
     } else {
-      constraints.map(_ transform {
+      constraints.map(c => unwrapChanged(c, c transform {
         case b: BinaryComparison if sameCollationOperand(b, source) =>
           b.withNewChildren(b.children.map { c =>
             if (c.semanticEquals(source)) destination else c
           })
-      })
+      }))
     }
   }
 

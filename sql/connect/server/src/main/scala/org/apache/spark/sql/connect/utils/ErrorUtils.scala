@@ -23,6 +23,7 @@ import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import com.google.protobuf.{Any => ProtoAny}
@@ -38,6 +39,7 @@ import org.apache.spark.api.python.PythonException
 import org.apache.spark.connect.proto.FetchErrorDetailsResponse
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{OP_TYPE, SESSION_ID, USER_ID}
+import org.apache.spark.internal.config.ConfigEntry
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.service.{ExecuteEventsManager, SessionHolder, SessionKey, SparkConnectService}
 import org.apache.spark.sql.internal.SQLConf
@@ -278,8 +280,15 @@ private[connect] object ErrorUtils extends Logging {
       case _ =>
     }
 
-    val enrichErrorEnabled =
-      sessionHolderOpt.exists(_.session.sqlConf.getConf(Connect.CONNECT_ENRICH_ERROR_ENABLED))
+    // The SQLConf of a session throws on every access if it could not be built, e.g. when the
+    // server has an invalid value for a SQL config. Such a session has no configs of its own, so
+    // read the server's Spark config instead of failing again and hiding the original error.
+    def isEnabled(entry: ConfigEntry[Boolean]): Boolean = sessionHolderOpt.exists { holder =>
+      Try(holder.session.sqlConf.getConf(entry))
+        .orElse(Try(SparkEnv.get.conf.get(entry)))
+        .getOrElse(false)
+    }
+    val enrichErrorEnabled = isEnabled(Connect.CONNECT_ENRICH_ERROR_ENABLED)
     if (enrichErrorEnabled) {
       // Generate a new unique key for this exception.
       val errorId = UUID.randomUUID().toString
@@ -291,8 +300,7 @@ private[connect] object ErrorUtils extends Logging {
     }
 
     lazy val stackTrace = Option(Utils.stackTraceToString(st))
-    val stackTraceEnabled =
-      sessionHolderOpt.exists(_.session.sqlConf.getConf(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED))
+    val stackTraceEnabled = isEnabled(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED)
     val withStackTrace =
       if (stackTraceEnabled && stackTrace.nonEmpty) {
         val maxSize = Math.min(
