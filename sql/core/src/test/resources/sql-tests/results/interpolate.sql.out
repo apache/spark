@@ -24,7 +24,8 @@ struct<>
 -- !query
 SELECT ts, v,
   INTERPOLATE_FFILL(v) OVER (ORDER BY ts) AS ffill,
-  INTERPOLATE_BFILL(v) OVER (ORDER BY ts) AS bfill
+  INTERPOLATE_BFILL(v) OVER (ORDER BY ts) AS bfill,
+  INTERPOLATE_LINEAR(v) OVER (ORDER BY ts) AS linear
 FROM VALUES
   (TIMESTAMP_NTZ '2026-01-01 00:00:00', NULL),
   (TIMESTAMP_NTZ '2026-01-01 00:15:00', 90),
@@ -35,14 +36,14 @@ FROM VALUES
   AS t(ts, v)
 ORDER BY ts
 -- !query schema
-struct<ts:timestamp_ntz,v:int,ffill:int,bfill:int>
+struct<ts:timestamp_ntz,v:int,ffill:int,bfill:int,linear:int>
 -- !query output
-2026-01-01 00:00:00	NULL	NULL	90
-2026-01-01 00:15:00	90	90	90
-2026-01-01 00:30:00	NULL	90	75
-2026-01-01 00:45:00	NULL	90	75
-2026-01-01 01:00:00	75	75	75
-2026-01-01 01:15:00	NULL	75	NULL
+2026-01-01 00:00:00	NULL	NULL	90	NULL
+2026-01-01 00:15:00	90	90	90	90
+2026-01-01 00:30:00	NULL	90	75	85
+2026-01-01 00:45:00	NULL	90	75	80
+2026-01-01 01:00:00	75	75	75	75
+2026-01-01 01:15:00	NULL	75	NULL	NULL
 
 
 -- !query
@@ -64,30 +65,32 @@ p2	2026-01-01 00:15:00	30	30	30
 -- !query
 SELECT device_id, ts, v,
   INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS ffill,
-  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill
+  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill,
+  INTERPOLATE_LINEAR(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS linear
 FROM readings
 ORDER BY device_id, ts
 -- !query schema
-struct<device_id:string,ts:timestamp_ntz,v:int,ffill:int,bfill:int>
+struct<device_id:string,ts:timestamp_ntz,v:int,ffill:int,bfill:int,linear:int>
 -- !query output
-p1	NULL	20	20	20
-p1	2026-01-01 00:00:00	NULL	10	NULL
-p1	2026-01-01 00:15:00	10	10	10
-p2	2026-01-01 00:00:00	NULL	30	NULL
-p2	2026-01-01 00:15:00	30	30	30
+p1	NULL	20	20	20	20
+p1	2026-01-01 00:00:00	NULL	10	NULL	NULL
+p1	2026-01-01 00:15:00	10	10	10	10
+p2	2026-01-01 00:00:00	NULL	30	NULL	NULL
+p2	2026-01-01 00:15:00	30	30	30	30
 
 
 -- !query
-SELECT dt, v, INTERPOLATE_FFILL(v) OVER w AS ffill, INTERPOLATE_BFILL(v) OVER w AS bfill
+SELECT dt, v, INTERPOLATE_FFILL(v) OVER w AS ffill, INTERPOLATE_BFILL(v) OVER w AS bfill,
+  INTERPOLATE_LINEAR(v) OVER w AS linear
 FROM VALUES (DATE '2026-01-01', 90), (DATE '2026-01-02', NULL), (DATE '2026-01-03', 80) AS t(dt, v)
 WINDOW w AS (ORDER BY dt)
 ORDER BY dt
 -- !query schema
-struct<dt:date,v:int,ffill:int,bfill:int>
+struct<dt:date,v:int,ffill:int,bfill:int,linear:int>
 -- !query output
-2026-01-01	90	90	90
-2026-01-02	NULL	90	80
-2026-01-03	80	80	80
+2026-01-01	90	90	90	90
+2026-01-02	NULL	90	80	85
+2026-01-03	80	80	80	80
 
 
 -- !query
@@ -116,7 +119,8 @@ NULL	20
 -- !query
 SELECT device_id, max(ts) AS last_ts, max(v) AS v,
   INTERPOLATE_FFILL(max(v)) OVER (ORDER BY max(ts)) AS ffill,
-  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill
+  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill,
+  INTERPOLATE_LINEAR(max(v)) OVER (ORDER BY max(ts)) AS linear
 FROM VALUES
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 10),
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:05:00', NULL),
@@ -126,11 +130,55 @@ FROM VALUES
 GROUP BY device_id
 ORDER BY device_id
 -- !query schema
-struct<device_id:string,last_ts:timestamp_ntz,v:int,ffill:int,bfill:int>
+struct<device_id:string,last_ts:timestamp_ntz,v:int,ffill:int,bfill:int,linear:int>
 -- !query output
-d1	2026-01-01 00:05:00	10	10	10
-d2	2026-01-01 00:10:00	NULL	10	30
-d3	2026-01-01 00:20:00	30	30	30
+d1	2026-01-01 00:05:00	10	10	10	10
+d2	2026-01-01 00:10:00	NULL	10	30	17
+d3	2026-01-01 00:20:00	30	30	30	30
+
+
+-- !query
+SELECT ts, INTERPOLATE_LINEAR(v) OVER (ORDER BY ts) AS linear
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:00:00', 1.00BD),
+  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:15:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:30:00', 2.01BD)
+  AS t(ts, v)
+ORDER BY ts
+-- !query schema
+struct<ts:timestamp_ntz,linear:decimal(3,2)>
+-- !query output
+2026-01-01 00:00:00	1.00
+2026-01-01 00:10:00	1.34
+2026-01-01 00:15:00	1.51
+2026-01-01 00:30:00	2.01
+
+
+-- !query
+SELECT INTERPOLATE_LINEAR(CAST(v AS STRING)) OVER (ORDER BY ts) FROM readings
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"CAST(v AS STRING)\"",
+    "inputType" : "\"STRING\"",
+    "paramIndex" : "first",
+    "requiredType" : "\"NUMERIC\"",
+    "sqlExpr" : "\"interpolate_linear(CAST(v AS STRING))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 63,
+    "fragment" : "INTERPOLATE_LINEAR(CAST(v AS STRING)) OVER (ORDER BY ts)"
+  } ]
+}
 
 
 -- !query
@@ -208,19 +256,20 @@ org.apache.spark.sql.AnalysisException
 SELECT device_id, ts, v,
   INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
     ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
-  INTERPOLATE_BFILL(v) OVER w AS bfill
+  INTERPOLATE_BFILL(v) OVER w AS bfill,
+  INTERPOLATE_LINEAR(v) OVER w AS linear
 FROM readings
 WINDOW w AS (PARTITION BY device_id ORDER BY ts
   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
 ORDER BY device_id, ts
 -- !query schema
-struct<device_id:string,ts:timestamp_ntz,v:int,ffill:int,bfill:int>
+struct<device_id:string,ts:timestamp_ntz,v:int,ffill:int,bfill:int,linear:int>
 -- !query output
-p1	NULL	20	20	20
-p1	2026-01-01 00:00:00	NULL	NULL	10
-p1	2026-01-01 00:15:00	10	10	10
-p2	2026-01-01 00:00:00	NULL	NULL	30
-p2	2026-01-01 00:15:00	30	30	30
+p1	NULL	20	20	20	20
+p1	2026-01-01 00:00:00	NULL	NULL	10	NULL
+p1	2026-01-01 00:15:00	10	10	10	10
+p2	2026-01-01 00:00:00	NULL	NULL	30	NULL
+p2	2026-01-01 00:15:00	30	30	30	30
 
 
 -- !query

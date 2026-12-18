@@ -1334,12 +1334,11 @@ private[spark] class DAGScheduler(
         // This is a point-in-time check at job submission. If a materialized prefix's output were
         // LOST after this classification but before the pipelined suffix finished (executor loss),
         // the prefix would need to re-run while the gang holds all slots -- the very deadlock this
-        // shape check forbids. That is safe here for two reasons: (1) the only supported deployment
-        // is single-executor local mode, where executor loss does not occur in normal operation;
-        // and (2) if a FetchFailed did strip the prefix, handleTaskCompletion routes it to a
-        // WHOLE-GROUP abort (the failing stage is a pipelined group member), not a lone-stage
-        // resubmit into the held slots. A caller must rematerialize lost prefixes before retrying;
-        // the SQL channel rules exclude this mixed shape.
+        // shape check forbids. That is still safe here: in single-executor local mode executor
+        // loss does not occur in normal operation, and in any deployment a FetchFailed on a
+        // pipelined group member routes through handleTaskCompletion to a WHOLE-GROUP abort
+        // (freeing the gang's slots), never a lone-stage resubmit into held slots. A caller that
+        // retries must rematerialize lost prefixes or rerun with ordinary shuffles.
         if (mapOutputTracker.getNumAvailableOutputs(sd.shuffleId) != sd.rdd.partitions.length) {
           hasUnmaterialized = true
         }
@@ -1822,6 +1821,12 @@ private[spark] class DAGScheduler(
                 // Terminal stages normally drain notifications before their StageCompleted event.
                 discardPipelinedTaskCompletions(stage)
                 dependentStageMap.values.foreach(_.parents -= stage)
+                if (isPipelinedGroupMember(stage)) {
+                  taskScheduler match {
+                    case impl: TaskSchedulerImpl => impl.clearPipelinedStageExecutorLoss(stageId)
+                    case _ =>
+                  }
+                }
               }
               // data structures based on StageId
               stageIdToStage -= stageId
@@ -2412,7 +2417,11 @@ private[spark] class DAGScheduler(
    * profile -- a group is required to be single-profile) minus what OTHER work (other jobs) has
    * outstanding -- running plus enqueued -- in that profile. Counting enqueued, not just running,
    * tasks charges a busy neighbor's queued backlog against capacity too, so a group is not admitted
-   * against slots other work is already committed to. Fails the job via `listener` with no retry --
+   * against slots other work is already committed to. A task that is running on a decommissioning
+   * executor is not charged, because that executor's slots are no longer part of the capacity. If
+   * its work has to run on another executor instead, it is charged again and competes with a group
+   * admitted in between (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`).
+   * Fails the job via `listener` with no retry --
    * a transient shortfall is the caller's to retry (e.g. the streaming batch loop reruns it).
    * Returns true (job failed) if it does not fit.
    *
@@ -2442,11 +2451,9 @@ private[spark] class DAGScheduler(
     }
     val rp = sc.resourceProfileManager.defaultResourceProfile
     val demand = pipelinedJobConcurrentTaskDemand(finalRDD, partitions.length)
-    val totalSlots = maxConcurrentTasksForProfile(rp.id)
     // No stage of this job exists yet, so it has no outstanding tasks of its own to exclude; only
     // other concurrent jobs' outstanding demand is charged, resource-profile-scoped.
-    val outstandingForOthers = outstandingTasksForOtherWork(rp.id, Set.empty)
-    val freeSlots = math.max(0, totalSlots - outstandingForOthers)
+    val freeSlots = pipelinedGroupFreeSlots(rp.id, Set.empty)
     if (demand > freeSlots) {
       logWarning(log"Rejecting job ${MDC(JOB_ID, jobId)}: pipelined stage group needs " +
         log"${MDC(NUM_TASKS, demand)} concurrent task slots but only " +
@@ -2473,8 +2480,9 @@ private[spark] class DAGScheduler(
   }
 
   /**
-   * Outstanding tasks (running plus enqueued) in the given resource profile, for work OTHER than
-   * the stages in `excludeStageIds`. Counting enqueued tasks, not just running ones, means a busy
+   * Outstanding tasks (enqueued tasks, plus running tasks except those on a decommissioning
+   * executor) in the given resource profile, for work OTHER than the stages in
+   * `excludeStageIds`. Counting enqueued tasks, not just running ones, means a busy
    * neighbor's queued backlog is charged against capacity too, so a group is not admitted against
    * slots that other work is already committed to using. Resource-profile-scoped to match
    * `maxConcurrentTasksForProfile`. Extracted as a seam so tests can control occupancy without
@@ -2485,6 +2493,34 @@ private[spark] class DAGScheduler(
       case impl: TaskSchedulerImpl =>
         impl.outstandingTasksForOtherWorkInProfile(rpId, excludeStageIds)
       case _ => 0
+    }
+
+  /**
+   * The slots of the given resource profile that are free for a pipelined group: the total
+   * capacity minus the outstanding tasks of work other than the stages in `excludeStageIds`.
+   *
+   * The outstanding tasks are read BEFORE the capacity, because an executor can start
+   * decommissioning between the two reads. In this order its running tasks are then still charged
+   * while its slots are already left out of the capacity, which understates the free slots. In the
+   * other order its slots would still be counted while its tasks are already left out, which
+   * overstates the free slots and could admit a group that does not fit. The order relies on
+   * `CoarseGrainedSchedulerBackend.decommissionExecutors` recording a decommission in the task
+   * scheduler and in the backend while it holds both locks, so each read sees both records or
+   * neither.
+   */
+  private def pipelinedGroupFreeSlots(rpId: Int, excludeStageIds: Set[Int]): Int = {
+    val outstandingForOthers = outstandingTasksForOtherWork(rpId, excludeStageIds)
+    math.max(0, maxConcurrentTasksForProfile(rpId) - outstandingForOthers)
+  }
+
+  /**
+   * Whether any non-driver executor with a live task in `stageIds` has gone inactive (or a stage
+   * in `stageIds` already aborted on executor loss). Extracted as a seam for unit tests.
+   */
+  protected def hasLostExecutorWithLiveTask(stageIds: scala.collection.Set[Int]): Boolean =
+    taskScheduler match {
+      case impl: TaskSchedulerImpl => impl.hasLostExecutorWithLiveTask(stageIds)
+      case _ => false
     }
 
   /**
@@ -4228,8 +4264,10 @@ private[spark] class DAGScheduler(
           // proactive channel). Safe for the pipelined shuffle itself: it registers no map outputs
           // in the tracker, so this can only strip regular/durable outputs.
           unregisterOutputsOnFetchFailedExecutor(bmAddress, task, shuffleId, mapIndex)
-          abortStage(failedStage,
-            s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+          val abortMessage =
+            s"A pipelined group member failed with a fetch failure: $failureMessage"
+          abortStage(
+            failedStage, abortMessage, Some(new PipelinedGroupLostException(abortMessage)))
         } else {
           val ignoreStageFailure = ignoreDecommissionFetchFailure &&
             isExecutorDecommissioningOrDecommissioned(taskScheduler, bmAddress)
@@ -4272,8 +4310,10 @@ private[spark] class DAGScheduler(
             // resubmit of the transient producer, which -- as the group-atomic branch's comment
             // explains -- is never valid and would deadlock the group. So abort the group here
             // instead, matching the group-atomic branch's outcome, and skip both.
-            abortStage(failedStage,
-              s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+            val abortMessage =
+              s"A pipelined group member failed with a fetch failure: $failureMessage"
+            abortStage(
+              failedStage, abortMessage, Some(new PipelinedGroupLostException(abortMessage)))
           } else {
             if (mapStage.rdd.isBarrier()) {
               // Mark all the map as broken in the map stage, to ensure retry all the tasks on
@@ -5347,7 +5387,15 @@ private[spark] class DAGScheduler(
             !SparkThrowableHelper.isInternalError(st.getCondition) =>
           st
       }.getOrElse {
-        new SparkException(s"Job aborted due to stage failure: $reason", cause = exception.orNull)
+        val message = s"Job aborted due to stage failure: $reason"
+        val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException]) ||
+          (job.hasPipelinedDependency && isPipelinedGroupMember(failedStage) &&
+            jobIdToStageIds.get(job.jobId).exists(hasLostExecutorWithLiveTask))
+        if (groupLost) {
+          new PipelinedGroupLostException(message, exception.orNull)
+        } else {
+          new SparkException(message, cause = exception.orNull)
+        }
       }
       failJobAndIndependentStages(job, finalException)
     }
@@ -5695,6 +5743,15 @@ private[scheduler] class PipelinedShuffleUnsupportedException(reason: String)
     errorClass = "PIPELINED_SHUFFLE_UNSUPPORTED",
     messageParameters = scala.collection.immutable.Map("reason" -> reason),
     cause = null)
+
+/**
+ * Thrown when a pipelined stage group aborts due to executor loss, executor shutdown, or a shuffle
+ * fetch failure -- transient infrastructure failures that ordinary shuffle retries. Callers that
+ * own a replayable query (such as SQL's full-result batch collector) match on this type to fall
+ * back to ordinary shuffle without catching user or task exceptions.
+ */
+private[spark] class PipelinedGroupLostException(message: String, cause: Throwable = null)
+  extends SparkException(message, cause)
 
 /**
  * A NOT thread-safe set that only keeps the last `capacity` elements added to it.

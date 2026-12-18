@@ -232,6 +232,8 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         // Geometry/Geography are represented as an Arrow struct (srid + wkb); the fast-path
         // ArrowColumnReader does not handle them, so route them through the fallback.
         case _: GeometryType | _: GeographyType => true
+        // FILE is likewise an Arrow struct (its six fields), which the fast path cannot read.
+        case _: FileType => true
         // Nanosecond timestamps write a 16-byte TimestampNanosVal payload into the UnsafeRow;
         // the fast-path typed readers only write fixed primitives, so use the fallback, which
         // reads through ArrowColumnVector.getTimestampNTZNanos/getTimestampLTZNanos.
