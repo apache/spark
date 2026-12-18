@@ -1056,6 +1056,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       }
     }
 
+    // Whether the walk is inside a conversion of a TIMESTAMP to a number.
+    var inTimestampToNumber = false
+    def underTimestampToNumber(body: => Seq[Expression]): Seq[Expression] = {
+      val outer = inTimestampToNumber
+      inTimestampToNumber = true
+      try body finally inTimestampToNumber = outer
+    }
+
     def countFloatRounding(dataType: DataType): Unit = {
       if (!inexactTermsAsExact && dataType == FloatType) floatRoundings += 1
     }
@@ -1073,7 +1081,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         Seq.empty
       } else {
         inexactMicros += maxErrorMicros
-        collect(child, negate, contextMicros)
+        underTimestampToNumber(collect(child, negate, contextMicros))
       }
     }
 
@@ -1139,7 +1147,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
               if (!inexactTermsAsExact) {
                 inexactMicros += castMaxErrorMicros(child.dataType, dataType, unitMicros)
               }
-              collect(child, negate, unitMicros)
+              if (dataType.isInstanceOf[NumericType] && child.dataType == TimestampType) {
+                underTimestampToNumber(collect(child, negate, unitMicros))
+              } else {
+                collect(child, negate, unitMicros)
+              }
             case _ =>
               invalid = true
               Seq.empty
@@ -1173,7 +1185,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
             case _: NumericType =>
               Multiply(Cast(lit, DoubleType), Literal(unitMicros))
             case _: TimestampType =>
-              if (lit.value == null) {
+              // A bare TIMESTAMP literal gives no terms: its conjunct holds no watermark, and under
+              // the any-sign rules its constant cutoff would cap the cutoff of the other conjuncts.
+              if (lit.value == null || !inTimestampToNumber) {
                 invalid = true
                 Literal(0.0)
               } else {

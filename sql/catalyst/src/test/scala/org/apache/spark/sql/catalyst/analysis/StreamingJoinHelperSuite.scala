@@ -939,5 +939,19 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val nullTs = Literal(null, TimestampType)
     assert(cutoff(leftTime.cast(DoubleType) > rightTime.cast(DoubleType) +
       nullTs.cast(DoubleType), 10000L) === None)
+
+    // A bare TIMESTAMP literal gives no cutoff and does not cap another conjunct under AnySign.
+    val bareLit = Literal(5000000L, TimestampType)
+    val bareLitOnly = leftTime > bareLit
+    val bareLitWithRange = (leftTime > rightTime) && bareLitOnly
+    Seq(CutoffConjuncts.RisingOnly, CutoffConjuncts.AnySign).foreach { conjuncts =>
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(bareLitOnly), Some(100000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, conjuncts) === None)
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(bareLitWithRange), Some(100000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, conjuncts) ===
+        Some(100000L))
+    }
   }
 }

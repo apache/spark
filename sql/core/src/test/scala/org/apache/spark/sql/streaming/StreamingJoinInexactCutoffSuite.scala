@@ -446,24 +446,34 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
     "unix_seconds" -> ("unix_seconds(lt) > unix_seconds(rt) - " +
       "unix_seconds(TIMESTAMP '1970-01-01 00:00:10 UTC')")
   ).foreach { case (label, condition) =>
-    testWithStateFormats(s"SPARK-62899: TIMESTAMP literal in range condition under $label") {
-      withSQLConf(
-          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
-          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName) {
-        val leftInput = MemoryStream[(Int, Long)]
-        val rightInput = MemoryStream[(Int, Long)]
-        val joined = leftOuterJoin(leftInput, rightInput, condition)
-        testStream(joined)(
-          MultiAddData(
-            (leftInput, Seq((1, 10000L), (2, 20000L), (7, 25000L))),
-            (rightInput, Seq((9, 25000L)))),
-          CheckNewAnswer(),
-          // Watermark is 25 s, so the left cutoff is 15 s (cast) or 12 s (unix_seconds).
-          // Key 1 at 10 s is evicted and emitted as unmatched; key 2 at 20 s stays in state.
-          AddData(rightInput, (8, 26000L)),
-          CheckNewAnswer(Row(1, 10000L, null, null)),
-          AddData(rightInput, (2, 26000L)),
-          CheckNewAnswer(Row(2, 20000L, 2, 26000L)))
+    Seq(true, false).foreach { excludeConstantFolding =>
+      val optimizer =
+        if (excludeConstantFolding) "without ConstantFolding" else "default optimizer"
+      testWithStateFormats(
+          s"SPARK-62899: TIMESTAMP literal in range condition under $label, $optimizer") {
+        val excluded = if (excludeConstantFolding) {
+          Seq(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName)
+        } else {
+          Nil
+        }
+        withSQLConf((SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") +: excluded: _*) {
+          val leftInput = MemoryStream[(Int, Long)]
+          val rightInput = MemoryStream[(Int, Long)]
+          val joined = leftOuterJoin(leftInput, rightInput, condition)
+          testStream(joined)(
+            MultiAddData(
+              (leftInput, Seq((1, 10000L), (2, 20000L), (7, 25000L))),
+              (rightInput, Seq((9, 25000L)))),
+            CheckNewAnswer(),
+            // Watermark is 25 s, so the left cutoff is 15 s (cast), 12 s (unix_seconds without
+            // ConstantFolding), or 13 s (unix_seconds with the default optimizer, where the
+            // folded literal adds no rounding margin). Key 1 at 10 s is evicted and emitted as
+            // unmatched; key 2 at 20 s stays in state.
+            AddData(rightInput, (8, 26000L)),
+            CheckNewAnswer(Row(1, 10000L, null, null)),
+            AddData(rightInput, (2, 26000L)),
+            CheckNewAnswer(Row(2, 20000L, 2, 26000L)))
+        }
       }
     }
   }
