@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TypeUtils.{toSQLExpr, toSQLId}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{StringHelper, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StringHelper, StringType, StructField, StructType}
 
 /**
  * Utility object used to replace [[UnresolvedInlineTable]] with [[ResolvedInlineTable]] or
@@ -216,7 +216,7 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
       } else {
         inputTypes
       }
-      val tpe = TypeCoercion.findWiderTypeWithoutStringPromotion(strippedInputTypes).getOrElse {
+      val tpe = findWiderColumnType(strippedInputTypes).getOrElse {
         table.failAnalysis(
           errorClass = "INVALID_INLINE_TABLE.INCOMPATIBLE_TYPES_IN_INLINE_TABLE",
           messageParameters = Map("colName" -> toSQLId(name)))
@@ -234,5 +234,19 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
     val castedRows: Seq[Seq[Expression]] = columns.transpose
 
     ResolvedInlineTable(castedRows, attributes)
+  }
+
+  /**
+   * Finds the column type of an inline table. Under ANSI type coercion this uses the ANSI
+   * widening rules, as UNION does, so that e.g. FLOAT and BIGINT widen to DOUBLE, not FLOAT.
+   */
+  private def findWiderColumnType(types: Seq[DataType]): Option[DataType] = {
+    val ansiRules = conf.ansiEnabled &&
+      !conf.getConf(SQLConf.LEGACY_INLINE_TABLE_NON_ANSI_TYPE_WIDENING)
+    if (ansiRules) {
+      AnsiTypeCoercion.findWiderTypeWithoutStringPromotion(types)
+    } else {
+      TypeCoercion.findWiderTypeWithoutStringPromotion(types)
+    }
   }
 }
