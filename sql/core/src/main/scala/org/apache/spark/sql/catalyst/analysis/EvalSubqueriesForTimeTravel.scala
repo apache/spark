@@ -75,9 +75,10 @@ import org.apache.spark.sql.execution.QueryExecution
  * reference in a timestamp subquery. The definition is then evaluated for the timestamp and
  * once more for the other copies, which share one evaluation without the time travel. This rule
  * cannot search for the other copies, which can be outside the plan that it is applied to, or
- * be added to it later. This is also the case in a statement with another time travel whose
- * timestamp references a CTE of a query around it, which fails without the definitions that
- * this rule adds to that timestamp.
+ * be added to it later. The same double evaluation happens in a statement that also has another
+ * time travel whose timestamp references a CTE of a query around it, as the checks apply only to
+ * the subqueries of that timestamp. Such a statement fails without the definitions that this rule
+ * adds to that timestamp.
  */
 class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
