@@ -34,7 +34,7 @@ import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, KllSketchTestUtils, Partial}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Sort}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
@@ -6543,6 +6543,38 @@ class DataFrameAggregateSuite extends SharedSparkSession
         val query = "SELECT k, CAST(k AS DOUBLE) AS v FROM tv GROUP BY k HAVING v >= "
         checkAnswer(spark.sql(query + ":thr", Map("thr" -> 1.5)), Row(2, 2.0))
         checkAnswer(spark.sql(query + "?", Array(1.5)), Row(2, 2.0))
+      }
+    }
+  }
+
+  test("SPARK-62941: ORDER BY over an aggregate re-resolved to a variable on both sides of a " +
+      "self-join") {
+    // The sort key references the alias `cnt` as an attribute, which `DeduplicateRelations` renews
+    // on one side after the expression before type coercion is recorded.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
+      try {
+        val df = sql(
+          """
+            |WITH c AS (
+            |  SELECT k, CAST(k AS BIGINT) AS cnt
+            |  FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+            |  GROUP BY k ORDER BY cnt * hav_thr)
+            |SELECT a.k, b.cnt FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+        checkAnswer(df, Seq(Row(1, 1), Row(2, 2)))
+        val sortKeys = df.queryExecution.analyzed.collect { case s: Sort => s.order.head.child }
+        assert(sortKeys.length == 2, df.queryExecution.analyzed)
+        sortKeys.foreach { key =>
+          assert(key.dataType == DoubleType, key)
+          assert(!key.exists {
+            case Cast(_, LongType, _, _) => true
+            case _ => false
+          }, key)
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS hav_thr")
       }
     }
   }

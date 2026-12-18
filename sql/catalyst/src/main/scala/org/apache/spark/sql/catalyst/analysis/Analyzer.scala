@@ -3742,12 +3742,16 @@ class Analyzer(
      * e.g. the plan of an IN subquery.
      */
     private def refreshResolvedSubqueries(plan: LogicalPlan): Unit = {
-      if (plan.containsAllPatterns(TEMP_RESOLVED_COLUMN, PLAN_EXPRESSION)) {
-        plan.foreach { operator =>
+      // A node's pattern bits are the union of its expressions' and children's bits, so only the
+      // subtrees whose bits hold both patterns can hold a record to refresh.
+      def visit(operator: LogicalPlan): Unit = {
+        if (operator.containsAllPatterns(TEMP_RESOLVED_COLUMN, PLAN_EXPRESSION)) {
           val exprs = operator.expressions.filter(_.containsPattern(TEMP_RESOLVED_COLUMN))
           if (exprs.exists(_.containsPattern(PLAN_EXPRESSION))) refreshResolvedSubqueries(exprs)
+          operator.children.foreach(visit)
         }
       }
+      if (!keepInputColumnCoercionOnReResolution) visit(plan)
     }
 
     private def refreshResolvedSubqueries(exprs: Seq[Expression]): Unit = {
