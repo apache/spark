@@ -417,6 +417,24 @@ abstract class StateStoreDecoupledMaintenanceSuiteBase[
     assert(providers.forall(_._2.unloaded))
   }
 
+  test("SPARK-62909: StateStore.stop closes every provider even if closing them is interrupted") {
+    val error = new InterruptedException("close failed")
+    val providers = Seq(0, 1).map { i =>
+      StateStoreProviderId(StateStoreId("stopTest", i, 0), UUID.randomUUID) ->
+        new FakeStateStoreProviderTracksCloseThread {
+          override def close(): Unit = throw error
+        }
+    }
+    val loaded = getLoadedProviders()
+    loaded.synchronized { loaded ++= providers }
+
+    val e = intercept[InterruptedException] {
+      StateStore.stop()
+    }
+    assert(e eq error)
+    assert(providers.forall(_._2.unloaded))
+  }
+
   test("concurrent snapshot and cleanup on same provider " +
       "both succeed") {
     withSparkContext { sc =>

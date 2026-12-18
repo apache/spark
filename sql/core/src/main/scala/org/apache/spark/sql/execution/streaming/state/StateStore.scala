@@ -1810,7 +1810,10 @@ object StateStore extends Logging {
       try {
         closeProvider(id, provider)
       } catch {
-        case NonFatal(e) => if (error == null) error = e else error.addSuppressed(e)
+        // Also an InterruptedException: the providers are not in loadedProviders anymore, so a
+        // provider skipped here would never be closed.
+        case t: Throwable =>
+          if (error == null) error = t else if (t ne error) error.addSuppressed(t)
       }
     }
     if (error != null) throw error
