@@ -454,10 +454,20 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
    * @tparam T
    */
   def withSession[T](f: SparkSession => T): T = {
-    artifactManager.withResources {
-      session.withActive {
-        f(session)
+    val sc = session.sparkContext
+    val userKey = SparkConnectService.SPARK_CONNECT_SESSION_USER_KEY
+    val prev = sc.getLocalProperty(userKey)
+    if (userId.nonEmpty) {
+      sc.setLocalProperty(userKey, userId)
+    }
+    try {
+      artifactManager.withResources {
+        session.withActive {
+          f(session)
+        }
       }
+    } finally {
+      sc.setLocalProperty(userKey, prev)
     }
   }
 
