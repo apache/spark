@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
+import org.apache.spark.udf.worker.UDFWorkerSpecification
 import org.apache.spark.unsafe.types.CalendarInterval
 
 class FilterPushdownSuite extends PlanTest {
@@ -627,6 +628,60 @@ class FilterPushdownSuite extends PlanTest {
     }
   }
 
+  test("SPARK-62515: a Python UDF condition moves over a throwable condition of an inner join " +
+    "below, but the conditions after it that can fail do not") {
+    // The division is built in ANSI mode, where it can fail. A UDF condition is pushed to its side
+    // as without such a join below: kept above the join, it would not keep the division after it
+    // in place, as `PushPredicateThroughNonJoin` would push the division below the UDF evaluation.
+    val throwing = If($"a" > 0, $"b" > $"d", IsNull(RaiseError(Literal("boom"))))
+    val lower = testRelation.join(testRelation1, condition = Some(throwing))
+    val z = LocalRelation($"e".int, $"f".int)
+    val udf = PythonUDF("pythonUDF", null, IntegerType, Seq($"f"),
+      PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true) > 5
+    val divide =
+      Divide(Cast($"f", DoubleType), Literal(2.0), NumericEvalContext(EvalMode.ANSI)) > 1.0
+    val cond = Some($"a" === $"e")
+    comparePlans(
+      PushPredicateThroughJoin(lower.join(z, condition = cond).where(udf && divide).analyze),
+      lower.join(z.where(udf), condition = cond).where(divide).analyze)
+    comparePlans(
+      PushPredicateThroughJoin(z.join(lower, condition = Some($"a" === $"e" && udf && divide))
+        .analyze),
+      z.where(udf).join(lower, condition = Some($"a" === $"e" && divide)).analyze)
+    // The same with an external UDF.
+    val externalUdf = ExternalUserDefinedFunction(name = Some("udf"),
+      workerSpec = UDFWorkerSpecification.getDefaultInstance, payload = Array.emptyByteArray,
+      dataType = IntegerType, children = Seq($"f"), udfDeterministic = true,
+      udfNullable = true) > 5
+    comparePlans(
+      PushPredicateThroughJoin(lower.join(z, condition = cond).where(externalUdf && divide)
+        .analyze),
+      lower.join(z.where(externalUdf), condition = cond).where(divide).analyze)
+    // Not past a condition written before it that stays: a throwable or non-deterministic one, or
+    // one that can fail.
+    val throwingOnF = If($"f" > 0, $"f" > 1, IsNull(RaiseError(Literal("boom"))))
+    Seq(throwingOnF, Rand(0) > 0.5, divide).foreach { before =>
+      comparePlans(
+        PushPredicateThroughJoin(lower.join(z, condition = cond).where(before && udf).analyze),
+        lower.join(z, condition = cond).where(before && udf).analyze)
+    }
+    // A non-deterministic or throwable UDF condition does not move either.
+    val nonDeterministicUdf = PythonUDF("pythonUDF", null, IntegerType, Seq($"f"),
+      PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = false) > 5
+    val throwingUdf = PythonUDF("pythonUDF", null, IntegerType, Seq(throwingOnF),
+      PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true) > 5
+    Seq(nonDeterministicUdf, throwingUdf).foreach { udfCondition =>
+      comparePlans(
+        PushPredicateThroughJoin(lower.join(z, condition = cond).where(udfCondition).analyze),
+        lower.join(z, condition = cond).where(udfCondition).analyze)
+    }
+    // Nor past a throwable condition of the join itself, also with such a join below.
+    val ownBarrier = Some($"a" === $"e" && throwingOnF)
+    comparePlans(
+      PushPredicateThroughJoin(lower.join(z, condition = ownBarrier).where(udf).analyze),
+      lower.join(z, condition = ownBarrier).where(udf).analyze)
+  }
+
   test("SPARK-60633: a throwable condition is not pushed through a sort ahead of a " +
     "non-deterministic condition before it") {
     val originalQuery = testRelation.orderBy($"b".asc)
@@ -945,6 +1000,82 @@ class FilterPushdownSuite extends PlanTest {
       }
       comparePlans(PushPredicateThroughJoin(originalQuery.analyze), correctAnswer.analyze)
     }
+  }
+
+  test("SPARK-62515: joins: do not push a condition that can fail ahead of a throwable " +
+    "condition of an inner join below") {
+    // The divisions are built in ANSI mode, where they can fail. An inner join below, or a filter
+    // over one, evaluates its throwable or non-deterministic condition before the join above and
+    // the filter over it, so their conditions that can fail stay where they are written. The ones
+    // that can not fail are pushed, or moved into the join condition.
+    def divide(l: Expression, r: Expression): Expression =
+      Divide(l, r, NumericEvalContext(EvalMode.ANSI))
+    val z = LocalRelation($"e".int, $"f".int)
+    val throwing = If($"a" > 0, $"b" > $"d", IsNull(RaiseError(Literal("boom"))))
+    Seq(
+      testRelation.join(testRelation1, condition = Some(throwing)),
+      testRelation.join(testRelation1).where(Rand(0) > 0.5),
+      testRelation.join(testRelation1, condition = Some(throwing)).select($"a", $"b", $"c", $"d"),
+      // The barrier is below a join without one of its own, on its left or right side.
+      testRelation.join(testRelation1, condition = Some(throwing)).join(LocalRelation($"g".int)),
+      LocalRelation($"g".int).join(testRelation.join(testRelation1, condition = Some(throwing)))
+    ).foreach { lower =>
+      val filterQuery = lower.join(z, condition = Some($"a" === $"e"))
+        .where(divide($"b", $"e") > 1 && divide($"f", Literal(2)) > 1 && $"f" > 1 &&
+          $"c" === $"f")
+      val filterAnswer = lower.join(z.where($"f" > 1), condition = Some($"c" === $"f" &&
+        $"a" === $"e")).where(divide($"b", $"e") > 1 && divide($"f", Literal(2)) > 1)
+      comparePlans(PushPredicateThroughJoin(filterQuery.analyze), filterAnswer.analyze)
+
+      val joinQuery = z.join(lower, condition = Some($"a" === $"e" &&
+        divide($"f", Literal(2)) > 1 && $"f" > 1))
+      val joinAnswer = z.where($"f" > 1).join(lower, condition = Some($"a" === $"e" &&
+        divide($"f", Literal(2)) > 1))
+      comparePlans(PushPredicateThroughJoin(joinQuery.analyze), joinAnswer.analyze)
+    }
+
+    // A filter over a scan does not count, so the division is pushed to the other side.
+    val overScan =
+      testRelation.where(If($"a" > 0, $"b" > $"c", IsNull(RaiseError(Literal("boom")))))
+    comparePlans(
+      PushPredicateThroughJoin(overScan.join(z).where(divide($"f", Literal(2)) > 1).analyze),
+      overScan.join(z.where(divide($"f", Literal(2)) > 1)).analyze)
+
+    // A filter over a join that keeps every row of one side: the barrier counts on the side whose
+    // rows reach the filter, e.g. after a scalar subquery is rewritten to a left outer join.
+    val lowerJoin = testRelation.join(testRelation1, condition = Some(throwing))
+    val onLower = divide($"b", Literal(2)) > 1
+    val onZ = divide($"f", Literal(2)) > 1
+    val cond = Some($"a" === $"e")
+    // Joined again, `z` is renamed, as a subquery is, so its columns are not ambiguous.
+    val z2 = LocalRelation($"e2".int, $"f2".int)
+    val cond2 = Some($"a" === $"e2")
+    val exists = $"exists".boolean
+    Seq(
+      lowerJoin.join(z, LeftOuter, cond).where(onLower),
+      lowerJoin.join(z, LeftSingle, cond).where(onLower),
+      lowerJoin.join(z, LeftSemi, cond).where(onLower),
+      lowerJoin.join(z, ExistenceJoin(exists), cond).where(onLower),
+      z.join(lowerJoin, RightOuter, cond).where(onLower),
+      // Through the joins that subqueries are rewritten to above such an inner join.
+      lowerJoin.join(z, LeftSemi, cond).join(z2, LeftAnti, cond2).where(onLower),
+      lowerJoin.join(z, LeftOuter, cond).join(z2, LeftOuter, cond2).where(onLower),
+      lowerJoin.join(z, LeftSingle, cond).join(z2, LeftOuter, cond2).where(onLower),
+      lowerJoin.join(z, ExistenceJoin(exists), cond).join(z2, LeftOuter, cond2).where(onLower)
+    ).foreach { query =>
+      comparePlans(PushPredicateThroughJoin(query.analyze), query.analyze)
+    }
+    comparePlans(
+      PushPredicateThroughJoin(z.join(lowerJoin, LeftOuter, cond).where(onZ).analyze),
+      z.where(onZ).join(lowerJoin, LeftOuter, cond).analyze)
+    comparePlans(
+      PushPredicateThroughJoin(lowerJoin.join(z, RightOuter, cond).where(onZ).analyze),
+      lowerJoin.join(z.where(onZ), RightOuter, cond).analyze)
+    // The ON condition of a left outer join over such a join is pushed into `z` as before: only
+    // the condition of an inner join is treated as written after it.
+    comparePlans(
+      PushPredicateThroughJoin(lowerJoin.join(z, LeftOuter, Some($"a" === $"e" && onZ)).analyze),
+      lowerJoin.join(z.where(onZ), LeftOuter, cond).analyze)
   }
 
   test("joins: push to one side after transformCondition") {

@@ -17,14 +17,16 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Divide, EvalMode, Expression, If, IsNull, Literal, NumericEvalContext, RaiseError, Rand}
+import org.apache.spark.sql.catalyst.expressions.{Add, Divide, EvalMode, Expression, If, IsNull, Literal, NumericEvalContext, PythonUDF, RaiseError, Rand}
 import org.apache.spark.sql.catalyst.planning.ExtractFiltersAndInnerJoins
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, InnerLike, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.types.IntegerType
 
 class JoinOptimizationSuite extends PlanTest {
 
@@ -214,5 +216,64 @@ class JoinOptimizationSuite extends PlanTest {
       .where(throwing)
       .select($"a", $"b", $"c", $"d", $"e", $"f")
     comparePlans(ReorderJoin(query.analyze), answer.analyze)
+  }
+
+  test("SPARK-62515: reorder inner joins without moving a condition that can fail ahead of a " +
+    "lower join or filter that has a condition that may not move") {
+    // The divisions are built in ANSI mode, where they can fail. The lower join or filter is the
+    // first of the joined plans, so the conditions are written after its condition, and the ones
+    // that can fail stay in a filter above the joins, also with two plans, where an equality
+    // would otherwise be a join key. Only ReorderJoin runs.
+    def divide(l: Expression, r: Expression): Expression =
+      Divide(l, r, NumericEvalContext(EvalMode.ANSI))
+    val z = LocalRelation($"e".int, $"f".int)
+    val w = LocalRelation($"g".int, $"h".int)
+    val throwing = If($"a" > 0, $"b" > $"d", IsNull(RaiseError(Literal("boom"))))
+    Seq(
+      testRelation.join(testRelation1, condition = Some($"a" === $"d" && throwing)),
+      testRelation.join(testRelation1, condition = Some($"a" === $"d")).where(Rand(0) > 0.5)
+    ).foreach { lower =>
+      val query = lower.join(w).join(z)
+        .where($"e" === $"c" && divide($"g", $"e") > 1 && $"g" === $"e")
+      val answer = lower.join(z, condition = Some($"e" === $"c"))
+        .join(w, condition = Some($"g" === $"e"))
+        .where(divide($"g", $"e") > 1)
+        .select($"a", $"b", $"c", $"d", $"g", $"h", $"e", $"f")
+      comparePlans(ReorderJoin(query.analyze), answer.analyze)
+
+      val twoPlans = lower.join(z,
+        condition = Some(divide($"f", Literal(2)) === $"c" && $"e" === $"c"))
+      val twoPlansAnswer = lower.join(z, condition = Some($"e" === $"c"))
+        .where(divide($"f", Literal(2)) === $"c")
+      comparePlans(ReorderJoin(twoPlans.analyze), twoPlansAnswer.analyze)
+
+      // Below a projection, `ExtractFiltersAndInnerJoins` does not keep the lower join or filter
+      // as one plan, and two plans are not reordered, so the equality stays in the join condition,
+      // as before SPARK-62069. It only reads the lower join on the side that can fail.
+      val addOne = Add($"a", Literal(1), NumericEvalContext(EvalMode.ANSI))
+      val projected = lower.select($"a", $"c").join(z, condition = Some(addOne === $"e"))
+      comparePlans(ReorderJoin(projected.analyze), projected.analyze)
+
+      // Three plans with the lower join or filter below a projection as the first one: the
+      // conditions are written after its condition too, so the one that can fail stays above.
+      val projectedThree = lower.select($"a", $"b", $"c", $"d").join(w).join(z)
+        .where($"e" === $"c" && divide($"g", $"e") > 1 && $"g" === $"e")
+      val projectedThreeAnswer = lower.select($"a", $"b", $"c", $"d")
+        .join(z, condition = Some($"e" === $"c"))
+        .join(w, condition = Some($"g" === $"e"))
+        .where(divide($"g", $"e") > 1)
+        .select($"a", $"b", $"c", $"d", $"g", $"h", $"e", $"f")
+      comparePlans(ReorderJoin(projectedThree.analyze), projectedThreeAnswer.analyze)
+
+      // A Python UDF condition goes into the join with two plans, as without such a lower join,
+      // if every condition written before it moves; after one that stays, it stays too.
+      val udf = PythonUDF("pythonUDF", null, IntegerType, Seq($"f"),
+        PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true) > 5
+      val divideF = divide($"f", Literal(2)) > 1
+      comparePlans(ReorderJoin(lower.join(z, condition = Some($"e" === $"c" && udf && divideF))
+        .analyze), lower.join(z, condition = Some($"e" === $"c" && udf)).where(divideF).analyze)
+      comparePlans(ReorderJoin(lower.join(z, condition = Some($"e" === $"c" && divideF && udf))
+        .analyze), lower.join(z, condition = Some($"e" === $"c")).where(divideF && udf).analyze)
+    }
   }
 }
