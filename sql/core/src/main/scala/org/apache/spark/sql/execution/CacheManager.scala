@@ -89,9 +89,15 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private var cachedData = IndexedSeq[CachedData]()
 
   /** Clears all cached tables. */
-  def clearCache(): Unit = this.synchronized {
-    cachedData.foreach(_.cachedRepresentation.cacheBuilder.clearCache())
-    cachedData = IndexedSeq[CachedData]()
+  def clearCache(): Unit = {
+    val plansToClear = this.synchronized {
+      val plans = cachedData
+      cachedData = IndexedSeq[CachedData]()
+      plans
+    }
+    // Clear the buffers outside the lock, as `uncacheByEntryCondition` does: a build holds its
+    // builder's lock and may need this lock, for example to re-cache a failed adaptive plan.
+    plansToClear.foreach(_.cachedRepresentation.cacheBuilder.clearCache())
     CacheManager.logCacheOperation(log"Cleared all Dataframe cache entries")
   }
 
