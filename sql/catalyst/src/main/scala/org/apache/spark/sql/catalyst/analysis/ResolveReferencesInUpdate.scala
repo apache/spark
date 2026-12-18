@@ -18,8 +18,9 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, UpdateTable}
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.resolveColumnDefaultInAssignmentValue
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{isExplicitDefaultColumn, resolveColumnDefaultInAssignmentValue}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
@@ -43,6 +44,10 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
     assert(u.table.resolved)
     if (u.resolved) return u
 
+    // The identity columns whose values the data source generates, for which a DEFAULT fails as
+    // Spark has no value to write. Looked up only for a DEFAULT.
+    lazy val identityColumns = ResolveColumnDefaultInCommandInputQuery.generatedIdentityColumns(
+      EliminateSubqueryAliases(u.table))
     val newAssignments = u.assignments.map { assign =>
       val resolvedKey = assign.key match {
         case c if !c.resolved =>
@@ -53,6 +58,14 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
         case c if !c.resolved =>
           val resolved = resolveExprInAssignment(c, u)
           if (conf.enableDefaultColumns) {
+            (resolvedKey, resolved) match {
+              case (key: AttributeReference, value: UnresolvedAttribute)
+                  if isExplicitDefaultColumn(value) =>
+                identityColumns.find(conf.resolver(_, key.name)).foreach { name =>
+                  throw QueryCompilationErrors.identityColumnDefaultPlacementInvalidError(name)
+                }
+              case _ =>
+            }
             resolveColumnDefaultInAssignmentValue(
               resolvedKey,
               resolved,
