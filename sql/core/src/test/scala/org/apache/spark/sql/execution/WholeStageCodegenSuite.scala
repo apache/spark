@@ -46,7 +46,7 @@ import org.apache.spark.sql.classic
 import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, YearsFunction}
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLConf, toSQLId}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, DisableAdaptiveExecutionSuite, QueryStageExec}
-import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
+import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.debug.{codegenString, codegenStringSeq}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, CartesianProductExec, ShuffledHashJoinExec, SortMergeAsOfJoinExec, SortMergeJoinExec}
@@ -854,6 +854,32 @@ class WholeStageCodegenSuite extends SharedSparkSession
           .groupBy(_._1).toSeq.sortBy(_._1)
           .map { case (k, vs) => Row(k, vs.map(_._2).sum, vs.map(_._2).sum.toDouble / vs.size) }
         checkAnswer(df, expected)
+      }
+    }
+  }
+
+  test("SPARK-62830: Sort and object hash aggregates do not serialize plan nodes into tasks") {
+    withSQLConf(
+        SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> "false",
+        SQLConf.USE_OBJECT_HASH_AGG.key -> "true") {
+      val input = spark.range(0, 100, 1, 2)
+        .select(($"id" % 5).as("k"), $"id".cast("string").as("s"))
+      Seq(
+        input.groupBy("k").agg(max("s")) ->
+          (0 until 5).map(k => Row(k, (k until 100 by 5).map(_.toString).max)),
+        input.groupBy("k").agg(sort_array(collect_list("s"))) ->
+          (0 until 5).map(k => Row(k, (k until 100 by 5).map(_.toString).sorted))
+      ).foreach { case (df, expected) =>
+        checkAnswer(df, expected)
+        val aggs = df.queryExecution.executedPlan.collect {
+          case a: SortAggregateExec => a
+          case a: ObjectHashAggregateExec => a
+        }
+        assert(aggs.length == 2, df.queryExecution.executedPlan.treeString)
+        aggs.foreach { agg =>
+          val planNodes = serializedPlanNodes(agg.execute(), agg.children.map(_.execute()))
+          assert(planNodes.isEmpty, s"$planNodes referenced by\n${agg.treeString}")
+        }
       }
     }
   }
