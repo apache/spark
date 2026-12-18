@@ -21,11 +21,10 @@ import java.util.Locale
 
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
 import org.apache.spark.sql.catalyst.util.ToNumberParser
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types.{AbstractDataType, BinaryType, DataType, DatetimeType, Decimal, DecimalType, StringType}
@@ -61,27 +60,8 @@ abstract class ToNumberBase(left: Expression, right: Expression, errorOnFail: Bo
 
   override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    val inputTypeCheck = super.checkInputDataTypes()
-    if (inputTypeCheck.isSuccess) {
-      if (!right.foldable) {
-        DataTypeMismatch(
-          errorSubClass = "NON_FOLDABLE_INPUT",
-          messageParameters = Map(
-            "inputName" -> toSQLId(right.prettyName),
-            "inputType" -> toSQLType(right.dataType),
-            "inputExpr" -> toSQLExpr(right)
-          )
-        )
-      } else if (numberFormatter == null) {
-        TypeCheckResult.TypeCheckSuccess
-      } else {
-        numberFormatter.checkInputDataTypes()
-      }
-    } else {
-      inputTypeCheck
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    NumberFormatInputChecks.checkInputDataTypes(super.checkInputDataTypes(), right, numberFormatter)
 
   override def nullSafeEval(string: Any, format: Any): Any = {
     val input = string.asInstanceOf[UTF8String]
@@ -331,27 +311,8 @@ case class ToCharacter(
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(DecimalType, StringTypeWithCollation(supportsTrimCollation = true))
-  override def checkInputDataTypes(): TypeCheckResult = {
-    val inputTypeCheck = super.checkInputDataTypes()
-    if (inputTypeCheck.isSuccess) {
-      if (!right.foldable) {
-        DataTypeMismatch(
-          errorSubClass = "NON_FOLDABLE_INPUT",
-          messageParameters = Map(
-            "inputName" -> toSQLId(right.prettyName),
-            "inputType" -> toSQLType(right.dataType),
-            "inputExpr" -> toSQLExpr(right)
-          )
-        )
-      } else if (numberFormatter == null) {
-        TypeCheckResult.TypeCheckSuccess
-      } else {
-        numberFormatter.checkInputDataTypes()
-      }
-    } else {
-      inputTypeCheck
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    NumberFormatInputChecks.checkInputDataTypes(super.checkInputDataTypes(), right, numberFormatter)
   override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
   override def prettyName: String = "to_char"
   override def flatArguments: Iterator[Any] = Iterator(left, right)
@@ -378,4 +339,31 @@ case class ToCharacter(
   override protected def withNewChildrenInternal(
       newLeft: Expression, newRight: Expression): ToCharacter =
     copy(left = newLeft, right = newRight)
+}
+
+
+private object NumberFormatInputChecks extends QueryErrorsBase {
+  def checkInputDataTypes(
+      inputTypeCheck: TypeCheckResult,
+      right: Expression,
+      numberFormatter: => ToNumberParser): TypeCheckResult = {
+    if (inputTypeCheck.isSuccess) {
+      if (!right.foldable) {
+        DataTypeMismatch(
+          errorSubClass = "NON_FOLDABLE_INPUT",
+          messageParameters = Map(
+            "inputName" -> toSQLId(right.prettyName),
+            "inputType" -> toSQLType(right.dataType),
+            "inputExpr" -> toSQLExpr(right)
+          )
+        )
+      } else if (numberFormatter == null) {
+        TypeCheckResult.TypeCheckSuccess
+      } else {
+        numberFormatter.checkInputDataTypes()
+      }
+    } else {
+      inputTypeCheck
+    }
+  }
 }
