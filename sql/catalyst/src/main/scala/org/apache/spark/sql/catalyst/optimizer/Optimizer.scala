@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -235,6 +236,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
       ReplaceExceptWithFilter,
       ReplaceExceptWithAntiJoin,
       ReplaceDistinctWithAggregate),
+    // "Replace Operators" turns Intersect and Except into joins on null-safe equalities. Those
+    // equalities are canonicalized here, before operator optimization can fold or evaluate them.
+    Batch("Insert Variant Canonicalization after Replace Operators", Once,
+      InsertVariantCanonicalizationInExpressions),
     Batch("Aggregate", fixedPoint,
       RemoveLiteralFromGroupExpressions,
       RemoveRepetitionFromGroupExpressions),
@@ -300,6 +305,15 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators),
+    // This batch must run after "Replace Operators", "Distinct Aggregate Rewrite" and
+    // "RewriteSubquery". They turn Distinct, Deduplicate and set operations into Aggregates,
+    // split distinct aggregates into an Expand with two Aggregates, and turn subqueries into
+    // joins, with the Aggregates and equalities of their domain joins. Here every grouping key,
+    // partitioning key and join equality exists in its final form.
+    Batch("Insert Variant Canonicalization", Once,
+      InsertVariantCanonicalizationInExpressions,
+      InsertVariantCanonicalizationInAggregate,
+      InsertVariantCanonicalizationInKeys),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression),
@@ -336,6 +350,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RewriteExceptAll.ruleName,
       RewriteIntersectAll.ruleName,
       ReplaceDistinctWithAggregate.ruleName,
+      InsertVariantCanonicalizationInExpressions.ruleName,
+      InsertVariantCanonicalizationInAggregate.ruleName,
+      InsertVariantCanonicalizationInKeys.ruleName,
       PullupCorrelatedPredicates.ruleName,
       RewriteCorrelatedScalarSubquery.ruleName,
       RewritePredicateSubquery.ruleName,
@@ -376,6 +393,13 @@ abstract class Optimizer(catalogManager: CatalogManager)
       SpecialDatetimeValues,
       RewriteAsOfJoin,
       RewriteNearestByJoin,
+      // Canonicalize the Variant comparisons a query writes before a later rule, such as
+      // EvalInlineTables, ConvertToLocalRelation or ConstantFolding, can evaluate them. Analysis
+      // has already evaluated the constant expressions of an inline table, so a comparison in
+      // them is not canonicalized. The exception is a table that holds a CURRENT_LIKE expression
+      // and no expression that only the running query can evaluate: EvalInlineTables evaluates
+      // it, after this rule.
+      InsertVariantCanonicalizationInExpressions,
       EvalInlineTables,
       EvalGapFillCurrentTimeValues,
       ReplaceTranspose,
@@ -3077,11 +3101,11 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     // We can push down deterministic predicate through Aggregate, including throwable predicate.
     // If we can push down a filter through Aggregate, it means the filter only references the
     // grouping keys or constants. The Aggregate operator can't reduce distinct values of grouping
-    // keys so the filter won't see any new data after push down. A throwable predicate written
-    // after one that stays up is not pushed, though (see `splitPushable`). This includes a
-    // predicate over a throwable alias of the aggregate. Float/double grouping keys are normalized
-    // by the Aggregate, so the pushed filter reads them normalized wherever that could change its
-    // result (see `pushBelowAggregate`).
+    // keys so the filter won't see any new data after push down. Float/double grouping keys are
+    // normalized by the Aggregate, so the pushed filter reads them normalized wherever that could
+    // change its result (see `pushBelowAggregate`). A throwable predicate written after one that
+    // stays up is not pushed, though (see `splitPushable`). This includes a predicate over a
+    // throwable alias of the aggregate.
     case filter @ Filter(condition, aggregate: Aggregate)
       if aggregate.aggregateExpressions.forall(_.deterministic)
         && aggregate.groupingExpressions.nonEmpty =>
@@ -3204,7 +3228,8 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // Splits `conds`, the conjuncts of a filter on top of `aggregate`, into the ones to push below
   // it, rewritten in terms of the aggregate's child, and the ones that stay above it. A conjunct
   // can be pushed if it is deterministic and, after alias expansion, only reads the aggregate's
-  // child (that is, grouping keys and constants). Expressions above the aggregate see its
+  // child (that is, grouping keys and constants), unless it is throwable and a conjunct written
+  // before it stays above (see `splitPushable`). Expressions above the aggregate see its
   // float/double grouping keys normalized (see NormalizeFloatingNumbers: -0.0 becomes 0.0 and every
   // NaN becomes one canonical NaN), so a pushed conjunct reads them normalized too, wherever the
   // raw value could change its result. If the form of the keys the aggregate outputs may still
@@ -3225,8 +3250,22 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
         .filter(e => NormalizeFloatingNumbers.needNormalize(e.dataType))
         .map(trimAliases)
     }
+    val variantKeys = if (aggregate.isStreaming || !conf.insertVariantCanonicalizationEnabled) {
+      Nil
+    } else {
+      val candidates = aggregate.groupingExpressions
+        .filter(InsertVariantCanonicalization.variantTypeExistsRecursively)
+        .map(trimAliases)
+      if (candidates.isEmpty) {
+        Nil
+      } else {
+        val known = InsertVariantCanonicalization.canonicalizedOutputAttributes(aggregate.child)
+        candidates.filterNot(InsertVariantCanonicalization.isCanonicalized(_, known))
+      }
+    }
     val mayChangeKeyForm = NormalizeFloatingNumbers.mayChangeKeyForm(aggregate)
-    val rewritten = conds.map { cond =>
+    // (condition, condition with aliases expanded, pushed form or None if it cannot be pushed)
+    val candidates = conds.map { cond =>
       val replaced = replaceAlias(cond, aliasMap)
       val pushable = cond.deterministic && cond.references.nonEmpty &&
         replaced.references.subsetOf(aggregate.child.outputSet)
@@ -3235,13 +3274,31 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       } else {
         replaced
       }
-      (cond, replaced, normalized, pushable &&
-        (!mayChangeKeyForm || normalized.fastEquals(replaced)))
+      val canPush = pushable &&
+        (!mayChangeKeyForm || normalized.fastEquals(replaced)) &&
+        (variantKeys.isEmpty || !readsRawVariantKey(replaced, variantKeys))
+      (cond, replaced, if (canPush) Some(normalized) else None)
     }
-    val (pushDown, stayUp) = splitPushable(rewritten)(
-      canPush = _._4,
-      throwable = _._2.throwable)
-    (pushDown.map(_._3), stayUp.map(_._1))
+    // The aliases are expanded in the pushed conjunct, so a conjunct over a throwable alias is
+    // throwable too.
+    val (pushDown, stayUp) = splitPushable(candidates)(
+      canPush = _._3.isDefined,
+      throwable = { case (_, replaced, _) => replaced.throwable })
+    (pushDown.map(_._3.get), stayUp.map(_._1))
+  }
+
+  // Returns true if `e` reads a Variant grouping key outside of its canonicalized form or a
+  // null check. Pushing such a conjunct below the aggregate would evaluate it on the raw bytes
+  // before grouping merges equal Variants into one canonical value.
+  private def readsRawVariantKey(e: Expression, variantKeys: Seq[Expression]): Boolean = e match {
+    case _: CanonicalizeVariant | _: KnownVariantCanonicalized
+        if variantKeys.exists(k =>
+          InsertVariantCanonicalization.canonicalizeVariantsRecursively(k)
+            .semanticEquals(e)) => false
+    case IsNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case IsNotNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case _ if variantKeys.exists(_.semanticEquals(e)) => true
+    case _ => e.children.exists(readsRawVariantKey(_, variantKeys))
   }
 
   // Rewrites `e` so that it gives the same result on the raw values of `grouping` as `e` gives on
@@ -3879,8 +3936,11 @@ object DecimalAggregates extends Rule[LogicalPlan] {
 object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LOCAL_RELATION), ruleId) {
+    // An expression that reads a file is evaluated by the tasks, never while planning, as it is
+    // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
-        if !projectList.exists(hasUnevaluableExpr) =>
+        if !projectList.exists(hasUnevaluableExpr) &&
+          !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>
       val freshProjectList = projectList.map(
         _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
       val projection = new InterpretedMutableProjection(freshProjectList, output)
@@ -3895,7 +3955,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
-        if !hasUnevaluableExpr(condition) =>
+        if !hasUnevaluableExpr(condition) && !condition.containsPattern(LOAD_FILE_CONTENT) =>
       val freshCondition = condition.freshCopyIfContainsStatefulExpression()
       val predicate = Predicate.create(freshCondition, output)
       predicate.initialize(0)

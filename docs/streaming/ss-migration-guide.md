@@ -88,6 +88,26 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   of 10 minutes. Queries restarted from checkpoints written by earlier Spark versions keep their
   previous behavior.
 
+- Since Spark 4.5, with artifact isolation on, a streaming query uses the artifacts of its own
+  session, a clone of the session that started it, as a batch query of the session does.
+  Artifact isolation is on by default in Spark Connect, and in Scala and Java sessions without
+  Hive support, except in spark-shell, which turns it off.
+  - The Python UDFs of the query, and the readers and writers of its Python data sources, now see
+    the files and Python files that the session added with `addArtifact` or `addArtifacts`.
+  - They no longer see files that are only in the default context, such as `--files` or
+    `spark.files` entries, or files added with `SparkContext.addFile`. Python files given with
+    `--py-files` or `spark.submit.pyFiles` stay importable, as the
+    [Core migration guide](../core-migration-guide.html) describes for
+    [SPARK-62000](https://issues.apache.org/jira/browse/SPARK-62000).
+  - Code on the stream thread outside the execution of a batch now resolves files to the folder
+    of that session. Examples are `SparkFiles.get` in a custom source or in the `onQueryStarted`
+    callback of a streaming query listener. The other callbacks of a listener keep the previous
+    behavior.
+  - To restore the previous behavior, set `spark.sql.streaming.propagateArtifactState.enabled` to
+    `false`.
+
+  (See [SPARK-61959](https://issues.apache.org/jira/browse/SPARK-61959) for more details.)
+
 - Since Spark 4.5, a new streaming query fails when its first micro-batch is planned if an
   aggregation, deduplication or other operator that drops late rows follows a stream-stream join,
   and the operator's event time can come from an input of that join that has a watermark but no
@@ -182,21 +202,29 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 - Since Spark 4.5, a stream-stream join evicts the state of an input with its own watermark by
   the TIMESTAMP column of that input that the join condition bounds, for example by `expiry` in
-  `rightTime BETWEEN leftTime AND expiry`. Earlier versions evicted by the event time with the
-  cutoff of that column, and could emit outer join rows too early and lose matches.
+  `rightTime BETWEEN leftTime AND expiry`, or by a column of it cast to TIMESTAMP that the
+  condition bounds, for example by `CAST(leftDate AS TIMESTAMP)`. Earlier versions evicted by the
+  event time with the cutoff of that column, and could emit outer join rows too early and lose
+  matches. A cast from STRING, FLOAT, DOUBLE or VARIANT, which can fail on a malformed value, unless
+  it is in TRY mode as `try_cast` writes it, and a cast of an expression over a column, such as
+  `CAST(expirySec + 3600 AS TIMESTAMP)`, give the input no cutoff. A cast from DATE or TIMESTAMP_NTZ
+  outside TRY mode fails only for a value beyond the TIMESTAMP range: eviction never evicts a row
+  whose value lies above that range, and evicts one whose value lies below it at once. Under
+  `try_cast`, such a value gives NULL, so the row can never match: an outer join emits it when it
+  arrives, and no join keeps it in state.
   - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
     at its first micro-batch when it follows such a join and its event time can come from that
     input, as described above for an input without a state cutoff. Bound the event time of that
     input by the other input's watermark too.
   - Inputs bounded only through other values: a query started from a new checkpoint no longer evicts
     an input with its own watermark that the condition bounds only through a column or expression
-    that eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP or
-    arithmetic inside a cast. Earlier versions applied that cutoff to the event time, which could
-    evict rows that still match. An inner or left semi join keeps such an input's state and logs a
-    warning at its first micro-batch, and an outer join that emits its unmatched rows fails at its
-    first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in which an
-    operator that drops late rows by that input's event time follows the join also fails at its
-    first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
+    that eviction cannot evaluate exactly, such as a numeric column, a cast that can fail outside
+    TRY mode, or arithmetic inside a cast. Earlier versions applied that cutoff to the event time,
+    which could evict rows that still match. An inner or left semi join keeps such an input's state
+    and logs a warning at its first micro-batch, and an outer join that emits its unmatched rows
+    fails at its first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in
+    which an operator that drops late rows by that input's event time follows the join also fails at
+    its first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
     column of it, by the other input's watermark.
   - NULL eviction columns: in such a join, and in a time-interval join such as
     `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
@@ -210,8 +238,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     eviction can miss matches, so the query logs a warning at its first micro-batch; start it
     from a new checkpoint to use the new eviction.
   - State format version 4 still orders the state of each input by its watermarked join key or
-    its event time. It evicts an input by another column by a scan of that input's whole state
-    in each micro-batch, instead of through the index of its state.
+    its event time. It evicts an input by another column, or by a column cast to TIMESTAMP, by a
+    scan of that input's whole state in each micro-batch, instead of through the index of its
+    state.
 - Since Spark 4.5, the internal config
   `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` is deprecated, and it will be
   removed in Spark 5.0. Setting it logs a deprecation warning; its behavior does not change. Setting
@@ -271,6 +300,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   micro-batch, so duplicates in later micro-batches were emitted; they are now dropped. With
   stream-stream join state format 4, a row whose `end` is NULL is now kept, as formats 2 and 3 do.
   Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
+  `dropDuplicatesWithinWatermark` never removes a key that it first stores from a row whose window
+  is not NULL but whose `end` is NULL: every later row with that key is dropped, even one whose
+  `end` is not NULL, and the key stays in state. Spark 4.3 kept such a key too when the window
+  column itself was watermarked. For a struct that `transformWithState` sets as the event time
+  column, Spark 4.3 removed every key at the end of a micro-batch once the watermark had advanced.
   With the `max` multiple watermark policy and another watermarked input, the window input's
   watermark now counts. The global watermark can move ahead, so more rows of the other inputs can
   be dropped as late. The shift is at most the window length only when the inputs have the same
