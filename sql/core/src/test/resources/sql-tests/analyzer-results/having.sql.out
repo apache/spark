@@ -1209,6 +1209,117 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 125,
+    "stopIndex" : 130,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING count(*) > 0 ORDER BY status, o.store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 136,
+    "stopIndex" : 141,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`t`, `s`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 77,
+    "stopIndex" : 82,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id AS s, s + 1 AS t, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, r
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`t`, `r`, `s`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 115,
+    "stopIndex" : 120,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+CREATE OR REPLACE TEMPORARY FUNCTION hav_plus_one(x INT) RETURNS INT RETURN x + 1
+-- !query analysis
+CreateSQLFunctionCommand hav_plus_one, x INT, INT, x + 1, false, true, false, true
+
+
+-- !query
+SELECT store_id, hav_plus_one(store_id) AS p FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`p`, `hav_orders`.`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 89,
+    "stopIndex" : 94,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id
 -- !query analysis
 Sort [store_id#x ASC NULLS FIRST], true
@@ -1260,6 +1371,20 @@ RepartitionByExpression [variablereference(system.session.status='open')]
             +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
                +- SubqueryAlias t
                   +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id |> ORDER BY status, store_id
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
++- PipeOperator
+   +- Aggregate [store_id#x], [store_id#x]
+      +- SubqueryAlias hav_orders
+         +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+            +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+               +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [order_id#x, store_id#x, status#x]
 
 
 -- !query
@@ -1333,6 +1458,66 @@ Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#
 
 
 -- !query
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open'
+-- !query analysis
+Filter (variablereference(system.session.status='open') = open)
++- Aggregate [store_id#x], [store_id#x]
+   +- Join Inner, (order_id#x = order_id#x)
+      :- SubqueryAlias o
+      :  +- SubqueryAlias hav_orders
+      :     +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+      :        +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+      :           +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+      :              +- SubqueryAlias t
+      :                 +- LocalRelation [order_id#x, store_id#x, status#x]
+      +- SubqueryAlias sh
+         +- SubqueryAlias hav_shipments
+            +- View (`hav_shipments`, [order_id#x, status#x])
+               +- Project [cast(order_id#x as int) AS order_id#x, cast(status#x as string) AS status#x]
+                  +- Project [order_id#x, status#x]
+                     +- SubqueryAlias t
+                        +- LocalRelation [order_id#x, status#x]
+
+
+-- !query
+SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
++- Distinct
+   +- Aggregate [store_id#x], [store_id#x]
+      +- Join Inner, (order_id#x = order_id#x)
+         :- SubqueryAlias o
+         :  +- SubqueryAlias hav_orders
+         :     +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+         :        +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+         :           +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+         :              +- SubqueryAlias t
+         :                 +- LocalRelation [order_id#x, store_id#x, status#x]
+         +- SubqueryAlias sh
+            +- SubqueryAlias hav_shipments
+               +- View (`hav_shipments`, [order_id#x, status#x])
+                  +- Project [cast(order_id#x as int) AS order_id#x, cast(status#x as string) AS status#x]
+                     +- Project [order_id#x, status#x]
+                        +- SubqueryAlias t
+                           +- LocalRelation [order_id#x, status#x]
+
+
+-- !query
+SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, s#x ASC NULLS FIRST], true
++- Project [s#x, (s#x + 1) AS t#x]
+   +- Project [store_id#x, store_id#x AS s#x]
+      +- Aggregate [store_id#x], [store_id#x]
+         +- SubqueryAlias hav_orders
+            +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+               +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+                  +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                     +- SubqueryAlias t
+                        +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
 CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
 RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open')
 -- !query analysis
@@ -1386,6 +1571,12 @@ DropFunctionCommand hav_open_sum, false, true
 DROP TEMPORARY FUNCTION hav_open_sum_qualified
 -- !query analysis
 DropFunctionCommand hav_open_sum_qualified, false, true
+
+
+-- !query
+DROP TEMPORARY FUNCTION hav_plus_one
+-- !query analysis
+DropFunctionCommand hav_plus_one, false, true
 
 
 -- !query

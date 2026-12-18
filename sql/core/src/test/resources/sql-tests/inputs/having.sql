@@ -166,12 +166,20 @@ SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, stor
 SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id QUALIFY r > 0 ORDER BY status, store_id;
 SELECT store_id, explode(array(1)) AS e FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING count(*) > 0 ORDER BY status, o.store_id;
+-- A lateral column alias or a SQL function call puts a Project over the aggregation.
+SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1;
+SELECT store_id AS s, s + 1 AS t, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, r;
+CREATE OR REPLACE TEMPORARY FUNCTION hav_plus_one(x INT) RETURNS INT RETURN x + 1;
+SELECT store_id, hav_plus_one(store_id) AS p FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 -- Valid: a qualified variable, a selected column under SELECT DISTINCT, and DISTRIBUTE BY, which
 -- resolves the name to the variable.
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id;
 SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY system.session.status, store_id;
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY store_id;
 SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status;
+SELECT store_id FROM hav_orders GROUP BY store_id |> ORDER BY status, store_id;
 
 -- The legacy behavior resolves these names to the outer column, function parameter or variable.
 SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true;
@@ -179,6 +187,9 @@ SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM ha
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open';
+SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
+SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1;
 CREATE OR REPLACE TEMPORARY FUNCTION hav_open_sum(status STRING) RETURNS BIGINT
 RETURN (SELECT sum(store_id) FROM hav_orders HAVING status = 'open');
 SELECT hav_open_sum('open'), hav_open_sum('closed');
@@ -187,6 +198,7 @@ RESET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable;
 DROP TEMPORARY VARIABLE status;
 DROP TEMPORARY FUNCTION hav_open_sum;
 DROP TEMPORARY FUNCTION hav_open_sum_qualified;
+DROP TEMPORARY FUNCTION hav_plus_one;
 DROP VIEW hav_stores;
 DROP VIEW hav_orders;
 DROP VIEW hav_shipments;

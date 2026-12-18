@@ -86,13 +86,15 @@ class ResolveReferencesInSort(val catalogManager: CatalogManager)
       resolveExprsAndAddMissingAttrs(resolvedWithAgg, sort.child)
     val orderByAllResolved = resolveOrderByAll(
       sort.global, newChild, missingAttrResolved.map(_.asInstanceOf[SortOrder]))
-    val resolvedFinal = markUnreferenceableAggregateInputColumns(orderByAllResolved, sort.child)
+    val resolvedFinal = markUnreferenceableAggregateInputColumns(orderByAllResolved, sort)
       .map(e => resolveColsLastResort(e).asInstanceOf[SortOrder])
     if (sort.child.output == newChild.output) {
       sort.copy(order = resolvedFinal)
     } else {
       // Add missing attributes and then project them away.
       val newSort = sort.copy(order = resolvedFinal, child = newChild)
+      // The rule copies the tags of `sort`, such as `QUERY_BLOCK_ORDER_BY`, to the Project only.
+      newSort.copyTagsFrom(sort)
       Project(sort.child.output, newSort)
     }
   }

@@ -26,6 +26,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{
   withPosition,
   CollationTypeCoercion,
+  ColumnResolutionHelper,
   ExpressionWithUnresolvedIdentifier,
   FunctionResolution,
   GetViewColumnByNameAndOrdinal,
@@ -1241,8 +1242,11 @@ class ExpressionResolver(
    * block's [[Aggregate]] or in the ordering of a [[Sort]] over it, including a [[Sort]] directly
    * above a SELECT DISTINCT over it. These are the clauses in which the fixed-point Analyzer keeps
    * an ungrouped or ambiguous input column of the [[Aggregate]] from resolving to an outer column
-   * or a variable. Others, such as DISTRIBUTE BY, or a [[Filter]] above a [[Project]] that hides
-   * the [[Aggregate]], keep that fallback.
+   * or a variable. A [[Sort]] reaches the [[Aggregate]] through the same operators as there (see
+   * [[ColumnResolutionHelper.aggregateOfQueryBlock]]); its [[Project]]s are the query block's own,
+   * because a [[Project]] that does not become an [[Aggregate]], such as a DataFrame `select`,
+   * clears the query block's [[Aggregate]]. Other clauses, such as DISTRIBUTE BY, and a [[Sort]]
+   * over a DISTRIBUTE BY, a repartition or a pipe operator, keep that fallback.
    */
   private def isAggregateInputOwningClause: Boolean = {
     val hasAggregate = queryBlockScopes.current.getBaseAggregate.isDefined
@@ -1250,7 +1254,9 @@ class ExpressionResolver(
       case _ if isHavingContext() => hasAggregate
       case Filter(_, _: Aggregate) => true
       case Sort(_, _, _: Distinct, _) => true
-      case _: Sort => hasAggregate
+      case sort: Sort =>
+        hasAggregate &&
+          ColumnResolutionHelper.aggregateOfQueryBlock(sort.child, throughProjects = true).isDefined
       case _ => false
     }
   }
