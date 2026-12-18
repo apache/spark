@@ -33,9 +33,14 @@ import org.apache.spark.sql.types.{BinaryType, DataType}
  * @param jsonFormatSchema the Avro schema given by the user. Without it, the schema is derived
  *                         from the type of the input.
  * @param analyzedInputType the type and nullability of `child` when `to_avro` was analyzed, which
- *                          a derived schema follows. The optimizer can narrow the nullability of
- *                          `child`, for example by removing a cast that only makes struct fields
- *                          nullable, and the schema must not change with it.
+ *                          a derived schema follows. `to_avro` carries them through the rewrites
+ *                          that run before it builds this expression, Python UDF transpilation
+ *                          included. The optimizer can narrow the nullability of `child`, for
+ *                          example by removing a cast that only makes struct fields nullable,
+ *                          and the schema must not change with it. `to_avro` passes none when it
+ *                          is given a schema, or when
+ *                          spark.sql.legacy.avro.deriveSchemaFromOptimizedInput was true at
+ *                          analysis.
  */
 case class CatalystDataToAvro(
     child: Expression,
