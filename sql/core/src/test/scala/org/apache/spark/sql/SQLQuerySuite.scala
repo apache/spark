@@ -42,7 +42,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LogicalPlan, Pro
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandResultExec, FileSourceScanExec, OneRowRelationExec, SortExec, UnionExec}
+import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, SortExec, UnionExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -1161,72 +1161,6 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       Row(1))
   }
 
-  test("SPARK-62690: simple CASE and decode read a nondeterministic operand once") {
-    // Compared with each WHEN value as a copy of its own, the operand was read once per WHEN, by
-    // identically seeded generators that fall out of step, so a row could match no WHEN at all.
-    // A single partition makes every query draw the same sequence, and `id` is selected alongside
-    // because `checkAnswer` compares rows as a bag. The interpreted path and both code generation
-    // paths have code of their own.
-    Seq(("false", "NO_CODEGEN"), ("false", "CODEGEN_ONLY"), ("true", "CODEGEN_ONLY")).foreach {
-      case (wholeStage, factoryMode) =>
-        withSQLConf(
-          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
-          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode,
-          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
-          val df = spark.range(0, 100, 1, 1)
-          val expected = df.selectExpr("id", "CAST(rand(0) * 3 AS INT)").collect().map { r =>
-            Row(r.getLong(0), "abc".substring(r.getInt(1), r.getInt(1) + 1))
-          }.toSeq
-          checkAnswer(
-            df.selectExpr("id",
-              "CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END"),
-            expected)
-          checkAnswer(
-            df.selectExpr("id", "decode(CAST(rand(0) * 3 AS INT), 0, 'a', 1, 'b', 2, 'c')"),
-            expected)
-          // Two simple CASEs on operands of one type compare them alike, which subexpression
-          // elimination must not share; an operand that reads a lambda variable, a simple CASE
-          // nested in another one and an operand with an unresolved seed are read once too.
-          val cases = df.selectExpr(
-            "CASE CAST(rand(1) * 2 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' END",
-            "CASE CAST(rand(2) * 2 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' END",
-            "transform(sequence(1, 20), x -> " +
-              "CASE CAST(rand(3) * 2 AS INT) + x * 0 WHEN 0 THEN 'a' WHEN 1 THEN 'b' END)",
-            "CASE CAST(rand(4) * 2 AS INT) WHEN 0 THEN 'a' " +
-              "WHEN 1 THEN CASE CAST(rand(5) * 2 AS INT) WHEN 0 THEN 'b' WHEN 1 THEN 'c' END END",
-            "CASE CAST(rand() * 2 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' END",
-            "decode(CAST(rand() * 2 AS INT), 0, 'a', 1, 'b')")
-          cases.collect().foreach { r =>
-            assert((0 until r.length).forall(i => !r.isNullAt(i)), r)
-            assert(!r.getSeq[String](2).contains(null), r)
-          }
-        }
-    }
-  }
-
-  test("SPARK-62690: a simple CASE on a nondeterministic operand keeps the other filters " +
-      "pushed down") {
-    // The operand is read where the CASE is evaluated. Evaluating it in a projection under the
-    // filter instead would make that projection nondeterministic, and `p = 1` would no longer
-    // reach the scan as a partition filter.
-    withTable("t") {
-      sql("CREATE TABLE t (v INT, p INT) USING parquet PARTITIONED BY (p)")
-      val df = sql("SELECT v FROM t WHERE p = 1 AND " +
-        "CASE CAST(rand(0) * 2 AS INT) WHEN 0 THEN v WHEN 1 THEN -v END > 0")
-      val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
-      assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
-    }
-  }
-
-  test("SPARK-62690: a simple CASE reads a nondeterministic scalar subquery operand once") {
-    withSQLConf(SQLConf.OPTIMIZE_ONE_ROW_RELATION_SUBQUERY.key -> "true") {
-      checkAnswer(
-        sql("SELECT count(*) FROM (SELECT CASE (SELECT CAST(rand(0) * 2 AS INT)) " +
-          "WHEN 0 THEN 'a' WHEN 1 THEN 'b' END AS v FROM range(0, 1000, 1, 1)) WHERE v IS NULL"),
-        Row(0))
-    }
-  }
-
   testQuietly(
     "SPARK-16748: SparkExceptions during planning should not wrapped in TreeNodeException") {
     intercept[SparkException] {
@@ -1958,10 +1892,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         exception = intercept[AnalysisException]{
           sql("select a.* from testData2")
         },
-        condition = "_LEGACY_ERROR_TEMP_1050",
-        sqlState = None,
-        parameters = Map("attributes" -> "(ArrayBuffer|List)\\(a\\)"),
-        matchPVals = true,
+        condition = "STAR_EXPAND_NON_STRUCT_TYPE",
+        sqlState = Some("42K09"),
+        parameters = Map("attribute" -> "`a`", "dataType" -> "\"INT\""),
         queryContext = Array(ExpectedContext(fragment = "a.*", start = 7, stop = 9)))
     }
   }
@@ -3899,17 +3832,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-33084: Add jar support Ivy URI in SQL") {
     val sc = spark.sparkContext
     // transitive=false, only download specified jar
-    sql(s"ADD JAR ivy://org.springframework:spring-core:6.1.6?transitive=false")
+    sql("ADD JAR " +
+      withAdditionalRemoteRepos("ivy://org.springframework:spring-core:6.1.6?transitive=false"))
     assert(sc.listJars().exists(_.contains("org.springframework_spring-core-6.1.6.jar")))
     assert(!sc.listJars().exists(_.contains("org.springframework_spring-jcl-6.1.6.jar")))
 
     // default transitive=true, test download ivy URL jar return multiple jars
-    sql("ADD JAR ivy://org.awaitility:awaitility:4.2.1")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.awaitility:awaitility:4.2.1"))
     assert(sc.listJars().exists(_.contains("org.awaitility_awaitility-4.2.1.jar")))
     assert(sc.listJars().exists(_.contains("org.hamcrest_hamcrest-2.1.jar")))
 
-    sql("ADD JAR ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
-      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
+      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true"))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-api-5.10.2.jar")))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-params-5.10.2.jar")))
     assert(!sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-engine-5.10.2.jar")))
@@ -5220,7 +5154,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       for (confValue <- Seq(false, true)) {
         withSQLConf(
           SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> confValue.toString,
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> confValue.toString
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> confValue.toString,
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"
         ) {
           val analyzedPlan = sql(
             """SELECT
@@ -5563,6 +5500,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     withSQLConf(
       SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX.key -> "false",
       // Single-pass analyzer doesn't support this legacy behavior.
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"
     ) {
       checkAnswer(sql(query), Row(1, 2))
@@ -5577,7 +5515,11 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-56035: Introduce `AggregationValidator` for single-pass `Aggregate` validation") {
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY ALL")
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY 1")
       sql("SELECT rand() FROM VALUES(1) GROUP BY ALL")
@@ -5704,7 +5646,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-57353: legacy analyzer handles CUBE/ROLLUP/GROUPING SETS correctly") {
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       checkAnswer(
         sql(
           """SELECT a, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)

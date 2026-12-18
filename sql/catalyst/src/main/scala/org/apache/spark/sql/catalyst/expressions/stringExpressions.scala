@@ -3625,6 +3625,8 @@ object Decode {
       case 2 => StringDecode(params.head, params.last)
       case _ =>
         val input = params.head
+        // Like a simple CASE operand, the input is copied into every comparison.
+        CaseWhen.markSimpleCaseOperand(input)
         val other = params.tail
         val itr = other.iterator
         var default: Expression = Literal.create(null, StringType)
@@ -3632,20 +3634,13 @@ object Decode {
         while (itr.hasNext) {
           val search = itr.next()
           if (itr.hasNext) {
-            branches += ((search, itr.next()))
+            val condition = EqualNullSafe(input, search)
+            branches += ((condition, itr.next()))
           } else {
             default = search
           }
         }
-        if (input.deterministic) {
-          CaseWhen(branches.toSeq.map { case (search, result) =>
-            (EqualNullSafe(input, search), result)
-          }, default)
-        } else {
-          // Compared with each search value as a copy of its own, the input would be read once
-          // per search value.
-          SimpleCaseWhen(input, branches.toSeq, Some(default), EqualNullSafe(_, _))
-        }
+        CaseWhen(branches.toSeq, default)
     }
   }
 }

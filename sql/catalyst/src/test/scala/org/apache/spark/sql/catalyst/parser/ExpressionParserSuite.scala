@@ -616,15 +616,19 @@ class ExpressionParserSuite extends AnalysisTest {
       CaseKeyWhen($"a" || $"b", Seq(true, $"c", false, $"d", $"e")))
     assertEqual("case 'a'='a' when true then 1 end",
       CaseKeyWhen("a" ===  "a", Seq(true, 1)))
-    // An operand that may be nondeterministic is compared with each WHEN value but read once.
-    assertEqual("case rand() when 1 then b else c end",
-      SimpleCaseWhen($"rand".function(), Seq((Literal(1), $"b".expr)), Some($"c".expr),
-        EqualTo(_, _)))
     assertEqual("case when a = 1 then b when a = 2 then c else d end",
       CaseWhen(Seq(($"a" === 1, $"b".expr), ($"a" === 2, $"c".expr)), $"d"))
     assertEqual("case when (1) + case when a > b then c else d end then f else g end",
       CaseWhen(Seq((Literal(1)
         + CaseWhen(Seq(($"a" > $"b", $"c".expr)), $"d".expr), $"f".expr)), $"g"))
+  }
+
+  test("SPARK-62715: simple CASE does not mark a literal operand") {
+    val operand = defaultParser.parseExpression("CASE TRUE WHEN a > 0 THEN 1 END") match {
+      case CaseWhen(Seq((EqualTo(e, _), _)), _) => e
+    }
+    assert(operand eq Literal.TrueLiteral)
+    assert(operand.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND).isEmpty)
   }
 
   test("dereference") {
@@ -656,12 +660,45 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("`c`.a[b]", UnresolvedAttribute("c.a").getItem($"b"))
   }
 
-  test("invalid semi-structured extract path") {
-    checkError(
-      exception = parseException("c:['']"),
-      condition = "PARSE_SYNTAX_ERROR",
-      parameters = Map("error" -> "'['']'", "hint" -> ""),
-      queryContext = Array(ExpectedContext("c:['']", 0, 5)))
+  test("semi-structured extract paths") {
+    Seq(false, true).foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+        Seq("['']", """[""]""").foreach { path =>
+          assertEqual(s"c:$path", Alias(SemiStructuredExtract($"c", "$" + path, legacy), "")())
+        }
+        // The legacy mode keeps the names of the JSON path parser, which read `['*']` as a
+        // wildcard and skipped the whitespace before a key.
+        val starAlias = if (legacy) "a" else "*"
+        assertEqual("c:a['*']",
+          Alias(SemiStructuredExtract($"c", "$.a['*']", legacy), starAlias)())
+        assertEqual("c:a['*'][0]",
+          Alias(SemiStructuredExtract($"c", "$.a['*'][0]", legacy), starAlias)())
+        assertEqual("c:a['*']['b']",
+          Alias(SemiStructuredExtract($"c", "$.a['*']['b']", legacy), "b")())
+        if (legacy) {
+          assertEqual("c:['*']", SemiStructuredExtract($"c", "$['*']", legacy))
+        } else {
+          assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
+        }
+        val spaceAlias = if (legacy) "key" else " key"
+        assertEqual("c:[' key']",
+          Alias(SemiStructuredExtract($"c", "$[' key']", legacy), spaceAlias)())
+        val alias = if (legacy) """a\nb""" else "a\nb"
+        assertEqual("""c:['a\nb']""",
+          Alias(SemiStructuredExtract($"c", """$['a\nb']""", legacy), alias)())
+      }
+    }
+  }
+
+  test("invalid semi-structured extract paths") {
+    Seq("[2147483648]", "['a''b']").foreach { field =>
+      val query = s"c:$field"
+      checkError(
+        exception = parseException(query),
+        condition = "PARSE_SYNTAX_ERROR",
+        parameters = Map("error" -> s"'$field'", "hint" -> ""),
+        queryContext = Array(ExpectedContext(query, 0, query.length - 1)))
+    }
   }
 
   test("parenthesis") {

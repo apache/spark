@@ -34,7 +34,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.mapreduce.OutputCommitter
 import org.slf4j.event.Level
 
-import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, TaskContext}
+import org.apache.spark.{ErrorMessageFormat, SparkConf, SparkContext, SparkException, SparkIllegalArgumentException, TaskContext}
 import org.apache.spark.config.ConfigRegistry
 import org.apache.spark.config.protobuf.Mutability
 import org.apache.spark.internal.Logging
@@ -373,6 +373,28 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE =
+    buildConf("spark.sql.analyzer.preferGeneratorAliasOverOuterReferenceAndVariable")
+      .internal()
+      .version("4.4.0")
+      .doc(
+        "When true, a column in a SELECT list, including the list of the `|> SELECT` and " +
+        "`|> EXTEND` pipe operators, that references the output of a preceding generator in the " +
+        "same list, such as `tag` in `SELECT explode(tags) AS tag, upper(tag)`, or `col`, the " +
+        "default output name of `explode` without an alias, in " +
+        "`SELECT explode(tags), upper(col)`, is resolved to the generator output, even if an " +
+        "outer query column, a SQL function parameter, or a SQL variable has the same name. " +
+        "A SELECT list with aggregation is not affected, as it can not reference the generator " +
+        "output. A generator call that cannot be recognized before it is resolved, such as " +
+        "`builtin.explode` or a call to a temporary or persistent generator function, is " +
+        "covered only when it has a multi-alias, or a single alias while " +
+        "spark.sql.lateralColumnAlias.enableImplicitResolution is true. " +
+        "When false, it is resolved to the outer query column, the SQL function parameter, or " +
+        "the SQL variable.")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val DONT_DEDUPLICATE_EXPRESSION_IF_EXPR_ID_IN_OUTPUT =
     buildConf("spark.sql.analyzer.dontDeduplicateExpressionIfExprIdInOutput")
       .internal()
@@ -498,8 +520,7 @@ object SQLConf {
       )
       .version("4.1.0")
       .booleanConf
-      .createWithDefault(
-        sys.env.get("SPARK_SINGLE_PASS_ANALYZER_ENABLED_TENTATIVELY").contains("true"))
+      .createWithDefault(Utils.isTesting)
 
   val ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER =
     buildConf("spark.sql.analyzer.singlePassResolver.dualRunWithLegacy")
@@ -507,19 +528,20 @@ object SQLConf {
       .doc(
         "When true, run both analyzers to check if single-pass Analyzer correctly produces " +
         "the same analyzed plan as the fixed-point Analyzer for the existing set of features " +
-        "defined in the ResolverGuard"
+        "defined in the ResolverGuard. The single-pass enabled and enabledTentatively settings " +
+        "must both be false for dual-run mode to take effect."
       )
       .version("4.0.0")
       .booleanConf
-      .createWithDefault(Utils.isTesting)
+      .createWithDefault(false)
 
   val ANALYZER_DUAL_RUN_RETURN_SINGLE_PASS_RESULT =
     buildConf("spark.sql.analyzer.singlePassResolver.returnSinglePassResultInDualRun")
       .internal()
       .doc(
         "When true, return the result of the single-pass resolver as the result of the dual run " +
-        "analysis (which is used if the ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER flag " +
-        "value is true). Otherwise, return the result of the fixed-point analyzer."
+        "analysis. Otherwise, return the result of the fixed-point analyzer. This only applies " +
+        "when dual-run mode is active."
       )
       .version("4.0.0")
       .booleanConf
@@ -544,8 +566,7 @@ object SQLConf {
       .doc(
         "When true, any failure thrown from ResolverGuard will be exposed as a query failure. " +
         "Otherwise we just assume that the ResolverGuard returned false and the query is not " +
-        "supported by the single-pass Analyzer. This is important to make dual-runs unnoticeable " +
-        "in production.")
+        "supported by the single-pass Analyzer. This applies to tentative and dual-run modes.")
       .version("4.1.0")
       .booleanConf
       .createWithDefault(Utils.isTesting)
@@ -1030,7 +1051,8 @@ object SQLConf {
         "Each such task would read the creation side again. Partially clustered distribution " +
         "keeps the per-partition bloom filter. To check the tasks, Spark plans the query once " +
         "more. Adaptive query execution does that again on each re-planning. Each bloom filter " +
-        "is sized for an even share of the creation side over its partition keys. A " +
+        "is sized for an even share of the creation side over its partition keys, unless it " +
+        "folds (spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled). A " +
         "per-partition bloom filter is also dropped when that share is over " +
         "spark.sql.optimizer.runtime.bloomFilter.perPartition.creationSideThreshold. " +
         "The read of a DELETE, UPDATE or MERGE that rewrites whole groups of rows, such as " +
@@ -1083,7 +1105,12 @@ object SQLConf {
 
   val RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS =
     buildConf("spark.sql.optimizer.runtime.bloomFilter.maxNumItems")
-      .doc("The max allowed number of expected items for the runtime bloom filter")
+      .doc("The max allowed number of expected items for the runtime bloom filter. It does not " +
+        "cap a bloom filter with spark.sql.optimizer.runtime.bloomFilter.fpp or " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fpp when the number of bits for " +
+        "that probability is within spark.sql.optimizer.runtime.bloomFilter.maxNumBits. It does " +
+        "not cap a per-partition bloom filter that folds either " +
+        "(spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled).")
       .version("3.3.0")
       .longConf
       .checkValue(_ > 0, "The max number of expected items must be positive.")
@@ -1157,7 +1184,8 @@ object SQLConf {
     buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.expectedNumItems")
       .doc("The expected number of items of a creation side with no row count, for each " +
         s"${RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD.key} it spans. Its " +
-        "per-partition bloom filters share them evenly.")
+        "per-partition bloom filters share them evenly, unless they fold " +
+        "(spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled).")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS)
@@ -1167,7 +1195,10 @@ object SQLConf {
       .doc("The expected false positive probability of each per-partition bloom filter. When " +
         s"not set, it takes the value of ${RUNTIME_BLOOM_FILTER_FPP.key}. With either set, each " +
         "per-partition bloom filter gets the number of bits its share of the expected items " +
-        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}.")
+        s"needs for that probability, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key}. With " +
+        "spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled and version 3 bloom " +
+        "filters, each instead starts with the bits of all the expected items, then folds to " +
+        "this probability once it holds the items of its partition key.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_FPP)
@@ -1181,6 +1212,27 @@ object SQLConf {
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .fallbackConf(RUNTIME_BLOOM_FILTER_NUM_BITS)
+
+  val RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED =
+    buildConf("spark.sql.optimizer.runtime.bloomFilter.perPartition.fold.enabled")
+      .doc("When true, a per-partition bloom filter with an expected false positive probability " +
+        s"(${RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP.key}) starts with the bits that all the " +
+        "expected items of the creation side need for it. They are rounded up to a power of 2 " +
+        s"of 64-bit words, up to ${RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key} rounded down to one, " +
+        "and 2^33 bits at most. It gets about the number of hash functions that probability " +
+        "needs. When an even share of the expected items overfills those bits, it gets the hash " +
+        "functions of that share instead. Its expected number of items, which sets those hash " +
+        s"functions, is not capped by ${RUNTIME_BLOOM_FILTER_MAX_NUM_ITEMS.key}. Once it holds " +
+        "all the items of its partition key, the aggregate folds it into the smallest filter " +
+        "that keeps that probability. So a partition key with more items than its share of the " +
+        "creation side still gets that probability, as long as its items fit in those bits. " +
+        "While the aggregate builds the bloom filters, it holds that many bits for each " +
+        "partition key. It does nothing with version 2 bloom filters " +
+        s"(${LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key}).")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED =
     buildConf("spark.sql.optimizer.runtime.rowLevelOperationGroupFilter.enabled")
@@ -1592,6 +1644,25 @@ object SQLConf {
     .version("1.6.0")
     .booleanConf
     .createWithDefault(true)
+
+  val DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED =
+    buildConf("spark.sql.shuffle.distributedPipelined.enabled")
+      .internal()
+      .doc("When enabled at planning time, a read-only single-source batch query can pipeline " +
+        "single-reader hash shuffles across executors during full-result collection. Readers " +
+        "must drain their input. Spark uses ordinary shuffle for local masters, AQE (logging " +
+        "one warning per JVM on eligible shapes), spark.dynamicAllocation.enabled, " +
+        "spark.speculation, a disabled context cleaner, " +
+        "spark.scheduler.pipelinedGroup.slotCheck.enabled=false, a non-streaming incremental " +
+        "shuffle manager, subqueries, reused exchanges, writes, transactions, partial reads, " +
+        "and RDD or iterator consumers. If the group exceeds available task slots, or aborts " +
+        "due to executor loss or a shuffle fetch failure, Spark falls back to ordinary shuffle " +
+        "and reruns the query once. Task and user errors abort the group and fail the query " +
+        "without retry. Experimental.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val LOCAL_PIPELINED_SHUFFLE_ENABLED = buildConf("spark.sql.shuffle.localPipelined.enabled")
     .internal()
@@ -2790,6 +2861,7 @@ object SQLConf {
 
   val JOIN_EXTERNAL_LOOKUP_ENABLED =
     buildConf("spark.sql.join.externalLookup.enabled")
+      .internal()
       // The hint resolves to a marker only when this is true, so it changes how the body of a
       // view resolves, and a view follows the session of its caller, as for the cache options.
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -3159,9 +3231,15 @@ object SQLConf {
         "the case where the operation's keys are a subset of the partition keys of the source " +
         "tables. At planning time, Spark will group the partitions by only those keys that are " +
         "in the operation's keys. That is currently enabled only if " +
-        s"${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key} is false. This config also gates " +
-        "grouping a partitioning whose keys collapsed, that is, where a projection or a " +
-        "reduction mapped keys that were distinct in the source onto the same key, so that " +
+        s"${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key} is false. The two sides of a join " +
+        "can also be paired on the partition keys they share, with one side's keys reordered or " +
+        "positions the other side does not have dropped, even where the operation's keys " +
+        "include every partition column; the operation then runs on the partitions of the kept " +
+        "layout, which can be fewer than a shuffle would give. A position that is the only " +
+        "coverage of an operation key is dropped only if " +
+        s"${V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key} is false. This config " +
+        "also gates grouping a partitioning whose keys collapsed, that is, where a projection " +
+        "or a reduction mapped keys that were distinct in the source onto the same key, so that " +
         "grouping them would produce a partition larger than any the source declared. That " +
         s"applies regardless of ${REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key}. It does not " +
         "apply to duplicate keys the source itself reported, which are grouped without this config."
@@ -3265,8 +3343,8 @@ object SQLConf {
       .doc("When true, decide whether to do bucketed scan on input tables based on query plan " +
         "automatically. Do not use bucketed scan if 1. query does not have operators to utilize " +
         "bucketing (e.g. join, group-by, etc), or 2. there's an exchange operator between these " +
-        s"operators and table scan. Note when '${BUCKETING_ENABLED.key}' is set to " +
-        "false, this configuration does not take any effect.")
+        s"operators and table scan. Note this takes effect only where a scan is bucketed, which " +
+        s"requires '${BUCKETING_ENABLED.key}' to be true when the query is planned.")
       .version("3.1.0")
       .booleanConf
       .createWithDefault(true)
@@ -3999,6 +4077,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val INSERT_VARIANT_CANONICALIZATION_ENABLED =
+    buildConf("spark.sql.optimizer.insertVariantCanonicalization.enabled")
+      .internal()
+      .doc("When true, the optimizer wraps Variant values in CanonicalizeVariant wherever they " +
+        "are compared by value or hashed: equality predicates and join conditions, IN lists and " +
+        "subqueries, set operations, grouping, distinct, deduplication and partitioning keys, " +
+        "and equality-based aggregates such as collect_set, so equal Variants share one binary " +
+        "representation. When false, Variants are compared by their stored bytes.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val OPTIMIZE_EXPAND_RATIO =
     buildConf("spark.sql.optimizer.optimizeExpandRatio")
       .internal()
@@ -4658,6 +4749,27 @@ object SQLConf {
       .checkValue(v => v == 1 || v == 2, "Must be 1 or 2")
       .createWithDefault(2)
 
+  val STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS =
+    buildConf("spark.sql.streaming.stateStore.rocksdb.reuseJoinProbeIterators.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .doc("When true, the probes of stream-stream joins with state format version 4 reuse one " +
+        "RocksDB iterator per task and column family instead of creating one per probe: each " +
+        "probe resets the iterator's upper bound, refreshes it to see the latest writes and " +
+        "seeks it. A range probe on a reused iterator also compares each key it reads with its " +
+        "upper bound and ends at the first key at or past it, one unsigned byte-array " +
+        "comparison per key, because RocksDB does not document whether it honors a bound " +
+        "rewritten in place. A probe that overlaps an unfinished one uses a separate iterator, " +
+        "so a probe that is neither fully consumed nor closed makes the later probes of its " +
+        "task on the same column family use separate iterators until it is consumed or closed. " +
+        "Between probes, and from the task's last probe until the task ends, the reused " +
+        "iterator keeps the RocksDB version it last refreshed to, so a memtable flushed by the " +
+        "commit stays in memory and SST files removed by compaction stay on disk until the " +
+        "task ends or the RocksDB instance is closed or loads another version.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_AGGREGATION_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.aggregation.stateFormatVersion")
       .internal()
@@ -4783,6 +4895,47 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS =
+    buildConf("spark.sql.streaming.join.legacy.useAnySignCutoffs")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, every range " +
+        "conjunct of a stream-stream join condition gives a state cutoff, as in Spark 4.4 and " +
+        "earlier, also one without the other input's watermarked column, such as " +
+        "CAST(leftTime AS LONG) > 10, which caps the cutoff of the other conjuncts, and one " +
+        "that, written as leftTime > ..., subtracts that column, such as " +
+        "CAST(leftTime AS LONG) + CAST(rightTime AS LONG) > 100, which evicts rows that later " +
+        "rows of the other input still match. When false, outside the legacy mode with a single " +
+        "global watermark, an input has a cutoff only when a conjunct that, written as " +
+        "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
+        "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
+        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
+        "across restarts. Checkpoints written without this setting restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK =
+    buildConf("spark.sql.streaming.join.legacy.ignoreKeyShiftInStateWatermark")
+      .internal()
+      .doc("Keeps checkpoints written before Spark 4.5 compatible. When true, a stream-stream " +
+        "join whose state is evicted by a watermarked join key reports the watermark as the " +
+        "state watermark of each input. When false, for an input whose join key is written as " +
+        "its own event-time column plus one constant that moves it forward, it reports the " +
+        "watermark minus the most that the constant can move it, since the state of that input " +
+        "holds rows with the event time down to there. The constant is a day-time interval, a " +
+        "calendar interval without months, or TIMESTAMPADD in a unit up to HOUR. An interval of " +
+        "whole days also counts the session time zone's range of UTC offsets, as Spark adds " +
+        "days in that zone: nothing in a zone with a fixed offset such as UTC, and one hour in " +
+        "America/Los_Angeles. Any other key, including a key column computed before the join, " +
+        "keeps the watermark. The join's output watermark is the lowest state watermark, so a " +
+        "later stateful operator does not drop those rows as late. The checkpoint pins the " +
+        "value across restarts. Checkpoints written without this setting restore true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STREAMING_JOIN_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.join.stateFormatVersion")
       .internal()
@@ -4791,8 +4944,10 @@ object SQLConf {
         "be modified after running. Version 3 uses a single state store with virtual column " +
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
-        "column families and only supported with RocksDB. NOTE: version 1 is DEPRECATED and " +
-        "should not be explicitly set by users.")
+        "column families and only supported with RocksDB. With version 4, an input that the join " +
+        "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
+        "TIMESTAMP, is evicted by a scan of its whole state in every micro-batch. NOTE: version " +
+        "1 is DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
@@ -4852,20 +5007,46 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
-  val STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED =
-    buildConf("spark.sql.streaming.statefulOperator.checkCorrectness.enabled")
+  val STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN =
+    buildConf("spark.sql.streaming.join.legacy.allowLateRowDropAfterJoin")
       .internal()
-      .doc("When true, the stateful operators for streaming query will be checked for possible " +
-        "correctness issue due to global watermark. The correctness issue comes from queries " +
-        "containing stateful operation which can emit rows older than the current watermark " +
-        "plus allowed late record delay, which are \"late rows\" in downstream stateful " +
-        "operations and these rows can be discarded. Please refer the programming guide doc for " +
-        "more details. Once the issue is detected, Spark will throw analysis exception. " +
-        "When this config is disabled, Spark will just print warning message for users. " +
-        "Prior to Spark 3.1.0, the behavior is disabling this config.")
-      .version("3.1.0")
+      .doc("When true, a streaming query in which an operator that drops late rows follows a " +
+        "stream-stream join, and the operator's event time can come from an input of the join " +
+        "that has a watermark but no state cutoff on that event time, only logs a warning " +
+        "instead of failing. Such an input is either never evicted or evicted by another of " +
+        "its TIMESTAMP columns, or by one of its columns cast to TIMESTAMP, that the join " +
+        "condition bounds, so that its state keeps rows of any event time: the join keys have " +
+        "no watermark, and either no range condition bounds its event time by the other " +
+        "input's watermark or its event time is only inside a struct, array or map column. " +
+        "Such a query can drop joined rows " +
+        "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
+        "not checked: when that key is the input's event-time column plus one constant that " +
+        "moves it forward, the join's output watermark accounts for the shift, and other keys " +
+        "are not checked yet. For a checkpoint that keeps the join reporting the watermark " +
+        "itself for such a key, the check logs a warning that says to start the query from a " +
+        "new checkpoint location. The checkpoint " +
+        "records the session value, false by default, and pins it across restarts. A checkpoint " +
+        "written before this conf existed restores true, so that a query restarted from it " +
+        "keeps running.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
-      .createWithDefault(true)
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME =
+    buildConf("spark.sql.streaming.join.legacy.evictByEventTime")
+      .internal()
+      .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
+        "by its event time, with the cutoff of another TIMESTAMP column, or of a column cast to " +
+        "TIMESTAMP, that the join condition bounds, as Spark 4.4 and earlier do. This can emit " +
+        "outer join rows too early and lose matches. A new checkpoint records false. A " +
+        "checkpoint written before this conf existed restores true, so that a query restarted " +
+        "from it keeps the eviction of its earlier version in every micro-batch, including one " +
+        "that it runs again after a failure, until the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
@@ -5359,13 +5540,15 @@ object SQLConf {
       .doc("When true, a watermark on a window struct column tracks the end of the window, " +
         "and dropDuplicatesWithinWatermark keeps a key until the end of its window plus the " +
         "delay. When false, both read the struct as a timestamp, which gives a meaningless " +
-        "time. State eviction and late-row predicates use the second field when false; " +
-        "stream-stream join state format 4 keeps its old two-field row read. Set this kill " +
-        "switch before a query first runs with the fix: changing it later cannot move back " +
-        "an advanced watermark, and stored deduplication expiries do not change. A window " +
-        "input may stop advancing its watermark, but another input can still advance the " +
-        "global watermark under the max policy. A state format 4 join can need a new " +
-        "checkpoint when its indexed field changes.")
+        "time: a watermark on the struct stays near 1970, and a deduplication key on a window " +
+        "of a watermarked timestamp column expires in the micro-batch that stores it. State " +
+        "eviction and late-row predicates use the second field when false; " +
+        "stream-stream join state format 4 keeps its old two-field row read. A new query " +
+        "records the value in its checkpoint, and a restart keeps the recorded value. A " +
+        "checkpoint written before Spark 4.4 does not record it and uses false, because its " +
+        "stored deduplication expiries and state format 4 time indexes come from that read. " +
+        "Setting this conf has no effect on a query restarted from a checkpoint; only a new " +
+        "checkpoint takes the session value.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -5383,6 +5566,66 @@ object SQLConf {
       // since the state object of some TypedImperativeAggregate function can be quite large (e.g.
       // percentile_approx).
       .createWithDefault(128)
+
+  val OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD =
+    buildConf("spark.sql.objectHashAggregate.sortBased.fallbackSizeThreshold")
+      .internal()
+      .doc("Threshold, in bytes, for the accounted size of the ObjectHashAggregateExec hash map, " +
+        "whose aggregation buffers are JVM objects that the memory manager does not track. " +
+        s"Complements the entry-count threshold ${OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD.key}: " +
+        "the operator falls back to the same sort-based aggregation when the entry-count " +
+        "threshold is reached or, once the map holds at least two groups, when its accounted " +
+        "size reaches this threshold. The threshold applies to the map's total accounted size, " +
+        "however it splits between groups, so a task whose map one group dominates still falls " +
+        "back on the first row of a second group, although sorting then frees little memory. " +
+        "The accounted size is a lower bound, counted as rows are " +
+        "aggregated: the grouping keys plus the values kept by collect_list and collect_set " +
+        "buffers (in any aggregation mode) and the buffers' slots. Other aggregates' buffers " +
+        "count 0, so an operator without collect_list or collect_set keeps only the entry-count " +
+        "threshold. Values of every type count, apart from these, which count 0: booleans, " +
+        "bytes and other boxed integral values (short, int, long and the types stored as them) " +
+        "in the range the JVM caches and shares (-128 to 127, which -XX:AutoBoxCacheMax can " +
+        "raise for ints), nulls, structs, arrays and maps built by expressions that are nested " +
+        "16 or more levels deep, with everything they hold (a map takes two levels, and " +
+        "collect_set's wrapper of a collated value one), and the unused capacity of the " +
+        "buffers; a struct, array or map in the unsafe row format, such as one read from an " +
+        "input column or merged from a partial buffer, counts in full at any depth. In Partial " +
+        "or Complete mode, the binary, " +
+        "numeric, decimal, date, timestamp, time, interval, variant and nanosecond timestamp " +
+        "values that collect_list or collect_set keeps also count 0 unless every part of the " +
+        "input expression that can produce them reads them from the input, which makes them new " +
+        "for each row: an input column, a field of one, a cast of one between numeric, string, " +
+        "binary, boolean, date and timestamp types, or struct(...), array(...) or map(...) of " +
+        "those. With any other part (a literal, a user-defined function, array_repeat, " +
+        "arithmetic or any other function), which can return one object for many rows or array " +
+        "slots, they count 0. A value the accounting fails to size counts 0, as does every " +
+        "later value of its aggregate in the task and, in a collect_list merge, the whole " +
+        "partial buffer that holds it; the query is unaffected. Strings, " +
+        "geometry and geography values (other than those such deeply nested structs, arrays " +
+        "and maps hold), the binary, double and float values that collect_set " +
+        "keeps directly (it copies them or boxes their bits), the grouping keys and, in Final " +
+        "or PartialMerge mode, the values merged from partial buffers count whatever the input " +
+        "expression is; the exceptions above still apply to them, so a double or float whose " +
+        "bits fall in the range the JVM caches (such as 0.0), a merged boxed value in that " +
+        "range, a null, and a value after a sizing failure count 0. The " +
+        "accounted size uses no clock and no sampling: it follows the rows in the order the " +
+        "task reads them, the running JVM's object layout (pointer and header sizes) and, for a " +
+        "Final or PartialMerge collect_set, the order its partial buffers arrive in, which " +
+        "after a shuffle can differ between attempts of a task. While accounting, collect_set " +
+        "merges a partial buffer into a group's non-empty buffer value by value, so that it " +
+        "counts only the values it adds, computing each value's hash again: this can slow " +
+        "Final or PartialMerge merges of a few large partial buffers per group, while merges of " +
+        "many small ones can get faster. The accounted size excludes transient copies, so " +
+        "leave headroom: a merged partial buffer while it is deserialized, the serialized " +
+        "copy of the largest buffer when the fallback writes the map out, and the unused part " +
+        "of the last JVM heap region of a very large array. Query results don't depend on the " +
+        "threshold, apart from what order-sensitive aggregates already leave unspecified (the " +
+        "element order of collect_list and collect_set, first and last, floating-point " +
+        "rounding). A non-positive value (the default -1) disables the size threshold.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .createWithDefault(-1)
 
   val USE_OBJECT_HASH_AGG = buildConf("spark.sql.execution.useObjectHashAggregateExec")
     .internal()
@@ -7160,10 +7403,11 @@ object SQLConf {
 
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
-      .doc("Gate for the GAP FILL relation operator, which is under development. GAP FILL " +
-        "queries are rejected whatever the value. When true, the rejection waits until the " +
-        "input relation resolves, so errors that leave it unresolved, such as a missing " +
-        "table, are reported first.")
+      .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
+        "GAP FILL queries are rejected during analysis. When true, they are analyzed, and " +
+        "until GapFillRows and GapFillNeighbors can execute, a query that passes analysis is " +
+        "rejected when it is planned, unless the optimizer removes the GAP FILL, as it does " +
+        "under LIMIT 0.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -8189,6 +8433,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_CTE_SUBSTITUTE_DML_TARGET =
+    buildConf("spark.sql.legacy.cteSubstituteDmlTarget")
+      .internal()
+      .doc("When true, the unqualified target of a DELETE, UPDATE or MERGE statement resolves " +
+        "to a CTE of the same name in scope, as in Spark 4.3. A CTE whose body is a bare table " +
+        "reference, such as `WITH t AS (TABLE other)`, then makes the statement modify the " +
+        "table that the CTE reads instead of the table that the statement names, and Spark " +
+        "loads that table as a read, without the write privileges of the statement. With any " +
+        "other CTE body, UPDATE and MERGE fail. So does DELETE, unless the CTE body reduces to " +
+        "a plain scan of a table that supports deletes by filter or truncation, such as " +
+        "`SELECT * FROM other`: DELETE then deletes from or truncates that table using only its " +
+        "own condition. When false, the target of these statements is never resolved against a " +
+        "CTE, as the target of INSERT already is.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_TIME_PARSER_POLICY = buildConf(SqlApiConfHelper.LEGACY_TIME_PARSER_POLICY_KEY)
     .internal()
     .doc("When LEGACY, java.text.SimpleDateFormat is used for formatting and parsing " +
@@ -8590,8 +8852,9 @@ object SQLConf {
     buildConf("spark.sql.legacy.variantPathBackslashAsLiteral")
       .internal()
       .doc("When true, backslashes in quoted Variant path keys are treated as literal " +
-        "characters, restoring the behavior before Spark 4.4. When false, quoted keys decode " +
-        "recognized JSONPath escape sequences.")
+        "characters, and the inferred column name of a Variant colon path ignores a bracket " +
+        "key '*' and the whitespace before a bracket key, restoring the behavior before " +
+        "Spark 4.4. When false, quoted keys decode recognized JSONPath escape sequences.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -9032,6 +9295,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(sys.env.get("SPARK_SQL_LEGACY_CREATE_HIVE_TABLE").contains("true"))
 
+  val LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH =
+    buildConf("spark.sql.legacy.union.varcharFirstChildLength")
+      .internal()
+      .doc("When true, a UNION of VARCHAR columns of different lengths keeps the VARCHAR length " +
+        "of its first SELECT, as Spark did before 4.5, instead of the widest length, and the " +
+        "casts that union type coercion adds keep no declared CHAR/VARCHAR type.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_CHAR_VARCHAR_AS_STRING =
     buildConf("spark.sql.legacy.charVarcharAsString")
       .internal()
@@ -9039,6 +9313,17 @@ object SQLConf {
         "behavior of Spark 3.0 and earlier. This means no length check for CHAR/VARCHAR type and " +
         "no padding for CHAR type when writing data to the table.")
       .version("3.1.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL =
+    buildConf("spark.sql.legacy.charVarcharIgnoreNestedNotNull")
+      .internal()
+      .doc("When true, reading a struct, array or map column that holds a CHAR/VARCHAR field " +
+        "can report its nested NOT NULL fields as nullable, and writing such a column does not " +
+        "check the NOT NULL of its nested fields, which is the behavior of Spark 4.3 and earlier.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -9086,30 +9371,10 @@ object SQLConf {
   val CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED =
     buildConf("spark.sql.charVarchar.readSideInScan.enabled")
       .internal()
-      .doc("When true, a scan normalizes the CHAR and VARCHAR values it returns, instead of " +
-        "a projection above the scan. A scan is a V1 file source scan, or the scan of a legacy " +
-        "source (TableScan, PrunedScan, PrunedFilteredScan or CatalystScan). Other relations " +
-        "keep the projection. Before Spark filters a row returned by a normalizing legacy " +
-        "source scan, the scan copies all its output columns (all table columns for TableScan) " +
-        "and normalizes the CHAR/VARCHAR columns the query reads. Even on a row the filter " +
-        "rejects, a standard length check can raise EXCEED_LIMIT_LENGTH or padding map keys " +
-        "can raise DUPLICATED_MAP_KEY. The built-in Parquet and ORC scans can return batches " +
-        "when only top-level values need normalization. " +
-        "Batch values are normalized on access. Under standard semantics, " +
-        "an overlength value in a row rejected by a filter on another column may go unread. " +
-        "Whether it raises a length error depends on the physical plan, including whole-stage " +
-        "code generation. A batch scan can offer storage filters on columns it does not " +
-        "normalize. The scan returns rows when it normalizes nested values, or, under standard " +
-        "semantics, when it must evaluate filters before the length checks or whole-stage code " +
-        "generation is not planned for the filter above it, for example when whole-stage code " +
-        "generation is off or the filter holds an expression without code generation. In a row " +
-        "that the filter above a batch scan rejects, the scan normalizes only the values the " +
-        "filter reads: a compiled filter reads batch values on demand, and a filter that " +
-        "whole-stage code generation is not planned for reads each batch row before the row is " +
-        "copied. If a stage falls back at run time because its code fails to compile or exceeds " +
-        "spark.sql.codegen.hugeMethodLimit, the scan still returns batches. The filter reads " +
-        "each batch row before it is copied. The metadata-only optimization does not answer " +
-        "from a normalized partition column.")
+      .doc("When true, eligible V1, Hive and Data Source V2 batch scans pad CHAR values or " +
+        "check CHAR/VARCHAR lengths as they read. Other reads keep the projection above the " +
+        "scan. For V1 sources, whether an invalid value on a filtered-out row raises an error " +
+        "depends on when the reader accesses it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -9156,6 +9421,23 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS =
+    buildConf("spark.sql.legacy.keepCharVarcharTypesInV2Views")
+      .internal()
+      .doc("When true, a view loaded from a ViewCatalog keeps the CHAR and VARCHAR types " +
+        s"stored for its columns even when '${PRESERVE_CHAR_VARCHAR_TYPE_INFO.key}' and " +
+        s"'${CHAR_VARCHAR_STANDARD_SEMANTICS.key}' are false, as in Spark 4.4 and earlier, " +
+        "while a view created WITH SCHEMA EVOLUTION returns the columns of its query and " +
+        "one created WITH SCHEMA TYPE EVOLUTION takes the column types of its query. " +
+        "Collecting a CHAR or VARCHAR column through the Scala or Java Dataset " +
+        "API then fails, as does every query on a view created WITH SCHEMA BINDING over a " +
+        "table's CHAR or VARCHAR columns, but a streaming query that stored such a type in " +
+        "its state can restart from a checkpoint written by those versions.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val CLI_PRINT_HEADER =
     buildConf("spark.sql.cli.print.header")
      .doc("When set to true, spark-sql CLI prints the names of the columns in query output.")
@@ -9177,6 +9459,17 @@ object SQLConf {
       .doc("When true, Spark will keep the output schema of commands such as SHOW DATABASES " +
         "unchanged.")
       .version("3.0.2")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT =
+    buildConf("spark.sql.legacy.emptyV2WriteCommandOutput")
+      .internal()
+      .doc("When true, Data Source V2 INSERT, INSERT OVERWRITE, CREATE TABLE AS SELECT, " +
+        "REPLACE TABLE AS SELECT, DELETE, UPDATE and MERGE return no rows, as before, instead " +
+        "of a row with the number of rows they affected.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -9683,6 +9976,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS =
+    buildConf("spark.sql.legacy.allowSubqueryInCallArguments")
+      .internal()
+      .doc("When true (legacy behavior), a scalar subquery or an uncorrelated EXISTS subquery in " +
+        "an argument of a CALL statement is accepted, and the procedure is invoked if the " +
+        "optimizer folds the argument into a constant, as it does for a one-row subquery such " +
+        "as (SELECT 5). When false, any subquery in an argument of a CALL statement fails the " +
+        "analysis.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val SCALAR_SUBQUERY_ALLOW_GROUP_BY_COLUMN_EQUAL_TO_CONSTANT =
     buildConf("spark.sql.analyzer.scalarSubqueryAllowGroupByColumnEqualToConstant")
       .internal()
@@ -9808,6 +10114,17 @@ object SQLConf {
     .version("4.0.0")
     .booleanConf
     .createWithDefault(true)
+
+  val LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE =
+    buildConf("spark.sql.legacy.orderingAwareLimitOffset.ignoreGenerate")
+      .internal()
+      .doc("When true, the local sort for a non-root LIMIT/OFFSET is not inserted when a " +
+        "generator or a Python UDTF sits between the sort and the limit, so the limit may keep " +
+        "arbitrary rows.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
@@ -10435,6 +10752,40 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED =
+    buildConf("spark.sql.optimizer.mergeSingleInsertDeferredConstantFolding.enabled")
+      .internal()
+      .doc("When true, single-clause insert-only MERGE can use MergeRows to defer " +
+        "failures detected by an analysis-time constant-folding probe. At runtime, deferred " +
+        "values are evaluated only for rows the clause selects, and deferred conditions only " +
+        "for unmatched source rows that reach the clause. Subquery and window " +
+        "values, scalar Python or external UDFs in values or conditions, and queries excluding " +
+        "ConstantFolding keep the Project plan and eager folding. String-valued folds of current " +
+        "catalog, database, path or user functions in conditions keep source filtering when the " +
+        "probe finds no failing constant; folds exposed by resolving those functions stay " +
+        "eager. A deferred condition keeps the full source filter when ON or source-plan " +
+        "expressions may fail on rejected rows. That condition retains eager folding, while " +
+        "failed values can still use MergeRows. " +
+        "The probe can miss failures exposed by later optimizer rewrites, including those " +
+        "for NULLIF and BETWEEN. SpecialDatetimeValues eagerly evaluates strings cast to DATE, " +
+        "TIMESTAMP or TIMESTAMP_NTZ before constant folding, so failing string expressions " +
+        "in those casts are not deferred. Code generation can evaluate constant arguments, " +
+        "such as the scale of round or bround, before any row selects the clause. The fallback " +
+        "can prevent source-condition pushdown and filters inferred for the target, causing " +
+        "additional source or target partitions to be scanned. Reading rows or files that " +
+        "a filter would skip can also fail on malformed data or unreadable files. It can prevent " +
+        "nested-field pruning of source columns and elimination of repeated subexpressions " +
+        "in generated action projections that retain foldable constants. " +
+        "It can also require an extra shuffle and sort to " +
+        "satisfy the write's distribution and ordering, increasing scan, join, write and " +
+        "per-row evaluation work. " +
+        "When false, it keeps the Project rewrite and eager constant folding without the " +
+        "analysis-time probe.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val INSERT_INTO_NESTED_TYPE_COERCION_ENABLED =
     buildConf("spark.sql.insertNestedTypeCoercion.enabled")
       .internal()
@@ -10630,7 +10981,14 @@ object SQLConf {
         s"Use '${AVRO_REBASE_MODE_IN_WRITE.key}' instead."),
       RemovedConfig("spark.sql.legacy.avro.datetimeRebaseModeInRead", "4.0.0",
         LegacyBehaviorPolicy.CORRECTED.toString,
-        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead.")
+        s"Use '${AVRO_REBASE_MODE_IN_READ.key}' instead."),
+      RemovedConfig("spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "5.0.0",
+        "true",
+        "It was deprecated in Spark 4.5 (SPARK-62866). Spark always fails a streaming query " +
+          "that the correctness check for chained stateful operators rejects, because such a " +
+          "query can return wrong results, unless all streaming unsupported-operation checks " +
+          s"are turned off with ${UNSUPPORTED_OPERATION_CHECK_ENABLED.key}. See the Structured " +
+          "Streaming migration guide for how to change such a query.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
@@ -10765,6 +11123,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def stateStoreSkipNullsForStreamStreamJoins: Boolean =
     getConf(STATE_STORE_SKIP_NULLS_FOR_STREAM_STREAM_JOINS)
 
+  def stateStoreRocksDBReuseJoinProbeIterators: Boolean =
+    getConf(STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS)
+
   def stateStoreCoordinatorMultiplierForMinVersionDiffToLog: Long =
     getConf(STATE_STORE_COORDINATOR_MULTIPLIER_FOR_MIN_VERSION_DIFF_TO_LOG)
 
@@ -10809,9 +11170,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def isUnsupportedOperationCheckEnabled: Boolean = getConf(UNSUPPORTED_OPERATION_CHECK_ENABLED)
 
   def useDeprecatedKafkaOffsetFetching: Boolean = getConf(USE_DEPRECATED_KAFKA_OFFSET_FETCHING)
-
-  def statefulOperatorCorrectnessCheckEnabled: Boolean =
-    getConf(STATEFUL_OPERATOR_CHECK_CORRECTNESS_ENABLED)
 
   def fileStreamSinkMetadataIgnored: Boolean = getConf(FILESTREAM_SINK_METADATA_IGNORED)
 
@@ -11109,6 +11467,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def subqueryReuseEnabled: Boolean = getConf(SUBQUERY_REUSE_ENABLED)
 
+  def insertVariantCanonicalizationEnabled: Boolean =
+    getConf(INSERT_VARIANT_CANONICALIZATION_ENABLED)
+
   def rewriteCountDistinctConditionalEnabled: Boolean =
     getConf(REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED)
 
@@ -11395,6 +11756,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(ADAPTIVE_PARTIAL_AGGREGATION_MIN_COMPACTION_TO_SPILL)
 
   def objectAggSortBasedFallbackThreshold: Int = getConf(OBJECT_AGG_SORT_BASED_FALLBACK_THRESHOLD)
+
+  def objectAggSortBasedFallbackSizeThreshold: Long =
+    getConf(OBJECT_AGG_SORT_BASED_FALLBACK_SIZE_THRESHOLD)
 
   def variableSubstituteEnabled: Boolean = getConf(VARIABLE_SUBSTITUTE_ENABLED)
 
@@ -12128,7 +12492,15 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
       // a fallback conf, so that we can check its parent.
       getConfigEntry(key) match {
         case e: FallbackConfigEntry[_] =>
-          getConfString(e.fallback.key, defaultValue)
+          try {
+            getConfString(e.fallback.key, defaultValue)
+          } catch {
+            // The fallback checks the default value, and its errors name its own key.
+            case ex: SparkIllegalArgumentException
+                if ex.getMessageParameters.get("confName") == e.fallback.key =>
+              throw new SparkIllegalArgumentException(
+                ex.getCondition, ex.getMessageParameters.asScala.toMap.updated("confName", key))
+          }
         case e: ConfigEntry[_] if defaultValue != null && defaultValue != ConfigEntry.UNDEFINED =>
           // Only verify configs in the SQLConf object
           e.valueConverter(defaultValue)

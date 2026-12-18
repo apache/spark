@@ -323,6 +323,146 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
     assert(index == 3)
   }
 
+  /**
+   * Runs a Trigger.AvailableNow query against `topic` until it terminates, and returns the number
+   * of records read in each micro-batch along with all the values read.
+   */
+  private def runAvailableNowQuery(
+      topic: String,
+      checkpointLocation: Option[String],
+      options: Map[String, String]): (Seq[Int], Seq[String]) = {
+    val batchSizes = new scala.collection.mutable.ArrayBuffer[Int]()
+    val values = new scala.collection.mutable.ArrayBuffer[String]()
+
+    val reader = spark
+      .readStream
+      .format("kafka")
+      .option("kafka.bootstrap.servers", testUtils.brokerAddress)
+      .option("kafka.metadata.max.age.ms", "1")
+      .option("subscribe", topic)
+      .option("startingOffsets", "earliest")
+      .options(options)
+      .load()
+
+    val writer = reader.writeStream
+      .foreachBatch((df: Dataset[Row], _: Long) => {
+        val batchValues = df.selectExpr("CAST(value AS STRING)").collect().map(_.getString(0))
+        batchSizes.synchronized {
+          batchSizes += batchValues.length
+          values ++= batchValues
+        }
+        ()
+      })
+      .trigger(Trigger.AvailableNow)
+    val query = checkpointLocation.map(writer.option("checkpointLocation", _)).getOrElse(writer)
+      .start()
+    try {
+      assert(query.awaitTermination(streamingTimeout.toMillis))
+    } finally {
+      query.stop()
+    }
+    (batchSizes.synchronized(batchSizes.toSeq), values.synchronized(values.toSeq))
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes all available data when remaining offsets " +
+    "are below minOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val expected = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, expected.toArray, Some(0))
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map("minOffsetsPerTrigger" -> "5", "maxOffsetsPerTrigger" -> "10"))
+
+    // The last batch only has 3 offsets, which is below minOffsetsPerTrigger, but it must still
+    // be processed, and maxOffsetsPerTrigger must still be respected for every batch.
+    assert(batchSizes === Seq(10, 10, 3))
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes the last batch when " +
+    "minOffsetsPerTrigger equals maxOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val expected = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, expected.toArray, Some(0))
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map(
+        "minOffsetsPerTrigger" -> "10",
+        "maxOffsetsPerTrigger" -> "10",
+        "maxTriggerDelay" -> "1h"))
+
+    // The last batch only has 3 offsets, which is below minOffsetsPerTrigger.
+    assert(batchSizes === Seq(10, 10, 3))
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow with minOffsetsPerTrigger only reads all data") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val expected = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, expected.toArray, Some(0))
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map("minOffsetsPerTrigger" -> "1000", "maxTriggerDelay" -> "1h"))
+
+    assert(batchSizes === Seq(23))
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes all data across multiple partitions when " +
+    "remaining offsets are below minOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 3)
+    val expected = (0 until 25).map(x => s"foo-$x")
+    expected.zipWithIndex.groupBy(_._2 % 3).foreach { case (partition, records) =>
+      testUtils.sendMessages(topic, records.map(_._1).toArray, Some(partition))
+    }
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map("minOffsetsPerTrigger" -> "8", "maxOffsetsPerTrigger" -> "10"))
+
+    // 9/8/8 records are rate limited to batches of 9, 9 and 7, so the last batch is below
+    // minOffsetsPerTrigger; maxOffsetsPerTrigger is still respected in every batch.
+    assert(batchSizes.forall(_ <= 10), s"maxOffsetsPerTrigger is not respected: $batchSizes")
+    assert(batchSizes.length >= 3, s"Expected at least 3 batches but got: $batchSizes")
+    assert(batchSizes.sum === 25)
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes all new data after restart when remaining " +
+    "offsets are below minOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val firstData = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, firstData.toArray, Some(0))
+
+    val options = Map("minOffsetsPerTrigger" -> "5", "maxOffsetsPerTrigger" -> "10")
+    withTempDir { dir =>
+      val checkpoint = Some(dir.getCanonicalPath)
+      val (batchSizes1, values1) = runAvailableNowQuery(topic, checkpoint, options)
+      assert(batchSizes1 === Seq(10, 10, 3))
+      assert(values1.sorted === firstData.sorted)
+
+      // Add more data and restart the query with the same checkpoint.
+      val secondData = (23 until 37).map(x => s"foo-$x")
+      testUtils.sendMessages(topic, secondData.toArray, Some(0))
+
+      val (batchSizes2, values2) = runAvailableNowQuery(topic, checkpoint, options)
+      assert(batchSizes2 === Seq(10, 4))
+      assert(values2.sorted === secondData.sorted)
+    }
+  }
+
   test("Query with Trigger.AvailableNow should throw error when topic partitions got unavailable " +
     "during subsequent batches") {
     val topic = newTopic()
