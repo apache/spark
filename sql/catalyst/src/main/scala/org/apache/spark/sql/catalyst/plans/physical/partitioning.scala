@@ -27,7 +27,6 @@ import scala.util.Success
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparableWrapper}
 import org.apache.spark.sql.connector.catalog.functions.Reducer
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -1066,7 +1065,8 @@ case class KeyedPartitioning(
    * Not the same question as `KeyedShuffleSpec.keyPositions`, and the two must not be merged. That
    * one answers, per expression, which cluster key the expression is a function *of*. That is
    * what `KeyedShuffleSpec.createPartitioning` needs, since it rebuilds the expression over the
-   * other side's clustering with `rebuiltOver(te, clustering(positionSet.head))`. Handing it
+   * other side's clustering with `rebuiltOver(te, rebuildKey(clustering, positionSet))`, over the
+   * first key at those positions that reads a column. Handing it
    * the second form above would rebuild a `years(ts)` clustered on `years(ts)` as
    * `years(years(ts))`; a transform argument is not the column to rebuild over either.
    * The two agree where an expression's single reference is a cluster key. The identity form and
@@ -1086,15 +1086,18 @@ case class KeyedPartitioning(
    *
    * The reference form (`KeyedShuffleSpec.keyPositions`) maps a single column, so it misses these,
    * and they are not the identity form either: the key is the transform's argument rather than the
-   * expression itself. The transform has to take a single argument, since a function of several
-   * arguments is not a function of either one alone.
+   * expression itself. The transform has to take a single column argument, since a function of
+   * several arguments is not a function of either one alone. Its literal parameters, e.g. the
+   * count of `bucket(4, b + c)`, are children too (`TransformExpression.columnSlots`), and do not
+   * count as arguments.
    */
   private[physical] def transformArgument(
       e: Expression,
       required: ClusteredDistribution): Option[Expression] = e match {
-    case t: TransformExpression
-        if t.deterministic && t.children.size == 1 && required.isClusterKey(t.children.head) =>
-      Some(t.children.head)
+    case t: TransformExpression if t.deterministic => t.columnSlots match {
+      case Seq(argument) if required.isClusterKey(argument) => Some(argument)
+      case _ => None
+    }
     case _ => None
   }
 
@@ -1386,9 +1389,16 @@ object KeyedPartitioning {
   }
 
   def supportsExpressions(expressions: Seq[Expression]): Boolean = {
-    def isSupportedTransform(transform: TransformExpression): Boolean = {
-      transform.children.size == 1 && isReference(transform.children.head)
-    }
+    // Exactly one column argument, a plain column reference, and literal parameters that `Literal`
+    // equality compares exactly, which is what gives such a transform an identity
+    // (`TransformExpression.functionId`): a partitioning by a transform that cannot be told apart
+    // from another could be merged with one's, e.g. by a union. Asked without the connector's
+    // `canonicalName()`, which only comparing two transforms needs.
+    def isSupportedTransform(transform: TransformExpression): Boolean =
+      transform.literalsCompareExactly && (transform.columnSlots match {
+        case Seq(col) => isReference(col)
+        case _ => false
+      })
 
     @tailrec
     def isReference(e: Expression): Boolean = e match {
@@ -2066,6 +2076,13 @@ trait LeafShuffleSpec extends ShuffleSpec {
    */
   def canEvaluatePartitioning: Boolean = true
 
+  /**
+   * Whether [[createPartitioning]] can build a partitioning over `clustering`, the keys of a child
+   * to be shuffled onto this layout. Only a [[KeyedShuffleSpec]] can answer false, for a key it
+   * cannot rebuild a transform over.
+   */
+  def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean = true
+
   override final def flatten: Seq[LeafShuffleSpec] = Seq(this)
 }
 
@@ -2304,7 +2321,9 @@ case class CoalescedHashShuffleSpec(
  *                          reduces, that is the other side's transform and its data type matches
  *                          the reduced keys. When both sides reduce, no transform describes the
  *                          keys, and this is this side's own expression marked with the pairing
- *                          that reduced it (`TransformExpression.reducedWith`). Stored as-is from
+ *                          that reduced it (`TransformExpression.reducedWith`): the pair as
+ *                          `reducersBothWays` asked it, which is over a placeholder column where
+ *                          the pair compared only over the shared key. Stored as-is from
  *                          the expression pair that produced the reducer; the only structural
  *                          consumer, `GroupPartitionsExec`, rebuilds it over each reported
  *                          `KeyedPartitioning`'s own argument in `outputPartitioning` and
@@ -2628,10 +2647,55 @@ case class KeyedShuffleSpec(
     pairsAsItsKey(i, other, j) || {
       val left = partitioning.expressions(i)
       val right = other.partitioning.expressions(j)
-      (transformArgumentPositions(i).intersect(other.transformArgumentPositions(j)).nonEmpty &&
+      (argumentsMeet(i, other, j) &&
         isTransformExpressionCompatible(left, right, allowReduce, argumentsAreTheKey = true)) ||
         (keyPositions(i).intersect(other.keyPositions(j)).nonEmpty &&
           isTransformExpressionCompatible(left, right, allowReduce, argumentsAreTheKey = false))
+    }
+
+  /**
+   * Whether the expressions at `i` here and `j` in `other` both take one cluster key position's
+   * key as their transform's argument (`transformArgumentPositions`).
+   */
+  private def argumentsMeet(i: Int, other: KeyedShuffleSpec, j: Int): Boolean =
+    transformArgumentPositions(i).intersect(other.transformArgumentPositions(j)).nonEmpty
+
+  /**
+   * `left` and `right` rebuilt over one placeholder column of the shared key's type, for a pair
+   * that both take that key as their transform's argument (`argumentsMeet`). Both are functions of
+   * one value then, whatever their argument's shape, e.g. `bucket(4, k)` and
+   * `bucket(4, cast(b AS BIGINT))` on a join `k = cast(b AS BIGINT)`, or `bucket(4, a + b)` and
+   * `bucket(4, x + y)` on a join `a + b = x + y`. Over one column, their identities and argument
+   * layouts compare the function and its literal parameters only, which is what decides whether
+   * they describe one key space. A transform over an expression of several columns has no identity
+   * of its own (`TransformExpression.functionId`), so it pairs only this way.
+   */
+  private def overSharedKey(left: TransformExpression, right: TransformExpression)
+      : (TransformExpression, TransformExpression) = {
+    val key = AttributeReference("key", left.columnSlots.head.dataType)()
+    (left.rewriteColumnSlots(_ => key), right.rewriteColumnSlots(_ => key))
+  }
+
+  /**
+   * What `read` gives for `left` and `right` as they are, or, where both take the shared key as
+   * their transform's argument (`argumentsAreTheKey`) and `read` gives nothing for them as they
+   * are, for the two rebuilt over that key (`overSharedKey`). The admission check, the check of a
+   * pair an earlier reduce produced, and the reduce itself all read a pair through this, so the
+   * three compare it the same way. As they are first, so a pair that compares as it is records and
+   * keeps the identities it has.
+   */
+  private def readOverSharedKey[A](
+      left: TransformExpression,
+      right: TransformExpression,
+      argumentsAreTheKey: Boolean)(
+      read: (TransformExpression, TransformExpression) => Option[A]): Option[A] =
+    read(left, right).orElse {
+      if (argumentsAreTheKey) {
+        val (l, r) = overSharedKey(left, right)
+        read(l, r)
+      } else {
+        None
+      }
     }
 
   /**
@@ -2792,33 +2856,51 @@ case class KeyedShuffleSpec(
       // side, which holds raw values. `allowReduce` does not enter here: these keys are in one
       // space already, and nothing reduces them again.
       (left, right) match {
-        case (l: TransformExpression, r: TransformExpression) => l.hasSameReducedKeys(r)
+        // A reduce through a transform argument recorded the pair over the shared key
+        // (`reducersBothWays`), so the pair compares that way here too.
+        case (l: TransformExpression, r: TransformExpression) =>
+          readOverSharedKey(l, r, argumentsAreTheKey) { (a, b) =>
+            Option.when(a.hasSameReducedKeys(b))(())
+          }.isDefined
         case _ => false
       }
     } else {
       (left, right) match {
         case (left: TransformExpression, right: TransformExpression) =>
-          if (allowReduce && canReduceKeys) {
-            left.isCompatible(right)
-          } else {
-            // With no reduce, a pair is read as it stands or not at all. Two result types leave
-            // the two sides' keys of two types, which nothing reduces onto one.
-            left.readsAsItStands(right)
-          }
+          def compatible(l: TransformExpression, r: TransformExpression): Boolean =
+            if (allowReduce && canReduceKeys) {
+              l.isCompatible(r)
+            } else {
+              // With no reduce, a pair is read as it stands or not at all. Two result types leave
+              // the two sides' keys of two types, which nothing reduces onto one.
+              l.readsAsItStands(r)
+            }
+          // Where both take the shared key as their argument, a pair that does not compare as it
+          // is, e.g. over two argument shapes, compares as two functions of that key, see
+          // `readOverSharedKey`.
+          readOverSharedKey(left, right, argumentsAreTheKey) { (l, r) =>
+            Option.when(compatible(l, r))(())
+          }.isDefined
         // The reduce evaluates the transform rebuilt over the identity side's column, see
         // `canEvaluate`.
-        case (_: AttributeReference, _: TransformExpression) |
-             (_: TransformExpression, _: AttributeReference) =>
-          allowReduce && canReduceKeys && canEvaluate(left) && canEvaluate(right)
+        // A transform with a null or complex literal parameter is reduced onto nothing, as for a
+        // pair of transforms (`TransformExpression.literalParamsPassable`).
+        case (_: AttributeReference, t: TransformExpression) =>
+          allowReduce && canReduceKeys && t.literalParamsPassable && canEvaluate(left) &&
+            canEvaluate(right)
+        case (t: TransformExpression, _: AttributeReference) =>
+          allowReduce && canReduceKeys && t.literalParamsPassable && canEvaluate(left) &&
+            canEvaluate(right)
         case _ => false
       }
     }
   }
 
   /**
-   * Whether every argument of `transform` is a bare column. `isTransformExpressionCompatible` asks
-   * it of both sides before it compares anything, `canCreatePartitioning` asks it of a template,
-   * and `rebuiltOver` asserts it.
+   * Whether every argument of `transform` other than its literal parameters is a bare column.
+   * `isTransformExpressionCompatible` asks it of both sides before it compares anything,
+   * `canPairAsItsKey` asks it of each side of the identity form, `canCreatePartitioning` asks it
+   * of a template, and `rebuiltOver` asserts it.
    *
    * `keyPositions` pairs two sides up by the column each expression references. That pairing
    * describes one key space when the argument is the column itself. `bucket(4, b + 1)` is a
@@ -2835,7 +2917,7 @@ case class KeyedShuffleSpec(
    * which can overflow.
    */
   private def argumentsAreColumns(transform: TransformExpression): Boolean =
-    transform.children.forall(_.isInstanceOf[Attribute])
+    transform.columnSlots.forall(_.isInstanceOf[Attribute])
 
   /**
    * Whether `e` can pair as its own cluster key. A transform has to take a bare column, and must
@@ -2880,25 +2962,47 @@ case class KeyedShuffleSpec(
   }
 
   /**
-   * `transform`, whose arguments are bare columns, with each replaced by `key`, which may be any
-   * expression. Any other argument would lose what surrounds its column, e.g. the `+ 1` of
-   * `bucket(4, b + 1)`.
+   * A transform position is rebuilt over one of the other child's keys there, which has to read a
+   * column: a key that reads none, e.g. the literal of an as-of join's `ON i.id = 1` or a scalar
+   * subquery, would read as one of the transform's literal parameters, or leave the transform
+   * without a column. So the position is rebuilt over a key that reads a column
+   * ([[rebuildKey]]), and where it has none this layout does not serve, and both sides take a
+   * hash shuffle, as with `spark.sql.sources.v2.bucketing.shuffle.enabled` off.
+   */
+  override def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean =
+    partitioning.expressions.zip(keyPositions).forall {
+      case (_: TransformExpression, positions) => rebuildKey(clustering, positions).isDefined
+      case _ => true
+    }
+
+  /** The first of `clustering`'s keys at `positions` that reads a column, to rebuild over. */
+  private def rebuildKey(clustering: Seq[Expression], positions: mutable.BitSet)
+      : Option[Expression] =
+    positions.iterator.map(clustering).find(_.references.nonEmpty)
+
+  /**
+   * `transform`, whose arguments other than its literal parameters are bare columns, with each
+   * replaced by `key`, which may be any expression that reads a column
+   * ([[canCreatePartitioningOver]]). Any other argument would lose what surrounds its column, e.g.
+   * the `+ 1` of `bucket(4, b + 1)`.
    */
   private def rebuiltOver(transform: TransformExpression, key: Expression)
       : TransformExpression = {
     assert(argumentsAreColumns(transform), s"Cannot rebuild $transform over $key")
-    transform.copy(children = transform.children.map(_ => key))
+    transform.rewriteColumnSlots(_ => key)
   }
 
   /**
-   * The arguments of a transform with their one column replaced by a placeholder of its type, or
-   * `None` when they reference other than one column or are not deterministic, or `expression` is
-   * not a transform. Two transforms with the same function and shape are the same function of
-   * their columns, so a join that pairs the columns up pairs the keys up too.
+   * The arguments of a transform other than its literal parameters, each with its column replaced
+   * by a placeholder (`TransformExpression.expressionShape`, the normalization identity uses too),
+   * or `None` when they reference other than one column between them, one has no shape, or
+   * `expression` is not a transform. Two transforms with the same function and shape are the same
+   * function of their columns, so a join that pairs the columns up pairs the keys up too.
    */
   private def argumentShape(expression: Expression): Option[Seq[Expression]] = expression match {
-    case t: TransformExpression if t.references.size == 1 && t.deterministic =>
-      Some(t.children.map(QueryPlan.normalizeExpressions(_, t.references.toSeq)))
+    case t: TransformExpression if t.references.size == 1 =>
+      val shapes = t.columnSlots.map(TransformExpression.expressionShape)
+      if (shapes.forall(_.isDefined)) Some(shapes.flatten) else None
     case _ => None
   }
 
@@ -2962,8 +3066,25 @@ case class KeyedShuffleSpec(
           case (e1: TransformExpression, e2: TransformExpression) if e1.readsAsItStands(e2) =>
             (None, None)
 
+          // A reducer in one direction with no answer from the other makes the pair not reducible,
+          // and so does a side with no identity, see `pairReducers`. Where both take the shared
+          // key as their transform's argument and the pair finds no reducer as it is, it is asked
+          // as two functions of that key (`overSharedKey`), as `isTransformExpressionCompatible`
+          // admits it. A both-sides reduce then records that pair, so the reduced keys stay marked
+          // even for a transform with no identity of its own.
           case (e1: TransformExpression, e2: TransformExpression) =>
-            val (thisReducer, otherReducer) = e1.pairReducers(e2)
+            // The pair the reduce is asked of, and the reducers it found: as they are, or over the
+            // shared key (`readOverSharedKey`). A pair that reads as it stands over the shared key
+            // has nothing to reduce, as above.
+            val (c1, c2, (thisReducer, otherReducer)) =
+              readOverSharedKey(e1, e2, argumentsMeet(i, other, i)) { (l, r) =>
+                if (l.readsAsItStands(r)) {
+                  Some((l, r, (Option.empty[Reducer[_, _]], Option.empty[Reducer[_, _]])))
+                } else {
+                  val reducers = l.pairReducers(r)
+                  Option.when(reducers != ((None, None)))((l, r, reducers))
+                }
+              }.getOrElse((e1, e2, (None, None)))
 
             val thisResult = thisReducer.map { reducer =>
               if (otherReducer.isEmpty) {
@@ -2983,7 +3104,7 @@ case class KeyedShuffleSpec(
                 // partitionings that share the space are still recognised. What the keys are typed
                 // at is the reducer's result type, and the layout carries it
                 // (`KeyLayout.dataTypes`).
-                KeyReducer(reducer, e1.reducedTogetherWith(e2))
+                KeyReducer(reducer, c1.reducedTogetherWith(c2))
               }
             }
 
@@ -2993,7 +3114,7 @@ case class KeyedShuffleSpec(
                 KeyReducer(reducer, e1)
               } else {
                 // Both sides reduce; symmetric to the both-sides case above.
-                KeyReducer(reducer, e2.reducedTogetherWith(e1))
+                KeyReducer(reducer, c2.reducedTogetherWith(c1))
               }
             }
 
@@ -3071,10 +3192,15 @@ case class KeyedShuffleSpec(
         // another type than the column, which the check below requires to be stored as it is,
         // goes to the function by storage, see `storedKey`. A join's key has the column's type,
         // so its transform stays equal to the layout's, which e.g. `UnionExec` compares.
-        val key = clustering(positionSet.head)
+        // `canCreatePartitioningOver` admitted this clustering, so some key here reads a column.
+        val key = rebuildKey(clustering, positionSet).getOrElse(throw SparkException.internalError(
+          s"No key that reads a column to rebuild $te over in $clustering"))
         rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
           key.dataType, te.references.head.dataType, ignoreNullability = true))
-      case (_, positionSet) => clustering(positionSet.head)
+      // An identity position takes a key that reads a column too, where it has one, so that a
+      // literal key does not lay the shuffled side out on a constant.
+      case (_, positionSet) =>
+        rebuildKey(clustering, positionSet).getOrElse(clustering(positionSet.head))
     }
     // The child shuffled onto this layout is placed by evaluating what is built here, which would
     // fail on an executor. A caller has to ask `canEvaluatePartitioning` first, which answers for
@@ -3107,14 +3233,19 @@ case class KeyedShuffleSpec(
           .map((_, Option.empty[Throwable]))
           .orElse(t.isEvaluableQuietly match {
             case Success(true) => None
-            case evaluable => Some((t.children.head, evaluable.failed.toOption))
+            // The key the transform was rebuilt over is its column argument; its other children
+            // are literal parameters.
+            case evaluable => Some((t.columnSlots.head, evaluable.failed.toOption))
           })
           .foreach { case (key, cause) =>
             // `name()` and `inputTypes()` are connector code, which must not replace this error.
             val functionClass = t.function.getClass.getName
             val name = TransformExpression.orElse(t.function.name(), functionClass)
             throw QueryExecutionErrors.storagePartitionJoinKeyTypeMismatchError(
-              t.numBucketsOpt.fold(name)(n => s"$name($n)"),
+              t.literalChildren.map(_.sql) match {
+                case Seq() => name
+                case params => s"$name(${params.mkString(", ")})"
+              },
               columnType,
               TransformExpression.orElse(t.function.inputTypes().toSeq, Nil),
               key,
