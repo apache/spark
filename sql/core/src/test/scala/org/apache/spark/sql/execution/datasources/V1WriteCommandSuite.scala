@@ -19,10 +19,11 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.{QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, NullsFirst, SortOrder}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Offset, Sort}
 import org.apache.spark.sql.execution.{QueryExecution, SortExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StringType}
@@ -333,6 +334,106 @@ class V1WriteCommandSuite extends SharedSparkSession with V1WriteCommandSuiteBas
           ), false, _, _) => true
           case _ => false
         }, plan)
+      }
+    }
+  }
+
+  // A non-root OFFSET reads its input through a single-partition shuffle whose reader fetches the
+  // blocks in random order. The rows that SORT BY sorted within each partition reach the writer
+  // unclustered by the partition column, so the planned write must sort them again.
+  Seq("INSERT", "CTAS").foreach { form =>
+    Seq(true, false).foreach { aqe =>
+      test(s"v1 write of SORT BY ... OFFSET sorts by the partition column - $form, AQE $aqe") {
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+            SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+          withTable("t") {
+            val query = "SELECT id AS v, CAST(id % 3 AS INT) AS p " +
+              "FROM range(0, 30, 1, 3) SORT BY p OFFSET 1"
+            if (form == "INSERT") {
+              sql("CREATE TABLE t(v BIGINT, p INT) USING PARQUET PARTITIONED BY (p)")
+            }
+            executeAndCheckOrderingAndCustomValidate(
+                hasLogicalSort = true, orderingMatched = None) {
+              if (form == "INSERT") {
+                sql(s"INSERT INTO t $query")
+              } else {
+                sql(s"CREATE TABLE t USING PARQUET PARTITIONED BY (p) AS $query")
+              }
+            } { optimizedPlan =>
+              val sortsByPAboveOffset = optimizedPlan match {
+                case Sort(Seq(SortOrder(AttributeReference("p", IntegerType, _, _),
+                    Ascending, NullsFirst, _)), false, child, _) =>
+                  child.exists(_.isInstanceOf[Offset])
+                case _ => false
+              }
+              assert(sortsByPAboveOffset,
+                s"The planned write must sort by p above the OFFSET:\n$optimizedPlan")
+            }
+            assert(FileFormatWriter.outputOrderingMatched,
+              "The rows must reach the writer sorted by the partition column.")
+            checkAnswer(sql("SELECT count(*), count(DISTINCT v) FROM t"), Row(29L, 29L))
+          }
+        }
+      }
+    }
+  }
+
+  test("v1 write of SORT BY ... OFFSET keeps the previous plan with the legacy flag") {
+    withSQLConf(
+        SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+        SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+      withTable("t") {
+        sql("CREATE TABLE t(v BIGINT, p INT) USING PARQUET PARTITIONED BY (p)")
+        executeAndCheckOrderingAndCustomValidate(hasLogicalSort = true, orderingMatched = None) {
+          sql("INSERT INTO t SELECT id AS v, CAST(id % 3 AS INT) AS p " +
+            "FROM range(0, 30, 1, 3) SORT BY p OFFSET 1")
+        } { optimizedPlan =>
+          // As before the flag existed, the planned write does not sort above the offset.
+          assert(optimizedPlan.isInstanceOf[Offset],
+            s"Expected no sort above the OFFSET:\n$optimizedPlan")
+        }
+        checkAnswer(sql("SELECT count(*), count(DISTINCT v) FROM t"), Row(29L, 29L))
+      }
+    }
+  }
+
+  test("v1 write from a cached SORT BY ... OFFSET sorts by the partition column") {
+    // The cached rows went through the single-partition shuffle of the offset, so the cache must
+    // not report that they are sorted by p, and the planned write must sort them again.
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.PLANNED_WRITE_ENABLED.key -> "true",
+        SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "0") {
+      withTempView("c") {
+        sql("CACHE TABLE c AS SELECT id AS v, CAST(id % 3 AS INT) AS p " +
+          "FROM range(0, 30, 1, 3) SORT BY p OFFSET 1")
+        try {
+          withTable("t") {
+            sql("CREATE TABLE t(v BIGINT, p INT) USING PARQUET PARTITIONED BY (p)")
+            executeAndCheckOrderingAndCustomValidate(
+                hasLogicalSort = true, orderingMatched = None) {
+              sql("INSERT INTO t SELECT v, p FROM c")
+            } { optimizedPlan =>
+              val sortsByP = optimizedPlan match {
+                case Sort(Seq(SortOrder(AttributeReference("p", IntegerType, _, _),
+                    Ascending, NullsFirst, _)), false, _, _) => true
+                case _ => false
+              }
+              assert(sortsByP, s"The planned write must sort by p:\n$optimizedPlan")
+            }
+            val cached = spark.table("c").queryExecution.withCachedData.collectFirst {
+              case r: InMemoryRelation => r
+            }
+            assert(cached.exists(_.outputOrdering.isEmpty), cached)
+            checkAnswer(sql("SELECT count(*), count(DISTINCT v) FROM t"), Row(29L, 29L))
+          }
+        } finally {
+          sql("UNCACHE TABLE IF EXISTS c")
+        }
       }
     }
   }

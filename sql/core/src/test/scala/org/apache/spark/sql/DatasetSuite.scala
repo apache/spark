@@ -43,6 +43,8 @@ import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, AgnosticExpress
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{BoxedIntEncoder, ProductEncoder}
 import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, Expression, GenericRowWithSchema}
 import org.apache.spark.sql.catalyst.plans.JoinType
+import org.apache.spark.sql.catalyst.plans.logical.Offset
+import org.apache.spark.sql.catalyst.plans.physical.{PartitioningCollection, RangePartitioning}
 import org.apache.spark.sql.catalyst.trees.DataFrameQueryContext
 import org.apache.spark.sql.catalyst.util.{sideBySide, DateTimeUtils}
 import org.apache.spark.sql.execution.{LogicalRDD, RDDScanExec, SQLExecution}
@@ -2000,6 +2002,68 @@ class DatasetSuite extends SharedSparkSession
       .orderBy(single("id")).select(single("id"))
     checkAnswer(sorted, (0L until 16L).flatMap(i => Seq.fill(8)(Row(i))))
     cached.unpersist()
+  }
+
+  test("checkpoint reports whether its ordering holds across partitions") {
+    val input = spark.range(0, 20, 1, 4).select(($"id" % 5).as("a"), $"id".as("b"))
+    withTempDir { dir =>
+      val originalCheckpointDir = spark.sparkContext.checkpointDir
+      try {
+        spark.sparkContext.setCheckpointDir(dir.getCanonicalPath)
+        Seq(true, false).foreach { reliable =>
+          def checkpoint(df: classic.DataFrame, aqe: Boolean): LogicalRDD =
+            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+              val cp = if (reliable) df.checkpoint() else df.localCheckpoint()
+              cp.logicalPlan.asInstanceOf[LogicalRDD]
+            }
+          // Without AQE, the checkpoint of a global sort keeps its range partitioning and ordering.
+          val sorted = checkpoint(input.orderBy($"a"), aqe = false)
+          assert(sorted.outputPartitioning.isInstanceOf[RangePartitioning])
+          assert(sorted.outputOrdering.nonEmpty && sorted.outputOrderingHoldsAcrossPartitions)
+          assert(sorted.newInstance().outputOrderingHoldsAcrossPartitions)
+          // With AQE, the root of the executed plan is an AdaptiveSparkPlanExec, which reports
+          // neither its partitioning nor its ordering, so the checkpoint has no ordering at all.
+          val adaptive = checkpoint(input.orderBy($"a"), aqe = true)
+          assert(!adaptive.outputPartitioning.isInstanceOf[RangePartitioning])
+          assert(adaptive.outputOrdering.isEmpty && !adaptive.outputOrderingHoldsAcrossPartitions)
+          // A range is range partitioned by its ordering, or in a single partition.
+          Seq(4, 1).foreach { numSlices =>
+            val range = checkpoint(spark.range(0, 20, 1, numSlices).toDF(), aqe = true)
+            assert(range.outputPartitioning.isInstanceOf[RangePartitioning] ==
+              (numSlices > 1) && range.outputPartitioning.numPartitions == numSlices)
+            assert(range.outputOrdering.nonEmpty && range.outputOrderingHoldsAcrossPartitions)
+          }
+          // Sorted within each partition only.
+          val local = checkpoint(input.repartition(4, $"a").sortWithinPartitions($"a"), aqe = false)
+          assert(local.outputOrdering.nonEmpty && !local.outputOrderingHoldsAcrossPartitions)
+        }
+      } finally {
+        // The original checkpoint directory can be None, so set the variable directly.
+        spark.sparkContext.checkpointDir = originalCheckpointDir
+      }
+    }
+  }
+
+  test("checkpoint keeps the range partitioning that agrees with its ordering") {
+    // The plan has no shuffle, so AQE does not wrap it. Its partitioning lists the range
+    // partitioning of `id` under the alias `x` first, which its ordering by `id` cannot use.
+    val df = spark.range(0, 40, 1, 4).select($"id", $"id".as("x"), ($"id" % 3).as("p"))
+      .sortWithinPartitions($"id", $"p")
+    val executed = df.queryExecution.executedPlan.outputPartitioning
+    val leaves = PartitioningCollection.flatten(executed)
+    assert(leaves.length > 1 && leaves.head.asInstanceOf[RangePartitioning].ordering.head.child
+      .references.map(_.name).toSet == Set("x"), executed)
+    val cp = df.localCheckpoint()
+    val rdd = cp.logicalPlan.asInstanceOf[LogicalRDD]
+    assert(rdd.outputPartitioning match {
+      case RangePartitioning(Seq(order), 4) => order.child.semanticEquals(rdd.output.head)
+      case _ => false
+    }, rdd.outputPartitioning)
+    assert(rdd.outputOrderingHoldsAcrossPartitions)
+    val offset = cp.offset(5).sortWithinPartitions($"id", $"p")
+    val plan = offset.queryExecution.optimizedPlan
+    assert(plan.isInstanceOf[Offset], s"The sort above the offset should be removed:\n$plan")
+    assert(offset.collect().toSeq === (5L until 40L).map(id => Row(id, id, id % 3)))
   }
 
   test("Dataset().localCheckpoint() lazy with StorageLevel") {

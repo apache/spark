@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.internal.SQLConf.{CASE_SENSITIVE, ORDER_BY_ORDINAL}
+import org.apache.spark.sql.internal.SQLConf.{CASE_SENSITIVE, LEGACY_OFFSET_INHERITS_LOCAL_ORDERING, ORDER_BY_ORDINAL}
 import org.apache.spark.sql.types.IntegerType
 
 class EliminateSortsSuite extends AnalysisTest {
@@ -451,6 +451,129 @@ class EliminateSortsSuite extends AnalysisTest {
   test("SPARK-39867: Global limit should not inherit OrderPreservingUnaryNode") {
     val plan = testRelation.sortBy($"a".asc).limit(2).sortBy($"a".asc).analyze
     comparePlans(Optimize.execute(plan), plan)
+  }
+
+  test("Offset should not report an ordering that holds only within each partition") {
+    // Like a global limit, a non-root offset reads its input through a single-partition shuffle
+    // whose reader fetches the blocks in random order, so the outer local sort must stay.
+    val plan = testRelation.sortBy($"a".asc).offset(1).sortBy($"a".asc).analyze
+    comparePlans(Optimize.execute(plan), plan)
+  }
+
+  private val range = Range(0, 12, 1, 3)
+  private val rangeByA = RepartitionByExpression(Seq($"a".asc), testRelation, None)
+
+  // Inputs whose ordering holds across partitions, with the ordering of a sort above an offset of
+  // them that this ordering satisfies.
+  private val orderedAcrossPartitions: Seq[(LogicalPlan, Seq[SortOrder])] = Seq(
+    testRelation.orderBy($"a".asc) -> Seq($"a".asc),
+    testRelation.orderBy($"a".desc) -> Seq($"a".desc),
+    range -> Seq($"id".asc),
+    Range(12, 0, -1, 3) -> Seq($"id".desc),
+    // A local sort satisfied by the global order, also on a prefix of its keys.
+    testRelation.orderBy($"a".asc).sortBy($"a".asc) -> Seq($"a".asc),
+    testRelation.orderBy($"a".asc, $"b".asc).sortBy($"a".asc) -> Seq($"a".asc),
+    // A local sort whose keys extend those of a global sort, before and after RemoveRedundantSorts
+    // turns the global sort into a range repartition, and of a range.
+    testRelation.orderBy($"a".asc).sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    rangeByA.sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    range.select($"id", ($"id" % 3).as("b")).sortBy($"id".asc, $"b".asc) ->
+      Seq($"id".asc, $"b".asc),
+    // A local sort over a range repartition, also behind a Project, with or without an alias.
+    rangeByA.sortBy($"a".asc) -> Seq($"a".asc),
+    rangeByA.select($"a", $"b").sortBy($"a".asc) -> Seq($"a".asc),
+    rangeByA.select($"a".as("x"), $"b").sortBy($"x".asc) -> Seq($"x".asc),
+    // A key that a Project outputs both as it is and under an alias, extended by a local sort
+    // through either spelling.
+    range.select($"id", $"id".as("x"), ($"id" % 3).as("p")).sortBy($"id".asc, $"p".asc) ->
+      Seq($"id".asc, $"p".asc),
+    range.select($"id", $"id".as("x"), ($"id" % 3).as("p")).sortBy($"x".asc, $"p".asc) ->
+      Seq($"x".asc, $"p".asc),
+    rangeByA.select($"a", $"a".as("x"), $"b").sortBy($"a".asc, $"b".asc) ->
+      Seq($"a".asc, $"b".asc),
+    rangeByA.select($"a", $"a".as("x"), $"b").sortBy($"x".asc, $"b".asc) ->
+      Seq($"x".asc, $"b".asc),
+    testRelation.orderBy($"a".asc).select($"a", $"a".as("x"), $"b")
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    testRelation.orderBy($"a".asc).select($"a", $"a".as("x"), $"b")
+      .sortBy($"x".asc, $"b".asc) -> Seq($"x".asc, $"b".asc),
+    // Through order-preserving operators, a Project with an alias and an offset.
+    testRelation.orderBy($"a".asc).where($"b" > 0) -> Seq($"a".asc),
+    testRelation.orderBy($"a".asc).localLimit(5) -> Seq($"a".asc),
+    testRelation.orderBy($"a".asc).subquery("t") -> Seq($"a".asc),
+    testRelation.orderBy($"a".asc).select($"a".as("x"), $"b") -> Seq($"x".asc),
+    testRelation.orderBy($"a".asc).offset(2) -> Seq($"a".asc),
+    // Samples, also with replacement, and metric collections keep the rows in their partitions.
+    testRelation.orderBy($"a".asc).sample(0.0, 0.5, withReplacement = false, 1L)
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    testRelation.orderBy($"a".asc).sample(0.0, 2.0, withReplacement = true, 1L)
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc),
+    CollectMetrics("m", Seq(count(Literal(1)).as("cnt")), testRelation.orderBy($"a".asc), 0L)
+      .sortBy($"a".asc, $"b".asc) -> Seq($"a".asc, $"b".asc))
+
+  // Inputs whose ordering holds only within each partition, with the ordering of a sort above an
+  // offset of them that this ordering satisfies.
+  private val orderedWithinPartitions: Seq[(LogicalPlan, Seq[SortOrder])] = Seq(
+    testRelation.sortBy($"a".asc) -> Seq($"a".asc),
+    // Sorted by a column that is not the range key, also next to two spellings of that key.
+    range.select($"id", ($"id" % 3).as("p")).sortBy($"p".asc) -> Seq($"p".asc),
+    range.select($"id", $"id".as("x"), ($"id" % 3).as("p")).sortBy($"p".asc, $"id".asc) ->
+      Seq($"p".asc, $"id".asc),
+    testRelation.distribute($"a")(4).sortBy($"a".asc) -> Seq($"a".asc),
+    testRelation.distribute($"a")(4).sample(0.0, 0.5, withReplacement = false, 1L)
+      .sortBy($"a".asc) -> Seq($"a".asc),
+    testRelation.repartition(4).sortBy($"a".asc) -> Seq($"a".asc),
+    // Not compatible with the range keys.
+    rangeByA.sortBy($"b".asc) -> Seq($"b".asc),
+    rangeByA.sortBy($"a".desc) -> Seq($"a".desc),
+    testRelation.orderBy($"a".asc).sortBy($"b".asc) -> Seq($"b".asc),
+    // Extends range keys of which a Project does not output the last one.
+    RepartitionByExpression(Seq($"a".asc, $"b".asc), testRelation, None)
+      .select($"a", $"c").sortBy($"a".asc, $"c".asc) -> Seq($"a".asc, $"c".asc),
+    testRelation.sortBy($"a".asc).offset(2) -> Seq($"a".asc))
+
+  // LocalLimit is an OrderPreservingUnaryNode, as Offset was, so it reports what Offset did.
+  private def inheritedOrdering(child: LogicalPlan): Seq[SortOrder] =
+    child.localLimit(1).outputOrdering
+
+  test("Offset reports the ordering of its child when it holds across partitions") {
+    // Each slice of a range holds the next consecutive values.
+    assert(range.outputOrderingHoldsAcrossPartitions)
+    assert(!testRelation.outputOrderingHoldsAcrossPartitions)
+    orderedAcrossPartitions.foreach { case (child, order) =>
+      val analyzed = child.analyze
+      assert(inheritedOrdering(analyzed).nonEmpty &&
+        analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
+      // The sort above the offset is removed, and nothing else changes.
+      comparePlans(
+        Optimize.execute(child.offset(1).sortBy(order: _*).analyze),
+        Optimize.execute(child.offset(1).analyze))
+    }
+  }
+
+  test("Offset does not report the ordering of its child when it holds within each partition") {
+    orderedWithinPartitions.foreach { case (child, order) =>
+      val analyzed = child.analyze
+      assert(analyzed.offset(1).outputOrdering.isEmpty, analyzed)
+      val optimized = Optimize.execute(child.offset(1).sortBy(order: _*).analyze)
+      assert(optimized match {
+        case Sort(_, false, _: Offset, _) => true
+        case _ => false
+      }, s"The sort above the offset must stay:\n$optimized")
+    }
+  }
+
+  test("The legacy flag restores the ordering that Offset inherited from its child") {
+    withSQLConf(LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
+      (orderedAcrossPartitions ++ orderedWithinPartitions).foreach { case (child, order) =>
+        val analyzed = child.analyze
+        assert(inheritedOrdering(analyzed).nonEmpty &&
+          analyzed.offset(1).outputOrdering == inheritedOrdering(analyzed), analyzed)
+        comparePlans(
+          Optimize.execute(child.offset(1).sortBy(order: _*).analyze),
+          Optimize.execute(child.offset(1).analyze))
+      }
+    }
   }
 
   test("SPARK-40050: Remove Sort if there is a LocalLimit between Join and Sort") {
