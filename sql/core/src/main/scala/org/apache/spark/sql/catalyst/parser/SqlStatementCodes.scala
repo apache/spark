@@ -76,6 +76,9 @@ object SqlStatementCodes {
   val ExecuteImmediate: SqlStatementClassification =
     SqlStatementClassification("EXECUTE IMMEDIATE", 43)
   val Call: SqlStatementClassification = SqlStatementClassification("CALL", 7)
+  val Open: SqlStatementClassification = SqlStatementClassification("OPEN", 53)
+  val Fetch: SqlStatementClassification = SqlStatementClassification("FETCH", 45)
+  val Close: SqlStatementClassification = SqlStatementClassification("CLOSE CURSOR", 9)
 
   // Table 39 "Unrecognized statements": empty identifier, code 0.
   val Unrecognized: SqlStatementClassification = SqlStatementClassification("", 0)
@@ -122,6 +125,8 @@ object SqlStatementCodes {
     spark("SHOW CURRENT NAMESPACE", -35)
   val SetCatalog: SqlStatementClassification = spark("SET CATALOG", -36)
   val CreateMetricViewStmt: SqlStatementClassification = spark("CREATE METRIC VIEW", -37)
+  // A cursor declaration is not an executable statement in Table 39.
+  val DeclareCursorStmt: SqlStatementClassification = spark("DECLARE CURSOR", -38)
 
   private def spark(identifier: String, code: Int): SqlStatementClassification = {
     assert(code < 0, s"Spark statement codes must be negative, got $code")
@@ -152,6 +157,10 @@ object SqlStatementCodes {
     case _: DropFunction | _: DropFunctionCommand => DropRoutine
     case _: UnresolvedExecuteImmediate => ExecuteImmediate
     case _: Call => Call
+    case _: DeclareCursor => DeclareCursorStmt
+    case _: OpenCursor => Open
+    case _: FetchCursor => Fetch
+    case _: CloseCursor => Close
     case _: CommentOnTable => CommentOnTable
     case _: AlterTableCommand | _: RenameTable => AlterTable
     case _: CacheTable => CacheTable

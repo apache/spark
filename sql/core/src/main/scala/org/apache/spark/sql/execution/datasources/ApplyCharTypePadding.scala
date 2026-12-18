@@ -117,8 +117,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         val recursion = loop.recursion
         val projectList = recursion.output.zip(loop.anchor.output).map { case (attr, anchorAttr) =>
           (for {
-            rawType <- CharVarcharUtils.getRawType(attr.metadata, attr.dataType)
-            anchorType <- CharVarcharUtils.getRawType(anchorAttr.metadata, anchorAttr.dataType)
+            rawType <- CharVarcharUtils.getValueRawType(attr.dataType, attr.metadata)
+            anchorType <- CharVarcharUtils.getValueRawType(anchorAttr.dataType, anchorAttr.metadata)
             narrowed <- narrowToLength(attr, rawType, anchorType, padShorter = true)
           } yield Alias(narrowed, attr.name)(
             qualifier = attr.qualifier,
@@ -161,9 +161,10 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
    * such a column is not pushed down to the source and does not use its column statistics.
    */
   private def narrowViewColumns(plan: LogicalPlan): LogicalPlan = {
-    def queryAttr(e: Expression): Option[Attribute] = e match {
-      case a: Attribute => Some(a)
-      case c: Cast => queryAttr(c.child)
+    // The query's column and the types of the casts on it, the innermost first.
+    def queryAttr(e: Expression): Option[(Attribute, Seq[DataType])] = e match {
+      case a: Attribute => Some((a, Nil))
+      case c: Cast => queryAttr(c.child).map { case (a, casts) => (a, casts :+ c.dataType) }
       case _ => None
     }
     plan.resolveOperatorsUp {
@@ -171,15 +172,19 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         val newProjectList = projectList.map {
           case a @ Alias(child, _) =>
             (for {
-              attr <- queryAttr(child)
+              (attr, casts) <- queryAttr(child)
               // A column whose query has the raw type that the view stores needs no narrowing.
               viewTypeString = CharVarcharUtils.getRawTypeString(a.metadata)
               if viewTypeString.isEmpty ||
                 viewTypeString != CharVarcharUtils.getRawTypeString(attr.metadata)
-              viewType <- CharVarcharUtils.getRawType(a.metadata, a.dataType)
-              // The raw type of the query's column after the view's cast to its stored type.
-              queryType <- CharVarcharUtils.getRawType(attr.metadata, attr.dataType)
-                .flatMap(CharVarcharUtils.rawTypeOfCast(_, child.dataType))
+              viewType <- CharVarcharUtils.getValueRawType(a.dataType, a.metadata)
+              // The raw type of the query's column after the casts on it: the view's cast to its
+              // stored type, and for a v2 view the cast to its stored bound, see
+              // ViewResolution.withV2ViewColumnTypes.
+              queryType <- casts.foldLeft(
+                CharVarcharUtils.getValueRawType(attr.dataType, attr.metadata)) { (rawType, dt) =>
+                rawType.flatMap(CharVarcharUtils.rawTypeOfCast(_, dt))
+              }
               narrowed <- narrowToLength(child, queryType, viewType)
             } yield a.withNewChildren(Seq(narrowed)).asInstanceOf[Alias]).getOrElse(a)
           case other => other
@@ -256,15 +261,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     relation.copy(charVarcharReadMode = Some(mode)) -> Nil
   }
 
-  // These relations can normalize in their scan; PrepareV2ScanRead decides whether they do.
-  // A row-level operation needs the projection for its conditions and assignments.
-  private def isScanOwnedBatchRead(relation: DataSourceV2Relation): Boolean = {
-    relation.table match {
-      case _: RowLevelOperationTable => false
-      case table => table.capabilities().contains(TableCapability.BATCH_READ)
-    }
-  }
-
+  // Row-level operation scans follow the same policy as ordinary batch reads. A column that
+  // ResolveRowLevelCommandAssignments cleaned to preserve its stored value has no raw type here.
   private def padV2Read(r: DataSourceV2Relation): (LogicalPlan, Seq[(Attribute, Attribute)]) = {
     r.readPolicy.mode match {
       case None => r -> Nil
@@ -283,7 +281,8 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           // Rebuilding a nullable struct can widen its fields' nullability or drop their
           // metadata. Keep the projection if a bare relation would expose a different schema;
           // its source attributes must still describe the captured table for refresh.
-          case p: Project if r.readPolicy.inScan && isScanOwnedBatchRead(r) &&
+          case p: Project if r.readPolicy.inScan &&
+              r.table.capabilities().contains(TableCapability.BATCH_READ) &&
               p.schema == r.schema =>
             val scanned = r.copy(charVarcharReadMode = Some(mode))
             scanned.copyTagsFrom(r)
@@ -428,7 +427,17 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   // projects directly on top of the read relation.
   private def targetColumnPaddings(query: LogicalPlan): AttributeMap[Expression] = {
     AttributeMap(query.collect {
-      case Project(projectList, ExtractV2Table(_: RowLevelOperationTable)) =>
+      case r @ ExtractV2Table(_: RowLevelOperationTable) if r.readNormalization.isDefined =>
+        // The query references normalized values. The connector and the runtime group filter
+        // instead evaluate the command condition against stored values.
+        val norm = r.readNormalization.get
+        norm.columns.map { column =>
+          val attr = r.output(column.ordinal)
+          attr -> CharVarcharUtils.addPaddingForScan(CharVarcharUtils.cleanAttrMetadata(attr),
+            column.rawType, norm.mode, r.readPolicy.firstClassTypes, norm.trustNestedNotNull)
+        }
+      case Project(projectList, r @ ExtractV2Table(_: RowLevelOperationTable))
+          if r.charVarcharReadMode.isEmpty =>
         projectList.collect {
           case alias: Alias if hasRawType(alias) =>
             val padded = alias.child.transform {

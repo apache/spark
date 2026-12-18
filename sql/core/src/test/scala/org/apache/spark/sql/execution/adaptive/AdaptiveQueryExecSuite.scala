@@ -35,10 +35,10 @@ import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, BindReferences, EqualTo, Expression, IsNull, LessThan, Literal, Or, SortOrder}
-import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, EliminateLimits}
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftAnti, LeftOuter,
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, EliminateLimits, PropagateEmptyRelation}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter,
   LeftSemi, LeftSingle}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EmptyRelation, GlobalLimit, Join, JoinHint, LeafNode, LocalRelation, LogicalPlan, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EmptyRelation, GlobalLimit, Join, JoinHint, LeafNode, LocalRelation, LogicalPlan, Statistics, Union}
 import org.apache.spark.sql.catalyst.plans.physical.{CoalescedNullAwareHashPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution._
@@ -1619,6 +1619,73 @@ class AdaptiveQueryExecSuite
       // Even with local shuffle read, the query stage reuse can also work.
       val ex = findReusedExchange(adaptivePlan)
       assert(ex.size == 1)
+    }
+  }
+
+  test("SPARK-62957: Exchange reuse across table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
+        val (_, plan) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+        assert(findReusedExchange(plan).size == 1, plan)
+        assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1)
+
+        // Scans of different columns of the same type must not share a shuffle.
+        val (_, differentScans) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v")
+        assert(findReusedExchange(differentScans).isEmpty, differentScans)
+
+        // Scans of the same columns with different predicates must not share a shuffle.
+        val (_, differentFilters) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, l.v, r.k, r.v FROM cached l JOIN cached r ON l.k = r.k " +
+            "WHERE l.v = 0 AND r.v = 1")
+        assert(findReusedExchange(differentFilters).isEmpty, differentFilters)
+      }
+    }
+  }
+
+  test("SPARK-62957: Exchange reuse across lazy table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k FROM range(0, 6, 1, 2)")
+        val cacheBuilder = spark.sharedState.cacheManager.lookupCachedData(spark.table("cached"))
+          .get.cachedRepresentation.cacheBuilder
+        assert(!cacheBuilder.isCachedColumnBuffersLoaded)
+
+        val cacheRDDId = cacheBuilder.cachedColumnBuffers.id
+        val cacheBuildJobs = new AtomicInteger()
+        val listener = new SparkListener {
+          override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+            // Only count jobs whose result stage targets the cache RDD itself.
+            val buildsCache = jobStart.stageInfos.exists { stage =>
+              stage.shuffleDepId.isEmpty && stage.rddInfos.headOption.exists(_.id == cacheRDDId)
+            }
+            if (buildsCache) {
+              cacheBuildJobs.incrementAndGet()
+            }
+          }
+        }
+        spark.sparkContext.addSparkListener(listener)
+        try {
+          val (_, plan) = runAdaptiveAndVerifyResult(
+            "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+
+          // TODO(SPARK-45443): Both cache stages should share a single cache-build job.
+          assert(cacheBuildJobs.get() == 2)
+          assert(cacheBuilder.isCachedColumnBuffersLoaded)
+          assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1, plan)
+          assert(findReusedExchange(plan).size == 1, plan)
+        } finally {
+          spark.sparkContext.removeSparkListener(listener)
+        }
+      }
     }
   }
 
@@ -5189,6 +5256,56 @@ class AdaptiveQueryExecSuite
             |""".stripMargin
         )
         assert(findTopLevelBroadcastNestedLoopJoin(adaptivePlan).size == 1)
+      }
+    }
+  }
+
+  test("SPARK-53618: AQEPropagateEmptyRelation keeps a false full outer join over a " +
+    "broadcast stage") {
+    // Exclude the regular rule so that the join is still there when AQE re-optimizes.
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+      SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> PropagateEmptyRelation.ruleName) {
+      Seq("t1" -> BuildLeft, "t2" -> BuildRight).foreach { case (broadcastSide, buildSide) =>
+        val df = sql(
+          s"""
+             |SELECT /*+ BROADCAST($broadcastSide) */ * FROM testData2 t1
+             |FULL OUTER JOIN testData3 t2 ON false
+           """.stripMargin)
+        val logicalJoin = df.queryExecution.optimizedPlan.collectFirst {
+          case join: Join => join
+        }.getOrElse(fail("expected the full outer join to survive the regular optimizer"))
+        assert(logicalJoin.joinType == FullOuter)
+        assert(logicalJoin.condition.contains(Literal.FalseLiteral))
+
+        checkAnswer(df,
+          testData2.collect().map(r => Row(r(0), r(1), null, null)).toSeq ++
+            testData3.collect().map(r => Row(null, null, r(0), r(1))))
+
+        val adaptivePlan = stripAQEPlan(df.queryExecution.executedPlan)
+        val joins = findTopLevelBroadcastNestedLoopJoin(adaptivePlan)
+        assert(joins.size == 1)
+        val join = joins.head.asInstanceOf[BroadcastNestedLoopJoinExec]
+        assert(join.buildSide == buildSide)
+        val broadcastStage = (if (buildSide == BuildLeft) join.left else join.right) match {
+          case stage: BroadcastQueryStageExec => stage
+          case other => fail(s"expected a broadcast query stage but got $other")
+        }
+
+        // A broadcast stage can't be executed without the join, on whichever side it is. The
+        // rule is called directly as AQE silently falls back to the previous plan when
+        // re-optimization produces an invalid one.
+        val stagedJoin = if (buildSide == BuildLeft) {
+          logicalJoin.copy(left = LogicalQueryStage(logicalJoin.left, broadcastStage))
+        } else {
+          logicalJoin.copy(right = LogicalQueryStage(logicalJoin.right, broadcastStage))
+        }
+        assert(AQEPropagateEmptyRelation(stagedJoin).fastEquals(stagedJoin))
+
+        // Without a broadcast stage the same join is still rewritten.
+        val rewritten = AQEPropagateEmptyRelation(logicalJoin)
+        assert(rewritten.isInstanceOf[Union], rewritten)
+        assert(rewritten.output == logicalJoin.output)
       }
     }
   }

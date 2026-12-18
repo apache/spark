@@ -231,21 +231,29 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 - Since Spark 4.5, a stream-stream join evicts the state of an input with its own watermark by
   the TIMESTAMP column of that input that the join condition bounds, for example by `expiry` in
-  `rightTime BETWEEN leftTime AND expiry`. Earlier versions evicted by the event time with the
-  cutoff of that column, and could emit outer join rows too early and lose matches.
+  `rightTime BETWEEN leftTime AND expiry`, or by a column of it cast to TIMESTAMP that the
+  condition bounds, for example by `CAST(leftDate AS TIMESTAMP)`. Earlier versions evicted by the
+  event time with the cutoff of that column, and could emit outer join rows too early and lose
+  matches. A cast from STRING, FLOAT, DOUBLE or VARIANT, which can fail on a malformed value, unless
+  it is in TRY mode as `try_cast` writes it, and a cast of an expression over a column, such as
+  `CAST(expirySec + 3600 AS TIMESTAMP)`, give the input no cutoff. A cast from DATE or TIMESTAMP_NTZ
+  outside TRY mode fails only for a value beyond the TIMESTAMP range: eviction never evicts a row
+  whose value lies above that range, and evicts one whose value lies below it at once. Under
+  `try_cast`, such a value gives NULL, so the row can never match: an outer join emits it when it
+  arrives, and no join keeps it in state.
   - New queries: an operator that drops late rows, such as a window aggregation, fails a new query
     at its first micro-batch when it follows such a join and its event time can come from that
     input, as described above for an input without a state cutoff. Bound the event time of that
     input by the other input's watermark too.
   - Inputs bounded only through other values: a query started from a new checkpoint no longer evicts
     an input with its own watermark that the condition bounds only through a column or expression
-    that eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP or
-    arithmetic inside a cast. Earlier versions applied that cutoff to the event time, which could
-    evict rows that still match. An inner or left semi join keeps such an input's state and logs a
-    warning at its first micro-batch, and an outer join that emits its unmatched rows fails at its
-    first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in which an
-    operator that drops late rows by that input's event time follows the join also fails at its
-    first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
+    that eviction cannot evaluate exactly, such as a numeric column, a cast that can fail outside
+    TRY mode, or arithmetic inside a cast. Earlier versions applied that cutoff to the event time,
+    which could evict rows that still match. An inner or left semi join keeps such an input's state
+    and logs a warning at its first micro-batch, and an outer join that emits its unmatched rows
+    fails at its first micro-batch with `STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED`. A new query in
+    which an operator that drops late rows by that input's event time follows the join also fails at
+    its first micro-batch, as described above. Bound the event time of that input, or a TIMESTAMP
     column of it, by the other input's watermark.
   - NULL eviction columns: in such a join, and in a time-interval join such as
     `rightTime BETWEEN leftTime AND leftTime + INTERVAL 10 MINUTES`, a row whose eviction column
@@ -259,8 +267,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     eviction can miss matches, so the query logs a warning at its first micro-batch; start it
     from a new checkpoint to use the new eviction.
   - State format version 4 still orders the state of each input by its watermarked join key or
-    its event time. It evicts an input by another column by a scan of that input's whole state
-    in each micro-batch, instead of through the index of its state.
+    its event time. It evicts an input by another column, or by a column cast to TIMESTAMP, by a
+    scan of that input's whole state in each micro-batch, instead of through the index of its
+    state.
 - Since Spark 4.5, the internal config
   `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` is deprecated, and it will be
   removed in Spark 5.0. Setting it logs a deprecation warning; its behavior does not change. Setting
@@ -307,32 +316,37 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
-- Since Spark 4.4, a watermark defined on a window column, such as
+- Since Spark 4.4, in a new streaming query, a watermark defined on a window column, such as
   `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
   end of the window, and `dropDuplicatesWithinWatermark` keeps a key until the end of its window
   plus the delay. The end of the window is the first field named `end`; `withWatermark` requires it
-  to be a timestamp for a struct column. State eviction also reads that field instead of
-  the second field of the struct. With stream-stream join state format 4, a watermarked struct whose
-  `end` field is not second or that has more than 64 fields can have a different time index after an
-  upgrade. A NULL `end` can also change its index on upgrade. Rows kept under an old index may no
-  longer match; restart the join from a new checkpoint. State format 4 now keeps a row whose `end`
-  is NULL, as formats 2 and 3 do.
+  to be a timestamp for a struct column. State eviction also reads that field instead of the second
+  field of the struct. The watermark and expiry previously used the internal layout of the window
+  struct instead of its end. That gave a meaningless time near 1970, so the watermark and event time
+  statistics in `StreamingQueryProgress` stayed near 1970: state was not evicted, append mode
+  aggregations did not emit, and late rows were not dropped. For `dropDuplicatesWithinWatermark` on
+  a window column derived from a watermarked timestamp column, keys were removed at the end of each
+  micro-batch, so duplicates in later micro-batches were emitted; they are now dropped. With
+  stream-stream join state format 4, a row whose `end` is NULL is now kept, as formats 2 and 3 do.
   Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
-  The watermark and expiry previously used the internal layout of the
-  window struct instead of its end. That gave a meaningless time
-  near 1970, so the watermark and event time statistics in `StreamingQueryProgress` stayed near
-  1970: state was not evicted, append mode aggregations did not emit, and late rows were not
-  dropped. With the `max` multiple watermark policy and another watermarked input, the window
-  input's watermark now counts. The global watermark can move ahead, so more rows of the other
-  inputs can be dropped as late. The shift is at most the window length only when the inputs have
-  the same delay and latest event time. For `dropDuplicatesWithinWatermark` on a window column
-  derived from a watermarked timestamp column, keys were removed at the end of each micro-batch, so
-  duplicates in later micro-batches were emitted; they are now dropped. Existing queries use the end
-  of the window after a restart: the first micro-batch after the restart computes the watermark from
-  the latest window end minus the delay, and the next micro-batch uses it. Rows older than that are
-  then dropped as late, windows kept in state are emitted and evicted, and event time timers and
-  timeouts fire. Keys that `dropDuplicatesWithinWatermark` kept before the upgrade expire at that
-  point too, so a later duplicate of such a key is emitted once more.
+  `dropDuplicatesWithinWatermark` never removes a key that it first stores from a row whose window
+  is not NULL but whose `end` is NULL: every later row with that key is dropped, even one whose
+  `end` is not NULL, and the key stays in state. Spark 4.3 kept such a key too when the window
+  column itself was watermarked. For a struct that `transformWithState` sets as the event time
+  column, Spark 4.3 removed every key at the end of a micro-batch once the watermark had advanced.
+  With the `max` multiple watermark policy and another watermarked input, the window input's
+  watermark now counts. The global watermark can move ahead, so more rows of the other inputs can
+  be dropped as late. The shift is at most the window length only when the inputs have the same
+  delay and latest event time.
+  A query restarted from a checkpoint written before Spark 4.4 keeps every earlier behavior
+  described above, because its state was written with the earlier read. For example, a watermark
+  on the window column itself stays near 1970, and `dropDuplicatesWithinWatermark` on a window
+  column derived from a watermarked timestamp column still emits duplicates in later
+  micro-batches. No configuration changes this: to get the fix, run the query from a new
+  checkpoint. Do not restart, on an earlier version, a checkpoint of a query started on Spark 4.4
+  or later: that version reads the window struct the earlier way against the advanced watermark,
+  so the query can stop advancing its watermark, drop rows that are not late, miss stream-stream
+  join matches and emit duplicates.
 
 - Since Spark 4.4, a new streaming query plans a stream-stream join over a streaming union as
   one join. Earlier versions planned one join per union input for a left semi join, and, with

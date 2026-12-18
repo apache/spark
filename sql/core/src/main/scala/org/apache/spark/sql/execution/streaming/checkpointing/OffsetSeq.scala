@@ -219,9 +219,11 @@ object OffsetSeqMetadata extends Logging {
     ALLOW_EXCEPT_ON_STREAMING_DATAFRAME,
     LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS,
     STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION,
+    STREAMING_WATERMARK_READ_WINDOW_END,
     REGEX_PATTERN_COST_ESTIMATE_VERSION,
     AVOID_DOUBLE_FILTER_EVAL,
     AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF,
+    INSERT_VARIANT_CANONICALIZATION_ENABLED,
     LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS
   )
 
@@ -308,8 +310,13 @@ object OffsetSeqMetadata extends Logging {
     // A batch DataFrame as-of join on column names kept both key columns before this config.
     LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true",
     STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true",
+    // A checkpoint written before Spark 4.4 keeps reading a window struct the old way: its
+    // stored dedup expiries and join state format 4 time indexes come from that read.
+    STREAMING_WATERMARK_READ_WINDOW_END.key -> "false",
     REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
     AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false",
+    // The state of a checkpoint written before this config holds Variants as they were stored.
+    INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "false",
     LEGACY_NO_CHAR_WIDENING_IN_SET_OPERATIONS.key -> "true"
   )
 
