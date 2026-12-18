@@ -6834,6 +6834,59 @@
     ],
     "sqlState" : "42K03"
   },
+  "LOAD_FILE_ERROR" : {
+    "message" : [
+      "Cannot read FILE content. TRY_CAST returns NULL for invalid values and some read failures."
+    ],
+    "subClass" : {
+      "CONTENT_TOO_LARGE" : {
+        "message" : [
+          "Cannot read <size> bytes of the file at path <path>, more than the maximum of <maxBytes> bytes that can be read."
+        ]
+      },
+      "FAILED_TO_READ_FILE" : {
+        "message" : [
+          "Failed to read the file at path <path>. Cause: <cause>."
+        ]
+      },
+      "FILE_NOT_EXISTS" : {
+        "message" : [
+          "The file at path <path> does not exist."
+        ]
+      },
+      "INVALID_BYTE_RANGE" : {
+        "message" : [
+          "The byte range of <length> bytes at offset <offset> lies outside the file at path <path>, whose length is <fileLength> bytes."
+        ]
+      },
+      "INVALID_FILE_REFERENCE" : {
+        "message" : [
+          "The FILE value references no data. It must set `inline` or a non-empty `uri`."
+        ]
+      },
+      "NEGATIVE_BYTE_RANGE" : {
+        "message" : [
+          "The FILE value has a negative byte range: offset <offset>, size <size>."
+        ]
+      },
+      "OFFSET_WITHOUT_SIZE" : {
+        "message" : [
+          "The FILE value sets `offset` to <offset> but not `size`. `size` is required whenever `offset` is set, and may be omitted only for a reference to a whole file."
+        ]
+      },
+      "READ_UNAUTHORIZED" : {
+        "message" : [
+          "Not authorized to read the file at path <path>."
+        ]
+      },
+      "SHORT_READ" : {
+        "message" : [
+          "Expected <expectedBytes> bytes at offset <offset> of the file at path <path>, but only <actualBytes> bytes could be read."
+        ]
+      }
+    },
+    "sqlState" : "22KD1"
+  },
   "LOCAL_BLOCK_DATA_NOT_FOUND" : {
     "message" : [
       "Block <blockId> had block metadata but its data was missing from both the memory and disk stores. The block has been removed, so a later read must fetch it from another replica or recompute it."
@@ -6898,6 +6951,19 @@
       "SOURCE" : {
         "message" : [
           "it should be a value in <validSources>; however, got [<source>]."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
+  "MALFORMED_FILE_REF" : {
+    "message" : [
+      "FileType value is malformed."
+    ],
+    "subClass" : {
+      "EMPTY_VALUE" : {
+        "message" : [
+          "The FILE value is empty: it has neither a file reference nor file content."
         ]
       }
     },
@@ -7846,6 +7912,39 @@
     "message" : [
       "A pipelined shuffle stage group cannot be scheduled because it uses an unsupported feature: <reason>. Pipelined (incrementally-readable) shuffles run their producer and consumer stages concurrently over a transient, once-through stream, which is incompatible with this feature in this version."
     ],
+    "sqlState" : "0A000"
+  },
+  "PIPELINE_DATASET_QUERIED_DURING_FLOW_ANALYSIS" : {
+    "message" : [
+      "A flow cannot run a query over the pipeline dataset <datasetIdentifier> while the flow is analyzed, because the dataset has no data at that time."
+    ],
+    "subClass" : {
+      "PARSE_CSV_WITH_HEADER" : {
+        "message" : [
+          "Parsing CSV data with a header reads the header from the first line of the data. Remove the header from the data and the header option."
+        ]
+      },
+      "PARSE_WITHOUT_SCHEMA" : {
+        "message" : [
+          "Parsing <format> data without a schema infers the schema from the data. Specify the schema."
+        ]
+      },
+      "PIVOT_WITHOUT_VALUES" : {
+        "message" : [
+          "A pivot without values computes the pivot values from the data. Specify the pivot values."
+        ]
+      },
+      "QUERY" : {
+        "message" : [
+          "<operation> computes its result from the data."
+        ]
+      },
+      "SAMPLE_WITHOUT_ORDERABLE_COLUMN" : {
+        "message" : [
+          "A sample with a deterministic order, such as a split of randomSplit, caches its input when no column of the input is orderable. Include an orderable column in the input."
+        ]
+      }
+    },
     "sqlState" : "0A000"
   },
   "PIPELINE_DATASET_WITHOUT_FLOW" : {
@@ -9032,7 +9131,7 @@
       },
       "UNEVALUABLE_BOUND" : {
         "message" : [
-          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join."
+          "Its join condition bounds that input only through a column or expression that state eviction cannot evaluate exactly, such as a numeric column, a cast to TIMESTAMP that can fail on a malformed value outside TRY mode, or arithmetic inside a cast. Bound the event time of that input, or a TIMESTAMP column of it, by the other input's watermark, for example a column that `timestamp_seconds` computes before the join, or use `try_cast` for a cast that can fail."
         ]
       }
     },
