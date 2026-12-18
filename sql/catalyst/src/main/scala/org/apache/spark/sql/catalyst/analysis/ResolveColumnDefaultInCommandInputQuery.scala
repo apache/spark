@@ -18,12 +18,13 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Alias, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_ATTRIBUTE
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{containsExplicitDefaultColumn, getDefaultValueExprOrNullLit, isExplicitDefaultColumn}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructField
 
@@ -62,7 +63,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
       // the INSERT has a column list, we reorder the table schema w.r.t. the column list and pass
       // the reordered schema as the expected schema to `resolveColumnDefault`.
       if (i.userSpecifiedCols.isEmpty) {
-        i.withNewChildren(Seq(resolveColumnDefault(i.query, expectedQuerySchema)))
+        resolveColumnDefault(i, expectedQuerySchema)
       } else {
         val colNamesToFields: Map[String, StructField] = expectedQuerySchema.map { field =>
           normalizeFieldName(field.name) -> field
@@ -71,7 +72,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
           colNamesToFields.get(normalizeFieldName(col))
         }
         if (reorder.forall(_.isDefined)) {
-          i.withNewChildren(Seq(resolveColumnDefault(i.query, reorder.flatten)))
+          resolveColumnDefault(i, reorder.flatten)
         } else {
           i
         }
@@ -87,9 +88,80 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
       // We match the query schema with the SET variable schema by position. If the n-th
       // column of the query is the DEFAULT column, we should get the default value expression
       // defined for the n-th variable of the SET.
-      s.withNewChildren(Seq(resolveColumnDefault(s.sourceQuery, expectedQuerySchema)))
+      s.withNewChildren(Seq(
+        resolveColumnDefault(s.sourceQuery, expectedQuerySchema, identityColumns = Set.empty)))
 
     case _ => plan
+  }
+
+  /**
+   * Resolves the column "DEFAULT" in the input query of the INSERT `i`, whose n-th column is the
+   * n-th field of `expectedQuerySchema`.
+   *
+   * A table that accepts any schema leaves the columns that an INSERT omits to the data source,
+   * which is expected to generate the values of an omitted identity column. A DEFAULT for such an
+   * identity column means the generated value, so an INSERT without BY NAME or REPLACE omits the
+   * column where every row of a VALUES list, or the SELECT list, directly under the INSERT gives
+   * it, and the INSERT writes another column. The INSERT then lists the other columns, as if the
+   * user had written that column list. Any other DEFAULT for such an identity column fails, as it
+   * has no value that Spark can write.
+   */
+  private def resolveColumnDefault(
+      i: InsertIntoStatement,
+      expectedQuerySchema: Seq[StructField]): LogicalPlan = {
+    val identityColumns = i.table match {
+      case r: DataSourceV2Relation if r.skipSchemaResolution =>
+        r.table.columns().filter(_.identityColumnSpec() != null)
+          .map(col => normalizeFieldName(col.name())).toSet
+      case _ => Set.empty[String]
+    }
+    // The rows of the input query, if it is a VALUES list or a SELECT list whose columns the
+    // INSERT can omit.
+    val rows = i.query match {
+      case _ if identityColumns.isEmpty || i.byName || i.replaceCriteriaOpt.nonEmpty => Nil
+      case inlineTable: UnresolvedInlineTable => inlineTable.rows
+      case p: Project if p.child.resolved => Seq(p.projectList)
+      case _ => Nil
+    }
+    // The positions of the identity columns that every row gives as DEFAULT.
+    val omitted = expectedQuerySchema.indices.filter { n =>
+      identityColumns.contains(normalizeFieldName(expectedQuerySchema(n).name)) &&
+        rows.nonEmpty && rows.forall { row =>
+          row.length == expectedQuerySchema.length && (row(n) match {
+            case u: UnresolvedAttribute => isExplicitDefaultColumn(u)
+            case _ => false
+          })
+        }
+    }.toSet
+    if (omitted.isEmpty || omitted.size == expectedQuerySchema.length) {
+      i.withNewChildren(Seq(resolveColumnDefault(i.query, expectedQuerySchema, identityColumns)))
+    } else {
+      def kept[T](values: Seq[T]): Seq[T] =
+        values.zipWithIndex.collect { case (value, n) if !omitted.contains(n) => value }
+      val query = i.query match {
+        case inlineTable: UnresolvedInlineTable =>
+          inlineTable.copy(names = kept(inlineTable.names), rows = inlineTable.rows.map(kept(_)))
+        case p: Project => p.copy(projectList = kept(p.projectList))
+      }
+      query.copyTagsFrom(i.query)
+      val keptSchema = kept(expectedQuerySchema)
+      val newInsert = i.copy(
+        userSpecifiedCols = keptSchema.map(_.name),
+        query = resolveColumnDefault(query, keptSchema, identityColumns))
+      newInsert.copyTagsFrom(i)
+      newInsert
+    }
+  }
+
+  /**
+   * Returns the expression of the default value of `field`, which fails if it is one of the
+   * `identityColumns`, whose values the data source generates.
+   */
+  private def defaultValue(field: StructField, identityColumns: Set[String]): Expression = {
+    if (identityColumns.contains(normalizeFieldName(field.name))) {
+      throw QueryCompilationErrors.identityColumnDefaultPlacementInvalidError(field.name)
+    }
+    getDefaultValueExprOrNullLit(field)
   }
 
   /**
@@ -106,39 +178,46 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
    *    all unary nodes that inherit the output columns from its child.
    * 4. The plan nodes between [[UnresolvedInlineTable]] and [[InsertIntoStatement]] are either
    *    [[Project]], or [[Aggregate]], or [[SubqueryAlias]].
+   *
+   * @param identityColumns the normalized names of the identity columns whose values the data
+   *                        source generates, for which a DEFAULT fails here. See the overload for
+   *                        an [[InsertIntoStatement]].
    */
   private def resolveColumnDefault(
       plan: LogicalPlan,
       expectedQuerySchema: Seq[StructField],
+      identityColumns: Set[String],
       acceptProject: Boolean = true,
       acceptInlineTable: Boolean = true): LogicalPlan = {
     plan match {
       case _: SubqueryAlias =>
-        plan.mapChildren(
-          resolveColumnDefault(_, expectedQuerySchema, acceptProject, acceptInlineTable))
+        plan.mapChildren(resolveColumnDefault(
+          _, expectedQuerySchema, identityColumns, acceptProject, acceptInlineTable))
 
       case _: GlobalLimit | _: LocalLimit | _: Offset | _: Sort if acceptProject =>
         plan.mapChildren(
-          resolveColumnDefault(_, expectedQuerySchema, acceptInlineTable = false))
+          resolveColumnDefault(_, expectedQuerySchema, identityColumns, acceptInlineTable = false))
 
       case p: Project if acceptProject && p.child.resolved &&
           p.containsPattern(UNRESOLVED_ATTRIBUTE) &&
           p.projectList.length <= expectedQuerySchema.length =>
         val newProjectList = p.projectList.zipWithIndex.map {
           case (u: UnresolvedAttribute, i) if isExplicitDefaultColumn(u) =>
-            Alias(getDefaultValueExprOrNullLit(expectedQuerySchema(i)), u.name)()
+            Alias(defaultValue(expectedQuerySchema(i), identityColumns), u.name)()
           case (other, _) if containsExplicitDefaultColumn(other) =>
             throw QueryCompilationErrors
               .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
           case (other, _) => other
         }
-        val newChild = resolveColumnDefault(p.child, expectedQuerySchema, acceptProject = false)
+        val newChild = resolveColumnDefault(
+          p.child, expectedQuerySchema, identityColumns, acceptProject = false)
         val newProj = p.copy(projectList = newProjectList, child = newChild)
         newProj.copyTagsFrom(p)
         newProj
 
       case _: Project | _: Aggregate if acceptInlineTable =>
-        plan.mapChildren(resolveColumnDefault(_, expectedQuerySchema, acceptProject = false))
+        plan.mapChildren(
+          resolveColumnDefault(_, expectedQuerySchema, identityColumns, acceptProject = false))
 
       case inlineTable: UnresolvedInlineTable if acceptInlineTable &&
           inlineTable.containsPattern(UNRESOLVED_ATTRIBUTE) &&
@@ -146,7 +225,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         val newRows = inlineTable.rows.map { exprs =>
           exprs.zipWithIndex.map {
             case (u: UnresolvedAttribute, i) if isExplicitDefaultColumn(u) =>
-              getDefaultValueExprOrNullLit(expectedQuerySchema(i))
+              defaultValue(expectedQuerySchema(i), identityColumns)
             case (other, _) if containsExplicitDefaultColumn(other) =>
               throw QueryCompilationErrors
                 .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()

@@ -3807,6 +3807,13 @@
     ],
     "sqlState" : "42601"
   },
+  "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID" : {
+    "message" : [
+      "A DEFAULT keyword for the identity column <colName> is only supported in every row of a VALUES list, or in the SELECT list, directly under an INSERT without BY NAME or REPLACE that writes at least one other column.",
+      "To generate the values of <colName>, omit it from the INSERT and list the other columns instead."
+    ],
+    "sqlState" : "42608"
+  },
   "IDENTITY_COLUMNS_DUPLICATED_SEQUENCE_GENERATOR_OPTION" : {
     "message" : [
       "Duplicated IDENTITY column sequence generator option: <sequenceGeneratorOption>."
