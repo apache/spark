@@ -4,14 +4,14 @@ CREATE VIEW t1(c1, c2) AS VALUES (0, 1), (1, 2);
 CREATE VIEW t2(c1, c2) AS VALUES (0, 2), (0, 3);
 CREATE VIEW t3(c1, c2) AS VALUES (0, ARRAY(0, 1)), (1, ARRAY(2)), (2, ARRAY()), (null, ARRAY(4));
 CREATE VIEW t4(c1, c2) AS VALUES (0, 1), (0, 2), (1, 1), (1, 3);
-CREATE VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP());
-CREATE VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
+CREATE TEMPORARY VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP());
+CREATE TEMPORARY VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
   array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6);
-CREATE VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
+CREATE TEMPORARY VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
   array(named_struct('n', array(named_struct('a', id)), 'c', CAST(NULL AS BIGINT)))) AS arr
   FROM range(0, 6);
-CREATE VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6);
-CREATE VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6);
+CREATE TEMPORARY VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6);
+CREATE TEMPORARY VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6);
 
 -- lateral join with single column select
 SELECT * FROM t1, LATERAL (SELECT c1);

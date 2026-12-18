@@ -28,46 +28,46 @@ CreateViewCommand `spark_catalog`.`default`.`t4`, [(c1,None), (c2,None)], VALUES
 
 
 -- !query
-CREATE VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP())
+CREATE TEMPORARY VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP())
 -- !query analysis
-CreateViewCommand `spark_catalog`.`default`.`tm`, [(id,None), (m,None)], VALUES (1, MAP('a', 1)), (2, MAP()), false, false, PersistedView, COMPENSATION, true
+CreateViewCommand `tm`, [(id,None), (m,None)], VALUES (1, MAP('a', 1)), (2, MAP()), false, false, LocalTempView, UNSUPPORTED, true
    +- LocalRelation [col1#x, col2#x]
 
 
 -- !query
-CREATE VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
+CREATE TEMPORARY VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
   array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6)
 -- !query analysis
-CreateViewCommand `spark_catalog`.`default`.`tq`, SELECT id, IF(id % 3 = 0, array(),
-  array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6), false, false, PersistedView, COMPENSATION, true
+CreateViewCommand `tq`, SELECT id, IF(id % 3 = 0, array(),
+  array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6), false, false, LocalTempView, UNSUPPORTED, true
    +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<struct<n:struct<a:bigint>,c:bigint>>) else array(named_struct(n, named_struct(a, id#xL), c, cast(null as bigint))) AS arr#x]
       +- Range (0, 6, step=1)
 
 
 -- !query
-CREATE VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
+CREATE TEMPORARY VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
   array(named_struct('n', array(named_struct('a', id)), 'c', CAST(NULL AS BIGINT)))) AS arr
   FROM range(0, 6)
 -- !query analysis
-CreateViewCommand `spark_catalog`.`default`.`tqa`, SELECT id, IF(id % 3 = 0, array(),
+CreateViewCommand `tqa`, SELECT id, IF(id % 3 = 0, array(),
   array(named_struct('n', array(named_struct('a', id)), 'c', CAST(NULL AS BIGINT)))) AS arr
-  FROM range(0, 6), false, false, PersistedView, COMPENSATION, true
+  FROM range(0, 6), false, false, LocalTempView, UNSUPPORTED, true
    +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<struct<n:array<struct<a:bigint>>,c:bigint>>) else array(named_struct(n, array(named_struct(a, id#xL)), c, cast(null as bigint))) AS arr#x]
       +- Range (0, 6, step=1)
 
 
 -- !query
-CREATE VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6)
+CREATE TEMPORARY VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6)
 -- !query analysis
-CreateViewCommand `spark_catalog`.`default`.`tu`, SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6), false, false, PersistedView, COMPENSATION, true
+CreateViewCommand `tu`, SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6), false, false, LocalTempView, UNSUPPORTED, true
    +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<bigint>) else array(id#xL, (id#xL + cast(1 as bigint))) AS arr#x]
       +- Range (0, 6, step=1)
 
 
 -- !query
-CREATE VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6)
+CREATE TEMPORARY VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6)
 -- !query analysis
-CreateViewCommand `spark_catalog`.`default`.`tun`, SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6), false, false, PersistedView, COMPENSATION, true
+CreateViewCommand `tun`, SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6), false, false, LocalTempView, UNSUPPORTED, true
    +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<bigint>) else array(id#xL, cast(null as bigint)) AS arr#x]
       +- Range (0, 6, step=1)
 
@@ -2798,8 +2798,8 @@ Project [id#x, m#x, w#x, k#x]
    :           +- Project [key#x AS k#x, value#x AS v#x]
    :              +- Generate explode(outer(m#x)), false, [key#x, value#x]
    :                 +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tm
-      +- View (`spark_catalog`.`default`.`tm`, [id#x, m#x])
+   +- SubqueryAlias tm
+      +- View (`tm`, [id#x, m#x])
          +- Project [cast(col1#x as int) AS id#x, cast(col2#x as map<string,int>) AS m#x]
             +- LocalRelation [col1#x, col2#x]
 
@@ -2892,8 +2892,8 @@ Project [id#x, m#x, k#x, v#x]
       :     +- Project [key#x AS k#x, value#x AS v#x]
       :        +- Generate explode(outer(m#x)), false, [key#x, value#x]
       :           +- OneRowRelation
-      +- SubqueryAlias spark_catalog.default.tm
-         +- View (`spark_catalog`.`default`.`tm`, [id#x, m#x])
+      +- SubqueryAlias tm
+         +- View (`tm`, [id#x, m#x])
             +- Project [cast(col1#x as int) AS id#x, cast(col2#x as map<string,int>) AS m#x]
                +- LocalRelation [col1#x, col2#x]
 
@@ -2908,8 +2908,8 @@ Project [id#xL, k#x, n#x]
       :     +- Project [x AS k#x, n#x]
       :        +- Generate inline(outer(arr#x)), false, [n#x, c#xL]
       :           +- OneRowRelation
-      +- SubqueryAlias spark_catalog.default.tq
-         +- View (`spark_catalog`.`default`.`tq`, [id#xL, arr#x])
+      +- SubqueryAlias tq
+         +- View (`tq`, [id#xL, arr#x])
             +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<struct<n:struct<a:bigint>,c:bigint>>) AS arr#x]
                +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<struct<n:struct<a:bigint>,c:bigint>>) else array(named_struct(n, named_struct(a, id#xL), c, cast(null as bigint))) AS arr#x]
                   +- Range (0, 6, step=1)
@@ -2924,8 +2924,8 @@ Project [id#xL, isnull(n#x) AS b#x]
    :     +- Project [x AS k#x, n#x]
    :        +- Generate inline(outer(arr#x)), false, [n#x, c#xL]
    :           +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tq
-      +- View (`spark_catalog`.`default`.`tq`, [id#xL, arr#x])
+   +- SubqueryAlias tq
+      +- View (`tq`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<struct<n:struct<a:bigint>,c:bigint>>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<struct<n:struct<a:bigint>,c:bigint>>) else array(named_struct(n, named_struct(a, id#xL), c, cast(null as bigint))) AS arr#x]
                +- Range (0, 6, step=1)
@@ -2940,8 +2940,8 @@ Project [id#xL, isnull(n#x.a) AS b#x]
    :     +- Project [x AS k#x, n#x]
    :        +- Generate inline(outer(arr#x)), false, [n#x, c#xL]
    :           +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tq
-      +- View (`spark_catalog`.`default`.`tq`, [id#xL, arr#x])
+   +- SubqueryAlias tq
+      +- View (`tq`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<struct<n:struct<a:bigint>,c:bigint>>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<struct<n:struct<a:bigint>,c:bigint>>) else array(named_struct(n, named_struct(a, id#xL), c, cast(null as bigint))) AS arr#x]
                +- Range (0, 6, step=1)
@@ -2956,8 +2956,8 @@ Project [id#xL, coalesce(n#x.a, cast(-1 as bigint)) AS b#xL]
    :     +- Project [x AS k#x, n#x]
    :        +- Generate inline(outer(arr#x)), false, [n#x, c#xL]
    :           +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tq
-      +- View (`spark_catalog`.`default`.`tq`, [id#xL, arr#x])
+   +- SubqueryAlias tq
+      +- View (`tq`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<struct<n:struct<a:bigint>,c:bigint>>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<struct<n:struct<a:bigint>,c:bigint>>) else array(named_struct(n, named_struct(a, id#xL), c, cast(null as bigint))) AS arr#x]
                +- Range (0, 6, step=1)
@@ -2973,8 +2973,8 @@ Project [id#xL, isnull(n#x) AS b#x, coalesce(size(n#x, false), -1) AS s#x]
    :     +- Project [x AS k#x, n#x]
    :        +- Generate inline(outer(arr#x)), false, [n#x, c#xL]
    :           +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tqa
-      +- View (`spark_catalog`.`default`.`tqa`, [id#xL, arr#x])
+   +- SubqueryAlias tqa
+      +- View (`tqa`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<struct<n:array<struct<a:bigint>>,c:bigint>>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<struct<n:array<struct<a:bigint>>,c:bigint>>) else array(named_struct(n, array(named_struct(a, id#xL)), c, cast(null as bigint))) AS arr#x]
                +- Range (0, 6, step=1)
@@ -2991,8 +2991,8 @@ Project [id#xL, k#x, v#xL]
    :           +- Project [col#xL AS v#xL]
    :              +- Generate unnest(outer(arr#x)), false, [col#xL]
    :                 +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tu
-      +- View (`spark_catalog`.`default`.`tu`, [id#xL, arr#x])
+   +- SubqueryAlias tu
+      +- View (`tu`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<bigint>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<bigint>) else array(id#xL, (id#xL + cast(1 as bigint))) AS arr#x]
                +- Range (0, 6, step=1)
@@ -3009,8 +3009,8 @@ Project [id#xL, w#xL]
    :           +- Project [col#xL AS v#xL]
    :              +- Generate unnest(outer(arr#x)), false, [col#xL]
    :                 +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tu
-      +- View (`spark_catalog`.`default`.`tu`, [id#xL, arr#x])
+   +- SubqueryAlias tu
+      +- View (`tu`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<bigint>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<bigint>) else array(id#xL, (id#xL + cast(1 as bigint))) AS arr#x]
                +- Range (0, 6, step=1)
@@ -3028,8 +3028,8 @@ Project [id#xL, k#x, v#xL, o#xL]
    :           +- Project [col#xL AS v#xL, ordinality#xL AS o#xL]
    :              +- Generate unnest(outer(arr#x), WITH ORDINALITY), false, [col#xL, ordinality#xL]
    :                 +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tu
-      +- View (`spark_catalog`.`default`.`tu`, [id#xL, arr#x])
+   +- SubqueryAlias tu
+      +- View (`tu`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<bigint>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<bigint>) else array(id#xL, (id#xL + cast(1 as bigint))) AS arr#x]
                +- Range (0, 6, step=1)
@@ -3047,8 +3047,8 @@ Project [id#xL, w#xL, k#x]
    :           +- Project [col#xL AS v#xL]
    :              +- Generate unnest(outer(arr#x)), false, [col#xL]
    :                 +- OneRowRelation
-   +- SubqueryAlias spark_catalog.default.tun
-      +- View (`spark_catalog`.`default`.`tun`, [id#xL, arr#x])
+   +- SubqueryAlias tun
+      +- View (`tun`, [id#xL, arr#x])
          +- Project [cast(id#xL as bigint) AS id#xL, cast(arr#x as array<bigint>) AS arr#x]
             +- Project [id#xL, if (((id#xL % cast(3 as bigint)) = cast(0 as bigint))) cast(array() as array<bigint>) else array(id#xL, cast(null as bigint)) AS arr#x]
                +- Range (0, 6, step=1)
@@ -4007,28 +4007,28 @@ DropTableCommand `spark_catalog`.`default`.`t4`, false, true, false
 -- !query
 DROP VIEW tm
 -- !query analysis
-DropTableCommand `spark_catalog`.`default`.`tm`, false, true, false
+DropTempViewCommand tm, false
 
 
 -- !query
 DROP VIEW tq
 -- !query analysis
-DropTableCommand `spark_catalog`.`default`.`tq`, false, true, false
+DropTempViewCommand tq, false
 
 
 -- !query
 DROP VIEW tqa
 -- !query analysis
-DropTableCommand `spark_catalog`.`default`.`tqa`, false, true, false
+DropTempViewCommand tqa, false
 
 
 -- !query
 DROP VIEW tu
 -- !query analysis
-DropTableCommand `spark_catalog`.`default`.`tu`, false, true, false
+DropTempViewCommand tu, false
 
 
 -- !query
 DROP VIEW tun
 -- !query analysis
-DropTableCommand `spark_catalog`.`default`.`tun`, false, true, false
+DropTempViewCommand tun, false

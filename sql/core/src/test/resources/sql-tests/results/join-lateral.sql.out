@@ -32,7 +32,7 @@ struct<>
 
 
 -- !query
-CREATE VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP())
+CREATE TEMPORARY VIEW tm(id, m) AS VALUES (1, MAP('a', 1)), (2, MAP())
 -- !query schema
 struct<>
 -- !query output
@@ -40,7 +40,7 @@ struct<>
 
 
 -- !query
-CREATE VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
+CREATE TEMPORARY VIEW tq AS SELECT id, IF(id % 3 = 0, array(),
   array(named_struct('n', named_struct('a', id), 'c', CAST(NULL AS BIGINT)))) AS arr FROM range(0, 6)
 -- !query schema
 struct<>
@@ -49,7 +49,7 @@ struct<>
 
 
 -- !query
-CREATE VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
+CREATE TEMPORARY VIEW tqa AS SELECT id, IF(id % 3 = 0, array(),
   array(named_struct('n', array(named_struct('a', id)), 'c', CAST(NULL AS BIGINT)))) AS arr
   FROM range(0, 6)
 -- !query schema
@@ -59,7 +59,7 @@ struct<>
 
 
 -- !query
-CREATE VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6)
+CREATE TEMPORARY VIEW tu AS SELECT id, IF(id % 3 = 0, array(), array(id, id + 1)) AS arr FROM range(0, 6)
 -- !query schema
 struct<>
 -- !query output
@@ -67,7 +67,7 @@ struct<>
 
 
 -- !query
-CREATE VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6)
+CREATE TEMPORARY VIEW tun AS SELECT id, IF(id % 3 = 0, array(), array(id, NULL)) AS arr FROM range(0, 6)
 -- !query schema
 struct<>
 -- !query output
