@@ -71,7 +71,7 @@ object SparkSessionUtils extends Logging {
    * spelling such as `2048m` for `2g` is still reported.
    *
    * Flow-level settings are not filtered: a flow that sets a configuration the session cannot
-   * modify fails before it is analyzed (see `FlowAnalysis.createFlowFunctionFromLogicalPlan`).
+   * modify fails before it is analyzed (see `FlowAnalysis.createFlowFunctionFromPlanBuilder`).
    */
   def modifiablePipelineConfs(
       spark: SparkSession,

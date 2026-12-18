@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 import scala.collection.immutable.ListMap
 
 import org.apache.logging.log4j.Level
@@ -64,14 +66,22 @@ class StaticFlowConfSuite extends ExecutionTest with SharedSparkSession {
     spark.catalog.tableExists(fullyQualifiedIdentifier(name).toString)
 
   test("SPARK-61825: a flow-level static conf fails the flow before it is analyzed") {
+    val plan = spark.sessionState.sqlParser.parsePlan(
+      "SELECT reflect('java.lang.System', 'getProperty', 'java.version') AS v")
+    // The flow's plan is built when the flow is analyzed, as for a flow defined over Spark
+    // Connect, where building the plan may already analyze parts of it.
+    val planBuilt = new AtomicBoolean(false)
     val ctx = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         "mv",
-        query = sqlFlowFunc(spark,
-          "SELECT reflect('java.lang.System', 'getProperty', 'java.version') AS v"),
+        query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          planBuilt.set(true)
+          plan
+        },
         sqlConf = Map(allowListKey -> ".*"))
     }
     assertFlowRejected(runAndGetErrors(ctx), "CANNOT_MODIFY_STATIC_CONFIG", allowListKey)
+    assert(!planBuilt.get, "the flow's plan was built before its static conf was rejected")
     assert(!tableExists("mv"))
   }
 
