@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.nio.charset.StandardCharsets
+
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -27,6 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjectio
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Unit tests for regular expression (regexp) related SQL expressions.
@@ -395,6 +398,70 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       RegExpReplace(Literal("a😀b"), Literal("b"), Literal("Z"), Literal(3)),
       "a😀Z")
     // scalastyle:on nonascii
+  }
+
+  test("regexp_replace keeps invalid UTF-8 bytes outside the matches") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    def check(source: String, regexp: String, rep: String, expected: String, pos: Int = 1): Unit =
+      checkEvaluation(
+        RegExpReplace(s, Literal(regexp), Literal(rep), Literal(pos)),
+        fromHex(expected),
+        create_row(fromHex(source)))
+
+    // Invalid bytes before, between and after the matches.
+    check("E92020" + "61E820" + "62FF", "\\s+", " ", "E920" + "61E820" + "62FF")
+    check("4A6F73E9202050E972657A", "\\s+", " ", "4A6F73E92050E972657A")
+    check("4A6F73E82050E872657A", "\\s+", " ", "4A6F73E82050E872657A")
+    // No match.
+    check("4A6F73E9", "x", "y", "4A6F73E9")
+    // Position out of range, and a position after invalid bytes.
+    check("4A6F73E9", "J", "y", "4A6F73E9", pos = 6)
+    check("E96161", "a", "b", "E96162", pos = 3)
+    // Truncated multi-byte sequences next to a match.
+    check("61E9802D62", "-", "_", "61E9805F62")
+    check("2DE980", "-", "_", "5FE980")
+    check("F09F982D", "-", "_", "F09F985F")
+    // An encoded surrogate, which the UTF-8 decoder reads as ill-formed subsequences.
+    check("EDA0802D", "-", "_", "EDA0805F")
+    check("2DEDA0", "-", "_", "5FEDA0")
+    // A valid supplementary character, an encoded U+FFFD and an invalid byte.
+    check("F09F9880EFBFBDE92D", "-", "_", "F09F9880EFBFBDE95F")
+    // Invalid bytes inside a match are replaced with the replacement text; each ill-formed
+    // subsequence matches as one U+FFFD.
+    check("61E962", "a.b", "X", "58")
+    check("E98061", "^.a$", "X", "58")
+    check("E961", "\\x{FFFD}", "?", "3F61")
+    // Group references keep the bytes they capture, including from a lookbehind.
+    check("61E962", "a(.)b", "[$1]", "5BE95D")
+    check("61E962", "a(?<x>.)b", "${x}", "E9")
+    check("61E962", "a(.)b", "\\$1$10", "2431E930")
+    check("E961", "(?<=(.))a", "$1", "E9E9")
+    check("E961", "(x)?a", "[$1]", "E95B5D")
+  }
+
+  test("regexp_replace maps every ill-formed UTF-8 subsequence to its own bytes") {
+    // Prefixes every code point with a 0x01 marker. Splitting the result at the markers must
+    // give the input split into the bytes of each code point of the decoded input.
+    val alphabet = Seq(0x41, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC2, 0xDF, 0xE0, 0xE1,
+      0xED, 0xEF, 0xF0, 0xF4, 0xF5, 0xFF).map(_.toByte)
+    def sequences(length: Int): Iterator[Seq[Byte]] = if (length == 0) {
+      Iterator(Seq.empty)
+    } else {
+      sequences(length - 1).flatMap(prefix => alphabet.map(prefix :+ _))
+    }
+    val expr = RegExpReplace($"s".string.at(0), Literal("(?s)."), Literal("\u0001$0"))
+    (1 to 4).iterator.flatMap(sequences).foreach { input =>
+      val source = UTF8String.fromBytes(input.toArray)
+      val result = expr.eval(create_row(source)).asInstanceOf[UTF8String].getBytes
+      val pieces = new String(result, StandardCharsets.ISO_8859_1).split("\u0001", -1).drop(1)
+        .map(_.getBytes(StandardCharsets.ISO_8859_1))
+      val codePoints = source.toString.codePoints().toArray.map(Character.toString)
+      val clue = input.map("%02X".format(_)).mkString
+      assert(pieces.flatten.toSeq == input, clue)
+      assert(pieces.map(new String(_, StandardCharsets.UTF_8)).toSeq == codePoints.toSeq, clue)
+    }
   }
 
   test("SPARK-22570: RegExpReplace should not create a lot of global variables") {
