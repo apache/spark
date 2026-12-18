@@ -918,15 +918,18 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
   test("SPARK-62935: Redact the properties of job and stage events in the slow event log") {
     val (secretKey, secretValue) =
       ("spark.executorEnv.HADOOP_CREDSTORE_PASSWORD", "secret_password")
+    val (localKey, localValue) = ("spark.sql.test.token", "abc123")
     sc = new SparkContext("local", "SparkListenerSuite", new SparkConf()
       .set(LISTENER_BUS_LOG_SLOW_EVENT_ENABLED, true)
       .set(LISTENER_BUS_LOG_SLOW_EVENT_TIME_THRESHOLD, 0L)
+      .set(SECRET_REDACTION_PATTERN.key, "(?i)password|token")
       .set(secretKey, secretValue))
     val testAppender = new LogAppender("slow events")
     withLogAppender(testAppender) {
       // A SQL execution sets the configs of its session, which include the SparkConf, as local
       // properties, so they become the properties of its jobs and stages.
       sc.setLocalProperty(secretKey, secretValue)
+      sc.setLocalProperty(localKey, localValue)
       sc.parallelize(1 to 10).count()
       sc.listenerBus.waitUntilEmpty()
     }
@@ -937,6 +940,7 @@ class SparkListenerSuite extends SparkFunSuite with LocalSparkContext with Match
       slowEventMessages.foreach { message =>
         assert(message.contains(s"$secretKey=${Utils.REDACTION_REPLACEMENT_TEXT}"))
         assert(!message.contains(secretValue))
+        assert(message.contains(s"$localKey=${Utils.REDACTION_REPLACEMENT_TEXT}"))
       }
     }
   }
