@@ -1245,11 +1245,21 @@ class Analyzer(
         case a: AttributeReference => attrMap.getOrElse(a, a)
       }
 
+      // HAVING is evaluated before the window functions of the SELECT list. If there are any,
+      // keep the HAVING so that `ExtractWindowExpressions` puts the Filter between the Aggregate
+      // and the Window operators, as it does for a plain GROUP BY. A Filter here would end up
+      // above the Window operators, so the window functions would see the groups HAVING removes.
+      val having =
+        if (aggregate.aggregateExpressions.exists(WindowExpression.hasWindowExpression)) {
+          UnresolvedHaving(newCond, newChild)
+        } else {
+          Filter(newCond, newChild)
+        }
+
       if (extraAggExprs.isEmpty) {
-        Filter(newCond, newChild)
+        having
       } else {
-        Project(newChild.output.dropRight(extraAggExprs.length),
-          Filter(newCond, newChild))
+        Project(newChild.output.dropRight(extraAggExprs.length), having)
       }
     }
 
@@ -4071,8 +4081,16 @@ class Analyzer(
         val (windowExpressions, aggregateExpressions) = extract(aggregateExprs, groupingExprs)
         // Create an Aggregate operator to evaluate aggregation functions.
         val withAggregate = Aggregate(groupingExprs, aggregateExpressions, child)
-        // Add a Filter operator for conditions in the Having clause.
-        val withFilter = Filter(condition, withAggregate)
+        // Add a Filter operator for conditions in the Having clause. HAVING is evaluated before
+        // the window functions, so it cannot reference their results. The HAVING of GROUPING
+        // SETS, ROLLUP and CUBE can have resolved such a reference against the SELECT list, so
+        // make it unresolved again: it then fails to resolve as it does for a plain GROUP BY.
+        val windowOutput = AttributeSet(windowExpressions.map(_.toAttribute))
+        val havingCondition = condition.transform {
+          case a: AttributeReference if windowOutput.contains(a) =>
+            UnresolvedAttribute.quoted(a.name)
+        }
+        val withFilter = Filter(havingCondition, withAggregate)
         val withWindow = addWindow(windowExpressions, withFilter)
 
         // Finally, generate output columns according to the original projectList.
