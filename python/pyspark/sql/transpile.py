@@ -1118,8 +1118,8 @@ class CatalystTranspiler(AbstractTranspiler):
                 function_body = [ast.Return(value=None)]
             case ast.Expr():
                 raise UnsupportedOperationException(
-                    "an expression statement with no `return` can raise at runtime, "
-                    "so the transpiler falls back to interpreted Python"
+                    "a function body with no `return` or `pass` is not supported by the "
+                    "transpiler, falling back to interpreted Python"
                 )
         # Refuse variants whose body category does not MATCH the declared
         # return type's category. Two distinct failure modes hide here:

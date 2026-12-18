@@ -3143,7 +3143,7 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             self.assertEqual([2, None], [r[0] for r in projected.collect()])
 
             _, reasons = self._fallback_reason(doc_expr)
-            self.assertIn("can raise at runtime", reasons)
+            self.assertIn("with no `return` or `pass` is not supported", reasons)
 
     def test_udf_transpile_implicit_none_expression_body_falls_back(self):
         # An expression statement can raise in Python, so lowering it to NULL would
@@ -3161,7 +3161,7 @@ class UDFTranspileUnitTests(ReusedSQLTestCase):
             ]:
                 with self.subTest(func=name):
                     u, reasons = self._fallback_reason(func)
-                    self.assertIn("can raise at runtime", reasons)
+                    self.assertIn("with no `return` or `pass` is not supported", reasons)
                     with self.assertRaises(Exception) as plain:
                         func(rows[0][0])
                     self.assertEqual(error, type(plain.exception).__name__)
