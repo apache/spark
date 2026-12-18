@@ -705,7 +705,8 @@ object DataSource extends Logging {
       logWarning(log"The data source ${MDC(DATA_SOURCE, provider)} is deprecated since " +
         log"Spark 4.5, together with the Hive ORC implementation that it selects regardless " +
         log"of ${MDC(CONFIG, SQLConf.ORC_IMPLEMENTATION.key)}. Use the 'orc' data source " +
-        log"instead.")
+        log"instead. Tables created with the deprecated provider keep using the Hive ORC " +
+        log"implementation until they are recreated with 'USING orc'.")
     }
   }
 
@@ -725,8 +726,9 @@ object DataSource extends Logging {
   }
 
   /**
-   * SPARK-44677: whether the native ORC format can append to a table of the Hive ORC format, for
-   * a seamless migration from the deprecated Hive ORC implementation to the native one.
+   * SPARK-44677: whether a write that specifies the native ORC format can append to a table of
+   * the Hive ORC format, for a seamless migration from the deprecated Hive ORC implementation.
+   * The append still writes with the table's format.
    */
   private[sql] def isHiveOrcMigrationAppend(
       tableFormat: Class[_], writeFormat: Class[_]): Boolean =

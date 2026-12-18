@@ -228,6 +228,16 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
         checkAnswer(spark.table("t"), Seq(Row(0L), Row(1L)))
         val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
         assert(table.provider.contains("org.apache.spark.sql.hive.orc"))
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.range(2).write.format("parquet").mode("append").saveAsTable("t")
+          },
+          condition = "TABLE_FORMAT_MISMATCH",
+          sqlState = "42KD7",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t`",
+            "specifiedFormat" -> "'parquet'",
+            "existingFormat" -> "'org.apache.spark.sql.hive.orc'"))
       }
       // The other way around is still rejected.
       withTable("t") {
@@ -243,6 +253,30 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
             "tableName" -> "`spark_catalog`.`default`.`t`",
             "specifiedFormat" -> "'org.apache.spark.sql.hive.orc'",
             "existingFormat" -> "'orc'"))
+      }
+    }
+    // A table created with `orc` under `spark.sql.orc.impl=hive` has the Hive ORC format, but only
+    // a table created with a Hive ORC data source name accepts native ORC appends.
+    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+      val nativeOrc = "org.apache.spark.sql.execution.datasources.orc"
+      Seq(
+        nativeOrc,
+        s"$nativeOrc.DefaultSource",
+        s"$nativeOrc.OrcFileFormat",
+        "org.apache.spark.sql.execution.datasources.v2.orc.OrcDataSourceV2").foreach { provider =>
+        withTable("t") {
+          sql("CREATE TABLE t (id BIGINT) USING orc")
+          checkError(
+            exception = intercept[AnalysisException] {
+              spark.range(2).write.format(provider).mode("append").saveAsTable("t")
+            },
+            condition = "TABLE_FORMAT_MISMATCH",
+            sqlState = "42KD7",
+            parameters = Map(
+              "tableName" -> "`spark_catalog`.`default`.`t`",
+              "specifiedFormat" -> s"'$provider'",
+              "existingFormat" -> "'orc'"))
+        }
       }
     }
   }

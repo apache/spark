@@ -10907,8 +10907,8 @@ object SQLConf {
       DeprecatedConfig(XML_VARIANT_RESPECT_INFER_SCHEMA.key, "4.4",
         "Use the 'variantPrimitivesAsString' XML option instead."),
       DeprecatedConfig(ORC_IMPLEMENTATION.key, "4.5",
-        "So is the Hive ORC implementation that its value 'hive' selects. " +
-          "Use the default value 'native' instead.")
+        "The Hive ORC implementation that its value 'hive' selects is deprecated as well. " +
+          "The default 'native' implementation is used when this config is not set.")
     )
 
     Map(configs.map { cfg => cfg.key -> cfg } : _*)
