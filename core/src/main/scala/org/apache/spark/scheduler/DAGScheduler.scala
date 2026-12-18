@@ -331,6 +331,15 @@ private[spark] class DAGScheduler(
    */
   private val shuffleFileLostEpoch = new HashMap[String, Long]
 
+  /**
+   * Per (executor, shuffleId) fence for reliably-stored shuffles: lets the first FetchFailed for
+   * such a shuffle pass `shuffleFileLostEpoch` once, while still fencing its duplicates.
+   */
+  private val reliableShuffleFileLostEpoch = new HashMap[(String, Int), Long]
+
+  /** VisibleForTest. Number of live reliable-loss fence entries. */
+  private[scheduler] def reliableShuffleFileLostEpochSize: Int = reliableShuffleFileLostEpoch.size
+
   private [scheduler] val outputCommitCoordinator = env.outputCommitCoordinator
 
   // A closure serializer that we reuse.
@@ -779,7 +788,10 @@ private[spark] class DAGScheduler(
           log"(${MDC(CREATION_SITE, rdd.getCreationSite)}) as input to " +
           log"shuffle ${MDC(SHUFFLE_ID, shuffleDep.shuffleId)}")
         tracker.registerShuffle(shuffleDep.shuffleId, rdd.partitions.length,
-          shuffleDep.partitioner.numPartitions, jobId)
+          shuffleDep.partitioner.numPartitions, jobId,
+          // Per-shuffle handle wins; empty falls back to the app-global flag.
+          isReliablyStored = shuffleDep.shuffleHandle.reliablyStored.orElse(
+            sc.shuffleDriverComponents.supportsReliableStorage()))
       }
     }
     stage
@@ -879,6 +891,10 @@ private[spark] class DAGScheduler(
     // backstop against that being bypassed.
     if (shuffleDep.shuffleMergeEnabled) {
       throw pipelinedUnsupportedError("push-based shuffle merge as a pipelined shuffle")
+    }
+    // Only the map output tracker honors reliablyStored, so reject a value it would ignore here.
+    if (shuffleDep.shuffleHandle.reliablyStored.isPresent) {
+      throw pipelinedUnsupportedError("an explicit reliablyStored value on a pipelined shuffle")
     }
     // A reliable RDD checkpoint in a member's within-stage chain (producer OR consumer side) is
     // rejected in checkPipelinedJobSupported, at job submission before any stage is
@@ -1318,12 +1334,11 @@ private[spark] class DAGScheduler(
         // This is a point-in-time check at job submission. If a materialized prefix's output were
         // LOST after this classification but before the pipelined suffix finished (executor loss),
         // the prefix would need to re-run while the gang holds all slots -- the very deadlock this
-        // shape check forbids. That is safe here for two reasons: (1) the only supported deployment
-        // is single-executor local mode, where executor loss does not occur in normal operation;
-        // and (2) if a FetchFailed did strip the prefix, handleTaskCompletion routes it to a
-        // WHOLE-GROUP abort (the failing stage is a pipelined group member), not a lone-stage
-        // resubmit into the held slots. A caller must rematerialize lost prefixes before retrying;
-        // the SQL channel rules exclude this mixed shape.
+        // shape check forbids. That is still safe here: in single-executor local mode executor
+        // loss does not occur in normal operation, and in any deployment a FetchFailed on a
+        // pipelined group member routes through handleTaskCompletion to a WHOLE-GROUP abort
+        // (freeing the gang's slots), never a lone-stage resubmit into held slots. A caller that
+        // retries must rematerialize lost prefixes or rerun with ordinary shuffles.
         if (mapOutputTracker.getNumAvailableOutputs(sd.shuffleId) != sd.rdd.partitions.length) {
           hasUnmaterialized = true
         }
@@ -1759,6 +1774,8 @@ private[spark] class DAGScheduler(
                 }
                 for ((k, v) <- shuffleIdToMapStage.find(_._2 == stage)) {
                   shuffleIdToMapStage.remove(k)
+                  // Retire this shuffle's reliable-loss fences.
+                  reliableShuffleFileLostEpoch.filterInPlace { case ((_, id), _) => id != k }
                 }
                 if (waitingStages.contains(stage)) {
                   logDebug("Removing stage %d from waiting set.".format(stageId))
@@ -1772,6 +1789,12 @@ private[spark] class DAGScheduler(
                 // Terminal stages normally drain notifications before their StageCompleted event.
                 discardPipelinedTaskCompletions(stage)
                 dependentStageMap.values.foreach(_.parents -= stage)
+                if (isPipelinedGroupMember(stage)) {
+                  taskScheduler match {
+                    case impl: TaskSchedulerImpl => impl.clearPipelinedStageExecutorLoss(stageId)
+                    case _ =>
+                  }
+                }
               }
               // data structures based on StageId
               stageIdToStage -= stageId
@@ -2362,7 +2385,11 @@ private[spark] class DAGScheduler(
    * profile -- a group is required to be single-profile) minus what OTHER work (other jobs) has
    * outstanding -- running plus enqueued -- in that profile. Counting enqueued, not just running,
    * tasks charges a busy neighbor's queued backlog against capacity too, so a group is not admitted
-   * against slots other work is already committed to. Fails the job via `listener` with no retry --
+   * against slots other work is already committed to. A task that is running on a decommissioning
+   * executor is not charged, because that executor's slots are no longer part of the capacity. If
+   * its work has to run on another executor instead, it is charged again and competes with a group
+   * admitted in between (see `TaskSchedulerImpl.outstandingTasksForOtherWorkInProfile`).
+   * Fails the job via `listener` with no retry --
    * a transient shortfall is the caller's to retry (e.g. the streaming batch loop reruns it).
    * Returns true (job failed) if it does not fit.
    *
@@ -2392,11 +2419,9 @@ private[spark] class DAGScheduler(
     }
     val rp = sc.resourceProfileManager.defaultResourceProfile
     val demand = pipelinedJobConcurrentTaskDemand(finalRDD, partitions.length)
-    val totalSlots = maxConcurrentTasksForProfile(rp.id)
     // No stage of this job exists yet, so it has no outstanding tasks of its own to exclude; only
     // other concurrent jobs' outstanding demand is charged, resource-profile-scoped.
-    val outstandingForOthers = outstandingTasksForOtherWork(rp.id, Set.empty)
-    val freeSlots = math.max(0, totalSlots - outstandingForOthers)
+    val freeSlots = pipelinedGroupFreeSlots(rp.id, Set.empty)
     if (demand > freeSlots) {
       logWarning(log"Rejecting job ${MDC(JOB_ID, jobId)}: pipelined stage group needs " +
         log"${MDC(NUM_TASKS, demand)} concurrent task slots but only " +
@@ -2423,8 +2448,9 @@ private[spark] class DAGScheduler(
   }
 
   /**
-   * Outstanding tasks (running plus enqueued) in the given resource profile, for work OTHER than
-   * the stages in `excludeStageIds`. Counting enqueued tasks, not just running ones, means a busy
+   * Outstanding tasks (enqueued tasks, plus running tasks except those on a decommissioning
+   * executor) in the given resource profile, for work OTHER than the stages in
+   * `excludeStageIds`. Counting enqueued tasks, not just running ones, means a busy
    * neighbor's queued backlog is charged against capacity too, so a group is not admitted against
    * slots that other work is already committed to using. Resource-profile-scoped to match
    * `maxConcurrentTasksForProfile`. Extracted as a seam so tests can control occupancy without
@@ -2435,6 +2461,34 @@ private[spark] class DAGScheduler(
       case impl: TaskSchedulerImpl =>
         impl.outstandingTasksForOtherWorkInProfile(rpId, excludeStageIds)
       case _ => 0
+    }
+
+  /**
+   * The slots of the given resource profile that are free for a pipelined group: the total
+   * capacity minus the outstanding tasks of work other than the stages in `excludeStageIds`.
+   *
+   * The outstanding tasks are read BEFORE the capacity, because an executor can start
+   * decommissioning between the two reads. In this order its running tasks are then still charged
+   * while its slots are already left out of the capacity, which understates the free slots. In the
+   * other order its slots would still be counted while its tasks are already left out, which
+   * overstates the free slots and could admit a group that does not fit. The order relies on
+   * `CoarseGrainedSchedulerBackend.decommissionExecutors` recording a decommission in the task
+   * scheduler and in the backend while it holds both locks, so each read sees both records or
+   * neither.
+   */
+  private def pipelinedGroupFreeSlots(rpId: Int, excludeStageIds: Set[Int]): Int = {
+    val outstandingForOthers = outstandingTasksForOtherWork(rpId, excludeStageIds)
+    math.max(0, maxConcurrentTasksForProfile(rpId) - outstandingForOthers)
+  }
+
+  /**
+   * Whether any non-driver executor with a live task in `stageIds` has gone inactive (or a stage
+   * in `stageIds` already aborted on executor loss). Extracted as a seam for unit tests.
+   */
+  protected def hasLostExecutorWithLiveTask(stageIds: scala.collection.Set[Int]): Boolean =
+    taskScheduler match {
+      case impl: TaskSchedulerImpl => impl.hasLostExecutorWithLiveTask(stageIds)
+      case _ => false
     }
 
   /**
@@ -4185,9 +4239,11 @@ private[spark] class DAGScheduler(
           // external shuffle service, an ExecutorLost would NOT clean these, so this is the only
           // proactive channel). Safe for the pipelined shuffle itself: it registers no map outputs
           // in the tracker, so this can only strip regular/durable outputs.
-          unregisterOutputsOnFetchFailedExecutor(bmAddress, task)
-          abortStage(failedStage,
-            s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+          unregisterOutputsOnFetchFailedExecutor(bmAddress, task, shuffleId, mapIndex)
+          val abortMessage =
+            s"A pipelined group member failed with a fetch failure: $failureMessage"
+          abortStage(
+            failedStage, abortMessage, Some(new PipelinedGroupLostException(abortMessage)))
         } else {
           val ignoreStageFailure = ignoreDecommissionFetchFailure &&
             isExecutorDecommissioningOrDecommissioned(taskScheduler, bmAddress)
@@ -4230,8 +4286,10 @@ private[spark] class DAGScheduler(
             // resubmit of the transient producer, which -- as the group-atomic branch's comment
             // explains -- is never valid and would deadlock the group. So abort the group here
             // instead, matching the group-atomic branch's outcome, and skip both.
-            abortStage(failedStage,
-              s"A pipelined group member failed with a fetch failure: $failureMessage", None)
+            val abortMessage =
+              s"A pipelined group member failed with a fetch failure: $failureMessage"
+            abortStage(
+              failedStage, abortMessage, Some(new PipelinedGroupLostException(abortMessage)))
           } else {
             if (mapStage.rdd.isBarrier()) {
               // Mark all the map as broken in the map stage, to ensure retry all the tasks on
@@ -4321,7 +4379,7 @@ private[spark] class DAGScheduler(
           }
 
           // TODO: mark the executor as failed only if there were lots of fetch failures on it
-          unregisterOutputsOnFetchFailedExecutor(bmAddress, task)
+          unregisterOutputsOnFetchFailedExecutor(bmAddress, task, shuffleId, mapIndex)
         }
 
       case failure: TaskFailedReason if task.isBarrier =>
@@ -4844,9 +4902,9 @@ private[spark] class DAGScheduler(
    * Responds to an executor being lost. This is called inside the event loop, so it assumes it can
    * modify the scheduler's internal state. Use executorLost() to post a loss event from outside.
    *
-   * We will also assume that we've lost all shuffle blocks associated with the executor if the
-   * executor serves its own blocks (i.e., we're not using an external shuffle service), or the
-   * entire Standalone worker is lost.
+   * We will also assume that we've lost all non-reliably-stored shuffle blocks associated with the
+   * executor if the executor serves its own blocks (i.e., we're not using an external shuffle
+   * service), or the entire Standalone worker is lost.
    */
   private[scheduler] def handleExecutorLost(
       execId: String,
@@ -4854,13 +4912,20 @@ private[spark] class DAGScheduler(
     // if the cluster manager explicitly tells us that the entire worker was lost, then
     // we know to unregister shuffle output.  (Note that "worker" specifically refers to the process
     // from a Standalone cluster, where the shuffle service lives in the Worker.)
-    val fileLost = !sc.shuffleDriverComponents.supportsReliableStorage() &&
-      (workerHost.isDefined || !env.blockManager.externalShuffleServiceEnabled)
+    // Skip it if nothing is removable: the global flag is on, no host was lost under push-based
+    // shuffle (its merge results must go), and every registered shuffle is reliably stored. The
+    // cheap checks run first so the shuffle registry is walked only when it decides the outcome.
+    // TODO(SPARK-61465): that host pass still bumps the epoch when the host held nothing.
+    val fileLost = (workerHost.isDefined || !env.blockManager.externalShuffleServiceEnabled) &&
+      !(sc.shuffleDriverComponents.supportsReliableStorage() &&
+        (workerHost.isEmpty || !pushBasedShuffleEnabled) &&
+        !mapOutputTracker.hasUnreliablyStoredShuffle)
     removeExecutorAndUnregisterOutputs(
       execId = execId,
       fileLost = fileLost,
       hostToUnregisterOutputs = workerHost,
-      maybeEpoch = None)
+      maybeEpoch = None,
+      respectReliablyStored = true)
   }
 
   /**
@@ -4872,11 +4937,20 @@ private[spark] class DAGScheduler(
    * ExecutorLost does not clean them, so FetchFailed is the only proactive channel). No-op when
    * `bmAddress` is null. Safe for a pipelined shuffle: it registers no map outputs in the tracker,
    * so this can only strip regular/durable outputs.
+   *
+   * The failed shuffle is cleaned even if reliably stored, except on a merged-chunk failure at
+   * the push merger (`mapIndex == -1`), which says nothing about the reliable map output.
    */
   private def unregisterOutputsOnFetchFailedExecutor(
-      bmAddress: BlockManagerId, task: Task[_]): Unit = {
+      bmAddress: BlockManagerId,
+      task: Task[_],
+      shuffleId: Int,
+      mapIndex: Int): Unit = {
     // TODO: mark the executor as failed only if there were lots of fetch failures on it
     if (bmAddress != null) {
+      val isMergedChunkFailure = mapIndex == -1 &&
+        bmAddress.executorId == BlockManagerId.SHUFFLE_MERGER_IDENTIFIER
+      val failedShuffleId = if (isMergedChunkFailure) None else Some(shuffleId)
       val externalShuffleServiceEnabled = env.blockManager.externalShuffleServiceEnabled
       val isHostDecommissioned = taskScheduler
         .getExecutorDecommissionState(bmAddress.executorId)
@@ -4905,7 +4979,9 @@ private[spark] class DAGScheduler(
         // proceed with unconditional removal of shuffle outputs from all executors on that
         // host, including from those that we still haven't confirmed as lost due to heartbeat
         // delays.
-        ignoreShuffleFileLostEpoch = isHostDecommissioned)
+        ignoreShuffleFileLostEpoch = isHostDecommissioned,
+        respectReliablyStored = true,
+        failedShuffleId = failedShuffleId)
     }
   }
 
@@ -4918,17 +4994,24 @@ private[spark] class DAGScheduler(
    *   with the executor; this happens if the executor serves its own blocks (i.e., we're not
    *   using an external shuffle service), the entire Standalone worker is lost, or a FetchFailed
    *   occurred (in which case we presume all shuffle data related to this executor to be lost).
+   *   When `respectReliablyStored` is also true, reliably stored map output is kept and only the
+   *   rest is treated as lost, except the failed shuffle on a map-output FetchFailed.
    * @param hostToUnregisterOutputs (optional) executor host if we're unregistering all the
    *   outputs on the host
    * @param maybeEpoch (optional) the epoch during which the failure was caught (this prevents
    *   reprocessing for follow-on fetch failures)
+   * @param ignoreShuffleFileLostEpoch if true, skip the shuffleFileLostEpoch fence.
+   * @param respectReliablyStored if true, keep reliably-stored shuffles' map output.
+   * @param failedShuffleId (optional) on a FetchFailed, the shuffle to clean even if reliable.
    */
   private def removeExecutorAndUnregisterOutputs(
       execId: String,
       fileLost: Boolean,
       hostToUnregisterOutputs: Option[String],
       maybeEpoch: Option[Long] = None,
-      ignoreShuffleFileLostEpoch: Boolean = false): Unit = {
+      ignoreShuffleFileLostEpoch: Boolean = false,
+      respectReliablyStored: Boolean = false,
+      failedShuffleId: Option[Int] = None): Unit = {
     val currentEpoch = maybeEpoch.getOrElse(mapOutputTracker.getEpoch)
     logDebug(s"Considering removal of executor $execId; " +
       s"fileLost: $fileLost, currentEpoch: $currentEpoch")
@@ -4952,27 +5035,56 @@ private[spark] class DAGScheduler(
       clearCacheLocs()
     }
     if (fileLost) {
-      // When the fetch failure is for a merged shuffle chunk, ignoreShuffleFileLostEpoch is true
-      // and so all the files will be removed.
-      val remove = if (ignoreShuffleFileLostEpoch) {
-        true
-      } else if (!shuffleFileLostEpoch.contains(execId) ||
-        shuffleFileLostEpoch(execId) < currentEpoch) {
-        shuffleFileLostEpoch(execId) = currentEpoch
-        true
-      } else {
-        false
+      // A FetchFailed for a reliable shuffle may pass a rejecting executor fence once per epoch.
+      // The cleanup that set the fence (an executor loss, or another shuffle's FetchFailed) kept
+      // that shuffle, so it must still be cleaned when proven gone.
+      val passesExecutorFence = ignoreShuffleFileLostEpoch ||
+        !shuffleFileLostEpoch.contains(execId) ||
+        shuffleFileLostEpoch(execId) < currentEpoch
+      val reliableFetchFailedBypass = !passesExecutorFence && failedShuffleId.exists { id =>
+        mapOutputTracker.isReliablyStored(id) &&
+          reliableShuffleFileLostEpoch.get((execId, id)).forall(_ < currentEpoch)
       }
-      if (remove) {
-        hostToUnregisterOutputs match {
+      if (passesExecutorFence || reliableFetchFailedBypass) {
+        // A bypass cleans only the failed shuffle, so recomputed co-located output survives.
+        val outcome = hostToUnregisterOutputs match {
           case Some(host) =>
             logInfo(log"Shuffle files lost for host: ${MDC(HOST, host)} (epoch " +
               log"${MDC(EPOCH, currentEpoch)}")
-            mapOutputTracker.removeOutputsOnHost(host)
+            failedShuffleId match {
+              case None => mapOutputTracker.removeOutputsOnHost(host, respectReliablyStored)
+              case failed =>
+                mapOutputTracker.removeOutputsOnHost(host, respectReliablyStored, failed,
+                  restrictToFailedShuffle = reliableFetchFailedBypass)
+            }
           case None =>
-              logInfo(log"Shuffle files lost for executor: ${MDC(EXECUTOR_ID, execId)} " +
-                log"(epoch ${MDC(EPOCH, currentEpoch)})")
-            mapOutputTracker.removeOutputsOnExecutor(execId)
+            logInfo(log"Shuffle files lost for executor: ${MDC(EXECUTOR_ID, execId)} " +
+              log"(epoch ${MDC(EPOCH, currentEpoch)})")
+            failedShuffleId match {
+              case None => mapOutputTracker.removeOutputsOnExecutor(execId, respectReliablyStored)
+              case failed =>
+                mapOutputTracker.removeOutputsOnExecutor(execId, respectReliablyStored, failed,
+                  restrictToFailedShuffle = reliableFetchFailedBypass)
+            }
+        }
+        // The no-bump rule is for executor and worker loss. A FetchFailed may have just stamped
+        // executorFailureEpoch at this epoch, so without a bump, map output that later finishes
+        // on that executor would be ignored as possibly bogus until the epoch moves.
+        if (failedShuffleId.isDefined && !outcome.shouldBumpEpoch) {
+          mapOutputTracker.incrementEpoch()
+        }
+        // Only a genuine cleanup advances the executor fence. Stamp the per-shuffle fence at the
+        // executor fence so older stragglers stay fenced; skip it once the map stage is gone.
+        if (!ignoreShuffleFileLostEpoch) {
+          if (passesExecutorFence) {
+            shuffleFileLostEpoch(execId) = currentEpoch
+          }
+          failedShuffleId.filter(shuffleIdToMapStage.contains)
+            .filter(mapOutputTracker.isReliablyStored).foreach { id =>
+              val key = (execId, id)
+              val prev = reliableShuffleFileLostEpoch.getOrElse(key, Long.MinValue)
+              reliableShuffleFileLostEpoch(key) = math.max(prev, shuffleFileLostEpoch(execId))
+            }
         }
       }
     }
@@ -4982,8 +5094,8 @@ private[spark] class DAGScheduler(
    * Responds to a worker being removed. This is called inside the event loop, so it assumes it can
    * modify the scheduler's internal state. Use workerRemoved() to post a loss event from outside.
    *
-   * We will assume that we've lost all shuffle blocks associated with the host if a worker is
-   * removed, so we will remove them all from MapStatus.
+   * We will assume that we've lost all non-reliably-stored shuffle blocks associated with the
+   * host if a worker is removed, so we will remove them from MapStatus.
    *
    * @param workerId identifier of the worker that is removed.
    * @param host host of the worker that is removed.
@@ -4995,7 +5107,7 @@ private[spark] class DAGScheduler(
       message: String): Unit = {
     logInfo(log"Shuffle files lost for worker ${MDC(WORKER_ID, workerId)} " +
       log"on host ${MDC(HOST, host)}")
-    mapOutputTracker.removeOutputsOnHost(host)
+    mapOutputTracker.removeOutputsOnHost(host, respectReliablyStored = true)
     clearCacheLocs()
   }
 
@@ -5006,6 +5118,7 @@ private[spark] class DAGScheduler(
       executorFailureEpoch -= execId
     }
     shuffleFileLostEpoch -= execId
+    reliableShuffleFileLostEpoch.filterInPlace { case ((exec, _), _) => exec != execId }
 
     if (pushBasedShuffleEnabled) {
       // Only set merger locations for stages that are not yet finished and have empty mergers
@@ -5250,7 +5363,15 @@ private[spark] class DAGScheduler(
             !SparkThrowableHelper.isInternalError(st.getCondition) =>
           st
       }.getOrElse {
-        new SparkException(s"Job aborted due to stage failure: $reason", cause = exception.orNull)
+        val message = s"Job aborted due to stage failure: $reason"
+        val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException]) ||
+          (job.hasPipelinedDependency && isPipelinedGroupMember(failedStage) &&
+            jobIdToStageIds.get(job.jobId).exists(hasLostExecutorWithLiveTask))
+        if (groupLost) {
+          new PipelinedGroupLostException(message, exception.orNull)
+        } else {
+          new SparkException(message, cause = exception.orNull)
+        }
       }
       failJobAndIndependentStages(job, finalException)
     }
@@ -5596,6 +5717,15 @@ private[scheduler] class PipelinedShuffleUnsupportedException(reason: String)
     errorClass = "PIPELINED_SHUFFLE_UNSUPPORTED",
     messageParameters = scala.collection.immutable.Map("reason" -> reason),
     cause = null)
+
+/**
+ * Thrown when a pipelined stage group aborts due to executor loss, executor shutdown, or a shuffle
+ * fetch failure -- transient infrastructure failures that ordinary shuffle retries. Callers that
+ * own a replayable query (such as SQL's full-result batch collector) match on this type to fall
+ * back to ordinary shuffle without catching user or task exceptions.
+ */
+private[spark] class PipelinedGroupLostException(message: String, cause: Throwable = null)
+  extends SparkException(message, cause)
 
 /**
  * A NOT thread-safe set that only keeps the last `capacity` elements added to it.

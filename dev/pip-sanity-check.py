@@ -18,6 +18,7 @@
 import sys
 
 from pyspark.sql import SparkSession
+from pyspark.sql.types import GeometryType
 
 if __name__ == "__main__":
     spark = SparkSession.builder.appName("PipSanityCheck").getOrCreate()
@@ -26,6 +27,17 @@ if __name__ == "__main__":
     value = rdd.reduce(lambda x, y: x + y)
     if value != 4950:
         print("Value {0} did not match expected value.".format(value), file=sys.stderr)
+        sys.exit(-1)
+
+    # GEOMETRY and GEOGRAPHY types with a concrete SRID read pyspark/sql/srs_registry.csv, which
+    # only the package_data entry in python/packaging/classic/setup.py ships. SRID 32610 is known
+    # from the registry alone, so this fails when the installed package does not carry the file.
+    geometry_json = GeometryType(32610).jsonValue()
+    if geometry_json != "geometry(EPSG:32610)":
+        print(
+            "GeometryType(32610) JSON {0} did not match expected value.".format(geometry_json),
+            file=sys.stderr,
+        )
         sys.exit(-1)
     print("Successfully ran pip sanity check")
 
