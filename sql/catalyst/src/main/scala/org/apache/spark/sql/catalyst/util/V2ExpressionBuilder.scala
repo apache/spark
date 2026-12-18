@@ -222,8 +222,12 @@ class V2ExpressionBuilder(
     // Only `SpecialDatetimeValues` gives such a cast its value, so a cast left here has no V2
     // form, like `current_date()`. `build` gives a cast of 'epoch' its value first if it can.
     case c: Cast if c.specialDatetimeValue.isDefined => None
+    // A TRY up-cast holding a map cast that can fail on a duplicate key returns NULL for it, which
+    // a pushed cast would not.
     case Cast(child, dataType, _, evalMode)
-        if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
+        if evalMode == EvalMode.ANSI || (Cast.canUpCast(child.dataType, dataType) &&
+          !(evalMode == EvalMode.TRY &&
+            Cast.containsMapCastThatMayFailOnDuplicateKey(child.dataType, dataType))) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))
     case AggregateExpression(aggregateFunction, Complete, isDistinct, None, _) =>
       generateAggregateFunc(aggregateFunction, isDistinct)

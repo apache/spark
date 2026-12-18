@@ -46,7 +46,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DateType, DoubleType, FloatType, IntegerType, LongType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DateType, DoubleType, FloatType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.udf.worker.UDFWorkerSpecification
@@ -341,6 +341,31 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
           EqualTo(Abs(attrInt, failOnError = false), 6),
           IsNotNull(attrInt))), None)
     }
+  }
+
+  test("TRY_CAST of a map up-cast that can fail on a duplicate key is not translated") {
+    // BIGINT to DOUBLE is an up-cast, but it can merge map keys, e.g. 2^53 and 2^53 + 1, and
+    // TRY_CAST returns NULL for such a map where a pushed cast would not.
+    val longKeys = MapType(LongType, IntegerType)
+    val doubleKeys = MapType(DoubleType, IntegerType)
+    val m = AttributeReference("m", longKeys)()
+    val struct = AttributeReference("s", new StructType().add("m", longKeys))()
+    def isNullOfCast(
+        child: Expression, to: DataType, evalMode: EvalMode.Value): Option[V2Expression] =
+      new V2ExpressionBuilder(IsNull(Cast(child, to, None, evalMode)), true).build()
+    def isNullOfV2Cast(column: String, from: DataType, to: DataType): Option[V2Expression] = Some(
+      new Predicate("IS_NULL", Array[V2Expression](new V2Cast(FieldReference(column), from, to))))
+    assert(isNullOfCast(m, doubleKeys, EvalMode.TRY).isEmpty)
+    assert(isNullOfCast(struct, new StructType().add("m", doubleKeys), EvalMode.TRY).isEmpty)
+    // The ANSI cast fails on such a map, as a pushed cast does.
+    assert(isNullOfCast(m, doubleKeys, EvalMode.ANSI) ==
+      isNullOfV2Cast("m", longKeys, doubleKeys))
+    // TRY up-casts that can not fail on a duplicate key keep their translation.
+    val intKeys = MapType(IntegerType, IntegerType)
+    val i = AttributeReference("i", intKeys)()
+    assert(isNullOfCast(i, longKeys, EvalMode.TRY) == isNullOfV2Cast("i", intKeys, longKeys))
+    val c = AttributeReference("c", IntegerType)()
+    assert(isNullOfCast(c, LongType, EvalMode.TRY) == isNullOfV2Cast("c", IntegerType, LongType))
   }
 
   test("SPARK-36644: Push down boolean column filter") {

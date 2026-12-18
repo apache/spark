@@ -8302,8 +8302,10 @@ object SQLConf {
 
   val MAP_KEY_DEDUP_POLICY = buildConf("spark.sql.mapKeyDedupPolicy")
     .doc("The policy to deduplicate map keys in built-in functions: CreateMap, MapFromArrays, " +
-      "MapFromEntries, StringToMap, MapConcat and TransformKeys, and in a cast of a map whose " +
-      "key cast can turn distinct keys into equal ones. EXCEPTION fails the query " +
+      "MapFromEntries, StringToMap, MapConcat and TransformKeys, and in a map cast, unless " +
+      "Spark knows that its key cast keeps distinct keys distinct, as for integral widening, " +
+      "INT to DOUBLE or BOOLEAN to INT, or the keys cannot be compared, such as a struct with " +
+      "a CALENDAR INTERVAL. EXCEPTION fails the query " +
       "when duplicate keys are detected. LAST_WIN makes the last inserted key take precedence.")
     .version("3.0.0")
     .enumConf(MapKeyDedupPolicy)
@@ -8312,10 +8314,13 @@ object SQLConf {
   val LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS =
     buildConf("spark.sql.legacy.castMapAllowDuplicateKeys")
       .internal()
-      .doc("When true, a cast of a map whose key cast can turn distinct keys into equal ones, " +
-        "such as MAP<DOUBLE, INT> to MAP<INT, INT>, keeps every entry, so the result can have " +
-        "duplicate keys. When false, such a cast applies spark.sql.mapKeyDedupPolicy.")
-      .version("5.0.0")
+      .doc("When true, a map cast keeps every entry, so a key cast that turns distinct keys " +
+        "into equal ones, such as MAP<DOUBLE, INT> to MAP<INT, INT>, can return duplicate keys, " +
+        "and a TRY_CAST of a map with a key whose own cast fails returns the map with a NULL " +
+        "key. When false, a map cast applies spark.sql.mapKeyDedupPolicy unless Spark knows " +
+        "that its key cast keeps distinct keys distinct or the keys cannot be compared, and " +
+        "such a TRY_CAST returns NULL.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)

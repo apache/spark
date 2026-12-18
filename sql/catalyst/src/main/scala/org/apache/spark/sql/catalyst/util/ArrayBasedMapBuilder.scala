@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.util
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
@@ -124,11 +125,18 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 
   /**
    * Builds a [[ArrayBasedMapData]] from the given key and value array and reset this builder. The
-   * builder becomes fresh afterward and is ready to take input and build another map.
+   * builder becomes fresh afterward and is ready to take input and build another map, also when
+   * this fails, e.g. on a duplicate key, so a caller that catches the error can reuse it.
    */
   def from(keyArray: ArrayData, valueArray: ArrayData): ArrayBasedMapData = {
     assert(keyToIndex.isEmpty, "'from' can only be called with a fresh ArrayBasedMapBuilder.")
-    putAll(keyArray, valueArray)
+    try {
+      putAll(keyArray, valueArray)
+    } catch {
+      case NonFatal(e) =>
+        reset()
+        throw e
+    }
     if (keyToIndex.size == keyArray.numElements()) {
       // If there is no duplicated map keys, creates the MapData with the input key and value array,
       // as they might already in unsafe format and are more efficient.

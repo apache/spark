@@ -414,6 +414,9 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
       "AS MAP<DATE, DOUBLE>)", Map(Date.valueOf("2024-01-01") -> 2.5D), false),
     ("CAST(map('01', 1, CAST(1 + id AS STRING), 2) AS MAP<INT, INT>)", Map(1 -> 2), true),
     ("CAST(array(map(1.2D + id, 1, 1.7D, 2)) AS ARRAY<MAP<INT, INT>>)", Seq(Map(1 -> 2)), true),
+    // A case-insensitive collation, whose keys the builder orders rather than hashes.
+    ("CAST(map('a', 1, substr('A', 1 + id), 2) AS MAP<STRING COLLATE UTF8_LCASE, INT>)",
+      Map("a" -> 2), false),
     ("CAST(named_struct('m', map(timestamp_seconds(1704096000 + id), 1.5D, " +
       "timestamp_seconds(1704139200), 2.5D)) AS STRUCT<m: MAP<DATE, DOUBLE>>)",
       Row(Map(Date.valueOf("2024-01-01") -> 2.5D)), false),
@@ -427,6 +430,22 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
         SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
         withClue(s"$mode: ")(f)
+      }
+    }
+  }
+
+  test("a map cast the analyzer adds applies spark.sql.mapKeyDedupPolicy") {
+    // The UNION casts the MAP<BIGINT, INT> side to MAP<DOUBLE, INT>, and BIGINT to DOUBLE rounds
+    // 2^53 + 1 to 2^53.
+    val query = "SELECT map(9007199254740992L + id, 1, 9007199254740993L, 2) AS m FROM range(1) " +
+      "UNION ALL SELECT map(1.0D, 1) AS m"
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val e = intercept[SparkRuntimeException](sql(query).collect())
+        assert(e.getCondition == "DUPLICATED_MAP_KEY")
+      }
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        checkAnswer(sql(query), Seq(Row(Map(9007199254740992.0D -> 2)), Row(Map(1.0D -> 1))))
       }
     }
   }

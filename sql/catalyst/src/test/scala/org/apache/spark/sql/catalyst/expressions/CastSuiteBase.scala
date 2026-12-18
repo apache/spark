@@ -575,7 +575,20 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
         MapType(FloatType, IntegerType), "1.0", Map(1.0F -> 2)),
       (Literal.create(Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2), MapType(LongType, IntegerType)),
         MapType(DoubleType, IntegerType), (1L << 53).toDouble.toString,
-        Map((1L << 53).toDouble -> 2))
+        Map((1L << 53).toDouble -> 2)),
+      // Keys the builder orders rather than hashes: a case-insensitive collation and structs.
+      // LAST_WIN keeps the first key with the last value.
+      (Literal.create(Map("a" -> 1, "A" -> 2), MapType(StringType, IntegerType)),
+        MapType(StringType("UTF8_LCASE"), IntegerType), "A", Map("a" -> 2)),
+      (Literal.create(
+        Map(Row(Instant.parse("2024-01-01T08:00:00Z")) -> 1.5D,
+          Row(Instant.parse("2024-01-01T20:00:00Z")) -> 2.5D),
+        MapType(new StructType().add("t", TimestampType), DoubleType)),
+        MapType(new StructType().add("t", DateType), DoubleType),
+        s"[${localDateToDays(day)}]", Map(Row(day) -> 2.5D)),
+      // CHAR(2) pads 'a' to 'a '.
+      (Literal.create(Map("a" -> 1, "a " -> 2), MapType(StringType, IntegerType)),
+        MapType(CharType(2), IntegerType), "a ", Map("a " -> 2))
     ) ++ (if (evalMode != EvalMode.TRY) {
       // TRY_CAST returns NULL for the failing array element or struct field only, see
       // TryCastSuite.
@@ -660,7 +673,13 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       BooleanType -> StringType,
       StringType("UTF8_LCASE") -> StringType,
       ArrayType(IntegerType) -> ArrayType(LongType),
-      new StructType().add("a", IntegerType) -> new StructType().add("b", LongType))
+      new StructType().add("a", IntegerType) -> new StructType().add("b", LongType),
+      // Only an empty map has NULL keys.
+      NullType -> IntegerType,
+      BooleanType -> IntegerType,
+      BooleanType -> DoubleType,
+      DecimalType(10, 2) -> DoubleType,
+      DecimalType(15, 0) -> DoubleType)
     oneToOne.foreach { case (from, to) =>
       assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }
@@ -674,6 +693,8 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       DecimalType(10, 2) -> DecimalType(10, 1),
       StringType -> IntegerType,
       StringType -> StringType("UTF8_LCASE"),
+      StringType -> CharType(2),
+      DecimalType(16, 0) -> DoubleType,
       IntegerType -> StringType("UTF8_LCASE"),
       TimestampType -> DateType,
       DateType -> TimestampType,

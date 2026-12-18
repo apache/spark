@@ -604,7 +604,9 @@ object Cast extends QueryErrorsBase {
   /**
    * Returns true iff we can safely up-cast the `from` type to `to` type without any truncating or
    * precision lose or possible runtime failures. For example, long -> int, string -> int are not
-   * up-cast.
+   * up-cast. One exception: a map up-cast whose key cast can merge distinct keys, e.g.
+   * MAP<BIGINT, INT> to MAP<DOUBLE, INT>, can fail at runtime on a duplicate map key, see
+   * `containsMapCastThatMayFailOnDuplicateKey`.
    */
   def canUpCast(from: DataType, to: DataType): Boolean = UpCastRule.canUpCast(from, to)
 
@@ -836,11 +838,15 @@ object Cast extends QueryErrorsBase {
    * Returns whether casting map keys from `from` to `to` can turn distinct keys into equal ones,
    * e.g. DOUBLE to INT turns 1.2 and 1.7 into 1, so the cast map has to apply
    * `spark.sql.mapKeyDedupPolicy`. Conservative: returns false only for casts known to be
-   * one-to-one, as a false positive only costs the duplicate-key check.
+   * one-to-one. A false positive costs the duplicate-key check on every map the cast builds, and,
+   * through `mayFailOnDuplicateMapKey`, makes a TRY_CAST of the map nullable and rejected in an
+   * array element, map value or struct field declared NOT NULL.
    */
   private[sql] def mapKeyCastMayMergeKeys(from: DataType, to: DataType): Boolean =
     (from, to) match {
       case _ if from == to => false
+      // Only an empty map has NULL keys, as `forceNullable` notes.
+      case (NullType, _) => false
       case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
         mapKeyCastMayMergeKeys(fromElement, toElement)
       case (StructType(fromFields), StructType(toFields)) =>
@@ -858,15 +864,23 @@ object Cast extends QueryErrorsBase {
       case (IntegerType | FloatType, DoubleType) => false
       case (fromType @ (_: IntegralType | _: DecimalType), toType: DecimalType) =>
         !toType.isWiderThan(fromType)
+      case (BooleanType, _: IntegralType | FloatType | DoubleType) => false
+      // A double has 15 significant decimal digits, so decimals of at most 15 digits convert to
+      // distinct doubles.
+      case (d: DecimalType, DoubleType) => d.precision > 15
+      // E.g. DATE to TIMESTAMP stays here although it looks one-to-one: it takes each date's start
+      // of day in the session time zone, and in a zone that skipped a day, DATE'2011-12-30' and
+      // DATE'2011-12-31' start at the same instant in Pacific/Apia.
       case _ => true
     }
 
   /**
-   * Returns whether a map cast whose keys are cast from `fromKey` to `toKey` rebuilds the map to
-   * apply `spark.sql.mapKeyDedupPolicy`: the key cast can merge distinct keys, and
+   * Returns whether the key types of a map cast, from `fromKey` to `toKey`, require rebuilding the
+   * map to apply `spark.sql.mapKeyDedupPolicy`: the key cast can merge distinct keys, and
    * [[ArrayBasedMapBuilder]] can compare the keys. It cannot compare keys that are not orderable,
    * e.g. a struct with a CALENDAR INTERVAL, which also fail `map` and `map_from_arrays`, so the
-   * cast keeps such keys as they are, as before.
+   * cast keeps such keys as they are, as before. This decides from the key types alone: the cast
+   * also keeps every entry when `spark.sql.legacy.castMapAllowDuplicateKeys` is true.
    */
   private[sql] def mapKeyCastNeedsDeduplication(fromKey: DataType, toKey: DataType): Boolean =
     mapKeyCastMayMergeKeys(fromKey, toKey) && ArrayBasedMapBuilder.supportsKeyType(toKey)
@@ -886,6 +900,25 @@ object Cast extends QueryErrorsBase {
         mapKeyCastNeedsDeduplication(fromKey, toKey)
       case _ => false
     }
+
+  /**
+   * Returns whether a cast of `from` to `to` holds, itself or in an array element, map value or
+   * struct field at any depth, a map cast that can fail on a duplicate map key, see
+   * `mayFailOnDuplicateMapKey`. Such a cast can fail at runtime also when it is an up-cast.
+   */
+  private[sql] def containsMapCastThatMayFailOnDuplicateKey(from: DataType, to: DataType): Boolean =
+    mayFailOnDuplicateMapKey(from, to) || ((from, to) match {
+      case (ArrayType(fromType, _), ArrayType(toType, _)) =>
+        containsMapCastThatMayFailOnDuplicateKey(fromType, toType)
+      // A map key cannot hold a map.
+      case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
+        containsMapCastThatMayFailOnDuplicateKey(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+        fromFields.zip(toFields).exists { case (fromField, toField) =>
+          containsMapCastThatMayFailOnDuplicateKey(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    })
 
   // A cast from VARIANT returns NULL for a struct field whose key is missing, and for an array
   // element or map value whose JSON value is null, unless that element or value is itself a
@@ -1876,7 +1909,7 @@ case class Cast(
       val keys = keyCast(map.keyArray()).asInstanceOf[ArrayData]
       val values = valueCast(map.valueArray()).asInstanceOf[ArrayData]
       if (deduplicateKeys) {
-        // A fresh builder per map, as a `from` that fails leaves the builder unusable.
+        // A fresh builder per map, as holding one would put mutable state in Cast.
         new ArrayBasedMapBuilder(to.keyType, to.valueType).from(keys, values)
       } else {
         new ArrayBasedMapData(keys, values)
@@ -3180,7 +3213,10 @@ case class Cast(
       val toKeyType = ctx.addReferenceObj("toKeyType", to.keyType, classOf[DataType].getName)
       val toValueType =
         ctx.addReferenceObj("toValueType", to.valueType, classOf[DataType].getName)
-      s"new $builderClass($toKeyType, $toValueType).from($convertedKeys, $convertedValues)"
+      // One builder per generated instance, as `from` leaves it fresh, also when it fails.
+      val builder = ctx.addMutableState(builderClass, "mapBuilder",
+        v => s"$v = new $builderClass($toKeyType, $toValueType);")
+      s"$builder.from($convertedKeys, $convertedValues)"
     } else {
       s"new $mapClass($convertedKeys, $convertedValues)"
     }
