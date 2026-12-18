@@ -513,6 +513,16 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void indexOfLeadByteWidthsMatchWidthTable() {
+    for (int value = 0; value < 256; value++) {
+      int width = UTF8String.numBytesForFirstByte((byte) value);
+      byte[] bytes = {(byte) value, (byte) 0x80, (byte) 0x80, (byte) 0x80, 'X', 'Y'};
+      assertEquals(5 - width, fromBytes(bytes).indexOf(fromString("XY"), 0),
+        "Unexpected width for byte 0x" + Integer.toHexString(value));
+    }
+  }
+
+  @Test
   public void numBytesForFirstByteAcrossAllByteValues() {
     // Pins the width table that tryCountCharsInRange mirrors.
     for (int value = 0; value < 256; value++) {
