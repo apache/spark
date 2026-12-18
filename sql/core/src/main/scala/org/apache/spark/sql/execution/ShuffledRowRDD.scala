@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution
 import java.util.Arrays
 
 import org.apache.spark._
+import org.apache.spark.internal.config
 import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.sort.SortShuffleManager
 import org.apache.spark.sql.catalyst.InternalRow
@@ -126,11 +127,15 @@ class CoalescedPartitioner(val parent: Partitioner, val partitionStartIndices: A
  * `dependency.partitioner` is the original partitioner used to partition
  * map output, and `dependency.partitioner.numPartitions` is the number of pre-shuffle partitions
  * (i.e. the number of partitions of the map output).
+ *
+ * With `orderedGather`, the options of an [[OrderedGatherIterator]], this RDD must have a single
+ * partition, and returns the map outputs in map index order. See `CollectLimitExec`.
  */
 class ShuffledRowRDD(
     var dependency: ShuffleDependency[Int, InternalRow, InternalRow],
     metrics: Map[String, SQLMetric],
-    partitionSpecs: Array[ShufflePartitionSpec])
+    partitionSpecs: Array[ShufflePartitionSpec],
+    orderedGather: Option[OrderedGatherOptions] = None)
   extends RDD[InternalRow](dependency.rdd.context, Nil)
   with org.apache.spark.rdd.ShuffleReducePartitionMapping {
 
@@ -161,6 +166,18 @@ class ShuffledRowRDD(
     this(dependency, metrics,
       Array.tabulate(dependency.partitioner.numPartitions)(i => CoalescedPartitionSpec(i, i + 1)))
   }
+
+  if (orderedGather.isDefined) {
+    // The ordered gather reads all map outputs into this RDD's only partition, in map index order.
+    // With more than one output partition, each would only hold part of every map output.
+    require(partitionSpecs.length == 1 && dependency.partitioner.numPartitions == 1,
+      "The ordered gather requires a single-partition shuffle")
+    // The ordered gather reads each map output on its own, which never reads merged map outputs,
+    // so merging them would be wasted work.
+    dependency.setShuffleMergeAllowed(false)
+  }
+
+  private[execution] def isOrderedGather: Boolean = orderedGather.isDefined
 
   dependency.rdd.context.setLocalProperty(
     SortShuffleManager.FETCH_SHUFFLE_BLOCKS_IN_BATCH_ENABLED_KEY,
@@ -207,7 +224,42 @@ class ShuffledRowRDD(
     }
   }
 
+  /**
+   * Reads this RDD's only partition with an [[OrderedGatherIterator]], which returns the map
+   * outputs in map index order instead of the order they arrive in. Each map output is read by its
+   * own shuffle reader, which this method creates.
+   */
+  private def computeOrderedGather(
+      options: OrderedGatherOptions,
+      context: TaskContext): Iterator[InternalRow] = {
+    val tempMetrics = context.taskMetrics().createTempShuffleReadMetrics()
+    val sqlMetricsReporter = new SQLShuffleReadMetricsReporter(tempMetrics, metrics)
+    // The sizes bound the bytes read at a time. Empty map outputs are not listed, and keep size 0.
+    val mapSizes = new Array[Long](options.numMaps)
+    SparkEnv.get.mapOutputTracker
+      .getMapSizesByExecutorId(dependency.shuffleId, 0, options.numMaps, 0, 1)
+      .foreach { case (_, blocks) =>
+        blocks.foreach { case (_, size, mapIndex) => mapSizes(mapIndex) += size }
+      }
+    // Note: we use getSizeAsMb when no suffix is provided for backwards compatibility
+    val maxBytesInFlight = SparkEnv.get.conf.get(config.REDUCER_MAX_SIZE_IN_FLIGHT) * 1024 * 1024
+    val shuffleManager = SparkEnv.get.shuffleManagerFor(dependency)
+    new OrderedGatherIterator(mapSizes, maxBytesInFlight, options.maxMapOutputsInFlight,
+      mapIndex => shuffleManager
+        .getReader[Int, InternalRow](
+          dependency.shuffleHandle, mapIndex, mapIndex + 1, 0, 1, context, sqlMetricsReporter)
+        .read()
+        .map(_._2))
+  }
+
   override def compute(split: Partition, context: TaskContext): Iterator[InternalRow] = {
+    orderedGather match {
+      case Some(options) =>
+        // The CollectLimitExec gather returns the map outputs in map index order, so that LIMIT
+        // and OFFSET apply to the same rows as driver collection.
+        return computeOrderedGather(options, context)
+      case None =>
+    }
     val tempMetrics = context.taskMetrics().createTempShuffleReadMetrics()
     // `SQLShuffleReadMetricsReporter` will update its own metrics for SQL exchange operator,
     // as well as the `tempMetrics` for basic shuffle metrics.

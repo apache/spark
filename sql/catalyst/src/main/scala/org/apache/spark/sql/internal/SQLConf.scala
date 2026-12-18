@@ -10123,6 +10123,31 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COLLECT_LIMIT_ORDERED_GATHER_ENABLED =
+    buildConf("spark.sql.execution.collectLimit.orderedGather.enabled")
+      .internal()
+      .doc("When true, the executor-side CollectLimitExec gather returns the child partitions in " +
+        "partition index order before applying LIMIT and OFFSET, unless the planner knows that " +
+        "the child's rows come in no particular order. Each map output is read by its own " +
+        "shuffle reader, and the next map outputs are fetched while one is returned, up to " +
+        "spark.reducer.maxSizeInFlight and " +
+        "spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
+  val COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT =
+    buildConf("spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight")
+      .internal()
+      .doc("The maximum number of map outputs that the ordered CollectLimitExec gather fetches " +
+        "at a time.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .intConf
+      .checkValue(_ > 0, "value should be positive")
+      .createWithDefault(100)
+
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
     .doc(
