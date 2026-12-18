@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CreateMap,
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.execution.LocalTableScanExec
-import org.apache.spark.sql.functions.{col, lit, map, struct}
+import org.apache.spark.sql.functions.{array, col, lit, map, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{
@@ -261,6 +261,22 @@ class AvroFunctionsSuite extends SharedSparkSession {
     val avroStructDF = df.select(functions.to_avro($"struct", avroTypeStruct).as("avro"))
     checkAnswer(avroStructDF.select(
       functions.from_avro($"avro", avroTypeStruct)), df)
+  }
+
+  test("SPARK-63084: to_avro without a schema follows the nullability its input has at analysis") {
+    val df = spark.range(10).select($"id")
+    // Each cast only makes values nullable: struct fields, array elements or map values. The
+    // optimizer removes such a cast, but the derived Avro schema must still follow its type.
+    Seq(
+      struct($"id", $"id".cast("string").as("str")).cast("struct<id: bigint, str: string>"),
+      array($"id").cast("array<bigint>"),
+      map(lit("key"), $"id").cast("map<string, bigint>")
+    ).foreach { input =>
+      val field = df.select(input).schema.head
+      val avroType = SchemaConverters.toAvroType(field.dataType, field.nullable).toString
+      checkAnswer(df.select(to_avro(input)), df.select(to_avro(input, avroType)))
+      checkAnswer(df.select(from_avro(to_avro(input), avroType)), df.select(input))
+    }
   }
 
   test("to_avro optional union Avro schema") {

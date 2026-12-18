@@ -24,21 +24,43 @@ import org.apache.avro.io.{BinaryEncoder, EncoderFactory}
 
 import org.apache.spark.sql.catalyst.expressions.{Expression, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.types.{BinaryType, DataType}
 
+/**
+ * Serializes `child` to Avro binary.
+ *
+ * @param jsonFormatSchema the Avro schema given by the user. Without it, the schema is derived
+ *                         from the type of the input.
+ * @param analyzedInputType the type and nullability of `child` when `to_avro` was analyzed, which
+ *                          a derived schema follows. The optimizer can narrow the nullability of
+ *                          `child`, for example by removing a cast that only makes struct fields
+ *                          nullable, and the schema must not change with it.
+ */
 case class CatalystDataToAvro(
     child: Expression,
-    jsonFormatSchema: Option[String]) extends UnaryExpression {
+    jsonFormatSchema: Option[String],
+    analyzedInputType: Option[(DataType, Boolean)] = None) extends UnaryExpression {
 
   override def dataType: DataType = BinaryType
+
+  // The type, and its nullability, that the serializer reads and a derived schema follows. The
+  // analyzed type is used only when it differs from the type of `child` in nullability alone;
+  // the optimizer does not change the values of `child`, so they conform to it.
+  @transient private lazy val inputType: (DataType, Boolean) =
+    analyzedInputType
+      .filter { case (analyzedType, _) =>
+        DataTypeUtils.equalsIgnoreNullability(analyzedType, child.dataType)
+      }
+      .getOrElse((child.dataType, child.nullable))
 
   @transient private lazy val avroType =
     jsonFormatSchema
       .map(AvroUtils.parseAvroSchema)
-      .getOrElse(SchemaConverters.toAvroType(child.dataType, child.nullable))
+      .getOrElse(SchemaConverters.toAvroType(inputType._1, inputType._2))
 
   @transient private lazy val serializer =
-    new AvroSerializer(child.dataType, avroType, child.nullable)
+    new AvroSerializer(inputType._1, avroType, inputType._2)
 
   @transient private lazy val writer =
     new GenericDatumWriter[Any](avroType)
@@ -57,6 +79,9 @@ case class CatalystDataToAvro(
   }
 
   override def prettyName: String = "to_avro"
+
+  // The analyzed input type is not a user argument; keep it out of EXPLAIN output.
+  override protected def stringArgs: Iterator[Any] = Iterator(child, jsonFormatSchema)
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val expr = ctx.addReferenceObj("this", this)

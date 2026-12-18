@@ -307,7 +307,12 @@ case class ToAvro(
       case _: java.lang.ClassNotFoundException =>
         throw QueryCompilationErrors.avroNotLoadedSqlFunctionsUnusable(functionName = "TO_AVRO")
     }
-    val expr = constructor.newInstance(child, schemaValue)
+    // Without a schema, the Avro schema is derived from the type that `child` has now, at
+    // analysis. The optimizer can narrow the nullability of `child`, for example by removing a
+    // cast that only makes struct fields nullable, and the schema must not change with it.
+    val analyzedInputType =
+      if (schemaValue.isEmpty) Some((child.dataType, child.nullable)) else None
+    val expr = constructor.newInstance(child, schemaValue, analyzedInputType)
     expr.asInstanceOf[Expression]
   }
 
