@@ -117,11 +117,29 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
 
   test("read: stream table API with non-streaming temp view") {
     val tblName = "my_table"
-    withTable(tblName) {
+    withTempView(tblName) {
       spark.range(3).createOrReplaceTempView(tblName)
-      intercept[AnalysisException] {
-        spark.readStream.table(tblName)
-      }.message.contains("is not a temp view of streaming logical plan")
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.readStream.table(tblName)
+        },
+        condition = "CANNOT_READ_VIEW_AS_STREAM.BATCH_TEMP_VIEW",
+        sqlState = "42KDE",
+        parameters = Map("viewName" -> s"`$tblName`"))
+    }
+  }
+
+  test("read: stream table API with permanent view") {
+    val viewName = "my_view"
+    withView(viewName) {
+      spark.sql(s"CREATE VIEW $viewName AS SELECT 1 AS a")
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.readStream.table(viewName)
+        },
+        condition = "CANNOT_READ_VIEW_AS_STREAM.PERMANENT_VIEW",
+        sqlState = "42KDE",
+        parameters = Map("viewName" -> s"`spark_catalog`.`default`.`$viewName`"))
     }
   }
 
@@ -257,10 +275,13 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
     spark.table(tableIdentifier).createOrReplaceTempView(tempViewIdentifier)
 
     withTempDir { checkpointDir =>
-      val exc = intercept[AnalysisException] {
-        runStreamQueryAppendMode(tempViewIdentifier, checkpointDir, Seq.empty, Seq.empty)
-      }
-      assert(exc.getMessage.contains("doesn't support streaming write"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          runStreamQueryAppendMode(tempViewIdentifier, checkpointDir, Seq.empty, Seq.empty)
+        },
+        condition = "VIEW_WRITE_NOT_ALLOWED",
+        sqlState = "42809",
+        parameters = Map("name" -> tempViewIdentifier))
     }
   }
 
@@ -274,10 +295,13 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
     spark.sql(s"CREATE VIEW $viewIdentifier AS SELECT id, data FROM $tableIdentifier")
 
     withTempDir { checkpointDir =>
-      val exc = intercept[AnalysisException] {
-        runStreamQueryAppendMode(viewIdentifier, checkpointDir, Seq.empty, Seq.empty)
-      }
-      assert(exc.getMessage.contains(s"Streaming into views $viewIdentifier is not supported"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          runStreamQueryAppendMode(viewIdentifier, checkpointDir, Seq.empty, Seq.empty)
+        },
+        condition = "VIEW_WRITE_NOT_ALLOWED",
+        sqlState = "42809",
+        parameters = Map("name" -> s"`spark_catalog`.`default`.`$viewIdentifier`"))
     }
   }
 
@@ -346,11 +370,34 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
     checkAnswer(spark.table(tableName), Seq.empty)
 
     withTempDir { checkpointDir =>
-      val exc = intercept[AnalysisException] {
-        runStreamQueryAppendMode(tableName, checkpointDir, Seq.empty, Seq.empty)
+      checkError(
+        exception = intercept[AnalysisException] {
+          runStreamQueryAppendMode(tableName, checkpointDir, Seq.empty, Seq.empty)
+        },
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
+        parameters = Map(
+          "tableName" -> s"`spark_catalog`.`default`.`$tableName`",
+          "specifiedFormat" -> "'parquet'",
+          "existingFormat" -> "'json'"))
+    }
+  }
+
+  test("write: write to a table without streaming write support") {
+    val tableIdentifier = "teststream.table_name"
+    withTable(tableIdentifier) {
+      spark.sql(s"CREATE TABLE $tableIdentifier (id bigint, data string) USING foo")
+      withTempDir { checkpointDir =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            runStreamQueryAppendMode(tableIdentifier, checkpointDir, Seq.empty, Seq.empty)
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          sqlState = "0A000",
+          parameters = Map(
+            "tableName" -> "`teststream`.`table_name`",
+            "operation" -> "streaming write"))
       }
-      assert(exc.getMessage.contains("The input source(parquet) is different from the table " +
-        s"$tableName's data source provider(json)"))
     }
   }
 
@@ -414,11 +461,12 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
           exception = intercept[AnalysisException] {
             startQuery(df, Some(partitionColumns))
           },
-          condition = "_LEGACY_ERROR_TEMP_1163",
+          condition = "PARTITION_COLUMNS_MISMATCH",
+          sqlState = "42P10",
           parameters = Map(
-            "tableName" -> s"spark_catalog.default.$tableName",
-            "specifiedPartCols" -> partitionColumns.mkString(", "),
-            "existingPartCols" -> (if (partitionSpec.isEmpty) "" else "p")))
+            "tableName" -> s"`spark_catalog`.`default`.`$tableName`",
+            "specifiedPartitionColumns" -> partitionColumns.map(c => s"`$c`").mkString(", "),
+            "existingPartitionColumns" -> (if (partitionSpec.isEmpty) "" else "`p`")))
       }
     }
 
@@ -438,11 +486,12 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
         exception = intercept[AnalysisException] {
           startQuery(df.select("i"), None)
         },
-        condition = "_LEGACY_ERROR_TEMP_1196",
+        condition = "COLUMN_NOT_FOUND_IN_EXISTING_COLUMNS",
+        sqlState = "42703",
         parameters = Map(
           "columnType" -> "Partition",
-          "columnName" -> "p",
-          "validColumnNames" -> "i"))
+          "columnName" -> "`p`",
+          "validColumnNames" -> "`i`"))
     }
   }
 
@@ -460,11 +509,12 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
           exception = intercept[AnalysisException] {
             writer.partitionBy("b", "a").toTable(tableName)
           },
-          condition = "_LEGACY_ERROR_TEMP_1163",
+          condition = "PARTITION_COLUMNS_MISMATCH",
+          sqlState = "42P10",
           parameters = Map(
-            "tableName" -> s"spark_catalog.default.$tableName",
-            "specifiedPartCols" -> "b, a",
-            "existingPartCols" -> "a, b"))
+            "tableName" -> s"`spark_catalog`.`default`.`$tableName`",
+            "specifiedPartitionColumns" -> "`b`, `a`",
+            "existingPartitionColumns" -> "`a`, `b`"))
         val query = writer.partitionBy("a", "b").toTable(tableName)
         try {
           input.addData(1, 2, 3)

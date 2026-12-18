@@ -39,6 +39,8 @@ all_modules = []
 #   standard library.
 ignored_file_patterns = (
     # Contributor docs.
+    # Keep the agent doc patterns in sync with lint_agent_docs below and with NAMES /
+    # is_detail_file in dev/lint/agent_docs/agent_docs_lint.py.
     ".agents/*.md",
     "AGENTS.md",
     "CLAUDE.md",
@@ -58,42 +60,16 @@ ignored_file_patterns = (
     ".gitattributes",
     ".gitignore",
     ".ignore",
-    # Build and test workflow wrappers or schedulers.
-    "/.github/workflows/benchmark.yml",
-    "/.github/workflows/branch*_scheduler.yml",
-    "/.github/workflows/build_codegen_jdk.yml",
-    "/.github/workflows/build_coverage.yml",
-    "/.github/workflows/build_java*.yml",
-    "/.github/workflows/build_maven*.yml",
-    "/.github/workflows/build_non_ansi.yml",
-    "/.github/workflows/build_python_3*.yml",
-    "/.github/workflows/build_python_connect*.yml",
-    "/.github/workflows/build_python_minimum.yml",
-    "/.github/workflows/build_python_pypy3.10.yml",
-    "/.github/workflows/build_rockdb_as_ui_backend.yml",
-    "/.github/workflows/build_scala213.yml",
-    "/.github/workflows/build_uds.yml",
-    "/.github/workflows/maven_test.yml",
-    "/.github/workflows/python_hosted_runner_test.yml",
     # GitHub Pages.
     ".nojekyll",
-    "/.github/workflows/pages.yml",
-    # Release and publishing.
-    "/.github/workflows/publish_snapshot.yml",
-    "/.github/workflows/release.yml",
-    # GitHub housekeeping and repo automation.
-    "/.github/workflows/build_infra_images_cache.yml",
+    # GitHub metadata and workflow assets not checked by lint-workflows.
+    "/.github/labeler.yml",
     "/.github/workflows/images/",
-    "/.github/workflows/stale.yml",
-    "/.github/workflows/test_report.yml",
-    "/.github/workflows/update_build_status.js",
-    "/.github/workflows/update_build_status.yml",
     # Linters, formatters, and their configs. These are typically triggered by
     # the `precondition` job regardless of modifications to these files.
     ".pre-commit-config.yaml",
     "/dev/.rat-excludes",
     "/dev/.scalafmt.conf",
-    "/dev/agent_docs_lint.py",
     "/dev/check_pyspark_custom_errors.py",
     "/dev/check-license",
     "/dev/check-protos.py",
@@ -139,10 +115,22 @@ ignored_file_patterns = (
 )
 
 
+def _matches_ignore_pattern(path: PurePath, pattern: str) -> bool:
+    """Return whether a root-anchored PurePath matches a single ignore pattern."""
+    # TODO: When Python 3.13 becomes the minimum supported version, migrate
+    # to `PurePath.full_match` and use `**` patterns instead of this custom
+    # trailing slash behavior.
+    if pattern.endswith("/"):
+        ignored_directory = PurePath(pattern)
+        return path == ignored_directory or ignored_directory in path.parents
+    return path.match(pattern)
+
+
 def is_ignored_file(filename: str) -> bool:
     """
-    Return whether a repository-relative path should be ignored when selecting
-    test modules.
+    Return whether a repository-relative path is ignored by default when
+    selecting test modules. Ignored files trigger no modules (not even `root`),
+    unless a module opts in via `match_ignored_files=True`.
 
     Bare patterns match a file name at any depth:
     >>> is_ignored_file("python/README.md")
@@ -159,17 +147,7 @@ def is_ignored_file(filename: str) -> bool:
     True
     """
     path = PurePath("/") / filename
-    for pattern in ignored_file_patterns:
-        # TODO: When Python 3.13 becomes the minimum supported version, migrate
-        # to `PurePath.full_match` and use `**` patterns instead of this custom
-        # trailing slash behavior.
-        if pattern.endswith("/"):
-            ignored_directory = PurePath(pattern)
-            if path == ignored_directory or ignored_directory in path.parents:
-                return True
-        elif path.match(pattern):
-            return True
-    return False
+    return any(_matches_ignore_pattern(path, pattern) for pattern in ignored_file_patterns)
 
 
 class TestStage(Enum):
@@ -234,6 +212,7 @@ class Module(object):
         shell_script_test_goals: Sequence[ShellScriptTestGoal] = (),
         excluded_python_implementations=(),
         test_tags=(),
+        match_ignored_files=False,
     ):
         """
         Define a new module.
@@ -258,6 +237,9 @@ class Module(object):
             strings returned by Python's `platform.python_implementation()`.
         :param test_tags A set of tags that will be excluded when running unit tests if the module
             is not explicitly changed.
+        :param match_ignored_files: If true, this module's source file patterns are also matched
+            against files in `ignored_file_patterns`. Other modules never see ignored files, and
+            an ignored file that no opt-in module matches selects no module, not even `root`.
         """
         if any(module.name == name for module in all_modules):
             raise ValueError(f"module name {name!r} is already in use")
@@ -279,6 +261,7 @@ class Module(object):
         self.shell_script_test_goals = shell_script_test_goals
         self.excluded_python_implementations = excluded_python_implementations
         self.test_tags = test_tags
+        self.match_ignored_files = match_ignored_files
 
         self.dependent_modules = set()
         for dep in dependencies:
@@ -441,12 +424,13 @@ udf_worker = Module(
     ],
     sbt_test_goals=[
         "udf-worker-core/test",
+        "udf-worker-grpc/test",
     ],
 )
 
 core = Module(
     name="core",
-    dependencies=[kvstore, network_common, network_shuffle, unsafe, launcher, utils],
+    dependencies=[kvstore, network_common, network_shuffle, unsafe, launcher, utils, udf_worker],
     source_file_regexes=[
         "core/",
     ],
@@ -468,7 +452,7 @@ api = Module(
 
 catalyst = Module(
     name="catalyst",
-    dependencies=[tags, sketch, variant, core, api],
+    dependencies=[tags, sketch, variant, core, api, udf_worker],
     source_file_regexes=[
         "sql/catalyst/",
     ],
@@ -876,6 +860,7 @@ pyspark_sql = Module(
         "pyspark.sql.tests.test_types",
         "pyspark.sql.tests.test_geo_utils",
         "pyspark.sql.tests.test_geographytype",
+        "pyspark.sql.tests.test_filetype",
         "pyspark.sql.tests.test_geometrytype",
         "pyspark.sql.tests.test_python_worker_env",
         "pyspark.sql.tests.test_udf",
@@ -1462,6 +1447,7 @@ pyspark_connect = Module(
         "pyspark.sql.tests.connect.test_connect_local_server_pool",
         "pyspark.sql.tests.connect.test_connect_stat",
         "pyspark.sql.tests.connect.test_parity_geographytype",
+        "pyspark.sql.tests.connect.test_parity_filetype",
         "pyspark.sql.tests.connect.test_parity_geometrytype",
         "pyspark.sql.tests.connect.test_parity_datasources",
         "pyspark.sql.tests.connect.test_parity_errors",
@@ -1946,6 +1932,10 @@ build = Module(
         r"\.mvn/",
         r"\.sbtopts$",
         r"dev/test-dependencies\.sh$",
+        # Core PR CI workflows and composite actions affect every job.
+        r"\.github/workflows/build_and_test\.yml$",
+        r"\.github/workflows/build_main\.yml$",
+        r"\.github/actions/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/test-dependencies.sh")],
 )
@@ -1958,7 +1948,6 @@ lint_js = Module(
         # dev/lint-js to lint all JavaScript in the repo, at which point these can become one rule
         # for all `.js`.
         r"core/src/main/resources/org/apache/spark/ui/static/.*\.js$",
-        r"sql/core/src/main/resources/org/apache/spark/sql/execution/ui/static/.*\.js$",
         r"docs/js/.*\.js$",
         r"dev/lint-js$",
         r"dev/eslint\.js$",
@@ -1990,6 +1979,39 @@ lint_java = Module(
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-java")],
+)
+
+lint_workflows = Module(
+    name="lint-workflows",
+    dependencies=[],
+    source_file_regexes=[
+        # Broader than the lint targets so workflow docs, scripts, and tests do not fall through
+        # to the root module. README.md and images/ stay ignored above. actionlint only checks
+        # composite actions through the workflows that call them.
+        r"\.github/workflows/",
+        r"\.github/actions/",
+        r"dev/lint-workflows$",
+        # The image `dev/lint-workflows` runs in, which provides `actionlint` and `node`.
+        r"dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-workflows")],
+)
+
+lint_agent_docs = Module(
+    name="lint-agent-docs",
+    dependencies=[],
+    source_file_regexes=[
+        # Keep in sync with NAMES and is_detail_file in dev/lint/agent_docs/agent_docs_lint.py.
+        r"(.*/)?(AGENTS(\.override)?|CLAUDE)\.md$",
+        r"(.*/)?\.agents/[^/]*\.md$",
+        r"dev/lint-agent-docs$",
+        "dev/lint/agent_docs/",
+        "dev/spark-test-image/lint/",
+    ],
+    shell_script_test_goals=[ShellScriptTestGoal("dev/lint-agent-docs")],
+    # Agent docs are ignored so that editing one doesn't select the modules that own its
+    # directory. Only this module needs to see them.
+    match_ignored_files=True,
 )
 
 ui_test = Module(

@@ -1287,6 +1287,21 @@ abstract class ParquetQuerySuite extends ParquetTest
       checkAnswer(sql("select * from tbl"), expected)
     }
   }
+
+  test("SPARK-62916: array of UDT with non-nullable elements in legacy format") {
+    val schema = new StructType()
+      .add("a", ArrayType(new TestPrimitiveUDT(), containsNull = false))
+    val data = Seq(Row(Seq(TestPrimitive(1), TestPrimitive(2))), Row(Seq(TestPrimitive(3))))
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withSQLConf(SQLConf.PARQUET_WRITE_LEGACY_FORMAT.key -> "true") {
+        spark.createDataFrame(sparkContext.parallelize(data, 1), schema).write.parquet(path)
+      }
+      withAllParquetReaders {
+        checkAnswer(spark.read.parquet(path), data)
+      }
+    }
+  }
 }
 
 class ParquetV1QuerySuite extends ParquetQuerySuite {
