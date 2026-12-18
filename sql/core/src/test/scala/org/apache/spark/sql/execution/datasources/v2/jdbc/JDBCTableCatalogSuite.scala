@@ -883,7 +883,7 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
     }
   }
 
-  test("a fresh read of a JDBC table cached as STRING restores its types only with scan reads") {
+  test("a fresh read of a JDBC table cached as STRING restores its declared types") {
     val table = "h2.test.cached_char"
     withTable(table) {
       withSQLConf(
@@ -907,16 +907,14 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
               }.get
               // Prove this read used the cached JDBC table, not a new H2 schema lookup.
               assert(relation.table.columns().find(_.name() == "c").get.dataType() === StringType)
+              // The read is built again for its first-class typing, with or without scan reads.
               val declared = Seq(CharType(3), VarcharType(5))
-              val reader = if (inScan) declared else Seq(StringType, StringType)
-              assert(relation.output.filterNot(_.name == "id").map(_.dataType) === reader)
+              assert(relation.output.filterNot(_.name == "id").map(_.dataType) === declared)
               val output = fresh.queryExecution.optimizedPlan.collectFirst {
                 case r: DataSourceV2ScanRelation => r.output
               }.get
-              assert(output.map(_.dataType) === reader)
-              // With the flag off, the check projection keeps the relation's types, which the
-              // plan above it was resolved against.
-              assert(fresh.schema.map(_.dataType) === reader)
+              assert(output.map(_.dataType) === declared)
+              assert(fresh.schema.map(_.dataType) === declared)
               checkAnswer(fresh, Row("a  ", "b"))
             }
           }

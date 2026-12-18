@@ -63,9 +63,11 @@ private[sql] object CharVarcharReadMode {
 
 /**
  * How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet.
- * A flag-off relation cache hit keeps the input types of the cached leaf (`tableFirstClassTypes`),
- * and so does its read projection, as the plan above it is resolved against those types, while
- * `firstClassTypes` records the current setting. `trustNestedNotNull` records
+ * `tableFirstClassTypes` records whether the relation's input types CHAR/VARCHAR as first-class
+ * types, and `firstClassTypes` the setting of the analysis. A relation cache hit under other
+ * CHAR/VARCHAR typing is built again from the table, so both agree for an analyzed read; the read
+ * projection keeps the input types, which the plan above it is resolved against.
+ * `trustNestedNotNull` records
  * [[CharVarcharUtils.trustsNestedNotNull]] at analysis, which decides whether the read keeps the
  * nested NOT NULL of a column and so whether a scan can own the read.
  */

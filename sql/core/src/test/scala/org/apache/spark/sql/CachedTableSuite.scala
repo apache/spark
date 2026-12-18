@@ -2109,7 +2109,8 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-62530: a flag-off V2 cache hit retains its output with fresh IDs") {
+  test("SPARK-62530: a V2 cache hit under other CHAR/VARCHAR typing gets fresh IDs and the " +
+    "current types") {
     withCharVarcharCacheTable { t =>
       val flag = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
       withSQLConf(flag -> "false", SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
@@ -2126,8 +2127,8 @@ class CachedTableSuite extends SharedSparkSession
             val fresh = spark.table(t)
             val r = relation(fresh)
             assert(r.outputSet.intersect(original.outputSet).isEmpty)
-            val types = if (inScan) Seq(CharType(3), VarcharType(2)) else cachedTypes
-            assert(r.output.map(_.dataType) == types)
+            // With or without scan reads, the hit is built again with the current types.
+            assert(r.output.map(_.dataType) == Seq(CharType(3), VarcharType(2)))
             assert(r.charVarcharReadMode == Option.when(inScan)(CharVarcharReadMode.Padding))
             // Both paths must apply the fresh read's padding to the raw cached table.
             checkAnswer(fresh.selectExpr("octet_length(c)"), Row(3))
