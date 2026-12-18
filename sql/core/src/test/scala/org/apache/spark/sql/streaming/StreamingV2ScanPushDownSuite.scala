@@ -1810,6 +1810,29 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
     }
   }
 
+  test("SPARK-62533: a filter that can fail does not block leading filters of a padding scan") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      withRawCharTable("id INT, c CHAR(3)",
+          InternalRow(0, UTF8String.fromString("a")),
+          InternalRow(1, UTF8String.fromString("a")),
+          InternalRow(2, UTF8String.fromString("b"))) {
+        // Padding cannot fail, and the ANSI multiplication already follows id > 0.
+        val df = spark.readStream.table(tbl).where("id > 0 AND id * 2 > 1 AND c = 'a  '")
+          .select("id")
+        testStream(df)(
+          ProcessAllAvailable(),
+          assertPushedFilters("GreaterThan(id,0)"),
+          CheckAnswer(Row(1)))
+      }
+    }
+  }
+
   test("SPARK-62533: an unread VARCHAR does not block raw streaming filters") {
     withSQLConf(
         SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
@@ -2159,6 +2182,13 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
         val ordinary = spark.range(1).selectExpr("cast(id AS STRING) AS k")
         assert(!ordinary.select(ordinary("k")).queryExecution.logical
           .containsPattern(DATASET_COLUMN_REFERENCE))
+        withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
+          // Without in-scan reads, only a column that already has a read policy is tagged.
+          val declared = ordinary.select(ordinary("k").as("k", r.schema("k").metadata))
+          assert(!declared.select(declared("k")).queryExecution.logical
+            .containsPattern(DATASET_COLUMN_REFERENCE))
+          assert(p.select(p("k")).queryExecution.logical.containsPattern(DATASET_COLUMN_REFERENCE))
+        }
       }
     }
   }

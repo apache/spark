@@ -152,6 +152,10 @@ private[sql] object CharPaddingMetadata extends Enumeration {
   private def hasRuntimeMetadata(dt: DataType): Boolean =
     existsField(dt)(_.metadata.hasRuntimeValues)
 
+  /** Whether a column with `metadata` and `dataType`, or one of its nested fields, has a policy. */
+  private[sql] def hasPolicy(metadata: Metadata, dataType: DataType): Boolean =
+    get(metadata).isDefined || existsField(dataType)(f => get(f.metadata).isDefined)
+
   private def existsField(dt: DataType)(p: StructField => Boolean): Boolean =
     dt.existsRecursively {
       case s: StructType => s.fields.exists(p)
