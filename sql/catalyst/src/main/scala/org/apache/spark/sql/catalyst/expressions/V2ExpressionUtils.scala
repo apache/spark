@@ -62,9 +62,8 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
 
   def resolveRef[T <: NamedExpression](ref: NamedReference, plan: LogicalPlan): T = {
     resolveRefOpt(ref, plan).getOrElse {
-      val name = ref.fieldNames.toImmutableArraySeq.quoted
-      val outputString = plan.output.map(_.name).mkString(",")
-      throw QueryCompilationErrors.cannotResolveAttributeError(name, outputString)
+      throw QueryCompilationErrors.unresolvedColumnError(
+        ref.fieldNames.toImmutableArraySeq, plan.output.map(_.name).toArray)
     }.asInstanceOf[T]
   }
 

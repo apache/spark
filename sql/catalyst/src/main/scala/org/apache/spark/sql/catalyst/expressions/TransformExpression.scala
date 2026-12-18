@@ -25,11 +25,12 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkException, SparkThrowable, SparkThrowableHelper}
 import org.apache.spark.internal.{Logging, MessageWithContext}
-import org.apache.spark.internal.LogKeys.{ARGS, CLASS_NAME, ERROR, FUNCTION_NAME, FUNCTION_PARAM}
+import org.apache.spark.internal.LogKeys.{ARGS, CLASS_NAME, ERROR, FUNCTION_NAME, FUNCTION_PARAM, LEFT_EXPR, RIGHT_EXPR}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback, ExprCode}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.types.{PhysicalDataType, UninitializedPhysicalType}
+import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.connector.expressions.{Literal => V2Literal, LiteralValue}
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -264,21 +265,44 @@ case class TransformExpression(
    * Whether this [[TransformExpression]]'s function is compatible with the `other`
    * [[TransformExpression]]'s function.
    *
-   * This is true if both are the same function, or if [[pairReducers]] finds a reducer in either
-   * direction: both are instances of [[ReducibleFunction]], their arguments line up, both sides
-   * have an identity, no literal parameter is null or of a complex type, and a reducer in one
-   * direction comes with an answer from the other. So it is false for a pair the connector could
-   * reduce but Spark does not trust. An exception from a reducer overload other than
-   * `UnsupportedOperationException` fails the query.
+   * This is true if the pair is read as it stands ([[readsAsItStands]]), which asks the connector
+   * nothing, here or in `KeyedShuffleSpec.reducersBothWays`. Otherwise it is true if
+   * [[pairReducers]] finds a reducer in either direction: both are instances of
+   * [[ReducibleFunction]], their arguments line up, both sides have an identity, no literal
+   * parameter is null or of a complex type, and a reducer in one direction comes with an answer
+   * from the other. So it is false for a pair the connector could reduce but Spark does not trust.
+   * That includes the same function with result types that differ, which cannot be read as it
+   * stands, since its two sides' keys differ in type. An exception from a reducer overload other
+   * than `UnsupportedOperationException` fails the query.
    *
    * @param other the transform expression to compare to
    * @return true if compatible, false if not
    */
   def isCompatible(other: TransformExpression): Boolean =
-    isSameFunction(other) || {
+    readsAsItStands(other) || {
       val (r1, r2) = pairReducers(other)
       r1.isDefined || r2.isDefined
     }
+
+  /**
+   * Whether this transform and `other` are read as they stand, with no reduce: the same function
+   * ([[isSameFunction]]) with result types that compare alike as partition key types. Both sides'
+   * keys are then in one key space, unless an earlier join reduced both of its sides' keys
+   * ([[TransformExpression.hasReducedKeys]]), which `KeyedShuffleSpec`'s two callers rule out
+   * before asking. `isCompatible`, and both arms of
+   * `KeyedShuffleSpec.isTransformExpressionCompatible` and `reducersBothWays`, ask this one
+   * method, so the check that admits such a pair and the reduce that runs for it cannot disagree.
+   */
+  private[sql] def readsAsItStands(other: TransformExpression): Boolean =
+    isSameFunction(other) && hasComparableResultType(other)
+
+  /**
+   * Whether this transform's result type and `other`'s compare alike as partition key types, i.e.
+   * after `InternalRowComparableWrapper.comparableTypes`, which drops nullability and naming.
+   */
+  private def hasComparableResultType(other: TransformExpression): Boolean =
+    InternalRowComparableWrapper.comparableTypes(Seq(dataType)) ==
+      InternalRowComparableWrapper.comparableTypes(Seq(other.dataType))
 
   /**
    * Extract all literal parameters of this transform as V2 [[V2Literal]]s, preserving each value's
@@ -369,14 +393,19 @@ case class TransformExpression(
    *
    * The planner asks for a pair more than once, so a connector must answer it the same way each
    * time. An exception from a reducer overload other than `UnsupportedOperationException` fails
-   * the query; one from `inputTypes()` counts as a literal type that differs.
+   * the query; one from `inputTypes()` counts as a literal type that differs. This does not check
+   * [[readsAsItStands]] itself, which its callers ask first.
    */
-  def pairReducers(other: TransformExpression)
+  private[sql] def pairReducers(other: TransformExpression)
       : (Option[Reducer[_, _]], Option[Reducer[_, _]]) = {
     import TransformExpression._
     (reducerOutcome(other), other.reducerOutcome(this)) match {
-      case (Reducible(_), Unimplemented | LiteralTypesDiffer) |
-           (Unimplemented | LiteralTypesDiffer, Reducible(_)) => (None, None)
+      case (Reducible(_), Unimplemented | LiteralTypesDiffer) =>
+        logOneDirection(this, other)
+        (None, None)
+      case (Unimplemented | LiteralTypesDiffer, Reducible(_)) =>
+        logOneDirection(other, this)
+        (None, None)
       case (o1, o2) => (reducerOf(o1), reducerOf(o2))
     }
   }
@@ -434,11 +463,10 @@ case class TransformExpression(
         case outcome => outcome
       }
 
-    // A pair of the same function needs no reducer and pairs as it stands, so nothing its probe
-    // reports is logged.
+    // A pair read as it stands needs no reducer, so nothing its probe reports is logged.
     outcome match {
-      case Unimplemented if !isSameFunction(other) => logNoReducer(function)
-      case LiteralTypesDiffer if !isSameFunction(other) =>
+      case Unimplemented if !readsAsItStands(other) => logNoReducer(function)
+      case LiteralTypesDiffer if !readsAsItStands(other) =>
         // Name the side whose literal parameters do not have its declared types. That is this
         // side unless its own check passed; the other side's check ran only if it did.
         logLiteralTypesDiffer(if (literalParamsMatchInputTypes) other.function else function)
@@ -629,7 +657,8 @@ object TransformExpression extends Logging {
    * method that cannot be invoked, since one class can declare other input types per instance,
    * e.g. one per column type, and `failure:functionClass:failureClass`, so that a function class
    * that fails in another way is warned about again. The reducer dispatch adds
-   * `literalTypes:functionClass` and `noReducer:functionClass`.
+   * `literalTypes:functionClass`, `noReducer:functionClass` and
+   * `onedirection:transform:transform`, each transform by name, literal parameters and class.
    */
   private val loggedOnce: java.util.Set[String] = ConcurrentHashMap.newKeySet[String]()
 
@@ -770,6 +799,42 @@ object TransformExpression extends Logging {
       log"reducer(Literal[], ReducibleFunction, Literal[]) to enable SPJ."
     logOnce(s"noReducer:${function.getClass.getName}", log.isWarnEnabled)(logWarning(line))
     logDebug(line)
+  }
+
+  /**
+   * Logs that `reducing` has a reducer onto `other` that Spark does not use, because `other`
+   * implements no reducer back, once per pair of transforms as the line names them, by name,
+   * literal parameters and class (`transformText`). So one class bound under several names, or
+   * with several bucket counts, is logged per pair. The key holds no canonical name:
+   * `canonicalName()` defaults to a fresh random name per call, which would make every query's
+   * transforms a new key. See `pairReducers`.
+   */
+  private def logOneDirection(reducing: TransformExpression, other: TransformExpression): Unit = {
+    val key = s"onedirection:${transformText(reducing)}:${transformText(other)}"
+    logOnce(key, log.isInfoEnabled) {
+      logInfo(log"A storage-partitioned join does not use the reducer of the partition transform " +
+        log"${MDC(LEFT_EXPR, transformText(reducing))} onto the partition transform " +
+        log"${MDC(RIGHT_EXPR, transformText(other))}: the second implements no reducer back, so " +
+        log"Spark cannot tell whether the reducer is one-sided. If the second function has a " +
+        log"reducer onto the first for this pair, as when both reduce onto a common key space, " +
+        log"returning it restores the reduce. If it has none, returning null instead of leaving " +
+        log"it unimplemented says that the first one's reducer is one-sided.")
+    }
+  }
+
+  /**
+   * `t` for a log line by its function's name, literal parameters and class, e.g.
+   * `bucket(12) (com.example.BucketFunction)` or `truncate(3) (com.example.TruncateFunction)`. It
+   * uses `name()`, as `transformLabel` does, since a default `canonicalName()` is a random name.
+   * One value per transform, so that the two sides of a pair do not repeat a key of the line's
+   * context, as two `transformLabel`s would. The literal parameters come from the table's
+   * partitioning, so the values stay bounded.
+   */
+  private def transformText(t: TransformExpression): String = {
+    val functionClass = t.function.getClass.getName
+    val params =
+      if (t.literalChildren.isEmpty) "" else t.literalChildren.map(_.sql).mkString("(", ", ", ")")
+    orElse(t.function.name(), functionClass) + params + s" ($functionClass)"
   }
 
   /**

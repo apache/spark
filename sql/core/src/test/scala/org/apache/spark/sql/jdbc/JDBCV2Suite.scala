@@ -3688,10 +3688,14 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
           df.collect()
         },
         "v2" -> (() => sql("SELECT * FROM h2.test.people").collect()))
-      reads.foreach { case (name, read) =>
-        driverConnections.set(0)
-        read()
-        assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        reads.foreach { case (name, read) =>
+          driverConnections.set(0)
+          read()
+          assert(driverConnections.get() == 1, s"$name read opened ${driverConnections.get()}")
+        }
       }
     } finally {
       JdbcDialects.unregisterDialect(countingDialect)
@@ -3742,14 +3746,18 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     JdbcDialects.unregisterDialect(h2Dialect)
     try {
       JdbcDialects.registerDialect(overrideDialect)
-      val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
-      assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
+      // Single-pass loads the table and then falls back, opening extra connections; pin to the
+      // fixed-point analyzer.
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        val sameConnection = spark.read.option("fetchsize", "10").table("h2.test.people")
+        assert(scanMetadata(sameConnection).databaseMajorVersion === Some(2))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url))
 
-      metadataConnectionUrls.clear()
-      val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
-      assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
-      assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+        metadataConnectionUrls.clear()
+        val overridden = spark.read.option("url", overrideUrl).table("h2.test.people")
+        assert(scanMetadata(overridden).databaseMajorVersion === Some(42))
+        assert(metadataConnectionUrls.asScala.toSeq === Seq(url, overrideUrl))
+      }
     } finally {
       JdbcDialects.unregisterDialect(overrideDialect)
       JdbcDialects.registerDialect(h2Dialect)

@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.FileTypeColumnUsage
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, FileTypeColumnUsage}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -169,7 +169,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val existingTable = catalog.getTableMetadata(tableIdentWithDB)
 
       if (existingTable.isViewLike) {
-        throw QueryCompilationErrors.saveDataIntoViewNotAllowedError()
+        throw QueryCompilationErrors.writeIntoViewNotAllowedError(tableIdentWithDB, c)
       }
 
       // Check if the specified data source match the data source of the existing table.
@@ -182,7 +182,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val existingV1Provider = fallBackV2ToV1(existingProvider)
       if (existingV1Provider != fallBackV2ToV1(specifiedProvider)) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
-          tableName, existingProvider, specifiedProvider)
+          tableIdentWithDB.nameParts, existingTable.provider.get, tableDesc.provider.get)
       }
       tableDesc.storage.locationUri match {
         case Some(location) if location.getPath != existingTable.location.getPath =>
@@ -193,7 +193,7 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
 
       if (query.schema.length != existingTable.schema.length) {
         throw QueryCompilationErrors.mismatchedTableColumnNumberError(
-          tableName, existingTable, query)
+          tableIdentWithDB, existingTable, query)
       }
 
       val resolver = conf.resolver
@@ -204,8 +204,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       // if the column names do not match.
       val adjustedColumns = tableCols.map { col =>
         query.resolve(Seq(col), resolver).getOrElse {
-          val inputColumns = query.schema.map(_.name).mkString(", ")
-          throw QueryCompilationErrors.cannotResolveColumnGivenInputColumnsError(col, inputColumns)
+          throw QueryCompilationErrors.unresolvedColumnError(
+            Seq(col), query.schema.map(_.name).toArray)
         }
       }
 
@@ -213,9 +213,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
       val specifiedPartCols = CatalogUtils.normalizePartCols(
         tableName, tableCols, tableDesc.partitionColumnNames, resolver)
       if (specifiedPartCols != existingTable.partitionColumnNames) {
-        val existingPartCols = existingTable.partitionColumnNames.mkString(", ")
         throw QueryCompilationErrors.mismatchedTablePartitionColumnError(
-          tableName, specifiedPartCols, existingPartCols)
+          tableIdentWithDB.nameParts, specifiedPartCols, existingTable.partitionColumnNames)
       }
 
       // Check if the specified bucketing match the existing table.
@@ -223,12 +222,8 @@ case class PreprocessTableCreation(catalog: SessionCatalog) extends Rule[Logical
         CatalogUtils.normalizeBucketSpec(tableName, tableCols, bucketSpec, resolver)
       }
       if (specifiedBucketSpec != existingTable.bucketSpec) {
-        val specifiedBucketString =
-          specifiedBucketSpec.map(_.toString).getOrElse("not bucketed")
-        val existingBucketString =
-          existingTable.bucketSpec.map(_.toString).getOrElse("not bucketed")
         throw QueryCompilationErrors.mismatchedTableBucketingError(
-          tableName, specifiedBucketString, existingBucketString)
+          tableIdentWithDB, specifiedBucketSpec, existingTable.bucketSpec)
       }
 
       // Check if the specified clustering columns match the existing table.
@@ -684,7 +679,7 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
 
         val redo = redoSignature || viewFields.zipWithIndex.exists { case (field, index) =>
           val planField = viewQueryFields(index)
-          (field.dataType != planField.dataType ||
+          (!sameType(field, planField) ||
             field.nullable != planField.nullable ||
             (viewSchemaMode == SchemaEvolution && (
               field.getComment() != planField.getComment() ||
@@ -735,5 +730,17 @@ object ViewSyncSchemaToMetaStore extends (LogicalPlan => Unit) {
         }
       case _ => // OK
     }
+  }
+
+  // A CHAR/VARCHAR type and a STRING that records it are the same type here: which of the two a
+  // column has depends on the configs its relation was typed under, which can differ between a
+  // view's stored schema and its body, for example through a view's captured configs or a
+  // relation that the per-query cache shares. Keep the existing comparison for equal types: a
+  // change to only a column's top-level CHAR/VARCHAR annotation (when its physical DataType is
+  // unchanged) has never counted as a type change.
+  private def sameType(stored: StructField, body: StructField): Boolean = {
+    stored.dataType == body.dataType ||
+      CharVarcharUtils.restoreCharVarcharTypes(stored.dataType, stored.metadata) ==
+        CharVarcharUtils.restoreCharVarcharTypes(body.dataType, body.metadata)
   }
 }

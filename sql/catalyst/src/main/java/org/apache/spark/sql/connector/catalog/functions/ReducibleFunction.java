@@ -51,13 +51,23 @@ import org.apache.spark.sql.connector.expressions.Literal;
  *    <ul>
  *        <li>f_source(x) = hours(x)</li>
  *        <li>f_target(x) = days(x)</li>
- *        <li>r(x) = floorDiv(x, 24)</li>
+ *        <li>r(x) = Math.floorDiv(x, 24)</li>
  *     </ul>
  * </ul>
  * <p>
  * Each overload throws {@link UnsupportedOperationException} by default, which Spark reads as that
  * overload not being implemented; see the dispatch order on
- * {@link #reducer(Literal[], ReducibleFunction, Literal[])}.
+ * {@link #reducer(Literal[], ReducibleFunction, Literal[])}. Unlike {@code null}, a direction that
+ * implements no reducer also stops Spark from using the other function's reducer (see below).
+ * <p>
+ * Spark asks both functions of a pair for a reducer onto the other. A reducer from one of the two
+ * functions, with {@code null} from the other, is read as r(f_source(x)) = f_target(x), so only
+ * the source side is reduced. A pair that needs a reducer on each side, such as two bucket counts
+ * that reduce onto their greatest common divisor, returns one from each function. A reducer is not
+ * used when the other function implements no reducer for the pair, since Spark then cannot tell
+ * whether that reducer is one-sided. Spark does not ask a pair of one function, the same canonical
+ * name and literal parameters on both sides, whose result types agree: it reads such a pair's
+ * keys as they stand.
  *
  * @param <I> reducer function input type
  * @param <O> reducer function output type
@@ -97,19 +107,20 @@ public interface ReducibleFunction<I, O> {
    * Spark consults no other overload. Spark reduces only one side of a pair when the other
    * function answers, by returning {@code null}, and only with a reducer that satisfies
    * {@code r(f1(x)) = f2(x)}; if the other function implements no reducer for the pair, the pair
-   * is not reducible. Dispatch order: Spark tries this generalized overload first, for every pair
-   * it asks about. It asks only when a join may reduce its keys (see
-   * {@code spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled}), and may also ask
-   * about a pair of the same transform, which needs no reducer.
+   * is not reducible, and Spark logs at INFO, once per pair of transforms, that it does not use the
+   * reducer. Dispatch order: Spark tries this generalized overload first, for every pair it asks
+   * about. It asks only when a join may reduce its keys (see
+   * {@code spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled}), and not for a pair
+   * of one function whose result types agree (see the class documentation).
    * Only if it is not implemented (throws {@link UnsupportedOperationException}) does Spark fall
    * back: to {@link #reducer(ReducibleFunction)} when neither side has a parameter, or to the
    * deprecated {@code reducer(int, ReducibleFunction, int)} overload when both sides are
    * {@code bucket(n, col)} transforms with a non-null count. If every eligible overload throws
    * {@link UnsupportedOperationException}, Spark logs an "implements no reducer" warning, or, when
    * this overload was not asked because a literal's type differs from the declared one, a warning
-   * that says so, once per function class. A pair of the same transform needs no reducer, so it
-   * logs neither. Any other exception fails the query. Spark may ask for the same pair more than
-   * once while planning, so an implementation must give the same answer each time.
+   * that says so, once per function class. Any other exception fails the query. Spark may ask for
+   * the same pair more than once while planning, so an implementation must give the same answer
+   * each time.
    * <p>
    * Examples:
    * <ul>
@@ -122,7 +133,9 @@ public interface ReducibleFunction<I, O> {
    * @param otherFunction the other parameterized function
    * @param otherParams literal parameters for the other function (may differ in length from
    *                    thisParams)
-   * @return a reduction function if reducible, null otherwise
+   * @return a reduction function if reducible, null otherwise. Return null rather than keep the
+   *         default when another function may reduce onto this one: the default's exception also
+   *         stops Spark from using that function's reducer.
    * @since 4.5.0
    */
   default Reducer<I, O> reducer(
@@ -152,7 +165,9 @@ public interface ReducibleFunction<I, O> {
    * @param thisNumBuckets parameter for this function
    * @param otherBucketFunction the other parameterized function
    * @param otherNumBuckets parameter for the other function
-   * @return a reduction function if it is reducible, null if not
+   * @return a reduction function if it is reducible, null if not. Return null rather than
+   *         keep the default when another function may reduce onto this one: the default's
+   *         exception also stops Spark from using that function's reducer.
    * @deprecated as of 4.5.0. Please override
    *     {@link #reducer(Literal[], ReducibleFunction, Literal[])} instead.
    *     The new overload supports transforms with any number of parameters, of the types it
@@ -181,7 +196,9 @@ public interface ReducibleFunction<I, O> {
    * </ul>
    *
    * @param otherFunction the other function
-   * @return a reduction function if it is reducible, null if not.
+   * @return a reduction function if it is reducible, null if not. Return null rather than
+   *         keep the default when another function may reduce onto this one: the default's
+   *         exception also stops Spark from using that function's reducer.
    */
   default Reducer<I, O> reducer(ReducibleFunction<?, ?> otherFunction) {
     throw new UnsupportedOperationException();

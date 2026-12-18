@@ -533,11 +533,14 @@ class DataSourceWithHiveMetastoreCatalogSuite
     test("SPARK-62859: Enabling convertMetastoreAsNullable should not reuse the cached " +
       s"relation of Hive tables using $format file format") {
       withTable("d") {
+        // Single-pass does not yet apply Hive metastore conversion; pin to the fixed-point
+        // analyzer.
         withSQLConf(
           formatConvertConf -> "true",
           HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
           HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "false",
-          "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+          "hive.exec.dynamic.partition.mode" -> "nonstrict",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
           sql(s"CREATE TABLE d (a INT NOT NULL, p INT) PARTITIONED BY (p) STORED AS $format")
           sql("INSERT INTO d PARTITION (p) VALUES (NULL, 1)")
           assert(!spark.table("d").schema("a").nullable)
@@ -705,11 +708,14 @@ class DataSourceWithHiveMetastoreCatalogSuite
     test("SPARK-62790: convertMetastoreAsNullable should make partition columns nullable " +
       s"for Hive tables using $format file format") {
       withTable("t") {
+        // Single-pass does not yet apply Hive metastore conversion; pin to the fixed-point
+        // analyzer.
         withSQLConf(
           formatConvertConf -> "true",
           HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
           HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "false",
-          "hive.exec.dynamic.partition.mode" -> "nonstrict") {
+          "hive.exec.dynamic.partition.mode" -> "nonstrict",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
           sql(s"CREATE TABLE t (a INT, p INT NOT NULL) PARTITIONED BY (p) STORED AS $format")
           sql("INSERT INTO t PARTITION (p) VALUES (1, NULL), (2, 2)")
           assert(!spark.table("t").schema("p").nullable)
