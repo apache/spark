@@ -1548,8 +1548,38 @@ object RegExpUtils {
     val bytes = source.getBytes
     val byteOffsets = charToByteOffsets(sourceString, bytes)
     val result = new ByteArrayOutputStream(bytes.length)
+    // The text that is not copied as bytes of `source`: the replacement text, and each char of a
+    // surrogate pair that a match boundary splits (the matcher moves on by char, not by code
+    // point, e.g. after an empty match). As in the valid UTF-8 path, this text is encoded as a
+    // whole, so a lone surrogate becomes '?'.
+    val text = new JStringBuilder
+    def flushText(): Unit = {
+      result.writeBytes(text.toString.getBytes(StandardCharsets.UTF_8))
+      text.setLength(0)
+    }
+    def isInsideSurrogatePair(index: Int): Boolean = {
+      index > 0 && index < sourceString.length &&
+        Character.isHighSurrogate(sourceString.charAt(index - 1)) &&
+        Character.isLowSurrogate(sourceString.charAt(index))
+    }
     def appendSource(startChar: Int, endChar: Int): Unit = {
-      result.write(bytes, byteOffsets(startChar), byteOffsets(endChar) - byteOffsets(startChar))
+      var start = startChar
+      var end = endChar
+      if (start < end && isInsideSurrogatePair(start)) {
+        text.append(sourceString.charAt(start))
+        start += 1
+      }
+      val endsInsideSurrogatePair = start < end && isInsideSurrogatePair(end)
+      if (endsInsideSurrogatePair) {
+        end -= 1
+      }
+      if (start < end) {
+        flushText()
+        result.write(bytes, byteOffsets(start), byteOffsets(end) - byteOffsets(start))
+      }
+      if (endsInsideSurrogatePair) {
+        text.append(sourceString.charAt(end))
+      }
     }
     // Matcher.appendReplacement still runs for every match so that an invalid replacement fails
     // with the same error; the text it builds is not used.
@@ -1559,29 +1589,26 @@ object RegExpUtils {
       unused.setLength(0)
       appendReplacement(matcher, unused, sourceString, replacement, pos)
       appendSource(appendPosition, matcher.start())
-      appendExpandedReplacement(matcher, replacement, result, appendSource)
+      appendExpandedReplacement(matcher, replacement, text, appendSource)
       appendPosition = matcher.end()
     } while (matcher.find())
     appendSource(appendPosition, sourceString.length)
+    flushText()
     UTF8String.fromBytes(result.toByteArray)
   }
 
   /**
-   * Writes the replacement for the current match of `matcher` to `result` as UTF-8, with the
-   * syntax of `Matcher.appendReplacement`: `$n` and `${name}` reference a group, and a backslash
-   * escapes the next character. The text of a group is written by `appendGroup`, given its char
-   * range. `Matcher.appendReplacement` must already have accepted `replacement` for this match.
+   * Writes the replacement for the current match of `matcher`, with the syntax of
+   * `Matcher.appendReplacement`: `$n` and `${name}` reference a group, and a backslash escapes
+   * the next character. The literal text goes to `literal`, and each group is written by
+   * `appendGroup`, given its char range. `Matcher.appendReplacement` must already have accepted
+   * `replacement` for this match.
    */
   private def appendExpandedReplacement(
       matcher: Matcher,
       replacement: String,
-      result: ByteArrayOutputStream,
+      literal: JStringBuilder,
       appendGroup: (Int, Int) => Unit): Unit = {
-    val literal = new JStringBuilder
-    def flushLiteral(): Unit = {
-      result.writeBytes(literal.toString.getBytes(StandardCharsets.UTF_8))
-      literal.setLength(0)
-    }
     def isDigit(c: Char): Boolean = c >= '0' && c <= '9'
     var cursor = 0
     while (cursor < replacement.length) {
@@ -1608,7 +1635,6 @@ object RegExpUtils {
           (matcher.start(group), matcher.end(group))
         }
         if (groupStart != -1) {
-          flushLiteral()
           appendGroup(groupStart, groupEnd)
         }
       } else {
@@ -1616,7 +1642,6 @@ object RegExpUtils {
         cursor += 1
       }
     }
-    flushLiteral()
   }
 
   /**

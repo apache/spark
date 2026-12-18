@@ -439,6 +439,18 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     check("61E962", "a(.)b", "\\$1$10", "2431E930")
     check("E961", "(?<=(.))a", "$1", "E9E9")
     check("E961", "(x)?a", "[$1]", "E95B5D")
+    // A match boundary can split a surrogate pair, e.g. after an empty match. As for valid UTF-8
+    // input, each char of a split pair becomes '?'.
+    check("F09F988061", "^|.", "X", "583F5858")
+    check("F09F9880E9", "^|.", "X", "583F5858")
+    check("F09F9880E9", "^|(.)", "[$1]", "5B5D3F5B3F5D5BE95D")
+    check("F09F9880E9", "", "-", "2D3F2D3F2DE92D")
+    check("E9F09F9880E8", "", "-", "2DE92D3F2D3F2DE82D")
+    check("F09F988061", "(?=.)", "-", "2D3F2D3F2D61")
+    check("F09F9880E9", "(?=.)", "-", "2D3F2D3F2DE9")
+    // A complete supplementary character next to invalid bytes and empty matches.
+    check("F09F9880E9", "(?=\\x{FFFD})", "-", "F09F98802DE9")
+    check("E9F09F9880", "\\b|$", "-", "E9F09F98802D")
   }
 
   test("regexp_replace maps every ill-formed UTF-8 subsequence to its own bytes") {
