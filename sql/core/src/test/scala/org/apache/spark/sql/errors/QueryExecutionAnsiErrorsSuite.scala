@@ -216,6 +216,12 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
       context = ExpectedContext(
         fragment = "cast",
         callSitePattern = getCurrentClassCallSitePattern))
+
+    // Ensure the message does not contain the removed ANSI bypass suggestion
+    val e = intercept[SparkArithmeticException] {
+    assert(e.getCondition === "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT")
+    assert(!e.getMessage.contains("spark.sql.ansi.enabled"))
+    assert(!e.getMessage.contains("to \"false\" to bypass"))
   }
 
   test("INVALID_ARRAY_INDEX: get element from array") {
