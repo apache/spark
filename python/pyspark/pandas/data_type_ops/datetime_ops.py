@@ -29,8 +29,10 @@ from pyspark.pandas.base import IndexOpsMixin
 from pyspark.pandas.data_type_ops.base import (
     DataTypeOps,
     _as_categorical_type,
+    _as_object_type,
     _as_other_type,
     _as_string_type,
+    _is_object_dtype,
     _sanitize_list_like,
 )
 from pyspark.pandas.typedef import pandas_on_spark_type
@@ -140,6 +142,9 @@ class DatetimeOps(DataTypeOps):
             return col.astype(self.dtype)
 
     def astype(self, index_ops: IndexOpsLike, dtype: Union[str, type, Dtype]) -> IndexOpsLike:
+        if _is_object_dtype(dtype):
+            return _as_object_type(index_ops)
+
         dtype, spark_type = pandas_on_spark_type(dtype)
 
         if isinstance(dtype, CategoricalDtype):
@@ -165,6 +170,9 @@ class DatetimeNTZOps(DatetimeOps):
         return SF.timestamp_ntz_to_long(scol)
 
     def astype(self, index_ops: IndexOpsLike, dtype: Union[str, type, Dtype]) -> IndexOpsLike:
+        if _is_object_dtype(dtype):
+            return _as_object_type(index_ops)
+
         dtype, spark_type = pandas_on_spark_type(dtype)
 
         if isinstance(dtype, CategoricalDtype):
