@@ -617,6 +617,76 @@ AS t(payload)
 GROUP BY ROLLUP(fn);
 
 
+-- HAVING is evaluated before the window functions in the SELECT list, so the windows only see
+-- the groups that HAVING keeps.
+
+CREATE TEMPORARY VIEW regionSales AS SELECT * FROM VALUES
+  ('east', 'q1', 100), ('east', 'q2', 50),
+  ('west', 'q1', 80), ('west', 'q2', 40),
+  ('north', 'q1', 60),
+  ('south', 'q1', 30), ('south', 'q2', 10)
+  AS regionSales(region, quarter, amount);
+
+-- HAVING on a grouping column with ROLLUP
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING region IS NOT NULL
+ORDER BY rnk;
+
+-- HAVING on a SELECT alias with CUBE
+SELECT region, MAX(amount) AS max_amount,
+       RANK() OVER (ORDER BY MAX(amount) DESC) AS rnk,
+       COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY CUBE(region)
+HAVING max_amount < 100
+ORDER BY rnk;
+
+-- HAVING on a grouping column with GROUPING SETS
+SELECT region, quarter, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY GROUPING SETS ((region), (quarter))
+HAVING region IS NOT NULL
+ORDER BY rnk;
+
+-- HAVING on an aggregate function that is not in the SELECT list
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+       COUNT(*) OVER () AS cnt
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING COUNT(*) > 1L
+ORDER BY rnk;
+
+-- Several window specifications, partitioned by a grouping column and over an aggregate
+SELECT region, quarter, SUM(amount) AS revenue,
+       RANK() OVER (PARTITION BY region ORDER BY SUM(amount) DESC) AS rnk_in_region,
+       COUNT(*) OVER (PARTITION BY region) AS cnt_in_region,
+       SUM(SUM(amount)) OVER () AS total
+FROM regionSales
+GROUP BY ROLLUP(region, quarter)
+HAVING quarter IS NOT NULL
+ORDER BY region, quarter;
+
+-- HAVING cannot reference the alias of a window function, as with a plain GROUP BY
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY ROLLUP(region)
+HAVING rnk <= 2;
+
+SELECT region, SUM(amount) AS revenue,
+       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk
+FROM regionSales
+GROUP BY region
+HAVING rnk <= 2;
+
+
 -- Clean up temporary views
 DROP VIEW testData;
 DROP VIEW courseSales;
@@ -643,3 +713,4 @@ DROP VIEW structThree;
 DROP VIEW structOne;
 DROP VIEW structNested;
 DROP VIEW distSrc;
+DROP VIEW regionSales;
