@@ -89,7 +89,7 @@ class IndexesAsTypeMixin:
             pd.TimedeltaIndex(["1 day", "2 days", None], name="x"),
         ]:
             psidx = ps.from_pandas(pidx)
-            for dtype in [object, "object", "O", np.object_, np.dtype("O")]:
+            for dtype in [object, "object", "O", "object_", np.object_, np.dtype("O")]:
                 self.assert_eq(psidx.astype(dtype), pidx.astype(dtype))
                 self.assertEqual(psidx.astype(dtype).dtype, np.dtype("O"))
 
@@ -228,11 +228,38 @@ class IndexesAsTypeMixin:
                     pidx.to_frame(index=False).set_index("x"),
                 )
 
+                # pandas builds the levels from the object values, so the level dtype depends on
+                # the pandas version, e.g. datetime64 in pandas 2.2 and object since pandas 2.3.
+                pres = pidx.to_frame(name="a").assign(b=1).set_index("b", append=True)
+                psres = psidx.to_frame(name="a").assign(b=1).set_index("b", append=True)
+                self.assert_eq(
+                    psres.to_pandas().index.get_level_values(0), pres.index.get_level_values(0)
+                )
+                self.assertEqual(
+                    psres.to_pandas().index.levels[0].dtype, pres.index.levels[0].dtype
+                )
+
+        # pandas infers the dtype from the values again, e.g. datetime64 for values that are all
+        # NaT, even from a TimedeltaIndex.
+        for pidx in [
+            pd.DatetimeIndex([None, None], name="x"),
+            pd.TimedeltaIndex([None, None], name="x"),
+            pd.DatetimeIndex(["2020-01-01", None], name="x"),
+            pd.TimedeltaIndex(["1 day", None], name="x"),
+        ]:
+            psidx = ps.from_pandas(pidx)
+            with self.subTest(pidx=pidx):
+                self.assert_eq(psidx.astype(object).to_series(), pidx.astype(object).to_series())
+                self.assertEqual(
+                    psidx.astype(object).to_series().to_pandas().dtype,
+                    pidx.astype(object).to_series().dtype,
+                )
+
     def test_multi_index_astype(self):
         pmidx = pd.MultiIndex.from_tuples([(1, "a"), (2, "b"), (3, None)], names=["x", "y"])
         psmidx = ps.from_pandas(pmidx)
 
-        for dtype in [object, "object", "O", np.object_, np.dtype("O")]:
+        for dtype in [object, "object", "O", "object_", np.object_, np.dtype("O")]:
             self.assert_eq(psmidx.astype(dtype), pmidx.astype(dtype))
         self.assertIsNot(psmidx.astype(object), psmidx)
 

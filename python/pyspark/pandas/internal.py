@@ -1140,8 +1140,10 @@ class InternalFrame:
                     if field.is_object_cast and not index_field.is_object_cast:
                         value = pdf.iloc[:, i].astype(field.dtype)
                     elif index_field.is_object_cast and not field.is_object_cast:
-                        value = DataTypeOps(field.dtype, field.spark_type).restore(
-                            pdf.iloc[:, i].infer_objects()
+                        # Infer the dtype from the object values, as `Index.to_series` does in
+                        # pandas, e.g. datetime64 for values that are all NaT.
+                        value = pd.Series(
+                            pdf.iloc[:, i].to_numpy(dtype=object, copy=True), index=pdf.index
                         )
                     if value is not None:
                         pdf.isetitem(i, value)
@@ -1258,8 +1260,22 @@ class InternalFrame:
 
         # pandas infers a DatetimeIndex or TimedeltaIndex from an object column of timestamps
         # or timedeltas, which drops the object dtype that `astype(object)` asked for.
-        if len(index_columns) == 1 and fields[0].is_object_cast:
-            pdf.index = pdf.index.astype(fields[0].dtype)
+        index_fields = fields[: len(index_columns)]
+        if len(index_columns) == 1 and index_fields[0].is_object_cast:
+            pdf.index = pdf.index.astype(index_fields[0].dtype)
+        elif any(field.is_object_cast for field in index_fields):
+            # Build the levels from the object values, as pandas does when it appends a level to
+            # an object Index; whether the level stays object depends on the pandas version.
+            pdf.index = pd.MultiIndex.from_arrays(
+                [
+                    level.astype(field.dtype) if field.is_object_cast else level
+                    for level, field in zip(
+                        (pdf.index.get_level_values(i) for i in range(len(index_fields))),
+                        index_fields,
+                    )
+                ],
+                names=pdf.index.names,
+            )
 
         pdf.index.names = [
             name if name is None or len(name) > 1 else name[0] for name in index_names

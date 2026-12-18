@@ -210,10 +210,11 @@ def _is_object_dtype(dtype: Any) -> bool:
     """Whether `dtype` spells the pandas ``object`` dtype, e.g. ``object``, "object" or "O".
 
     Unlike ``pandas.api.types.is_object_dtype``, other Python classes such as
-    ``datetime.date``, which pandas also maps to ``object``, do not match.
+    ``datetime.date``, which pandas also maps to ``object``, do not match. As in pandas, the
+    only strings that match are "object", "O" and "object_".
     """
     if isinstance(dtype, str):
-        return dtype in ("object", "O")
+        return dtype in ("object", "O", "object_")
     return (
         dtype is object
         or dtype is np.object_
