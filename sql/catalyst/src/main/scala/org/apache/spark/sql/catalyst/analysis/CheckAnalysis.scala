@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{LATERAL_COLUMN_ALIAS_REFERENCE, METRIC_VIEW_PLACEHOLDER, PLAN_EXPRESSION, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.catalog.constraints.Check
@@ -400,6 +400,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
   }
 
   def checkAnalysis0(plan: LogicalPlan): Unit = {
+    val waitingAggregates = CheckAnalysis.waitingMetricViewAggregates(plan)
     // The target table is not a child plan of the insert command. We should report errors for table
     // not found first, instead of errors in the input query of the insert command, by doing a
     // top-down traversal.
@@ -701,7 +702,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               errorClass = "UNSUPPORTED_GROUPING_EXPRESSION", messageParameters = Map.empty))
           // `ResolveMetricView` replaces each `measure()` that reads a measure of a metric view, so
           // a remaining one cannot be evaluated. Like `Grouping`, it has a lower priority.
-          case m: Measure =>
+          // An aggregate that still reads a metric view waits for a HAVING or ORDER BY clause
+          // above it that failed to resolve, so the error of that clause is reported instead.
+          case m: Measure if !waitingAggregates.exists(_ eq operator) =>
             if (stagedError.isEmpty) stagedError = Some(() => m.failAnalysis(
               errorClass = "INVALID_MEASURE_FUNCTION_USAGE",
               messageParameters = Map("sqlExpr" -> toSQLExpr(m))))
@@ -1523,6 +1526,32 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       row.exists { expression =>
         expression.exists(_.isInstanceOf[ScalarSubquery])
       }
+    }
+  }
+}
+
+object CheckAnalysis {
+  /**
+   * Returns each aggregate over a metric view that has a HAVING clause, which is a `Filter` when
+   * the aggregate has a window function, or an ORDER BY clause that `ResolveAggregateFunctions`
+   * has not resolved with the aggregate yet. Such a clause resolves its columns with the output
+   * of the metric view, and its aggregate functions, e.g. `measure()`, are added to the
+   * aggregate. So `ResolveMetricView` keeps such an aggregate on the metric view until then, and
+   * `CheckAnalysis` reports the error of such a clause that fails to resolve, instead of the
+   * error of a `measure()` in the aggregate.
+   */
+  def waitingMetricViewAggregates(plan: LogicalPlan): Seq[Aggregate] = {
+    def isPending(e: Expression): Boolean =
+      !e.resolved || AggregateExpression.containsAggregate(e)
+    if (plan.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
+      plan.collect {
+        case UnresolvedHaving(_, a: Aggregate) => a
+        case Filter(cond, a: Aggregate) if isPending(cond) => a
+        case Sort(order, _, a: Aggregate, _) if order.exists(isPending) => a
+        case Sort(order, _, Filter(_, a: Aggregate), _) if order.exists(isPending) => a
+      }.filter(_.containsPattern(METRIC_VIEW_PLACEHOLDER))
+    } else {
+      Nil
     }
   }
 }

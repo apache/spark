@@ -51,6 +51,7 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.transformwith
 import org.apache.spark.sql.execution.streaming.runtime.{StreamingExecutionRelation, StreamingRelation, StreamingRelationExec}
 import org.apache.spark.sql.execution.streaming.sources.MemoryPlan
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.streaming.OutputMode
 
 /**
@@ -1221,6 +1222,10 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case m: MergeIntoTable =>
         val tableName = extractTableNameForError(m.targetTable)
         throw QueryExecutionErrors.ddlUnsupportedTemporarilyError("MERGE INTO TABLE", tableName)
+      // `ResolveMetricView` replaces a metric view read by an aggregation with its source. The
+      // analysis keeps any other read, e.g. `spark.table`, as an aggregation can still be added.
+      case m: MetricViewPlaceholder =>
+        throw QueryCompilationErrors.metricViewWithoutAggregationError(m.metadata.fullIdent)
       case logical.CollectMetrics(name, metrics, child, _) =>
         execution.CollectMetricsExec(name, metrics, planLater(child)) :: Nil
       case WriteFiles(child, fileFormat, partitionColumns, bucket, options, staticPartitions) =>
