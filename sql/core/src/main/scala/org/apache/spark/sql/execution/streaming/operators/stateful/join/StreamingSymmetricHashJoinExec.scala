@@ -379,6 +379,9 @@ case class StreamingSymmetricHashJoinExec(
    *  - it warns when a restored checkpoint keeps evicting the left input by the shared
    *    watermarked key, where a new checkpoint would evict it by the right input's watermarked
    *    key, as the shared key can miss matches of that input.
+   *  - it warns when an input without a watermark of its own, whose unmatched rows the join emits,
+   *    is never evicted although the other input has a watermark, as the join then never emits
+   *    those rows. The analysis accepts such a join, as earlier versions did.
    */
   private[sql] def checkStateEviction(): Unit = {
     Seq(LeftSide, RightSide).foreach { side =>
@@ -439,6 +442,26 @@ case class StreamingSymmetricHashJoinExec(
               log"new checkpoint to use the new eviction." + remedy)
           case _ =>
         }
+      } else if (emitsUnmatchedRows(side) && joinKeyOrdinalForWatermark.isEmpty &&
+          inputsOf(side)._2.exists(_.metadata.contains(EventTimeWatermark.delayKey)) &&
+          stateEviction(side, evictionRules) == JoinStateEviction.NotEvicted) {
+        // An input without a watermark of its own whose unmatched rows the join emits, and that
+        // eviction never removes: the join never emits those rows.
+        val newCheckpointEvicts = !evictionRules.legacyMode &&
+          stateEviction(side, evictionRules.copy(evictWithoutOwnWatermark = true)) !=
+            JoinStateEviction.NotEvicted
+        val remedy = if (newCheckpointEvicts) {
+          log"The checkpoint keeps the earlier behavior, which never evicts such an input. " +
+            log"Start the query from a new checkpoint to evict it."
+        } else {
+          log"Bound a TIMESTAMP column of that input by the other input's watermark with a " +
+            log"range condition whose bound on that column rises with the watermark, such as " +
+            log"`leftTime > rightTime - INTERVAL 1 HOUR`, or add a watermark to that input."
+        }
+        logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+          log"${MDC(JOIN_TYPE, joinType.sql)} join has no watermark, and state eviction never " +
+          log"removes its rows, so the join never emits its unmatched rows and its state grows " +
+          log"without limit. " + remedy)
       }
     }
     // A restored checkpoint keeps evicting the left input by the shared key, which later right

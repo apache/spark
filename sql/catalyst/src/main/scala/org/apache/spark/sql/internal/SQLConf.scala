@@ -5129,6 +5129,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK =
+    buildConf("spark.sql.streaming.join.legacy.keepInputWithoutWatermark")
+      .internal()
+      .doc("When true, a stream-stream join never evicts the state of an input without a " +
+        "watermark of its own and without a watermark in the join keys, as Spark 4.4 and " +
+        "earlier do: its state grows without limit, and an outer join never emits its unmatched " +
+        "rows. When false, the join evicts such an input by a TIMESTAMP column of it that the " +
+        "join condition bounds by the other input's watermark. A new checkpoint records false. " +
+        "A checkpoint written before this conf existed restores true, so that a query " +
+        "restarted from it keeps the eviction of its earlier version in every micro-batch, " +
+        "until the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
       .internal()

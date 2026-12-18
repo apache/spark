@@ -74,6 +74,11 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                       input's watermark in it, see
  *                       `spark.sql.streaming.join.legacy.useAnySignCutoffs`. Otherwise, outside
  *                       the legacy mode, only the conjuncts of [[CutoffConjuncts.RisingOnly]] do.
+ * @param evictWithoutOwnWatermark an input without a watermark of its own is evicted by a
+ *                                 TIMESTAMP column of it that the condition bounds by the other
+ *                                 input's watermark, see [[StreamingJoinHelper.stateEviction]].
+ *                                 `spark.sql.streaming.join.legacy.keepInputWithoutWatermark`,
+ *                                 which a restored checkpoint keeps, turns it off.
  */
 case class JoinEvictionRules(
     legacyMode: Boolean,
@@ -82,7 +87,8 @@ case class JoinEvictionRules(
     inexactTermsAsExact: Boolean,
     seesThroughUnixTimeFunctions: Boolean,
     wholeInputFallback: Boolean,
-    anySignCutoffs: Boolean) {
+    anySignCutoffs: Boolean,
+    evictWithoutOwnWatermark: Boolean) {
   /** The conjuncts that give the cutoffs by which the join evicts its state. */
   def cutoffConjuncts: CutoffConjuncts =
     if (anySignCutoffs || legacyMode) CutoffConjuncts.AnySign else CutoffConjuncts.RisingOnly
@@ -95,7 +101,8 @@ object JoinEvictionRules {
    */
   val legacy: JoinEvictionRules = JoinEvictionRules(legacyMode = true,
     evictByBoundedColumn = false, evictByOppositeKey = false, inexactTermsAsExact = true,
-    seesThroughUnixTimeFunctions = false, wholeInputFallback = true, anySignCutoffs = true)
+    seesThroughUnixTimeFunctions = false, wholeInputFallback = true, anySignCutoffs = true,
+    evictWithoutOwnWatermark = false)
 
   /** The rules of a join, from the confs that the checkpoint restores. */
   def fromConf(conf: SQLConf): JoinEvictionRules = {
@@ -111,7 +118,9 @@ object JoinEvictionRules {
       seesThroughUnixTimeFunctions =
         !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS),
       wholeInputFallback = legacyMode || restoredEviction,
-      anySignCutoffs = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS))
+      anySignCutoffs = conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS),
+      evictWithoutOwnWatermark = !legacyMode &&
+        !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_KEEP_INPUT_WITHOUT_WATERMARK))
   }
 }
 
@@ -846,6 +855,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *  - the legacy mode and, without `evictByBoundedColumn`, a restored checkpoint pick no
    *    bounded column: they keep evicting by the event time with the cutoff solved over the whole
    *    input, as earlier versions did.
+   * An input without a watermark of its own, and without a watermark in the join keys, is
+   * evicted with `evictWithoutOwnWatermark` by the first TIMESTAMP column of it that the condition
+   * bounds by the other input's watermark, and otherwise not at all, as earlier versions did.
    * An input that the condition bounds through none of the columns or casts that eviction
    * accepts, such as only through a bare LONG column or a cast that can fail, is not evicted,
    * unless `wholeInputFallback` keeps the earlier eviction by its event time for it.
@@ -883,6 +895,17 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
             case a: Attribute => ByValue(a, conditionBoundsColumn = true)
           }
       }
+    // An input without a watermark of its own is never late-filtered, but the other input's
+    // watermark still bounds which of its rows a later row of the other input can match. That
+    // other input is never evicted by a range condition: its cutoff would need a watermark on
+    // this input. So this input's rows that arrive below the cutoff still meet every stored row
+    // of the other input that they can match, in the micro-batch they arrive in.
+    def withoutOwnWatermark: Option[ByValue] =
+      if (eventTime.isDefined || rules.legacyMode || !rules.evictWithoutOwnWatermark) None else {
+        getStateValueWatermarkColumn(inputAttributes, other, joinCondition, anyWatermark,
+          rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions, rules.cutoffConjuncts)
+          .map { case (column, _) => ByValue(column, conditionBoundsColumn = true) }
+      }
     def wholeInput: Option[Attribute] = eventTime.filter { _ =>
       getStateValueWatermark(AttributeSet(inputAttributes), other, joinCondition,
         anyWatermark, rules.inexactTermsAsExact, rules.seesThroughUnixTimeFunctions,
@@ -902,7 +925,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           if (rules.wholeInputFallback) wholeInput.map(ByValue(_, conditionBoundsColumn = false))
           else None
         }
-      }.getOrElse(NotEvicted)
+      }.orElse(withoutOwnWatermark).getOrElse(NotEvicted)
     }
   }
 
