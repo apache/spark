@@ -33,6 +33,7 @@ import org.apache.spark.internal.config.SHUFFLE_PIPELINED_CHANNEL_BATCH_SIZE
 import org.apache.spark.rdd.{RDD, ShuffledRDD}
 import org.apache.spark.scheduler.{JobFailed, SparkListener, SparkListenerJobEnd, SparkListenerStageCompleted, SparkListenerTaskEnd, SparkListenerTaskStart}
 import org.apache.spark.shuffle.BaseShuffleHandle
+import org.apache.spark.storage.{BlockId, RDDBlockId, StorageLevel}
 
 /**
  * A [[ShuffledRDD]] that emits a [[PipelinedShuffleDependency]] instead of a regular
@@ -229,6 +230,37 @@ class PipelinedChannelShuffleSuite extends SparkFunSuite {
       assert(!sc.env.mapOutputTracker.asInstanceOf[org.apache.spark.MapOutputTrackerMaster]
         .containsShuffle(shuffleId),
         "a channel shuffle must not be registered with the MapOutputTracker")
+    }
+  }
+
+  for (indirect <- Seq(false, true)) {
+    test(s"Repeated channel shuffle consumption is rejected (indirect=$indirect)") {
+      withPipelinedSparkContext(cores = 4) { sc =>
+        val input = sc.parallelize(0 until 100, 2).map(i => (i, i))
+        val shuffled = new PipelinedShuffledRDD[Int, Int, Int](input, new HashPartitioner(1))
+        val shuffleId = shuffled.dependencies.head
+          .asInstanceOf[PipelinedShuffleDependency[_, _, _]].shuffleId
+        val left = if (indirect) shuffled.map(identity) else shuffled
+        val right = if (indirect) shuffled.map(identity).map(identity) else shuffled
+
+        val error = intercept[SparkException] {
+          left.zipPartitions(right)((a, b) => a ++ b).collect()
+        }
+        checkError(
+          exception = error,
+          condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
+          sqlState = Some("0A000"),
+          parameters = Map("reason" ->
+            ("a pipelined producer with more than one consumer invocation for transient " +
+              s"shuffle $shuffleId partition 0 (repeated consumption)")))
+        assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
+        assert(!ChannelShuffleRendezvous.holdsShuffle(shuffleId))
+        assert(!sc.isStopped)
+
+        val fresh = repartition(sc, n = 100, numIn = 2, numOut = 2)
+        assert(fresh.map(_._3).sorted === (0 until 100).toArray)
+        assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
+      }
     }
   }
 
@@ -568,6 +600,33 @@ class PipelinedChannelShuffleSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-60497: a map-stage job that depends on a channel shuffle is rejected up front") {
+    // A map-stage job gets no run epoch, so its channel tasks would be killed on their first
+    // rendezvous access and relaunched forever. The scheduler rejects such a job before any task
+    // runs; the same pipelined shuffle still runs as a result job afterwards.
+    withPipelinedSparkContext(cores = 4) { sc =>
+      val events = new JobEvents
+      sc.addSparkListener(events)
+      val keyed: RDD[(Int, Int)] = sc.parallelize(0 until 100, 2).map(v => (v, v))
+      val consumer = new PipelinedShuffledRDD[Int, Int, Int](keyed, new HashPartitioner(2))
+      val regularDep =
+        new org.apache.spark.ShuffleDependency[Int, Int, Int](consumer, new HashPartitioner(2))
+      val future = sc.submitMapStage(regularDep)
+      org.apache.spark.util.ThreadUtils.awaitReady(
+        future, scala.concurrent.duration.Duration(1, TimeUnit.MINUTES))
+      checkError(
+        exception = future.value.get.failed.get.asInstanceOf[SparkException],
+        condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
+        sqlState = Some("0A000"),
+        parameters = Map("reason" -> "a map-stage job that depends on a pipelined shuffle"))
+      sc.listenerBus.waitUntilEmpty()
+      assert(events.taskStarts.isEmpty)
+      assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
+
+      assert(consumer.map(_._2).collect().sorted === (0 until 100).toArray)
+    }
+  }
+
   test("unregister preserves an active run until its owner finishes") {
     ChannelShuffleRendezvous.clear()
     try {
@@ -624,6 +683,65 @@ class PipelinedChannelShuffleSuite extends SparkFunSuite {
         assert(shuffled.collect().map(_._1).sorted === (0 until 1000).toArray)
         assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
       }
+    }
+  }
+
+  for (cachedPartitions <- Seq(0, 1, 2)) {
+    test(s"consumer cache is rejected before channel tasks start (cached=$cachedPartitions)") {
+      withPipelinedSparkContext(cores = 4) { sc =>
+        val input = sc.parallelize(0 until 1000, 2).map(i => (i, i))
+        val consumer = new PipelinedShuffledRDD[Int, Int, Int](input, new HashPartitioner(2))
+          .cache()
+        val blocks = consumer.partitions.indices.map(RDDBlockId(consumer.id, _))
+        val blockManager = sc.env.blockManager
+        // Populate blocks without running the shuffle so a partial cache cannot leave a
+        // producer waiting for a reader during setup.
+        blocks.take(cachedPartitions).foreach { block =>
+          assert(blockManager.putIterator(
+            block, Iterator((block.splitIndex, block.splitIndex)),
+            StorageLevel.MEMORY_ONLY, tellMaster = true))
+        }
+        assert(blockManager.master.getLocations(blocks.toArray[BlockId]).map(_.nonEmpty).toSeq ===
+          blocks.indices.map(_ < cachedPartitions))
+
+        val events = new JobEvents
+        sc.addSparkListener(events)
+        val error = intercept[SparkException](consumer.collect())
+        checkError(
+          exception = error,
+          condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
+          sqlState = Some("0A000"),
+          parameters = Map("reason" ->
+            (s"cache/persist/localCheckpoint on RDD $consumer in a pipelined consumer's " +
+              "within-stage chain (unpersist this RDD before submitting the job; " +
+              "persist only RDDs that do not read a pipelined shuffle within their stage)")))
+        sc.listenerBus.waitUntilEmpty()
+        assert(events.taskStarts.isEmpty)
+        assert(events.stageEnds.isEmpty)
+        assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
+        assert(consumer.getStorageLevel === StorageLevel.MEMORY_ONLY)
+
+        consumer.unpersist(blocking = true)
+        assert(consumer.collect().map(_._1).sorted === (0 until 1000).toArray)
+        assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
+      }
+    }
+  }
+
+  test("pipelined actions recompute an evicted producer-input cache") {
+    withPipelinedSparkContext(cores = 4) { sc =>
+      val input = sc.parallelize(0 until 1000, 2).map(i => (i, i)).cache()
+      assert(input.count() === 1000)
+      val shuffled = new PipelinedShuffledRDD[Int, Int, Int](input, new HashPartitioner(2))
+      assert(shuffled.collect().map(_._1).sorted === (0 until 1000).toArray)
+      val inputBlocks = input.partitions.indices.map(RDDBlockId(input.id, _)).toArray[BlockId]
+      val blockManagerMaster = sc.env.blockManager.master
+      assert(blockManagerMaster.getLocations(inputBlocks).forall(_.nonEmpty))
+      blockManagerMaster.removeRdd(input.id, blocking = true)
+      assert(blockManagerMaster.getLocations(inputBlocks).forall(_.isEmpty))
+      assert(input.getStorageLevel === StorageLevel.MEMORY_ONLY)
+      assert(shuffled.collect().map(_._1).sorted === (0 until 1000).toArray)
+      assert(ChannelShuffleRendezvous.numQueuesForTesting === 0)
     }
   }
 

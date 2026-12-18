@@ -49,6 +49,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors.toSQLId
 import org.apache.spark.sql.execution.ExternalRDD
 import org.apache.spark.sql.execution.datasources.{CommonFileDataSourceSuite, DataSource, InMemoryFileIndex, NoopCache, PartitionedFile}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, FileScan}
 import org.apache.spark.sql.execution.datasources.v2.json.JsonScanBuilder
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -57,7 +58,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.StructType.fromDDL
 import org.apache.spark.sql.types.TestUDT.{MyDenseVector, MyDenseVectorUDT}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.tags.ExtendedSQLTest
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -1475,6 +1476,40 @@ abstract class JsonSuite
           }
           checkAnswer(df, expected)
         }
+      }
+    }
+  }
+
+  gridTest("multiline top level JSON array ends the document at a syntax error in a nested object")(
+      for {
+        field <- Seq("struct", "array of structs")
+        mode <- Seq("PERMISSIVE", "DROPMALFORMED")
+      } yield (field, mode)) { case (field, mode) =>
+    withSQLConf(
+        SQLConf.JSON_STREAM_MULTILINE_TOP_LEVEL_ARRAY.key -> "true",
+        SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> "true") {
+      withTempPath { file =>
+        val (document, fieldSchema) = field match {
+          // Resuming inside the second element would return `t`'s object as a row.
+          case "struct" =>
+            ("""[{"a":1},{"s":{"x":1 2},"t":{"a":9}},{"a":2}]""", "s STRUCT<x: INT>")
+          // Resuming inside `arr` would return its second struct as a row.
+          case "array of structs" =>
+            ("""[{"a":1},{"arr":[{"x":1 2},{"a":5}]},{"a":2}]""", "arr ARRAY<STRUCT<x: INT>>")
+        }
+        Files.write(file.toPath, document.getBytes(StandardCharsets.UTF_8))
+        val df = spark.read
+          .schema(s"a INT, $fieldSchema, _corrupt_record STRING")
+          .option("multiLine", true)
+          .option("mode", mode)
+          .json(file.getCanonicalPath)
+
+        val expected = if (mode == "PERMISSIVE") {
+          Seq(Row(1, null, null), Row(null, null, document))
+        } else {
+          Seq(Row(1, null, null))
+        }
+        checkAnswer(df, expected)
       }
     }
   }
@@ -4431,7 +4466,7 @@ abstract class JsonSuite
   }
 
   test("SPARK-40667: validate JSON Options") {
-    assert(JSONOptions.getAllOptions.size == 34)
+    assert(JSONOptions.getAllOptions.size == 36)
     // Please add validation on any new Json options here
     assert(JSONOptions.isValidOption("samplingRatio"))
     assert(JSONOptions.isValidOption("primitivesAsString"))
@@ -4444,6 +4479,7 @@ abstract class JsonSuite
     assert(JSONOptions.isValidOption("allowBackslashEscapingAnyCharacter"))
     assert(JSONOptions.isValidOption("allowUnquotedControlChars"))
     assert(JSONOptions.isValidOption("compression"))
+    assert(JSONOptions.isValidOption("decompression"))
     assert(JSONOptions.isValidOption("mode"))
     assert(JSONOptions.isValidOption("dropFieldIfAllNull"))
     assert(JSONOptions.isValidOption("ignoreNullFields"))
@@ -4462,6 +4498,7 @@ abstract class JsonSuite
     assert(JSONOptions.isValidOption("timeZone"))
     assert(JSONOptions.isValidOption("writeNonAsciiCharacterAsCodePoint"))
     assert(JSONOptions.isValidOption("singleVariantColumn"))
+    assert(JSONOptions.isValidOption("variantPrimitivesAsString"))
     assert(JSONOptions.isValidOption("explodeEmbeddedArray"))
     assert(JSONOptions.isValidOption("useUnsafeRow"))
     assert(JSONOptions.isValidOption("enableStreamingTopLevelArray"))
@@ -4484,6 +4521,23 @@ abstract class JsonSuite
         val written = spark.read.option("wholetext", "true")
           .text(basePath).map(_.getString(0)).collect().mkString
         assert(written.contains(""""a":1,"b":2,"c":3"""))
+      }
+    }
+  }
+
+  test("write BINARY map keys in base64 or with legacy names") {
+    for (legacy <- Seq(false, true); sortKeys <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING.key -> legacy.toString) {
+        withTempPath { path =>
+          spark.sql("SELECT map(X'CAFE', X'CAFE') AS m")
+            .write.option("sortKeys", sortKeys.toString).json(path.getCanonicalPath)
+          val json = spark.read.text(path.getCanonicalPath).head().getString(0)
+          if (legacy) {
+            assert(json.matches("""[{]"m":[{]"\[B@[0-9a-f]+":"yv4="[}][}]"""))
+          } else {
+            assert(json === """{"m":{"yv4=":"yv4="}}""")
+          }
+        }
       }
     }
   }
@@ -4770,6 +4824,100 @@ abstract class JsonSuite
     )
   }
 
+  test("json variant keeps primitives as strings with variantPrimitivesAsString") {
+    // A 50-digit integer does not fit a variant decimal (38 digits) and an exponent number is
+    // not a plain decimal, so both are normally stored as lossy doubles.
+    val bigInt = "1234567890" * 5
+    val content = Seq(
+      s"""{"i": 1, "big": $bigInt, "e": 1e2, "d": 1.50, "b": true, "f": false, "n": null,
+         |"s": "x", "arr": [1, false, null], "obj": {"x": -0.0}}""".stripMargin.replace("\n", " "),
+      "7",
+      "bad json"
+    ).mkString("\n").getBytes(StandardCharsets.UTF_8)
+    val asStrings = s"""{"arr":["1","false",null],"b":"true","big":"$bigInt","d":"1.50",""" +
+      """"e":"1e2","f":"false","i":"1","n":null,"obj":{"x":"-0.0"},"s":"x"}"""
+
+    withTempDir { dir =>
+      val path = new File(dir, "file.json").getAbsolutePath
+      Files.write(new File(path).toPath, content)
+
+      def readSingleVariant(options: Map[String, String]): DataFrame =
+        spark.read.format("json").options(options ++ Map("singleVariantColumn" -> "var"))
+          .load(path)
+
+      // Number and boolean tokens keep their text exactly as written. Nulls remain variant
+      // nulls, and objects and arrays keep their structure. Malformed records are unaffected.
+      checkAnswer(
+        readSingleVariant(Map("variantPrimitivesAsString" -> "true")).selectExpr("to_json(var)"),
+        Seq(Row(asStrings), Row("\"7\""), Row(null)))
+      checkAnswer(
+        readSingleVariant(Map("variantPrimitivesAsString" -> "true"))
+          .where("var:i is not null")
+          .selectExpr("schema_of_variant(var:big)", "schema_of_variant(var:e)",
+            "schema_of_variant(var:b)", "schema_of_variant(var:n)"),
+        Row("STRING", "STRING", "STRING", "VOID"))
+
+      // Without the option, or with it disabled, numbers and booleans keep their types. The
+      // existing `primitivesAsString` option does not affect variant values. Note that the decimal
+      // 1.50 is normalized to 1.5, dropping the trailing zero that the option preserves.
+      for (options <- Seq(Map.empty[String, String],
+          Map("variantPrimitivesAsString" -> "false"),
+          Map("primitivesAsString" -> "true"))) {
+        checkAnswer(
+          readSingleVariant(options)
+            .where("var:i is not null")
+            .selectExpr("schema_of_variant(var:i)", "schema_of_variant(var:big)",
+              "schema_of_variant(var:e)", "schema_of_variant(var:d)", "schema_of_variant(var:b)"),
+          Row("BIGINT", "DOUBLE", "DOUBLE", "DECIMAL(2,1)", "BOOLEAN"))
+      }
+
+      // Explicit VariantType columns behave the same.
+      checkAnswer(
+        spark.read.format("json").schema("big variant, b variant, n variant")
+          .option("variantPrimitivesAsString", "true")
+          .load(path)
+          .where("big is not null")
+          .selectExpr("to_json(big)", "to_json(b)", "to_json(n)"),
+        Row(s""""$bigInt"""", "\"true\"", "null"))
+    }
+  }
+
+  test("json variantPrimitivesAsString with allowNumericLeadingZeros drops the leading zeros") {
+    // Jackson strips the leading zeros it accepts under ALLOW_LEADING_ZEROS_FOR_NUMBERS before
+    // exposing the token text, so the option cannot preserve them; the docs state this.
+    val record = """{"a": 007, "b": -007.50, "c": 0001e2, "d": 7}"""
+    val expected = """{"a":"7","b":"-7.50","c":"1e2","d":"7"}"""
+    val options = Map("variantPrimitivesAsString" -> "true", "allowNumericLeadingZeros" -> "true")
+    withTempDir { dir =>
+      val path = new File(dir, "file.json").getAbsolutePath
+      Files.write(new File(path).toPath, record.getBytes(StandardCharsets.UTF_8))
+      checkAnswer(
+        spark.read.format("json").options(options ++ Map("singleVariantColumn" -> "var"))
+          .load(path).selectExpr("to_json(var)"),
+        Row(expected))
+    }
+    checkAnswer(
+      Seq(record).toDF("value").select(
+        F.to_json(F.from_json($"value", StructType.fromDDL("var variant"),
+          options ++ Map("singleVariantColumn" -> "var"))("var"))),
+      Row(expected))
+  }
+
+  test("from_json with variant: variantPrimitivesAsString keeps primitives as strings") {
+    val df = Seq("""{"a": 1e2, "b": [true, 2], "c": NaN}""").toDF("value")
+    checkAnswer(
+      df.selectExpr("to_json(from_json(value, 'var variant', map('singleVariantColumn', 'var', " +
+        "'variantPrimitivesAsString', 'true')).var)"),
+      Row("""{"a":"1e2","b":["true","2"],"c":"NaN"}"""))
+    checkAnswer(
+      df.selectExpr("schema_of_variant(from_json(value, 'a variant', " +
+        "map('variantPrimitivesAsString', 'true')).a)"),
+      Row("STRING"))
+    checkAnswer(
+      df.selectExpr("schema_of_variant(from_json(value, 'a variant').a)"),
+      Row("DOUBLE"))
+  }
+
   private def createTestFiles(dir: File, fileFormatWriter: Boolean,
     multiline: Boolean): Seq[Row] = {
     val numRecord = 100
@@ -4872,6 +5020,155 @@ abstract class JsonSuite
       }
     }
   }
+
+  test("SPARK-59546: unusable timeFormat does not break JSON inference") {
+    withSQLConf(SQLConf.TIME_TYPE_ENABLED.key -> "true") {
+      for (multiLine <- Seq(false, true)) {
+        withTempDir { dir =>
+          val path = s"${dir.getCanonicalPath}/time_infer.json"
+          val json = if (multiLine) {
+            """[{"time":"plain"},{"time":"text"}]"""
+          } else {
+            "{\"time\":\"plain\"}\n{\"time\":\"text\"}"
+          }
+          Seq(json).toDF("value").coalesce(1).write.text(path)
+          val df = spark.read
+            .option("inferTimestamp", "true")
+            .option("multiLine", multiLine)
+            .option("timeFormat", "EEE HH:mm")
+            .json(path)
+          assert(df.schema("time").dataType === StringType)
+          assert(!df.schema.fieldNames.contains("_corrupt_record"))
+          checkAnswer(df, Seq(Row("plain"), Row("text")))
+        }
+      }
+      val schema = spark.sql(
+        """SELECT schema_of_json('{"time":"plain"}', """ +
+          "map('inferTimestamp', 'true', 'timeFormat', 'EEE HH:mm'))")
+        .head().getString(0)
+      assert(schema === "STRUCT<time: STRING>")
+    }
+  }
+
+  // Writes `data` to `file` compressed with `codec` (a short name; "" means no compression), using
+  // Spark's built-in Zstandard codec for zstd (which Hadoop may not be compiled with) and Hadoop's
+  // CompressionCodecFactory otherwise. The file name intentionally does NOT carry the codec's
+  // extension, so extension-based detection cannot pick the right codec and the
+  // `decompression` option is what makes the read succeed.
+  private def writeCompressed(file: File, data: String, codec: String): Unit = {
+    val codecFactory = new CompressionCodecFactory(spark.sessionState.newHadoopConf())
+    val os = new FileOutputStream(file)
+    val out = codec match {
+      case "" => os
+      case "zstd" | "zstandard" | "zst" =>
+        new ZStdCompressionCodec(sparkConf).compressedOutputStream(os)
+      case name => codecFactory.getCodecByName(name).createOutputStream(os)
+    }
+    out.write(data.getBytes(StandardCharsets.UTF_8))
+    out.close()
+  }
+
+  test("SPARK-60217 decompression option overrides file name extension") {
+    val numRecord = 100
+    val records = (1 to numRecord).map(i => (i, s"value_$i"))
+    // Every read-supported codec, including zstd/zstandard/zst which the writers do not support.
+    val codecs = HadoopCompressionCodec.values().map(_.lowerCaseName())
+      .filterNot(c => c == HadoopCompressionCodec.NONE.lowerCaseName() ||
+        c == HadoopCompressionCodec.UNCOMPRESSED.lowerCaseName()) ++ Seq("zstd", "zstandard", "zst")
+    for (multiLine <- Seq(true, false); codec <- codecs) {
+      withTempDir { dir =>
+        val lines = records.map { case (id, v) => s"""{"id": $id, "value": "$v"}""" }
+        val data = if (multiLine) lines.mkString("[\n", ",\n", "\n]") else lines.mkString("\n")
+        // Misleading `.json` name (no codec suffix): extension-based detection would read it as
+        // plain text and fail. The `decompression` option forces the correct codec.
+        val file = new File(dir, "data.json")
+        writeCompressed(file, data, codec)
+
+        val df = spark.read
+          .option("decompression", codec)
+          .option("multiLine", multiLine.toString)
+          .json(file.getCanonicalPath)
+        checkAnswer(df.select("id", "value"), records.map { case (id, v) => Row(id, v) })
+      }
+    }
+  }
+
+  test("SPARK-60217 decompression option none reads a file with a codec extension as-is") {
+    withTempDir { dir =>
+      // A plain-text JSON that happens to carry a `.gz` extension. Extension-based detection would
+      // try (and fail) to gunzip it; `decompression` = none must read the raw bytes.
+      val file = new File(dir, "plain.json.gz")
+      writeCompressed(file, """{"id": 1, "value": "a"}""", "")
+
+      val df = spark.read
+        .option("decompression", HadoopCompressionCodec.NONE.lowerCaseName())
+        .json(file.getCanonicalPath)
+      checkAnswer(df.select("id", "value"), Seq(Row(1, "a")))
+    }
+  }
+
+  test("SPARK-60217 decompression option decides whether a file is split") {
+    val records = (1 to 2000).map(i => (i, s"value_$i"))
+    val lines = records.map { case (id, v) => s"""{"id": $id, "value": "$v"}""" }
+    val bzip2 = HadoopCompressionCodec.BZIP2.lowerCaseName()
+    // (codec the file is written with, file name, `decompression`, multiLine, whether it is split)
+    Seq(
+      // bzip2 is splittable even though the `.json` name says nothing about it.
+      (bzip2, "data.json", bzip2, false, true),
+      // bzip2 is splittable, but multiLine still reads each file as a single split.
+      (bzip2, "data.json", bzip2, true, false),
+      // gzip is not splittable, so a forced gzip `.json` file is read as a single split.
+      (GZIP.lowerCaseName(), "data.json", GZIP.lowerCaseName(), false, false),
+      // `none` reads a plain file named `.gz` as-is, so it is split like any plain file.
+      ("", "data.json.gz", HadoopCompressionCodec.NONE.lowerCaseName(), false, true)
+    ).foreach { case (writeCodec, name, readCodec, multiLine, split) =>
+      withTempDir { dir =>
+        val file = new File(dir, name)
+        val data = if (multiLine) lines.mkString("[\n", ",\n", "\n]") else lines.mkString("\n")
+        writeCompressed(file, data, writeCodec)
+        withSQLConf(SQLConf.FILES_MAX_PARTITION_BYTES.key -> "256") {
+          val df = spark.read
+            .option("decompression", readCodec)
+            .option("multiLine", multiLine.toString)
+            .schema("id INT, value STRING")
+            .json(file.getCanonicalPath)
+          val numPartitions = df.rdd.getNumPartitions
+          assert(if (split) numPartitions > 1 else numPartitions == 1,
+            s"decompression=$readCodec on $name, multiLine=$multiLine: $numPartitions partitions")
+          checkAnswer(df, records.map { case (id, v) => Row(id, v) })
+        }
+      }
+    }
+  }
+
+  test("SPARK-60217 decompression option rejects an invalid codec") {
+    withTempPath { dir =>
+      Seq("""{"a": 1}""").toDF().write.text(dir.getCanonicalPath)
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          spark.read.option("decompression", "illegal").json(dir.getCanonicalPath).collect()
+        },
+        condition = "CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION",
+        sqlState = Some("56038"),
+        parameters = Map("codecName" -> "illegal", "availableCodecs" -> ".*zstd.*"),
+        matchPVals = true
+      )
+    }
+  }
+
+  test("SPARK-60217 compression option does not force a codec on read") {
+    withTempDir { dir =>
+      // Unlike `decompression`, the write-side `compression` option (which may be persisted
+      // in a table's options) must not force a codec on read: a plain file is still read as-is.
+      val file = new File(dir, "plain.json")
+      writeCompressed(file, """{"a": 1}""", "")
+
+      val df = spark.read
+        .option("compression", GZIP.lowerCaseName())
+        .json(file.getCanonicalPath)
+      checkAnswer(df, Row(1L) :: Nil)
+    }
+  }
 }
 
 class JsonV1Suite extends JsonSuite {
@@ -4881,7 +5178,7 @@ class JsonV1Suite extends JsonSuite {
       .set(SQLConf.USE_V1_SOURCE_LIST, "json")
 }
 
-@ExtendedSQLTest
+@DataSourceV2Test
 class JsonV2Suite extends JsonSuite {
   override protected def sparkConf: SparkConf =
     super
@@ -4914,6 +5211,28 @@ class JsonV2Suite extends JsonSuite {
         val scanBuilder = getBuilder(file.getCanonicalPath)
         assert(scanBuilder.pushDataFilters(filters) === Array.empty[sources.Filter])
       }
+    }
+  }
+
+  test("SPARK-60217 unsplittable reason reports a forced decompression codec") {
+    withTempDir { dir =>
+      val file = new File(dir, "data.json")
+      Files.write(file.toPath, """{"id": 1}""".getBytes(StandardCharsets.UTF_8))
+      def reason(options: Map[String, String]): String = {
+        // A user schema skips inference, so the file is never actually decompressed.
+        val df = spark.read.options(options).schema("id INT").json(file.getCanonicalPath)
+        val scan = df.queryExecution.optimizedPlan.collectFirst {
+          case r: DataSourceV2ScanRelation => r.scan.asInstanceOf[FileScan]
+        }.get
+        scan.getFileUnSplittableReason(new Path(file.getCanonicalPath))
+      }
+      // The `.json` name alone is splittable, so the forced codec is what prevents splitting.
+      assert(reason(Map("decompression" -> GZIP.lowerCaseName())) ==
+        "the file is compressed by unsplittable compression codec")
+      // A forced `none` keeps the file splittable, so multiLine is the reason.
+      assert(reason(Map(
+        "decompression" -> HadoopCompressionCodec.NONE.lowerCaseName(),
+        "multiLine" -> "true")) == "the json datasource is set multiLine mode")
     }
   }
 }

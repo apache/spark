@@ -137,6 +137,7 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
         (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".writeBufferSizeMB", "16"),
         (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".allowFAllocate", "false"),
         (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".compression", "zstd"),
+        (RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".truncateLineageOnLoad", "false"),
         (SQLConf.STATE_STORE_ROCKSDB_FORMAT_VERSION.key, "4")
       )
       testConfs.foreach { case (k, v) => spark.conf.set(k, v) }
@@ -169,6 +170,7 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
       assert(rocksDBConfInTask.writeBufferSizeMB == 16L)
       assert(rocksDBConfInTask.allowFAllocate == false)
       assert(rocksDBConfInTask.compression == "zstd")
+      assert(rocksDBConfInTask.truncateLineageOnLoad == false)
     }
   }
 
@@ -3414,10 +3416,10 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
     val threadInfo = stateMachineObj.asInstanceOf[RocksDBStateMachine].getAcquiredThreadInfo
     assert(threadInfo.isDefined,
       "acquired thread info should not be null after load")
-    val threadId = threadInfo.get.threadRef.get.get.getId
+    val threadId = threadInfo.get.threadRef.get.get.threadId
     assert(
-      threadId == Thread.currentThread().getId,
-      s"acquired thread should be curent thread ${Thread.currentThread().getId} " +
+      threadId == Thread.currentThread().threadId,
+      s"acquired thread should be curent thread ${Thread.currentThread().threadId} " +
         s"after load but was $threadId")
   }
 

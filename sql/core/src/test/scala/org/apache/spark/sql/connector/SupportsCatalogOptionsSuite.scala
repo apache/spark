@@ -40,8 +40,10 @@ import org.apache.spark.sql.internal.SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, QueryExecutionListener}
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
+@DataSourceV2Test
 class SupportsCatalogOptionsSuite extends SharedSparkSession with BeforeAndAfter {
 
   import testImplicits._
@@ -443,12 +445,12 @@ class SupportsCatalogOptionsSuite extends SharedSparkSession with BeforeAndAfter
       val actualWriteOptions = mode match {
         case SaveMode.Append =>
           qe.executedPlan.collectFirst {
-            case AppendDataExec(_, _, write, _, _) =>
+            case AppendDataExec(_, _, _, write, _, _) =>
               write.toBatch.asInstanceOf[InMemoryBaseTable#Append].info.options
           }
         case SaveMode.Overwrite =>
           qe.executedPlan.collectFirst {
-            case OverwriteByExpressionExec(_, _, write, _, _) =>
+            case OverwriteByExpressionExec(_, _, _, write, _, _) =>
               write.toBatch.asInstanceOf[InMemoryBaseTable#TruncateAndAppend].info.options
           }
         case other => fail(s"unexpected save mode: $other")

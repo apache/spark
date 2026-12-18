@@ -50,6 +50,9 @@ SELECT * EXCEPT(id, invalid_column) FROM tbl_view;
 SELECT * EXCEPT(id, id) FROM tbl_view;
 -- EXCEPT overlapping columns
 SELECT * EXCEPT(data.s2, data.s2.f2) FROM tbl_view;
+-- EXCEPT map and array elements
+SELECT * EXCEPT (m.k) FROM VALUES (map('k', 1)) AS t(m);
+SELECT * EXCEPT (a.x) FROM VALUES (array(named_struct('x', 1))) AS t(a);
 
 DROP VIEW tbl_view;
 
@@ -76,3 +79,46 @@ SELECT 1 FROM v1 WHERE 4 IN (*);
 SELECT T.* FROM v1, LATERAL (SELECT  v1.*) AS T(c1, c2, c3, c4, c5);
 SELECT T.* FROM v1, LATERAL (SELECT  COALESCE(v1.*)) AS T(x);
 
+-- EXCEPT a nested field preserves the nullness of the enclosing struct
+CREATE TEMPORARY VIEW nullable_struct AS SELECT * FROM VALUES
+  (0, CAST(NULL AS STRUCT<a: INT, b: INT, s2: STRUCT<c: INT, d: INT>>)),
+  (1, named_struct("a", 1, "b", 11, "s2", CAST(NULL AS STRUCT<c: INT, d: INT>))),
+  (2, named_struct("a", 2, "b", 22, "s2", named_struct("c", 222, "d", 2222)))
+AS nullable_struct(id, data);
+
+SELECT * EXCEPT (data.a) FROM nullable_struct;
+SELECT id, data IS NULL FROM (SELECT * EXCEPT (data.a) FROM nullable_struct);
+SELECT id, data IS NULL, data.s2 IS NULL FROM (SELECT * EXCEPT (data.s2.c) FROM nullable_struct);
+SELECT data.* EXCEPT (s2.c) FROM nullable_struct;
+
+-- EXCEPT every field of a STRUCT yields an empty STRUCT for both NULL and non-NULL inputs; an
+-- enclosing STRUCT that keeps other fields stays NULL when it is NULL
+SELECT * EXCEPT (data.a, data.b, data.s2) FROM nullable_struct;
+SELECT id, data IS NULL FROM (SELECT * EXCEPT (data.a, data.b, data.s2) FROM nullable_struct);
+SELECT * EXCEPT (data.s2.c, data.s2.d) FROM nullable_struct;
+
+-- The rebuilt STRUCT reads the NULL test of the struct, so grouping by the kept fields alone
+-- does not cover it
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data.b, data.s2;
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY id, data IS NULL, data.b, data.s2;
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct GROUP BY id, data IS NULL, data.a, data.b, data.s2.d;
+SELECT * EXCEPT (data.s2.c) FROM nullable_struct
+  GROUP BY id, data IS NULL, data.s2 IS NULL, data.a, data.b, data.s2.d;
+
+-- A nullable struct gets the NULL guard, so the rows ROLLUP adds return NULL
+SELECT * EXCEPT (data.a) FROM nullable_struct GROUP BY ROLLUP (id, data);
+
+DROP VIEW nullable_struct;
+
+-- Grouping analytics makes a grouping column nullable only after the star expands, so a NOT NULL
+-- struct is rebuilt without the NULL guard and its subtotal rows return a struct of NULL fields
+CREATE TEMPORARY VIEW not_null_struct AS SELECT * FROM VALUES
+  (1, named_struct("a", 1, "b", 11)),
+  (2, named_struct("a", 2, "b", 22))
+AS not_null_struct(id, data);
+
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY ROLLUP (id, data);
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY CUBE (id, data);
+SELECT * EXCEPT (data.a) FROM not_null_struct GROUP BY GROUPING SETS ((id, data), ());
+
+DROP VIEW not_null_struct;

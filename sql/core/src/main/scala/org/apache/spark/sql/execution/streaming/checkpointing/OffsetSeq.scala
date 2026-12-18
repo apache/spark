@@ -199,15 +199,31 @@ object OffsetSeqMetadata extends Logging {
   private[checkpointing] val relevantSQLConfs = Seq(
     STATE_STORE_PROVIDER_CLASS, STREAMING_MULTIPLE_WATERMARK_POLICY,
     FLATMAPGROUPSWITHSTATE_STATE_FORMAT_VERSION, STREAMING_AGGREGATION_STATE_FORMAT_VERSION,
-    STREAMING_JOIN_STATE_FORMAT_VERSION, STATE_STORE_COMPRESSION_CODEC,
+    STREAMING_JOIN_STATE_FORMAT_VERSION, STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS,
+    STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT,
+    STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS,
+    STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS,
+    STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK,
+    STATE_STORE_COMPRESSION_CODEC,
     STATE_STORE_ROCKSDB_FORMAT_VERSION, STATE_STORE_ROCKSDB_MERGE_OPERATOR_VERSION,
     STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION,
     PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN, STREAMING_STATE_STORE_ENCODING_FORMAT,
+    PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN,
+    CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION,
+    STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN,
+    STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME,
     STATE_STORE_ROW_CHECKSUM_ENABLED, PROTOBUF_EXTENSIONS_SUPPORT_ENABLED,
     ENABLE_STREAMING_SOURCE_EVOLUTION,
     STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT,
     DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER,
-    ALLOW_EXCEPT_ON_STREAMING_DATAFRAME
+    ALLOW_EXCEPT_ON_STREAMING_DATAFRAME,
+    LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS,
+    STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION,
+    STREAMING_WATERMARK_READ_WINDOW_END,
+    REGEX_PATTERN_COST_ESTIMATE_VERSION,
+    AVOID_DOUBLE_FILTER_EVAL,
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF,
+    INSERT_VARIANT_CANONICALIZATION_ENABLED
   )
 
   /**
@@ -270,9 +286,18 @@ object OffsetSeqMetadata extends Logging {
       StreamingAggregationStateManager.legacyVersion.toString,
     STREAMING_JOIN_STATE_FORMAT_VERSION.key ->
       SymmetricHashJoinStateManager.legacyVersion.toString,
+    STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "false",
+    STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true",
+    STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key -> "true",
+    STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true",
+    STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK.key -> "true",
     STATE_STORE_COMPRESSION_CODEC.key -> CompressionCodec.LZ4,
     STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION.key -> "false",
     PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> "true",
+    PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key -> "true",
+    CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true",
+    STREAMING_JOIN_LEGACY_ALLOW_LATE_ROW_DROP_AFTER_JOIN.key -> "true",
+    STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key -> "true",
     STREAMING_STATE_STORE_ENCODING_FORMAT.key -> "unsaferow",
     STATE_STORE_ROW_CHECKSUM_ENABLED.key -> "false",
     STATE_STORE_ROCKSDB_MERGE_OPERATOR_VERSION.key -> "1",
@@ -280,8 +305,39 @@ object OffsetSeqMetadata extends Logging {
     ENABLE_STREAMING_SOURCE_EVOLUTION.key -> "false",
     STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> "false",
     DROP_DUPLICATES_DETERMINISTIC_KEY_ORDER.key -> "false",
-    ALLOW_EXCEPT_ON_STREAMING_DATAFRAME.key -> "true"
+    ALLOW_EXCEPT_ON_STREAMING_DATAFRAME.key -> "true",
+    // A batch DataFrame as-of join on column names kept both key columns before this config.
+    LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS.key -> "true",
+    STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION.key -> "true",
+    // A checkpoint written before Spark 4.4 keeps reading a window struct the old way: its
+    // stored dedup expiries and join state format 4 time indexes come from that read.
+    STREAMING_WATERMARK_READ_WINDOW_END.key -> "false",
+    REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
+    AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false",
+    // The state of a checkpoint written before this config holds Variants as they were stored.
+    INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "false"
   )
+
+  /**
+   * Returns the value to use for a relevant configuration missing in the given metadata, if any.
+   *
+   * `AVOID_DOUBLE_FILTER_EVAL` cannot be in `relevantSQLConfDefaultValues` because its absence has
+   * two meanings. Before Spark 4.2 the behavior was always that of `false`. Spark 4.2 and 4.3 used
+   * the session value, `true` by default, without recording it. Forcing `false` on the latter could
+   * move a filter under a stateful operator, so that the rows already in the state skip it. Forcing
+   * `true` on the former could change the state schema. They are told apart by
+   * `ENABLE_STREAMING_SOURCE_EVOLUTION`, which is recorded since Spark 4.2.
+   */
+  private def defaultValueForMissingConf(
+      metadata: OffsetSeqMetadataBase,
+      confKey: String): Option[String] = {
+    if (confKey == AVOID_DOUBLE_FILTER_EVAL.key &&
+        !metadata.conf.contains(ENABLE_STREAMING_SOURCE_EVOLUTION.key)) {
+      Some("false")
+    } else {
+      relevantSQLConfDefaultValues.get(confKey)
+    }
+  }
 
   def readValue[T](metadataLog: OffsetSeqMetadataBase, confKey: ConfigEntry[T]): String = {
     readValueOpt(metadataLog, confKey).getOrElse(confKey.defaultValueString)
@@ -294,7 +350,8 @@ object OffsetSeqMetadata extends Logging {
       rebindSQLConfsSessionToOffsetLog(confKey)
     } else confKey
 
-    metadataLog.conf.get(actualKey.key).orElse(relevantSQLConfDefaultValues.get(actualKey.key))
+    metadataLog.conf.get(actualKey.key)
+      .orElse(defaultValueForMissingConf(metadataLog, actualKey.key))
   }
 
   def apply(json: String): OffsetSeqMetadata = Serialization.read[OffsetSeqMetadata](json)
@@ -318,6 +375,22 @@ object OffsetSeqMetadata extends Logging {
     metadata.copy(conf = conf)
   }
 
+  /**
+   * Sets the values of the metadata in `conf`, as `setSessionConf` does, without logging them: for
+   * a copy of the configuration of a query, which `setSessionConf` sets with them later.
+   */
+  def setConfWithoutLogging(metadata: OffsetSeqMetadataBase, conf: SQLConf): Unit = {
+    val keys = relevantSQLConfs.map(entry => entry.key -> entry.key) ++
+      rebindSQLConfsOffsetLogToSession.map { case (inOffsetLog, inSession) =>
+        inOffsetLog.key -> inSession.key
+      }
+    keys.foreach { case (keyInOffsetLog, keyInSession) =>
+      metadata.conf.get(keyInOffsetLog)
+        .orElse(defaultValueForMissingConf(metadata, keyInOffsetLog))
+        .foreach(conf.setConfString(keyInSession, _))
+    }
+  }
+
   /** Set the SparkSession configuration with the values in the metadata */
   def setSessionConf(metadata: OffsetSeqMetadataBase, sessionConf: SQLConf): Unit = {
     def setOneSessionConf(confKeyInOffsetLog: String, confKeyInSession: String): Unit = {
@@ -335,9 +408,9 @@ object OffsetSeqMetadata extends Logging {
 
         case None =>
           // For backward compatibility, if a config was not recorded in the offset log,
-          // then either inject a default value (if specified in `relevantSQLConfDefaultValues`) or
+          // then either inject a default value (if `defaultValueForMissingConf` returns one) or
           // let the existing conf value in SparkSession prevail.
-          relevantSQLConfDefaultValues.get(confKeyInOffsetLog) match {
+          defaultValueForMissingConf(metadata, confKeyInOffsetLog) match {
 
             case Some(defaultValue) =>
               sessionConf.setConfString(confKeyInSession, defaultValue)

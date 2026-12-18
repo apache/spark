@@ -1,7 +1,6 @@
 ---
 layout: global
 title: PySpark Usage Guide for Pandas with Apache Arrow
-displayTitle: PySpark Usage Guide for Pandas with Apache Arrow
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
