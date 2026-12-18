@@ -49,7 +49,7 @@ from pyspark.errors import (
 )
 from pyspark.resource import ResourceProfile
 from pyspark.serializers import BatchedSerializer, CPickleSerializer, UTF8Deserializer
-from pyspark.sql.classic.column import _to_java_column, _to_list, _to_seq
+from pyspark.sql.classic.column import _to_java_column, _to_java_column_opt, _to_list, _to_seq
 from pyspark.sql.column import Column
 from pyspark.sql.dataframe import (
     DataFrame as ParentDataFrame,
@@ -59,6 +59,11 @@ from pyspark.sql.dataframe import (
 )
 from pyspark.sql.dataframe import (
     DataFrameStatFunctions as ParentDataFrameStatFunctions,
+)
+from pyspark.sql.dataframe import (
+    _validate_approx_quantile_probabilities,
+    _validate_approx_quantile_relative_error,
+    _validate_random_split_weights,
 )
 from pyspark.sql.functions import builtin as F
 from pyspark.sql.merge import MergeIntoWriter
@@ -70,6 +75,7 @@ from pyspark.sql.table_arg import TableArg
 from pyspark.sql.types import (
     Row,
     StructType,
+    _first_timestamp_nanos_map_key_type,
     _parse_datatype_json_string,
 )
 from pyspark.sql.utils import get_active_spark_context, to_java_array, to_scala_map
@@ -506,13 +512,29 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
     def count(self) -> int:
         return int(self._jdf.count())
 
+    def _check_timestamp_nanos_map_key(self) -> None:
+        # SPARK-57462: a nanosecond timestamp map key collapses to a single microsecond
+        # datetime.datetime on the Python side, dropping an entry. The value conversion runs in a
+        # background serve thread, whose exception would surface to collect() as a normal EOF
+        # (empty/partial result, not an error), so reject the schema up front here instead.
+        key_type = _first_timestamp_nanos_map_key_type(self.schema)
+        if key_type is not None:
+            from pyspark.errors import PySparkTypeError
+
+            raise PySparkTypeError(
+                errorClass="TIMESTAMP_NANOS_PYTHON_MAP_KEY",
+                messageParameters={"type": key_type.simpleString()},
+            )
+
     def collect(self) -> List[Row]:
+        self._check_timestamp_nanos_map_key()
         with SCCallSiteSync(self._sc):
             sock_info = self._jdf.collectToPython()
         with _load_from_socket(sock_info, BatchedSerializer(CPickleSerializer())) as stream:
             return list(stream)
 
     def toLocalIterator(self, prefetchPartitions: bool = False) -> Iterator[Row]:
+        self._check_timestamp_nanos_map_key()
         with SCCallSiteSync(self._sc):
             sock_info = self._jdf.toPythonIterator(prefetchPartitions)
         return _local_iterator_from_socket(sock_info, BatchedSerializer(CPickleSerializer()))
@@ -529,6 +551,7 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         return self.limit(num).collect()
 
     def tail(self, num: int) -> List[Row]:
+        self._check_timestamp_nanos_map_key()
         with SCCallSiteSync(self._sc):
             sock_info = self._jdf.tailToPython(num)
         with _load_from_socket(sock_info, BatchedSerializer(CPickleSerializer())) as stream:
@@ -725,16 +748,11 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
     def randomSplit(
         self, weights: List[float], seed: Optional[int] = None
     ) -> List[ParentDataFrame]:
-        for w in weights:
-            if w < 0.0:
-                raise PySparkValueError(
-                    errorClass="VALUE_NOT_POSITIVE",
-                    messageParameters={"arg_name": "weights", "arg_value": str(w)},
-                )
+        weights = _validate_random_split_weights(weights)
         seed = seed if seed is not None else random.randint(0, sys.maxsize)
-        df_array = self._jdf.randomSplit(
-            _to_list(self.sparkSession._sc, cast(List["ColumnOrName"], weights)), int(seed)
-        )
+        sc = self.sparkSession._sc
+        assert sc._jvm is not None
+        df_array = self._jdf.randomSplit(sc._jvm.PythonUtils.toList(weights), int(seed))
         return [DataFrame(df, self.sparkSession) for df in df_array]
 
     @property
@@ -887,7 +905,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
             an asof tolerance within this range; must be compatible
             with the merge index.
         allowExactMatches : bool, optional
-            default ``True``.
+            default ``True``. If ``False``, a right row with an equal key is not matched.
+            The ``tolerance`` bound stays inclusive.
         direction : str, optional
             default ``backward``. Must be one of: ``backward``, ``forward``, and ``nearest``.
 
@@ -929,6 +948,14 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         ... ).select(left.a, 'left_val', 'right_val').sort("a").collect()
         [Row(a=1, left_val='a', right_val=1),
          Row(a=5, left_val='b', right_val=6)]
+
+        A batch join on column names returns each of these columns once, first, as in SQL
+        ``ASOF JOIN ... USING``. A join with a streaming side keeps the column of both sides.
+
+        >>> left_k = spark.createDataFrame([(1, "x"), (5, "y")], ["a", "k"])
+        >>> right_k = spark.createDataFrame([(1, "x", 1), (3, "y", 2)], ["a", "k", "v"])
+        >>> left_k._joinAsOf(right_k, leftAsOfColumn="a", rightAsOfColumn="a", on="k").columns
+        ['k', 'a', 'a', 'v']
         """
         if isinstance(leftAsOfColumn, str):
             leftAsOfColumn = self[leftAsOfColumn]
@@ -1200,6 +1227,76 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
 
         jgd = self._jdf.groupingSets(jgrouping_sets, self._jcols_ordinal(*cols))
         return GroupedData(jgd, self)
+
+    def binBy(
+        self,
+        rangeStart: "ColumnOrName",
+        rangeEnd: "ColumnOrName",
+        binWidth: Column,
+        distributeUniform: Union[List["ColumnOrName"], Tuple["ColumnOrName", ...]],
+        *,
+        alignTo: Optional[Column] = None,
+        binStartName: Optional[str] = None,
+        binEndName: Optional[str] = None,
+        binDistributeRatioName: Optional[str] = None,
+    ) -> ParentDataFrame:
+        expressions = {"binWidth": binWidth}
+        if alignTo is not None:
+            expressions["alignTo"] = alignTo
+        for arg_name, expression in expressions.items():
+            if not isinstance(expression, Column):
+                raise PySparkTypeError(
+                    errorClass="NOT_EXPECTED_TYPE",
+                    messageParameters={
+                        "arg_name": arg_name,
+                        "expected_type": "Column",
+                        "arg_type": type(expression).__name__,
+                    },
+                )
+
+        if not isinstance(distributeUniform, (list, tuple)):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "distributeUniform",
+                    "expected_type": "list or tuple",
+                    "arg_type": type(distributeUniform).__name__,
+                },
+            )
+        aliases = {
+            "binStartName": binStartName,
+            "binEndName": binEndName,
+            "binDistributeRatioName": binDistributeRatioName,
+        }
+        for arg_name, name in aliases.items():
+            if name is not None and not isinstance(name, str):
+                raise PySparkTypeError(
+                    errorClass="NOT_EXPECTED_TYPE",
+                    messageParameters={
+                        "arg_name": arg_name,
+                        "expected_type": "str",
+                        "arg_type": type(name).__name__,
+                    },
+                )
+
+        assert self._sc._gateway is not None
+        assert self._sc._jvm is not None
+        columns = to_java_array(
+            self._sc._gateway,
+            self._sc._jvm.org.apache.spark.sql.Column,
+            [_to_java_column(column) for column in distributeUniform],
+        )
+        jdf = self._jdf.binBy(
+            _to_java_column(rangeStart),
+            _to_java_column(rangeEnd),
+            _to_java_column(binWidth),
+            columns,
+            _to_java_column_opt(alignTo),
+            binStartName,
+            binEndName,
+            binDistributeRatioName,
+        )
+        return DataFrame(jdf, self.sparkSession)
 
     def unpivot(
         self,
@@ -1632,47 +1729,10 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
                 )
         col = _to_list(self._sc, cast(List["ColumnOrName"], col))
 
-        if not isinstance(probabilities, (list, tuple)):
-            raise PySparkTypeError(
-                errorClass="NOT_EXPECTED_TYPE",
-                messageParameters={
-                    "arg_name": "probabilities",
-                    "expected_type": "list or tuple",
-                    "arg_type": type(probabilities).__name__,
-                },
-            )
-        if isinstance(probabilities, tuple):
-            probabilities = list(probabilities)
-        for p in probabilities:
-            if not isinstance(p, (float, int)) or p < 0 or p > 1:
-                raise PySparkTypeError(
-                    errorClass="NOT_EXPECTED_TYPE",
-                    messageParameters={
-                        "arg_name": "probabilities",
-                        "expected_type": "list[float, int]",
-                        "arg_type": type(p).__name__,
-                    },
-                )
+        probabilities = _validate_approx_quantile_probabilities(probabilities)
         probabilities = _to_list(self._sc, cast(List["ColumnOrName"], probabilities))
 
-        if not isinstance(relativeError, (float, int)):
-            raise PySparkTypeError(
-                errorClass="NOT_EXPECTED_TYPE",
-                messageParameters={
-                    "expected_type": "float or int",
-                    "arg_name": "relativeError",
-                    "arg_type": type(relativeError).__name__,
-                },
-            )
-        if relativeError < 0:
-            raise PySparkValueError(
-                errorClass="NEGATIVE_VALUE",
-                messageParameters={
-                    "arg_name": "relativeError",
-                    "arg_value": str(relativeError),
-                },
-            )
-        relativeError = float(relativeError)
+        relativeError = _validate_approx_quantile_relative_error(relativeError)
 
         jaq = self._jdf.stat().approxQuantile(col, probabilities, relativeError)
         jaq_list = [list(j) for j in jaq]

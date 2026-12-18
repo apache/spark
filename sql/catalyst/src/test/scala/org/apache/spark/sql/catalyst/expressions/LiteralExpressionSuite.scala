@@ -26,7 +26,7 @@ import scala.collection.mutable
 import scala.reflect.runtime.universe.TypeTag
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, ScalaReflection}
 import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
 import org.apache.spark.sql.catalyst.util.ArrayData
@@ -438,6 +438,22 @@ class LiteralExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Literal.create('\n'), "\n")
   }
 
+  test("array literals reject elements of unsupported classes") {
+    Seq(Array(new Object()), Array(Array(new java.util.Date()))).foreach { array =>
+      val elementClass = array.head match {
+        case nested: Array[_] => nested.getClass.getComponentType
+        case element => element.getClass
+      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          Literal(array)
+        },
+        condition = "UNSUPPORTED_FEATURE.LITERAL_ARRAY_ELEMENT_TYPE",
+        sqlState = "0A000",
+        parameters = Map("elementClass" -> elementClass.toString))
+    }
+  }
+
   test("SPARK-33390: Make Literal support char array") {
     checkEvaluation(Literal(Array('h', 'e', 'l', 'l', 'o')), "hello")
     checkEvaluation(Literal(Array("hello".toCharArray)), Array("hello"))
@@ -714,6 +730,32 @@ class LiteralExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     ).foreach { case (lit, str) =>
       assert(lit.toString === str)
       assert(lit.sql === s"TIME '$str'")
+    }
+  }
+
+  test("SPARK-60314: TimeType(7-9) sql keeps the precision on a round trip") {
+    (TimeType.MICROS_PRECISION + 1 to TimeType.MAX_PRECISION).foreach { p =>
+      Seq(
+        "12:00:00.1" + "0" * (p - 1),
+        "12:00:00." + "0" * p,
+        "23:59:59.123456789".take(9 + p)
+      ).foreach { str =>
+        val lit = Literal(DateTimeUtils.localTimeToNanos(LocalTime.parse(str)), TimeType(p))
+        val parsed = Literal.fromSQL(lit.sql)
+        assert(parsed.dataType === TimeType(p))
+        assert(parsed === lit)
+        assert(lit.sql === s"TIME '$str'")
+      }
+    }
+
+    // A value with more fractional digits than the precision is truncated to the precision.
+    val nanos = DateTimeUtils.localTimeToNanos(LocalTime.of(23, 59, 59, 123456789))
+    Seq(7, 8).foreach { p =>
+      val str = "23:59:59.123456789".take(9 + p)
+      val lit = Literal(nanos, TimeType(p))
+      assert(lit.sql === s"TIME '$str'")
+      assert(Literal.fromSQL(lit.sql) ===
+        Literal(DateTimeUtils.localTimeToNanos(LocalTime.parse(str)), TimeType(p)))
     }
   }
 

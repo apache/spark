@@ -522,7 +522,10 @@ The following configurations are optional:
   <td>Minimum number of offsets to be processed per trigger interval. The specified total number of
   offsets will be proportionally split across topicPartitions of different volume. Note, if the
   maxTriggerDelay is exceeded, a trigger will be fired even if the number of available offsets
-  doesn't reach minOffsetsPerTrigger.</td>
+  doesn't reach minOffsetsPerTrigger. This option is ignored when Trigger.AvailableNow is used:
+  such a query processes all data available when it starts, so its last batch can have fewer
+  offsets than minOffsetsPerTrigger, while maxOffsetsPerTrigger, if set, still limits each
+  batch.</td>
 </tr>
 <tr>
   <td>maxTriggerDelay</td>
@@ -530,7 +533,8 @@ The following configurations are optional:
   <td>15m</td>
   <td>streaming query</td>
   <td>Maximum amount of time for which trigger can be delayed between two triggers provided some
-  data is available from the source. This option is only applicable if minOffsetsPerTrigger is set.</td>
+  data is available from the source. This option is only applicable if minOffsetsPerTrigger is set.
+  This option is ignored when Trigger.AvailableNow is used.</td>
 </tr>
 <tr>
   <td>minPartitions</td>
@@ -1046,6 +1050,12 @@ DataFrame operations to explicitly serialize the values into either strings or b
 - **enable.auto.commit**: Kafka source doesn't commit any offset.
 - **interceptor.classes**: Kafka source always read keys and values as byte arrays. It's not safe to
  use ConsumerInterceptor as it may break the query.
+
+In addition, an operator can reject further Kafka params by listing their names, without the
+`kafka.` prefix, in the `spark.sql.kafka.disallowedOptions` configuration; setting any listed
+param through a Kafka source or sink option will then throw an exception. This is a static
+configuration. It must be set when the SparkSession is created, for example with
+`--conf spark.sql.kafka.disallowedOptions=...`, and an application cannot change it at runtime.
 
 ## Deploying
 

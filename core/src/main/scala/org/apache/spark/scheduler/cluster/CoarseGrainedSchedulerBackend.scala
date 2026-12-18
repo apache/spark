@@ -26,11 +26,9 @@ import scala.concurrent.Future
 
 import com.google.common.cache.CacheBuilder
 
-import org.apache.spark.{ExecutorAllocationClient, SparkEnv, TaskState, VersionedCredentials}
+import org.apache.spark.{ExecutorAllocationClient, LogUrlHandler, SparkEnv, TaskState, VersionedCredentials}
 import org.apache.spark.deploy.SparkHadoopUtil
-import org.apache.spark.deploy.security.UserCredentialManager
 import org.apache.spark.errors.SparkCoreErrors
-import org.apache.spark.executor.ExecutorLogUrlHandler
 import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.LogKeys._
@@ -54,7 +52,7 @@ import org.apache.spark.util.ArrayImplicits._
  * Spark's standalone deploy mode (spark.deploy.*).
  */
 private[spark]
-class CoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, val rpcEnv: RpcEnv)
+class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, val rpcEnv: RpcEnv)
   extends ExecutorAllocationClient with SchedulerBackend
     with SupportsDelegationToken with Logging {
 
@@ -144,9 +142,6 @@ class CoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, val rpcEnv: Rp
   // Current set of delegation tokens to send to executors.
   private val delegationTokens = new AtomicReference[Array[Byte]]()
 
-  // UserCredentialManager for OIDC credential propagation (if enabled).
-  private var userCredentialManager: Option[UserCredentialManager] = None
-
   private val reviveThread =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("driver-revive-thread")
 
@@ -167,8 +162,8 @@ class CoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, val rpcEnv: Rp
       .filter { case (k, _) => k.startsWith("spark.") }
       .toImmutableArraySeq
 
-    private val logUrlHandler: ExecutorLogUrlHandler = new ExecutorLogUrlHandler(
-      conf.get(UI.CUSTOM_EXECUTOR_LOG_URL))
+    private val logUrlHandler: LogUrlHandler = new LogUrlHandler(
+      conf.get(UI.CUSTOM_EXECUTOR_LOG_URL), UI.CUSTOM_EXECUTOR_LOG_URL.key)
 
     override def onStart(): Unit = {
       // Periodically revive offers to allow delay scheduling to work
@@ -592,6 +587,8 @@ class CoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, val rpcEnv: Rp
       // Only bother decommissioning executors which are alive.
       // Keep executor decommission info in case executor started, but not registered yet
       if (isExecutorActive(executorId)) {
+        // The pipelined group slot check (`DAGScheduler.pipelinedGroupFreeSlots`) relies on both
+        // records, in the task scheduler and here, being written while both locks are held.
         scheduler.executorDecommission(executorId, decomInfo)
         executorsPendingDecommission(executorId) = decomInfo
         Some(executorId)
@@ -697,9 +694,23 @@ class CoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, val rpcEnv: Rp
   override def stop(): Unit = {
     reviveThread.shutdownNow()
     cleanupService.foreach(_.shutdownNow())
-    stopExecutors()
-    stopTokenManager()
-    stopUserCredentialManager()
+    // Ensure the token and user-credential managers are always stopped, even if stopExecutors()
+    // throws (e.g. the StopExecutors ask times out during shutdown, which
+    // KubernetesClusterSchedulerBackend.stop already anticipates). Otherwise the
+    // UserCredentialManager renewal thread would be left running while SparkContext.stop()
+    // closes the shared CredentialProviderLoader, causing the renewal task to fail repeatedly
+    // against an already-closed loader. The two stops are independent so that a failure in one
+    // does not skip the other.
+    try {
+      stopExecutors()
+    } finally {
+      Utils.tryLogNonFatalError {
+        stopTokenManager()
+      }
+      Utils.tryLogNonFatalError {
+        stopUserCredentialManager()
+      }
+    }
     try {
       if (driverEndpoint != null) {
         driverEndpoint.askSync[Boolean](StopDriver)
@@ -1238,38 +1249,26 @@ class CoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, val rpcEnv: Rp
    * Called from the DriverEndpoint receive loop (thread-safe access to executorDataMap).
    */
   private def updateUserCredentials(version: Long, credentials: Array[Byte]): Unit = {
-    VersionedCredentials.updateIfNewer(SparkEnv.get.userCredentials, version, credentials)
+    VersionedCredentials.updateIfNewer(scheduler.sc.env.userCredentials, version, credentials)
     executorDataMap.values.foreach { ed =>
       ed.executorEndpoint.send(UpdateUserCredentials(version, credentials))
     }
   }
 
   /**
-   * Start the UserCredentialManager if OIDC credential propagation is enabled.
-   * Called from start(), independently of Kerberos/HadoopDelegationTokenManager.
+   * Propagate OIDC user credentials to executors. Called on the driver by the
+   * [[org.apache.spark.deploy.security.UserCredentialManager]] (initially and on each renewal).
+   *
+   * Updates the driver's own credential store synchronously so the credentials are available for
+   * `SparkAppConfig` (late-registering executors) and `TaskDescription` (task dispatch) with no
+   * null window, then broadcasts to registered executors via the `DriverEndpoint` (mirroring
+   * `HadoopDelegationTokenManager`'s `UpdateDelegationTokens` path) to ensure thread-safe access
+   * to `executorDataMap`.
    */
-  private def setupUserCredentialManager(): Unit = {
-    userCredentialManager = UserCredentialManager.create(conf, { (version, credentials) =>
-      // Send to DriverEndpoint to ensure thread-safe access to executorDataMap.
-      // This mirrors HadoopDelegationTokenManager's pattern of sending
-      // UpdateDelegationTokens via schedulerRef.
-      driverEndpoint.send(UpdateUserCredentials(version, credentials))
-    })
-    userCredentialManager.foreach { manager =>
-      val (version, initialCredentials) = manager.start()
-      // Store initial credentials synchronously so they are available for SparkAppConfig
-      // (late-registering executors) and TaskDescription (task dispatch) immediately.
-      // Note: the onCredentialsUpdate callback above also triggers an async
-      // UpdateUserCredentials message that will redundantly call updateIfNewer.
-      // The synchronous set here ensures no null window before the async message
-      // is processed by DriverEndpoint.
-      VersionedCredentials.updateIfNewer(
-        SparkEnv.get.userCredentials, version, initialCredentials)
-    }
-  }
-
-  private def stopUserCredentialManager(): Unit = {
-    userCredentialManager.foreach(_.stop())
+  override protected def propagateUserCredentials(
+      version: Long, credentials: Array[Byte]): Unit = {
+    VersionedCredentials.updateIfNewer(scheduler.sc.env.userCredentials, version, credentials)
+    driverEndpoint.send(UpdateUserCredentials(version, credentials))
   }
 
   /**
