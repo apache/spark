@@ -5099,6 +5099,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_BATCH_TIME_CONVERSIONS_ENABLED =
+    buildConf("spark.sql.streaming.batchTimeConversions.enabled")
+      .internal()
+      .doc("When true, special datetime strings and conversions that fill in the current date " +
+        "use the persisted batch timestamp in micro-batch queries. The value is pinned in the " +
+        "checkpoint because a batch-dependent grouping key must not be folded away. New " +
+        "checkpoints use the session value; checkpoints without this setting retain the " +
+        "previous planning-time behavior. This setting does not change now() or current_time().")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple")
       .internal()
