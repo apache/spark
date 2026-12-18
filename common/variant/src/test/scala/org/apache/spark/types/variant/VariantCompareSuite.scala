@@ -121,6 +121,29 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
     }
   }
 
+  test("fuzz: compare numbers nested in arrays and objects") {
+    val rand = new Random(42)
+    for (_ <- 0 until 300) {
+      val x = rand.nextInt()
+      val y = if (rand.nextBoolean()) x else rand.nextInt()
+      var left = x.toString
+      var right = s"$y.0"
+      val depth = 2 + rand.nextInt(4)
+      for (_ <- 0 until depth) {
+        if (rand.nextBoolean()) {
+          left = s"[0,$left]"
+          right = s"[0.0,$right]"
+        } else {
+          left = s"""{"a":0,"b":$left}"""
+          right = s"""{"b":$right,"a":0.0}"""
+        }
+      }
+      withClue(s"$left vs $right: ") {
+        checkComparison(json(left), json(right), Integer.compare(x, y))
+      }
+    }
+  }
+
   test("different physical encodings of the same value compare as equal") {
     val one = json("1")
     val int8 = Array[Byte](VariantUtil.primitiveHeader(VariantUtil.INT8), 1, 0, 0, 0, 0, 0, 0, 0)

@@ -355,13 +355,19 @@ public final class Variant {
       long end = idStart + (long) size * idSize + (size + 1L) * offsetSize;
       if (end > value.length) throw malformedVariant();
       EncodedField[] fields = new EncodedField[size];
+      boolean needsSort = false;
       for (int i = 0; i < size; ++i) {
         int id = readUnsigned(value, idStart + idSize * i, idSize);
         int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
         fields[i] = new EncodedField(getMetadataKeyBytes(metadata, id),
             new Variant(value, metadata, dataStart + offset));
+        if (!needsSort && i > 0 && compareKeys(fields[i - 1].key, fields[i].key) > 0) {
+          needsSort = true;
+        }
       }
-      Arrays.sort(fields, Variant::compareFields);
+      if (needsSort) {
+        Arrays.sort(fields, Variant::compareFields);
+      }
       return fields;
     });
   }
