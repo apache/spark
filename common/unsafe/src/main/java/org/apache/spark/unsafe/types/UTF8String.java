@@ -1305,6 +1305,10 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     int i = start > 0 ? charPosToByte(start) : 0;
     int c = Math.max(start, 0);
     int lastStart = numBytes - v.numBytes;
+    // The raw byte search checks every byte offset rather than only character starts, and a
+    // match past the start costs a second pass to count the characters before it. On dense
+    // multibyte text a short pattern can therefore be slower than checking each character
+    // start; this is accepted for the larger gains on ASCII, long patterns, and mixed text.
     while (true) {
       int p = ByteArrayMethods.indexOf(
           base, offset, numBytes, v.base, v.offset, v.numBytes, i);

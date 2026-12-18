@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 import org.apache.spark.unsafe.Platform;
+import org.apache.spark.unsafe.array.ByteArrayMethods;
 import org.apache.spark.unsafe.UTF8StringBuilder;
 
 import org.junit.jupiter.api.Test;
@@ -452,6 +453,49 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void indexOfTargetLengthBuckets() {
+    String pattern = "abcdefghijklmnopqrst";
+    for (int len = 1; len <= pattern.length(); len++) {
+      String prefix = pattern.substring(0, len);
+      byte[] target = prefix.getBytes(StandardCharsets.UTF_8);
+      byte[] source = ("xyz" + prefix + "xyz" + prefix).getBytes(StandardCharsets.UTF_8);
+      // Search from offset 4, after the first occurrence of the prefix.
+      assertEquals(6 + len, ByteArrayMethods.indexOf(
+          source, BYTE_ARRAY_OFFSET, source.length, target, BYTE_ARRAY_OFFSET, target.length, 4));
+      byte[] nearMiss = (prefix.substring(0, len - 1) + "Z").getBytes(StandardCharsets.UTF_8);
+      assertEquals(-1, ByteArrayMethods.indexOf(
+          source, BYTE_ARRAY_OFFSET, source.length, nearMiss, BYTE_ARRAY_OFFSET,
+          nearMiss.length, 0));
+    }
+    // A match extending past sourceLength must not be reported.
+    byte[] buffer = "xxabcd".getBytes(StandardCharsets.UTF_8);
+    byte[] target = "abcd".getBytes(StandardCharsets.UTF_8);
+    assertEquals(-1, ByteArrayMethods.indexOf(
+        buffer, BYTE_ARRAY_OFFSET, 4, target, BYTE_ARRAY_OFFSET, target.length, 0));
+  }
+
+  @Test
+  public void indexOfDifferentOperandOffsets() {
+    String pattern = "abcdefghijklmnopqrst";
+    byte[] sourceArray = new byte[pattern.length() + 5];
+    byte[] targetArray = new byte[pattern.length() + 1];
+    for (int len = 1; len <= pattern.length(); len++) {
+      byte[] target = pattern.substring(0, len).getBytes(StandardCharsets.UTF_8);
+      java.util.Arrays.fill(sourceArray, (byte) 0);
+      System.arraycopy(target, 0, targetArray, 1, len);
+      System.arraycopy(target, 0, sourceArray, 5, len);
+      // Source starts two bytes into its array and target one byte into another array.
+      assertEquals(3, ByteArrayMethods.indexOf(
+          sourceArray, BYTE_ARRAY_OFFSET + 2, 3 + len,
+          targetArray, BYTE_ARRAY_OFFSET + 1, len, 0));
+      // The last byte needed for the match lies past sourceLength.
+      assertEquals(-1, ByteArrayMethods.indexOf(
+          sourceArray, BYTE_ARRAY_OFFSET + 2, 2 + len,
+          targetArray, BYTE_ARRAY_OFFSET + 1, len, 0));
+    }
+  }
+
+  @Test
   public void indexOfLongPatternsAndMalformedRetry() {
     // 8-byte target matches via the prefix long comparison.
     assertEquals(2, fromString("xxabcdefgh").indexOf(fromString("abcdefgh"), 0));
@@ -486,6 +530,14 @@ public class UTF8StringSuite {
     assertEquals(5, fromString("abc你好X").indexOf(fromString("X"), 0));
     // Positive start after multibyte characters.
     assertEquals(3, fromString("你好你好").indexOf(fromString("好"), 2));
+    // A negative start behaves like zero, and the high bit of the ASCII probe mask matters.
+    assertEquals(2, fromString("hello").indexOf(fromString("l"), -1));
+    // A multibyte character after five to seven ASCII bytes leaves the probed word's only
+    // non-ASCII bytes in its upper bytes.
+    assertEquals(6, fromString("abcde你X").indexOf(fromString("X"), 0));
+    assertEquals(7, fromString("abcdef你X").indexOf(fromString("X"), 0));
+    assertEquals(8, fromString("abcdefg你X").indexOf(fromString("X"), 0));
+    assertEquals(8, fromString("BonjouréX").indexOf(fromString("X"), 0));
     // Disallowed leads have width 1; 0xE0 and 0xF0 span 3 and 4 bytes before a match.
     assertEquals(2, fromBytes(new byte[] {(byte) 0xC0, (byte) 0x80, 0x41})
         .indexOf(fromString("A"), 0));
@@ -510,6 +562,22 @@ public class UTF8StringSuite {
     // A raw match inside a valid multibyte character is not a character start.
     assertEquals(-1, fromString("你好")
         .indexOf(fromBytes(new byte[] {(byte) 0xBD, (byte) 0xA0}), 0));
+    // Two raw matches inside malformed lead spans require two retries.
+    assertEquals(2, fromBytes(new byte[] {
+        (byte) 0xE4, 0x41, 0x42, (byte) 0xE4, 0x41, 0x42, 0x41, 0x42})
+        .indexOf(fromString("AB"), 0));
+    // The 8-byte ASCII step must not count bytes at or past the raw match.
+    byte[] asciiRun = new byte[1029];
+    Arrays.fill(asciiRun, 0, 1024, (byte) 'a');
+    asciiRun[1024] = (byte) 0xE0;
+    asciiRun[1025] = 0x20;
+    asciiRun[1026] = 0x62;
+    asciiRun[1027] = 0x20;
+    asciiRun[1028] = 0x62;
+    assertEquals(1025, fromBytes(asciiRun).indexOf(fromString(" b"), 0));
+    // String views at a non-zero offset count from the string's own offset.
+    byte[] offsetBytes = "abcdefghabc你你X".getBytes(StandardCharsets.UTF_8);
+    assertEquals(5, fromBytes(offsetBytes, 8, 10).indexOf(fromString("X"), 0));
   }
 
   @Test
@@ -524,7 +592,7 @@ public class UTF8StringSuite {
 
   @Test
   public void numBytesForFirstByteAcrossAllByteValues() {
-    // Pins the width table that tryCountCharsInRange mirrors.
+    // Pins the width table that the character count in indexOf mirrors.
     for (int value = 0; value < 256; value++) {
       int expected;
       if (value < 0x80) {

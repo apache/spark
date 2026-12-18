@@ -93,6 +93,7 @@ public class ByteArrayMethods {
   public static int indexOf(
       Object sourceBase, long sourceOffset, int sourceLength,
       Object targetBase, long targetOffset, final int targetLength, int fromIndex) {
+    assert targetLength > 0 && fromIndex >= 0;
     final int lastStart = sourceLength - targetLength;
     if (fromIndex > lastStart) {
       return -1;
@@ -152,7 +153,7 @@ public class ByteArrayMethods {
       while (p <= lastStart) {
         if (Platform.getShort(sourceBase, sourceOffset + p) == prefix &&
             (targetLength == 2 ||
-             Platform.getShort(sourceBase, sourceOffset + p + 1) == suffix)) {
+             Platform.getShort(sourceBase, sourceOffset + p + targetLength - 2) == suffix)) {
           return p;
         }
         p += 1;
