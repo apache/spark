@@ -164,16 +164,8 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
             if (correlatedIds.contains(cteDef.id)) LocalRelation(cteDef.output) else cteDef.child
           cteDef.copy(child = child.clone())
         }
-        // The definitions and the plan of the subquery are taken from a plan whose analysis is
-        // not finished. They are resolved, but the analyzer may not yet have e.g. added the null
-        // checks of a Scala UDF, pulled out a non-deterministic ORDER BY expression, or replaced
-        // every SQL function: the rules after the resolution skip an operator that is not
-        // resolved, as every operator above a reference to a CTE of a query around the subquery
-        // is until that query resolves the reference, and the analyzer does not analyze the plan
-        // of a subquery expression again once it is resolved. The analysis of the evaluated query
-        // finishes the definitions of that query, so the plan of the subquery is one of them too.
-        // They are copies, so that this analysis does not mark the plan that is being analyzed
-        // as analyzed.
+        // These resolved plans still need post-resolution rules. Analyze copies as root CTE
+        // definitions so those rules run without marking the enclosing plan as analyzed.
         // TODO: A subquery expression in the plan of the subquery that references a CTE of a
         // query around it is not finished this way. The analyzer leaves such a subquery
         // expression unfinished in any query, also without a time travel.
