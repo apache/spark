@@ -105,6 +105,28 @@ object InternalRowComparableWrapper {
     new InternalRowComparableWrapper(partitionRow, partitionExpression.map(_.dataType))
   }
 
+  /**
+   * The types a row is compared at, which is the given types with their naming erased: struct field
+   * names and every nullability go, and nothing else does.
+   */
+  private[catalyst] def comparableTypes(dataTypes: Seq[DataType]): Seq[DataType] = {
+    val erased = dataTypes.map(t => erasePositionalNames(t.asNullable))
+    if (erased == dataTypes) dataTypes else erased
+  }
+
+  /**
+   * `asNullable` above is the nullability half. This is the naming half: positional field names, so
+   * two structs that agree field by field agree here. A field's metadata goes with its name, since
+   * nothing that compares or hashes a row reads either. `transformRecursively` stops at the first
+   * match, so a nested struct is reached by the recursive call rather than by the walk.
+   */
+  private def erasePositionalNames(dataType: DataType): DataType =
+    dataType.transformRecursively {
+      case s: StructType => StructType(s.fields.zipWithIndex.map { case (field, i) =>
+        StructField(i.toString, erasePositionalNames(field.dataType))
+      })
+    }
+
   def mergePartitions(
       leftPartitioning: Seq[InternalRow],
       rightPartitioning: Seq[InternalRow],
