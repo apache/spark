@@ -1325,21 +1325,19 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       if (p == i) {
         return c;
       }
-      // Fast path when the byte range follows the width-table character steps: count characters
-      // before the raw match in one byte scan. It returns -1 otherwise so malformed UTF-8 keeps
-      // the exact behavior below.
+      // Count the characters before the raw match in one scan with the width-table steps. The
+      // count fails only when the raw match starts inside the bytes the width table gives one
+      // character.
       int charsInRange = tryCountCharsInRange(i, p);
       if (charsInRange >= 0) {
         return c + charsInRange;
       }
-      // Malformed UTF-8 fallback: use the original width-table walk so that a raw match inside
-      // the byte span of an invalid sequence is skipped exactly as before.
+      // The raw match starts inside the bytes the width table gives one character, so it is not
+      // at a character start: walk past it with the width table, then return -1 if the pattern
+      // no longer fits, or resume the raw search at the next character start.
       while (i < p) {
         i += numBytesForFirstByte(getByteWithoutCheck(i));
         c += 1;
-      }
-      if (i == p) {
-        return c;
       }
       if (i > lastStart) {
         return -1;
@@ -1453,11 +1451,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * character widths as {@link #numBytesForFirstByte}, without walking every character through
    * the width table.
    *
-   * <p>This fast path accepts complete 2/3/4-byte lead and continuation sequences and width-1
-   * bytes matching the table, including disallowed lead bytes that the table maps to width 1.
-   * It returns -1 when a multi-byte sequence crosses {@code toByte} or when a continuation byte
-   * appears at a character boundary (conservatively, as the width table maps it to width 1).
-   * Callers must fall back to the width walk on -1.
+   * <p>Each character takes the width the table gives its first byte, whatever the bytes after
+   * that byte are, and runs of 8 ASCII bytes are counted with one 8-byte read where the platform
+   * allows unaligned reads. It returns -1 only when a character that starts before {@code toByte}
+   * would extend past it, which means {@code toByte} falls inside the bytes the table gives that
+   * character; callers then fall back to the width walk, which steps past {@code toByte}.
    *
    * @param fromByte inclusive start byte offset, reached by the width walk
    * @param toByte exclusive end byte offset
@@ -1482,22 +1480,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       }
       int width;
       if (u < 0xC2 || u > 0xF4) {
-        // Disallowed lead bytes have width 1 in the table. A continuation byte at a character
-        // boundary also has width 1 in the table, but is not handled by this fast path, so fall
-        // back to the width walk.
-        if (isValidContinuationByte((byte) u)) {
-          return -1;
-        }
+        // Continuation bytes and disallowed lead bytes have width 1 in the table.
         width = 1;
       } else {
         width = u < 0xE0 ? 2 : (u < 0xF0 ? 3 : 4);
         if (j + width > toByte) {
           return -1;
-        }
-        for (int k = 1; k < width; k++) {
-          if (!isValidContinuationByte(getByteWithoutCheck(j + k))) {
-            return -1;
-          }
         }
       }
       j += width;
