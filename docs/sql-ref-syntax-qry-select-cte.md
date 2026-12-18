@@ -54,17 +54,15 @@ expression_name [ ( column_name [ , ... ] ) ] [ AS ] [ [ NOT ] MATERIALIZED ] ( 
 
     The scalar subquery of the `TIMESTAMP AS OF` clause of a time travel is evaluated on its
     own, apart from the rest of the query: each time the statement is analyzed, and once for
-    each copy of the time travel in the statement. A multi-insert statement has its FROM clause
-    once for each INSERT clause, and a statement whose common table expressions are always
-    inlined has the query of such a common table expression in place of each reference to it. A
-    common table expression of an enclosing query that the subquery reads is therefore evaluated
-    for it apart from its other references. If a scalar subquery of the timestamp references a
-    common table expression of an enclosing query that is not inlined this way, the scalar
-    subqueries of the timestamp cannot evaluate a `MATERIALIZED` common table expression,
-    wherever it is defined and whether or not the rest of the query reads it too. Otherwise, a
-    `MATERIALIZED` common table expression that a scalar subquery of the timestamp evaluates is
-    evaluated for that subquery, once for each evaluation of it, apart from the rest of the
-    statement.
+    each copy of the time travel in the statement, e.g. a multi-insert statement has its FROM
+    clause once for each INSERT clause. A common table expression of an enclosing query that the
+    subquery reads is therefore evaluated for it apart from its other references. If a scalar
+    subquery of the timestamp references a common table expression of an enclosing query that
+    the statement does not inline, the scalar subqueries of the timestamp cannot evaluate a
+    `MATERIALIZED` common table expression, wherever it is defined and whether or not the rest
+    of the query reads it too. Otherwise, a `MATERIALIZED` common table expression that a scalar
+    subquery of the timestamp evaluates is evaluated for that subquery, apart from the rest of
+    the statement.
 
 * **query**
 
