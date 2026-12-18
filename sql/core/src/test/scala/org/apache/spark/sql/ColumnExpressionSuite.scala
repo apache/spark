@@ -1250,6 +1250,9 @@ class ColumnExpressionSuite extends SharedSparkSession {
           s"(IF($flag, NULL, 1) IS NULL)" -> Seq("true", "false"),
           s"CAST($number AS BIGINT)" -> Seq("0L", "1L", "2L"),
           s"named_struct('a', $number).a" -> Seq("0", "1", "2"),
+          // The lambda function is read per element, and the call around it once.
+          s"IF(exists(array(1, 2), x -> $flag), 1, 2)" -> Seq("1", "2"),
+          s"transform(array(1), x -> $number BETWEEN 0 AND 1)[0]" -> Seq("true", "false"),
           // These read their input in a `With`.
           s"($number BETWEEN 0 AND 1)" -> Seq("true", "false"),
           s"coalesce(nullif($number, 0), 9)" -> Seq("9", "1", "2"),

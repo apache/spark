@@ -19,11 +19,12 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Expression, ExternalUserDefinedFunction, LambdaFunction, PythonUDF, SubqueryExpression, UserDefinedExpression, With}
+import org.apache.spark.sql.catalyst.expressions.{CaseWhen, CommonExpressionDef, CommonExpressionRef, Expression, ExternalUserDefinedFunction, HigherOrderFunction, LambdaFunction, PythonUDF, SubqueryExpression, UserDefinedExpression, With}
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.trees.TreePattern.{CASE_WHEN, COMMON_EXPR_REF}
+import org.apache.spark.sql.catalyst.trees.TreePattern.CASE_WHEN
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -178,10 +179,23 @@ object MarkSimpleCaseOperandParts extends Rule[LogicalPlan] {
     _.getTagValue(SIMPLE_CASE_OPERAND).exists { case (i, part) => i == id && part > 0 }
   }
 
-  // A reference to a common expression cannot be read outside its `With`.
   private def isNondeterministicPart(e: Expression): Boolean = {
-    (e.children.forall(_.deterministic) || e.isInstanceOf[UserDefinedExpression]) &&
-      !e.containsPattern(COMMON_EXPR_REF)
+    val readsOnItsOwn = e match {
+      case _: UserDefinedExpression | _: AggregateExpression => true
+      // Its lambda function is read per element, so only the whole call can be read once.
+      case h: HigherOrderFunction => h.functions.exists(!_.deterministic)
+      case _ => e.children.forall(_.deterministic)
+    }
+    readsOnItsOwn && !readsOuterCommonExpr(e)
+  }
+
+  // A reference to a common expression cannot be read outside its `With`.
+  private def readsOuterCommonExpr(e: Expression): Boolean = {
+    val defined = e.collect { case d: CommonExpressionDef => d.id }.toSet
+    e.exists {
+      case ref: CommonExpressionRef => !defined.contains(ref.id)
+      case _ => false
+    }
   }
 
   private def markPartsOfOperand(operand: Expression, id: Long): Unit = {
@@ -206,11 +220,14 @@ object MarkSimpleCaseOperandParts extends Rule[LogicalPlan] {
               position += 1
               mark(e, (currentMark, position))
             }
-            e.children.foreach(visit)
             e match {
+              // Nothing in these can be read outside them.
+              case _: LambdaFunction | _: AggregateExpression =>
               // `OptimizeOneRowRelationSubquery` can replace a subquery with its expression.
-              case s: SubqueryExpression => s.plan.foreach(_.expressions.foreach(visit))
-              case _ =>
+              case s: SubqueryExpression =>
+                s.children.foreach(visit)
+                s.plan.foreach(_.expressions.foreach(visit))
+              case _ => e.children.foreach(visit)
             }
         }
       }
