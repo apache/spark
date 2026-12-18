@@ -1593,6 +1593,27 @@ class FilterPushdownSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
+  test("aggregate: push down the grouping key filter but keep the session window filter") {
+    val session = $"session".struct($"start".timestamp, $"end".timestamp)
+      .withMetadata(new MetadataBuilder().putBoolean(SessionWindow.marker, true).build())
+    val relation = LocalRelation(attrA, session)
+    val start = session.getField("start").as("start")
+    val condition = $"start" > Literal(0L, TimestampType)
+    val originalQuery = relation
+      .groupBy(attrA, session)(attrA, start)
+      .where(condition && attrA === 1)
+
+    val optimized = Optimize.execute(originalQuery.analyze)
+
+    val correctAnswer = relation
+      .where(attrA === 1)
+      .groupBy(attrA, session)(attrA, start)
+      .where(condition)
+      .analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
   test("aggregate: push down filters with alias") {
     val originalQuery = testRelation
       .select($"a", $"b")

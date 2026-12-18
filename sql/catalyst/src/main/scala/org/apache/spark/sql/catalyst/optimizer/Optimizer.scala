@@ -3100,8 +3100,8 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
 
     // We can push down deterministic predicate through Aggregate, including throwable predicate.
     // If we can push down a filter through Aggregate, it means the filter only references the
-    // grouping keys or constants. The Aggregate operator can't reduce distinct values of grouping
-    // keys so the filter won't see any new data after push down. Float/double grouping keys are
+    // grouping keys or constants. Session windows are an exception because the aggregate merges
+    // overlapping windows, so their boundaries can change. Float/double grouping keys are
     // normalized by the Aggregate, so the pushed filter reads them normalized wherever that could
     // change its result (see `pushBelowAggregate`). A throwable predicate written after one that
     // stays up is not pushed, though (see `splitPushable`). This includes a predicate over a
@@ -3228,7 +3228,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // Splits `conds`, the conjuncts of a filter on top of `aggregate`, into the ones to push below
   // it, rewritten in terms of the aggregate's child, and the ones that stay above it. A conjunct
   // can be pushed if it is deterministic and, after alias expansion, only reads the aggregate's
-  // child (that is, grouping keys and constants), unless it is throwable and a conjunct written
+  // child (excluding session windows), unless it is throwable and a conjunct written
   // before it stays above (see `splitPushable`). Expressions above the aggregate see its
   // float/double grouping keys normalized (see NormalizeFloatingNumbers: -0.0 becomes 0.0 and every
   // NaN becomes one canonical NaN), so a pushed conjunct reads them normalized too, wherever the
@@ -3268,7 +3268,8 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     val candidates = conds.map { cond =>
       val replaced = replaceAlias(cond, aliasMap)
       val pushable = cond.deterministic && cond.references.nonEmpty &&
-        replaced.references.subsetOf(aggregate.child.outputSet)
+        replaced.references.subsetOf(aggregate.child.outputSet) &&
+        !replaced.references.exists(_.metadata.contains(SessionWindow.marker))
       val normalized = if (pushable && keys.nonEmpty) {
         normalizeGroupingExpressions(replaced, keys)
       } else {

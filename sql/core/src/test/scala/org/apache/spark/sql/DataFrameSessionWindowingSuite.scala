@@ -292,6 +292,47 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
     }
   }
 
+  test("filter on the session end in a lateral join") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT count(DISTINCT r.cutoff)
+          |FROM VALUES (0), (1) AS r(cutoff), LATERAL (
+          |  SELECT unix_seconds(session_window.start) AS start_s,
+          |         unix_seconds(session_window.end) AS end_s, count(*) AS cnt
+          |  FROM (SELECT id, timestamp_seconds(id) AS ts FROM range(2)) AS events
+          |  WHERE events.id >= r.cutoff
+          |  GROUP BY session_window(ts, '2 seconds')
+          |) AS sessions
+          |WHERE start_s = r.cutoff AND end_s = 3 AND cnt = 2 - r.cutoff
+          |""".stripMargin),
+      Row(2L))
+  }
+
+  test("filter on the session start after merging overlapping events") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT a, CAST(start AS STRING), CAST(end AS STRING), cnt
+          |FROM (
+          |  SELECT a, session_window.start, session_window.end, count(*) AS cnt
+          |  FROM VALUES
+          |    (1, TIMESTAMP '2024-01-01 10:00:00'),
+          |    (1, TIMESTAMP '2024-01-01 10:03:00'),
+          |    (1, TIMESTAMP '2024-01-01 10:20:00'),
+          |    (2, TIMESTAMP '2024-01-01 10:01:00'),
+          |    (2, TIMESTAMP '2024-01-01 10:25:00') AS events(a, ts)
+          |  GROUP BY a, session_window(ts, '5 minutes')
+          |)
+          |WHERE start > TIMESTAMP '2024-01-01 10:01:00'
+          |""".stripMargin),
+      Seq(
+        Row(1, "2024-01-01 10:20:00", "2024-01-01 10:25:00", 1L),
+        Row(2, "2024-01-01 10:25:00", "2024-01-01 10:30:00", 1L)
+      )
+    )
+  }
+
   test("SPARK-36465: time window in SQL with dynamic string expression") {
     withTempTable { table =>
       checkAnswer(
