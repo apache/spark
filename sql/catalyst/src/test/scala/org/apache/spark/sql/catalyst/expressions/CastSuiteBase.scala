@@ -998,19 +998,52 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-57303: try-cast nullability follows up-cast admissibility for the timestamp family") {
-    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: an up-cast (lossless widening
-    // within the timestamp family, or DATE -> ts) never fails, so a non-null child stays non-null;
-    // a lossy narrowing is not an up-cast, so the try-cast is conservatively nullable.
+    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: a lossless widening within the
+    // TIMESTAMP or the TIMESTAMP_NTZ family never fails, so a non-null child stays non-null; a
+    // lossy narrowing is not an up-cast, so the try-cast is conservatively nullable. DATE -> ts and
+    // the up-casts between the two families can overflow (a date far from the epoch, a time zone
+    // shift near an end of the range), so they are nullable too.
     def tryCast(from: DataType, to: DataType): Cast =
       Cast(AttributeReference("c", from, nullable = false)(), to, evalMode = EvalMode.TRY)
     foreachNanosPrecision { p =>
-      // Lossless widening micros -> nanos(p) and DATE -> nanos(p): non-null child stays non-null.
+      // Lossless widening micros -> nanos(p): non-null child stays non-null.
       assert(!tryCast(TimestampNTZType, TimestampNTZNanosType(p)).nullable)
       assert(!tryCast(TimestampType, TimestampLTZNanosType(p)).nullable)
-      assert(!tryCast(DateType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(DateType, TimestampNTZNanosType(p)).nullable)
       // Lossy narrowing nanos(p) -> micros is not an up-cast, so the try-cast is nullable.
       assert(tryCast(TimestampNTZNanosType(p), TimestampNTZType).nullable)
       assert(tryCast(TimestampLTZNanosType(p), TimestampType).nullable)
+      // Between the TIMESTAMP and TIMESTAMP_NTZ families: shifted by the time zone, can overflow.
+      assert(tryCast(TimestampType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZType, TimestampLTZNanosType(p)).nullable)
+      assert(tryCast(TimestampLTZNanosType(p), TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZNanosType(p), TimestampLTZNanosType(p)).nullable)
+    }
+    assert(tryCast(TimestampType, TimestampNTZType).nullable)
+    assert(tryCast(TimestampNTZType, TimestampType).nullable)
+  }
+
+  test("SPARK-62950: try-cast between TIMESTAMP and TIMESTAMP_NTZ that overflows gives NULL") {
+    // Tokyo is ahead of UTC: the largest instant overflows when shifted to local time, and the
+    // smallest local time overflows when shifted back to an instant.
+    val tokyo = Some("Asia/Tokyo")
+    Seq(
+      Cast(Literal.create(Long.MaxValue, TimestampType), TimestampNTZType, tokyo, EvalMode.TRY),
+      Cast(Literal.create(Long.MinValue, TimestampNTZType), TimestampType, tokyo, EvalMode.TRY)
+    ).foreach { cast =>
+      assert(cast.nullable)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast of a date far from the epoch to a timestamp gives NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val targets = Seq(TimestampType, TimestampNTZType) ++
+      Seq(TimestampNTZNanosType(9), TimestampLTZNanosType(9))
+    targets.foreach { to =>
+      val cast = Cast(farDate, to, evalMode = EvalMode.TRY)
+      assert(cast.nullable, to)
+      checkEvaluation(cast, null)
     }
   }
 

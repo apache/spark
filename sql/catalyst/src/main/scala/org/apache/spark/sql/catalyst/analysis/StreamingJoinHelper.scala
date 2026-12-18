@@ -300,7 +300,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     }
     try {
       shift match {
-        case TimestampAddInterval(_, interval, timeZoneId) => constant(interval).collect {
+        case TimestampAddInterval(_, interval, timeZoneId, _) => constant(interval).collect {
           case micros: Long =>
             around(micros, micros <= -MICROS_PER_DAY || micros >= MICROS_PER_DAY, timeZoneId)
           case i: CalendarInterval if i.months == 0 =>
@@ -344,7 +344,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       case _ => false
     }
     val shiftsEventTime = key match {
-      case TimestampAddInterval(start, _, _) => isEventTime(start)
+      case TimestampAddInterval(start, _, _, _) => isEventTime(start)
       case TimestampAdd(_, _, start, _) => isEventTime(start)
       case _ => false
     }
@@ -424,9 +424,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   /** Whether `key` is a column of `input`, shifted by constants or not. */
   def isColumnShiftedByConstants(key: Expression, input: LogicalPlan): Boolean = key match {
     case a: Attribute => input.outputSet.contains(a)
-    case TimestampAddInterval(start, interval, _) =>
+    case TimestampAddInterval(start, interval, _, _) =>
       interval.foldable && isColumnShiftedByConstants(start, input)
-    case TimestampAddYMInterval(start, interval, _) =>
+    case TimestampAddYMInterval(start, interval, _, _) =>
       interval.foldable && isColumnShiftedByConstants(start, input)
     case TimestampAdd(_, quantity, start, _) =>
       quantity.foldable && isColumnShiftedByConstants(start, input)
@@ -469,9 +469,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
             case _ => false
           }) =>
         Some(Nil)
-      case TimestampAddInterval(start, interval, _) =>
+      case TimestampAddInterval(start, interval, _, _) =>
         for (s <- shift(start); i <- signs(interval)) yield s ++ i
-      case TimestampAddYMInterval(start, interval, _) =>
+      case TimestampAddYMInterval(start, interval, _, _) =>
         for (s <- shift(start); i <- signs(interval)) yield s ++ i
       case TimestampAdd(_, quantity, start, _) =>
         for (s <- shift(start); q <- signs(quantity)) yield s ++ q
@@ -1210,7 +1210,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
         case s @ Subtract(left, right, _) =>
           countFloatRounding(s.dataType)
           collect(left, negate, unitMicros) ++ collect(right, !negate, unitMicros)
-        case TimestampAddInterval(left, right, timeZoneId) =>
+        case TimestampAddInterval(left, right, timeZoneId, _) =>
           if (!inexactTermsAsExact && addsWholeDays(right)) {
             inexactMicros += wholeDaysMaxErrorMicros(timeZoneId)
           }
