@@ -56,6 +56,9 @@ from pyspark.sql.types import (
     BooleanType,
     CharType,
     DataType,
+    FileRef,
+    FileType,
+    FileTypeMode,
     IntegerType,
     LongType,
     MapType,
@@ -3447,7 +3450,211 @@ class BaseUDTFTestsMixin:
             )
 
 
-class UDTFTests(BaseUDTFTestsMixin, ReusedSQLTestCase):
+class FileRefUDTFTestsMixin:
+    """FILE-typed (``FileRef``) coverage for Python UDTFs.
+
+    Mixed into the pickle-path, legacy Arrow and Arrow UDTF tests and the Spark Connect parity
+    tests, so the same FILE contracts are exercised over each serializer. A UDTF can consume FILE
+    arguments and emit FILE output columns. The ``FileRef`` values are built in memory and only
+    their fields are read, echoed or produced.
+    """
+
+    def _file_ref_df(self, mode=FileTypeMode.EXTERNAL):
+        schema = StructType([StructField("file", FileType(mode), True)])
+        return self.spark.createDataFrame(
+            [
+                (FileRef("s3://bucket/a.pdf", 0, 11, "application/pdf", "ETAG:etagA"),),
+                (FileRef("s3://bucket/b.png", 0, 222, "image/png", None),),
+                (None,),
+            ],
+            schema=schema,
+        )
+
+    def test_udtf_with_file_ref_consume(self):
+        """A UDTF reads fields from a FileRef argument and emits derived rows."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+
+            class DescribeFileUDTF:
+                def eval(self, f):
+                    if f is None:
+                        yield ("none", None)
+                    else:
+                        yield ("uri", f.uri)
+                        yield ("meta", f"{f.size}|{f.content_type}|{f.checksum}")
+
+            self.spark.udtf.register(
+                "describe_file_udtf",
+                udtf(DescribeFileUDTF, returnType="kind: string, value: string"),
+            )
+            self._file_ref_df().createOrReplaceTempView("udtf_file_consume_view")
+            rows = self.spark.sql(
+                "SELECT d.kind, d.value FROM udtf_file_consume_view AS t, "
+                "LATERAL describe_file_udtf(t.file) AS d"
+            ).collect()
+            self.assertEqual(
+                sorted((r.kind, r.value) for r in rows if r.value is not None),
+                sorted(
+                    [
+                        ("uri", "s3://bucket/a.pdf"),
+                        ("meta", "11|application/pdf|ETAG:etagA"),
+                        ("uri", "s3://bucket/b.png"),
+                        ("meta", "222|image/png|None"),
+                    ]
+                ),
+            )
+            self.assertEqual(len([r for r in rows if r.kind == "none"]), 1)
+
+    def test_udtf_with_file_ref_pass_through(self):
+        """A UDTF yields its FileRef argument unchanged through a FILE output column."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+
+            class PassFileUDTF:
+                def eval(self, f):
+                    yield (f,)
+
+            self.spark.udtf.register(
+                "pass_file_udtf",
+                udtf(PassFileUDTF, returnType=StructType([StructField("out", FileType(), True)])),
+            )
+            self._file_ref_df().createOrReplaceTempView("udtf_file_pass_view")
+            rows = self.spark.sql(
+                "SELECT p.out FROM udtf_file_pass_view AS t, LATERAL pass_file_udtf(t.file) AS p"
+            ).collect()
+            outs = [r.out for r in rows]
+            self.assertEqual(len(outs), 3)
+            self.assertIn(
+                FileRef("s3://bucket/a.pdf", 0, 11, "application/pdf", "ETAG:etagA"), outs
+            )
+            self.assertIn(FileRef("s3://bucket/b.png", 0, 222, "image/png", None), outs)
+            self.assertIn(None, outs)
+
+    def test_udtf_with_file_ref_produce_from_constructor(self):
+        """A UDTF builds FileRefs from scratch and emits several FILE rows per input."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+
+            class MakeFilesUDTF:
+                def eval(self, i):
+                    i = int(i)
+                    for j in range(2):
+                        yield (
+                            FileRef(
+                                f"s3://bucket/f{i}_{j}.bin",
+                                0,
+                                i + j + 1,
+                                "application/octet-stream",
+                            ),
+                        )
+
+            self.spark.udtf.register(
+                "make_files_udtf",
+                udtf(MakeFilesUDTF, returnType=StructType([StructField("out", FileType(), True)])),
+            )
+            rows = self.spark.sql(
+                "SELECT m.out FROM range(0, 2) AS t, LATERAL make_files_udtf(t.id) AS m"
+            ).collect()
+            self.assertEqual(
+                {r.out.uri: r.out.size for r in rows},
+                {
+                    "s3://bucket/f0_0.bin": 1,
+                    "s3://bucket/f0_1.bin": 2,
+                    "s3://bucket/f1_0.bin": 2,
+                    "s3://bucket/f1_1.bin": 3,
+                },
+            )
+
+    def test_udtf_with_file_ref_nested_in_output(self):
+        """A UDTF emits a FILE nested in a struct, an array and a map output column."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            ret = StructType(
+                [
+                    StructField(
+                        "wrapper",
+                        StructType(
+                            [
+                                StructField("name", StringType(), True),
+                                StructField("file", FileType(), True),
+                            ]
+                        ),
+                        True,
+                    ),
+                    StructField("files", ArrayType(FileType()), True),
+                    StructField("by_name", MapType(StringType(), FileType()), True),
+                ]
+            )
+
+            class NestFileUDTF:
+                def eval(self, i):
+                    ref = FileRef(f"s3://bucket/n{int(i)}.bin", 0, int(i) + 1)
+                    yield ({"name": f"n{int(i)}", "file": ref}, [ref, None], {"k": ref})
+
+            self.spark.udtf.register("nest_file_udtf", udtf(NestFileUDTF, returnType=ret))
+            rows = self.spark.sql(
+                "SELECT w.* FROM range(0, 2) AS t, LATERAL nest_file_udtf(t.id) AS w"
+            ).collect()
+            by_name = {r.wrapper.name: r for r in rows}
+            for i in range(2):
+                ref = FileRef(f"s3://bucket/n{i}.bin", 0, i + 1)
+                self.assertEqual(by_name[f"n{i}"].wrapper.file, ref)
+                self.assertEqual(by_name[f"n{i}"].files, [ref, None])
+                self.assertEqual(by_name[f"n{i}"].by_name, {"k": ref})
+
+    def test_udtf_with_file_ref_invalid_output_value(self):
+        """Yielding a non-FileRef value in a FILE output column fails with a clear error.
+
+        The pickle path raises MALFORMED_FILE_REF from FileType.toInternal; the Arrow paths
+        surface the mismatch while converting to Arrow.
+        """
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+
+            class BadFileUDTF:
+                def eval(self, i):
+                    yield ("not-a-file-ref",)
+
+            bad = udtf(BadFileUDTF, returnType=StructType([StructField("out", FileType(), True)]))
+            with self.assertRaisesRegex(
+                PythonException,
+                "MALFORMED_FILE_REF|UDTF_ARROW_DATA_CONVERSION_ERROR",
+            ):
+                bad(lit(1)).collect()
+
+    def test_udtf_with_file_ref_analyze_result(self):
+        """A UDTF whose analyze() returns a FILE output column."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+
+            @udtf
+            class AnalyzedFileUDTF:
+                @staticmethod
+                def analyze(x: AnalyzeArgument) -> AnalyzeResult:
+                    return AnalyzeResult(StructType().add("out", FileType()))
+
+                def eval(self, x):
+                    yield (FileRef(f"s3://bucket/{x}.bin", None, 1),)
+
+            rows = AnalyzedFileUDTF(lit("a")).collect()
+            self.assertEqual([r.out for r in rows], [FileRef("s3://bucket/a.bin", None, 1)])
+            self.assertEqual(AnalyzedFileUDTF(lit("a")).schema["out"].dataType, FileType())
+
+    def test_udtf_rejects_file_external_return_type(self):
+        """A UDTF whose return schema has a FILE EXTERNAL is rejected at analysis."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+
+            class ExternalReturnUDTF:
+                def eval(self, i):
+                    yield (None,)
+
+            bad = udtf(
+                ExternalReturnUDTF,
+                returnType=StructType([StructField("out", FileType.external(), True)]),
+            )
+            with self.assertRaises(AnalysisException) as cm:
+                bad(lit(1)).collect()
+            self.assertEqual(
+                cm.exception.getCondition(),
+                "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
+            )
+
+
+class UDTFTests(BaseUDTFTestsMixin, FileRefUDTFTestsMixin, ReusedSQLTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -3808,7 +4015,7 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
                 assertDataFrameEqual(df, expected)
 
 
-class LegacyUDTFArrowTests(LegacyUDTFArrowTestsMixin, ReusedSQLTestCase):
+class LegacyUDTFArrowTests(LegacyUDTFArrowTestsMixin, FileRefUDTFTestsMixin, ReusedSQLTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -4067,7 +4274,7 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
             self.assertEqual(rounded, Decimal("1.233999999999999986"))
 
 
-class UDTFArrowTests(UDTFArrowTestsMixin, ReusedSQLTestCase):
+class UDTFArrowTests(UDTFArrowTestsMixin, FileRefUDTFTestsMixin, ReusedSQLTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()

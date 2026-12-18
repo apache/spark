@@ -22,7 +22,9 @@ import java.util.{Locale, UUID}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.Future
 
-import org.apache.spark.{MapOutputStatistics, TaskContext}
+import org.apache.logging.log4j.Level
+
+import org.apache.spark.{MapOutputStatistics, SparkConf, SparkContext, TaskContext}
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
@@ -218,6 +220,8 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       Seq(false, true).foreach { singlePass =>
         session.conf.set(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+        session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
         val analyzed = session.sql(query).queryExecution.analyzed
         assert(analyzed.resolved, s"singlePass=$singlePass")
         assertSingleProjectLiteral(
@@ -227,7 +231,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         assert(!analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[Star]))),
           s"star should be expanded for the injected function, singlePass=$singlePass")
       }
-      session.conf.unset(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key)
+      session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, "false")
       // The fixed-point analyzer runs it end to end: the two columns expand to two arguments.
       val rows = session.sql(query).collect()
       assert(rows.length === 1 && rows(0) === Row(2))
@@ -249,6 +253,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         Seq(false, true).foreach { singlePass =>
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
           val analyzed = session.sql(query).queryExecution.analyzed
           assert(analyzed.resolved, s"singlePass=$singlePass")
           assertSingleProjectLiteral(
@@ -322,6 +329,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         Seq(false, true).foreach { singlePass =>
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
           val analyzed = session.sql(query).queryExecution.analyzed
           assert(analyzed.resolved, s"singlePass=$singlePass")
           assertSingleProjectLiteral(
@@ -363,6 +373,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         Seq(false, true).foreach { singlePass =>
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
           queries.foreach { query =>
             val analyzed = session.sql(query).queryExecution.analyzed
             assert(analyzed.resolved, s"singlePass=$singlePass for $query")
@@ -402,6 +415,10 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
           Seq(false, true).foreach { singlePass =>
             session.conf.set(
               SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+            session.conf.set(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+            session.conf.set(
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
             val analyzed = session.sql(query).queryExecution.analyzed
             assert(analyzed.resolved, s"singlePass=$singlePass for $query")
             assertSingleProjectLiteral(
@@ -550,7 +567,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     // only the fixed-point half applied the rule.
     withSession(Seq(_.injectHintResolutionRule(DeduplicatingRule))) { session =>
       session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, "false")
+      session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
       session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "true")
+      session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
 
       val error = intercept[AnalysisException] {
         session.sql("SELECT id FROM VALUES (1), (2) AS t(id)").queryExecution.analyzed
@@ -568,6 +587,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       withSession(Seq(_.injectHintResolutionRule(_ => AddLimitAlways))) { session =>
         session.conf.set(SQLConf.ANALYZER_MAX_ITERATIONS.key, maxIterations.toString)
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
         // The rule never reaches a fixed point, so both analyzers are expected to stop at
@@ -616,6 +636,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
 
       withSession(Seq(_.injectHintResolutionRule(ObserveThenRename))) { session =>
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
         intercept[AnalysisException] {
           session.sql("SELECT (SELECT * FROM nosuch_order_table)").queryExecution.analyzed
@@ -637,6 +658,8 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
           session.range(3).write.parquet(path + REDIRECT_SUFFIX)
           IntroducePathSubquery.path = Some(path)
           session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
           session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
           assert(session.sql("SELECT 1").head().getLong(0) === 3)
@@ -653,6 +676,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       withSession(Seq(_.injectHintResolutionRule(MyHintRule))) { session =>
         session.conf.set(SQLConf.DISABLE_HINTS.key, "true")
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
         // The "Disable Hints" batch removes the hint before the "Hints" batch runs, so the
@@ -693,6 +717,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         // The fixed-point Analyzer applies the rules to a view body, because it resolves the body
         // by re-entering the whole Analyzer. Dual-run agrees with it: the single-pass half bails
         // out on the view (see below) and the result is taken from the fixed-point half.
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, "false")
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+        session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
         Seq(false, true).foreach { dualRun =>
           session.conf.set(
             SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key,
@@ -716,7 +743,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         }
       } finally {
         session.conf.unset(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key)
+        session.conf.unset(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key)
         session.conf.unset(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key)
+        session.conf.unset(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key)
         session.sql("DROP VIEW IF EXISTS v")
         Utils.deleteRecursively(dir)
       }
@@ -746,6 +775,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key,
             tentative.toString)
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
 
           // Both analyzers hand the rule the whole CTE query, whose root is not an Aggregate, so
           // the CTE definition keeps both of its groups. Handing the rule the definition on its
@@ -774,6 +804,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
 
       withSession(Seq(_.injectHintResolutionRule(CountInvocations))) { session =>
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
         session.sql(
@@ -814,6 +845,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         session.conf.set(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key,
           tentative.toString)
+        session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
 
         // The rule is expected to have redirected every relation to the directory holding three
         // rows, so a count of one means the original path was listed instead.
@@ -1143,27 +1175,117 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
   test("SPARK-60483: a shared extension is applied last-win with user-list repeats kept") {
     // The shared extension must run only at its user-list positions; plain concatenation,
     // first-win, and whole-list distinct all give a different rule order here.
-    val appender = new LogAppender("SPARK-60483 dedup warning")
+    val warnings = withExtensionLists(
+        Seq(classOf[MyExtensions]),
+        Seq(classOf[MyExtensions], classOf[MyExtensions2], classOf[MyExtensions])) { session =>
+      val rules = session.sessionState.analyzer.extendedResolutionRules
+      assert(rules.filter(r => r == MyRule(session) || r == MyRule2(session)) ===
+        Seq(MyRule(session), MyRule2(session), MyRule(session)))
+    }
+    // One warning per class, not one per user-list occurrence.
+    assert(warnings.size === 1)
+  }
+
+  /**
+   * Runs `f` on a session built from the two extension lists and returns the logged warnings
+   * about an entry listed in both.
+   */
+  private def withExtensionLists(
+      defaultList: Seq[Class[_]],
+      userList: Seq[Class[_]] = Seq.empty)(f: SparkSession => Unit): Seq[String] = {
+    val appender = new LogAppender("SPARK-61843 extension lists")
     withLogAppender(appender) {
-      val session = SparkSession.builder()
+      val builder = SparkSession.builder()
         .master("local[1]")
-        .config(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key, classOf[MyExtensions].getCanonicalName)
-        .config(SPARK_SESSION_EXTENSIONS.key, Seq(
-          classOf[MyExtensions].getCanonicalName,
-          classOf[MyExtensions2].getCanonicalName,
-          classOf[MyExtensions].getCanonicalName).mkString(","))
-        .getOrCreate()
+        .config(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key,
+          defaultList.map(_.getCanonicalName).mkString(","))
+      if (userList.nonEmpty) {
+        builder.config(SPARK_SESSION_EXTENSIONS.key, userList.map(_.getCanonicalName).mkString(","))
+      }
+      val session = builder.getOrCreate()
+      try f(session) finally stop(session)
+    }
+    appender.loggingEvents.filter(_.getLevel == Level.WARN).map(_.getMessage.getFormattedMessage)
+      .filter(m => m.contains(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key) &&
+        m.contains(s"appears in ${SPARK_SESSION_EXTENSIONS.key}.")).toSeq
+  }
+
+  test("SPARK-61843: repeats inside the default list are applied as listed") {
+    // Only an entry listed in both configs is de-duplicated.
+    val warnings = withExtensionLists(
+        Seq(classOf[MyExtensions], classOf[MyExtensions]), Seq(classOf[MyExtensions2])) { session =>
+      val rules = session.sessionState.analyzer.extendedResolutionRules
+      assert(rules.filter(r => r == MyRule(session) || r == MyRule2(session)) ===
+        Seq(MyRule(session), MyRule(session), MyRule2(session)))
+    }
+    assert(warnings.isEmpty)
+  }
+
+  test("SPARK-61843: an entry in both lists is dropped from the default list and warned once") {
+    val warnings = withExtensionLists(
+        Seq(classOf[MyExtensions], classOf[MyExtensions]), Seq(classOf[MyExtensions])) { session =>
+      assert(
+        session.sessionState.analyzer.extendedResolutionRules.count(_ === MyRule(session)) === 1)
+    }
+    // One warning per class, not one per default-list occurrence.
+    assert(warnings.size === 1)
+    // Every class listed in both configs is warned about, not just the first.
+    val shared = Seq(classOf[MyExtensions], classOf[MyExtensions2])
+    val sharedWarnings = withExtensionLists(shared, shared)(_ => ())
+    // The trailing space keeps MyExtensions from also matching the MyExtensions2 warning.
+    assert(shared.map(c => sharedWarnings.count(_.contains(c.getCanonicalName + " "))) ===
+      Seq(1, 1))
+  }
+
+  test("SPARK-61843: spark.sql.extensions shows only the user list") {
+    // SET is parsed by SparkSqlParser, so use an extension whose parser, if any, delegates to it.
+    val ext = classOf[MyExtensions2Duplicate]
+    val key = SPARK_SESSION_EXTENSIONS.key
+    withExtensionLists(Seq(ext)) { session =>
+      // The default list alone applies the extension.
+      assert(session.sql("SELECT myFunction2()").head().getInt(0) === 5)
+      assert(session.conf.getOption(key).isEmpty)
+      assert(session.sql(s"SET $key").collect() === Array(Row(key, "<undefined>")))
+    }
+    withExtensionLists(Seq(ext), Seq(ext)) { session =>
+      assert(session.conf.getOption(key) === Some(ext.getCanonicalName))
+      assert(session.sql(s"SET $key").collect() === Array(Row(key, ext.getCanonicalName)))
+    }
+    // Both lists on the SparkConf that creates the SparkContext, as spark-defaults.conf and
+    // --conf do, so a combined list written back into that conf would show up here.
+    val sc = new SparkContext(new SparkConf().setMaster("local[1]").setAppName("test")
+      .set(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key, classOf[MyExtensions].getCanonicalName)
+      .set(key, ext.getCanonicalName))
+    try {
+      val session = SparkSession.builder().getOrCreate()
       try {
-        val rules = session.sessionState.analyzer.extendedResolutionRules
-        assert(rules.filter(r => r == MyRule(session) || r == MyRule2(session)) ===
-          Seq(MyRule(session), MyRule2(session), MyRule(session)))
+        assert(session.sparkContext eq sc)
+        assert(session.sessionState.analyzer.extendedResolutionRules.contains(MyRule(session)))
+        assert(session.conf.getOption(key) === Some(ext.getCanonicalName))
+        assert(session.sql(s"SET $key").collect() === Array(Row(key, ext.getCanonicalName)))
       } finally {
         stop(session)
       }
+    } finally {
+      // Also stops the context if the session could not be created.
+      sc.stop()
     }
-    val messages = appender.loggingEvents.map(_.getMessage.getFormattedMessage)
-    assert(messages.exists(m => m.contains(SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key) &&
-      m.contains(s"appears in ${SPARK_SESSION_EXTENSIONS.key}.")))
+  }
+
+  test("SPARK-61843: the default list cannot be set at runtime") {
+    val key = SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key
+    val value = classOf[MyExtensions].getCanonicalName
+    withSession(Seq.empty) { session =>
+      Seq[() => Unit](
+        () => session.sql(s"SET $key=$value"),
+        () => session.conf.set(key, value),
+        () => session.conf.unset(key)).foreach { modify =>
+        checkError(
+          exception = intercept[AnalysisException](modify()),
+          condition = "CANNOT_MODIFY_STATIC_CONFIG",
+          parameters = Map("key" -> s"\"${key}\""))
+      }
+    }
   }
 
   test("use the last registered function name when there are duplicates") {

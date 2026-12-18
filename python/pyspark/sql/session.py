@@ -56,6 +56,7 @@ from pyspark.sql.streaming import DataStreamReader
 from pyspark.sql.types import (
     AtomicType,
     DataType,
+    FileRef,
     StructType,
     VariantVal,
     _create_converter,
@@ -1270,8 +1271,14 @@ class SparkSession(SparkConversionMixin):
         if not isinstance(data, list):
             data = list(data)
 
-        if any(isinstance(d, VariantVal) for d in data):
-            raise PySparkValueError("Rows cannot be of type VariantVal")
+        has_file_ref = False
+        for d in data:
+            if isinstance(d, VariantVal):
+                raise PySparkValueError("Rows cannot be of type VariantVal")
+            if isinstance(d, FileRef):
+                has_file_ref = True
+        if has_file_ref:
+            raise PySparkValueError("Rows cannot be of type FileRef")
 
         tupled_data: Iterable[Tuple]
         if schema is None or isinstance(schema, (list, tuple)):
