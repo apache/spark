@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.parser.{ParserInterface, ParserUtils}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
-import org.apache.spark.sql.catalyst.util.{toPrettySQL, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, CharPaddingMetadata, CharVarcharUtils}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.execution.SparkSqlParser
 import org.apache.spark.sql.execution.aggregate.{ScalaAggregator, ScalaUDAF, TypedAggregateExpression}
@@ -221,12 +221,18 @@ private[sql] trait ColumnNodeToExpressionConverter extends (ColumnNode => Expres
     }
   }
 
+  // Read policies come from in-scan reads. Without the switch, only a column that already has a
+  // policy, from a plan analyzed with it, can need rebinding.
   private def needsCapture(e: NamedExpression): Boolean = e match {
     case a: AttributeReference if !a.containsTag(AttributeReferenceTreeBits.datasetColumn) =>
-      val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
-      a.metadata.contains(key) || a.dataType.existsRecursively {
-        case s: StructType => s.fields.exists(_.metadata.contains(key))
-        case _ => false
+      if (conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)) {
+        val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+        a.metadata.contains(key) || a.dataType.existsRecursively {
+          case s: StructType => s.fields.exists(_.metadata.contains(key))
+          case _ => false
+        }
+      } else {
+        CharPaddingMetadata.hasPolicy(a.metadata, a.dataType)
       }
     case _ => false
   }

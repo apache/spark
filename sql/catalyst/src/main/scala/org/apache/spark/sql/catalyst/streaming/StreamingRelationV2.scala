@@ -57,13 +57,16 @@ case class StreamingRelationV2(
 
   // Print the parts, so that a stream that does not normalize prints nothing for them.
   override protected def stringArgs: Iterator[Any] = super.stringArgs.flatMap {
-    case read: StreamingRelationV2.CharVarcharRead => Iterator(read.normalization, read.policy)
+    case read: StreamingRelationV2.CharVarcharRead => Iterator(readNormalization, read.policy)
     case arg => Iterator(arg)
   }
 
   import DataSourceV2Implicits._
 
-  private def readNormalization = charVarcharRead.normalization
+  // Derived from `output`, so that a copy with a different output, such as a connector's rule
+  // that reorders or prunes it, normalizes the columns that copy has.
+  private lazy val readNormalization = CharVarcharReadNormalization.ofRelation(
+    charVarcharRead.mode, output, charVarcharRead.trustNestedNotNull)
   private def readPolicy = charVarcharRead.policy
 
   def charVarcharReadMode: Option[CharVarcharReadMode] = readNormalization.map(_.mode)
@@ -94,10 +97,12 @@ case class StreamingRelationV2(
     val newMetadata = metadataOutput.filterNot(outputSet.contains)
     if (newMetadata.nonEmpty) {
       val newOutput = output ++ newMetadata
-      preserveAnalysis(copy(output = newOutput,
-        charVarcharRead = charVarcharRead.copy(normalization =
-          CharVarcharReadNormalization.ofRelation(
-            readPolicy.flatMap(_.mode), newOutput, readPolicy.forall(_.trustNestedNotNull)))))
+      // The metadata columns can be the first to need normalization, with the captured policy.
+      val read = readPolicy.fold(charVarcharRead)(p => charVarcharRead.copy(
+        mode = CharVarcharReadNormalization.ofRelation(p.mode, newOutput, p.trustNestedNotNull)
+          .map(_.mode),
+        trustNestedNotNull = p.trustNestedNotNull))
+      preserveAnalysis(copy(output = newOutput, charVarcharRead = read))
     } else {
       this
     }
@@ -130,25 +135,29 @@ object StreamingRelationV2 {
    * later analyses and the scans of each micro-batch or epoch read the same way regardless of
    * the session settings at that time.
    *
-   * @param normalization how the scan normalizes the relation's output, if it does
+   * @param mode the mode in which the scan normalizes the relation's output, if it does
+   * @param trustNestedNotNull whether that normalization trusts nested NOT NULL declarations
    * @param policy the captured read policy, kept only when a V1 fallback or metadata columns can
    *               still need it
    */
   case class CharVarcharRead private[streaming] (
-      private[sql] val normalization: Option[CharVarcharReadNormalization],
+      private[sql] val mode: Option[CharVarcharReadMode],
+      private[sql] val trustNestedNotNull: Boolean,
       private[sql] val policy: Option[CharVarcharReadPolicy]) {
     // Replace the generated public `copy` and `apply`, which a private constructor keeps.
     private[streaming] def copy(
-        normalization: Option[CharVarcharReadNormalization] = normalization,
+        mode: Option[CharVarcharReadMode] = mode,
+        trustNestedNotNull: Boolean = trustNestedNotNull,
         policy: Option[CharVarcharReadPolicy] = policy): CharVarcharRead =
-      new CharVarcharRead(normalization, policy)
+      new CharVarcharRead(mode, trustNestedNotNull, policy)
   }
 
   private[streaming] object CharVarcharRead {
     private[streaming] def apply(
-        normalization: Option[CharVarcharReadNormalization],
+        mode: Option[CharVarcharReadMode],
+        trustNestedNotNull: Boolean,
         policy: Option[CharVarcharReadPolicy]): CharVarcharRead =
-      new CharVarcharRead(normalization, policy)
+      new CharVarcharRead(mode, trustNestedNotNull, policy)
   }
 
   /** Resolve the declared table columns (not the Scan's physical read schema). */
@@ -197,7 +206,8 @@ object StreamingRelationV2 {
       v1Relation.nonEmpty || table.isInstanceOf[SupportsMetadataColumns])
     new StreamingRelationV2(source, sourceName, table, extraOptions, analyzedOutput,
       catalog, identifier, v1Relation, sourceIdentifyingName,
-      CharVarcharRead(normalization, retainedPolicy))
+      CharVarcharRead(normalization.map(_.mode), normalization.forall(_.trustNestedNotNull),
+        retainedPolicy))
   }
 
   private def readOutput(

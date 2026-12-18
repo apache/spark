@@ -139,12 +139,17 @@ private[sql] object StreamingV2ScanPushDown
         def onNormalized(f: Expression): Boolean = f.references.exists(normalized.contains)
         // A length check or a map key collision can fail even in a simple comparison. The
         // stream outlives startup, so do not assume a particular map key deduplication policy.
-        val allTotal = filters.forall { f =>
-          val mayFailOnRead = onNormalized(f) && (norm.mode == CharVarcharReadMode.Check ||
-            norm.normalizesMapKeys(output, f.references))
-          ExprUtils.canEvaluateUnconditionally(f) && !mayFailOnRead
+        def mayFailOnRead(f: Expression): Boolean = onNormalized(f) &&
+          (norm.mode == CharVarcharReadMode.Check || norm.normalizesMapKeys(output, f.references))
+        if (filters.forall(f => ExprUtils.canEvaluateUnconditionally(f) && !mayFailOnRead(f))) {
+          filters.filterNot(onNormalized)
+        } else if (norm.mode == CharVarcharReadMode.Padding && !filters.exists(mayFailOnRead)) {
+          // Padding cannot fail here, so a filter that can fail only needs the filters before it
+          // to come first, and the leading filters before any normalized one already do.
+          filters.takeWhile(f => f.deterministic && !onNormalized(f))
+        } else {
+          Nil
         }
-        if (allTotal) filters.filterNot(onNormalized) else Nil
     }
   }
 
