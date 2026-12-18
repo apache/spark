@@ -481,7 +481,7 @@ public class UTF8StringSuite {
     byte[] targetArray = new byte[pattern.length() + 1];
     for (int len = 1; len <= pattern.length(); len++) {
       byte[] target = pattern.substring(0, len).getBytes(StandardCharsets.UTF_8);
-      java.util.Arrays.fill(sourceArray, (byte) 0);
+      Arrays.fill(sourceArray, (byte) 0);
       System.arraycopy(target, 0, targetArray, 1, len);
       System.arraycopy(target, 0, sourceArray, 5, len);
       // Source starts two bytes into its array and target one byte into another array.
@@ -530,7 +530,7 @@ public class UTF8StringSuite {
     assertEquals(5, fromString("abc你好X").indexOf(fromString("X"), 0));
     // Positive start after multibyte characters.
     assertEquals(3, fromString("你好你好").indexOf(fromString("好"), 2));
-    // A negative start behaves like zero, and the high bit of the ASCII probe mask matters.
+    // A negative start behaves like zero.
     assertEquals(2, fromString("hello").indexOf(fromString("l"), -1));
     // A multibyte character after five to seven ASCII bytes leaves the probed word's only
     // non-ASCII bytes in its upper bytes.
@@ -566,7 +566,7 @@ public class UTF8StringSuite {
     assertEquals(2, fromBytes(new byte[] {
         (byte) 0xE4, 0x41, 0x42, (byte) 0xE4, 0x41, 0x42, 0x41, 0x42})
         .indexOf(fromString("AB"), 0));
-    // The 8-byte ASCII step must not count bytes at or past the raw match.
+    // A raw match inside the byte span of a malformed lead after a long ASCII run is skipped.
     byte[] asciiRun = new byte[1029];
     Arrays.fill(asciiRun, 0, 1024, (byte) 'a');
     asciiRun[1024] = (byte) 0xE0;
