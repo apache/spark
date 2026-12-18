@@ -1044,6 +1044,16 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("option" -> toDSOption("decompression"), "path" -> path))
   }
 
+  def archiveWithDataSourceV2UnsupportedError(
+      format: String, path: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
+      messageParameters = Map(
+        "path" -> path,
+        "format" -> format,
+        "config" -> toSQLConf(SQLConf.USE_V1_SOURCE_LIST.key)))
+  }
+
   def decompressionCodecWithLegacyLineReaderError(): SparkUnsupportedOperationException = {
     new SparkUnsupportedOperationException(
       errorClass = "UNSUPPORTED_FEATURE.DECOMPRESSION_CODEC_WITH_LEGACY_LINE_READER",
@@ -3653,6 +3663,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
+  def invalidNotNullPartitionValueError(columnName: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_NOT_NULL_PARTITION_VALUE",
+      messageParameters = Map("columnName" -> toSQLId(columnName)))
+  }
+
   def invalidDatetimeUnitError(
       functionName: String,
       invalidValue: String): Throwable = {
@@ -3984,6 +4000,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "functionName" -> toSQLId("parse_sql"),
         "parameter" -> toSQLId(parameter),
         "invalidValue" -> toSQLValue(value, StringType)))
+  }
+
+  /** A duplicate identity in a parse_sql context array. */
+  def invalidParseSqlContextDuplicate(parameter: String, value: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
+      messageParameters = Map(
+        "functionName" -> toSQLId("parse_sql"),
+        "parameter" -> toSQLId(parameter),
+        "invalidValue" ->
+          s"${toSQLValue(value, StringType)}, which has the same identity as an earlier entry"))
   }
 
   /** A NULL element or field of a parse_sql context argument. The value is named as is. */
