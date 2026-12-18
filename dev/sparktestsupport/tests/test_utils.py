@@ -97,14 +97,20 @@ class DetermineModulesForFilesTests(unittest.TestCase):
                 modules.pyspark_periodic,
             },
             "dev/lint-python": {modules.lint_python},
-            # A Python file that used to be ignored.
+            "dev/check_pyspark_custom_errors.py": {modules.lint_python},
+            # Ignored Python files still select lint-python via match_ignored_files=True,
+            # while non-Python files in the same ignored directories select nothing.
             "dev/merge_spark_pr.py": {modules.lint_python},
+            "dev/create-release/releaseutils.py": {modules.lint_python},
+            "dev/create-release/contributors.txt": set(),
             # Test infrastructure Python files select build (which escalates to root).
             "dev/run-tests.py": {modules.build, modules.lint_python},
             "dev/is-changed.py": {modules.build, modules.lint_python},
             "dev/sparktestsupport/modules.py": {modules.build, modules.lint_python},
-            # These unit tests run in every `precondition` job, so they do not need build.
+            # These unit tests run in every `precondition` job, so they stay ignored and
+            # select only lint-python (non-Python fixtures select nothing).
             "dev/sparktestsupport/tests/test_modules.py": {modules.lint_python},
+            "dev/sparktestsupport/tests/fixture.txt": set(),
             # Python files without an owning module keep selecting root.
             "dev/pip-sanity-check.py": {modules.lint_python, modules.root},
             "sql/gen-sql-api-docs.py": {modules.lint_python, modules.root},

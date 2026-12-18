@@ -67,30 +67,39 @@ ignored_file_patterns = (
     "/.github/workflows/images/",
     # Linters, formatters, and their configs. These are typically triggered by
     # the `precondition` job regardless of modifications to these files.
-    # Python files that dev/lint-python checks are claimed by lint-python.
     ".pre-commit-config.yaml",
     "/dev/.rat-excludes",
     "/dev/.scalafmt.conf",
     "/dev/check-license",
+    "/dev/check-protos.py",
     "/dev/connect-jvm-client-mima-check",
     "/dev/lint-scala",
     "/dev/mima",
-    # dev/lint-python does not read this formatter.
     "/dev/reformat-python",
     "/dev/scalafmt",
     "/dev/scalastyle",
+    "/dev/structured_logging_style.py",
     "/scalastyle-config.xml",
-    # Maintainer tools. Python files under dev/ are claimed by lint-python.
+    # Maintainer tools.
     "/dev/*gen-protos.sh",
     "/dev/change-scala-version.sh",
-    "/dev/create-release/*.sh",
-    "/dev/create-release/*.tmpl",
-    "/dev/create-release/spark-rm/",
+    "/dev/create_jira_and_branch.py",
+    "/dev/create_spark_jira.py",
+    "/dev/create-release/",
+    "/dev/generate_srs_registry.py",
     "/dev/make-distribution.sh",
+    "/dev/merge_spark_pr.py",
+    "/dev/next_version_candidates.py",
+    "/dev/pr_merge_status.py",
+    "/dev/prmerge/",
     "/dev/protobuf-breaking-changes-check.sh",
     "/dev/py-cleanup",
     "/dev/requirements.txt",  # legacy, replaced in CI by pyproject.toml
+    "/dev/spark_jira_utils.py",
+    "/dev/spark_merge_footer.py",
     "/dev/spark-test-image/connect-gen-protos/",
+    # Always run by the `precondition` job in build_and_test.yml.
+    "/dev/sparktestsupport/tests/",
     "/sql/create-docs.sh",
     # CLI wrappers and other user executables.
     "/bin/beeline*",
@@ -1924,10 +1933,10 @@ build = Module(
         # The test infrastructure itself. A bug here can break or silently skip tests in
         # every job, and only a full run exercises it. These are listed explicitly because
         # lint-python also claims the .py files, so they would no longer fall through to root.
+        # dev/sparktestsupport/tests/ is ignored above, so it selects only lint-python.
         r"dev/run-tests\.py$",
         r"dev/is-changed\.py$",
-        # The unit tests in tests/ run in every `precondition` job, so they do not need build.
-        r"dev/sparktestsupport/(?!tests/)",
+        "dev/sparktestsupport/",
         # Core PR CI workflows and composite actions affect every job.
         r"\.github/workflows/build_and_test\.yml$",
         r"\.github/workflows/build_main\.yml$",
@@ -1968,6 +1977,10 @@ lint_python = Module(
         r"dev/spark-test-image/lint/",
     ],
     shell_script_test_goals=[ShellScriptTestGoal("dev/lint-python")],
+    # Ignored Python files (such as maintainer tools under dev/ and sparktestsupport tests)
+    # stay ignored so they don't select other modules or break PySpark smart test selection,
+    # while still running the Python linter.
+    match_ignored_files=True,
 )
 
 lint_java = Module(
