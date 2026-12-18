@@ -23,7 +23,8 @@ import org.scalatest.BeforeAndAfter
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.catalyst.expressions.{Expression, In, PredicateHelper, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{EqualTo, Expression, In, PredicateHelper, ScalaUDF}
+import org.apache.spark.sql.catalyst.optimizer.ConstantPropagation
 import org.apache.spark.sql.connector.catalog.BufferedRows
 import org.apache.spark.sql.connector.catalog.InMemoryEnhancedPartitionFilterTable
 import org.apache.spark.sql.connector.catalog.InMemoryTableEnhancedPartitionFilterCatalog
@@ -33,6 +34,7 @@ import org.apache.spark.sql.execution.ExplainUtils.stripAQEPlan
 import org.apache.spark.sql.execution.FilterExec
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.functions.udf
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.DataSourceV2Test
 
@@ -559,32 +561,43 @@ class DataSourceV2EnhancedPartitionFilterSuite
     }
   }
 
-   test("all eight pushdown cases: translatable filters before untranslatable " +
-     "in post-scan Filter") {
-    // Cases 1, 3, 6, 7 end in post-scan (accept-partition-predicates=false).
-    // Post-scan filters are ordered with translatable first.
-    withTable(partFilterTableName) {
-      sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) USING $v2Source " +
-        "PARTITIONED BY (part_col) TBLPROPERTIES('accept-partition-predicates' = 'false')")
-      sql(s"INSERT INTO $partFilterTableName VALUES " +
-        "('a', 'keep'), ('a', 'drop'), ('A', 'keep'), ('b', 'keep'), ('b', 'other')")
+  gridTest("all eight pushdown cases: post-scan Filter order")(Seq(false, true)) { preserveOrder =>
+    // ConstantPropagation moves equalities first before scan pushdown; isolate pushdown's ordering.
+    withSQLConf(
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString,
+        SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantPropagation.ruleName) {
+      // Cases 1, 3, 6, 7 end in post-scan (accept-partition-predicates=false).
+      withTable(partFilterTableName) {
+        sql(s"CREATE TABLE $partFilterTableName (part_col string, data string) USING $v2Source " +
+          "PARTITIONED BY (part_col) TBLPROPERTIES('accept-partition-predicates' = 'false')")
+        sql(s"INSERT INTO $partFilterTableName VALUES " +
+          "('a', 'keep'), ('a', 'drop'), ('A', 'keep'), ('b', 'keep'), ('b', 'other')")
 
-      spark.udf.register("is_keep", (s: String) => s != null && s == "keep")
-      spark.udf.register("my_upper", (s: String) =>
-        if (s == null) null else s.toUpperCase(Locale.ROOT))
+        spark.udf.register("is_keep", (s: String) => s != null && s == "keep")
+        spark.udf.register("my_upper", (s: String) =>
+          if (s == null) null else s.toUpperCase(Locale.ROOT))
 
-      val df = sql(s"SELECT * FROM $partFilterTableName WHERE " +
-        "part_col IN ('a', 'A') AND data = 'keep' AND is_keep(data) AND my_upper(part_col) = 'A'")
-      checkAnswer(df, Seq(Row("a", "keep"), Row("A", "keep")))
-      assertScanReturnsPartitionKeys(df, Set("a", "A", "b"))
-      assertTranslatableBeforeUntranslatableInPostScan(df)
+        val df = sql(s"SELECT * FROM $partFilterTableName WHERE " +
+          "part_col IN ('a', 'A') AND data = 'keep' AND is_keep(data) AND my_upper(part_col) = 'A'")
+        checkAnswer(df, Seq(Row("a", "keep"), Row("A", "keep")))
+        assertScanReturnsPartitionKeys(df, Set("a", "A", "b"))
+        if (preserveOrder) {
+          assertPostScanPredicateOrder(df, Seq("data", "is_keep", "my_upper"))
+        } else {
+          assertTranslatableBeforeUntranslatableInPostScan(df)
+        }
 
-      // Reversed filter order in the query; post-scan order still translatable first.
-      val dfReversed = sql(s"SELECT * FROM $partFilterTableName WHERE " +
-        "my_upper(part_col) = 'A' AND is_keep(data) AND data = 'keep' AND part_col IN ('a', 'A')")
-      checkAnswer(dfReversed, Seq(Row("a", "keep"), Row("A", "keep")))
-      assertScanReturnsPartitionKeys(dfReversed, Set("a", "A", "b"))
-      assertTranslatableBeforeUntranslatableInPostScan(dfReversed)
+        // Reverse the query order to distinguish restoration from translated-first prioritization.
+        val dfReversed = sql(s"SELECT * FROM $partFilterTableName WHERE " +
+          "my_upper(part_col) = 'A' AND is_keep(data) AND data = 'keep' AND part_col IN ('a', 'A')")
+        checkAnswer(dfReversed, Seq(Row("a", "keep"), Row("A", "keep")))
+        assertScanReturnsPartitionKeys(dfReversed, Set("a", "A", "b"))
+        if (preserveOrder) {
+          assertPostScanPredicateOrder(dfReversed, Seq("my_upper", "is_keep", "data"))
+        } else {
+          assertTranslatableBeforeUntranslatableInPostScan(dfReversed)
+        }
+      }
     }
   }
 
@@ -732,12 +745,26 @@ class DataSourceV2EnhancedPartitionFilterSuite
     }
   }
 
-  private def assertTranslatableBeforeUntranslatableInPostScan(df: DataFrame): Unit = {
+  private def postScanPredicates(df: DataFrame): Seq[Expression] = {
     val postScanFilterExec = df.queryExecution.executedPlan.collect {
       case f @ FilterExec(_, _) if f.exists(_.isInstanceOf[BatchScanExec]) => f
     }.headOption.getOrElse(fail("Expected a post-scan FilterExec above BatchScanExec"))
 
-    val predicates = splitConjunctivePredicates(postScanFilterExec.condition)
+    splitConjunctivePredicates(postScanFilterExec.condition)
+  }
+
+  private def assertPostScanPredicateOrder(df: DataFrame, expected: Seq[String]): Unit = {
+    val order = postScanPredicates(df).flatMap { predicate =>
+      predicate.collectFirst { case udf: ScalaUDF => udf.udfName.get }.orElse {
+        Option.when(predicate.isInstanceOf[EqualTo] &&
+          predicate.references.exists(_.name == "data"))("data")
+      }
+    }
+    assert(order == expected)
+  }
+
+  private def assertTranslatableBeforeUntranslatableInPostScan(df: DataFrame): Unit = {
+    val predicates = postScanPredicates(df)
     // Untranslatable: UDFs and predicates that may be rejected by the scan (e.g. IN)
     def isUntranslatable(pred: Expression): Boolean =
       pred.exists(_.isInstanceOf[ScalaUDF]) || pred.exists(_.isInstanceOf[In])
