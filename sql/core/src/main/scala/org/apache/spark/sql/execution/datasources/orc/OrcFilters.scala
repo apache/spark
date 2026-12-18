@@ -290,7 +290,7 @@ private[sql] object OrcFilters extends OrcFiltersBase {
     // 1582-10-15. So `=`, `<=>`, and `IN` with such a date are pushed down as BETWEEN, which ORC
     // compares with the statistics only.
     def isDateBeforeGregorianStart(attribute: String, value: Any): Boolean =
-      canPushValue(attribute) && dataTypeMap(attribute).fieldType == DateType &&
+      dataTypeMap(attribute).fieldType == DateType &&
         (castLiteralValue(value, DateType) match {
           case d: Date => localDateToDays(d.toLocalDate) < RebaseDateTime.lastSwitchGregorianDay
           case _ => false
@@ -336,30 +336,26 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           b.between(dataTypeMap(name).fieldName, getType(name), lower, upper)
         }.end())
 
-      case EqualTo(name, value) if isDateBeforeGregorianStart(name, value) =>
-        Some(dateBetween(builder.startAnd(), name, value).end())
-
-      // As for TimestampType, `NOT (d <=> v)` holds for the null values.
-      case EqualNullSafe(name, value) if isDateBeforeGregorianStart(name, value) =>
-        Some(dateBetween(
-          builder.startAnd().startNot().isNull(dataTypeMap(name).fieldName, getType(name)).end(),
-          name, value).end())
-
-      // A null value never matches, so it is left out.
-      case In(name, values) if values.exists(isDateBeforeGregorianStart(name, _)) =>
-        Some(values.filter(_ != null).foldLeft(builder.startOr()) { (b, value) =>
-          dateBetween(b, name, value)
-        }.end())
-
       case EqualTo(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
-        Some(builder.startAnd()
-          .equals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        if (isDateBeforeGregorianStart(name, value)) {
+          Some(dateBetween(builder.startAnd(), name, value).end())
+        } else {
+          val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+          Some(builder.startAnd()
+            .equals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        }
 
       case EqualNullSafe(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
-        Some(builder.startAnd()
-          .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        if (isDateBeforeGregorianStart(name, value)) {
+          // As for TimestampType, `NOT (d <=> v)` holds for the null values.
+          Some(dateBetween(
+            builder.startAnd().startNot().isNull(dataTypeMap(name).fieldName, getType(name)).end(),
+            name, value).end())
+        } else {
+          val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+          Some(builder.startAnd()
+            .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        }
 
       case LessThan(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
@@ -390,9 +386,16 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           .isNull(dataTypeMap(name).fieldName, getType(name)).end())
 
       case In(name, values) if canPushValue(name) =>
-        val castedValues = values.map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
-        Some(builder.startAnd().in(dataTypeMap(name).fieldName, getType(name),
-          castedValues.map(_.asInstanceOf[AnyRef]): _*).end())
+        if (values.exists(isDateBeforeGregorianStart(name, _))) {
+          // A null value never matches, so it is left out.
+          Some(values.filter(_ != null).foldLeft(builder.startOr()) { (b, value) =>
+            dateBetween(b, name, value)
+          }.end())
+        } else {
+          val castedValues = values.map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
+          Some(builder.startAnd().in(dataTypeMap(name).fieldName, getType(name),
+            castedValues.map(_.asInstanceOf[AnyRef]): _*).end())
+        }
 
       case _ => None
     }
