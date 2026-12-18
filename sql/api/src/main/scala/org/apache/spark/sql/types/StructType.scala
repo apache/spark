@@ -754,7 +754,9 @@ private[types] object StructTypeCharVarcharMerge {
 
   /**
    * The merged field, with its declared CHAR/VARCHAR type rebuilt when the left declared type is
-   * stale: the merged type or the right declared type differs from it.
+   * stale: the merged type differs from it, or the right field declares a different type. A right
+   * field without a declared type (for example a field requested by column pruning) keeps the
+   * left declaration.
    */
   def mergeDeclaredType(
       leftField: StructField,
@@ -763,7 +765,7 @@ private[types] object StructTypeCharVarcharMerge {
       caseSensitive: Boolean): StructField = {
     if (mergedField.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
       (mergedField.dataType != leftField.dataType ||
-        declaredTypeString(rightField) != declaredTypeString(leftField)) &&
+        declaredTypeString(rightField).exists(r => !declaredTypeString(leftField).contains(r))) &&
       !SqlApiConf.get.legacySchemaMergeKeepStaleCharVarcharTypeString) {
       mergedField.copy(metadata =
         mergeCharVarcharTypeString(mergedField, rightField, caseSensitive))
