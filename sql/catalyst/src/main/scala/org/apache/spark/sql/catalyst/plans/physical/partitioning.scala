@@ -960,7 +960,7 @@ case class KeyGroupedShuffleSpec(
           other.partitioning.mayContainUnknownPartitionKeys) {
         expressions.zip(otherExpressions).forall {
           case (_: AttributeReference, _: AttributeReference) => true
-          case (l: TransformExpression, r: TransformExpression) => l.isSameFunction(r)
+          case (l: TransformExpression, r: TransformExpression) => l.readsAsItStands(r)
           case _ => false
         } && {
           def valuesOf(kgp: KeyGroupedPartitioning): Seq[InternalRowComparableWrapper] =
@@ -993,7 +993,9 @@ case class KeyGroupedShuffleSpec(
           SQLConf.get.v2BucketingAllowCompatibleTransforms) {
           left.isCompatible(right)
         } else {
-          left.isSameFunction(right)
+          // With no reduce, a pair is read as it stands or not at all. Two result types leave
+          // the two sides' keys of two types, which nothing reduces onto one.
+          left.readsAsItStands(right)
         }
       case _ => false
     }
@@ -1015,10 +1017,16 @@ case class KeyGroupedShuffleSpec(
    * @param other other key-grouped shuffle spec
    */
   def reducers(other: KeyGroupedShuffleSpec): Option[Seq[Option[Reducer[_, _]]]] = {
-     val results = partitioning.expressions.zip(other.partitioning.expressions).map {
-       case (e1: TransformExpression, e2: TransformExpression) => e1.reducers(e2)
-       case (_, _) => None
-     }
+    val results = partitioning.expressions.zip(other.partitioning.expressions).map {
+      // `readsAsItStands` admits this pair as it stands, so its two sides' keys share one key space
+      // already and there is nothing to reduce. Asking the connector anyway would run a function's
+      // reducer onto itself.
+      case (e1: TransformExpression, e2: TransformExpression) if e1.readsAsItStands(e2) => None
+      // `pairReducers` decides a pair once: a reducer counts only if the other direction answered
+      // with a reducer or `null`, not if it implements none.
+      case (e1: TransformExpression, e2: TransformExpression) => e1.pairReducers(e2)._1
+      case (_, _) => None
+    }
 
     // optimize to not return a value, if none of the partition expressions are reducible
     if (results.forall(p => p.isEmpty)) None else Some(results)
