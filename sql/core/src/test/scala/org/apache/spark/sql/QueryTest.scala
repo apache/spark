@@ -50,6 +50,7 @@ import org.apache.spark.sql.test.SQLTestData
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.MavenUtils
 import org.apache.spark.util.UninterruptibleThread
 import org.apache.spark.util.Utils
 
@@ -507,6 +508,24 @@ trait QueryTestBase
    */
   protected def testFile(fileName: String): String = {
     Thread.currentThread().getContextClassLoader.getResource(fileName).toString
+  }
+
+  /**
+   * Adds `spark.sql.maven.additionalRemoteRepositories` to an Ivy URI as `repos`, since Maven
+   * Central can refuse CI requests. An empty config adds nothing. As with Hive client jar
+   * downloads, when a custom Ivy settings file is used (the `spark.jars.ivySettings` JVM system
+   * property that ADD JAR reads), the repositories are added only if the config is set explicitly.
+   */
+  protected def withAdditionalRemoteRepos(ivyUri: String): String = {
+    val conf = spark.sessionState.conf
+    val repos = conf.getConf(SQLConf.ADDITIONAL_REMOTE_REPOSITORIES).trim
+    val customIvySettings = sys.props.contains(MavenUtils.JAR_IVY_SETTING_PATH_KEY)
+    if (repos.isEmpty ||
+        (customIvySettings && !conf.contains(SQLConf.ADDITIONAL_REMOTE_REPOSITORIES.key))) {
+      ivyUri
+    } else {
+      ivyUri + (if (ivyUri.contains("?")) "&" else "?") + s"repos=$repos"
+    }
   }
 
   /**
