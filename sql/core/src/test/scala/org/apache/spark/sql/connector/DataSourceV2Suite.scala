@@ -35,8 +35,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   And => CatalystAnd, AttributeReference, BindReferences, EqualTo => CatalystEqualTo,
   Expression => CatalystExpression, GreaterThan => CatalystGreaterThan,
   GreaterThanOrEqual => CatalystGreaterThanOrEqual, LessThan => CatalystLessThan,
-  LessThanOrEqual => CatalystLessThanOrEqual, Literal => CatalystLiteral,
-  Predicate => CatalystPredicate, ScalarSubquery}
+  LessThanOrEqual => CatalystLessThanOrEqual, Literal => CatalystLiteral, Not => CatalystNot,
+  Or => CatalystOr, Predicate => CatalystPredicate, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate, Filter => LogicalFilter, GlobalLimit, Join, LocalLimit, Project}
@@ -1608,6 +1608,22 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
       s"both filters should be evaluated after the scan:\n${query.queryExecution.executedPlan}")
   }
 
+  gridTest("filters that the scan returns in a rewritten form are not fully pushed")(
+      Seq("Catalyst", "V1")) { filterApi =>
+    // The scan evaluates no filter. It returns the filters of the query as one filter that is
+    // not their conjunction, and that BooleanSimplification turns back into their conjunction.
+    val query = spark.read
+      .format(classOf[RewritingDataSourceV2].getName)
+      .option(ConjunctionReturningDataSourceV2.FILTER_API, filterApi)
+      .load()
+      .filter($"i" <= 8 && $"j" >= -5)
+
+    checkAnswer(query, (0 to 5).map(i => Row(i, -i)))
+    val scan = getScanRelation(query)
+    assert(scan.pushedFilters.isEmpty,
+      s"no filter is fully pushed when the scan returns a rewritten one: ${scan.pushedFilters}")
+  }
+
   test("pushedFilters are set for fully pushed filters") {
     val df = spark.read.format(classOf[AdvancedDataSourceV2].getName).load()
     // AdvancedDataSourceV2 only supports pushing GreaterThan on column "i".
@@ -3171,6 +3187,40 @@ class ConjunctionReturningDataSourceV2 extends TestingV2Source {
 
 object ConjunctionReturningDataSourceV2 {
   val FILTER_API: String = "filterApi"
+}
+
+/**
+ * A source that evaluates no filter and returns the filters that it is passed as one filter that
+ * is equivalent to their conjunction without being one: `NOT (NOT f1 OR NOT f2)` for the filters
+ * `f1` and `f2`. Its scan leaves it to Spark to adjust statistics. The option `filterApi` of
+ * [[ConjunctionReturningDataSourceV2]] selects the interface that the filters are pushed with.
+ */
+class RewritingDataSourceV2 extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      options.get(ConjunctionReturningDataSourceV2.FILTER_API) match {
+        case "V1" =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownFilters {
+            override def pushFilters(filters: Array[Filter]): Array[Filter] = {
+              import org.apache.spark.sql.sources.{Not, Or}
+              filters.map[Filter](Not(_)).reduceOption[Filter](Or(_, _)).map[Filter](Not(_))
+                .toArray
+            }
+
+            override def pushedFilters(): Array[Filter] = Array.empty
+          }
+        case _ =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownCatalystFilters {
+            override def pushFilters(filters: Seq[CatalystExpression]): Seq[CatalystExpression] =
+              filters.map[CatalystExpression](CatalystNot(_)).reduceOption(CatalystOr(_, _))
+                .map(CatalystNot(_)).toSeq
+
+            override def pushedFilters: Array[Predicate] = Array.empty
+          }
+      }
+    }
+  }
 }
 
 /** A scan that reads every row and leaves it to Spark to adjust its statistics. */

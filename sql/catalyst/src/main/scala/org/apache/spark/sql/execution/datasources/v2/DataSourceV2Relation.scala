@@ -356,7 +356,10 @@ object ExternalLookupRelations {
  *                      out of `output` (e.g. an unselected partition column the source enforces
  *                      internally). This complete set is what lets `PlanMerger` soundly compare
  *                      and re-enforce a scan's filters when fusing two scans via a Spark-side scan
- *                      merge (`TableCapability.SCAN_MERGING`).
+ *                      merge (`TableCapability.SCAN_MERGING`). It is empty, and the scan is not
+ *                      mergeable, when the source returned a post-scan filter that is neither a
+ *                      filter that it was passed nor a conjunct of one: Spark cannot tell which
+ *                      filters such a scan enforces.
  * @param inferredFilters Source-guaranteed Catalyst expressions inferred from pushed query
  *                        filters. Spark may add matching logical Filters for statistics adjustment.
  *                        Scans that opt into `useInferredFilterEstimation` keep them as metadata

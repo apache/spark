@@ -23,7 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Or, ScalarSubquery, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Not, Or, ScalarSubquery, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -2781,6 +2781,34 @@ class MergeSubplansSuite extends PlanTest {
     }
   }
 
+  test("do not merge scans of a source that returns a rewritten filter") {
+    // The source evaluates the filter on id and returns the two others as one rewritten filter.
+    // Spark cannot tell which filters such a scan enforces, and takes none as fully pushed. The
+    // scans enforce different filters on id, which nothing above them evaluates, so one scan
+    // cannot replace both.
+    val table = new TestRewritingTable
+    val subqueries = Seq("a" -> 0, "b" -> 5).map { case (column, lower) =>
+      val relation = DataSourceV2Relation.create(table, None, None)
+      val id = relation.output.find(_.name == "id").get
+      val a = relation.output.find(_.name == "a").get
+      val b = relation.output.find(_.name == "b").get
+      val attr = relation.output.find(_.name == column).get
+      val pushed = V2ScanRelationPushDown(
+        Project(Seq(id, a, b), Filter(And(And(id > lower, a > 0), b > 0), relation)))
+      ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+    }
+    subqueries.foreach { subquery =>
+      assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
+    }
+
+    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+    val evaluated = v2Scans(optimized).map(_.scan).collect {
+      case scan: TestV2Scan => scan.pushed
+    }
+    assert(evaluated.sortBy(_.mkString) == Seq(Seq("(id > 0)"), Seq("(id > 5)")),
+      s"expected each scan to keep the filter that it evaluates:\n$optimized")
+  }
+
   test("SPARK-40259: do not merge DSv2 scans when a pushdown is merge-blocking") {
     val sub1 = ScalarSubquery(v2ScanReading("a").groupBy()(sum($"a").as("sum_a")))
     val blockingScan = v2ScanReading("b").copy(mergeableScan = false)
@@ -4009,6 +4037,33 @@ private class TestConjunctionReturningTable
       override def pushedFilters: Array[Predicate] = Array.empty
 
       override def build(): Scan = TestV2Scan(requiredSchema)
+    }
+}
+
+/**
+ * Evaluates the filters on `id`, and returns the other filters that it is passed as one filter
+ * that is equivalent to their conjunction without being one: `NOT (NOT f1 OR NOT f2)` for the
+ * filters `f1` and `f2`. The scan records the filters that it evaluates.
+ */
+private class TestRewritingTable
+  extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+    new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
+      private var requiredSchema = schema()
+      private var evaluated = Seq.empty[Expression]
+
+      override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
+
+      override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+        val (onId, others) = filters.partition(_.references.forall(_.name == "id"))
+        evaluated = onId
+        others.map[Expression](Not(_)).reduceOption(Or(_, _)).map(Not(_)).toSeq
+      }
+
+      override def pushedFilters: Array[Predicate] = Array.empty
+
+      override def build(): Scan = TestV2Scan(requiredSchema, evaluated.map(_.sql))
     }
 }
 

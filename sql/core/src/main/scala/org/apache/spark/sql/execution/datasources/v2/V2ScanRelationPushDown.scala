@@ -214,10 +214,21 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // scan's filters. A source can return several filters as one conjunction, and none of
       // them is fully pushed: DataSourceV2Strategy does not evaluate a fully pushed filter
       // after the scan, and would otherwise leave out the conjuncts of the returned conjunction.
-      val postScanFilterSet = ExpressionSet(residuals.flatMap(splitConjunctivePredicates))
-      sHolder.pushedFilterExpressions = offers
-        .filterNot(postScanFilterSet.contains)
-        .filter(_.deterministic)
+      val residualConjuncts = residuals.flatMap(splitConjunctivePredicates)
+      val postScanFilterSet = ExpressionSet(residualConjuncts)
+      // A source can also return a filter that is neither an offer nor a conjunct of one, for
+      // example NOT (a > 1 OR b < 2) for the offers a <= 1 and b >= 2. Such a filter may stand
+      // for several offers, so Spark cannot tell which offers the scan enforces. None of them is
+      // then fully pushed, and the scan is not merged, see hasBlockingPushdown. An ExpressionSet
+      // matches no non-deterministic filter, so those are not compared.
+      val offerSet = ExpressionSet(offers)
+      sHolder.hasRewrittenResidual =
+        !residualConjuncts.filter(_.deterministic).forall(offerSet.contains)
+      sHolder.pushedFilterExpressions = if (sHolder.hasRewrittenResidual) {
+        Nil
+      } else {
+        offers.filterNot(postScanFilterSet.contains).filter(_.deterministic)
+      }
       val fullyPushedFilterSet = ExpressionSet(sHolder.pushedFilterExpressions)
       // Collect inferred filters only after an eligible Catalyst callback; V1/V2 interfaces take
       // precedence when a builder implements multiple filter APIs.
@@ -955,6 +966,11 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
    * The plain-scan non-reproducible pushdowns are those of [[hasRowSelectingPushdown]], each of
    * which decides which rows the scan returns, so no merge can reproduce it either.
    *
+   * A filter pushdown blocks too when the source returned a filter that is neither a filter that
+   * it was passed nor a conjunct of one, see [[ScanBuilderHolder.hasRewrittenResidual]]. Spark
+   * cannot tell which filters such a scan enforces, so `pushedFilterExpressions` is empty and a
+   * merge has no filters to compare the scan by or to push again.
+   *
    * Reproducible (re-applied by the merge), so NOT blocking: `output` (column pruning, via
    * `SupportsPushDownRequiredColumns`) and `pushedPredicates` / `pushedFilterExpressions`
    * (deterministic filters, re-pushed via `SupportsPushDownV2Filters`). A pushed aggregate, join or
@@ -965,7 +981,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
    * by itself.
    */
   private def hasBlockingPushdown(holder: ScanBuilderHolder): Boolean =
-    hasRowSelectingPushdown(holder)
+    hasRowSelectingPushdown(holder) || holder.hasRewrittenResidual
 
   /**
    * Whether the scan took a pushed operation that decides which rows it returns, rather than one
@@ -1623,6 +1639,10 @@ case class ScanBuilderHolder(
   var pushedVariants: Option[VariantInRelation] = None
 
   var pushedFilterExpressions: Seq[Expression] = Seq.empty
+
+  // Whether the source returned, to be evaluated after the scan, a filter that is neither a
+  // filter that it was passed nor a conjunct of one. See pushDownFilters.
+  private[v2] var hasRewrittenResidual: Boolean = false
 
   var inferredFilterExpressions: Seq[Expression] = Seq.empty
 
