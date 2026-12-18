@@ -714,6 +714,11 @@ class FunctionResolution(
       func: Expression,
       numArgs: Int,
       unresolvedFunc: UnresolvedFunction): Expression = {
+    // A function registered under an alias has a tag of its own, so a transform would not carry the
+    // mark of a simple CASE operand to it.
+    unresolvedFunc.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND).foreach { mark =>
+      if (!func.isInstanceOf[Literal]) func.setTagValue(CaseWhen.SIMPLE_CASE_OPERAND, mark)
+    }
     func match {
       case owg: SupportsOrderingWithinGroup
           if !owg.isDistinctSupported && unresolvedFunc.isDistinct =>
