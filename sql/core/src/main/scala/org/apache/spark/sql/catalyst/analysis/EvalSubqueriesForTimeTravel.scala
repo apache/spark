@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Literal, Sc
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, LocalRelation, LogicalPlan, OneRowRelation, Project, SubqueryAlias, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
-import org.apache.spark.sql.catalyst.trees.TreePattern.RELATION_TIME_TRAVEL
+import org.apache.spark.sql.catalyst.trees.TreePattern.{PLAN_EXPRESSION, RELATION_TIME_TRAVEL}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.QueryExecution
@@ -64,7 +64,7 @@ import org.apache.spark.sql.execution.QueryExecution
  *
  * The subqueries of a timestamp that no CTE is added to, as they reference no CTE of a query
  * around them, are evaluated as they are, and can evaluate a MATERIALIZED CTE that their plan
- * defines. A CTE of the own WITH clause of such a subquery is then evaluated once for each
+ * defines. A CTE of such a subquery's own WITH clause is then evaluated once for each
  * evaluation of the subquery.
  *
  * TODO: The plan of such a subquery can also define a copy of a MATERIALIZED CTE of a query
@@ -149,20 +149,26 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
       val evaluatedPlan = if (defs.isEmpty) {
         Project(Seq(Alias(s, "result")()), OneRowRelation())
       } else {
-        // A definition that references a column of an outer query cannot be analyzed without
-        // that query. An empty relation with its output stands in for it, and
-        // `checkEvaluatedCTEDefs` fails if the subquery reads it.
-        val addedDefs = defs.map { cteDef =>
-          val child =
-            if (correlatedIds.contains(cteDef.id)) LocalRelation(cteDef.output) else cteDef.child
-          cteDef.copy(child = child.clone())
-        }
         // These resolved plans still need post-resolution rules. Analyze copies as root CTE
         // definitions so those rules run without marking the enclosing plan as analyzed.
-        // TODO: A subquery expression in the plan of the subquery that references a CTE of a
-        // query around it is not finished this way. The analyzer leaves such a subquery
-        // expression unfinished in any query, also without a time travel.
-        val subqueryDef = CTERelationDef(s.plan.clone())
+        // A subquery expression nested in these plans whose plan references a CTE that it does
+        // not define was analyzed before that reference was resolved, and the analyzer does not
+        // analyze a resolved subquery plan again, so it is analyzed once more here, innermost
+        // first.
+        // TODO: The analyzer can leave such a subquery expression unfinished in any other query,
+        // also without a time travel.
+        val addedDefs = defs.map { cteDef =>
+          // A definition that references a column of an outer query cannot be analyzed without
+          // that query. An empty relation with its output stands in for it, and
+          // `checkEvaluatedCTEDefs` fails if the subquery reads it.
+          val child = if (correlatedIds.contains(cteDef.id)) {
+            LocalRelation(cteDef.output)
+          } else {
+            analyzeNestedSubqueries(cteDef.child.clone())
+          }
+          cteDef.copy(child = child)
+        }
+        val subqueryDef = CTERelationDef(analyzeNestedSubqueries(s.plan.clone()))
         val subqueryRef = CTERelationRef(
           subqueryDef.id, _resolved = true, subqueryDef.output, subqueryDef.isStreaming,
           maxRows = subqueryDef.maxRows)
@@ -176,6 +182,27 @@ class EvalSubqueriesForTimeTravel extends Rule[LogicalPlan] {
       // see the class doc.
       if (checkCTEDefs) checkEvaluatedCTEDefs(analyzed, correlatedIds, ts)
       qe
+    }
+  }
+
+  /**
+   * Returns `plan` with the plan of each subquery expression in it that references a CTE that
+   * the plan of that subquery expression does not define analyzed once more, innermost first, see
+   * `analyzeScalarSubquery`. `plan` shares these plans with the plan that is being analyzed, so
+   * a copy of each is analyzed.
+   */
+  private def analyzeNestedSubqueries(plan: LogicalPlan): LogicalPlan = {
+    val resolveSubquery = SparkSession.active.sessionState.analyzer.ResolveSubquery
+    plan.resolveOperatorsUpWithPruning(_.containsPattern(PLAN_EXPRESSION)) { case operator =>
+      operator.transformExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+        case e: SubqueryExpression =>
+          val nestedPlan = analyzeNestedSubqueries(e.plan)
+          if (outerCTEIds(nestedPlan).isEmpty) {
+            e.withNewPlan(nestedPlan)
+          } else {
+            resolveSubquery.analyzeResolvedSubquery(e.withNewPlan(nestedPlan.clone()), operator)
+          }
+      }
     }
   }
 

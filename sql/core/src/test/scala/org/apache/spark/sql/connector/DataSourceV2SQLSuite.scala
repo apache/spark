@@ -4733,6 +4733,19 @@ class DataSourceV2SQLSuiteV1Filter
       checkAnswer(
         sql(s"WITH $cutoff SELECT * FROM t TIMESTAMP AS OF (SELECT (SELECT ts FROM cutoff))"),
         rowsAsOfTs2)
+      // Also in an IN subquery, and in LATERAL, scalar and EXISTS subqueries that reference a
+      // column of the subquery around them.
+      Seq(
+        s"SELECT x.ts FROM (SELECT $ts2Literal AS ts) x WHERE x.ts IN (SELECT ts FROM cutoff)",
+        "SELECT l.ts FROM (SELECT 1 AS k) x, LATERAL (SELECT ts FROM cutoff WHERE x.k = 1) l",
+        "SELECT (SELECT max(ts) AS ts FROM cutoff WHERE x.k = 1) AS ts FROM (SELECT 1 AS k) x",
+        s"SELECT x.ts FROM (SELECT $ts2Literal AS ts) x " +
+          "WHERE EXISTS (SELECT 1 AS one FROM cutoff WHERE cutoff.ts = x.ts)"
+      ).foreach { subquery =>
+        checkAnswer(
+          sql(s"WITH $cutoff SELECT * FROM t TIMESTAMP AS OF ($subquery)"),
+          rowsAsOfTs2)
+      }
       // The CTE reads another CTE, directly or in a subquery.
       checkAnswer(
         sql(s"WITH base AS (SELECT $ts2Literal AS ts), cutoff AS (SELECT ts FROM base) " +
@@ -4930,7 +4943,14 @@ class DataSourceV2SQLSuiteV1Filter
           s"WITH $flag SELECT * FROM t TIMESTAMP AS OF ($overFlag)",
           s"SELECT * FROM t TIMESTAMP AS OF (WITH $flag $overFlag)",
           s"WITH $flag SELECT id FROM VALUES (1), (7) AS v(id) WHERE EXISTS " +
-            s"(SELECT 1 FROM t TIMESTAMP AS OF ($overFlag) AS tt WHERE tt.id = v.id)"
+            s"(SELECT 1 FROM t TIMESTAMP AS OF ($overFlag) AS tt WHERE tt.id = v.id)",
+          // The same holds for the plan of a subquery expression that is nested in the plan of
+          // the subquery, one or two levels down, or in a CTE that the subquery reads. Every
+          // select item has an alias: a plan with an item that has none is still unresolved when
+          // the reference to the CTE is resolved, and the analyzer analyzes it again.
+          s"WITH $flag SELECT * FROM t TIMESTAMP AS OF (SELECT ($overFlag) AS ts)",
+          s"WITH $flag, c AS (SELECT ($overFlag) AS ts) SELECT * FROM t $asOfC",
+          s"WITH $flag SELECT * FROM t TIMESTAMP AS OF (SELECT (SELECT ($overFlag) AS ts) AS ts)"
         ).foreach { query =>
           checkError(
             exception = analysisException(query),
@@ -4940,6 +4960,9 @@ class DataSourceV2SQLSuiteV1Filter
         sql(s"INSERT INTO testcat.cfg VALUES (${ts2 / 1000000L})")
         checkAnswer(sql(s"WITH $c SELECT * FROM t $asOfC"), rowsAsOfTs2)
         checkAnswer(sql(s"WITH $flag SELECT * FROM t TIMESTAMP AS OF ($overFlag)"), rowsAsOfTs2)
+        checkAnswer(
+          sql(s"WITH $flag SELECT * FROM t TIMESTAMP AS OF (SELECT ($overFlag) AS ts)"),
+          rowsAsOfTs2)
       }
       // A non-deterministic expression of an ORDER BY clause is not allowed where it is, and is
       // pulled out into a projection after the plan is resolved.
@@ -4947,7 +4970,9 @@ class DataSourceV2SQLSuiteV1Filter
         s"WITH c AS (SELECT ts FROM (SELECT $ts2Literal AS ts) ORDER BY rand() LIMIT 1) " +
           s"SELECT * FROM t $asOfC",
         s"WITH $flag SELECT * FROM t TIMESTAMP AS OF " +
-          s"(SELECT $ts2Literal AS ts FROM flag ORDER BY rand() LIMIT 1)"
+          s"(SELECT $ts2Literal AS ts FROM flag ORDER BY rand() LIMIT 1)",
+        s"WITH $flag SELECT * FROM t TIMESTAMP AS OF " +
+          s"(SELECT (SELECT $ts2Literal AS ts FROM flag ORDER BY rand() LIMIT 1))"
       ).foreach { query =>
         checkAnswer(sql(query), rowsAsOfTs2)
       }
@@ -4961,7 +4986,8 @@ class DataSourceV2SQLSuiteV1Filter
         Seq(
           s"WITH c AS (SELECT tsp(idi(one())) AS ts) SELECT * FROM t $asOfC",
           s"WITH c(ts) AS (SELECT tsp(one())) SELECT * FROM t $asOfC",
-          s"WITH $flag SELECT * FROM t TIMESTAMP AS OF (SELECT tsp(1) AS ts FROM flag)"
+          s"WITH $flag SELECT * FROM t TIMESTAMP AS OF (SELECT tsp(1) AS ts FROM flag)",
+          s"WITH $flag SELECT * FROM t TIMESTAMP AS OF (SELECT (SELECT tsp(1) AS ts FROM flag))"
         ).foreach { query =>
           checkAnswer(sql(query), rowsAsOfTs2)
         }
