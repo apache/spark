@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
+import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractRangeJoinKeys}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
@@ -3680,6 +3680,28 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           case Cast(attribute: Attribute, DecimalType.Fixed(38, 3), _, _) => attribute.name == "a"
           case _ => false
         }, joinKeys)
+        // An IN between join sides adds no equi-join key, with one item or a repeated one.
+        Seq("l.a IN (r.b)", "l.a IN (r.b, r.b)").foreach { in =>
+          val inJoin = sql(s"SELECT l.id, r.id FROM t l JOIN t r ON l.id = r.id AND $in")
+          checkAnswer(inJoin, Row(1, 1))
+          val inJoinKeys = inJoin.queryExecution.optimizedPlan.collect {
+            case ExtractEquiJoinKeys(_, leftKeys, _, _, _, _, _, _) => leftKeys
+          }
+          assert(inJoinKeys.map(_.length) == Seq(1), inJoin.queryExecution.optimizedPlan)
+        }
+        // A broadcast range join takes the exact bound, not the relaxed cast comparison, as its
+        // range key.
+        withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+          val rangeJoin = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a < r.b")
+          checkAnswer(rangeJoin, Seq(Row(0, 0), Row(0, 1), Row(0, 2), Row(1, 2)))
+          val rangeKeys = rangeJoin.queryExecution.optimizedPlan.collect {
+            case ExtractRangeJoinKeys(leftKeys, _, _) => leftKeys
+          }
+          assert(rangeKeys.nonEmpty && rangeKeys.forall(_.exists(_.exists {
+            case _: ExactDecimalBound => true
+            case _ => false
+          })), rangeJoin.queryExecution.optimizedPlan)
+        }
         // With ANSI mode off, constraint inference carries a filter on b across the cast
         // equality to the rounded side, as it did for the rounding equality.
         withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {

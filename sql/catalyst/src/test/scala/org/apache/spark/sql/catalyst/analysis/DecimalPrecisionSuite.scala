@@ -137,18 +137,23 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     def ceil(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), true)
     val floorA = Cast(floor(a, 3), DecimalType(38, 3))
     val ceilA = Cast(ceil(a, 3), DecimalType(38, 3))
-    // Each keeps the rounding cast comparison, with < and > relaxed, beside the exact one.
+    // Each keeps the rounding cast comparison, with < and > relaxed, after the exact bound, which
+    // a broadcast range join takes as its range key.
     val castA = Cast(a, DecimalType(38, 3))
-    checkExact(LessThan(a, c), And(LessThanOrEqual(castA, c), LessThan(floorA, c)))
+    checkExact(LessThan(a, c), And(LessThan(floorA, c), LessThanOrEqual(castA, c)))
     checkExact(GreaterThanOrEqual(a, c),
-      And(GreaterThanOrEqual(castA, c), GreaterThanOrEqual(floorA, c)))
-    checkExact(GreaterThan(a, c), And(GreaterThanOrEqual(castA, c), GreaterThan(ceilA, c)))
-    checkExact(LessThanOrEqual(a, c), And(LessThanOrEqual(castA, c), LessThanOrEqual(ceilA, c)))
-    checkExact(LessThan(c, a), And(LessThanOrEqual(c, castA), LessThan(c, ceilA)))
+      And(GreaterThanOrEqual(floorA, c), GreaterThanOrEqual(castA, c)))
+    checkExact(GreaterThan(a, c), And(GreaterThan(ceilA, c), GreaterThanOrEqual(castA, c)))
+    checkExact(LessThanOrEqual(a, c), And(LessThanOrEqual(ceilA, c), LessThanOrEqual(castA, c)))
+    checkExact(LessThan(c, a), And(LessThan(c, ceilA), LessThanOrEqual(c, castA)))
     checkExact(GreaterThanOrEqual(c, a),
-      And(GreaterThanOrEqual(c, castA), GreaterThanOrEqual(c, ceilA)))
-    checkExact(GreaterThan(c, a), And(GreaterThanOrEqual(c, castA), GreaterThan(c, floorA)))
-    checkExact(LessThanOrEqual(c, a), And(LessThanOrEqual(c, castA), LessThanOrEqual(c, floorA)))
+      And(GreaterThanOrEqual(c, ceilA), GreaterThanOrEqual(c, castA)))
+    checkExact(GreaterThan(c, a), And(GreaterThan(c, floorA), GreaterThanOrEqual(c, castA)))
+    checkExact(LessThanOrEqual(c, a), And(LessThanOrEqual(c, floorA), LessThanOrEqual(c, castA)))
+    // An inequality whose rounded operand is a constant compares only the bound, a constant.
+    val constantOperand = Literal(BigDecimal("1.0005"))
+    checkExact(LessThan(c, constantOperand),
+      LessThan(c, Cast(ceil(constantOperand, 3), DecimalType(38, 3))))
     // An equality bounds the rounded operand, and its cast equality is its only equi-join key.
     def equalBounds(floor: Expression, ceil: Expression, other: Expression): Expression =
       And(GreaterThanOrEqual(floor, other), LessThanOrEqual(ceil, other))
@@ -182,20 +187,20 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     Seq("true", "false").foreach { alwaysInline =>
       withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
         checkExact(In(a, Seq(constant, decimal("1.5"))), And(In(castA, constantItems),
-          Or(EqualNullSafe(floorA, ceilA), Or(LessThan(constantItems(0), constantItems(0)),
-            LessThan(constantItems(1), constantItems(1))))))
+          Or(EqualNullSafe(floor(a, 3), ceil(a, 3)),
+            Or(LessThan(constantItems(0), constantItems(0)),
+              LessThan(constantItems(1), constantItems(1))))))
       }
     }
     // An integral item is cast once, straight to the common type.
     val castTwo = Cast(Literal(2), DecimalType(38, 3))
     checkExact(In(a, Seq(constant, Literal(2))), And(In(castA, Seq(constant, castTwo)),
-      Or(EqualNullSafe(floorA, ceilA),
+      Or(EqualNullSafe(floor(a, 3), ceil(a, 3)),
         Or(LessThan(constant, constant), LessThan(castTwo, castTwo)))))
     // A value-rounded IN with a column item compares the value with each item exactly, so that
     // every exact check refers to the items too.
     checkExact(In(a, Seq(c, d)), And(In(castA, Seq(c, Cast(d, DecimalType(38, 3)))),
-      Or(And(EqualTo(castA, c), equalBounds(floorA, ceilA, c)),
-        EqualTo(a, Cast(d, DecimalType(38, 6))))))
+      Or(equalBounds(floorA, ceilA, c), EqualTo(a, Cast(d, DecimalType(38, 6))))))
     // The literals that cannot equal the value are dropped, each leaving a no-match term.
     checkExact(In(c, Seq(decimal("1.0005"), decimal("1.5"), decimal("2.0000"))),
       Or(In(c, Seq(Cast(decimal("1.5"), DecimalType(38, 3)),
@@ -207,19 +212,18 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     val typedNull = Literal(null, DecimalType(38, 18))
     checkExact(In(c, Seq(typedNull)), In(c, Seq(Cast(typedNull, DecimalType(38, 3)))))
     // Otherwise it becomes an OR of exact equalities.
-    checkExact(In(c, Seq(a)), And(In(c, Seq(castA)),
-      And(EqualTo(c, castA), equalBounds(floorA, ceilA, c))))
+    // Its equalities have no cast equality, which in a one-item list would be an equi-join key.
+    checkExact(In(c, Seq(a)), And(In(c, Seq(castA)), equalBounds(floorA, ceilA, c)))
     val literal = decimal("1.0000005")
     val castLiteral = Cast(literal, DecimalType(38, 3))
     checkExact(In(a, Seq(c, literal)), And(In(castA, Seq(c, castLiteral)),
-      Or(And(EqualTo(castA, c), equalBounds(floorA, ceilA, c)),
-        And(EqualTo(a, Cast(literal, DecimalType(38, 6))),
-          equalBounds(Cast(floor(literal, 6), DecimalType(38, 6)),
-            Cast(ceil(literal, 6), DecimalType(38, 6)), a)))))
+      Or(equalBounds(floorA, ceilA, c),
+        equalBounds(Cast(floor(literal, 6), DecimalType(38, 6)),
+          Cast(ceil(literal, 6), DecimalType(38, 6)), a))))
     // BIGINT is DECIMAL(20, 0), and its common type with DECIMAL(38, 20) is DECIMAL(38, 18).
     val decimalQ = Cast(Cast(q, DecimalType(20, 0)), DecimalType(38, 18))
-    checkExact(LessThan(q, e), And(LessThanOrEqual(decimalQ, Cast(e, DecimalType(38, 18))),
-      LessThan(decimalQ, Cast(ceil(e, 18), DecimalType(38, 18)))))
+    checkExact(LessThan(q, e), And(LessThan(decimalQ, Cast(ceil(e, 18), DecimalType(38, 18))),
+      LessThanOrEqual(decimalQ, Cast(e, DecimalType(38, 18)))))
     // `map_contains_key` casts the key to the map's key type where that is exact, and otherwise
     // finds no match.
     val noMatch = LessThan(Size(m, legacySizeOfNull = false), Literal(0))
