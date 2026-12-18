@@ -226,7 +226,7 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
               SQLFunctionContext.withSQLFunction {
                 val analyzed = analyzer.executeSameContext(definition)
                 analyzer.checkAnalysis(analyzed)
-                analyzed.transformAllExpressions {
+                val captureFunctionConf: PartialFunction[Expression, Expression] = {
                   case f: SQLFunctionExpression =>
                     val functionConf = Analyzer.buildSQLFunctionConf(
                       f.function, applySessionOverrides = true, alwaysSetAnsiValue = false)
@@ -240,6 +240,15 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
                       function = f.function.copy(properties = properties))
                     resolved.copyTagsFrom(f)
                     resolved
+                }
+                analyzed match {
+                  case a: Aggregate =>
+                    // Grouping expressions belong to the reader, including their function context.
+                    a.copy(
+                      aggregateExpressions = a.aggregateExpressions.map(
+                        _.transform(captureFunctionConf).asInstanceOf[NamedExpression]),
+                      child = a.child.transformAllExpressions(captureFunctionConf))
+                  case other => other.transformAllExpressions(captureFunctionConf)
                 }
               }
             }

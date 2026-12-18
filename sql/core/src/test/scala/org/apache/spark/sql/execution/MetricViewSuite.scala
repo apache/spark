@@ -746,6 +746,44 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-63014: reader grouping SQL functions retain their invocation context") {
+    val shadow = SQLConf.LEGACY_ALLOW_UDF_PARAMETER_TO_SHADOW_PARAMETERLESS_FUNCTION.key
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      shadow -> "false") {
+      withTable("mv_group_source") {
+        withView("mv_group_metrics") {
+          withUserDefinedFunction("mv_group_date" -> true) {
+            sql("CREATE TEMPORARY FUNCTION mv_group_date(`current_date` DATE) " +
+              "RETURNS DATE RETURN `current_date`")
+            sql("CREATE TABLE mv_group_source USING parquet AS SELECT * FROM VALUES " +
+              "(DATE '2000-01-01', 1L), (DATE '2001-01-01', 2L) AS t(k, v)")
+            withSQLConf(shadow -> "true") {
+              createMetricView("mv_group_metrics", MetricView(
+                "0.1", AssetSource("mv_group_source"), None, Seq(
+                  Column("key", DimensionExpression("k"), 0),
+                  Column("total", MeasureExpression("sum(v)"), 1))))
+              spark.conf.unset(shadow)
+              val expected = sql("SELECT mv_group_date(k), sum(v) FROM mv_group_source " +
+                "GROUP BY mv_group_date(k)")
+              checkAnswer(expected, sql("SELECT current_date(), 3L"))
+              checkAnswer(
+                sql("SELECT mv_group_date(key), MEASURE(total) AS total FROM mv_group_metrics " +
+                  "GROUP BY mv_group_date(key)"), expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
   gridTest("SPARK-63014: definition expansion retains time-window child plans")(
     Seq("dimension", "measure")) { scenario =>
     withSQLConf(
