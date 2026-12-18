@@ -79,6 +79,19 @@ class UuidTypeSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-62609: invalid bucket counts show the canonical UUID literal") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val transform = "bucket(UUID '00112233445566778899AABBCCDDEEFF', id)"
+      val sql = s"CREATE TABLE t (id INT) USING parquet PARTITIONED BY ($transform)"
+      checkError(
+        exception = intercept[ParseException](CatalystSqlParser.parsePlan(sql)),
+        condition = "_LEGACY_ERROR_TEMP_0031",
+        parameters = Map("describe" -> "UUID '00112233-4455-6677-8899-aabbccddeeff'"),
+        context = ExpectedContext(
+          fragment = transform, start = sql.indexOf(transform), stop = sql.length - 2))
+    }
+  }
+
   test("SPARK-62609: malformed UUID literals fail at parse time in both ANSI modes") {
     val uuid = "550e8400-e29b-41d4-a716-446655440000"
     val invalid = Seq("", uuid.dropRight(1), uuid + "0", uuid.dropRight(1) + "g",
