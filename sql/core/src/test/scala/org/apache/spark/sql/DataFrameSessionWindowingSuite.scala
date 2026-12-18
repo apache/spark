@@ -182,6 +182,50 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
     )
   }
 
+  test("aggregate arguments use merged session boundaries with and without DISTINCT") {
+    def query(extraAggregate: String): DataFrame = {
+      spark.sql(
+        s"""
+           |WITH events AS (
+           |  SELECT timestamp_seconds(id) AS ts,
+           |         IF(id = 1, NULL, array(named_struct('x', id))) AS payload
+           |  FROM range(3)
+           |)
+           |SELECT min(unix_seconds(session_window(ts, '2 seconds').end)),
+           |       max(unix_seconds(session_window(ts, '2 seconds').start)),
+           |       sum(unix_seconds(session_window(ts, '2 seconds').end) + payload[0].x)
+           |       $extraAggregate
+           |FROM events
+           |GROUP BY session_window(ts, '2 seconds')
+           |""".stripMargin)
+    }
+
+    checkAnswer(query(", count(DISTINCT ts)"), Seq(Row(4L, 0L, 10L, 3L)))
+    checkAnswer(query(""), Seq(Row(4L, 0L, 10L)))
+  }
+
+  test("aggregate FILTER uses merged session boundaries") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT count(*) FILTER (WHERE unix_seconds(session_window(ts, '2 seconds').end) = 4)
+          |FROM (SELECT timestamp_seconds(id) AS ts FROM range(3))
+          |GROUP BY session_window(ts, '2 seconds')
+          |""".stripMargin),
+      Seq(Row(3L)))
+  }
+
+  test("aggregate arguments use merged session boundaries with a computed grouping key") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT id % 2, min(unix_seconds(session_window(ts, '3 seconds').end))
+          |FROM (SELECT id, timestamp_seconds(id) AS ts FROM range(6))
+          |GROUP BY id % 2, session_window(ts, '3 seconds')
+          |""".stripMargin),
+      Seq(Row(0L, 7L), Row(1L, 8L)))
+  }
+
   test("session window with multi-column projection") {
     val df = Seq(
       ("2016-03-27 19:39:34", 1, "a"),
