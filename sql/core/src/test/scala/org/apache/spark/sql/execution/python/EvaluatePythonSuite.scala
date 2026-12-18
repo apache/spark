@@ -18,9 +18,12 @@
 package org.apache.spark.sql.execution.python
 
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
 import org.apache.spark.sql.catalyst.util.STUtils
 import org.apache.spark.sql.types._
-import org.apache.spark.unsafe.types.BinaryView
+import org.apache.spark.unsafe.types.{BinaryView, UTF8String}
 
 class EvaluatePythonSuite extends SparkFunSuite {
 
@@ -135,5 +138,113 @@ class EvaluatePythonSuite extends SparkFunSuite {
   test("makeFromJava(GeometryType): null is preserved") {
     val convert = EvaluatePython.makeFromJava(GeometryType(0))
     assert(convert(null) === null)
+  }
+
+  // ----- FileType -----
+
+  private val fileRow: InternalRow = InternalRow(
+    UTF8String.fromString("s3://bucket/a.pdf"), 0L, 11L, UTF8String.fromString("application/pdf"),
+    UTF8String.fromString("ETAG:1"), null)
+
+  test("FileType needs conversion in Python, also nested") {
+    Seq(FileType(), FileType.external).foreach { ft =>
+      assert(EvaluatePython.needConversionInPython(ft))
+      assert(EvaluatePython.needConversionInPython(ArrayType(ft)))
+      assert(EvaluatePython.needConversionInPython(MapType(StringType, ft)))
+    }
+  }
+
+  test("toJava(FileType): a FILE value is a row of the FILE fields") {
+    Seq(FileType(), FileType.external).foreach { ft =>
+      val result = EvaluatePython.toJava(fileRow, ft, binaryAsBytes = true)
+      assert(result.isInstanceOf[GenericRowWithSchema])
+      val row = result.asInstanceOf[Row]
+      assert(row.schema === FileType.asStruct)
+      assert(row.toSeq === Seq("s3://bucket/a.pdf", 0L, 11L, "application/pdf", "ETAG:1", null))
+      assert(EvaluatePython.toJava(null, ft, binaryAsBytes = true) === null)
+    }
+  }
+
+  test("toJava(FileType): accounts the size of the value for the byte cap of a batch") {
+    val acc = new PickledSizeAccumulator
+    EvaluatePython.toJava(fileRow, FileType(), binaryAsBytes = true, Some(acc))
+    // The strings are accounted at their length, so the estimate covers at least the payload.
+    assert(acc.getAndReset() >= "s3://bucket/a.pdf".length + "application/pdf".length)
+    EvaluatePython.toJava(null, FileType(), binaryAsBytes = true, Some(acc))
+    assert(acc.getAndReset() > 0L)
+  }
+
+  test("toJava(FileType): the inline bytes are given as bytes") {
+    val inline = Array[Byte](1, 2, 3)
+    val row = InternalRow(null, null, 3L, null, null, inline)
+    val result = EvaluatePython.toJava(row, FileType(), binaryAsBytes = true)
+      .asInstanceOf[Row]
+    assert(result.getAs[AnyRef](FileType.INLINE_INDEX)
+      .isInstanceOf[EvaluatePython.BytesWrapper])
+  }
+
+  test("makeFromJava(FileType): builds the FILE row from the array of its fields") {
+    Seq(FileType(), FileType.external).foreach { ft =>
+      val convert = EvaluatePython.makeFromJava(ft)
+      val result = convert(
+        Array[Any]("s3://bucket/a.pdf", 0L, 11L, "application/pdf", "ETAG:1", null))
+        .asInstanceOf[InternalRow]
+      assert(result.numFields === FileType.FIELDS.length)
+      assert(result.getUTF8String(FileType.URI_INDEX).toString === "s3://bucket/a.pdf")
+      assert(result.getLong(FileType.OFFSET_INDEX) === 0L)
+      assert(result.getLong(FileType.SIZE_INDEX) === 11L)
+      assert(result.getUTF8String(FileType.CONTENT_TYPE_INDEX).toString === "application/pdf")
+      assert(result.getUTF8String(FileType.CHECKSUM_INDEX).toString === "ETAG:1")
+      assert(result.isNullAt(FileType.INLINE_INDEX))
+      assert(convert(null) === null)
+    }
+  }
+
+  test("makeFromJava(FileType): a value with inline bytes and no uri is valid") {
+    val convert = EvaluatePython.makeFromJava(FileType())
+    val inline = Array[Byte](1, 2, 3)
+    val result = convert(Array[Any](null, null, 3L, null, null, inline))
+      .asInstanceOf[InternalRow]
+    assert(result.isNullAt(FileType.URI_INDEX))
+    assert(result.getBinary(FileType.INLINE_INDEX).toSeq === inline.toSeq)
+  }
+
+  test("makeFromJava(FileType): rejects an array of the wrong length") {
+    val convert = EvaluatePython.makeFromJava(FileType())
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        convert(Array[Any]("s3://bucket/a.pdf", 0L, 11L))
+      },
+      condition = "STRUCT_ARRAY_LENGTH_MISMATCH",
+      parameters = Map("expected" -> "6", "actual" -> "3"))
+  }
+
+  test("makeFromJava(FileType): rejects a value with neither uri nor inline bytes") {
+    val convert = EvaluatePython.makeFromJava(FileType())
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        convert(Array[Any](null, null, 3L, "text/plain", null, null))
+      },
+      condition = "MALFORMED_FILE_REF.EMPTY_VALUE",
+      parameters = Map.empty[String, String])
+  }
+
+  test("makeFromJava(FileType): converts a FILE nested in an array and a struct") {
+    val dt = StructType(Seq(
+      StructField("a", ArrayType(FileType())),
+      StructField("s", StructType(Seq(StructField("f", FileType.external))))))
+    val convert = EvaluatePython.makeFromJava(dt)
+    val file = Array[Any]("s3://bucket/a.pdf", null, null, null, null, null)
+    val list = new java.util.ArrayList[Any]()
+    list.add(file)
+    list.add(null)
+    val result = convert(Array[Any](list, Array[Any](file))).asInstanceOf[InternalRow]
+    val array = result.getArray(0)
+    assert(array.numElements() === 2)
+    assert(array.getStruct(0, FileType.FIELDS.length).getUTF8String(FileType.URI_INDEX)
+      .toString === "s3://bucket/a.pdf")
+    assert(array.isNullAt(1))
+    assert(result.getStruct(1, 1).getStruct(0, FileType.FIELDS.length)
+      .getUTF8String(FileType.URI_INDEX).toString === "s3://bucket/a.pdf")
   }
 }

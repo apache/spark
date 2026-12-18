@@ -23,7 +23,9 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.trees.TreePattern.INFERRED_FILTER
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types.DataType
 
 
@@ -329,7 +331,7 @@ trait ConstraintHelper {
       case _ => // No inference
     }
 
-    inferredConstraints -- constraints
+    inferredConstraints -- constraints -- constraints.map(unwrapInferredFilters)
   }
 
   /**
@@ -385,8 +387,13 @@ trait ConstraintHelper {
         inferred ++= replaceConstraints(targets, attr, lit, ExprUtils.hasSignedZero(lit))
       }
     }
-    inferred -- constraints
+    inferred -- constraints -- constraints.map(unwrapInferredFilters)
   }
+
+  private def unwrapInferredFilters(expression: Expression): Expression =
+    expression.transformWithPruning(_.containsPattern(INFERRED_FILTER)) {
+      case InferredFilter(child, _) => child
+    }
 
   /**
    * Replaces `source` with `destination` in `constraints`. With `inexact`, marks the constraints
@@ -399,17 +406,21 @@ trait ConstraintHelper {
       destination: Expression,
       inexact: Boolean,
       zeroOf: Option[Long] = None): ExpressionSet = {
+    def unwrapChanged(before: Expression, after: Expression): Expression = {
+      // A substituted constraint must be evaluated on the inputs where it is inferred.
+      if (after.fastEquals(before)) after else unwrapInferredFilters(after)
+    }
     if (isBinaryStable(source.dataType)) {
-      constraints.map(c => markIfChanged(c, c transform {
+      constraints.map(c => markIfChanged(c, unwrapChanged(c, c transform {
         case e: Expression if e.semanticEquals(source) => destination
-      }, destination, inexact, zeroOf))
+      }), destination, inexact, zeroOf))
     } else {
-      constraints.map(c => markIfChanged(c, c transform {
+      constraints.map(c => markIfChanged(c, unwrapChanged(c, c transform {
         case b: BinaryComparison if sameCollationOperand(b, source) =>
           b.withNewChildren(b.children.map { c =>
             if (c.semanticEquals(source)) destination else c
           })
-      }, destination, inexact, zeroOf))
+      }), destination, inexact, zeroOf))
     }
   }
 

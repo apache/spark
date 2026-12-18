@@ -564,8 +564,9 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
             exception = intercept[AnalysisException] {
               spark.readStream.table(view)
             },
-            condition = "_LEGACY_ERROR_TEMP_1018",
-            parameters = Map("quoted" -> s"$namespace.$name"))
+            condition = "CANNOT_READ_VIEW_AS_STREAM.PERMANENT_VIEW",
+            sqlState = "42KDE",
+            parameters = Map("viewName" -> s"`$catalog`.`$namespace`.`$name`"))
         }
       }
     }
@@ -584,8 +585,9 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
           exception = intercept[AnalysisException] {
             sql(s"SELECT * FROM $view CROSS JOIN STREAM $view")
           },
-          condition = "_LEGACY_ERROR_TEMP_1018",
-          parameters = Map("quoted" -> s"$namespace.$name"))
+          condition = "CANNOT_READ_VIEW_AS_STREAM.PERMANENT_VIEW",
+          sqlState = "42KDE",
+          parameters = Map("viewName" -> s"`$catalog`.`$namespace`.`$name`"))
       }
     }
   }
