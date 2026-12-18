@@ -21,11 +21,13 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Measure}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.METRIC_VIEW_PLACEHOLDER
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.logical.{DimensionInputColumn, InputColumn, MeasureInputColumn, MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.DataType
 
@@ -224,10 +226,19 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
 
         // step 3: resolve the measure references in Aggregate node
         withDimensions match {
-          case aggregate: Aggregate => transformAggregateWithMeasures(
-            aggregate,
-            measures
-          )
+          case aggregate: Aggregate =>
+            val expanded = transformAggregateWithMeasures(aggregate, measures)
+            val metadata = metricView.metadata
+            SQLConf.withExistingConf(View.effectiveSQLConf(
+              metadata.viewSQLConfigs,
+              isTempView = false,
+              createSparkVersion = metadata.createVersion)) {
+              // Each reference needs this extra pass: definitions use the aliased source and
+              // measures bind in the reading aggregate, after source resolution has finished.
+              // Keep the running analyzer's catalog manager for transactional reads.
+              val analyzer = RunningAnalyzerRegistry.get().getOrElse(session.sessionState.analyzer)
+              analyzer.executeAndCheck(expanded, new QueryPlanningTracker)
+            }
           case other =>
             throw SparkException.internalError("ran into unexpected node: " + other)
         }
@@ -283,7 +294,7 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
         // `CheckAnalysis` reports it with INVALID_MEASURE_FUNCTION_USAGE.
         case AggregateExpression(Measure(a: AttributeReference), _, _, _, _)
           if measuresMap.contains(a.exprId) =>
-          measuresMap(a.exprId).expr
+          UpCast(measuresMap(a.exprId).expr, a.dataType)
       }.asInstanceOf[NamedExpression]
     }
     aggregate.copy(aggregateExpressions = newAggExprs)

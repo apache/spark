@@ -684,14 +684,16 @@ class Analyzer(
   }
 
   override def execute(plan: LogicalPlan): LogicalPlan = {
-    AnalysisContext.withNewAnalysisContext {
-      val analyzed = if (AnalysisContext.definesView(plan)) {
-        AnalysisContext.withViewDefinition(executeSameContext(plan))
-      } else {
-        executeSameContext(plan)
+    RunningAnalyzerRegistry.create(this).runWith {
+      AnalysisContext.withNewAnalysisContext {
+        val analyzed = if (AnalysisContext.definesView(plan)) {
+          AnalysisContext.withViewDefinition(executeSameContext(plan))
+        } else {
+          executeSameContext(plan)
+        }
+        OptionalReferences.markResolvedNullReference(plan, analyzed)
+        analyzed
       }
-      OptionalReferences.markResolvedNullReference(plan, analyzed)
-      analyzed
     }
   }
 
