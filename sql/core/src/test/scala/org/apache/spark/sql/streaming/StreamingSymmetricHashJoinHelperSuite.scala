@@ -45,7 +45,7 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   val right = new LocalTableScanExec(Seq(rightAttributeC, rightAttributeD), Seq(), None)
 
   private val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-    inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+    evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
     wholeInputFallback = false, anySignCutoffs = false)
   // The rules that a checkpoint of an earlier version restores.
   private val restoredRules =
