@@ -364,6 +364,26 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
     }
   }
 
+  // The only range condition bounds a LONG column of the left input by a constant, so neither the
+  // event time nor a TIMESTAMP column of that input has a cutoff. Only the cutoff solved over the
+  // whole input finds that conjunct, which does not rise with the other input's watermark, so the
+  // first batch fails for the left input.
+  test("a new left_outer join whose only range condition bounds a LONG column by a constant " +
+      "fails") {
+    withJoinStateVersion(2) {
+      val leftInput = MemoryStream[(Int, Long, Long)]
+      val (_, _, _, right) = inputs()
+      val left = leftInput.toDF().toDF("leftKey", "time", "leftEnd")
+        .select($"leftKey", timestamp_seconds($"time").as("lt"), $"leftEnd")
+        .withWatermark("lt", "1 second")
+      val joined = left.join(right, expr("leftKey = rightKey AND leftEnd > 10"), "left_outer")
+        .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+      testStream(joined)(
+        AddData(leftInput, (1, 5L, 20L)),
+        expectNotEvicted("NON_RISING_BOUND", "left", "LEFT OUTER"))
+    }
+  }
+
   // An input whose unmatched rows the join does not emit is not rejected, but no conjunct evicts
   // it, so the query logs that its state grows without limit. The negative-sign conjunct bounds
   // both inputs. A constant-only conjunct on one input of such a join is pushed into that input,
