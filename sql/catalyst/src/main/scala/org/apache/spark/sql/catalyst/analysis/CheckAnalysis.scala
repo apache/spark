@@ -157,9 +157,11 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       case _ => None
     }
 
-  // The FILE grouping key of a Python stateful processor (transformWithState,
-  // transformWithStateInPandas and applyInPandasWithState), if any.
+  // The FILE grouping key of a stateful processor (transformWithState in Scala, Java and
+  // Python, transformWithStateInPandas and applyInPandasWithState), if any.
   protected def fileTransformWithStateKey(plan: LogicalPlan): Option[Attribute] = plan match {
+    case t: TransformWithState =>
+      t.groupingAttributes.find(a => hasFileType(a.dataType))
     case t: TransformWithStateInPySpark =>
       t.child.output.take(t.groupingAttributesLen).find(a => hasFileType(a.dataType))
     case f: FlatMapGroupsInPandasWithState =>
@@ -1319,7 +1321,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                 "dataType" -> toSQLType(variantExpr.dataType)))
 
           // FILE has no defined equality, so, as in GROUP BY, it cannot be the grouping key of
-          // a Python stateful processor.
+          // a stateful processor.
           case t if fileTransformWithStateKey(t).isDefined =>
             val key = fileTransformWithStateKey(t).get
             t.failAnalysis(

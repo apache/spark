@@ -1630,7 +1630,10 @@ class FileTypeValueTestsMixin:
         self.assertEqual([row.s for row in rows][2:], [None, Row(g=None)])
         self.assertEqual([row.a for row in rows][2:], [None, [None]])
 
-    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
     def test_transform_with_state_keeps_input_file_values_in_value_state(self):
         # A Row processor gets each input FILE as a FileRef, wherever it is nested, can keep it in
         # a value state and read it back, and can return it.
@@ -1659,7 +1662,10 @@ class FileTypeValueTestsMixin:
 
         self._check_tws_keep_files(KeepFiles(), "file_tws_value_state")
 
-    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
     def test_transform_with_state_keeps_input_file_values_in_list_state(self):
         # FILE values in a list state, appended one by one and put as a list.
         from pyspark.sql.streaming import StatefulProcessor
@@ -1691,7 +1697,10 @@ class FileTypeValueTestsMixin:
 
         self._check_tws_keep_files(KeepFileList(), "file_tws_list_state")
 
-    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
     def test_transform_with_state_keeps_input_file_values_in_map_state(self):
         # FILE values as the values of a map state, read back by key and by iteration.
         from pyspark.sql.streaming import StatefulProcessor
@@ -1724,7 +1733,10 @@ class FileTypeValueTestsMixin:
 
         self._check_tws_keep_files(KeepFileMap(), "file_tws_map_state")
 
-    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
     def test_transform_with_state_initial_state_file_values_are_file_refs(self):
         # With an initial state, the Row processor gets the FILE values of both the initial state
         # and the input as FileRefs, and can return them.
@@ -1770,26 +1782,38 @@ class FileTypeValueTestsMixin:
             ],
         )
 
-    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
     def test_transform_with_state_rejects_file_map_state_key(self):
         # A FILE has no ordering, so it cannot be the key of a map state, as it cannot be a
-        # grouping key.
+        # grouping key, at the top of a key field or nested in it.
         from pyspark.sql.streaming import StatefulProcessor
 
-        key_schema = StructType([StructField("k", FileType.external())])
+        file = FileType.external()
+        key_schemas = {
+            "top level": StructType([StructField("k", file)]),
+            "struct": StructType([StructField("k", StructType([StructField("f", file)]))]),
+            "array": StructType([StructField("k", ArrayType(file))]),
+            "map value": StructType([StructField("k", MapType(StringType(), file))]),
+        }
         value_schema = StructType([StructField("v", IntegerType())])
 
-        class FileKeyedMap(StatefulProcessor):
-            def init(self, handle):
-                self.files = handle.getMapState("files", key_schema, value_schema)
+        def file_keyed_map(key_schema):
+            class FileKeyedMap(StatefulProcessor):
+                def init(self, handle):
+                    self.files = handle.getMapState("files", key_schema, value_schema)
 
-            def handleInputRows(self, key, rows, timerValues):
-                for row in rows:
-                    self.files.updateValue((row.f,), (1,))
-                    yield Row(id=key[0], kinds="", f=None)
+                def handleInputRows(self, key, rows, timerValues):
+                    for row in rows:
+                        self.files.updateValue((row.f,), (1,))
+                        yield Row(id=key[0], kinds="", f=None)
 
-            def close(self):
-                pass
+                def close(self):
+                    pass
+
+            return FileKeyedMap()
 
         output = StructType(
             [
@@ -1798,9 +1822,11 @@ class FileTypeValueTestsMixin:
                 StructField("f", FileType.external()),
             ]
         )
-        with self.assertRaises(Exception) as ctx:
-            self._run_tws(FileKeyedMap(), output, "file_tws_map_key")
-        self.assertIn("GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE", str(ctx.exception))
+        for kind, key_schema in key_schemas.items():
+            with self.subTest(key=kind):
+                with self.assertRaises(Exception) as ctx:
+                    self._run_tws(file_keyed_map(key_schema), output, "file_tws_map_key")
+                self.assertIn("GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE", str(ctx.exception))
 
     @unittest.skipIf(
         not have_pandas or not have_pyarrow,
@@ -1854,8 +1880,8 @@ class FileTypeValueTestsMixin:
                     )
 
     @unittest.skipIf(
-        not have_pandas or not have_pyarrow,
-        pandas_requirement_message or pyarrow_requirement_message,
+        not have_pandas or not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pandas_requirement_message or pyarrow_requirement_message or "Not supported in no-GIL mode",
     )
     def test_transform_with_state_in_pandas_keeps_file_values_in_state(self):
         # A pandas processor keeps the FILE values of its input in a value state and reads them
@@ -1874,8 +1900,8 @@ class FileTypeValueTestsMixin:
             def handleInputRows(self, key, rows, timerValues):
                 for pdf in rows:
                     for f, s, a, m in zip(pdf["f"], pdf["s"], pdf["a"], pdf["m"]):
-                        # pandas gives an array as a NumPy array and a map as a list of pairs,
-                        # which the state takes as a list and a dict.
+                        # pandas gives an array as a NumPy array, which list(a) turns into a list
+                        # for the state, and a map as a dict, which dict(m) only copies.
                         a = None if a is None else list(a)
                         m = None if m is None else dict(m)
                         self.files.update((f, s, a, m))
@@ -1998,14 +2024,19 @@ class FileTypeValueTestsMixin:
             finally:
                 query.stop()
                 self.spark.catalog.dropTempView("file_aipws_state")
-        # Every key that kept a FILE reads it back as a FileRef in the later micro-batch.
-        later = {row.id: (row.stored, row.uri) for row in rows if row.previous != "NoneType"}
+        # Every key that kept a FILE reads it back from the state as a FileRef in the later
+        # micro-batch (`previous`), and keeps a FileRef again (`stored`).
+        later = {
+            row.id: (row.previous, row.stored, row.uri)
+            for row in rows
+            if row.previous != "NoneType"
+        }
         self.assertEqual(
             later,
             {
-                1: ("FileRef", expected[1]),
-                2: ("FileRef", expected[2]),
-                4: ("FileRef", "s3://bucket/4.bin"),
+                1: ("FileRef", "FileRef", expected[1]),
+                2: ("FileRef", "FileRef", expected[2]),
+                4: ("FileRef", "FileRef", "s3://bucket/4.bin"),
             },
         )
 

@@ -1677,8 +1677,9 @@ class RowFileRefConversion:
 
     The handlers read input with ``as_py``, which gives a FILE as a dict of its fields, and write
     output from ``Row.asDict``, which leaves a :class:`FileRef` as it is. A processor would then
-    get a dict where every other Python UDF gets a FileRef, could not keep it in state, and could
-    not return an input FILE. Only FILE is converted. The converters of
+    get a dict where every other Python UDF gets a FileRef, could not keep that dict in state, and
+    could not return a FileRef, such as one read back from state, which the Arrow conversion of
+    the output rejects. Only FILE is converted. The converters of
     :class:`ArrowTableToRowsConversion` would also turn nested structs into Rows and maps into
     dicts, which changes the values that every existing Row processor gets.
     """
@@ -1739,6 +1740,24 @@ class RowFileRefConversion:
         """The ``input_converter`` of each column, or None when no column holds a FILE."""
         converters = [RowFileRefConversion.input_converter(t) for t in arrow_types]
         return converters if any(c is not None for c in converters) else None
+
+    @staticmethod
+    def cached_input_converters() -> Callable[
+        ["pa.Schema"], Optional[List[Optional[Callable[[Any], Any]]]]
+    ]:
+        """A function that gives the ``input_converters`` of the columns of a schema, built once
+        for each schema: the batches of a stream share one schema, so its types are not walked
+        again for every batch."""
+        cache: List[Any] = []
+
+        def converters_for(
+            schema: "pa.Schema",
+        ) -> Optional[List[Optional[Callable[[Any], Any]]]]:
+            if not cache or not cache[0].equals(schema):
+                cache[:] = [schema, RowFileRefConversion.input_converters(schema.types)]
+            return cache[1]
+
+        return converters_for
 
     @staticmethod
     def convert_row(

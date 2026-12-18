@@ -595,6 +595,10 @@ object SchemaConverters extends Logging {
         Schema.createUnion(nullSchema, mapSchema)
 
       // A FILE is stored as the struct of its fields, so its state schema is that struct's.
+      // TODO(SPARK-59132): FILE state is not supported yet with
+      // spark.sql.streaming.stateStore.encodingFormat set to avro, as AvroSerializer and
+      // AvroDeserializer have no FILE conversion, so FILE state needs the default unsaferow
+      // encoding.
       case _: FileType =>
         toAvroTypeWithDefaults(FileType.asStruct, recordName, namespace, nestingLevel)
 
