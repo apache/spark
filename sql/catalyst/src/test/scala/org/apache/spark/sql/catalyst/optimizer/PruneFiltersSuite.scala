@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -25,6 +26,8 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
+import org.apache.spark.sql.types.{BooleanType, IntegerType}
 
 class PruneFiltersSuite extends PlanTest {
 
@@ -133,6 +136,64 @@ class PruneFiltersSuite extends PlanTest {
     val optimized = Optimize.execute(originalQuery)
     val correctAnswer = testRelation.where(Rand(10) > 5).where(Rand(10) > 5).select($"a").analyze
     comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62880: prune inferred filters whose children fold to literals") {
+    val optimizer = new RuleExecutor[LogicalPlan] {
+      val batches = Seq(Batch("Prune inferred filters", FixedPoint(10),
+        ConstantFolding, BooleanSimplification, PruneFilters))
+    }
+    val relation = testRelation.copy(data = Seq(InternalRow(1, 2, 3)))
+    val predicate = GreaterThan(relation.output.head, Literal(0))
+    val empty = relation.copy(data = Nil)
+    def inferred(child: Expression): InferredFilter = InferredFilter(child, Seq(predicate))
+    val trueFilter = inferred(EqualTo(Literal(1), Literal(1)))
+    val falseFilter = inferred(EqualTo(Literal(1), Literal(2)))
+    val nullFilter = inferred(EqualTo(Literal(1), Literal.create(null, IntegerType)))
+    val cases = Seq(
+      trueFilter -> relation,
+      falseFilter -> empty,
+      nullFilter -> empty,
+      And(predicate, trueFilter) -> Filter(predicate, relation),
+      And(predicate, falseFilter) -> empty,
+      Or(predicate, trueFilter) -> relation,
+      Or(predicate, falseFilter) -> Filter(predicate, relation),
+      Not(trueFilter) -> empty,
+      Not(falseFilter) -> relation,
+      inferred(predicate) -> Filter(inferred(predicate), relation))
+    cases.foreach { case (condition, expected) =>
+      comparePlans(optimizer.execute(Filter(condition, relation)), expected)
+    }
+  }
+
+  test("SPARK-62880: pruning literal inferred filters is idempotent in Once batches") {
+    val optimizer = new RuleExecutor[LogicalPlan] {
+      val batches = Seq(Batch("Cleanup filters", Once, BooleanSimplification, PruneFilters))
+    }
+    val relation = testRelation.copy(data = Seq(InternalRow(1, 2, 3)))
+    val predicate = GreaterThan(relation.output.head, Literal(0))
+    val inferred = InferredFilter(Literal.TrueLiteral, Seq(predicate))
+    comparePlans(optimizer.execute(Filter(inferred, relation)), relation)
+    comparePlans(optimizer.execute(Filter(And(predicate, inferred), relation)),
+      Filter(predicate, relation))
+  }
+
+  test("SPARK-62880: pruning literal inferred filters respects streaming configuration") {
+    Seq(false, true).foreach { canPrune =>
+      withSQLConf(SQLConf.PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> canPrune.toString) {
+        val relation = testRelation.copy(isStreaming = true)
+        Seq(Literal.TrueLiteral, Literal.FalseLiteral, Literal.create(null, BooleanType))
+            .foreach { literal =>
+          val query = Filter(InferredFilter(literal, Nil), relation)
+          val expected = if (canPrune || literal == Literal.TrueLiteral) {
+            relation
+          } else {
+            Filter(literal, relation)
+          }
+          comparePlans(PruneFilters(PruneFilters(query)), expected)
+        }
+      }
+    }
   }
 
   test("No pruning when constraint propagation is disabled") {
