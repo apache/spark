@@ -1441,6 +1441,9 @@ case class Range(
     }
     output.map(a => SortOrder(a, order))
   }
+
+  // Each slice holds the next consecutive values, so the ordering holds across the slices.
+  override def outputOrderingHoldsAcrossPartitions: Boolean = true
 }
 
 /**
@@ -1784,8 +1787,18 @@ case class Expand(
 /**
  * A logical offset, which may removing a specified number of rows from the beginning of the
  * output of child logical plan.
+ *
+ * Note that, like [[GlobalLimit]], we can not make it inherit [[OrderPreservingUnaryNode]] due to
+ * the different strategy of physical plan. An offset that is not the root reads its child through
+ * a single-partition shuffle exchange, whose reader fetches blocks in random order. That breaks
+ * any ordering that is not sorted again after the shuffle, and InsertSortForLimitAndOffset sorts
+ * again only below a global sort. An offset at the root, planned as CollectLimitExec, reads the
+ * partitions in order, so it keeps an ordering that holds across partitions. That is why it
+ * reports the output ordering of its child only when that ordering holds across partitions, see
+ * `Offset.rangeKeys`.
  */
-case class Offset(offsetExpr: Expression, child: LogicalPlan) extends OrderPreservingUnaryNode {
+case class Offset(offsetExpr: Expression, child: LogicalPlan)
+  extends UnaryNode with AliasAwareQueryOutputOrdering[LogicalPlan] {
   override def output: Seq[Attribute] = child.output
   override def maxRows: Option[Long] = {
     import scala.math.max
@@ -1794,10 +1807,110 @@ case class Offset(offsetExpr: Expression, child: LogicalPlan) extends OrderPrese
       case _ => None
     }
   }
+
+  override protected def outputExpressions: Seq[NamedExpression] = child.output
+  override protected def orderingExpressions: Seq[SortOrder] =
+    if (conf.getConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING) ||
+        childOrderingHoldsAcrossPartitions) {
+      child.outputOrdering
+    } else {
+      Nil
+    }
+
+  // Memoized, so that a chain of offsets classifies each of its nodes once.
+  @transient private[logical] lazy val childRangeKeys: Option[Offset.RangeKeys] =
+    Offset.rangeKeys(child)
+
+  @transient private lazy val childOrderingHoldsAcrossPartitions: Boolean =
+    Offset.holdsAcross(child.outputOrdering, childRangeKeys)
+
   override protected def withNewChildInternal(newChild: LogicalPlan): Offset =
     copy(child = newChild)
 
   override val nodePatterns: Seq[TreePattern] = Seq(OFFSET)
+}
+
+object Offset {
+  /**
+   * The rows of a plan are range partitioned by `keys` when, read one partition after another,
+   * the partitions hold consecutive ranges of the rows in `keys` order: no row of a partition
+   * comes after a row of a later partition, and the rows that are equal by `keys` share a
+   * partition. A local sort by an ordering that agrees with the keys then sorts the rows across
+   * the partitions. `exact` is false when only a prefix of the keys is known, as after a
+   * [[Project]] that does not output a later key.
+   */
+  private[logical] case class RangeKeys(keys: Seq[SortOrder], exact: Boolean)
+
+  /**
+   * Whether the output ordering of `plan` holds across partitions: reading the partitions of
+   * `plan` one after another returns the rows in that ordering.
+   */
+  private[sql] def orderingHoldsAcrossPartitions(plan: LogicalPlan): Boolean =
+    holdsAcross(plan.outputOrdering, rangeKeys(plan))
+
+  /**
+   * Whether two sort orders sort the rows the same way: in the same direction and null ordering,
+   * by an expression that both know the rows are sorted by. Unlike `SortOrder.satisfies`, this
+   * compares every spelling of both orders, such as a column and its alias.
+   */
+  private[sql] def sameOrder(a: SortOrder, b: SortOrder): Boolean =
+    a.direction == b.direction && a.nullOrdering == b.nullOrdering &&
+      a.children.exists(x => b.children.exists(x.semanticEquals))
+
+  /** Whether the ordering `p` is a prefix of the ordering `q`, comparing them by `sameOrder`. */
+  private[sql] def isOrderPrefix(p: Seq[SortOrder], q: Seq[SortOrder]): Boolean =
+    p.length <= q.length && p.zip(q).forall { case (x, y) => sameOrder(x, y) }
+
+  /**
+   * Whether `ordering`, which holds within each partition, holds across the partitions of rows
+   * range partitioned by `rangeKeys`: when it is a prefix of the keys, or when it extends exact
+   * keys, as the rows that are equal by the keys share a partition.
+   */
+  private[logical] def holdsAcross(
+      ordering: Seq[SortOrder],
+      rangeKeys: Option[RangeKeys]): Boolean = {
+    ordering.nonEmpty && rangeKeys.exists { rk =>
+      rk.keys.nonEmpty &&
+        (isOrderPrefix(ordering, rk.keys) || (rk.exact && isOrderPrefix(rk.keys, ordering)))
+    }
+  }
+
+  /**
+   * Returns the keys that the rows of `plan` are range partitioned by, if they are known. This
+   * follows a global sort, a range repartition, local sorts, projections, and the operators that
+   * keep the rows in their partitions and in their order: the order-preserving operators, samples
+   * and metric collections. It also follows offsets, whose output is read in order at the root or
+   * is a single partition, so the keys still hold. It stops at a leaf whose ordering holds across
+   * partitions, which is treated as range partitioned by that ordering. It does not follow an
+   * aggregate or a window, whose planning can add a shuffle, nor a generator. A global sort is
+   * treated as range partitioned by its ordering, also when it keeps the partitions of a child
+   * that is range partitioned by longer keys.
+   */
+  private[logical] def rangeKeys(plan: LogicalPlan): Option[RangeKeys] = plan match {
+    case Sort(order, true, _, _) => Some(RangeKeys(order, exact = true))
+    // Also what RemoveRedundantSorts turns a global sort under a local sort into.
+    case r: RepartitionByExpression if r.partitionExpressions.nonEmpty &&
+        r.partitionExpressions.forall(_.isInstanceOf[SortOrder]) =>
+      Some(RangeKeys(r.partitionExpressions.map(_.asInstanceOf[SortOrder]), exact = true))
+    case Sort(_, false, child, _) => rangeKeys(child)
+    case p: Project => rangeKeys(p.child).flatMap(projectRangeKeys(p, _))
+    case o: Offset => o.childRangeKeys
+    case p: OrderPreservingUnaryNode => rangeKeys(p.child)
+    // SampleExec and CollectMetricsExec read the partitions of their child and keep the order of
+    // the rows they return.
+    case s: Sample => rangeKeys(s.child)
+    case c: CollectMetrics => rangeKeys(c.child)
+    case l: LeafNode if l.outputOrderingHoldsAcrossPartitions =>
+      Some(RangeKeys(l.outputOrdering, exact = true))
+    case _ => None
+  }
+
+  // Maps the keys through `p` as its alias-aware output ordering maps the ordering of its child:
+  // the keys up to the first one that `p` does not output.
+  private def projectRangeKeys(p: Project, rk: RangeKeys): Option[RangeKeys] = {
+    val keys = Project(p.projectList, Sort(rk.keys, global = false, p.child)).outputOrdering
+    if (keys.isEmpty) None else Some(RangeKeys(keys, rk.exact && keys.length == rk.keys.length))
+  }
 }
 
 /**

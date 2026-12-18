@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection, RangePartitioning, SinglePartition, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
@@ -149,6 +149,17 @@ case class LogicalRDD(
 
   override protected def stringArgs: Iterator[Any] = Iterator(output, isStreaming)
 
+  // Each partition is sorted by `outputOrdering`, so the ordering holds across the partitions
+  // when there is one, or when they are range partitioned by keys that agree with it, as for a
+  // checkpoint of a global sort.
+  override def outputOrderingHoldsAcrossPartitions: Boolean = outputOrdering.nonEmpty && (
+    outputPartitioning match {
+      case SinglePartition => true
+      case RangePartitioning(keys, _) => keys.nonEmpty &&
+        (Offset.isOrderPrefix(keys, outputOrdering) || Offset.isOrderPrefix(outputOrdering, keys))
+      case _ => false
+    })
+
   override def computeStats(): Statistics = {
     originStats.getOrElse {
       Statistics(
@@ -188,17 +199,6 @@ object LogicalRDD extends Logging {
       originDataset: Dataset[_],
       isStreaming: Boolean,
       fromCheckpoint: Boolean = false): LogicalRDD = {
-    // Takes the first leaf partitioning whenever we see a `PartitioningCollection`. Otherwise the
-    // size of `PartitioningCollection` may grow exponentially for queries involving deep inner
-    // joins.
-    @scala.annotation.tailrec
-    def firstLeafPartitioning(partitioning: Partitioning): Partitioning = {
-      partitioning match {
-        case p: PartitioningCollection => firstLeafPartitioning(p.partitionings.head)
-        case p => p
-      }
-    }
-
     val logicalPlan = originDataset.logicalPlan
     val optimizedPlan = originDataset.queryExecution.optimizedPlan
     val executedPlan = originDataset.queryExecution.executedPlan
@@ -214,7 +214,14 @@ object LogicalRDD extends Logging {
     val outputSet = AttributeSet(logicalPlan.output)
     def remap[E <: Expression](e: E): E =
       e.transform { case a: Attribute => toOutput.getOrElse(a, a) }.asInstanceOf[E]
-    val partitioning = firstLeafPartitioning(executedPlan.outputPartitioning) match {
+    // Like `AliasAwareQueryOutputOrdering`, take the leading sort orders over the output only.
+    val ordering = executedPlan.outputOrdering.map(remap).map { order =>
+      order.children.filter(_.references.subsetOf(outputSet)) match {
+        case child +: rest => Some(order.copy(child = child, sameOrderExpressions = rest))
+        case _ => None
+      }
+    }.takeWhile(_.isDefined).flatten
+    def onOutput(partitioning: Partitioning): Partitioning = partitioning match {
       case p: Expression =>
         val remapped = remap(p)
         if (remapped.references.subsetOf(outputSet)) {
@@ -224,13 +231,16 @@ object LogicalRDD extends Logging {
         }
       case p => p
     }
-    // Like `AliasAwareQueryOutputOrdering`, take the leading sort orders over the output only.
-    val ordering = executedPlan.outputOrdering.map(remap).map { order =>
-      order.children.filter(_.references.subsetOf(outputSet)) match {
-        case child +: rest => Some(order.copy(child = child, sameOrderExpressions = rest))
-        case _ => None
-      }
-    }.takeWhile(_.isDefined).flatten
+    // Takes one leaf partitioning whenever we see a `PartitioningCollection`. Otherwise the size of
+    // `PartitioningCollection` may grow exponentially for queries involving deep inner joins.
+    // Every leaf describes the same partitioning of the rows, so take a range partitioning that
+    // agrees with the ordering if there is one, as it shows that the ordering holds across the
+    // partitions, and else the first leaf.
+    val leaves = PartitioningCollection.flatten(executedPlan.outputPartitioning)
+    val partitioning = leaves.iterator.map(onOutput).collectFirst {
+      case p @ RangePartitioning(keys, _) if ordering.nonEmpty && keys.nonEmpty &&
+          (Offset.isOrderPrefix(keys, ordering) || Offset.isOrderPrefix(ordering, keys)) => p
+    }.getOrElse(onOutput(leaves.head))
 
     LogicalRDD(
       originDataset.logicalPlan.output,
