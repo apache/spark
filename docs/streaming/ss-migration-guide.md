@@ -280,6 +280,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   micro-batch, so duplicates in later micro-batches were emitted; they are now dropped. With
   stream-stream join state format 4, a row whose `end` is NULL is now kept, as formats 2 and 3 do.
   Previously, format 4 could index it at time 0 and evict it in the micro-batch that stored it.
+  `dropDuplicatesWithinWatermark` never removes a key that it first stores from a row whose window
+  is not NULL but whose `end` is NULL: every later row with that key is dropped, even one whose
+  `end` is not NULL, and the key stays in state. Spark 4.3 kept such a key too when the window
+  column itself was watermarked. For a struct that `transformWithState` sets as the event time
+  column, Spark 4.3 removed every key at the end of a micro-batch once the watermark had advanced.
   With the `max` multiple watermark policy and another watermarked input, the window input's
   watermark now counts. The global watermark can move ahead, so more rows of the other inputs can
   be dropped as late. The shift is at most the window length only when the inputs have the same
