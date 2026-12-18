@@ -749,13 +749,9 @@ class CatalystTranspiler(AbstractTranspiler):
                         "ternary with all-None branches has no usable column category"
                     )
                 return result_cat
-            case ast.Compare():
+            case _ if isinstance(node, ast.Compare) or _is_definitely_boolean(node):
                 # A supported comparison lowers to a boolean column even when its
                 # operands are expressions such as lowered string-method calls.
-                return "bool"
-            case _ if _is_definitely_boolean(node):
-                # Keep other boolean expressions, such as `not` and boolean ops,
-                # out of numeric lowerings that cannot accept boolean columns.
                 return "bool"
             case _:
                 # Remaining nodes (unsupported calls, subscripts, ...) don't
