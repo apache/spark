@@ -81,7 +81,7 @@ A YAML-formatted pipeline spec file contains the top-level configuration for the
 
 - **name** (Required) - The name of the pipeline project.
 - **libraries** (Required) - The paths with the transformation source files in SQL or Python.
-- **storage** (Required) – A directory where checkpoints can be stored for streaming tables within the pipeline.
+- **storage** (Required) - A directory where checkpoints can be stored for streaming tables within the pipeline. Use durable storage, such as cloud storage or a persistent volume. If the directory is lost, for example because it is on the local disk of a container that is replaced on restart, the next run completes without an error, but streaming flows start over without their checkpoints. Depending on the source and the destination format, data can then be processed twice or skipped.
 - **database** (Optional) - The default target database for pipeline outputs. **schema** can alternatively be used as an alias.
 - **catalog** (Optional) - The default target catalog for pipeline outputs.
 - **configuration** (Optional) - Map of Spark configuration properties.
