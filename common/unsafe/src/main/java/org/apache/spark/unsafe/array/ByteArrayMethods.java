@@ -87,8 +87,8 @@ public class ByteArrayMethods {
 
   /**
    * Returns the first relative offset p >= fromIndex where the raw bytes match target, or -1 if
-   * no raw byte match exists in [fromIndex, sourceLength - targetLength]. {@code fromIndex} must
-   * be non-negative and {@code targetLength} must be positive.
+   * no raw byte match exists in [fromIndex, sourceLength - targetLength]. Callers must guarantee
+   * {@code fromIndex >= 0} and {@code targetLength > 0}.
    */
   public static int indexOf(
       Object sourceBase, long sourceOffset, int sourceLength,
@@ -147,8 +147,8 @@ public class ByteArrayMethods {
     // for targets of 2-3 bytes, compare the first and last shorts
     if (unaligned && targetLength >= 2) {
       final short prefix = Platform.getShort(targetBase, targetOffset);
-      final short suffix =
-          targetLength == 2 ? 0 : Platform.getShort(targetBase, targetOffset + 1);
+      final short suffix = targetLength == 2 ? 0 :
+          Platform.getShort(targetBase, targetOffset + targetLength - 2);
       while (p <= lastStart) {
         if (Platform.getShort(sourceBase, sourceOffset + p) == prefix &&
             (targetLength == 2 ||

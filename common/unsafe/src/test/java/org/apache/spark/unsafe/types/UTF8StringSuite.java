@@ -463,19 +463,58 @@ public class UTF8StringSuite {
     // 17-byte target with matching prefix and suffix but a mismatched middle byte.
     assertEquals(-1, fromString("xxabcdefghXjklmnopq")
         .indexOf(fromString("abcdefghijklmnopq"), 0));
+    // Positions where only the leading 8 or 4 bytes match are skipped.
+    assertEquals(9, fromString("abcdefghXabcdefghi").indexOf(fromString("abcdefghi"), 0));
+    assertEquals(10, fromString("abcdefghXXabcdefghij").indexOf(fromString("abcdefghij"), 0));
+    assertEquals(5, fromString("abcdXabcde").indexOf(fromString("abcde"), 0));
+    assertEquals(6, fromString("abcdXYabcdef").indexOf(fromString("abcdef"), 0));
+    assertEquals(-1, fromString("xxabcdefghXj").indexOf(fromString("abcdefghij"), 0));
+    // All target lengths 1-16 match at an offset and skip a near miss.
+    String pattern16 = "abcdefghijklmnop";
+    for (int len = 1; len <= 16; len++) {
+      String pattern = pattern16.substring(0, len);
+      assertEquals(3, fromString("xyz" + pattern).indexOf(fromString(pattern), 0));
+      assertEquals(-1, fromString("xyz" + pattern.substring(0, len - 1) + "Q")
+          .indexOf(fromString(pattern), 0));
+    }
     // 8-byte ASCII range is counted via the long-word fast path.
     assertEquals(8, fromString("abcdefghX").indexOf(fromString("X"), 0));
+    // ASCII matches after 7 and 15 ASCII bytes sit at the edge of the 8-byte probe.
+    assertEquals(7, fromString("abcdefgX").indexOf(fromString("X"), 0));
+    assertEquals(15, fromString("abcdefghijklmnoX").indexOf(fromString("X"), 0));
     // ASCII and multibyte characters mixed in the range before the match.
     assertEquals(5, fromString("abc你好X").indexOf(fromString("X"), 0));
+    // Positive start after multibyte characters.
+    assertEquals(3, fromString("你好你好").indexOf(fromString("好"), 2));
+    // Disallowed leads have width 1; 0xE0 and 0xF0 span 3 and 4 bytes before a match.
+    assertEquals(2, fromBytes(new byte[] {(byte) 0xC0, (byte) 0x80, 0x41})
+        .indexOf(fromString("A"), 0));
+    assertEquals(2, fromBytes(new byte[] {(byte) 0xC1, (byte) 0x80, 0x41})
+        .indexOf(fromString("A"), 0));
+    assertEquals(4, fromBytes(new byte[] {
+        (byte) 0xF5, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x41}).indexOf(fromString("A"), 0));
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xE0, (byte) 0xA0, 0x41, 0x58})
+        .indexOf(fromString("X"), 0));
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xF0, (byte) 0x9F, (byte) 0x98, 0x41, 0x58})
+        .indexOf(fromString("X"), 0));
+    // Width-table walk lands exactly on the match for malformed and Latin-1 inputs.
+    assertEquals(1, fromBytes(new byte[] {(byte) 0xC3, 0x41, 0x58}).indexOf(fromString("X"), 0));
+    assertEquals(12, fromBytes(new byte[] {
+        0x43, 0x61, 0x66, (byte) 0xE9, 0x20, 0x61, 0x75, 0x20, 0x6C, 0x61, 0x69, 0x74,
+        0x2C, 0x20, 0x43, 0x6F, 0x72, 0x70}).indexOf(fromString("Corp"), 0));
     // Raw matches inside the byte span of a malformed lead are skipped and the search retries.
     assertEquals(2, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42, 0x43, 0x41, 0x42})
         .indexOf(fromString("AB"), 0));
     assertEquals(1, fromBytes(new byte[] {(byte) 0xE4, 0x41, 0x42, 0x41, 0x42})
         .indexOf(fromString("AB"), 0));
+    // A raw match inside a valid multibyte character is not a character start.
+    assertEquals(-1, fromString("你好")
+        .indexOf(fromBytes(new byte[] {(byte) 0xBD, (byte) 0xA0}), 0));
   }
 
   @Test
   public void numBytesForFirstByteAcrossAllByteValues() {
+    // Pins the width table that tryCountCharsInRange mirrors.
     for (int value = 0; value < 256; value++) {
       int expected;
       if (value < 0x80) {
