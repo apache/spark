@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLim
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.{CollationFactory, TypeUtils}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
@@ -100,6 +101,25 @@ object Predicate extends CodeGeneratorWithInterpretedFallback[Expression, BasePr
   def create(e: Expression): BasePredicate = {
     createObject(e)
   }
+}
+
+/**
+ * Builds a predicate whose AND, OR and IF still skip the parts they do not need. The generated
+ * predicate skips subexpression elimination, which would run a repeated part first. The
+ * interpreted fallback, used when code generation is off or fails, keeps subexpression
+ * elimination, but runs a shared part only when an operand reaches it.
+ */
+private[sql] object ShortCircuitPredicate
+    extends CodeGeneratorWithInterpretedFallback[Expression, BasePredicate] {
+
+  def create(e: Expression, inputSchema: Seq[Attribute]): BasePredicate =
+    createObject(bindReference(e, inputSchema))
+
+  override protected def createCodeGeneratedObject(in: Expression): BasePredicate =
+    GeneratePredicate.generate(in, useSubexprElimination = false)
+
+  override protected def createInterpretedObject(in: Expression): BasePredicate =
+    InterpretedPredicate(in)
 }
 
 trait PredicateHelper extends AliasHelper with Logging {
@@ -394,6 +414,7 @@ trait PredicateHelper extends AliasHelper with Logging {
    * Returns whether an expression is likely to be selective
    */
   def isLikelySelective(e: Expression): Boolean = e match {
+    case InferredFilter(child, _) => isLikelySelective(child)
     case Not(expr) => isLikelySelective(expr)
     case And(l, r) => isLikelySelective(l) || isLikelySelective(r)
     case Or(l, r) => isLikelySelective(l) && isLikelySelective(r)

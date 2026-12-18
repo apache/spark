@@ -379,7 +379,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       defaultExpr: Expression,
       expectedCol: Attribute,
       conf: SQLConf): NamedExpression = {
-    val rawType = CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+    val rawType = CharVarcharUtils.getRawType(expectedCol.dataType, expectedCol.metadata)
+      .getOrElse(expectedCol.dataType)
     val checked = if (CharVarcharUtils.hasCharVarchar(rawType) &&
         CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
       val value = defaultExpr match {
@@ -668,8 +669,19 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       enforceFullOutput: Boolean,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
+    // Under LEGACY store assignment policy, `requiresNullChecks` skips `AssertNotNull`, which
+    // would otherwise downgrade a NOT NULL field inside a nullable struct to nullable via
+    // `GetStructField`. Since `struct` is only evaluated in the non-null branch of
+    // `If(IsNull(nullCheckedInput), ...)`, wrap `nullCheckedInput` in `KnownNotNull` there.
+    val structInput =
+      if (conf.storeAssignmentPolicy == StoreAssignmentPolicy.LEGACY &&
+          nullCheckedInput.nullable && inputType.fields.exists(!_.nullable)) {
+        KnownNotNull(nullCheckedInput)
+      } else {
+        nullCheckedInput
+      }
     val fields = inputType.zipWithIndex.map { case (f, i) =>
-      Alias(GetStructField(nullCheckedInput, i, Some(f.name)), f.name)()
+      Alias(GetStructField(structInput, i, Some(f.name)), f.name)()
     }
     val defaultValueMode = if (fillDefaultValue) RECURSE else NONE
     // Generated columns cannot be nested, so the auto-filled set is always empty here.

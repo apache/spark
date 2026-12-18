@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connect.planner
 
 import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
 
 import scala.jdk.CollectionConverters._
 
@@ -808,6 +809,36 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
       val df2 = Dataset.ofRows(spark, transform(withSchema))
       assert(df2.schema === schema)
       assert(df2.collect().map(_.getFile(0)).toSeq === fileRows)
+    }
+  }
+
+  test("type-name functions read a FILE from a Connect expression") {
+    val bytes = "contents".getBytes(StandardCharsets.UTF_8)
+    val file = FileRefInternals.create(null, null, null, null, null, bytes)
+    val schema = StructType(Seq(StructField("f", FileType.external)))
+    val serialize = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
+    val row = UnsafeProjection.create(schema)(serialize(file)).copy()
+    val input = createLocalRelationProto(schema, Seq(row))
+    val argument = proto.Expression
+      .newBuilder()
+      .setUnresolvedAttribute(
+        proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier("f"))
+      .build()
+    val project = proto.Project.newBuilder().setInput(input)
+    Seq("string", "binary").foreach { name =>
+      val function = proto.Expression.UnresolvedFunction
+        .newBuilder()
+        .setFunctionName(name)
+        .addArguments(argument)
+      project.addExpressions(proto.Expression.newBuilder().setUnresolvedFunction(function))
+    }
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      val df =
+        Dataset.ofRows(spark, transform(proto.Relation.newBuilder().setProject(project).build()))
+      assert(df.columns.toSeq === Seq("f", "f"))
+      val result = df.collect().head
+      assert(result.getString(0) === "contents")
+      assert(result.getAs[Array[Byte]](1) === bytes)
     }
   }
 

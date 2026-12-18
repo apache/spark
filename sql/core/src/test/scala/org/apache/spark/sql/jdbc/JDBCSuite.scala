@@ -2940,15 +2940,21 @@ class JDBCSuite extends SharedSparkSession {
         defaultMetadata(IntegerType, JdbcClientTypes.INTEGER))
     ))
     val parts = Array[String]("THEID < 2", "THEID >= 2")
-    val e1 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
-    }.getMessage
-    assert(e1.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
 
-    val e2 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
-    }.getMessage
-    assert(e2.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
   }
 
   test("jdbc API support custom schema") {

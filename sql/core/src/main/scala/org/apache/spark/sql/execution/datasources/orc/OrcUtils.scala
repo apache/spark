@@ -244,7 +244,7 @@ object OrcUtils extends Logging {
   /**
    * Reads ORC entry schemas from one archive.
    *
-   * @param stopAtFirst when true, returns just the first entry's schema (sample-one); otherwise
+   * @param stopAtFirst when true, returns just the first schema found (sample-one); otherwise
    *                    reads every entry so a corrupt entry fails the whole archive.
    */
   private def readArchiveSchemas(
@@ -261,8 +261,7 @@ object OrcUtils extends Logging {
     try {
       entries = SupportsArchiveFormat.localizeEntries(
         archive.getPath, conf, tempDir, _ => true, archivePathFilter)
-      // With ignore flags off, a corrupt entry throws to the per-archive catch below. `.toList`
-      // reads every entry (whole archive atomic); `stopAtFirst` stays lazy and stops at the first.
+      // The ignore flags are off here so a corrupt entry throws to the per-archive catch below.
       val schemas = entries.flatMap { case (_, entryFile) =>
         try {
           readSchema(new Path(entryFile.toURI), conf, ignoreCorruptFiles = false,
@@ -271,7 +270,7 @@ object OrcUtils extends Logging {
       }
       if (stopAtFirst) schemas.take(1).toList else schemas.toList
     } catch {
-      // A corrupt container throws IOException at open; a corrupt entry footer throws
+      // A corrupt container throws IOException; a corrupt entry footer throws
       // cannotReadFooterForFileError, whose root cause is also an IOException.
       case e: Exception if ignoreMissingFiles &&
           ExceptionUtils.getThrowables(e).exists(_.isInstanceOf[FileNotFoundException]) =>
@@ -300,19 +299,10 @@ object OrcUtils extends Logging {
     }
   }
 
-  def inferSchema(
-      sparkSession: SparkSession,
-      files: Seq[FileStatus],
-      options: Map[String, String],
-      supportsArchiveScan: Boolean): Option[StructType] = {
+  def inferSchema(sparkSession: SparkSession, files: Seq[FileStatus], options: Map[String, String])
+    : Option[StructType] = {
     val orcOptions = new OrcOptions(options, sparkSession.sessionState.conf)
-    val hasArchive = orcOptions.archiveFormatEnabled &&
-      files.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-    if (hasArchive && !supportsArchiveScan) {
-      // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
-      // mis-read raw archive bytes as ORC.
-      None
-    } else if (orcOptions.mergeSchema) {
+    if (orcOptions.mergeSchema) {
       SchemaMergeUtils.mergeSchemasInParallel(
         sparkSession, options, files, OrcUtils.readOrcSchemasInParallel)
     } else {
