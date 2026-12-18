@@ -725,4 +725,50 @@ class DataSourceWithHiveMetastoreCatalogSuite
       }
     }
   }
+
+  Seq(
+    ("parquet", HiveUtils.CONVERT_METASTORE_PARQUET, SQLConf.PARQUET_VECTORIZED_READER_ENABLED),
+    ("orc", HiveUtils.CONVERT_METASTORE_ORC, SQLConf.ORC_VECTORIZED_READER_ENABLED)
+  ).foreach { case (format, convertConf, vectorizedReaderConf) =>
+    test("SPARK-62913: Read and write partitioned Hive tables with nested NOT NULL fields " +
+      s"using $format file format") {
+      withTempDir { dir =>
+        withTable("t") {
+          withSQLConf(
+            convertConf.key -> "true",
+            vectorizedReaderConf.key -> "false",
+            HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+            HiveUtils.CONVERT_INSERTING_PARTITIONED_TABLE.key -> "true") {
+            sql("CREATE TABLE t (s STRUCT<x: INT NOT NULL>, p INT) PARTITIONED BY (p) " +
+              s"STORED AS $format LOCATION '${dir.getCanonicalPath}'")
+            sql("INSERT INTO t PARTITION (p = 1) SELECT named_struct('x', 1)")
+            sql("SELECT named_struct('x', CAST(NULL AS INT)) AS s")
+              .write.format(format).save(s"${dir.getCanonicalPath}/p=2")
+            sql("ALTER TABLE t ADD PARTITION (p = 2)")
+            checkAnswer(spark.table("t"), Seq(Row(Row(1), 1), Row(Row(null), 2)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62913: The conversion error of Hive ORC tables should name convertMetastoreOrc") {
+    withTempPath { dir =>
+      val baseDir = s"${dir.getCanonicalFile.toURI.toString}/t"
+      spark.range(3).selectExpr("id").write.orc(s"$baseDir/dt=20191113")
+      withTable("t") {
+        withSQLConf(HiveUtils.CONVERT_METASTORE_ORC.key -> "true") {
+          sql(s"CREATE TABLE t (id BIGINT) STORED AS ORC LOCATION '$baseDir'")
+          checkError(
+            exception = intercept[AnalysisException](spark.table("t")),
+            condition = "_LEGACY_ERROR_TEMP_3096",
+            parameters = Map(
+              "resLen" -> "2",
+              "relLen" -> "1",
+              "key" -> "spark.sql.hive.convertMetastoreOrc",
+              "ident" -> "`spark_catalog`.`default`.`t`"))
+        }
+      }
+    }
+  }
 }
