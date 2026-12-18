@@ -960,6 +960,39 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
     }
   }
 
+  test("multi-insert rejects archiving rows of a Hive text table that an earlier clause prunes") {
+    withTable("events", "events_archive") {
+      // Hive serde text tables are written by InsertIntoHiveTable and read as HiveTableRelation.
+      sql("CREATE TABLE events (id INT, d STRING) USING hive")
+      sql("CREATE TABLE events_archive (id INT, d STRING) USING hive")
+      sql("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-06-01')")
+      // The archiving clause runs after the overwrite, so it would not find the old rows.
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            """FROM events
+              |INSERT OVERWRITE TABLE events SELECT * WHERE d >= '2026-03-01'
+              |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+              |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+        sqlState = Some("42809"),
+        parameters = Map(
+          "relationId" -> "`spark_catalog`.`default`.`events`",
+          "readingClause" -> "2",
+          "writingClause" -> "1"))
+      checkAnswer(spark.table("events"), Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01")))
+      checkAnswer(spark.table("events_archive"), Nil)
+
+      sql(
+        """FROM events
+          |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+          |INSERT OVERWRITE TABLE events SELECT * WHERE d >= '2026-03-01'
+          |""".stripMargin)
+      checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
+      checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+    }
+  }
 
   test("insert overwrite to dir from non-existent table") {
     withTempDir { dir =>

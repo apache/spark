@@ -3609,6 +3609,18 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("table" -> toSQLId(tableIdent.nameParts)))
   }
 
+  def multiInsertReadAfterWriteError(
+      relationNameParts: Seq[String],
+      readingClause: Int,
+      writingClause: Int): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+      messageParameters = Map(
+        "relationId" -> toSQLId(relationNameParts),
+        "readingClause" -> readingClause.toString,
+        "writingClause" -> writingClause.toString))
+  }
+
   def cannotDropBuiltinFuncError(functionName: String): Throwable = {
     operationNotAllowedOnBuiltinFunctionError("DROP", functionName)
   }
