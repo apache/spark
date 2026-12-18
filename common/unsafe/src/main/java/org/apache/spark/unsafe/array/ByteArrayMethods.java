@@ -128,14 +128,15 @@ public class ByteArrayMethods {
       return -1;
     }
 
-    // for targets of 4-7 bytes, compare the first int and then the remaining bytes
+    // for targets of 4-7 bytes, compare the first and last ints
     if (unaligned && targetLength >= 4) {
       final int prefix = Platform.getInt(targetBase, targetOffset);
+      final int suffix =
+          targetLength == 4 ? 0 : Platform.getInt(targetBase, targetOffset + targetLength - 4);
       while (p <= lastStart) {
         if (Platform.getInt(sourceBase, sourceOffset + p) == prefix &&
-            (targetLength == 4 || arrayEquals(
-                sourceBase, sourceOffset + p + 4, targetBase, targetOffset + 4,
-                targetLength - 4))) {
+            (targetLength == 4 ||
+             Platform.getInt(sourceBase, sourceOffset + p + targetLength - 4) == suffix)) {
           return p;
         }
         p += 1;
@@ -143,14 +144,15 @@ public class ByteArrayMethods {
       return -1;
     }
 
-    // for targets of 2-3 bytes, compare the first short and then the remaining byte
+    // for targets of 2-3 bytes, compare the first and last shorts
     if (unaligned && targetLength >= 2) {
       final short prefix = Platform.getShort(targetBase, targetOffset);
+      final short suffix =
+          targetLength == 2 ? 0 : Platform.getShort(targetBase, targetOffset + 1);
       while (p <= lastStart) {
         if (Platform.getShort(sourceBase, sourceOffset + p) == prefix &&
-            (targetLength == 2 || arrayEquals(
-                sourceBase, sourceOffset + p + 2, targetBase, targetOffset + 2,
-                targetLength - 2))) {
+            (targetLength == 2 ||
+             Platform.getShort(sourceBase, sourceOffset + p + 1) == suffix)) {
           return p;
         }
         p += 1;
