@@ -390,15 +390,25 @@ trait ConstraintHelper {
     inferred -- constraints -- constraints.map(unwrapInferredFilters)
   }
 
+  // Not with `transform`, which would copy the tags of a marker onto its child, which can be
+  // shared: the `destination` of a substitution, or a part of an existing constraint in the
+  // comparison with the inferred ones.
   private def unwrapInferredFilters(expression: Expression): Expression =
-    expression.transformWithPruning(_.containsPattern(INFERRED_FILTER)) {
-      case InferredFilter(child, _) => child
+    if (!expression.containsPattern(INFERRED_FILTER)) {
+      expression
+    } else {
+      expression match {
+        case InferredFilter(child, _) => unwrapInferredFilters(child)
+        case e => e.mapChildren(unwrapInferredFilters)
+      }
     }
 
   /**
-   * Replaces `source` with `destination` in `constraints`. With `inexact`, marks the constraints
-   * that change as [[ConstraintHelper.INEXACT_SUBSTITUTION]]. With `zeroOf`, `destination` is a
-   * scalar zero that carries that id, and they get it in [[ConstraintHelper.SIGNED_ZERO_BINDINGS]].
+   * Replaces `source` with `destination` in `constraints`. A constraint that changes loses its
+   * `InferredFilter` markers, as it holds on other inputs, and keeps the marks of those markers,
+   * unless it becomes `destination`. With `inexact`, marks the constraints that change as
+   * [[ConstraintHelper.INEXACT_SUBSTITUTION]]. With `zeroOf`, `destination` is a scalar zero that
+   * carries that id, and they get it in [[ConstraintHelper.SIGNED_ZERO_BINDINGS]].
    */
   private def replaceConstraints(
       constraints: ExpressionSet,
@@ -408,7 +418,23 @@ trait ConstraintHelper {
       zeroOf: Option[Long] = None): ExpressionSet = {
     def unwrapChanged(before: Expression, after: Expression): Expression = {
       // A substituted constraint must be evaluated on the inputs where it is inferred.
-      if (after.fastEquals(before)) after else unwrapInferredFilters(after)
+      if (after.fastEquals(before)) {
+        after
+      } else {
+        val unwrapped = unwrapInferredFilters(after)
+        if ((unwrapped ne after) && (unwrapped ne destination)) {
+          val markers = after.collect { case f: InferredFilter => f }
+          if (markers.exists(_.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION))) {
+            unwrapped.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+          }
+          val ids = (unwrapped +: markers)
+            .flatMap(_.getTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS)).flatten.toSet
+          if (ids.nonEmpty) {
+            unwrapped.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, ids)
+          }
+        }
+        unwrapped
+      }
     }
     if (isBinaryStable(source.dataType)) {
       constraints.map(c => markIfChanged(c, unwrapChanged(c, c transform {
@@ -425,8 +451,9 @@ trait ConstraintHelper {
   }
 
   // A rewrite that changed something is a new expression, which gets the marks, unless it is
-  // `destination` itself (the constraint was `source`): that is the binding's literal or an
-  // attribute, which other constraints hold as well, and a mark there would be on them too.
+  // `destination` itself (the constraint was `source`, or a marker of it): that is the binding's
+  // literal or an attribute, which other constraints hold as well, and a mark there would be on
+  // them too.
   private def markIfChanged(
       original: Expression,
       rewritten: Expression,
@@ -438,9 +465,10 @@ trait ConstraintHelper {
         rewritten.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
       }
       zeroOf.foreach { id =>
-        // `rewritten` has the ids of `original`, if that has any, but only if it is a new root.
-        val ids = original.getTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS)
-          .getOrElse(Set.empty[Long])
+        // The ids of `original` and of `rewritten`: a new root has copied those of `original`,
+        // and the child of a marker at the root of `original` has its own.
+        val ids = Seq(original, rewritten)
+          .flatMap(_.getTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS)).flatten.toSet
         rewritten.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, ids + id)
       }
     }

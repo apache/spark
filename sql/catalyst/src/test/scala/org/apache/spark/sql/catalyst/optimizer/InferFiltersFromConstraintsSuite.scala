@@ -1318,6 +1318,54 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     }
   }
 
+  test("SPARK-62969: a constraint under an InferredFilter keeps its marks once unwrapped") {
+    val relation = LocalRelation($"d".double, $"k".int, $"y".double, $"a".boolean, $"b".boolean)
+    val Seq(d, k, y, a, b) = relation.output
+    val bindings = ConstraintHelper.SIGNED_ZERO_BINDINGS
+    // A marker at the root marked INEXACT_SUBSTITUTION, as `markNormalizedKeys` marks a copy,
+    // and with zero bindings, over a child with zero bindings of its own: substituting `k = 5`,
+    // which is exact, keeps the marks of both, and substituting `y = 0.0D` adds the binding of
+    // `y`.
+    def marked(): Expression = {
+      val child = toStr(d) === "-0.0" || k + 1 > 3 || y > 1.0
+      child.setTagValue(bindings, Set(99L))
+      val marker = InferredFilter(child, Nil)
+      marker.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+      marker.setTagValue(bindings, Set(98L))
+      marker
+    }
+    val fromK = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
+      ExpressionSet(Seq(marked(), k === 5))).toSeq.filter(_.references.nonEmpty)
+    assert(fromK.length === 1 && !fromK.head.exists(_.isInstanceOf[InferredFilter]), fromK)
+    assert(fromK.head.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION))
+    assert(fromK.head.getTagValue(bindings) === Some(Set(98L, 99L)))
+    val fromY = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
+      ExpressionSet(Seq(marked(), y === 0.0))).toSeq.filter(_.references.nonEmpty)
+    assert(fromY.length === 1 &&
+      fromY.head.getTagValue(bindings) === Some(Set(98L, 99L, y.exprId.id)), fromY)
+    // Also a marker below the root, or in another one, whose marks go to the root.
+    Seq[Expression => Expression](
+      e => Or(e, y > 1.0),
+      e => InferredFilter(e, Nil)).foreach { wrap =>
+      val inner = InferredFilter(k + 1 > 3, Nil)
+      inner.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+      val fromInner = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
+        ExpressionSet(Seq(wrap(inner), k === 5))).toSeq
+        .filterNot(_.semanticEquals(Literal(5) === 5))
+      assert(fromInner.length === 1 && !fromInner.head.exists(_.isInstanceOf[InferredFilter]) &&
+        fromInner.head.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION), fromInner)
+    }
+    // A marker over `a` that `a = b` turns into `b`, the attribute of the equality, which other
+    // constraints share, puts no mark on it, nor on `a` when the inferred constraints are
+    // compared with the unwrapped ones.
+    val marker = InferredFilter(a, Nil)
+    marker.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+    val inferred = InferFiltersFromConstraints.inferAdditionalConstraints(
+      ExpressionSet(Seq(marker, a === b)))
+    assert(inferred.exists(_.semanticEquals(b)), inferred)
+    assert(a.isTagsEmpty && b.isTagsEmpty)
+  }
+
   test("SPARK-62969: a mark on a shared literal is ignored, and none is put there") {
     withSQLConf(SQLConf.INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
       val shared = Seq(Literal.TrueLiteral, Literal.FalseLiteral)
