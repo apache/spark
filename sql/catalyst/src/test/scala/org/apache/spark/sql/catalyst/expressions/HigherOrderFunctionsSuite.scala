@@ -17,7 +17,10 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.time.{Instant, LocalDate}
+
 import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -984,6 +987,44 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
         SQLConf.LEGACY_ALLOW_NULL_COMPARISON_RESULT_IN_ARRAY_SORT.key -> "true") {
       checkEvaluation(arraySort(Literal.create(Seq(3, 1, 1, 2)), comparator),
         Seq(1, 1, 2, 3))
+    }
+  }
+
+  test("SPARK-63024: ArraySort should report both elements when the comparator returns null") {
+    val structType = new StructType().add("i", IntegerType).add("s", StringType)
+    withSQLConf(
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+        SQLConf.LEGACY_ALLOW_NULL_COMPARISON_RESULT_IN_ARRAY_SORT.key -> "false") {
+      // The sort first compares the second element with the first one.
+      Seq[(DataType, Seq[Any], String, String)](
+        (IntegerType, Seq(1, 2), "2", "1"),
+        (IntegerType, Seq(1, null), "NULL", "1"),
+        (IntegerType, Seq(null, 1), "1", "NULL"),
+        (IntegerType, Seq(null, null), "NULL", "NULL"),
+        (StringType, Seq("a", "b"), "b", "a"),
+        (DateType, Seq(LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 2)),
+          "2026-01-02", "2026-01-01"),
+        (TimestampType,
+          Seq(Instant.parse("2026-01-01T01:02:03Z"), Instant.parse("2026-01-02T01:02:03Z")),
+          "2026-01-02 01:02:03", "2026-01-01 01:02:03"),
+        (structType, Seq(Row(1, "a"), Row(2, null)), "{2, NULL}", "{1, a}"),
+        (ArrayType(IntegerType), Seq(Seq(1, 2), Seq(3, null)), "[3, NULL]", "[1, 2]"),
+        (MapType(IntegerType, StringType), Seq(Map(1 -> "a"), Map(2 -> "b")),
+          "{2 -> b}", "{1 -> a}")
+      ).foreach { case (elementType, elements, first, second) =>
+        val arrayType = ArrayType(elementType)
+        val array = Literal.create(elements, arrayType)
+        // The elements are unsafe values when the array is read from a row.
+        val unsafeArray = Literal(
+          UnsafeProjection.create(array).apply(InternalRow.empty).getArray(0), arrayType)
+        Seq(array, unsafeArray).foreach { input =>
+          checkErrorInExpression[SparkException](
+            expression = arraySort(input, (_, _) => Literal.create(null, IntegerType)),
+            condition = "COMPARATOR_RETURNS_NULL",
+            parameters = Map("firstValue" -> first, "secondValue" -> second)
+          )
+        }
+      }
     }
   }
 
