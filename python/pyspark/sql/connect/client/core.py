@@ -2696,7 +2696,7 @@ class SparkConnectClient(object):
                 command.ml_command.delete.evict_only = evict_only
                 self._ml_cache_rpc_thread = threading.get_ident()
                 try:
-                    ml_command_result = self._execute_ml_cache_command(command)
+                    ml_command_result = self._execute_cleanup_command(command)
                 finally:
                     self._ml_cache_rpc_thread = None
 
@@ -2740,21 +2740,35 @@ class SparkConnectClient(object):
             command.ml_command.clean_cache.SetInParent()
             self._ml_cache_rpc_thread = threading.get_ident()
             try:
-                self._execute_ml_cache_command(command)
+                self._execute_cleanup_command(command)
             finally:
                 self._ml_cache_rpc_thread = None
         except Exception:
             pass
 
-    def _execute_ml_cache_command(self, command: pb2.Command) -> Optional[pb2.MlCommandResult]:
-        """Execute an ML cache cleanup command once with a bounded deadline.
+    def _execute_cleanup_command(self, command: pb2.Command) -> Optional[pb2.MlCommandResult]:
+        """Send a best-effort ML or relation cache release over non-reattachable ExecutePlan.
 
-        This is used by targeted model deletion and session-wide ML cache cleanup. Both are
-        best-effort releases whose server-side state is also removed when the session ends. Use a
-        non-reattachable ExecutePlan call so its deadline bounds the cleanup, and consume the full
-        response stream because ML commands can return more than one response.
+        Cached-relation finalizers use unary-unary RPCs at interpreter exit. ML cleanup uses one
+        unary-stream RPC and drains it to collect the ML result and any subsequent responses.
         """
         req = self._execute_plan_request_with_metadata()
+        if command.HasField("remove_cached_remote_relation_command"):
+            req.plan.command.CopyFrom(command)
+            timeout = self._rpc_deadlines.release_relation
+            for attempt in self._retrying():
+                with attempt:
+                    # The cached-relation release returns a single response. Use unary-unary
+                    # because the generated unary-stream call is unreliable at interpreter exit.
+                    call = self._channel.unary_unary(
+                        "/spark.connect.SparkConnectService/ExecutePlan",
+                        request_serializer=pb2.ExecutePlanRequest.SerializeToString,
+                        response_deserializer=pb2.ExecutePlanResponse.FromString,
+                    )
+                    metadata = self._execute_plan_metadata(req.operation_id)
+                    call(req, metadata=metadata, timeout=timeout)  # type: ignore[arg-type]
+            return None
+
         self._set_command_in_plan(req.plan, command)
 
         operation_id = req.operation_id

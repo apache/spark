@@ -1619,7 +1619,8 @@ class SparkConnectClientTestCase(unittest.TestCase):
         self.assertEqual(client._delete_ml_cache(["model-id"]), ["model-id"])
         cleanup_command = proto.Command()
         cleanup_command.ml_command.clean_cache.SetInParent()
-        client._execute_ml_cache_command(cleanup_command)
+        # This module stubs _cleanup_ml_cache to prevent live RPCs at interpreter exit.
+        client._execute_cleanup_command(cleanup_command)
         self.assertEqual(
             captured,
             [
@@ -1640,7 +1641,7 @@ class SparkConnectClientTestCase(unittest.TestCase):
         client.close()
 
         client, captured = make_client(RpcDeadlines.disabled())
-        client._execute_ml_cache_command(cleanup_command)
+        client._execute_cleanup_command(cleanup_command)
         self.assertIsNone(captured[0]["timeout"])
         self.assertEqual(captured[0]["responses"], 2)
         client.close()
