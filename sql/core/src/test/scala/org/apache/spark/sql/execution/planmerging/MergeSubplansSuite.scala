@@ -37,7 +37,7 @@ import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, ScanContext, Stat
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning => V2KeyGroupedPartitioning, Partitioning => V2Partitioning, UnknownPartitioning => V2UnknownPartitioning}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -2633,6 +2633,8 @@ class MergeSubplansSuite extends PlanTest {
     val optimized = Optimize.execute(originalQuery)
     val scans = v2Scans(optimized)
     assert(scans.size == 1, s"expected three scans to merge:\n$optimized")
+    assert(!table.offeredFilters.exists(_.exists(_.isInstanceOf[InferredFilter])),
+      "connector callbacks must receive the predicate inside each inferred marker")
     val scan = scans.head
     assert(scan.output.map(_.name).toSet == Set("id", "value", "a", "b", "c"))
     val id = scan.output.find(_.name == "id").get
@@ -2640,7 +2642,7 @@ class MergeSubplansSuite extends PlanTest {
     // The deferred rebuild can offer the same predicate as both strict and best-effort pruning.
     assert(ExpressionSet(scan.pushedFilters) == ExpressionSet(Seq(id > 0)))
     assert(scan.inferredFilters.size == 1 &&
-      scan.inferredFilters.head.semanticEquals(value < 0))
+      scan.inferredFilters.head.child.semanticEquals(value < 0))
     assert(scan.scan.asInstanceOf[TestInferredFilterScan].estimateInferred == estimateInferred)
     assert(optimized.resolved)
     assert(optimized.collectWithSubqueries {
@@ -2675,7 +2677,7 @@ class MergeSubplansSuite extends PlanTest {
         val scan = scans.head
         val value = scan.output.find(_.name == "value").get
         assert(scan.inferredFilters.size == 1 &&
-          scan.inferredFilters.head.semanticEquals(value < 0))
+          scan.inferredFilters.head.child.semanticEquals(value < 0))
         val propagated = optimized.collectWithSubqueries {
           case project: Project => project.projectList.collect {
             case alias: Alias if alias.name.startsWith("propagatedFilter_") => alias.child
@@ -3872,6 +3874,8 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
   extends TestV2Table(StructType(Seq("id", "value", "a", "b", "c")
     .map(StructField(_, IntegerType)))) {
 
+  val offeredFilters: ArrayBuffer[Expression] = ArrayBuffer.empty
+
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
     new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
       private var requiredSchema = schema()
@@ -3880,6 +3884,7 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
       override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
 
       override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+        offeredFilters ++= filters
         val (strict, residual) = filters.partition { filter =>
           filter.references.nonEmpty && filter.references.forall(_.name == "id")
         }
@@ -3889,9 +3894,10 @@ private class TestInferredFilterTable(estimateInferred: Boolean)
 
       override def pushedFilters: Array[Predicate] = Array.empty
 
-      override def inferredFilters: Seq[Expression] = fullyPushed.collect {
-        case GreaterThan(_: AttributeReference, Literal(n: Int, _)) =>
-          LessThan(AttributeReference("value", IntegerType)(), Literal(-n))
+      override def inferredFilters: Seq[InferredFilter] = fullyPushed.collect {
+        case original @ GreaterThan(_: AttributeReference, Literal(n: Int, _)) =>
+          InferredFilter(LessThan(AttributeReference("value", IntegerType)(), Literal(-n)),
+            Seq(original))
       }
 
       override def build(): Scan = TestInferredFilterScan(requiredSchema, estimateInferred)

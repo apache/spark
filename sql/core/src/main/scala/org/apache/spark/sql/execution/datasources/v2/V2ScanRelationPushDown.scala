@@ -22,7 +22,7 @@ import java.util.{Locale, OptionalLong}
 import scala.collection.mutable
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
-import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
+import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, EXPR_TERMS, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, GetArrayStructFields, GetStructField, IntegerLiteral, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
@@ -38,7 +38,7 @@ import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantInRelation, VariantMetadata}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SupportsPushDownCatalystFilters, VariantExtractionImpl}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters, VariantExtractionImpl}
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.util.SchemaUtils._
@@ -158,7 +158,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         sHolder.builder.isInstanceOf[SupportsPushDownCatalystFilters] &&
         !sHolder.builder.isInstanceOf[SupportsPushDownV2Filters]
       sHolder.inferredFilterExpressions = if (catalystFiltersPushed) {
-        getInferredFilters(sHolder).filterNot(fullyPushedFilterSet.contains)
+        getInferredFilters(sHolder, normalizedFiltersWithoutSubquery)
+          .filterNot(filter => fullyPushedFilterSet.contains(filter.child))
       } else {
         Nil
       }
@@ -1065,13 +1066,20 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
       // Remap inferred filters to the pruned output and drop filters whose references are no
       // longer available.
-      val remappedInferredFilters = sHolder.inferredFilterExpressions.flatMap { filter =>
-        try Some(projectionFunc(filter))
+      val remapFilter: Expression => Option[Expression] = { filter =>
+        try Some(projectionFunc(filter)).filter(_.references.subsetOf(AttributeSet(output)))
         catch {
           case e: SparkIllegalArgumentException if e.getCondition == "FIELD_NOT_FOUND" =>
             None
         }
-      }.filter(_.references.subsetOf(AttributeSet(output)))
+      }
+      val remappedInferredFilters = sHolder.inferredFilterExpressions.flatMap { filter =>
+        remapFilter(filter.child).map { child =>
+          filter.copy(child = child, originalFilters = filter.originalFilters.map { original =>
+            remapFilter(original).getOrElse(original)
+          })
+        }
+      }
 
       // Record the fully-pushed filter expressions on the scan relation, keeping their references
       // to the relation's (pre-pruning) output. These include filters on columns that were pruned
@@ -1088,13 +1096,16 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         mergeableScan = !hasBlockingPushdown(sHolder),
         onlyRowWisePushdowns = !hasRowSelectingPushdown(sHolder))
 
-      val inferredAdjustmentFilters =
+      val residualFilters = normalizedFilters.map(projectionFunc)
+      val residualConjuncts = ExpressionSet(residualFilters.flatMap(splitConjunctivePredicates))
+      val inferredAdjustmentFilters: Seq[Expression] =
         if (shouldAddPostPushdownAdjustmentFilters(scanRelation)) {
-          remappedInferredFilters
+          ExpressionSet(remappedInferredFilters
+            .filterNot(filter => residualConjuncts.contains(filter.child))).toSeq
         } else {
           Nil
         }
-      val finalFilters = inferredAdjustmentFilters ++ normalizedFilters.map(projectionFunc)
+      val finalFilters = inferredAdjustmentFilters ++ residualFilters
       // bottom-most filters are put in the left of the list.
       val withFilter = finalFilters.foldLeft[LogicalPlan](scanRelation)((plan, cond) => {
         Filter(cond, plan)
@@ -1108,9 +1119,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // false), or no inferred filters survive pruning, re-add fully pushed predicates that survive
       // pruning as adjustment Filters.
       //
-      // Otherwise, when CBO is enabled, estimate original predicates (including residuals) and
-      // inferred predicates separately from the same unadjusted scan statistics, then use the
-      // smaller row count to avoid counting their effect twice.
+      // Otherwise, CBO compares each connected group of original and inferred predicates from
+      // the same unadjusted scan statistics and compounds the selected groups with other filters.
       val withAdjustmentFilters =
         withPostPushdownAdjustmentFilters(withFilter, scanRelation.outputBoundPushedFilters)
 
@@ -1343,14 +1353,27 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     })
   }
 
-  private def getInferredFilters(sHolder: ScanBuilderHolder): Seq[Expression] = {
+  private def getInferredFilters(
+      sHolder: ScanBuilderHolder,
+      queryFilters: Seq[Expression]): Seq[InferredFilter] = {
     sHolder.builder match {
       case r: SupportsPushDownCatalystFilters =>
-        val validFilters = r.inferredFilters
-          .flatMap(rebindInferredFilter(_, sHolder.output))
-          .filter(validateInferredFilter(_, sHolder.output))
-          .flatMap(splitConjunctivePredicates)
-        ExpressionSet(validFilters).toSeq
+        val queryFilterSet = ExpressionSet(
+          queryFilters.filter(_.deterministic).flatMap(splitConjunctivePredicates))
+        r.inferredFilters.flatMap { filter =>
+          val originals = filter.originalFilters.flatMap(splitConjunctivePredicates)
+          if (originals.isEmpty || !originals.forall(queryFilterSet.contains)) {
+            logWarning(log"Ignoring inferred filter ${MDC(EXPR, filter)} " +
+              log"with invalid original filters: " +
+              log"${MDC(EXPR_TERMS, filter.originalFilters.mkString("[", ", ", "]"))}")
+            Nil
+          } else {
+            rebindInferredFilter(filter.child, sHolder.output).toSeq
+              .filter(validateInferredFilter(_, sHolder.output))
+              .flatMap(splitConjunctivePredicates)
+              .map(InferredFilter(_, originals))
+          }
+        }.distinct
       case _ =>
         Nil
     }
@@ -1459,7 +1482,7 @@ case class ScanBuilderHolder(
 
   var pushedFilterExpressions: Seq[Expression] = Seq.empty
 
-  var inferredFilterExpressions: Seq[Expression] = Seq.empty
+  var inferredFilterExpressions: Seq[InferredFilter] = Seq.empty
 }
 
 // A wrapper for v1 scan to carry the translated filters and the handled ones, along with
