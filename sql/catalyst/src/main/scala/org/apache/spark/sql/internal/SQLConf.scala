@@ -4077,6 +4077,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val INSERT_VARIANT_CANONICALIZATION_ENABLED =
+    buildConf("spark.sql.optimizer.insertVariantCanonicalization.enabled")
+      .internal()
+      .doc("When true, the optimizer wraps Variant values in CanonicalizeVariant wherever they " +
+        "are compared by value or hashed: equality predicates and join conditions, IN lists and " +
+        "subqueries, set operations, grouping, distinct, deduplication and partitioning keys, " +
+        "and equality-based aggregates such as collect_set, so equal Variants share one binary " +
+        "representation. When false, Variants are compared by their stored bytes.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val OPTIMIZE_EXPAND_RATIO =
     buildConf("spark.sql.optimizer.optimizeExpandRatio")
       .internal()
@@ -4932,9 +4945,9 @@ object SQLConf {
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
-        "evicts by a TIMESTAMP column other than its event time scans its index from the " +
-        "beginning in every micro-batch. NOTE: version 1 is DEPRECATED and " +
-        "should not be explicitly set by users.")
+        "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
+        "TIMESTAMP, is evicted by a scan of its whole state in every micro-batch. NOTE: version " +
+        "1 is DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
@@ -5000,9 +5013,12 @@ object SQLConf {
       .doc("When true, a streaming query in which an operator that drops late rows follows a " +
         "stream-stream join, and the operator's event time can come from an input of the join " +
         "that has a watermark but no state cutoff on that event time, only logs a warning " +
-        "instead of failing. Such an input is never evicted: the join keys have no watermark, " +
-        "and either no range condition bounds it by the other input's watermark or its event " +
-        "time is only inside a struct, array or map column. Such a query can drop joined rows " +
+        "instead of failing. Such an input is either never evicted or evicted by another of " +
+        "its TIMESTAMP columns, or by one of its columns cast to TIMESTAMP, that the join " +
+        "condition bounds, so that its state keeps rows of any event time: the join keys have " +
+        "no watermark, and either no range condition bounds its event time by the other " +
+        "input's watermark or its event time is only inside a struct, array or map column. " +
+        "Such a query can drop joined rows " +
         "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
         "not checked: when that key is the input's event-time column plus one constant that " +
         "moves it forward, the join's output watermark accounts for the shift, and other keys " +
@@ -5021,12 +5037,12 @@ object SQLConf {
     buildConf("spark.sql.streaming.join.legacy.evictByEventTime")
       .internal()
       .doc("When true, a stream-stream join evicts the state of an input with its own watermark " +
-        "by its event time, with the cutoff of another TIMESTAMP column that the join condition " +
-        "bounds, as Spark 4.4 and earlier do. This can emit outer join rows too early and lose " +
-        "matches. A new checkpoint records false. A checkpoint written before this conf existed " +
-        "restores true, so that a query restarted from it keeps the eviction of its earlier " +
-        "version in every micro-batch, including one that it runs again after a failure, until " +
-        "the query starts from a new checkpoint.")
+        "by its event time, with the cutoff of another TIMESTAMP column, or of a column cast to " +
+        "TIMESTAMP, that the join condition bounds, as Spark 4.4 and earlier do. This can emit " +
+        "outer join rows too early and lose matches. A new checkpoint records false. A " +
+        "checkpoint written before this conf existed restores true, so that a query restarted " +
+        "from it keeps the eviction of its earlier version in every micro-batch, including one " +
+        "that it runs again after a failure, until the query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -11450,6 +11466,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def exchangeReuseEnabled: Boolean = getConf(EXCHANGE_REUSE_ENABLED)
 
   def subqueryReuseEnabled: Boolean = getConf(SUBQUERY_REUSE_ENABLED)
+
+  def insertVariantCanonicalizationEnabled: Boolean =
+    getConf(INSERT_VARIANT_CANONICALIZATION_ENABLED)
 
   def rewriteCountDistinctConditionalEnabled: Boolean =
     getConf(REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED)
