@@ -219,6 +219,8 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
 
     // Ensure the message does not contain the removed ANSI bypass suggestion
     val e = intercept[SparkArithmeticException] {
+      sql("select CAST('66666666666666.666' AS DECIMAL(8, 1))").collect()
+    }
     assert(e.getCondition === "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT")
     assert(!e.getMessage.contains("spark.sql.ansi.enabled"))
     assert(!e.getMessage.contains("to \"false\" to bypass"))
