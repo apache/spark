@@ -86,7 +86,8 @@ class ForeachWrite[T](
           case Left(enc) =>
             val boundEnc = enc.resolveAndBind(
               toAttributes(inputSchema),
-              SparkSession.getActiveSession.get.sessionState.analyzer)
+              SparkSession.getActiveSession.get.sessionState.analyzer,
+              inputAnalyzed = true)
             boundEnc.createDeserializer()
           case Right(func) =>
             func
