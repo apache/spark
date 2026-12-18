@@ -4959,6 +4959,82 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-50593: a both-sides reduce through a transform argument stays co-partitioned") {
+    // The first join lays `plainXY` out on `bucket(12, x + y)`. The second keys on `x + y = id`
+    // against `bucket(8, id)`: both take the key as the transform's argument and reduce together
+    // onto 4 buckets, compared over one placeholder column. The plan check and a join of two such
+    // layouts compare them the same way.
+    createTable("k12", Array(Column.create("id1", LongType)), Array(bucket(12, "id1")))
+    sql("INSERT INTO testcat.ns.k12 VALUES " + (0 until 24).map(i => s"($i)").mkString(", "))
+    createTable("plainXY", Array(Column.create("x", LongType), Column.create("y", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.plainXY VALUES " +
+      (0 until 24).map(i => s"(${i / 2}, ${i - i / 2})").mkString(", "))
+    createTable("q8", Array(Column.create("id", LongType)), Array(bucket(8, "id")))
+    sql("INSERT INTO testcat.ns.q8 VALUES " + (0 until 24).map(i => s"($i)").mkString(", "))
+    val join =
+      """SELECT k.id1, p.x, p.y, q.id FROM testcat.ns.k12 k
+        |JOIN testcat.ns.plainXY p ON k.id1 = p.x + p.y
+        |JOIN testcat.ns.q8 q ON p.x + p.y = q.id""".stripMargin
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val df = sql(join)
+        checkAnswer(df, (0 until 24).map(i =>
+          Row(i.toLong, (i / 2).toLong, (i - i / 2).toLong, i.toLong)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).size == 1, s"AQE $aqe")
+        assert(satisfiesRequirements(df.queryExecution.executedPlan), s"AQE $aqe")
+        val self = sql(
+          s"WITH j AS ($join) SELECT a.x, a.y, b.id FROM j a JOIN j b ON a.x + a.y = b.x + b.y")
+        assert(self.collect().length == 24)
+        assert(collectAllShuffles(self.queryExecution.executedPlan).size == 1, s"AQE $aqe")
+      }
+    }
+  }
+
+  test("SPARK-50593: a self-reducing transform of the shared key is not reduced") {
+    // The first join lays `plainXY` out on `self_reduce(x + y)`, and the second pairs it with
+    // `self_reduce(id)` on `x + y = id`. Both take the key as the transform's argument, so over
+    // that key they are one function, read as they stand: neither side is reduced by the
+    // self-reducer. `sr2` holds an id the others do not, so the key lists differ and the branch
+    // that pushes common partition values, which asks for the reducers, runs.
+    withFunction(SelfReduceFunction) {
+      createTable("sr1", Array(Column.create("id1", LongType)),
+        Array(Expressions.apply("self_reduce", Expressions.column("id1"))))
+      sql("INSERT INTO testcat.ns.sr1 VALUES " + (0 until 6).map(i => s"($i)").mkString(", "))
+      createTable("plainXY", Array(Column.create("x", LongType), Column.create("y", LongType)),
+        Array.empty)
+      sql("INSERT INTO testcat.ns.plainXY VALUES " +
+        (0 until 6).map(i => s"(${i / 2}, ${i - i / 2})").mkString(", "))
+      createTable("sr2", Array(Column.create("id", LongType)),
+        Array(Expressions.apply("self_reduce", Expressions.column("id"))))
+      sql("INSERT INTO testcat.ns.sr2 VALUES " + (0 until 8).map(i => s"($i)").mkString(", "))
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          val df = sql(
+            """SELECT k.id1, p.x, p.y, q.id FROM testcat.ns.sr1 k
+              |JOIN testcat.ns.plainXY p ON k.id1 = p.x + p.y
+              |JOIN testcat.ns.sr2 q ON p.x + p.y = q.id""".stripMargin)
+          checkAnswer(df, (0 until 6).map(i =>
+            Row(i.toLong, (i / 2).toLong, (i - i / 2).toLong, i.toLong)))
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).size == 1, s"AQE $aqe:\n$plan")
+          assert(collectAllGroupPartitions(plan).forall(_.reducers.isEmpty), s"AQE $aqe:\n$plan")
+          assert(satisfiesRequirements(plan), s"AQE $aqe:\n$plan")
+        }
+      }
+    }
+  }
+
   test("SPARK-62561: a one-side shuffle's identity layout is not shuffled again on a re-plan") {
     // A one-side shuffle builds its partition expression over the shuffled side's own join key,
     // which can be over several columns, so `keyPositions` maps that layout to nothing. A re-plan
@@ -11689,10 +11765,19 @@ class KeyGroupedPartitioningSuite
     val careless = b(bucketLike("bucket", reduce = true), 8)
     val silent = b(bucketLike("other.bucket", reduce = false), 12)
     assert(careless.reducers(silent).isDefined, "test setup: one direction alone reduces")
-    assert(careless.pairReducers(silent) == ((None, None)))
-    assert(!careless.isCompatible(silent))
-    assert(silent.pairReducers(careless) == ((None, None)))
-    assert(!silent.isCompatible(careless))
+    val appender = new LogAppender("a reducer vetoed while the literal types differ")
+    withLogAppender(appender, loggerNames = Seq(classOf[TransformExpression].getName),
+        level = Some(Level.INFO)) {
+      assert(careless.pairReducers(silent) == ((None, None)))
+      assert(!careless.isCompatible(silent))
+      assert(silent.pairReducers(careless) == ((None, None)))
+      assert(!silent.isCompatible(careless))
+    }
+    // `silent` implements no reducer, but it was not asked its generalized overload, since its
+    // literal types differ, so the line's advice to return a reducer from it would be wrong; the
+    // literal-types warning says why instead.
+    assert(!appender.loggingEvents.exists(
+      _.getMessage.getFormattedMessage.contains("does not use the reducer")))
   }
 
   test("SPARK-50593: a reducer counts only if the other direction answered") {

@@ -108,7 +108,9 @@ public interface ReducibleFunction<I, O> {
    * function answers, by returning {@code null}, and only with a reducer that satisfies
    * {@code r(f1(x)) = f2(x)}; if the other function implements no reducer for the pair, the pair
    * is not reducible, and Spark logs at INFO, once per pair of transforms, that it does not use the
-   * reducer. Dispatch order: Spark tries this generalized overload first, for every pair it asks
+   * reducer. Where the other function was not asked this overload because a literal's type, on
+   * either side, differs from the one its function declares, the warning described below says so
+   * instead. Dispatch order: Spark tries this generalized overload first, for every pair it asks
    * about. It asks only when a join may reduce its keys (see
    * {@code spark.sql.sources.v2.bucketing.allowCompatibleTransforms.enabled}), and not for a pair
    * of one function whose result types agree (see the class documentation).

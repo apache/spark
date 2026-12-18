@@ -384,8 +384,9 @@ case class TransformExpression(
    * direction counts only if the other direction answered, by returning a reducer or `null`: a
    * one-side reduce is right only for a reducer that satisfies `r(f1(x)) = f2(x)`, and a two-sided
    * one such as a gcd of bucket counts, read as one-sided, would pair keys from two different
-   * spaces. A direction that implements no reducer, or was not asked because its literal types
-   * differ, says nothing about whether the other is one-sided, so the pair is `(None, None)`.
+   * spaces. A direction that implements no reducer, or was not asked because a literal's type on
+   * either side differs, says nothing about whether the other is one-sided, so the pair is
+   * `(None, None)`.
    *
    * Also `(None, None)` when either side has no identity, since a reduce could be neither recorded
    * (`reducedTogetherWith`) nor reported for it; [[reducerOutcome]] refuses such a pair before
@@ -400,11 +401,14 @@ case class TransformExpression(
       : (Option[Reducer[_, _]], Option[Reducer[_, _]]) = {
     import TransformExpression._
     (reducerOutcome(other), other.reducerOutcome(this)) match {
-      case (Reducible(_), Unimplemented | LiteralTypesDiffer) =>
-        logOneDirection(this, other)
+      // A direction that was not asked the generalized overload, since a literal's type on either
+      // side differs, gets the literal-types warning (`reducerOutcome`), so only a direction that
+      // implements none gets the line that says it does.
+      case (Reducible(_), back @ (Unimplemented | LiteralTypesDiffer)) =>
+        if (back == Unimplemented) logOneDirection(this, other)
         (None, None)
-      case (Unimplemented | LiteralTypesDiffer, Reducible(_)) =>
-        logOneDirection(other, this)
+      case (forth @ (Unimplemented | LiteralTypesDiffer), Reducible(_)) =>
+        if (forth == Unimplemented) logOneDirection(other, this)
         (None, None)
       case (o1, o2) => (reducerOf(o1), reducerOf(o2))
     }
@@ -500,8 +504,9 @@ case class TransformExpression(
    * identity; this fails rather than leave reduced keys looking raw. Unreachable, since
    * `pairReducers` returns no reducer for a pair where either side has none. A planner-built
    * transform can lack one, e.g. `bucket(4, b + c)` from `createPartitioning` or a broadcast
-   * join's expansion, so that guard, not the scan's `supportsExpressions`, is what keeps this from
-   * failing.
+   * join's expansion, so that guard, and `KeyedShuffleSpec.reducersBothWays` recording the pair it
+   * asked (over a placeholder column where the pair compared only over the shared key), not
+   * the scan's `supportsExpressions`, is what keeps this from failing.
    */
   def reducedTogetherWith(other: TransformExpression): TransformExpression =
     (functionId, other.functionId) match {

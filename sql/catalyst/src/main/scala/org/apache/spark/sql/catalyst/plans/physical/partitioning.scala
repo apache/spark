@@ -2321,7 +2321,9 @@ case class CoalescedHashShuffleSpec(
  *                          reduces, that is the other side's transform and its data type matches
  *                          the reduced keys. When both sides reduce, no transform describes the
  *                          keys, and this is this side's own expression marked with the pairing
- *                          that reduced it (`TransformExpression.reducedWith`). Stored as-is from
+ *                          that reduced it (`TransformExpression.reducedWith`): the pair as
+ *                          `reducersBothWays` asked it, which is over a placeholder column where
+ *                          the pair compared only over the shared key. Stored as-is from
  *                          the expression pair that produced the reducer; the only structural
  *                          consumer, `GroupPartitionsExec`, rebuilds it over each reported
  *                          `KeyedPartitioning`'s own argument in `outputPartitioning` and
@@ -2675,6 +2677,28 @@ case class KeyedShuffleSpec(
   }
 
   /**
+   * What `read` gives for `left` and `right` as they are, or, where both take the shared key as
+   * their transform's argument (`argumentsAreTheKey`) and `read` gives nothing for them as they
+   * are, for the two rebuilt over that key (`overSharedKey`). The admission check, the check of a
+   * pair an earlier reduce produced, and the reduce itself all read a pair through this, so the
+   * three compare it the same way. As they are first, so a pair that compares as it is records and
+   * keeps the identities it has.
+   */
+  private def readOverSharedKey[A](
+      left: TransformExpression,
+      right: TransformExpression,
+      argumentsAreTheKey: Boolean)(
+      read: (TransformExpression, TransformExpression) => Option[A]): Option[A] =
+    read(left, right).orElse {
+      if (argumentsAreTheKey) {
+        val (l, r) = overSharedKey(left, right)
+        read(l, r)
+      } else {
+        None
+      }
+    }
+
+  /**
    * The two specs this side and `other` co-partition on, each projected onto the positions where
    * the two meet, or `None` when no join can be planned on them. Both are unprojected specs
    * (`EnsureRequirements.createKeyedShuffleSpecs`); a projection in the result becomes that side's
@@ -2832,7 +2856,12 @@ case class KeyedShuffleSpec(
       // side, which holds raw values. `allowReduce` does not enter here: these keys are in one
       // space already, and nothing reduces them again.
       (left, right) match {
-        case (l: TransformExpression, r: TransformExpression) => l.hasSameReducedKeys(r)
+        // A reduce through a transform argument recorded the pair over the shared key
+        // (`reducersBothWays`), so the pair compares that way here too.
+        case (l: TransformExpression, r: TransformExpression) =>
+          readOverSharedKey(l, r, argumentsAreTheKey) { (a, b) =>
+            Option.when(a.hasSameReducedKeys(b))(())
+          }.isDefined
         case _ => false
       }
     } else {
@@ -2848,11 +2877,10 @@ case class KeyedShuffleSpec(
             }
           // Where both take the shared key as their argument, a pair that does not compare as it
           // is, e.g. over two argument shapes, compares as two functions of that key, see
-          // `overSharedKey`. `reducersBothWays` falls back the same way, so the two agree.
-          compatible(left, right) || (argumentsAreTheKey && {
-            val (l, r) = overSharedKey(left, right)
-            compatible(l, r)
-          })
+          // `readOverSharedKey`.
+          readOverSharedKey(left, right, argumentsAreTheKey) { (l, r) =>
+            Option.when(compatible(l, r))(())
+          }.isDefined
         // The reduce evaluates the transform rebuilt over the identity side's column, see
         // `canEvaluate`.
         // A transform with a null or complex literal parameter is reduced onto nothing, as for a
@@ -3045,14 +3073,18 @@ case class KeyedShuffleSpec(
           // admits it. A both-sides reduce then records that pair, so the reduced keys stay marked
           // even for a transform with no identity of its own.
           case (e1: TransformExpression, e2: TransformExpression) =>
-            val asTheyAre = e1.pairReducers(e2)
+            // The pair the reduce is asked of, and the reducers it found: as they are, or over the
+            // shared key (`readOverSharedKey`). A pair that reads as it stands over the shared key
+            // has nothing to reduce, as above.
             val (c1, c2, (thisReducer, otherReducer)) =
-              if (asTheyAre == ((None, None)) && argumentsMeet(i, other, i)) {
-                val (l, r) = overSharedKey(e1, e2)
-                (l, r, if (l.readsAsItStands(r)) (None, None) else l.pairReducers(r))
-              } else {
-                (e1, e2, asTheyAre)
-              }
+              readOverSharedKey(e1, e2, argumentsMeet(i, other, i)) { (l, r) =>
+                if (l.readsAsItStands(r)) {
+                  Some((l, r, (Option.empty[Reducer[_, _]], Option.empty[Reducer[_, _]])))
+                } else {
+                  val reducers = l.pairReducers(r)
+                  Option.when(reducers != ((None, None)))((l, r, reducers))
+                }
+              }.getOrElse((e1, e2, (None, None)))
 
             val thisResult = thisReducer.map { reducer =>
               if (otherReducer.isEmpty) {
