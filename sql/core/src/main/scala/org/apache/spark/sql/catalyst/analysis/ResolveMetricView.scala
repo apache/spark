@@ -271,7 +271,8 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
         }
 
         // step 3: resolve the measure references in Aggregate node
-        withDimensions match {
+        // Share reader grouping keys with selected copies before analyzing definitions separately.
+        PullOutNondeterministic(withDimensions) match {
           case aggregate: Aggregate =>
             val referencedIds = aggregate.aggregateExpressions.flatMap(_.collect {
               case AggregateExpression(Measure(a: AttributeReference), _, _, _, _) => a.exprId

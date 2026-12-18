@@ -784,6 +784,41 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  gridTest("SPARK-63014: nondeterministic reader grouping shares selected expressions")(
+    Seq(false, true)) { groupByOrdinal =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.GROUP_BY_ORDINAL.key -> "true",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_group_source") {
+        withView("mv_group_metrics") {
+          // A single input partition keeps the seeded random buckets stable.
+          sql("CREATE TABLE mv_group_source USING parquet AS " +
+            "SELECT id AS k, id AS v FROM range(0, 100, 1, 1)")
+          createMetricView("mv_group_metrics", MetricView(
+            "0.1", AssetSource("mv_group_source"), None, Seq(
+              Column("key", DimensionExpression("k"), 0),
+              Column("total", MeasureExpression("sum(v)"), 1))))
+          val bucket = "CAST(rand(7) * 2 AS INT)"
+          val grouping = if (groupByOrdinal) "1" else bucket
+          val ordinary = sql(s"SELECT $bucket AS bucket, $bucket AS duplicate_bucket, " +
+            s"sum(v) AS total FROM mv_group_source GROUP BY $grouping")
+          checkAnswer(ordinary, Seq(Row(0, 0, 2249L), Row(1, 1, 2701L)))
+          checkAnswer(
+            sql(s"SELECT $bucket AS bucket, $bucket AS duplicate_bucket, " +
+              s"MEASURE(total) AS total FROM mv_group_metrics GROUP BY $grouping"),
+            ordinary)
+        }
+      }
+    }
+  }
+
   gridTest("SPARK-63014: definition expansion retains time-window child plans")(
     Seq("dimension", "measure")) { scenario =>
     withSQLConf(
