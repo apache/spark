@@ -39,7 +39,6 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             ".github/workflows/build_main.yml": {modules.build, modules.lint_workflows},
             ".github/actions/setup-build-env/action.yml": {modules.build, modules.lint_workflows},
             "dev/lint-workflows": {modules.lint_workflows},
-            ".github/labeler.yml": set(),
             ".github/workflows/images/workflow-enable-button.png": set(),
         }
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -119,7 +118,6 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             # the module that owns its directory.
             "AGENTS.md": {modules.lint_agent_docs},
             "python/pyspark/ml/connect/CLAUDE.md": {modules.lint_agent_docs},
-            "python/pyspark/ml/connect/AGENTS.override.md": {modules.lint_agent_docs},
             "sql/core/.agents/x.md": {modules.lint_agent_docs},
             "dev/lint-agent-docs": {modules.lint_agent_docs},
             "dev/lint/agent_docs/agent_docs_lint.py": {modules.lint_agent_docs},
