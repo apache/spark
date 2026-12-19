@@ -124,7 +124,7 @@ class FunctionResolution(
   private def builtinFastPathSafe: Boolean =
     CatalogManager.isBuiltinFirstOnPath(sqlResolutionPathEntriesForAnalysis)
 
-  private def resolutionCandidates(nameParts: Seq[String]): Seq[Seq[String]] = {
+  private[analysis] def resolutionCandidates(nameParts: Seq[String]): Seq[Seq[String]] = {
     if (nameParts.size == 1) {
       // Built lazily so an early-returning consumer (built-in hit, routed direct-star owner walk)
       // skips concatenating the unused PATH suffix; consumers walk candidates in order.

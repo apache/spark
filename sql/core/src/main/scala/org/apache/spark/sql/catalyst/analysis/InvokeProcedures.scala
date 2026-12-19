@@ -22,14 +22,15 @@ import scala.jdk.CollectionConverters.IteratorHasAsScala
 import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, GenericInternalRow, Grouping, GroupingID, SubqueryExpression, WindowExpression, WindowFunction}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, GenericInternalRow, Grouping, GroupingID, Literal, SubqueryExpression, WindowExpression, WindowFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{Call, CommandResult, LocalRelation, LogicalPlan, OneRowRelation, PlanHelper, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
+import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, SqlScriptingErrors}
 import org.apache.spark.sql.execution.LocalTableScanExec
+import org.apache.spark.sql.execution.command.SQLStoredProcedure
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.ArrayImplicits._
 
@@ -50,22 +51,26 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
         PlanHelper.specialExpressionsInUnsupportedOperator(c).isEmpty &&
         !c.args.exists(hasGroupingOrWindowFunctionWithoutOver) =>
       if (allowSubqueryArguments) checkSubqueries(c)
-      val procedure = c.procedure match {
-        case ResolvedBoundProcedure(_, _, p) => p
-      }
-      session.sessionState.optimizer.execute(c) match {
-        case Call(_: ResolvedBoundProcedure, args, _) =>
-          invoke(procedure, args, c)
-        case optimized =>
-          // A rule such as `ExtractPythonUDFs` can add an operator under the `Call` to evaluate an
-          // argument. Such an argument reads the output of that operator and does not fold.
-          optimized match {
-            case Call(_, args, _) => checkFoldable(procedure, args)
-            case _ =>
+      c.procedure match {
+        case procedure: ResolvedBoundSQLProcedure =>
+          if (!SQLConf.get.getConf(SQLConf.SQL_SCRIPTING_ENABLED)) {
+            throw SqlScriptingErrors.sqlScriptingNotEnabled(c.origin)
           }
-          // Even if every argument folds, invoking the procedure would ignore the operator under
-          // the `Call`, so the plan is still unexpected.
-          throw SparkException.internalError("Unexpected plan for optimized CALL statement")
+          // Evaluate the original arguments as a projection, so Python UDF extraction can add its
+          // required operators there instead of underneath CALL.
+          val args = evaluateSQLArguments(procedure, c.args)
+          invokeSQLProcedure(procedure, args, c)
+        case ResolvedBoundProcedure(_, _, procedure) =>
+          session.sessionState.optimizer.execute(c) match {
+            case Call(_: ResolvedBoundProcedure, args, _, _) => invoke(procedure, args, c)
+            case optimized =>
+              // An operator introduced under CALL cannot be ignored during invocation.
+              optimized match {
+                case Call(_, args, _, _) => checkFoldable(procedure, args)
+                case _ =>
+              }
+              throw SparkException.internalError("Unexpected plan for optimized CALL statement")
+          }
       }
   }
 
@@ -127,6 +132,60 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
     }
   }
 
+  private def evaluateSQLArguments(
+      bound: ResolvedBoundSQLProcedure,
+      args: Seq[Expression]): Seq[Expression] = {
+    val evaluated = new Array[Expression](args.length)
+    val inputArgs = args.zip(bound.parameters).zipWithIndex.collect {
+      case ((arg, param), index) if param.mode() != ProcedureParameter.Mode.OUT => index -> arg
+    }
+    args.zip(bound.parameters).zipWithIndex.foreach {
+      case ((_, param), index) if param.mode() == ProcedureParameter.Mode.OUT =>
+        evaluated(index) = Literal.create(null, param.dataType())
+      case ((arg, _), index) if inputArgs.forall(_._2.foldable) => evaluated(index) = arg
+      case _ =>
+    }
+    if (!inputArgs.forall(_._2.foldable)) {
+      val expressions = inputArgs.map { case (index, arg) =>
+        Alias(arg, s"procedure_input_$index")()
+      }
+      val input = org.apache.spark.sql.classic.Dataset.ofRows(
+        session.asInstanceOf[org.apache.spark.sql.classic.SparkSession],
+        Project(expressions, OneRowRelation())).collect().head
+      inputArgs.zipWithIndex.foreach { case ((index, _), inputIndex) =>
+        evaluated(index) = Literal.create(input.get(inputIndex), bound.parameters(index).dataType())
+      }
+    }
+    evaluated.toSeq
+  }
+
+  private def invokeSQLProcedure(
+      bound: ResolvedBoundSQLProcedure,
+      args: Seq[Expression],
+      call: Call): LogicalPlan = {
+    val procedure = SQLStoredProcedure.fromStoredProcedure(bound.procedure)
+    checkFoldable(procedure.ident.funcName, bound.parameters, args)
+    if (args.size != call.scalarWritebackTargets.size) {
+      throw SparkException.internalError("Missing scalar writeback targets for SQL procedure")
+    }
+    val input = new GenericInternalRow(
+      args.zip(bound.parameters).zip(call.scalarWritebackTargets).map {
+        case ((arg, param), target) =>
+          val value = if (param.mode() == ProcedureParameter.Mode.OUT) null else arg.eval()
+          ScalarProcedureArg(value, target.map(_.variable))
+      }.toArray[Any])
+    val relations = procedure.call(input).asScala.map(toRelation).toSeq
+    relations match {
+      case Nil =>
+        CommandResult(Seq.empty, call, LocalTableScanExec(Seq.empty, Seq.empty, None), Seq.empty)
+      case Seq(relation: LocalRelation) =>
+        CommandResult(relation.output, call,
+          LocalTableScanExec(relation.output, relation.data, None), relation.data)
+      case _ =>
+        throw SparkException.internalError("Unexpected SQL procedure results")
+    }
+  }
+
   private def toRelation(scan: Scan): LogicalPlan = scan match {
     case s: LocalScan =>
       val attrs = DataTypeUtils.toAttributes(s.readSchema)
@@ -144,13 +203,19 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
   }
 
   private def checkFoldable(procedure: BoundProcedure, args: Seq[Expression]): Unit = {
+    checkFoldable(procedure.name, procedure.parameters.toSeq, args)
+  }
+
+  private def checkFoldable(
+      name: String,
+      parameters: Seq[ProcedureParameter],
+      args: Seq[Expression]): Unit = {
     // An argument that does not fold even after optimization, such as a nondeterministic
     // expression or, with the legacy config, a scalar subquery the optimizer cannot inline, cannot
     // be evaluated here.
-    args.zip(procedure.parameters).foreach { case (arg, param) =>
+    args.zip(parameters).foreach { case (arg, param) =>
       if (!arg.foldable) {
-        throw QueryCompilationErrors.nonFoldableArgumentError(
-          procedure.name, param.name, param.dataType)
+        throw QueryCompilationErrors.nonFoldableArgumentError(name, param.name, param.dataType)
       }
     }
   }

@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AssignmentUtils, EliminateSubqueryAliases, FieldName, NamedRelation, PartitionSpec, ProcedureReference, ResolvedBoundProcedure, ResolvedIdentifier, ResolveSchemaEvolution, TypeCheckResult, UnresolvedAttribute, UnresolvedException, UnresolvedProcedure, ViewSchemaMode}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AssignmentUtils, EliminateSubqueryAliases, FieldName, NamedRelation, PartitionSpec, ProcedureReference, ResolvedBoundProcedure, ResolvedBoundSQLProcedure, ResolvedIdentifier, ResolvedSQLProcedure, ResolveSchemaEvolution, TypeCheckResult, UnresolvedAttribute, UnresolvedException, UnresolvedProcedure, ViewSchemaMode}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.catalog.{FunctionResource, RoutineLanguage}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.{ordinalNumber, toSQLExpr}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.write.{DeltaWrite, RowLevelOperation, RowLevelOperationTable, SupportsDelta, Write}
@@ -1876,6 +1877,35 @@ case class DropFunction(
 }
 
 /**
+ * The logical plan of CREATE PROCEDURE. Parameter metadata contains mode, default, and comment;
+ * codeLiteral retains the original validated SQL body. Only invoker rights are supported.
+ */
+case class CreateProcedure(
+    child: LogicalPlan,
+    paramText: Option[String],
+    paramSchema: Option[StructType],
+    codeLiteral: Option[String],
+    comment: Option[String],
+    collation: Option[String],
+    isDeterministic: Option[Boolean],
+    language: RoutineLanguage,
+    ignoreIfExists: Boolean,
+    replace: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): CreateProcedure =
+    copy(child = newChild)
+}
+
+/**
+ * The logical plan of the DROP PROCEDURE command.
+ */
+case class DropProcedure(
+    child: LogicalPlan,
+    ifExists: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): DropProcedure =
+    copy(child = newChild)
+}
+
+/**
  * The logical plan of the SHOW FUNCTIONS command.
  */
 case class ShowFunctions(
@@ -2533,11 +2563,15 @@ case class CloseCursor(cursor: Expression) extends LeafCommand
 
 /**
  * The logical plan of the CALL statement.
+ *
+ * @param scalarWritebackTargets Caller variables for scalar OUT/INOUT parameters, in declaration
+ *                               order and independent of argument coercion.
  */
 case class Call(
     procedure: LogicalPlan,
     args: Seq[Expression],
-    execute: Boolean = true)
+    execute: Boolean = true,
+    scalarWritebackTargets: Seq[Option[ScalarWritebackTarget]] = Nil)
   extends UnaryNode with ExecutableDuringAnalysis with SupportsNonDeterministicExpression {
 
   override def output: Seq[Attribute] = Nil
@@ -2548,7 +2582,8 @@ case class Call(
    * Whether `BindProcedures` has bound the procedure and rearranged the arguments to match its
    * parameters.
    */
-  def bound: Boolean = procedure.isInstanceOf[ResolvedBoundProcedure]
+  def bound: Boolean = procedure.isInstanceOf[ResolvedBoundProcedure] ||
+    procedure.isInstanceOf[ResolvedBoundSQLProcedure]
 
   // Lets a CALL that is not invoked, such as under EXPLAIN, pass analysis with a nondeterministic
   // argument.
@@ -2558,13 +2593,15 @@ case class Call(
     require(resolved && bound, "can check arg types only after resolution and binding")
 
     val params = procedure match {
-      case ResolvedBoundProcedure(_, _, boundProcedure) => boundProcedure.parameters
+      case ResolvedBoundProcedure(_, _, boundProcedure) => boundProcedure.parameters.toSeq
+      case p: ResolvedBoundSQLProcedure => p.parameters
     }
     require(args.length == params.length, "number of args and params must match after binding")
 
     args.zip(params).zipWithIndex.collectFirst {
       case ((arg, param), idx)
-          if !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
+          if param.mode() != ProcedureParameter.Mode.OUT &&
+            !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
         DataTypeMismatch(
           errorSubClass = "UNEXPECTED_INPUT_TYPE",
           messageParameters = Map(
@@ -2578,6 +2615,10 @@ case class Call(
   override def simpleString(maxFields: Int): String = {
     procedure match {
       case p: ProcedureReference =>
+        simpleString(V2TableUtil.toQualifiedName(p.catalog, p.ident), maxFields)
+      case ResolvedSQLProcedure(catalog, ident) =>
+        simpleString(V2TableUtil.toQualifiedName(catalog, ident), maxFields)
+      case p: ResolvedBoundSQLProcedure =>
         simpleString(V2TableUtil.toQualifiedName(p.catalog, p.ident), maxFields)
       case UnresolvedProcedure(nameParts) =>
         val name = nameParts.quoted
@@ -2598,6 +2639,36 @@ case class Call(
 
   override protected def withNewChildInternal(newChild: LogicalPlan): Call =
     copy(procedure = newChild)
+}
+
+/** Resolved caller variable that receives a scalar OUT/INOUT value after CALL. */
+case class ScalarWritebackTarget(variable: VariableReference)
+
+object Call {
+  /** Returns a bare variable after removing the alias introduced by variable resolution. */
+  def scalarWritebackVariable(arg: Expression): Option[VariableReference] = arg match {
+    case variable: VariableReference => Some(variable)
+    case Alias(variable: VariableReference, _) => Some(variable)
+    case _ => None
+  }
+
+  def scalarWritebackArgMismatch(
+      index: Int,
+      arg: Expression,
+      param: ProcedureParameter): DataTypeMismatch = {
+    val fragment = for {
+      text <- arg.origin.sqlText
+      start <- arg.origin.startIndex
+      stop <- arg.origin.stopIndex
+      if start >= 0 && stop >= start && stop < text.length
+    } yield text.substring(start, stop + 1)
+    DataTypeMismatch(
+      errorSubClass = "SCALAR_WRITEBACK_ARG_NOT_VARIABLE",
+      messageParameters = Map(
+        "paramIndex" -> ordinalNumber(index),
+        "paramName" -> param.name(),
+        "inputSql" -> fragment.map(sql => "\"" + sql + "\"").getOrElse(toSQLExpr(arg))))
+  }
 }
 
 /**

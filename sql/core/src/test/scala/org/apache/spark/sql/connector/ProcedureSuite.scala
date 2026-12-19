@@ -27,13 +27,13 @@ import org.apache.spark.{SparkException, SparkNumberFormatException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{ResolvedBoundProcedure, ResolvedProcedure}
+import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, ResolvedBoundProcedure, ResolvedProcedure}
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.logical.{Call, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.Dataset
-import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, DefaultValue, Identifier, InMemoryCatalog}
+import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, DefaultValue, DelegatingCatalogExtension, Identifier, InMemoryCatalog, ProcedureCatalog}
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, Procedure, ProcedureParameter, SimpleProcedure, UnboundProcedure}
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode.{IN, INOUT, OUT}
@@ -41,6 +41,7 @@ import org.apache.spark.sql.connector.expressions.{Expression, GeneralScalarExpr
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLType, toSQLValue}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.CASE_SENSITIVE
 import org.apache.spark.sql.test.SharedSparkSession
@@ -193,7 +194,8 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     // No built-in rule leads here, but invoking the procedure would ignore the operator.
     object AddProjectUnderCall extends Rule[LogicalPlan] {
       override def apply(plan: LogicalPlan): LogicalPlan = plan.transform {
-        case c @ Call(p: ResolvedBoundProcedure, _, _) => c.copy(procedure = Project(p.output, p))
+        case c @ Call(p: ResolvedBoundProcedure, _, _, _) =>
+          c.copy(procedure = Project(p.output, p))
       }
     }
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
@@ -668,6 +670,25 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     assert(e.getMessage.contains("Unsupported parameter mode: OUT"))
   }
 
+  test("connector OUT and INOUT reject even writable variables") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "out_proc"), UnboundOutProcedure)
+    catalog.createProcedure(Identifier.of(Array("ns"), "inout_proc"), UnboundInoutProcedure)
+    sql("DECLARE VARIABLE connector_output INT DEFAULT 7")
+    try {
+      for ((statement, mode) <- Seq(
+          "CALL cat.ns.out_proc(1, connector_output)" -> "OUT",
+          "CALL cat.ns.inout_proc(connector_output)" -> "INOUT")) {
+        checkError(
+          exception = intercept[SparkException] { sql(statement) },
+          condition = "INTERNAL_ERROR",
+          parameters = Map("message" -> s"Unsupported parameter mode: $mode"))
+        checkAnswer(sql("SELECT connector_output"), Row(7))
+      }
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS connector_output")
+    }
+  }
+
   test("EXPLAIN") {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundNonExecutableSum)
     val explain1 = sql("EXPLAIN CALL cat.ns.sum(5, 5)").head().get(0)
@@ -862,6 +883,110 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
 
       // Switch catalog back to 'cat' before clean up.
       sql("USE cat")
+    }
+  }
+
+  test("SHOW and DESCRIBE combine SQL and session connector procedures") {
+    withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> classOf[ProcedureSessionCatalog].getName,
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+      spark.sessionState.catalogManager.reset()
+      try {
+        sql("CREATE PROCEDURE default.sqlproc() BEGIN END")
+        sql("CREATE SCHEMA v1_only")
+        sql("CREATE PROCEDURE v1_only.sqlproc() BEGIN END")
+        checkAnswer(sql("SHOW PROCEDURES IN spark_catalog.v1_only"),
+          Seq(Row("spark_catalog", Array("v1_only"), "v1_only", "sqlproc")))
+        checkAnswer(sql("SHOW PROCEDURES IN spark_catalog.default"),
+          Seq(Row("spark_catalog", Array("default"), "default", "connector_proc"),
+            Row("spark_catalog", Array("default"), "default", "sqlproc")))
+        checkAnswer(sql("SHOW PROCEDURES IN spark_catalog.connector_ns.child"),
+          Seq(Row("spark_catalog", Array("connector_ns", "child"), "child", "connector_proc")))
+        checkAnswer(sql("DESCRIBE PROCEDURE EXTENDED spark_catalog.default.connector_proc"),
+          Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
+            Row("Parameters:  ()")))
+        sql("CREATE PROCEDURE default.connector_proc() BEGIN SELECT 200; END")
+        checkAnswer(sql("CALL spark_catalog.default.connector_proc()"), Row(100))
+        checkAnswer(sql("DESCRIBE PROCEDURE spark_catalog.default.connector_proc"),
+          Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
+            Row("Parameters:  ()")))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS default.sqlproc")
+        sql("DROP PROCEDURE IF EXISTS default.connector_proc")
+        sql("DROP PROCEDURE IF EXISTS v1_only.sqlproc")
+        sql("DROP SCHEMA IF EXISTS v1_only")
+        spark.sessionState.catalogManager.reset()
+      }
+    }
+  }
+
+  test("SHOW CREATE rejects connector procedures without a SQL definition") {
+    withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+      catalog.createProcedure(Identifier.of(Array("ns"), "foo"), UnboundSum)
+      checkError(
+        exception = intercept[AnalysisException](sql("SHOW CREATE PROCEDURE cat.ns.foo")),
+        condition = "UNSUPPORTED_PROCEDURE_SHOW_CREATE",
+        parameters = Map.empty)
+    }
+  }
+
+  test("connector procedures are unchanged while the SQL stored procedure flag is off") {
+    withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "false") {
+      catalog.createProcedure(Identifier.of(Array("ns"), "foo"), UnboundSum)
+      checkAnswer(sql("CALL cat.ns.foo(5, 5)"), Row(10) :: Nil)
+      checkAnswer(
+        sql("SHOW PROCEDURES IN cat.ns"),
+        Row("cat", Array("ns"), "ns", "foo") :: Nil)
+      checkAnswer(
+        sql("DESCRIBE PROCEDURE cat.ns.foo"),
+        Row("Procedure:   sum") :: Row("Description: sum integers") :: Nil)
+      // The syntax of SQL stored procedures is rejected.
+      Seq("DESCRIBE PROCEDURE EXTENDED cat.ns.foo", "SHOW CREATE PROCEDURE cat.ns.foo")
+        .foreach { statement =>
+          val error = intercept[SqlScriptingException] { sql(statement) }
+          assert(error.getCondition == "PROCEDURE_NOT_SUPPORTED", statement)
+        }
+    }
+  }
+
+  test("session catalog procedures behave as before while the SQL stored procedure flag is off") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true") {
+      withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+        sql("CREATE PROCEDURE default.off_proc() BEGIN SELECT 1; END")
+      }
+      try {
+        withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "false") {
+          // The plain session catalog has no procedures, as before SQL stored procedures.
+          Seq(
+            "SHOW PROCEDURES",
+            "SHOW PROCEDURES IN spark_catalog.default",
+            "DESCRIBE PROCEDURE spark_catalog.default.off_proc").foreach { statement =>
+            checkError(
+              exception = intercept[AnalysisException](sql(statement)),
+              condition = "MISSING_CATALOG_ABILITY.PROCEDURES",
+              parameters = Map("plugin" -> "spark_catalog"))
+          }
+          withSQLConf(
+              SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key ->
+                classOf[ProcedureSessionCatalog].getName,
+              SQLConf.PATH_ENABLED.key -> "false") {
+            spark.sessionState.catalogManager.reset()
+            // A session catalog that has connector procedures lists only those.
+            checkAnswer(sql("SHOW PROCEDURES IN spark_catalog.default"),
+              Seq(Row("spark_catalog", Array("default"), "default", "connector_proc")))
+            checkAnswer(sql("DESCRIBE PROCEDURE spark_catalog.default.connector_proc"),
+              Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
+                Row("Parameters:  ()")))
+          }
+        }
+      } finally {
+        spark.sessionState.catalogManager.reset()
+        withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+          sql("DROP PROCEDURE IF EXISTS default.off_proc")
+        }
+      }
     }
   }
 
@@ -1536,6 +1661,40 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     override def isDeterministic: Boolean = true
     override def parameters: Array[ProcedureParameter] = Array.empty
     override def call(input: InternalRow): java.util.Iterator[Scan] = Collections.emptyIterator
+  }
+}
+
+/** A session extension with connector procedures for namespace and fallback tests. */
+class ProcedureSessionCatalog extends DelegatingCatalogExtension with ProcedureCatalog {
+  private val connectorProcedure = new SimpleProcedure {
+    override def name: String = "connector_proc"
+    override def description: String = "session connector"
+    override def isDeterministic: Boolean = true
+    override def parameters: Array[ProcedureParameter] = Array.empty
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val scan = new LocalScan {
+        override def readSchema: StructType = new StructType().add("result", IntegerType)
+        override def rows: Array[InternalRow] = Array(InternalRow(100))
+      }
+      Collections.singleton[Scan](scan).iterator()
+    }
+  }
+
+  override def listProcedures(namespace: Array[String]): Array[Identifier] = {
+    if (namespace.sameElements(Array("default")) ||
+        namespace.sameElements(Array("connector_ns", "child"))) {
+      Array(Identifier.of(namespace, "connector_proc"))
+    } else {
+      throw new NoSuchNamespaceException(namespace)
+    }
+  }
+
+  override def loadProcedure(ident: Identifier): UnboundProcedure = {
+    if (ident.name() == "connector_proc" && listProcedures(ident.namespace()).nonEmpty) {
+      connectorProcedure
+    } else {
+      null
+    }
   }
 }
 
