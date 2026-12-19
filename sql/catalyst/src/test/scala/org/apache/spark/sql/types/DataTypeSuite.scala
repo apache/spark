@@ -62,6 +62,28 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(MapType(StringType, IntegerType, true) === map)
   }
 
+  test("construct a SqlObjectType") {
+    val fields = Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", ArrayType(StringType)))
+    val objectType = SqlObjectType(fields)
+
+    assert(objectType === SqlObjectType(fields.clone()))
+    assert(objectType.hashCode === SqlObjectType(fields.clone()).hashCode)
+    assert(objectType !== StructType(fields))
+    assert(objectType.toString === "SqlObjectType(StructField(a,IntegerType,false)," +
+      "StructField(b,ArrayType(StringType,true),true))")
+    assert(objectType.simpleString === "object<a:int,b:array<string>>")
+    assert(objectType.simpleString(1) === "object<a:int,... 1 more fields>")
+    assert(objectType.catalogString === "object<a:int,b:array<string>>")
+    assert(objectType.sql === "OBJECT<a: INT NOT NULL, b: ARRAY<STRING>>")
+
+    val emptyObject = SqlObjectType(Array.empty)
+    assert(emptyObject.simpleString === "object<>")
+    assert(emptyObject.catalogString === "object<>")
+    assert(emptyObject.sql === "OBJECT<>")
+  }
+
   test("construct with add") {
     val struct = (new StructType)
       .add("a", IntegerType, true)
@@ -208,6 +230,76 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(arrayType.existsRecursively(_.isInstanceOf[MapType]))
     assert(arrayType.existsRecursively(_.isInstanceOf[ArrayType]))
     assert(!arrayType.existsRecursively(_.isInstanceOf[IntegerType]))
+  }
+
+  test("SqlObjectType recursive helpers") {
+    val metadata = new MetadataBuilder().putString("key", "value").build()
+    val nestedObject = SqlObjectType(Array(
+      StructField("value", LongType, nullable = false, metadata)))
+    val objectType = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(StringType, nestedObject, valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+
+    val nullableObject = objectType.asNullable
+    val nullableStruct = nullableObject.fields.head.dataType.asInstanceOf[StructType]
+    val nullableArray = nullableStruct.fields.head.dataType.asInstanceOf[ArrayType]
+    val nullableMap = nullableArray.elementType.asInstanceOf[MapType]
+    val nullableNestedObject = nullableMap.valueType.asInstanceOf[SqlObjectType]
+    assert(nullableObject.fields.head.nullable)
+    assert(nullableStruct.fields.head.nullable)
+    assert(nullableArray.containsNull)
+    assert(nullableMap.valueContainsNull)
+    assert(nullableNestedObject.fields.head.nullable)
+    assert(nullableObject.fields.head.metadata === metadata)
+    assert(nullableStruct.fields.head.metadata === metadata)
+    assert(nullableNestedObject.fields.head.metadata === metadata)
+
+    assert(objectType.existsRecursively(_ == nestedObject))
+    assert(objectType.existsRecursively(_.isInstanceOf[StructType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[ArrayType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[MapType]))
+    assert(objectType.existsRecursively(_.isInstanceOf[LongType]))
+    assert(!objectType.existsRecursively(_.isInstanceOf[DoubleType]))
+
+    val transformed = objectType.transformRecursively {
+      case _: SqlObjectType => StringType
+      case _: StructType => fail("root transformation should stop recursion")
+    }
+    assert(transformed === StringType)
+
+    // A leaf rewrite recurses through every nested type and keeps names, nullability and
+    // metadata.
+    val leafRewritten = objectType.transformRecursively {
+      case LongType => IntegerType
+    }
+    val expectedLeafRewrite = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(
+                StringType,
+                SqlObjectType(Array(
+                  StructField("value", IntegerType, nullable = false, metadata))),
+                valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+    assert(leafRewritten === expectedLeafRewrite)
   }
 
   test("SPARK-36224: Backwards compatibility test for NullType.json") {
@@ -413,6 +505,15 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     StructField("c", DoubleType, nullable = false, metadata)))
   checkDataTypeFromJson(structType)
   checkDataTypeFromDDL(structType)
+
+  val objectType = SqlObjectType(Array(
+    StructField(
+      "nested",
+      ArrayType(SqlObjectType(Array(
+        StructField("value", MapType(StringType, IntegerType), nullable = false, metadata))),
+        containsNull = false),
+      nullable = false)))
+  checkDataTypeFromJson(objectType)
 
   test("fromJson throws an exception when given type string is invalid") {
     checkError(

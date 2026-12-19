@@ -761,7 +761,8 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       // A struct of its fields.
       "FileType" -> Sized(Seq(FileType()), stringFloor),
       // Internal types that no column or expression gives an aggregate.
-      "ObjectType" -> NotAnInput)
+      "ObjectType" -> NotAnInput,
+      "SqlObjectType" -> NotAnInput)
     val discovered = concreteDataTypeClasses()
     assert(discovered.contains("UserDefinedType") && discovered.contains("StringType") &&
       discovered.contains("DecimalType"), discovered)
