@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, LeftSin
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Expand, Filter, LocalRelation, LogicalPlan, WithCTE}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructType}
 
 /**
  * Unit tests for constant propagation in expressions.
@@ -613,21 +613,18 @@ class ConstantPropagationSuite extends PlanTest {
       }
       // Then the equalities are also ordered as since SPARK-60983: `i = 0`, after the conjunct
       // that the constants fold to TRUE, does not count as one that can fail, so the written
-      // order is kept. `10 / zero` makes the condition fail to fold once `zero` is in. The
-      // conjunct reads `i` and `id` under an addition of INTs, which `ExprUtils.isTotalOperator`
-      // rejects in ANSI mode whatever the values of its operands, so the constants fold the whole
-      // addition, to 2.
+      // order is kept. `10 / zero` makes the condition fail to fold once `zero` is in.
       val withZero = projected.select($"s", $"id", $"x", $"i", Literal(0.0).as("zero"))
       checkOrdered(withZero,
         $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L &&
-          ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) + 1 === 2 && $"i" === 0 &&
+          ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1 && $"i" === 0 &&
           $"id" === 7L,
         $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L && $"i" === 0 &&
           $"id" === 7L)
       // Where the condition folds, `id = 7` goes first, as `i = 0`, after the conjunct that it
       // folds to TRUE, can fail.
       checkOrdered(projected,
-        $"x" > 0L && ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) + 1 === 2 &&
+        $"x" > 0L && ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1 &&
           $"i" === 0 && $"id" === 7L,
         $"id" === 7L && $"x" > 0L && $"i" === 0)
 
@@ -1001,31 +998,35 @@ class ConstantPropagationSuite extends PlanTest {
       // Also after a cast of a boolean to a number, after `x = 2` folds `x > 0` away.
       val toInt = Cast($"f", IntegerType, evalMode = EvalMode.ANSI)
       checkOrdered(relation, $"x" > 0 && toInt > 0 && $"x" === 2, toInt > 0 && $"x" === 2)
-      // The operands under such a cast are now rewritten, as for the same conjunct without the
-      // cast: here `y` has no constant, so the whole cast can not fold, but `x > 1` under it
-      // becomes TRUE.
+      // The cast can not fail, so the constants go into the operands under it, as for the same
+      // conjunct without the cast: `x > 1` becomes TRUE, while `y` keeps the cast.
       checkOrdered(relation, ($"x" > 1 && $"y" > 0).cast(IntegerType) === 1 && $"x" === 2,
         ($"y" > 0).cast(IntegerType) === 1 && $"x" === 2)
-      // But a cast that a part under it that can fail keeps from being rewritten is folded as a
-      // whole with the constants in, if that does not fail, as one that can fail is: here
-      // `10 / i` fails to fold with `i = 0` in, and keeps `id > 5`, which decides whether it runs,
-      // but the whole cast folds to 1, so the conjunct goes, also where `10 / zero` makes the
-      // condition fail to fold.
-      val conjunct = ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1
-      val withZero = projected.select($"s", $"id", $"x", $"i", Literal(0.0).as("zero"))
-      checkOrdered(withZero,
-        $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L && conjunct &&
-          $"i" === 0 && $"id" === 7L,
-        $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L && $"i" === 0 &&
-          $"id" === 7L)
-      // And where the condition folds, it is replaced with what it folds to.
-      checkOrdered(projected, $"x" > 0L && conjunct && $"i" === 0 && $"id" === 7L,
-        $"id" === 7L && $"x" > 0L && $"i" === 0)
-      // Also another operator that can not fail, here a NOT, with a part that can fail under it.
+      // But where a part under the cast can fail, the whole cast is first folded with the
+      // constants in, as before, if that does not fail: `10 / i` fails to fold with `i = 0` in
+      // and would keep `id > 5`, which decides whether it runs, but the cast folds to 1, so the
+      // conjunct goes. The SPARK-61437 test above checks this with `10 / zero` failing to fold.
       val ids = LocalRelation($"id".long, $"i".int)
       checkOrdered(ids,
-        Not($"id" > 5L || tenDividedBy($"i") > 1.0) === false && $"i" === 0 && $"id" === 7L,
+        ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1 && $"i" === 0 &&
+          $"id" === 7L,
         $"i" === 0 && $"id" === 7L)
+      // Where the whole cast fails to fold, the constants go into the operands under it as far as
+      // they can: `id > 5` after `10 / i` becomes TRUE, so the conjunct goes.
+      checkOrdered(ids,
+        (tenDividedBy($"i") > 1.0 || $"id" > 5L).cast(IntegerType) === 1 && $"i" === 0 &&
+          $"id" === 7L,
+        $"i" === 0 && $"id" === 7L)
+      // Not a cast that can fail, which is kept as before: TRUE overflows `DECIMAL(1, 1)`.
+      val toDecimal = Cast($"id" > 5L, DecimalType(1, 1), evalMode = EvalMode.ANSI)
+      checkOrdered(ids, toDecimal === Literal(Decimal(0), DecimalType(1, 1)) && $"id" === 7L,
+        $"id" === 7L && toDecimal === Literal(Decimal(0), DecimalType(1, 1)))
+      // Only such a cast: another operator that can not fail, here a NOT, still keeps the
+      // operand that decides whether the part runs.
+      checkOrdered(ids,
+        Not($"id" > 5L || tenDividedBy($"i") > 1.0) === false && $"i" === 0 && $"id" === 7L,
+        $"i" === 0 && $"id" === 7L &&
+          ($"id" <= 5L && tenDividedBy($"i") <= 1.0) === false)
     }
   }
 

@@ -651,9 +651,6 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * fail here, and [[moveEqualitiesFirst]] can then move the equalities ahead of a conjunct over
    * it. The constants of `foldOnly`, which [[replaceConstantsInPlace]] puts in elsewhere
    * afterwards, go only into such a whole expression that folds.
-   * An expression that can not fail but holds a part that can, other than an AND, OR, COALESCE
-   * or IN, is also first folded as a whole with the constants in, if that evaluates without an
-   * error, as the part can keep the attributes of the operands that decide whether it runs.
    */
   private def replaceConstants(
       condition: Expression,
@@ -670,20 +667,22 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       def replace(e: Expression): Expression = e match {
         case a: AttributeReference if canReplace(a) => constantsMap(a)
         case _: And | _: Or | _: Coalesce | _: In => replaceOperands(e, replace)
-        case _ if ExprUtils.isTotalOperator(e) =>
-          // A part under it that can fail keeps its attributes, and those of the operands that
-          // decide whether it runs, so first fold it as a whole, as an expression that can fail,
-          // e.g. `CAST(id > 5 OR 10 / i > 1 AS INT)` to 1 for `id = 7` and `i = 0`.
-          (if (ExprUtils.canEvaluateUnconditionally(e)) None else foldWhole(e))
-            .getOrElse(e.mapChildren(replace))
-        case _ => foldWhole(e).getOrElse(e)
-      }
-      def foldWhole(e: Expression): Option[Expression] =
-        if (e.references.nonEmpty && e.references.forall(canFold)) {
+        // A cast between a boolean and a number is first folded as a whole, as before SPARK-63112
+        // made it one that can not fail in ANSI mode: under it, a part that can fail keeps its
+        // attributes and those of the operands that decide whether it runs, e.g. `id > 5` in
+        // `CAST(id > 5 OR 10 / i > 1 AS INT)` for `id = 7` and `i = 0`, which folds to 1, and the
+        // kept conjunct can fail where the original does not (see TODO(SPARK-61861) in
+        // `replaceOperands`).
+        case c: Cast if Cast.isBetweenBooleanAndNumber(c.child.dataType, c.dataType) &&
+            c.references.nonEmpty && c.references.forall(canFold) =>
+          fold(c.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
+            .getOrElse(c.mapChildren(replace))
+        case _ if ExprUtils.isTotalOperator(e) => e.mapChildren(replace)
+        case _ if e.references.nonEmpty && e.references.forall(canFold) =>
           fold(e.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
-        } else {
-          None
-        }
+            .getOrElse(e)
+        case _ => e
+      }
       b.mapChildren(replace)
     }
     def replaceInCondition(e: Expression): Expression = e match {

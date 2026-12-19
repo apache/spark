@@ -824,7 +824,7 @@ object Cast extends QueryErrorsBase {
   // rejects it. To a decimal of a negative scale, 1 and 0 both round to 0, e.g. to 0E+2 for
   // DECIMAL(3, -2), without overflowing, so unlike `canNullSafeCastToDecimal`, which asks whether
   // the value is kept, this accepts it.
-  private def isBetweenBooleanAndNumber(from: DataType, to: DataType): Boolean =
+  private[catalyst] def isBetweenBooleanAndNumber(from: DataType, to: DataType): Boolean =
     (from, to) match {
       case (_: NumericType, BooleanType) => true
       case (BooleanType, d: DecimalType) => d.precision > d.scale
