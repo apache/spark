@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions.variant
 
 import scala.util.control.NonFatal
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -93,8 +93,8 @@ object VariantExpressionEvalUtils {
 
   /**
    * Parse a JSONPath for a variant manipulation function. Throws `INVALID_VARIANT_PATH` on a
-   * malformed path, or on the empty (root `$`) path unless `allowRoot` is set (as
-   * `variant_array_append` does, since `$` refers to the root array there).
+   * malformed path, on a path with `[*]`, or on the empty (root `$`) path unless `allowRoot` is
+   * set (as `variant_array_append` does, since `$` refers to the root array there).
    */
   def parseVariantPath(
       pathValue: String,
@@ -104,7 +104,7 @@ object VariantExpressionEvalUtils {
     val parsed = VariantPathParser.parse(pathValue, legacyPathBackslashAsLiteral).getOrElse {
       throw QueryExecutionErrors.invalidVariantPath(pathValue, functionName)
     }
-    if (!allowRoot && parsed.isEmpty) {
+    if ((!allowRoot && parsed.isEmpty) || parsed.contains(ArrayWildcardExtraction)) {
       throw QueryExecutionErrors.invalidVariantPath(pathValue, functionName)
     }
     parsed
@@ -140,6 +140,8 @@ object VariantExpressionEvalUtils {
     segments.map {
       case ObjectExtraction(key) => new VariantBuilder.ObjectKeySegment(key)
       case ArrayExtraction(index) => new VariantBuilder.ArrayIndexSegment(index)
+      case ArrayWildcardExtraction =>
+        throw SparkException.internalError("Unexpected `[*]` in a variant manipulation path.")
     }
   }
 

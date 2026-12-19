@@ -1951,12 +1951,14 @@ jsonPathFirstPart
     : jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     ;
 
 jsonPathParts
     : DOT jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     | LEFT_BRACKET identifier RIGHT_BRACKET
     ;
 
