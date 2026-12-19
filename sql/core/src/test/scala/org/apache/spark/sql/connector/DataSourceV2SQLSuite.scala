@@ -2979,6 +2979,78 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62892: UPDATE and MERGE INTO TABLE: v1 table with a CHAR column") {
+    withTable("tbl") {
+      sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("UPDATE tbl SET id = 1")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "UPDATE TABLE"))
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("MERGE INTO tbl USING source ON tbl.id = source.id WHEN MATCHED THEN DELETE")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "MERGE INTO TABLE"))
+    }
+  }
+
+  test("SPARK-62892: UPDATE TABLE: view renaming a column of a table with a CHAR column") {
+    withTable("tbl") {
+      withTempView("v") {
+        sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+        sql("CREATE TEMPORARY VIEW v AS SELECT id AS pk, c FROM tbl")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("UPDATE v SET pk = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map("tableName" -> "`unknown`", "operation" -> "UPDATE TABLE"))
+      }
+    }
+  }
+
+  test("SPARK-62892: UPDATE TABLE: view computing or reordering columns of a table with a " +
+    "CHAR column") {
+    withTable("tbl") {
+      withTempView("v1", "v2") {
+        sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+        sql("CREATE TEMPORARY VIEW v1 AS SELECT id + 1 AS id, c FROM tbl")
+        sql("CREATE TEMPORARY VIEW v2 AS SELECT c, id FROM tbl")
+        Seq("v1", "v2").foreach { v =>
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException] {
+              sql(s"UPDATE $v SET id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map("tableName" -> "`unknown`", "operation" -> "UPDATE TABLE"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62892: UPDATE TABLE: v1 table with a CHAR column in a nested namespace") {
+    withSQLConf("spark.sql.catalog.relcat" -> classOf[InMemoryRelationCatalog].getName) {
+      withTable("relcat.ns1.ns2.tbl") {
+        sql("CREATE TABLE relcat.ns1.ns2.tbl (id bigint, c char(3)) USING parquet")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("UPDATE relcat.ns1.ns2.tbl SET id = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`relcat`.`ns1`.`ns2`.`tbl`",
+            "operation" -> "UPDATE TABLE"))
+      }
+    }
+  }
+
   test("rename table by ALTER VIEW") {
     withTable("testcat.ns1.new") {
       sql("CREATE TABLE testcat.ns1.ns2.old USING foo AS SELECT id, data FROM source")
