@@ -2324,6 +2324,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(cast(dec("83333333.4583333333333333333333333"), YearMonthIntervalType(YEAR)),
       Period.ofMonths(1000000001))
 
+    // MINUTE, 34 digits and negative: the exact product is -100000001.4999...96 microseconds,
+    // while the 34-digit one was -100000001.5, which HALF_UP rounded to -100000002.
+    checkEvaluation(
+      cast(dec("-1.666666691666666666666666666666666"), DayTimeIntervalType(MINUTE)),
+      micros(-100000001L))
+
     // SECOND: 34 digits was already exact, while 35 and 38 digits used to round up to ...679.
     Seq("123456789012.3456784999999999999999", "123456789012.34567849999999999999999",
       "123456789012.34567849999999999999999999").foreach { seconds =>
