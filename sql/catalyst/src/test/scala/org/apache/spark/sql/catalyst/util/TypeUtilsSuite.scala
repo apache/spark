@@ -145,4 +145,26 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
       TypeUtils.failUnsupportedDataType(nested, SQLConf.get)
     }
   }
+
+  test("failIfFileTypeDisabled checks only the FILE type") {
+    val nested = StructType(StructField("f", ArrayType(FileType.external)) :: Nil)
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.TIME_TYPE_ENABLED.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      Seq(FileType.external, FileType(), nested).foreach { dt =>
+        checkError(
+          exception = intercept[org.apache.spark.sql.AnalysisException] {
+            TypeUtils.failIfFileTypeDisabled(dt, SQLConf.get)
+          },
+          condition = "UNSUPPORTED_FILE_TYPE",
+          parameters = Map.empty)
+      }
+      TypeUtils.failIfFileTypeDisabled(TimeType(), SQLConf.get)
+      TypeUtils.failIfFileTypeDisabled(TimestampNTZNanosType(9), SQLConf.get)
+    }
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      TypeUtils.failIfFileTypeDisabled(nested, SQLConf.get)
+    }
+  }
 }
