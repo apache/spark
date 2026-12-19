@@ -31,8 +31,10 @@ if should_test_connect:
     from pyspark.sql.connect.client.retries import (
         DEFAULT_MAX_RETRY_EXCEPTION_ELAPSED_TIME,
         DefaultPolicy,
+        NoProgressBackoff,
         RetryException,
         Retrying,
+        RetryPolicy,
     )
     from pyspark.sql.tests.connect.client.test_client import (
         TestException,
@@ -367,6 +369,55 @@ class SparkConnectClientRetriesTestCase(unittest.TestCase):
         client2 = SparkConnectClient("sc://foo/;token=bar", max_retry_exception_elapsed_time=42)
         self.assertEqual(client2._max_retry_exception_elapsed_time, 42)
         self.assertEqual(client2._retrying()._max_retry_exception_elapsed_time, 42)
+
+    def test_no_progress_backoff_paces_by_the_default_policy_of_the_client(self):
+        # The pacing follows the client's default policy, whose waits are 50, 200 and 800 ms,
+        # with no bound on the attempts. The time since the request comes off each wait.
+        policies = SparkConnectClient("sc://foo/;token=bar").get_retry_policies()
+        backoff = NoProgressBackoff(policies)
+        self.assertEqual(backoff.next_wait(0), 0)
+        self.assertAlmostEqual(backoff.next_wait(0), 0.05)
+        self.assertAlmostEqual(backoff.next_wait(0.15), 0.05)
+        # A request held open for the whole 800 ms backoff waits nothing more, and the backoff
+        # does not grow: the next request that ends at once still waits 800 ms, not 3.2 s.
+        self.assertEqual(backoff.next_wait(1.0), 0)
+        self.assertAlmostEqual(backoff.next_wait(0), 0.8)
+        # Then 3.2, 12.8 and 51.2 s, and the 60 s cap from then on, each with up to 0.5 s of
+        # jitter.
+        waits = [backoff.next_wait(0) for _ in range(30)]
+        for expected, wait in zip([3.2, 12.8, 51.2], waits):
+            self.assertTrue(expected <= wait <= expected + 0.5, waits)
+        for wait in waits[3:]:
+            self.assertTrue(60 <= wait <= 60.5, waits)
+
+    def test_no_progress_backoff_prefers_default_policy_over_other_policies(self):
+        # When other policies precede DefaultPolicy, the pacing still follows DefaultPolicy.
+        custom = RetryPolicy(initial_backoff=1000, max_backoff=1000)
+        backoff = NoProgressBackoff([custom, DefaultPolicy()])
+        self.assertEqual(backoff.next_wait(0), 0)
+        for expected in [0.05, 0.2, 0.8]:
+            self.assertAlmostEqual(backoff.next_wait(0), expected)
+
+    def test_no_progress_backoff_with_no_policies_paces_by_the_default_policy(self):
+        # With no policies, the backoff is that of DefaultPolicy(): 50, 200 and 800 ms.
+        backoff = NoProgressBackoff([])
+        self.assertEqual(backoff.next_wait(0), 0)
+        for expected in [0.05, 0.2, 0.8]:
+            self.assertAlmostEqual(backoff.next_wait(0), expected)
+
+    def test_no_progress_backoff_of_an_uncapped_policy_stops_at_the_default_cap(self):
+        # A policy with no cap on its backoff, whose own waits stay at 50 ms. With the default
+        # cap that the backoff gives it, they grow by 1e6 times, so the second is the cap.
+        # No jitter.
+        policy = RetryPolicy(
+            max_retries=3, initial_backoff=50, backoff_multiplier=1e6, min_jitter_threshold=10**9
+        )
+        backoff = NoProgressBackoff([policy])
+        self.assertEqual(backoff.next_wait(0), 0)
+        self.assertAlmostEqual(backoff.next_wait(0), 0.05)
+        # Then the default policy's cap each time, past the policy's 3 retries.
+        for _ in range(5):
+            self.assertAlmostEqual(backoff.next_wait(0), 60)
 
     def test_deadline_exceeded_is_not_retried_for_non_retryable_codes(self):
         # Sanity check: ABORTED is not retried by DefaultPolicy (unless matching cluster message)
