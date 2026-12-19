@@ -23,8 +23,6 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
-import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_RELATION
 import org.apache.spark.sql.classic.{DataFrame, DataFrameReader, Dataset, DataStreamReader, SparkSession}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.graph.GraphIdentifierManager.{ExternalDatasetIdentifier, InternalDatasetIdentifier}
@@ -41,23 +39,7 @@ object FlowAnalysis {
      * @param plan The user-supplied LogicalPlan defining a flow.
      * @return A FlowFunction that attempts to analyze the provided LogicalPlan.
      */
-  def createFlowFunctionFromLogicalPlan(plan: LogicalPlan): FlowFunction =
-    createFlowFunctionFromPlanBuilder(_ => plan)
-
-  /**
-   * Creates a [[FlowFunction]] like [[createFlowFunctionFromLogicalPlan]], but that builds the
-   * LogicalPlan defining the flow each time it analyzes the flow, using `buildPlan`. `buildPlan` is
-   * passed a function that resolves the reads of datasets in a plan, like the analysis of the flow
-   * does, so that it can resolve them while it builds the plan, before it analyzes any part of the
-   * plan. A read of a dataset in the pipeline is then resolved to the dataset's current
-   * definition rather than to its table in the catalog, if one exists.
-   *
-   * @param buildPlan Builds the LogicalPlan defining a flow, given a function that resolves the
-   *                  reads of datasets in a plan.
-   * @return A FlowFunction that attempts to analyze the LogicalPlan built by `buildPlan`.
-   */
-  def createFlowFunctionFromPlanBuilder(
-      buildPlan: (LogicalPlan => LogicalPlan) => LogicalPlan): FlowFunction = {
+  def createFlowFunctionFromLogicalPlan(plan: LogicalPlan): FlowFunction = {
     (allInputs: Set[TableIdentifier],
       availableInputs: Seq[Input],
       confs: Map[String, String],
@@ -79,7 +61,7 @@ object FlowAnalysis {
       )
       val df = SQLConf.withExistingConf(ctx.flowConf) {
         confs.foreach { case (k, v) => ctx.setConf(k, v) }
-        Try(FlowAnalysis.analyze(ctx, buildPlan(resolveReads(ctx, _))))
+        Try(FlowAnalysis.analyze(ctx, plan))
       }
       FlowFunctionResult(
         requestedInputs = ctx.requestedInputs.toSet,
@@ -93,26 +75,6 @@ object FlowAnalysis {
   }
 
   /**
-   * Tags the plan that the analysis of a flow substitutes for a read of a table of the pipeline,
-   * with the table's identifier. While the flow is analyzed, the table is a placeholder without
-   * data, so a query over a tagged plan would compute its result from no data.
-   */
-  private val PIPELINE_TABLE_READ_TAG = TreeNodeTag[TableIdentifier]("pipelineTableRead")
-
-  /**
-   * Returns the identifier of a table of the pipeline that `plan` reads while a flow is analyzed,
-   * if any. See [[PIPELINE_TABLE_READ_TAG]].
-   */
-  private[sql] def pipelineTableRead(plan: LogicalPlan): Option[TableIdentifier] =
-    plan.collectFirstWithSubqueries(Function.unlift(_.getTagValue(PIPELINE_TABLE_READ_TAG)))
-
-  /** Carries a pipeline table read marker onto a plan that no longer contains its input. */
-  private[sql] def withPipelineTableRead(from: LogicalPlan, to: LogicalPlan): LogicalPlan = {
-    pipelineTableRead(from).foreach(to.setTagValue(PIPELINE_TABLE_READ_TAG, _))
-    to
-  }
-
-  /**
    * Constructs an analyzed [[DataFrame]] from a [[LogicalPlan]] by resolving Pipelines specific
    * TVFs and datasets that cannot be resolved directly by Catalyst.
    *
@@ -120,7 +82,7 @@ object FlowAnalysis {
    * the flow (e.g. in a Python REPL), so it must not depend on ambient singletons or thread-locals
    * carried over from that defining thread. The one piece of per-flow state it relies on - the
    * flow's SQL confs - is installed on the analyzing thread by
-   * [[createFlowFunctionFromPlanBuilder]] via `SQLConf.withExistingConf`, so the Catalyst analysis
+   * [[createFlowFunctionFromLogicalPlan]] via `SQLConf.withExistingConf`, so the Catalyst analysis
    * this triggers reads them through `SQLConf.get`.
    *
    * @param plan     The [[LogicalPlan]] defining a flow.
@@ -130,15 +92,6 @@ object FlowAnalysis {
       context: FlowAnalysisContext,
       plan: LogicalPlan
   ): DataFrame = {
-    Dataset.ofRows(context.spark, resolveReads(context, plan))
-  }
-
-  /**
-   * Resolves the reads of datasets in `plan`, and other Pipelines specific nodes that cannot be
-   * resolved directly by Catalyst, without analyzing the rest of the plan. Reads that were
-   * already resolved are left unchanged.
-   */
-  private def resolveReads(context: FlowAnalysisContext, plan: LogicalPlan): LogicalPlan = {
     // Users can define CTEs within their CREATE statements. For example,
     //
     // CREATE STREAMING TABLE a
@@ -157,10 +110,7 @@ object FlowAnalysis {
     val spark = context.spark
     // Traverse the user's query plan and recursively resolve nodes that reference Pipelines
     // features that the Spark analyzer is unable to resolve
-    // The traversal skips the subtrees without an unresolved relation, such as the plans of the
-    // relations of a Spark Connect plan that were already resolved.
-    val resolvedPlan = planWithInlinedCTEs.transformDownWithSubqueriesAndPruning(
-      _.containsPattern(UNRESOLVED_RELATION)) {
+    val resolvedPlan = planWithInlinedCTEs transformWithSubqueries {
         // Streaming read on another dataset
         // This branch will be hit for the following kinds of queries:
         // - SELECT ... FROM STREAM(t1)
@@ -187,7 +137,7 @@ object FlowAnalysis {
           resolved.mergeTagsFrom(u)
           resolved
       }
-    resolvedPlan
+    Dataset.ofRows(spark, resolvedPlan)
   }
 
   /**
@@ -326,13 +276,10 @@ object FlowAnalysis {
     } else {
       ctx.batchInputs += ResolvedInput(input, aliasIdentifier)
     }
-    val read = SubqueryAlias(identifier = aliasIdentifier, child = inputDF.queryExecution.logical)
-    // A table's input is a placeholder without data while the flow is analyzed. The read of a
-    // view is not tagged: the view's plan holds the tagged reads of the tables it reads.
-    if (!input.isInstanceOf[Flow]) {
-      read.setTagValue(PIPELINE_TABLE_READ_TAG, datasetIdentifier)
-    }
-    Dataset.ofRows(ctx.spark, read)
+    Dataset.ofRows(
+      ctx.spark,
+      SubqueryAlias(identifier = aliasIdentifier, child = inputDF.queryExecution.logical)
+    )
   }
 
   /**
