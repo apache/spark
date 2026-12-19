@@ -529,6 +529,35 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
     }
   }
 
+  test("LINEAR fills the infinite value next to one infinite end, in both time orders") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      Seq("ASC", "DESC").foreach { order =>
+        checkAnswer(
+          sql(s"""SELECT ts, interpolate_linear(v) OVER (ORDER BY ts $order) FROM VALUES
+                 |  (TIMESTAMP_NTZ '2026-01-01 00:00:00', CAST('Infinity' AS DOUBLE)),
+                 |  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+                 |  (TIMESTAMP_NTZ '2026-01-01 00:20:00', 5.0D)
+                 |  AS t(ts, v)""".stripMargin),
+          Seq(Row(ts(0), Double.PositiveInfinity), Row(ts(10), Double.PositiveInfinity),
+            Row(ts(20), 5.0)))
+      }
+    }
+  }
+
+  test("LINEAR keeps a DOUBLE fill between its ends when they are centuries apart") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      // The times are more than 2^53 microseconds apart, so one microsecond before the later row
+      // the fraction rounds to 1.0, and the line from 1e20 to 1 would give 0.
+      checkAnswer(
+        sql("""SELECT interpolate_linear(v) OVER (ORDER BY ts) FROM VALUES
+              |  (TIMESTAMP_NTZ '0001-01-01 00:00:00', 1e20D),
+              |  (TIMESTAMP_NTZ '9999-12-30 23:59:59.999999', NULL),
+              |  (TIMESTAMP_NTZ '9999-12-31 00:00:00', 1.0D)
+              |  AS t(ts, v)""".stripMargin),
+        Seq(Row(1e20), Row(1.0), Row(1.0)))
+    }
+  }
+
   test("a LINEAR call before or between FFILL and BFILL calls of one window") {
     withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
       // Two partitions of 2000 rows, a value every 7 rows and a NULL time every 100 rows. Only
