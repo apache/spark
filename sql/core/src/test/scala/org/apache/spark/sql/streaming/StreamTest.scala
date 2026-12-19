@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+import java.nio.file.Files
+
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
@@ -1008,6 +1011,33 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
     if (!running) { actions += StartStream() }
     addCheck()
     testStream(ds)(actions.toSeq: _*)
+  }
+
+  /**
+   * Rewrites every entry of the offset log of `checkpoint`. The checksum files are deleted,
+   * as they no longer match the edited entries.
+   */
+  protected def rewriteOffsetLog(checkpoint: File)(rewrite: String => String): Unit = {
+    new File(checkpoint, "offsets").listFiles().foreach { file =>
+      if (file.getName.endsWith(".crc")) {
+        assert(file.delete())
+      } else {
+        Files.writeString(file.toPath, rewrite(Files.readString(file.toPath)))
+      }
+    }
+  }
+
+  /**
+   * Removes a conf entry `key -> value` from every offset log entry of `checkpoint`,
+   * to simulate a checkpoint written before the conf existed.
+   */
+  protected def removeConfFromOffsetLog(checkpoint: File, key: String, value: String): Unit = {
+    rewriteOffsetLog(checkpoint) { content =>
+      val updated = content.replace(s""""$key":"$value",""", "")
+        .replace(s""","$key":"$value"""", "")
+      assert(content.contains(key) && !updated.contains(key))
+      updated
+    }
   }
 
   object AwaitTerminationTester {

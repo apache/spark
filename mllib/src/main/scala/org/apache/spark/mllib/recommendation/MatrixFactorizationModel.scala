@@ -20,7 +20,6 @@ package org.apache.spark.mllib.recommendation
 import java.io.IOException
 import java.lang.{Integer => JavaInteger}
 
-import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus
 import com.google.common.collect.{Ordering => GuavaOrdering}
 import org.apache.hadoop.fs.Path
 import org.json4s._
@@ -37,6 +36,7 @@ import org.apache.spark.mllib.util.{Loader, Saveable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.storage.StorageLevel
+import org.apache.spark.util.collection.streamlib.stream.cardinality.HyperLogLogPlus
 
 /**
  * Model representing the result of matrix factorization.

@@ -390,7 +390,7 @@ case class DataSource(
       case (dataSource: RelationProvider, None) =>
         dataSource.createRelation(sparkSession.sqlContext, caseInsensitiveOptions)
       case (_: SchemaRelationProvider, None) =>
-        throw QueryCompilationErrors.schemaNotSpecifiedForSchemaRelationProviderError(className)
+        throw QueryCompilationErrors.dataSchemaNotSpecifiedError(className)
       case (dataSource: RelationProvider, Some(schema)) =>
         val baseRelation =
           dataSource.createRelation(sparkSession.sqlContext, caseInsensitiveOptions)

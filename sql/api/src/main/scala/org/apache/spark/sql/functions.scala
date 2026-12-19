@@ -7472,9 +7472,13 @@ object functions {
   /**
    * Returns a random value with independent and identically distributed (i.i.d.) values with the
    * specified range of numbers. The provided numbers specifying the minimum and maximum values of
-   * the range must be constant. If both of these numbers are integers, then the result will also
-   * be an integer. Otherwise if one or both of these are floating-point numbers, then the result
-   * will also be a floating-point number.
+   * the range must be constant. If both of these numbers have integral types, then the result
+   * will be an integer drawn from the closed range between them, given in either order, with each
+   * integer equally likely. Otherwise the bounds are converted to DOUBLE and a value drawn
+   * between them is cast to the result type, so rounding can make the result equal max or fall
+   * outside a bound that DOUBLE or the result type cannot represent, a DECIMAL result type too
+   * narrow for the value overflows as a cast to it does, and a DOUBLE result is not finite when
+   * the difference of the bounds overflows.
    *
    * @param min
    *   Minimum value in the range. A column that evaluates to a numeric. Must be a constant.
@@ -7491,9 +7495,13 @@ object functions {
   /**
    * Returns a random value with independent and identically distributed (i.i.d.) values with the
    * specified range of numbers, with the chosen random seed. The provided numbers specifying the
-   * minimum and maximum values of the range must be constant. If both of these numbers are
-   * integers, then the result will also be an integer. Otherwise if one or both of these are
-   * floating-point numbers, then the result will also be a floating-point number.
+   * minimum and maximum values of the range must be constant. If both of these numbers have
+   * integral types, then the result will be an integer drawn from the closed range between them,
+   * given in either order, with each integer equally likely. Otherwise the bounds are converted
+   * to DOUBLE and a value drawn between them is cast to the result type, so rounding can make the
+   * result equal max or fall outside a bound that DOUBLE or the result type cannot represent, a
+   * DECIMAL result type too narrow for the value overflows as a cast to it does, and a DOUBLE
+   * result is not finite when the difference of the bounds overflows.
    *
    * @param min
    *   Minimum value in the range. A column that evaluates to a numeric. Must be a constant.
@@ -16451,7 +16459,6 @@ object functions {
    *   Affected by these public SQL configurations:
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: StructType, options: java.util.Map[String, String]): Column =
@@ -16481,7 +16488,6 @@ object functions {
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: String, options: java.util.Map[String, String]): Column = {
@@ -16507,7 +16513,6 @@ object functions {
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: Column): Column = {
@@ -16538,7 +16543,6 @@ object functions {
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   // scalastyle:on line.size.limit
   def from_xml(e: Column, schema: Column, options: java.util.Map[String, String]): Column =
@@ -16563,7 +16567,6 @@ object functions {
    *   Affected by these public SQL configurations:
    *   - `spark.sql.columnNameOfCorruptRecord`
    *   - `spark.sql.session.timeZone`
-   *   - `spark.sql.xml.variant.respectInferSchema`
    */
   def from_xml(e: Column, schema: StructType): Column =
     from_xml(e, schema, Map.empty[String, String].asJava)

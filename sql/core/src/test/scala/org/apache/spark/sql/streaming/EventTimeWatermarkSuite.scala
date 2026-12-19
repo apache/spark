@@ -850,27 +850,68 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     }
   }
 
-  test("SPARK-62479: an existing query tracks the end of the window after a restart") {
+  test("SPARK-62947: a restarted query keeps the readWindowEnd value of its checkpoint") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
     withTempDir { checkpointDir =>
       val input = MemoryStream[Int]
       val aggregated = countPerWatermarkedWindow(input)
-      // Run as earlier versions do: the watermark stays near 1970, so no window is done.
+      // Run with the old read: the watermark stays near 1970, so no window is done.
       testStream(aggregated)(
         StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
-          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false")),
+          additionalConfs = Map(key -> "false")),
         AddData(input, 100001, 100002, 100003),
         CheckNewAnswer(),
         AddData(input, 100025),
         CheckNewAnswer(),
         StopStream)
 
-      // The conf is not in the offset log, so the restarted query reads the window end and
-      // emits the window it kept in state.
+      // The offset log records false, so the restarted query keeps the old read and still
+      // does not emit the window it kept in state.
       testStream(aggregated)(
         StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
-          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true")),
+          additionalConfs = Map(key -> "true")),
         AddData(input, 100026),
+        CheckNewAnswer(),
+        assertEventStats { e => assert(e.get("watermark").startsWith("1970-")) })
+    }
+
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[Int]
+      val aggregated = countPerWatermarkedWindow(input)
+      testStream(aggregated)(
+        StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+          additionalConfs = Map(key -> "true")),
+        AddData(input, 100001, 100002, 100003),
+        CheckNewAnswer(),
+        StopStream)
+
+      // The offset log records true, so the restarted query keeps reading the window end and
+      // emits the window once the watermark passes it.
+      testStream(aggregated)(
+        StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+          additionalConfs = Map(key -> "false")),
+        AddData(input, 100025),
         CheckNewAnswer((100000, 3)))
+    }
+  }
+
+  private def assertReadWindowEndInOffsetLog(expected: String): StreamAction = Execute { q =>
+    val metadata = q.offsetLog.getLatest().get._2.metadataOpt.get
+    assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains(expected))
+  }
+
+  test("SPARK-62947: a new query on a window column reads the window end and records it") {
+    val t = 1700000000
+    withTempDir { checkpoint =>
+      val input = MemoryStream[Int]
+      testStream(countPerWatermarkedWindow(input))(
+        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+        AddData(input, t + 1, t + 2),
+        CheckNewAnswer(),
+        // The watermark is t + 30 - 10 seconds, past the end of window [t, t + 10).
+        AddData(input, t + 25),
+        CheckNewAnswer((t.toLong, 2L)),
+        assertReadWindowEndInOffsetLog("true"))
     }
   }
 
