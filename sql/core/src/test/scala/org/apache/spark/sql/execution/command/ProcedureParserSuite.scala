@@ -31,7 +31,9 @@ class ProcedureParserSuite extends AnalysisTest {
   private lazy val parser = new SparkSqlParser()
 
   private def parsePlan(sql: String) = {
-    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
       parser.parsePlan(sql)
     }
   }
@@ -194,11 +196,33 @@ class ProcedureParserSuite extends AnalysisTest {
   }
 
   test("CREATE PROCEDURE requires SQL scripting") {
-    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "false",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
       val error = intercept[SqlScriptingException] {
         parser.parsePlan("CREATE PROCEDURE p() BEGIN SELECT 1; END")
       }
       assert(error.getCondition == "UNSUPPORTED_FEATURE.SQL_SCRIPTING")
+    }
+  }
+
+  test("CREATE and DROP PROCEDURE require the SQL stored procedure flag") {
+    assert(SQLConf.SQL_STORED_PROCEDURE_ENABLED.defaultValue.contains(false))
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "false") {
+      Seq(
+        "CREATE PROCEDURE p() BEGIN SELECT 1; END",
+        "CREATE OR REPLACE PROCEDURE p() BEGIN SELECT 1; END",
+        "DROP PROCEDURE p",
+        "DROP PROCEDURE IF EXISTS p").foreach { statement =>
+        val error = intercept[SqlScriptingException] {
+          parser.parsePlan(statement)
+        }
+        assert(error.getCondition == "PROCEDURE_NOT_SUPPORTED", statement)
+        assert(error.getMessageParameters.get("sqlStoredProcedureEnabled") ==
+          "\"spark.sql.sqlStoredProcedure.enabled\"", statement)
+      }
     }
   }
 
@@ -326,7 +350,9 @@ class ProcedureParserSuite extends AnalysisTest {
   }
 
   test("parameter markers in the procedure body are substituted in the default mode") {
-    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
       val named = parser.parsePlanWithParameters(
         "CREATE PROCEDURE p() BEGIN SELECT :v; END",
         NamedParameterContext(Map("v" -> Literal(7)))).asInstanceOf[CreateProcedure]

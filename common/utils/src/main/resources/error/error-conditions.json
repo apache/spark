@@ -8061,6 +8061,12 @@
     ],
     "sqlState" : "42601"
   },
+  "PROCEDURE_NOT_SUPPORTED" : {
+    "message" : [
+      "SQL stored procedures are not supported. To enable them, set <sqlStoredProcedureEnabled> to `true`."
+    ],
+    "sqlState" : "0A000"
+  },
   "PROTOBUF_DEPENDENCY_NOT_FOUND" : {
     "message" : [
       "Could not find dependency: <dependencyName>."

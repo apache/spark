@@ -126,7 +126,8 @@ class ParseSqlSuite extends SparkFunSuite with ExpressionEvalHelper with SQLHelp
   test("parse_sql classifies CREATE and DROP PROCEDURE as routine statements") {
     withSQLConf(
         SQLConf.PARSE_SQL_ENABLED.key -> "true",
-        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true") {
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
       val create = evalStatement("CREATE PROCEDURE p() BEGIN SELECT 1; END")
       assert(create \ "parse_success" === JBool(true))
       assert(create \ "statement_identifier" === JString("CREATE ROUTINE"))
@@ -141,7 +142,8 @@ class ParseSqlSuite extends SparkFunSuite with ExpressionEvalHelper with SQLHelp
   test("parse_sql classifies CREATE PROCEDURE with an IDENTIFIER() name") {
     withSQLConf(
         SQLConf.PARSE_SQL_ENABLED.key -> "true",
-        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true") {
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
       val create = evalStatement(
         "CREATE PROCEDURE IDENTIFIER('p' || '1')() SQL SECURITY INVOKER AS BEGIN END")
       assert(create \ "parse_success" === JBool(true))
@@ -153,7 +155,8 @@ class ParseSqlSuite extends SparkFunSuite with ExpressionEvalHelper with SQLHelp
   test("parse_sql does not report the parameter markers of a CREATE PROCEDURE body") {
     withSQLConf(
         SQLConf.PARSE_SQL_ENABLED.key -> "true",
-        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true") {
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
       // A script reports the markers it needs.
       val script = evalStatement("BEGIN SELECT :v; END")
       assert(script \ "parameter_markers" ===

@@ -1144,6 +1144,7 @@ class SparkSqlAstBuilder extends AstBuilder {
 
   /** Create a logical plan for a SQL stored procedure. */
   override def visitCreateProcedure(ctx: CreateProcedureContext): LogicalPlan = withOrigin(ctx) {
+    checkSqlStoredProcedureEnabled()
     if (!conf.getConf(SQLConf.SQL_SCRIPTING_ENABLED)) {
       throw SqlScriptingErrors.sqlScriptingNotEnabled(CurrentOrigin.get)
     }
@@ -1189,8 +1190,16 @@ class SparkSqlAstBuilder extends AstBuilder {
     }
   }
 
+  /** SQL stored procedures are an opt-in feature: reject their statements while it is off. */
+  private def checkSqlStoredProcedureEnabled(): Unit = {
+    if (!conf.getConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED)) {
+      throw SqlScriptingErrors.sqlStoredProcedureNotEnabled(CurrentOrigin.get)
+    }
+  }
+
   /** Create a logical plan for DROP PROCEDURE. */
   override def visitDropProcedure(ctx: DropProcedureContext): LogicalPlan = withOrigin(ctx) {
+    checkSqlStoredProcedureEnabled()
     DropProcedure(
       withIdentClause(ctx.identifierReference(),
         createUnresolvedIdentifier(ctx.identifierReference(), _)),
