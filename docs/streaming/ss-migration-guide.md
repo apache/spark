@@ -360,6 +360,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   semi join with only such conditions keeps every row in its state. Queries restarted from
   checkpoints written by earlier Spark versions keep their previous behavior.
 
+- Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
+  without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows
+  of their pivot value in a `PIVOT` clause or `Dataset.groupBy(...).pivot(...)` where some
+  aggregate returns a value that is not numeric or boolean. A streaming aggregation restarted from
+  a checkpoint written by an earlier version keeps the `NULL`s of other pivot values that its state
+  already holds and stops adding new ones. So for groups already in its state, `array_agg`,
+  `collect_list`, and user-defined and DataSource V2 aggregate functions that use their `NULL`
+  inputs can return results that match neither the previous nor the new behavior, while
+  `collect_set` and `any_value` return either the previous or the new result. To keep the previous
+  behavior, set `spark.sql.legacy.pivot.keepNullsOfOtherPivotValues` to `true` before analyzing
+  the query on each restart; to drop the old `NULL`s, use a new checkpoint location.
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, in a new streaming query, a watermark defined on a window column, such as
