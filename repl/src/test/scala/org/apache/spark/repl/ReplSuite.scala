@@ -375,6 +375,32 @@ class ReplSuite extends SparkFunSuite {
     assertContains(debugLogMessage1, out)
   }
 
+  test("SPARK-62814: Spark context setLogLevel invalidates default level") {
+    val originalThreshold = Logging.sparkShellThresholdLevel
+    try {
+      // Initialize shell logging with default behavior and assert expected log levels.
+      Main.initializeForcefully(true, false)
+      assert(Logging.sparkShellThresholdLevel == Level.WARN)
+      assert(LogManager.getRootLogger.asInstanceOf[Logger].getLevel == Level.INFO)
+
+      // Initialize spark context and ensure log levels do not change.
+      Main.sparkContext = new SparkContext("local", "repl-test")
+      assert(Logging.sparkShellThresholdLevel == Level.WARN)
+      assert(LogManager.getRootLogger.asInstanceOf[Logger].getLevel == Level.INFO)
+
+      // Change log level and ensure only the spark shell log level is changed.
+      Main.sparkContext.setLogLevel("INFO")
+      assert(Logging.sparkShellThresholdLevel == null)
+      assert(LogManager.getRootLogger.asInstanceOf[Logger].getLevel == Level.INFO)
+    } finally {
+      Logging.sparkShellThresholdLevel = originalThreshold
+      if (Main.sparkContext != null) {
+        Main.sparkContext.stop()
+        Main.sparkContext = null
+      }
+    }
+  }
+
   test("propagation of local properties") {
     // A mock ILoop that doesn't install the SIGINT handler.
     class ILoop(out: PrintWriter) extends SparkILoop(null, out)
