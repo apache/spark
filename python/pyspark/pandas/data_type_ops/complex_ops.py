@@ -102,6 +102,14 @@ class ArrayOps(DataTypeOps):
             return _as_other_type(index_ops, dtype, spark_type)
 
 
+class FileOps(DataTypeOps):
+    """Operations on pandas-on-Spark objects with FileType."""
+
+    @property
+    def pretty_name(self) -> str:
+        return "files"
+
+
 class MapOps(DataTypeOps):
     """
     The class for binary operations of pandas-on-Spark objects with MapType.

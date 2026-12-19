@@ -44,6 +44,7 @@ from pyspark.sql.types import (
     DateType,
     DayTimeIntervalType,
     DecimalType,
+    FileType,
     FractionalType,
     IntegralType,
     MapType,
@@ -266,7 +267,7 @@ class DataTypeOps(object, metaclass=ABCMeta):
         from pyspark.pandas.data_type_ops.binary_ops import BinaryOps
         from pyspark.pandas.data_type_ops.boolean_ops import BooleanExtensionOps, BooleanOps
         from pyspark.pandas.data_type_ops.categorical_ops import CategoricalOps
-        from pyspark.pandas.data_type_ops.complex_ops import ArrayOps, MapOps, StructOps
+        from pyspark.pandas.data_type_ops.complex_ops import ArrayOps, FileOps, MapOps, StructOps
         from pyspark.pandas.data_type_ops.date_ops import DateOps
         from pyspark.pandas.data_type_ops.datetime_ops import DatetimeNTZOps, DatetimeOps
         from pyspark.pandas.data_type_ops.null_ops import NullOps
@@ -329,6 +330,8 @@ class DataTypeOps(object, metaclass=ABCMeta):
             return object.__new__(MapOps)
         elif isinstance(spark_type, StructType):
             return object.__new__(StructOps)
+        elif isinstance(spark_type, FileType):
+            return object.__new__(FileOps)
         elif isinstance(spark_type, NullType):
             return object.__new__(NullOps)
         elif isinstance(spark_type, UserDefinedType):
