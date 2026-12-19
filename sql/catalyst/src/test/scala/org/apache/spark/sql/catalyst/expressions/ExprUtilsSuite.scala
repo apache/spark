@@ -24,6 +24,7 @@ import java.util.jar.JarFile
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
@@ -572,7 +573,11 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       (LongType, Seq(Long.MinValue, 0L, Long.MaxValue)),
       (FloatType, Seq(Float.NaN, -0.0f, 0.0f, Float.MinPositiveValue, Float.NegativeInfinity)),
       (DoubleType, Seq(Double.NaN, -0.0, 0.0, Double.MinPositiveValue, Double.MaxValue)),
-      (DecimalType(38, 0), Seq(Decimal(BigDecimal("9" * 38)), Decimal(0))),
+      (DecimalType(38, 0), Seq(Decimal(BigDecimal("9" * 38)), Decimal(BigDecimal("-" + "9" * 38)),
+        Decimal(0))),
+      (DecimalType(10, 2), Seq(Decimal(BigDecimal("-99999999.99"), 10, 2),
+        Decimal(BigDecimal("0.01"), 10, 2), Decimal(BigDecimal(0), 10, 2))),
+      (DecimalType(1, 0), Seq(Decimal(-9), Decimal(0))),
       (DecimalType(38, 37), Seq(Decimal(BigDecimal("-9." + "9" * 37), 38, 37),
         Decimal(BigDecimal("0." + "0" * 36 + "1"), 38, 37), Decimal(BigDecimal(0), 38, 37))))
     numbers.foreach { case (t, values) =>
@@ -624,6 +629,18 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
             }
         }
       }
+    }
+    // Like a numeric up-cast to such a decimal, it raises only if the configuration is off when it
+    // runs.
+    val toNegativeScale = withSQLConf(
+        SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      cast(BoundReference(0, BooleanType, nullable = false), DecimalType(3, -2), EvalMode.ANSI)
+    }
+    Seq(toNegativeScale.eval(_: InternalRow),
+        GenerateUnsafeProjection.generate(Seq(toNegativeScale)).apply(_: InternalRow)).foreach {
+      run =>
+        val e = intercept[AnalysisException](run(InternalRow(true)))
+        assert(e.getCondition == "NEGATIVE_SCALE_DISALLOWED", e)
     }
   }
 
