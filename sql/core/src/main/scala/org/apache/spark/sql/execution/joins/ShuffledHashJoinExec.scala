@@ -28,6 +28,8 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.execution.{RowIterator, ScalarSubquery => ExecScalarSubquery, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
+import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.collection.{BitSet, OpenHashSet}
@@ -109,13 +111,35 @@ case class ShuffledHashJoinExec private (
       buildDataSize = longMetric("buildDataSize"))
   }
 
+  private def canSkipProbeOnEmptyBuild: Boolean = joinType match {
+    case _: InnerLike | LeftSemi => true
+    case _ => false
+  }
+
+  // Follow the streamed input through adapters and columnar transitions, but not across an
+  // exchange: only writers feeding this stage can be waiting for us to drain their input.
+  private def readsPipelinedShuffle(plan: SparkPlan): Boolean = plan match {
+    case shuffle: ShuffleExchangeExec => shuffle.pipelined
+    case stage: ShuffleQueryStageExec => readsPipelinedShuffle(stage.shuffle)
+    case _: Exchange => false
+    // A nested shuffled hash join drains its own build input during initialization.
+    case join: ShuffledHashJoinExec => readsPipelinedShuffle(join.streamedPlan)
+    case other => other.children.exists(readsPipelinedShuffle)
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
+    val drainOnEmpty = canSkipProbeOnEmptyBuild && readsPipelinedShuffle(streamedPlan)
     streamedPlan.execute().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
       // The closure captures this plan node anyway, so the builder is created in the task, as
       // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
       val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
       joinType match {
+        case _ if drainOnEmpty && hashed == EmptyHashedRelation =>
+          while (streamIter.hasNext) {
+            streamIter.next()
+          }
+          Iterator.empty
         case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
           isFullOuterJoin = true)
         case LeftOuter if buildSide.equals(BuildLeft) =>
@@ -360,6 +384,10 @@ case class ShuffledHashJoinExec private (
 
   override def needCopyResult: Boolean = true
 
+  // HashJoin calls prepareRelation while generating the probe. Reuse that same field in the
+  // partition guard rather than building a second relation from the exhausted build iterator.
+  @transient private var buildRelationTerm: String = _
+
   protected override def prepareRelation(ctx: CodegenContext): HashedRelationInfo = {
     // A scalar subquery in the keys would carry its plan along, so use its result instead, as the
     // generated code of the scalar subquery does. Its result is ready, as `produce` waits for the
@@ -369,9 +397,9 @@ case class ShuffledHashJoinExec private (
     val clsName = classOf[HashedRelation].getName
 
     // Inline mutable state since not many join operations in a task
-    val relationTerm = ctx.addMutableState(clsName, "relation",
+    buildRelationTerm = ctx.addMutableState(clsName, "relation",
       v => s"$v = $relationBuilder.build(inputs[1]);", forceInline = true)
-    HashedRelationInfo(relationTerm, keyIsUnique = false, isEmpty = false)
+    HashedRelationInfo(buildRelationTerm, keyIsUnique = false, isEmpty = false)
   }
 
   override def doProduce(ctx: CodegenContext): String = {
@@ -384,7 +412,25 @@ case class ShuffledHashJoinExec private (
       case _ => false
     }
     if (!specializedProduce) {
-      return super.doProduce(ctx)
+      val probe = super.doProduce(ctx)
+      if (!canSkipProbeOnEmptyBuild) {
+        return probe
+      }
+      val drain = if (readsPipelinedShuffle(streamedPlan)) {
+        """else {
+          |  while (inputs[0].hasNext()) {
+          |    inputs[0].next();
+          |  }
+          |}""".stripMargin
+      } else {
+        ""
+      }
+      // Guard only this producer: a fused parent may still have work after its input ends.
+      return s"""
+         |if ($buildRelationTerm != ${EmptyHashedRelation.getClass.getName}.MODULE$$) {
+         |  $probe
+         |} $drain
+       """.stripMargin
     }
 
     val HashedRelationInfo(relationTerm, _, _) = prepareRelation(ctx)
