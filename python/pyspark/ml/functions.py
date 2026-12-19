@@ -280,6 +280,16 @@ def _validate_and_transform_single_input(
     return single_input
 
 
+def _array_depth(data_type: DataType) -> int:
+    """Return the number of nested ArrayType levels, e.g. 0 for DoubleType and 2 for
+    ArrayType(ArrayType(DoubleType()))."""
+    depth = 0
+    while isinstance(data_type, ArrayType):
+        depth += 1
+        data_type = data_type.elementType
+    return depth
+
+
 def _validate_and_transform_prediction_result(
     preds: np.ndarray | Mapping[str, np.ndarray] | List[Mapping[str, Any]],
     num_input_rows: int,
@@ -294,38 +304,69 @@ def _validate_and_transform_prediction_result(
             # dictionary of columns
             predNames = list(preds.keys())
             for field in struct_rtype.fields:
-                if isinstance(field.dataType, ArrayType):
-                    if len(preds[field.name].shape) == 2:
-                        preds[field.name] = list(preds[field.name])
-                    else:
-                        raise ValueError(
-                            "Prediction results for ArrayType must be two-dimensional."
+                values = preds[field.name]
+                if len(values) != num_input_rows:
+                    raise ValueError(
+                        "Prediction results must have same length as input data: expected {} "
+                        "rows, got shape {} for field {}.".format(
+                            num_input_rows, values.shape, field.name
                         )
-                elif isinstance(field.dataType, supported_scalar_types):
-                    if len(preds[field.name].shape) != 1:
+                    )
+                if isinstance(field.dataType, ArrayType):
+                    depth = _array_depth(field.dataType)
+                    expected_ndim = depth + 1
+                    if values.ndim != expected_ndim:
                         raise ValueError(
-                            "Prediction results for scalar types must be one-dimensional."
+                            "Prediction results for field {} with return type {} must have {} "
+                            "dimensions (batch + {} array levels), got shape {}.".format(
+                                field.name,
+                                field.dataType.simpleString(),
+                                expected_ndim,
+                                depth,
+                                values.shape,
+                            )
+                        )
+                    preds[field.name] = list(values)
+                elif isinstance(field.dataType, supported_scalar_types):
+                    if values.ndim != 1:
+                        raise ValueError(
+                            "Prediction results for scalar types must be one-dimensional: "
+                            "field {} got shape {}.".format(field.name, values.shape)
                         )
                 else:
                     raise ValueError("Unsupported field type in return struct type.")
 
-                if len(preds[field.name]) != num_input_rows:
-                    raise ValueError("Prediction results must have same length as input data")
-
-        elif isinstance(preds, list) and isinstance(preds[0], dict):
+        elif isinstance(preds, list) and preds and isinstance(preds[0], dict):
             # rows of dictionaries
-            predNames = list(preds[0].keys())
             if len(preds) != num_input_rows:
-                raise ValueError("Prediction results must have same length as input data.")
+                raise ValueError(
+                    "Prediction results must have same length as input data: expected {} rows, "
+                    "got {} rows.".format(num_input_rows, len(preds))
+                )
+            predNames = list(preds[0].keys())
             for field in struct_rtype.fields:
                 if isinstance(field.dataType, ArrayType):
-                    if len(preds[0][field.name].shape) != 1:
-                        raise ValueError(
-                            "Prediction results for ArrayType must be one-dimensional."
-                        )
+                    depth = _array_depth(field.dataType)
+                    for row_index, row in enumerate(preds):
+                        shape = np.shape(row[field.name])
+                        if len(shape) != depth:
+                            raise ValueError(
+                                "Prediction results for field {} with return type {} must have {} "
+                                "dimensions per row, got shape {} at row {}.".format(
+                                    field.name,
+                                    field.dataType.simpleString(),
+                                    depth,
+                                    shape,
+                                    row_index,
+                                )
+                            )
                 elif isinstance(field.dataType, supported_scalar_types):
-                    if not np.isscalar(preds[0][field.name]):
-                        raise ValueError("Invalid scalar prediction result.")
+                    for row in preds:
+                        if not np.isscalar(row[field.name]):
+                            raise ValueError(
+                                "Invalid scalar prediction result for field {}: expected a scalar, "
+                                "got shape {}.".format(field.name, np.shape(row[field.name]))
+                            )
                 else:
                     raise ValueError("Unsupported field type in return struct type.")
         else:
@@ -345,9 +386,22 @@ def _validate_and_transform_prediction_result(
     elif isinstance(return_type, ArrayType):
         if isinstance(preds, np.ndarray):
             if len(preds) != num_input_rows:
-                raise ValueError("Prediction results must have same length as input data.")
-            if len(preds.shape) != 2:
-                raise ValueError("Prediction results for ArrayType must be two-dimensional.")
+                raise ValueError(
+                    "Prediction results must have same length as input data: expected {} rows, "
+                    "got shape {}.".format(num_input_rows, preds.shape)
+                )
+            # one dimension for the batch, plus one per nested ArrayType level
+            expected_ndim = _array_depth(return_type) + 1
+            if preds.ndim != expected_ndim:
+                raise ValueError(
+                    "Prediction results for return type {} must have {} dimensions "
+                    "(batch + {} array levels), got shape {}.".format(
+                        return_type.simpleString(),
+                        expected_ndim,
+                        expected_ndim - 1,
+                        preds.shape,
+                    )
+                )
         else:
             raise ValueError("Prediction results for ArrayType must be an ndarray.")
 
@@ -355,12 +409,18 @@ def _validate_and_transform_prediction_result(
     elif isinstance(return_type, supported_scalar_types):
         preds_array: np.ndarray = preds  # type: ignore
         if len(preds_array) != num_input_rows:
-            raise ValueError("Prediction results must have same length as input data.")
+            raise ValueError(
+                "Prediction results must have same length as input data: expected {} rows, "
+                "got shape {}.".format(num_input_rows, preds_array.shape)
+            )
         if not (
             (len(preds_array.shape) == 2 and preds_array.shape[1] == 1)
             or len(preds_array.shape) == 1
         ):
-            raise ValueError("Invalid shape for scalar prediction result.")
+            raise ValueError(
+                "Invalid shape for scalar prediction result: expected ({},) or ({}, 1), "
+                "got shape {}.".format(num_input_rows, num_input_rows, preds_array.shape)
+            )
 
         output = np.squeeze(preds_array, -1) if len(preds_array.shape) > 1 else preds_array
         return pd.Series(output).astype(output.dtype)
@@ -414,14 +474,16 @@ def predict_batch_udf(
         * a dictionary of named numpy arrays (for multiple outputs)
         * a row-oriented list of dictionaries (for multiple outputs).
 
-        For a dictionary of named numpy arrays, the arrays can only be one or two dimensional, since
-        higher dimensional arrays are not supported.  For a row-oriented list of dictionaries, each
-        element in the dictionary must be either a scalar or one-dimensional array.
+        For a dictionary of named numpy arrays, an array field has one dimension for the batch and
+        one per nested ArrayType level in the field's return type. For a row-oriented list of
+        dictionaries, each array value has one dimension per nested ArrayType level.
     return_type : :py:class:`pyspark.sql.types.DataType` or str.
         Spark SQL datatype for the expected output:
 
         * Scalar (e.g. IntegerType, FloatType) --> 1-dim numpy array.
-        * ArrayType --> 2-dim numpy array.
+        * ArrayType --> numpy array with one dimension for the batch plus one per nested
+          ArrayType level, e.g. ``ArrayType(FloatType())`` --> 2-dim and
+          ``ArrayType(ArrayType(ArrayType(FloatType())))`` --> 4-dim numpy array.
         * StructType --> dict with keys matching struct fields.
         * StructType --> list of dict with keys matching struct fields, for models like the
           `Huggingface pipeline for sentiment analysis
