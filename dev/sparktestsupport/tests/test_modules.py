@@ -308,5 +308,9 @@ class ModuleDefinitionsTests(unittest.TestCase):
     def test_udf_worker_runs_core_and_grpc_tests(self):
         self.assertEqual(
             set(modules.udf_worker.sbt_test_goals),
-            {"udf-worker-core/test", "udf-worker-grpc/test"},
+            {
+                "udf-worker-core/test",
+                "udf-worker-grpc/test",
+                "core/testOnly org.apache.spark.SparkEnvUDFDispatcherSuite",
+            },
         )
