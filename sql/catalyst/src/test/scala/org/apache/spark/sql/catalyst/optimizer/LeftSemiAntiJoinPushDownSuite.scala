@@ -421,10 +421,25 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         assert(staysAboveUnion(Optimize.execute(query(right))), right)
       }
     }
-    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUncopyableRightInput(
+    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
       query(streamingRight.where(Rand(Literal(1L)) > 0.5))))
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUncopyableRightInput(
+    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(
       query(streamingRight)))
+    // A Union input that holds a stream-stream join that the split semi join would be pushed
+    // through: the query keeps one join. A full outer join, or a stream-static join, is not.
+    val other = LocalRelation(Seq($"y".int), isStreaming = true)
+    def withInput(input: LogicalPlan): LogicalPlan = Union(Seq(left1, input))
+      .join(streamingRight, joinType = LeftSemi,
+        condition = Some($"a" === streamingRight.output.head)).analyze
+    Seq[JoinType](Inner, LeftOuter, RightOuter).foreach { joinType =>
+      assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+        left2.join(other, joinType, Some($"x" === $"y")).select($"x".as("x")))), joinType)
+    }
+    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+      left2.join(other, FullOuter, Some($"x" === $"y")).select($"x".as("x")))))
+    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinThatCannotBeSplit(withInput(
+      left2.join(testRelation1.select($"d".as("z")), Inner, Some($"x" === $"z"))
+        .select($"x".as("x")))))
   }
 
   test("Unary: LeftSemi join pushdown") {

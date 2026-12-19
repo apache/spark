@@ -122,7 +122,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     since every copy reads the timestamp of the micro-batch. A right input with a window, an
     operator that runs user code, such as a typed `map` or `mapInPandas`, or a non-deterministic
     expression, such as `rand()`, `uuid()` or `input_file_name()`, is not copied. Then every
-    stream-stream left semi join of the query stays one join over the union.
+    stream-stream left semi join of the query stays one join over the union. It also stays one
+    join when an input of the union holds a stream-stream inner or outer join, which the split
+    join would be pushed through: its output has no cutoff on the event time that the semi join
+    reads, and the query would fail to start.
   - The query decides this once, when it first starts, and the checkpoint records it. So the
     number of joins stays the same in every micro-batch and across restarts, also when the
     query changes later. If a restarted query adds a non-deterministic expression, such as

@@ -644,6 +644,27 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
+  test("a union input that is a stream-stream join keeps one join, as before") {
+    // A split semi join would be pushed below the input's join, whose output has no cutoff on t2,
+    // and the new query would fail at start with STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF.
+    // One join over the union runs, as before, and finds b's row by its own t2.
+    val mirrored = (warmup ++ Seq(lateByT1) ++ flush).map { batch =>
+      batch.copy(c = batch.a.map { case (k, _, t) => (k, 0L, t) })
+    }
+    Seq("inner", "left_outer").foreach { joinType =>
+      val query = semi("k = rk AND rt < t2", in => {
+        val c = in("c").select($"k".as("ck"), $"t2".as("ct2")).withWatermark("ct2", "0 seconds")
+        in("a").join(c, expr("k = ck AND ct2 >= t1 - interval 1000 seconds AND ct2 <= t1"),
+          joinType).select($"k", $"t1", $"t2").union(in("b"))
+      }) _
+      val result = newQuery(query, mirrored)
+      // The join of the input, and one semi join.
+      assert(result.joinsPerBatch.forall(_ == 2), (joinType, result.joinsPerBatch))
+      assert(visible(result.rows) === batchAnswer(query, mirrored), joinType)
+      assert(visible(result.rows).contains("[1,150,400]"), (joinType, result.rows))
+    }
+  }
+
   test("keeps one join across a restart") {
     val query = (in: Inputs) => in("a").union(in("b"))
       .join(in("r").filter(rand() > -1.0), expr("k = rk AND rt < t2"), "left_semi")

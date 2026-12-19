@@ -105,7 +105,7 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // return a Union in the plan of a micro-batch, and its number of children can differ between
     // micro-batches. The streaming query decides once, when it first starts, whether the copies of
     // the right input give the same rows, or differ only as in Spark 4.3 (see
-    // [[hasStatefulLeftSemiJoinWithUncopyableRightInput]]), and the checkpoint records the
+    // [[hasStatefulLeftSemiJoinThatCannotBeSplit]]), and the checkpoint records the
     // decision in the conf. This rule follows the conf only: the plan of a micro-batch holds the
     // batch timestamp, the batch of each source and, for a source without data, an empty relation
     // in place of the operators above it, so a decision made here could differ between
@@ -178,12 +178,34 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether `plan` has a stream-stream left semi join whose right input fails
-   * [[canCopyRightInput]]. `plan` is the analyzed plan of a new streaming query, with its CTEs
-   * inlined. Such a query keeps every stream-stream left semi join above a streaming Union.
+   * Whether a stream-stream left semi join in `plan` has a Union input that holds a stream-stream
+   * join of a type that [[PushLeftSemiLeftAntiThroughJoin]] pushes a semi join through. Splitting
+   * the semi join per Union input would push it below that join, where the join's output has no
+   * cutoff on the event time that the semi join's condition reads, and the query fails to start
+   * (`STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF`), as one join over the Union does not.
    */
-  def hasStatefulLeftSemiJoinWithUncopyableRightInput(plan: LogicalPlan): Boolean = plan.exists {
-    case j: Join => j.joinType == LeftSemi && j.isStateful && !canCopyRightInput(j.right)
+  private def hasUnionInputWithStatefulJoin(plan: LogicalPlan): Boolean = plan.exists {
+    case u: Union => u.children.exists(_.exists {
+      case j: Join => j.isStateful && (j.joinType match {
+        case Inner | LeftOuter | RightOuter => true
+        case _ => false
+      })
+      case _ => false
+    })
+    case _ => false
+  }
+
+  /**
+   * Whether `plan` has a stream-stream left semi join that a new query keeps as one join over a
+   * streaming Union, because a split would not be safe: its right input fails
+   * [[canCopyRightInput]], or a Union input of its left side holds a stream-stream join that the
+   * split semi join would be pushed through (see [[hasUnionInputWithStatefulJoin]]). `plan` is
+   * the analyzed plan of a new streaming query, with its CTEs inlined. Such a query keeps every
+   * stream-stream left semi join above a streaming Union.
+   */
+  def hasStatefulLeftSemiJoinThatCannotBeSplit(plan: LogicalPlan): Boolean = plan.exists {
+    case j: Join => j.joinType == LeftSemi && j.isStateful &&
+      (!canCopyRightInput(j.right) || hasUnionInputWithStatefulJoin(j.left))
     case _ => false
   }
 
