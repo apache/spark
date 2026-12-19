@@ -598,6 +598,31 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void splitPartAsciiMatchesSplitSQL() {
+    UTF8String comma = fromString(",");
+    for (String text : Arrays.asList("", "a", ",a", "a,,b,", "a,b,é,d")) {
+      UTF8String input = fromString(text);
+      UTF8String[] fields = input.splitSQL(comma, -1);
+      for (int i = 0; i < fields.length; i++) {
+        assertEquals(fields[i], splitPartAscii(input, comma, i + 1));
+      }
+      assertEquals(EMPTY_UTF8, splitPartAscii(input, comma, fields.length + 1));
+    }
+  }
+
+  @Test
+  public void splitPartAsciiRejectsInvalidArguments() {
+    UTF8String input = fromString("a|b");
+    UTF8String pipe = fromString("|");
+    for (UTF8String delimiter : Arrays.asList(
+        EMPTY_UTF8, fromString("||"), fromString("é"), fromBytes(new byte[]{(byte) 0xFF}))) {
+      assertThrows(IllegalArgumentException.class, () -> splitPartAscii(input, delimiter, 1));
+    }
+    assertThrows(IllegalArgumentException.class, () -> splitPartAscii(input, pipe, 0));
+    assertThrows(IllegalArgumentException.class, () -> splitPartAscii(input, pipe, -1));
+  }
+
+  @Test
   public void split() {
     UTF8String[] negativeAndZeroLimitCase =
       new UTF8String[]{fromString("ab"), fromString("def"), fromString("ghi"), fromString("")};
