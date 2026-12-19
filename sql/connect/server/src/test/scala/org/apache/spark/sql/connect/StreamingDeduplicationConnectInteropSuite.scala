@@ -22,6 +22,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.UUID
 
+import org.apache.spark.SparkConf
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 
@@ -39,6 +41,11 @@ import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
  * sink. See SPARK-57489.
  */
 class StreamingDeduplicationConnectInteropSuite extends SparkConnectServerTest {
+
+  // Connect sessions don't inherit the test session's shuffle partitions, so set it in the
+  // SparkConf to keep the number of state store partitions small.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.SHUFFLE_PARTITIONS.key, "5")
 
   private val rowSchema = StructType(
     Seq(
