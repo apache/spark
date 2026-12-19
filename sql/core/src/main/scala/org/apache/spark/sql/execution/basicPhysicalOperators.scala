@@ -1319,7 +1319,8 @@ case class RangeExec(range: org.apache.spark.sql.catalyst.plans.logical.Range)
  * If we change how this is implemented physically, we'd need to update
  * [[org.apache.spark.sql.catalyst.plans.logical.Union.maxRowsPerPartition]].
  */
-case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSupport {
+case class UnionExec(children: Seq[SparkPlan])
+  extends SparkPlan with CodegenSupport with PreparationConfAware {
   // updating nullability to make all the children consistent
   override def output: Seq[Attribute] = {
     children.map(_.output).transpose.map { attrs =>
@@ -1431,7 +1432,7 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
    * The SPARK-52921 candidate partitioning derived from the children, which `outputPartitioning`
    * reports when the decision says this union is not a plain concatenation. That decision comes out
    * plain on either of two grounds: `UNION_OUTPUT_PARTITIONING` being off, which is taken from the
-   * record `SnapshotUnionPreparationConf` writes rather than read here, or this coming back
+   * record `SnapshotPreparationConf` writes rather than read here, or this coming back
    * `UnknownPartitioning`. Under that conf the candidate can still be concrete while the union
    * reports unknown.
    */
@@ -1575,28 +1576,18 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
   private def stampedDecisions: Option[UnionExec.Decisions] =
     getTagValue(UnionExec.DECISIONS)
 
-  private def preparationConf: Option[UnionConfSnapshot] =
-    getTagValue(UnionExec.PREPARATION_CONF)
-
+  // The confs this node answers from until its decisions are stamped are recorded once per
+  // preparation. `SnapshotPreparationConf` does it ahead of `EnsureRequirements`, whose reads the
+  // following stamp has to agree with, and ahead of the two injected lists that can still change an
+  // exchange. Two more writers cover the rules that are folded over rather than listed: each
+  // injected columnar rule's transitions carry the record behind them, and `optimizeQueryStage`
+  // writes it on every rule result that changed the plan. `stampDecisions` does it for a node no
+  // such pass saw. Only the confs, never a partitioning: the exchanges `EnsureRequirements` adds
+  // are not there yet, so a decision taken there would freeze plain on a union whose children only
+  // become co-partitioned in it.
   private def outputPartitioningEnabled: Boolean =
     preparationConf.map(_.outputPartitioning)
       .getOrElse(conf.getConf(SQLConf.UNION_OUTPUT_PARTITIONING))
-
-  /**
-   * Records the confs this node answers from until its decisions are stamped, read once per
-   * preparation into a `UnionConfSnapshot` and passed in here. `SnapshotUnionPreparationConf` does
-   * it ahead of `EnsureRequirements`, whose reads the following stamp has to agree with, and ahead
-   * of the two injected lists that can still change an exchange. Two more writers cover the rules
-   * that are folded over rather than listed: each injected columnar rule's transitions carry the
-   * record behind them, and `optimizeQueryStage` writes it on every rule result that changed the
-   * plan. `stampDecisions` does it for a node no such pass saw. Only the confs, never
-   * a partitioning: the exchanges `EnsureRequirements` adds are not there yet, so a decision taken
-   * there would freeze plain on a union whose children only become co-partitioned in it.
-   */
-  private[execution] def recordPreparationConf(snapshot: UnionConfSnapshot): Unit =
-    if (preparationConf.isEmpty) {
-      setTagValue(UnionExec.PREPARATION_CONF, snapshot)
-    }
 
   /**
    * Fixes this node's decisions for the rest of the plan's life. Called by `StampUnionDecisions`,
@@ -1606,7 +1597,7 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
    * published, so no reader can be looking at one. Metrics and the codegen gate read it later;
    * nodes already carrying it keep it, including the copy in the codegen shell.
    */
-  private[execution] def stampDecisions(snapshot: UnionConfSnapshot): Unit =
+  private[execution] def stampDecisions(snapshot: PreparationConfSnapshot): Unit =
     if (stampedDecisions.isEmpty) {
       // A node the pass ahead of `EnsureRequirements` never saw takes that pass's value now rather
       // than the live conf, so a late barrier cannot decide from a conf changed since. Reachable
@@ -1916,9 +1907,9 @@ object UnionExec {
   /**
    * What `StampUnionDecisions` fixes on a `UnionExec`: whether it is a plain concatenation. That is
    * the one answer the confs alone do not give, since it also depends on the children. The confs
-   * themselves stay on `PREPARATION_CONF`, which a stamped node always carries. Everything else the
-   * gate asks is derived per instance, so a rule replacing a child cannot inherit an answer taken
-   * from the topology it replaced.
+   * themselves stay on `PreparationConfSnapshot.TAG`, which a stamped node always carries.
+   * Everything else the gate asks is derived per instance, so a rule replacing a child cannot
+   * inherit an answer taken from the topology it replaced.
    */
   private case class Decisions(plainUnion: Boolean)
 
@@ -1931,18 +1922,6 @@ object UnionExec {
    * that reaches execution unstamped answers from the state it sees then.
    */
   private val DECISIONS = TreeNodeTag[Decisions]("unionDecisions")
-
-  /**
-   * The [[UnionConfSnapshot]] this node answers from, and the one a stamped node's codegen gate
-   * keeps answering from. See `recordPreparationConf`. `SnapshotUnionPreparationConf` writes it
-   * before `EnsureRequirements`, and the stamp after it reads what that rule wrote, so both phases
-   * use one value; the same rule runs ahead of the two injected lists that can still change an
-   * exchange, behind each injected columnar rule's transitions, and on every rule result
-   * `optimizeQueryStage` sees changed, and `stampDecisions` writes it itself for a node no such
-   * pass saw. The tag travels onto rebuilt nodes the same way `DECISIONS` does, which is what
-   * carries it across the copies `EnsureRequirements` makes.
-   */
-  private val PREPARATION_CONF = TreeNodeTag[UnionConfSnapshot]("unionPreparationConf")
 
   /**
    * Codegen operators that return more than one RDD from `inputRDDs()`.

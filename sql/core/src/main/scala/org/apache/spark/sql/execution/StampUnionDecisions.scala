@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution
 
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -54,7 +55,7 @@ import org.apache.spark.sql.internal.SQLConf
  * exchanges; a round whose plan loses on cost is discarded whole, stamps included. A union inside a
  * stage is not revisited, since `foreach` stops at `QueryStageExec`.
  */
-class StampUnionDecisions(snapshot: UnionConfSnapshot) extends Rule[SparkPlan] {
+class StampUnionDecisions(snapshot: PreparationConfSnapshot) extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {
     plan.foreach {
       case u: UnionExec => u.stampDecisions(snapshot)
@@ -65,8 +66,10 @@ class StampUnionDecisions(snapshot: UnionConfSnapshot) extends Rule[SparkPlan] {
 }
 
 /**
- * Records the preparation's [[UnionConfSnapshot]] on each [[UnionExec]], so that every reader ahead
- * of a barrier answers from the same values the barrier will stamp.
+ * Records the preparation's [[PreparationConfSnapshot]] on each [[PreparationConfAware]] node, so
+ * that every reader ahead of a barrier answers from the same values the barrier will stamp, and a
+ * node rebuilt from a recorded one, such as the copies AQE makes when it creates query stages,
+ * reports the partitioning its parents were planned against.
  *
  * Without this, each phase samples the confs separately: `EnsureRequirements` reads what a union
  * reports under the value then, and [[StampUnionDecisions]] freezes the decision under the value
@@ -77,9 +80,9 @@ class StampUnionDecisions(snapshot: UnionConfSnapshot) extends Rule[SparkPlan] {
  *
  * The same gap opens between two injected rules: one can return a `UnionExec` of its own, which
  * carries no record yet, and a later one can plan requirements over it, build a parent over it, or
- * ask its codegen gate. [[SnapshotUnionPreparationConf.before]] closes that for the two lists whose
+ * ask its codegen gate. [[SnapshotPreparationConf.before]] closes that for the two lists whose
  * rules are listed as plain `Rule[SparkPlan]`, the AQE post-planner-strategy rules and the
- * query-stage preparation rules. [[SnapshotUnionPreparationConf.after]] closes it for the injected
+ * query-stage preparation rules. [[SnapshotPreparationConf.after]] closes it for the injected
  * columnar rules, which share one `ApplyColumnarRulesAndInsertTransitions` and so have no place
  * between them for a listed pass: the record rides on each rule's own transitions instead.
  * `AdaptiveSparkPlanExec.optimizeQueryStage` writes it on every rule result that changed the plan,
@@ -93,25 +96,27 @@ class StampUnionDecisions(snapshot: UnionConfSnapshot) extends Rule[SparkPlan] {
  *
  * Writing the tag in place is safe for the reason given on [[StampUnionDecisions]].
  */
-class SnapshotUnionPreparationConf(snapshot: UnionConfSnapshot) extends Rule[SparkPlan] {
+class SnapshotPreparationConf(snapshot: PreparationConfSnapshot) extends Rule[SparkPlan] {
   override def apply(plan: SparkPlan): SparkPlan = {
     plan.foreach {
-      case u: UnionExec => u.recordPreparationConf(snapshot)
+      case p: PreparationConfAware => p.recordPreparationConf(snapshot)
       case _ =>
     }
     plan
   }
 }
 
-object SnapshotUnionPreparationConf {
+object SnapshotPreparationConf {
   /**
    * `rules` with a snapshot pass ahead of each of them, so a `UnionExec` one rule creates carries
    * the preparation's confs before the next rule reads them. Ahead of rather than behind, so that a
    * union left by the rules listed before `rules` is covered too. `rules` is empty unless an
    * extension injected something, so this adds no pass to an ordinary preparation.
    */
-  def before(snapshot: UnionConfSnapshot, rules: Seq[Rule[SparkPlan]]): Seq[Rule[SparkPlan]] =
-    rules.flatMap(rule => Seq(new SnapshotUnionPreparationConf(snapshot), rule))
+  def before(
+      snapshot: PreparationConfSnapshot,
+      rules: Seq[Rule[SparkPlan]]): Seq[Rule[SparkPlan]] =
+    rules.flatMap(rule => Seq(new SnapshotPreparationConf(snapshot), rule))
 
   /**
    * `rules` with the same record written behind each of their transitions.
@@ -122,19 +127,19 @@ object SnapshotUnionPreparationConf {
    * and it is what a rule returns that can hold a union no pass has seen. `rules` is empty unless
    * an extension injected something.
    */
-  def after(snapshot: UnionConfSnapshot, rules: Seq[ColumnarRule]): Seq[ColumnarRule] =
-    rules.map(RecordUnionPreparationConf(_, snapshot))
+  def after(snapshot: PreparationConfSnapshot, rules: Seq[ColumnarRule]): Seq[ColumnarRule] =
+    rules.map(RecordPreparationConf(_, snapshot))
 }
 
 /**
- * Records `snapshot` on each `UnionExec` in what `inner` returns, so a union `inner` created is
- * read from the preparation's confs by the next rule in the same
- * `ApplyColumnarRulesAndInsertTransitions`. See [[SnapshotUnionPreparationConf.after]].
+ * Records `snapshot` on each [[PreparationConfAware]] node in what `inner` returns, so a node
+ * `inner` created is read from the preparation's confs by the next rule in the same
+ * `ApplyColumnarRulesAndInsertTransitions`. See [[SnapshotPreparationConf.after]].
  */
-private case class RecordUnionPreparationConf(inner: ColumnarRule, snapshot: UnionConfSnapshot)
+private case class RecordPreparationConf(inner: ColumnarRule, snapshot: PreparationConfSnapshot)
   extends ColumnarRule {
 
-  private val record = new SnapshotUnionPreparationConf(snapshot)
+  private val record = new SnapshotPreparationConf(snapshot)
 
   override def preColumnarTransitions: Rule[SparkPlan] =
     plan => record(inner.preColumnarTransitions(plan))
@@ -144,7 +149,9 @@ private case class RecordUnionPreparationConf(inner: ColumnarRule, snapshot: Uni
 }
 
 /**
- * The union confs one preparation answers from, read once and shared by every barrier in it.
+ * The confs one preparation answers from, read once and shared by every barrier in it: those of
+ * the [[UnionExec]] decisions and codegen gate, and those the output partitioning of other
+ * operators depends on.
  *
  * A barrier that read the live conf instead would let two of them disagree: an injected rule can
  * return an equivalent `UnionExec` carrying tags it set itself, and `copyTagsFrom` adds nothing to
@@ -152,14 +159,44 @@ private case class RecordUnionPreparationConf(inner: ColumnarRule, snapshot: Uni
  * own and would be stamped from whatever the conf says by then, rather than from what the exchanges
  * above it were planned against.
  */
-case class UnionConfSnapshot(
+case class PreparationConfSnapshot(
     outputPartitioning: Boolean,
     codegenEnabled: Boolean,
-    maxChildren: Int)
+    maxChildren: Int,
+    aliasCandidateLimit: Int,
+    broadcastHashJoinExpandLimit: Int)
 
-object UnionConfSnapshot {
-  def apply(conf: SQLConf): UnionConfSnapshot = UnionConfSnapshot(
+object PreparationConfSnapshot {
+  def apply(conf: SQLConf): PreparationConfSnapshot = PreparationConfSnapshot(
     outputPartitioning = conf.getConf(SQLConf.UNION_OUTPUT_PARTITIONING),
     codegenEnabled = conf.getConf(SQLConf.WHOLESTAGE_UNION_CODEGEN_ENABLED),
-    maxChildren = conf.getConf(SQLConf.WHOLESTAGE_UNION_MAX_CHILDREN))
+    maxChildren = conf.getConf(SQLConf.WHOLESTAGE_UNION_MAX_CHILDREN),
+    aliasCandidateLimit = conf.getConf(SQLConf.EXPRESSION_PROJECTION_CANDIDATE_LIMIT),
+    broadcastHashJoinExpandLimit = conf.broadcastHashJoinOutputPartitioningExpandLimit)
+
+  /**
+   * The snapshot a node answers from. A tag rather than a constructor field for the reasons given
+   * on [[StampUnionDecisions]]. `withNewChildren` and a transform rule's replacement copy it onto a
+   * rebuilt node, but `copyTagsFrom` leaves a node that already has tags of its own untouched; such
+   * a node answers from the live conf until a pass records the snapshot on it.
+   */
+  private[execution] val TAG = TreeNodeTag[PreparationConfSnapshot]("preparationConf")
+}
+
+/**
+ * A physical operator whose answers depend on confs, which it reads from the
+ * [[PreparationConfSnapshot]] recorded on it rather than from the live conf, so that a copy built
+ * after the conf changed answers like the node its parents were planned against. A node no pass
+ * has recorded yet reads the live conf.
+ */
+trait PreparationConfAware extends SparkPlan {
+
+  protected def preparationConf: Option[PreparationConfSnapshot] =
+    getTagValue(PreparationConfSnapshot.TAG)
+
+  /** Records `snapshot` unless the node carries one already, which it then keeps. */
+  private[execution] def recordPreparationConf(snapshot: PreparationConfSnapshot): Unit =
+    if (preparationConf.isEmpty) {
+      setTagValue(PreparationConfSnapshot.TAG, snapshot)
+    }
 }
