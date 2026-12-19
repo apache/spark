@@ -2821,7 +2821,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     if (inexact) {
       _ => false
     } else if (zeroBinding) {
-      _.getTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS).exists(_.nonEmpty)
+      ConstraintHelper.zeroBindingsOf(_).nonEmpty
     } else {
       _ => true
     }

@@ -96,16 +96,33 @@ private[catalyst] object ConstraintHelper {
   /** The most attributes of which [[zeroSignVariants]] tries both signs, 2^3 expressions. */
   val MAX_SIGNED_ZERO_BINDINGS = 3
 
+  /**
+   * Whether `e` carries `tag` as a mark. A literal carries only [[SIGNED_ZERO_LITERAL]], and only
+   * on a FLOAT or DOUBLE zero: a rewrite such as `transformUp` copies the tags of the node it
+   * replaces onto a result that has none, which can be a literal shared by every plan, e.g.
+   * `Literal.TrueLiteral` from [[BooleanSimplification]] folding a marked filter.
+   */
+  def hasMark(e: Expression, tag: TreeNodeTag[_]): Boolean = e match {
+    case l: Literal =>
+      tag == SIGNED_ZERO_LITERAL && ExprUtils.isFloatingZero(l) && l.containsTag(tag)
+    case _ => e.containsTag(tag)
+  }
+
   /** The ids of the [[SIGNED_ZERO_BINDINGS]] of `constraint`, which are on its root. */
   def zeroBindingsOf(constraint: Expression): Set[Long] =
-    constraint.getTagValue(SIGNED_ZERO_BINDINGS).getOrElse(Set.empty)
+    if (hasMark(constraint, SIGNED_ZERO_BINDINGS)) {
+      constraint.getTagValue(SIGNED_ZERO_BINDINGS).get
+    } else {
+      Set.empty
+    }
 
   // In two steps, as `transform` keeps a node that is equal to what its rule gives, and a zero
   // equals the one of the other sign: the zeros become attributes, which become the other zeros.
   private def negateZeros(e: Expression, ids: Set[Long]): Expression = {
     val negated = mutable.HashMap.empty[ExprId, Literal]
     val placeholders = e.transform {
-      case l: Literal if l.getTagValue(SIGNED_ZERO_LITERAL).exists(ids.contains) =>
+      case l: Literal if hasMark(l, SIGNED_ZERO_LITERAL) &&
+          ids.contains(l.getTagValue(SIGNED_ZERO_LITERAL).get) =>
         val placeholder = AttributeReference("zero", l.dataType)()
         negated(placeholder.exprId) = ExprUtils.negateZero(l)
         placeholder
@@ -122,16 +139,15 @@ private[catalyst] object ConstraintHelper {
    * sign it has: it holds a part marked [[INEXACT_SUBSTITUTION]], the ids of the zeros in it are
    * not the ones on its root, which includes a mark on a part below the root (a rule that
    * combines constraints builds a new one around the marked parts), or it has more than
-   * [[MAX_SIGNED_ZERO_BINDINGS]] of them.
+   * [[MAX_SIGNED_ZERO_BINDINGS]] of them. Marks are read by [[hasMark]].
    */
   def zeroSignVariants(constraint: Expression): Option[Seq[Expression]] = {
-    val declared = constraint.getTagValue(SIGNED_ZERO_BINDINGS).getOrElse(Set.empty[Long])
+    val declared = zeroBindingsOf(constraint)
     val used = constraint.collect {
-      case l: Literal if l.containsTag(SIGNED_ZERO_LITERAL) =>
-        l.getTagValue(SIGNED_ZERO_LITERAL).get
+      case l: Literal if hasMark(l, SIGNED_ZERO_LITERAL) => l.getTagValue(SIGNED_ZERO_LITERAL).get
     }.toSet
-    val nested = constraint.children.exists(_.exists(_.containsTag(SIGNED_ZERO_BINDINGS)))
-    if (constraint.exists(_.containsTag(INEXACT_SUBSTITUTION)) || nested || used != declared ||
+    val nested = constraint.children.exists(_.exists(hasMark(_, SIGNED_ZERO_BINDINGS)))
+    if (constraint.exists(hasMark(_, INEXACT_SUBSTITUTION)) || nested || used != declared ||
         declared.size > MAX_SIGNED_ZERO_BINDINGS) {
       None
     } else {
@@ -170,16 +186,16 @@ private[catalyst] object ConstraintHelper {
 
   /** [[holdsSubstitutedZero]] of `constraint`, which reads `constraint` once for all variants. */
   def holdsSubstitutedZero(constraint: Expression): Expression => Boolean = {
-    if (!constraint.getTagValue(SIGNED_ZERO_BINDINGS).exists(_.nonEmpty)) {
+    if (zeroBindingsOf(constraint).isEmpty) {
       _ => false
     } else {
       val written = constraint.collect {
-        case l: Literal if ExprUtils.isFloatingZero(l) && !l.containsTag(SIGNED_ZERO_LITERAL) =>
+        case l: Literal if ExprUtils.isFloatingZero(l) && !hasMark(l, SIGNED_ZERO_LITERAL) =>
           (l.dataType, ExprUtils.zeroBits(l))
       }.toSet
       simplified => simplified.exists {
         case l: Literal if ExprUtils.isFloatingZero(l) =>
-          l.containsTag(SIGNED_ZERO_LITERAL) ||
+          hasMark(l, SIGNED_ZERO_LITERAL) ||
             !written.contains((l.dataType, ExprUtils.zeroBits(l)))
         case l: Literal => l.value != null && !ExprUtils.isFloatingScalar(l.dataType) &&
           ExprUtils.holdsFloating(l.dataType)

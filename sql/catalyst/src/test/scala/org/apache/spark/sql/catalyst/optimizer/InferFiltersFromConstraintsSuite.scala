@@ -863,6 +863,42 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(!InferFiltersFromConstraints.rescuable(ExpressionSet(Seq(u === v)))(x > 5))
   }
 
+  test("SPARK-62902: a mark on a shared literal is ignored, and none is put there") {
+    val shared = Seq(Literal.TrueLiteral, Literal.FalseLiteral)
+    val tags = Seq(ConstraintHelper.INEXACT_SUBSTITUTION, ConstraintHelper.SIGNED_ZERO_BINDINGS,
+      ConstraintHelper.SIGNED_ZERO_LITERAL)
+    def clear(): Unit = shared.foreach(l => tags.foreach(l.unsetTagValue(_)))
+    clear()
+    val relation = LocalRelation($"d".double, $"y".double, $"j".int, $"x".int)
+    val Seq(d, y, j, x) = relation.output
+    def toStr(e: Expression): Expression = Cast(e, StringType)
+    // `transformUp` copies the tags of the node it replaces onto a result that has none. The
+    // variants of these simplify to TRUE and to FALSE, which the rescue does not take from the
+    // shared literals, as it would copy the marks of the constraint onto them.
+    Seq(
+      (toStr(d) === "0.0" || toStr(d) === "-0.0") || failable(y),
+      (toStr(d) === "0.0" && toStr(d) === "-0.0") || (toStr(d) === "7" && failable(y))
+    ).foreach { condition =>
+      InferOnce.execute(relation.where(condition && d === -0.0).analyze)
+      assert(shared.forall(_.isTagsEmpty), condition)
+    }
+    // A constraint that holds a shared literal is rescued as if the literal had no mark, which
+    // a rule other than this one can put there, e.g. BooleanSimplification over a marked filter.
+    val holdsTrue = EqualTo(j > 1, Literal.TrueLiteral)
+    try {
+      Literal.TrueLiteral.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+      Literal.TrueLiteral.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, Set(1L))
+      Literal.TrueLiteral.setTagValue(ConstraintHelper.SIGNED_ZERO_LITERAL, 1L)
+      val unmarked = relation.where(((failable(y) && x > 5) || holdsTrue) && x === 0).analyze
+      assert(isRescued(unmarked, holdsTrue))
+      val zeroBinding = relation.where(((failable(y) && d > 5.0) || holdsTrue) &&
+        d === -0.0).analyze
+      assert(isRescued(zeroBinding, holdsTrue))
+    } finally {
+      clear()
+    }
+  }
+
   test("SPARK-62902: a constraint is rescued only where no equality can have marked it") {
     val relation = LocalRelation($"d".double, $"e".double, $"i".int, $"j".int,
       $"a".array(DoubleType))
