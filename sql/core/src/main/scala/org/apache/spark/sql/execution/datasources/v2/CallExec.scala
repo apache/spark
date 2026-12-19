@@ -21,12 +21,13 @@ import scala.jdk.CollectionConverters.IteratorHasAsScala
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, GenericInternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.LazyTry
 
@@ -44,23 +45,21 @@ private[sql] class CallExecutionResult {
     }
     result.get
   }
+
+  /** The result if the procedure ran, without running it. */
+  def materialized: Option[Seq[LocalRelation]] = synchronized(cached).map(_.get)
 }
 
 /**
  * Physical plan node for the CALL statement. The planner creates its result cell, and all copies
  * of this node share it as a constructor argument, so they run the procedure at most once. A
  * QueryExecution plans a CALL once; the parent QueryExecution, whose command execution ran this
- * plan, then replaces the CALL in its own plan with a CallResult built from its output and rows.
+ * plan, then replaces the CALL in its own plan with a CallResult built from its result.
  *
- * Reading `output` runs the procedure, as its columns are known only after it runs. So nothing
- * may read it before `run()`, which runs inside the CALL's SQL execution: `producedAttributes` is
- * empty, unlike other commands, and whole-stage codegen skips this node. A preparation rule,
- * including one that an extension injects, must not read the `output` or `schema` of a
- * `CallExec`, or it runs the procedure during planning, outside the CALL's SQL execution. The
- * `output` is the procedure's columns rather than `Nil`, like the logical `Call`, because
- * `QueryExecution.eagerlyExecute` builds the `CallResult` from it, `V2CommandExec.result` reads
- * it to apply `spark.sql.legacy.emptyV2WriteCommandOutput`, and `HiveResult` formats the rows of
- * the `CallExec` under a `CommandResultExec`.
+ * `run()`, which runs inside the CALL's SQL execution, is the only place that runs the procedure.
+ * It materializes the procedure's columns and rows together, as the columns are known only after
+ * the procedure runs. So `output` is empty, like that of the logical `Call`, and reading the
+ * schema of the plan does not run the procedure; [[resultOutput]] has the columns once it ran.
  */
 private[sql] case class CallExec(
     procedure: BoundProcedure,
@@ -69,24 +68,27 @@ private[sql] case class CallExec(
 
   override protected def stringArgs: Iterator[Any] = Iterator(procedure, args)
 
-  // `references` and `missingInput` subtract this, so they would read `output`; a leaf with only
-  // foldable arguments produces nothing that an expression could reference.
-  override def producedAttributes: AttributeSet = AttributeSet.empty
+  override def output: Seq[Attribute] = Nil
 
-  private def relations: Seq[LocalRelation] = executionResult.get {
-    procedure.call(toInternalRow(args)).asScala.map(toRelation).toSeq
+  // The rows of a CALL have columns, which `output` does not list.
+  override protected def outputKnownOnlyAfterRun: Boolean = true
+
+  override protected def run(): Seq[InternalRow] = {
+    val relations = executionResult.get {
+      procedure.call(toInternalRow(args)).asScala.map(toRelation).toSeq
+    }
+    single(relations).map(_.data).getOrElse(Seq.empty)
   }
 
-  override def output: Seq[Attribute] = relations match {
-    case Nil => Nil
-    case Seq(relation) => relation.output
-    case _ =>
-      throw SparkException.internalError("Multi-result procedures are temporarily not supported")
+  /** The columns of the procedure's result. Valid only after the procedure ran. */
+  def resultOutput: Seq[Attribute] = executionResult.materialized match {
+    case Some(relations) => single(relations).map(_.output).getOrElse(Nil)
+    case None => throw SparkException.internalError("The result of a CALL is read before it ran")
   }
 
-  override protected def run(): Seq[InternalRow] = relations match {
-    case Nil => Seq.empty
-    case Seq(relation) => relation.data
+  private def single(relations: Seq[LocalRelation]): Option[LocalRelation] = relations match {
+    case Nil => None
+    case Seq(relation) => Some(relation)
     case _ =>
       throw SparkException.internalError("Multi-result procedures are temporarily not supported")
   }
@@ -107,6 +109,11 @@ private[sql] case class CallExec(
 }
 
 private[sql] object CallExec {
+  /** The columns of the result of the CALL that `plan`, which ran, planned. */
+  def resultOutput(plan: SparkPlan): Seq[Attribute] = plan.collectFirst {
+    case call: CallExec => call.resultOutput
+  }.getOrElse(throw SparkException.internalError(s"No CALL in the executed plan:\n$plan"))
+
   /**
    * Checks that the optimized arguments of a CALL fold, as the procedure gets their values. An
    * argument that does not fold even after optimization, such as a nondeterministic expression

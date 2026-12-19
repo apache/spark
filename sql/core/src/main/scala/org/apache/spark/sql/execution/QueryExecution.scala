@@ -48,7 +48,7 @@ import org.apache.spark.sql.connector.catalog.transactions.Transaction
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
-import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
+import org.apache.spark.sql.execution.datasources.v2.{CallExec, PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
 import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -281,18 +281,14 @@ class QueryExecution(
       tracker.setReadyForExecution()
       val (qe, result) = QueryExecution.runCommand(
         sparkSession, p, name, refreshPhaseEnabled, mode, Some(shuffleCleanupMode), Some(analyzer))
-      // A CALL statement's procedure is invoked during execution, so its result schema is only
-      // known from the executed plan; `analyzed.output` is empty for a `Call`.
-      val commandOutput = p match {
-        case _: Call => qe.executedPlan.output
-        case _ => qe.analyzed.output
-      }
       p match {
+        // The columns of a CALL are known only after its procedure ran, from the result that
+        // the procedure's run materialized together with the rows.
         case _: Call =>
-          new CallResult(commandOutput, qe.commandExecuted, qe.executedPlan,
-            result.toImmutableArraySeq)
+          new CallResult(CallExec.resultOutput(qe.executedPlan), qe.commandExecuted,
+            qe.executedPlan, result.toImmutableArraySeq)
         case _ =>
-          CommandResult(commandOutput, qe.commandExecuted, qe.executedPlan,
+          CommandResult(qe.analyzed.output, qe.commandExecuted, qe.executedPlan,
             result.toImmutableArraySeq)
       }
     }

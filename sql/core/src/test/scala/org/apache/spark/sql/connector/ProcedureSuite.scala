@@ -53,7 +53,7 @@ import org.apache.spark.sql.connector.expressions.{Expression, GeneralScalarExpr
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLType, toSQLValue}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec}
+import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec, HiveResult}
 import org.apache.spark.sql.execution.datasources.v2.CallExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.CASE_SENSITIVE
@@ -1232,7 +1232,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     val result = df.queryExecution.executedPlan.collectFirst { case c: CommandResultExec => c }.get
     val call = result.commandPhysicalPlan.asInstanceOf[CallExec]
     val copy = call.copy()
-    assert(copy.output.map(_.name) === Seq("count"))
+    assert(copy.resultOutput.map(_.name) === Seq("count"))
     assert(copy.executeCollect().length == 1)
     checkAnswer(df, Row(1) :: Nil)
     assert(InvocationCounter.count == 1)
@@ -1245,10 +1245,35 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.NON_ROOT)
     val call = qe.sparkPlan.collectFirst { case c: CallExec => c }.get
     val copy = call.copy()
-    assert(copy.output.map(_.name) === Seq("count"))
-    assert(call.output.map(_.name) === Seq("count"))
     assert(qe.executedPlan.executeCollect().length == 1)
+    assert(copy.resultOutput.map(_.name) === Seq("count"))
+    assert(call.resultOutput.map(_.name) === Seq("count"))
+    assert(copy.executeCollect().length == 1)
     assert(InvocationCounter.count == 1)
+  }
+
+  test("reading the physical plan of a CALL does not invoke the procedure") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+    val call = qe.sparkPlan.collectFirst { case c: CallExec => c }.get
+    assert(qe.sparkPlan.output.isEmpty)
+    assert(qe.sparkPlan.schema.isEmpty)
+    assert(qe.executedPlan.output.isEmpty)
+    assert(qe.executedPlan.schema.isEmpty)
+    qe.executedPlan.treeString
+    assert(InvocationCounter.count == 0)
+    intercept[SparkException](call.resultOutput)
+    qe.executedPlan.executeCollect()
+    assert(call.resultOutput.map(_.name) === Seq("count"))
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("CALL results are formatted with their columns") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    val executedPlan = sql("CALL cat.ns.sum(5, 5)").queryExecution.executedPlan
+    assert(HiveResult.hiveResultString(executedPlan) === Seq("10"))
   }
 
   test("caching a CALL before schema access reuses its result") {
