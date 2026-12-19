@@ -437,6 +437,30 @@ class LimitPushdownSuite extends PlanTest {
       Limit(3, Union(LocalLimit(3, kept), LocalLimit(3, kept))).analyze)
   }
 
+  // ORDER BY a LIMIT 3 OFFSET 2 of 6 rows: the GlobalLimit keeps the top rows after the offset,
+  // so a LocalLimit cannot replace it either. Optimized, the limit is pushed below the offset.
+  private def top3Offset2 = testRelation.orderBy($"a".asc).offset(2).limit(3)
+  private def top3Offset2Optimized =
+    GlobalLimit(3, Offset(2, LocalLimit(5, testRelation.orderBy($"a".asc))))
+
+  test("Union keeps the GlobalLimit over an Offset of a global Sort") {
+    comparePlans(
+      Optimize.execute(Union(top3Offset2, testRelation2).limit(2).analyze),
+      Limit(2, Union(LocalLimit(2, top3Offset2Optimized), LocalLimit(2, testRelation2))).analyze)
+  }
+
+  test("outer join keeps the GlobalLimit over an Offset of a global Sort on the outer side") {
+    val condition = Some("x.a".attr === "y.a".attr)
+    comparePlans(
+      Optimize.execute(top3Offset2.subquery("x").join(y, LeftOuter, condition).limit(2).analyze),
+      Limit(2, LocalLimit(2, top3Offset2Optimized.subquery("x"))
+        .join(y, LeftOuter, condition)).analyze)
+    comparePlans(
+      Optimize.execute(x.join(top3Offset2.subquery("y"), RightOuter, condition).limit(2).analyze),
+      Limit(2, x.join(LocalLimit(2, top3Offset2Optimized.subquery("y")),
+        RightOuter, condition)).analyze)
+  }
+
   test("SPARK-62092: the GlobalLimit is still removed over a local Sort") {
     val localSort = testRelation.sortBy($"a".asc).limit(5)
     comparePlans(

@@ -57,6 +57,57 @@ class InMemoryRelationSuite extends SparkFunSuite
     assert(r1.sameResult(r2))
   }
 
+  test("outputOrderingHoldsAcrossPartitions of a cached globally sorted plan") {
+    val input = spark.range(0, 20, 1, 4).selectExpr("id % 5 AS a", "id AS b")
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        // Taken from the optimized plan: with AQE the root of the cached physical plan is an
+        // AdaptiveSparkPlanExec, which does not report its partitioning.
+        val sorted =
+          InMemoryRelation(StorageLevel.MEMORY_ONLY, input.orderBy("a").queryExecution, None)
+        assert(sorted.outputOrdering.nonEmpty && sorted.outputOrderingHoldsAcrossPartitions)
+        Seq(
+          sorted.newInstance(),
+          sorted.withOutput(sorted.output.map(_.newInstance())),
+          sorted.clone(),
+          sorted.canonicalized,
+          sorted.makeCopy(sorted.productIterator.map(_.asInstanceOf[AnyRef]).toArray)
+        ).foreach { copy =>
+          assert(copy.asInstanceOf[InMemoryRelation].outputOrderingHoldsAcrossPartitions, copy)
+        }
+
+        // Sorted within each partition only.
+        val local = InMemoryRelation(
+          StorageLevel.MEMORY_ONLY, input.sortWithinPartitions("a").queryExecution, None)
+        assert(local.outputOrdering.nonEmpty && !local.outputOrderingHoldsAcrossPartitions)
+
+        // A local sort that extends the key of a range, which a Project outputs both as it is and
+        // under an alias.
+        val extended = spark.range(0, 20, 1, 4).selectExpr("id", "id AS x", "id % 3 AS p")
+          .sortWithinPartitions("id", "p")
+        val extendedRelation =
+          InMemoryRelation(StorageLevel.MEMORY_ONLY, extended.queryExecution, None)
+        assert(extendedRelation.outputOrdering.nonEmpty &&
+          extendedRelation.outputOrderingHoldsAcrossPartitions, extendedRelation)
+
+        // Dataset.cache plans the cached query in a session with some configs off.
+        Seq(input.orderBy("a") -> true, input.sortWithinPartitions("a") -> false).foreach {
+          case (df, holdsAcross) =>
+            val cached = df.cache()
+            try {
+              val relation = cached.queryExecution.withCachedData.collectFirst {
+                case r: InMemoryRelation => r
+              }.get
+              assert(relation.outputOrdering.nonEmpty &&
+                relation.outputOrderingHoldsAcrossPartitions == holdsAcross, relation)
+            } finally {
+              cached.unpersist(blocking = true)
+            }
+        }
+      }
+    }
+  }
+
   test("SPARK-59024: plan id cached name for anonymous cached tables") {
     val d = spark.range(1)
     withSQLConf(SQLConf.DATAFRAME_CACHE_PLAN_ID_NAME_ENABLED.key -> "true") {

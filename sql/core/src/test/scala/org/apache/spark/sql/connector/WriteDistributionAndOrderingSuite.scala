@@ -24,6 +24,7 @@ import java.util.Collections
 import org.apache.spark.sql.{catalyst, AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.{ApplyFunctionExpression, Cast, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan, Offset, Sort}
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{CoalescedBoundary, CoalescedHashPartitioning, HashPartitioning, RangePartitioning, UnknownPartitioning}
 import org.apache.spark.sql.connector.catalog.{Column, Identifier}
@@ -513,6 +514,48 @@ class WriteDistributionAndOrderingSuite extends DistributionAndOrderingSuiteBase
       writeCommand = command,
       // if the number of partitions is specified, we expect query to fail
       expectAnalysisException = targetNumPartitions.isDefined)
+  }
+
+  test("unspecified distribution and local sort above an offset of locally sorted rows") {
+    // A non-root offset reads its input through a single-partition shuffle whose reader fetches
+    // the blocks in random order, so the rows sorted within each partition are not sorted after
+    // it, and the write must sort them as it requires.
+    val tableOrdering = Array[SortOrder](
+      sort(FieldReference("data"), SortDirection.ASCENDING, NullOrdering.NULLS_FIRST))
+    catalog.createTable(ident, columns, Array.empty, emptyProps,
+      Distributions.unspecified(), tableOrdering, None, None)
+    val df = spark.range(0, 30, 1, 3)
+      .selectExpr("id", "CAST(id % 3 AS STRING) AS data", "DATE'2021-01-01' AS day")
+      .sortWithinPartitions("data").offset(1)
+    var writeQuery: LogicalPlan = null
+    val listener = new QueryExecutionListener {
+      override def onSuccess(funcName: String, qe: QueryExecution, durationNs: Long): Unit =
+        qe.optimizedPlan match {
+          case a: AppendData => writeQuery = a.query
+          case _ =>
+        }
+      override def onFailure(funcName: String, qe: QueryExecution, exception: Exception): Unit = {}
+    }
+    spark.listenerManager.register(listener)
+    try {
+      Seq(true, false).foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+          val writePlan = execute(df.writeTo(tableNameAsString).append())
+          assert(writeQuery match {
+            case Sort(Seq(order), false, child, _) => child.exists(_.isInstanceOf[Offset]) &&
+              order.references.map(_.name).toSeq == Seq("data")
+            case _ => false
+          }, s"The write must sort by data above the offset:\n$writeQuery")
+          assert(writePlan.outputOrdering.flatMap(_.references.map(_.name)) == Seq("data"),
+            s"The rows must reach the write sorted by data:\n$writePlan")
+        }
+      }
+    } finally {
+      spark.listenerManager.unregister(listener)
+    }
+    checkAnswer(
+      spark.table(tableNameAsString).selectExpr("count(*)", "count(DISTINCT id)"),
+      Row(58L, 29L))
   }
 
   test("unspecified distribution and no sort: append") {

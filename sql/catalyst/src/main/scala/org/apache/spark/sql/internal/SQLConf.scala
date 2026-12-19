@@ -10187,6 +10187,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_OFFSET_INHERITS_LOCAL_ORDERING =
+    buildConf("spark.sql.legacy.offsetInheritsLocalOrdering")
+      .internal()
+      .doc("When true, OFFSET reports the output ordering of its input also when that ordering " +
+        "holds only within each partition, as after SORT BY. A sort above such an OFFSET may " +
+        "then be removed, and a partitioned or bucketed write of it may skip its sort, although " +
+        "the rows are not sorted.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
     .doc(
