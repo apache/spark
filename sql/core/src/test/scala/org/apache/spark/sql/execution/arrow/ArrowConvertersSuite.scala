@@ -1435,6 +1435,44 @@ class ArrowConvertersSuite extends SharedSparkSession {
     assert(count == inputRows.length)
   }
 
+  test("empty batches do not hide rows of later batches") {
+    val schema = StructType(Seq(StructField("int", IntegerType, nullable = true)))
+    val ctx = TaskContext.empty()
+
+    def batches(rows: Seq[Int]): Seq[Array[Byte]] =
+      ArrowConverters.toBatchIterator(
+        rows.map(InternalRow(_)).iterator, schema, 5, null, true, false, ctx).toSeq
+
+    val emptyBatch = {
+      val iter = new ArrowConverters.ArrowBatchIterator(
+        Iterator.empty, schema, 5, null, true, false, ctx) {
+        override def hasNext: Boolean = true
+      }
+      iter.next()
+    }
+
+    // An empty batch in the middle, and one at the start, must both be skipped.
+    Seq(
+      batches(Seq(1, 2)) ++ Seq(emptyBatch) ++ batches(Seq(3)),
+      Seq(emptyBatch) ++ batches(Seq(1, 2, 3))).foreach { input =>
+      val output = ArrowConverters.fromBatchIterator(
+        input.iterator, schema, null, true, false, ctx)
+      assert(output.map(_.getInt(0)).toSeq === Seq(1, 2, 3))
+    }
+
+    // The same holds for batches that carry their schema.
+    def batchesWithSchema(rows: Seq[Int]): Seq[Array[Byte]] =
+      ArrowConverters.toBatchWithSchemaIterator(
+        rows.map(InternalRow(_)).iterator, schema, 5, 1024 * 1024, null, true, false).toSeq
+    val emptyWithSchema = ArrowConverters.createEmptyArrowBatch(schema, null, true, false)
+    val input = batchesWithSchema(Seq(1, 2)) ++ Seq(emptyWithSchema) ++
+      batchesWithSchema(Seq(3))
+    val (output, outputType) =
+      ArrowConverters.fromBatchWithSchemaIterator(input.iterator, ctx)
+    assert(outputType === schema)
+    assert(output.map(_.getInt(0)).toSeq === Seq(1, 2, 3))
+  }
+
   test("SPARK-57159: roundtrip arrow batches with nanosecond timestamps") {
     withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
       Seq[(DataType, String)](
