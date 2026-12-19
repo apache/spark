@@ -63,10 +63,14 @@ class SortMergeJoinEvaluatorFactory(
       val leftIter = inputs(0)
       val rightIter = inputs(1)
 
+      def bindPredicate(cond: Expression, input: Seq[Attribute]): InternalRow => Boolean = {
+        val predicate = Predicate.create(cond, input)
+        predicate.initialize(partitionIndex)
+        predicate.eval _
+      }
+
       val boundCondition: InternalRow => Boolean = {
-        condition.map { cond =>
-          Predicate.create(cond, leftOutput ++ rightOutput).eval _
-        }.getOrElse {
+        condition.map(bindPredicate(_, leftOutput ++ rightOutput)).getOrElse {
           (r: InternalRow) => true
         }
       }
@@ -140,10 +144,10 @@ class SortMergeJoinEvaluatorFactory(
             cleanupResources)
           val rightNullRow = new GenericInternalRow(rightOutput.length)
           val boundStreamedOnly: InternalRow => Boolean = streamedOnlyCondition.map {
-            Predicate.create(_, leftOutput).eval _
+            bindPredicate(_, leftOutput)
           }.getOrElse((_: InternalRow) => true)
           val boundRest: InternalRow => Boolean = restCondition.map {
-            Predicate.create(_, leftOutput ++ rightOutput).eval _
+            bindPredicate(_, leftOutput ++ rightOutput)
           }.getOrElse((_: InternalRow) => true)
           new LeftOuterIterator(
             smjScanner,
@@ -167,10 +171,10 @@ class SortMergeJoinEvaluatorFactory(
             cleanupResources)
           val leftNullRow = new GenericInternalRow(leftOutput.length)
           val boundStreamedOnly: InternalRow => Boolean = streamedOnlyCondition.map {
-            Predicate.create(_, rightOutput).eval _
+            bindPredicate(_, rightOutput)
           }.getOrElse((_: InternalRow) => true)
           val boundRest: InternalRow => Boolean = restCondition.map {
-            Predicate.create(_, leftOutput ++ rightOutput).eval _
+            bindPredicate(_, leftOutput ++ rightOutput)
           }.getOrElse((_: InternalRow) => true)
           new RightOuterIterator(
             smjScanner,
@@ -235,10 +239,10 @@ class SortMergeJoinEvaluatorFactory(
 
         case LeftAnti =>
           val boundStreamedOnly: InternalRow => Boolean = streamedOnlyCondition.map {
-            Predicate.create(_, leftOutput).eval _
+            bindPredicate(_, leftOutput)
           }.getOrElse((_: InternalRow) => true)
           val boundRest: InternalRow => Boolean = restCondition.map {
-            Predicate.create(_, leftOutput ++ rightOutput).eval _
+            bindPredicate(_, leftOutput ++ rightOutput)
           }.getOrElse((_: InternalRow) => true)
           new RowIterator {
             private[this] var currentLeftRow: InternalRow = _
@@ -290,10 +294,10 @@ class SortMergeJoinEvaluatorFactory(
 
         case j: ExistenceJoin =>
           val boundStreamedOnly: InternalRow => Boolean = streamedOnlyCondition.map {
-            Predicate.create(_, leftOutput).eval _
+            bindPredicate(_, leftOutput)
           }.getOrElse((_: InternalRow) => true)
           val boundRest: InternalRow => Boolean = restCondition.map {
-            Predicate.create(_, leftOutput ++ rightOutput).eval _
+            bindPredicate(_, leftOutput ++ rightOutput)
           }.getOrElse((_: InternalRow) => true)
           new RowIterator {
             private[this] var currentLeftRow: InternalRow = _

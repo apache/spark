@@ -80,6 +80,20 @@ class ExistenceJoinSuite extends SharedSparkSession {
       LessThan(left.col("b").expr, right.col("d").expr))
   }
 
+  // SPARK-62518: the residual condition is nondeterministic. `rand(10) < 2` is always true, so
+  // the answer is the one of `singleConditionEQ`.
+  private lazy val nondeterministicCondition = {
+    And(EqualTo(left.col("a").expr, right.col("c").expr),
+      LessThan(Rand(10), Literal(2.0)))
+  }
+
+  // SPARK-62518: `rand(10) < 0` is always false, so the semi join returns nothing. A test that
+  // ignores the residual would return the rows of `singleConditionEQ` instead.
+  private lazy val nondeterministicFalseCondition = {
+    And(EqualTo(left.col("a").expr, right.col("c").expr),
+      LessThan(Rand(10), Literal(0.0)))
+  }
+
   test("ordinary left anti equi-join spreads NULL keys in shuffle partitioning") {
     val nullableLeft = Seq(
       (Integer.valueOf(1), "left-1"),
@@ -368,6 +382,64 @@ class ExistenceJoinSuite extends SharedSparkSession {
     spark.emptyDataFrame,
     None,
     Seq.empty)
+
+  testExistenceJoin(
+    "test nondeterministic condition for left semi join",
+    LeftSemi,
+    left,
+    right,
+    Some(nondeterministicCondition),
+    Seq(Row(2, 1.0), Row(2, 1.0), Row(3, 3.0), Row(6, null)))
+
+  testExistenceJoin(
+    "test nondeterministic false condition for left semi join",
+    LeftSemi,
+    left,
+    right,
+    Some(nondeterministicFalseCondition),
+    Seq.empty)
+
+  testExistenceJoin(
+    "test nondeterministic condition for left anti join",
+    LeftAnti,
+    left,
+    right,
+    Some(nondeterministicCondition),
+    Seq(Row(1, 2.0), Row(1, 2.0), Row(null, null), Row(null, 5.0)))
+
+  test("SPARK-62518: SortMergeJoin initializes the condition with the join partition's index") {
+    withTempView("pl", "pr") {
+      sql("CREATE TEMP VIEW pl AS SELECT id AS k, id % 10 AS lo FROM range(0, 200)")
+      sql("CREATE TEMP VIEW pr AS SELECT id AS k, id % 10 AS v FROM range(0, 100)")
+      val query =
+        "SELECT pl.k FROM pl WHERE EXISTS (SELECT 1 FROM pr WHERE pr.k = pl.k " +
+          "AND pl.lo + spark_partition_id() >= pr.v + 2)"
+      def count(usePartitionEvaluator: String, coalesce: Boolean): Long = withSQLConf(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          SQLConf.USE_PARTITION_EVALUATOR.key -> usePartitionEvaluator) {
+        val df = sql(query)
+        assert(df.queryExecution.executedPlan.collect {
+          case _: SortMergeJoinExec => true
+        }.nonEmpty)
+        val result = if (coalesce) df.coalesce(1) else df
+        result.collect().length.toLong
+      }
+      val withEvaluator = count("true", coalesce = false)
+      val withoutEvaluator = count("false", coalesce = false)
+      assert(withEvaluator > 0)
+      assert(withoutEvaluator == withEvaluator)
+      // A partition-merging operator above the join must not change the index the condition
+      // is initialized with: it is the join partition's index, not the task's.
+      val withEvaluatorCoalesced = count("true", coalesce = true)
+      val withoutEvaluatorCoalesced = count("false", coalesce = true)
+      assert(withEvaluatorCoalesced == withEvaluator)
+      assert(withoutEvaluatorCoalesced == withEvaluatorCoalesced)
+    }
+  }
 
   testExistenceJoin(
     "test single condition (equal) for left semi join",

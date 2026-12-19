@@ -118,12 +118,14 @@ case class BroadcastRangeJoinExec(
     val numBuildFields = broadcast.output.length
     val kind = rangeJoinKind
     val side = buildSide
-    streamed.execute().mapPartitionsInternal { streamedIter =>
+    streamed.execute().mapPartitionsWithIndexInternal { (partitionIndex, streamedIter) =>
       val candidateFn = BroadcastRangeJoinExec.makeCandidateFn(
         relation.value, boundStreamKeys, PointScan.forJoin(kind, side))
+      val predicate = Predicate.create(cond, schema)
+      predicate.initialize(partitionIndex)
       f(new BroadcastRangeJoinExec.ProbeContext(
         streamedIter,
-        Predicate.create(cond, schema).eval _,
+        predicate.eval _,
         new JoinedRow,
         new GenericInternalRow(numBuildFields),
         candidateFn,
