@@ -60,6 +60,21 @@ class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
     )
   }
 
+  test("from leaves the builder fresh when it fails") {
+    val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+    val distinct = builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
+    Seq(
+      (new GenericArrayData(Seq(1, 1)), "DUPLICATED_MAP_KEY"),
+      (new GenericArrayData(Seq(1, null)), "NULL_MAP_KEY")).foreach { case (keys, condition) =>
+      val e = intercept[SparkRuntimeException] {
+        builder.from(keys, new GenericArrayData(Seq(1, 2)))
+      }
+      assert(e.getCondition == condition)
+      val map = builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
+      assert(ArrayBasedMapData.toScalaMap(map) == ArrayBasedMapData.toScalaMap(distinct))
+    }
+  }
+
   test("apply key normalization when creating") {
     val builderDouble = new ArrayBasedMapBuilder(DoubleType, IntegerType)
     builderDouble.put(-0.0, 1)

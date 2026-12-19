@@ -18,9 +18,11 @@
 package org.apache.spark.sql.catalyst.util
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.OrderUtils
 import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -38,18 +40,7 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
     def hashMap = new java.util.HashMap[Any, Int]()
     def treeMap = new java.util.TreeMap[Any, Int](TypeUtils.getInterpretedOrdering(keyType))
 
-    keyType match {
-      // StringType binary equality support implies hashing support
-      case s: StringType if s.supportsBinaryEquality => hashMap
-      case _: StringType => treeMap
-      // Binary type data is `byte[]`, which can't use `==` to check equality.
-      case _: BinaryType => treeMap
-      case _: AtomicType | _: CalendarIntervalType | _: NullType => hashMap
-      case _ =>
-        // for complex types, use interpreted ordering to be able to compare unsafe data with safe
-        // data, e.g. UnsafeRow vs GenericInternalRow.
-        treeMap
-    }
+    if (ArrayBasedMapBuilder.hashesKeys(keyType)) hashMap else treeMap
   }
 
   // TODO: specialize it
@@ -134,11 +125,18 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 
   /**
    * Builds a [[ArrayBasedMapData]] from the given key and value array and reset this builder. The
-   * builder becomes fresh afterward and is ready to take input and build another map.
+   * builder becomes fresh afterward and is ready to take input and build another map, also when
+   * this fails, e.g. on a duplicate key, so a caller that catches the error can reuse it.
    */
   def from(keyArray: ArrayData, valueArray: ArrayData): ArrayBasedMapData = {
     assert(keyToIndex.isEmpty, "'from' can only be called with a fresh ArrayBasedMapBuilder.")
-    putAll(keyArray, valueArray)
+    try {
+      putAll(keyArray, valueArray)
+    } catch {
+      case NonFatal(e) =>
+        reset()
+        throw e
+    }
     if (keyToIndex.size == keyArray.numElements()) {
       // If there is no duplicated map keys, creates the MapData with the input key and value array,
       // as they might already in unsafe format and are more efficient.
@@ -153,4 +151,25 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
    * Returns the current size of the map which is going to be produced by the current builder.
    */
   def size: Int = keys.size
+}
+
+object ArrayBasedMapBuilder {
+  // Whether the builder finds duplicate keys of `keyType` by hashing; otherwise it orders them.
+  private def hashesKeys(keyType: DataType): Boolean = keyType match {
+    // StringType binary equality support implies hashing support
+    case s: StringType => s.supportsBinaryEquality
+    // Binary type data is `byte[]`, which can't use `==` to check equality.
+    case _: BinaryType => false
+    case _: AtomicType | _: CalendarIntervalType | _: NullType => true
+    // for complex types, use interpreted ordering to be able to compare unsafe data with safe
+    // data, e.g. UnsafeRow vs GenericInternalRow.
+    case _ => false
+  }
+
+  /**
+   * Whether the builder can compare keys of `keyType`. It orders the keys it does not hash, which
+   * fails for keys that are not orderable, e.g. a struct with a CALENDAR INTERVAL.
+   */
+  private[sql] def supportsKeyType(keyType: DataType): Boolean =
+    hashesKeys(keyType) || OrderUtils.isOrderable(keyType)
 }

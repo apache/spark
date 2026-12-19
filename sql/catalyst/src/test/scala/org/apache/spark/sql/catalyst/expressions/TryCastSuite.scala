@@ -22,6 +22,8 @@ import scala.reflect.ClassTag
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC_OPT
+import org.apache.spark.sql.catalyst.util.MapData
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -67,6 +69,131 @@ class TryCastSuite extends CastWithAnsiOnSuite {
       val expectedError =
         createCastMismatch(Literal(testValue).dataType, BinaryType, "CAST_WITHOUT_SUGGESTION")
       assert(cast(testValue, BinaryType).checkInputDataTypes() == expectedError)
+    }
+  }
+
+  test("nullability of map casts that can fail on a duplicate map key") {
+    val longKeys = Literal.create(Map(1L -> 1), MapType(LongType, IntegerType, false))
+    assert(!longKeys.nullable)
+    // BIGINT to DOUBLE is an up-cast, but it can merge keys, so the cast can return NULL.
+    assert(cast(longKeys, MapType(DoubleType, IntegerType, false)).nullable)
+    // A nested map that fails becomes NULL in its own nullable slot, not the enclosing value.
+    val arrayOfLongKeys =
+      Literal.create(Seq(Map(1L -> 1)), ArrayType(MapType(LongType, IntegerType), false))
+    assert(!cast(arrayOfLongKeys, ArrayType(MapType(DoubleType, IntegerType), true)).nullable)
+    // One-to-one key casts and value-only casts can not fail.
+    assert(!cast(longKeys, MapType(LongType, LongType, false)).nullable)
+    assert(!cast(Literal.create(Map(1 -> 1), MapType(IntegerType, IntegerType, false)),
+      MapType(LongType, IntegerType, false)).nullable)
+    // TRY_CAST returns NULL for the failing element, field or map value, so such a cast can not
+    // fill a slot that is not nullable, but the slots that hold it can be.
+    val mapOfLongKeys = MapType(LongType, IntegerType, false)
+    val mapOfDoubleKeys = MapType(DoubleType, IntegerType, false)
+    assert(!Cast.canTryCast(ArrayType(mapOfLongKeys, false), ArrayType(mapOfDoubleKeys, false)))
+    assert(Cast.canTryCast(ArrayType(mapOfLongKeys, false), ArrayType(mapOfDoubleKeys, true)))
+    assert(Cast.canTryCast(
+      new StructType().add("s", new StructType().add("m", mapOfLongKeys, nullable = false),
+        nullable = false),
+      new StructType().add("s", new StructType().add("m", mapOfDoubleKeys), nullable = false)))
+    assert(Cast.canTryCast(
+      ArrayType(ArrayType(mapOfLongKeys, false), false),
+      ArrayType(ArrayType(mapOfDoubleKeys, true), false)))
+    assert(!Cast.canTryCast(
+      new StructType().add("m", mapOfLongKeys, nullable = false),
+      new StructType().add("m", mapOfDoubleKeys, nullable = false)))
+    assert(!Cast.canTryCast(
+      MapType(IntegerType, mapOfLongKeys, false), MapType(IntegerType, mapOfDoubleKeys, false)))
+    assert(Cast.canTryCast(
+      ArrayType(MapType(IntegerType, IntegerType, false), false),
+      ArrayType(MapType(LongType, IntegerType, false), false)))
+    // Also below the outermost slot.
+    assert(!Cast.canTryCast(
+      ArrayType(ArrayType(mapOfLongKeys, false), false),
+      ArrayType(ArrayType(mapOfDoubleKeys, false), true)))
+    assert(!Cast.canTryCast(
+      new StructType().add("a", ArrayType(mapOfLongKeys, false)),
+      new StructType().add("a", ArrayType(mapOfDoubleKeys, false))))
+    assert(!Cast.canTryCast(
+      MapType(IntegerType, MapType(IntegerType, mapOfLongKeys, false), false),
+      MapType(IntegerType, MapType(IntegerType, mapOfDoubleKeys, false), true)))
+    // Keys that are not orderable are kept as they are, so the cast can not fail.
+    val structKeys = MapType(
+      new StructType().add("x", LongType).add("i", CalendarIntervalType), IntegerType, false)
+    val castStructKeys = MapType(
+      new StructType().add("x", DoubleType).add("i", CalendarIntervalType), IntegerType, false)
+    assert(Cast.canTryCast(ArrayType(structKeys, false), ArrayType(castStructKeys, false)))
+  }
+
+  test("TRY_CAST of nested maps that fail on a duplicate map key") {
+    val mapOfLongKeys = MapType(LongType, IntegerType, false)
+    val mapOfDoubleKeys = MapType(DoubleType, IntegerType, false)
+    // BIGINT to DOUBLE rounds 2^53 + 1 to 2^53.
+    val input = Literal.create(
+      Seq(Seq(Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2))),
+      ArrayType(ArrayType(mapOfLongKeys, false), false))
+    assert(!cast(input, ArrayType(ArrayType(mapOfDoubleKeys, false), true)).resolved)
+    val toType = ArrayType(ArrayType(mapOfDoubleKeys, true), true)
+    val tryCast = cast(input, toType)
+    // The failing map becomes NULL in its nullable inner slot, so the arrays stay non-null.
+    assert(tryCast.resolved && !tryCast.nullable)
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      // TRY_CAST returns NULL for the map that fails, also below the outermost slot.
+      checkEvaluation(tryCast, Seq(Seq(null)))
+    }
+  }
+
+  test("TRY_CAST of maps whose key cast can not merge keys") {
+    // BOOLEAN to INT and the NULL keys of an empty map are one-to-one, so the cast can not fail.
+    val booleanKeys =
+      Literal.create(Map(true -> 1, false -> 2), MapType(BooleanType, IntegerType, false))
+    val emptyMap = CreateMap(Nil)
+    assert(emptyMap.dataType.keyType == NullType && !emptyMap.nullable)
+    // An empty map's NULL keys up-cast to INT, so the cast stays not nullable.
+    assert(!cast(emptyMap, MapType(IntegerType, IntegerType)).nullable)
+    Seq(booleanKeys, emptyMap).foreach { input =>
+      val fromType = input.dataType.asInstanceOf[MapType]
+      val toType = MapType(IntegerType, IntegerType)
+      assert(Cast.canTryCast(
+        new StructType().add("m", fromType, nullable = false),
+        new StructType().add("m", toType, nullable = false)), fromType.sql)
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(cast(booleanKeys, MapType(IntegerType, IntegerType)), Map(1 -> 1, 0 -> 2))
+    }
+  }
+
+  test("TRY_CAST of a map with a key whose own cast fails") {
+    // 3000000000 does not fit an INT, so its key becomes NULL, which a map key can not be.
+    val input = Literal.create(Map(3000000000L -> 1, 1L -> 2), MapType(LongType, IntegerType))
+    val toType = MapType(IntegerType, IntegerType)
+    checkEvaluation(cast(input, toType), null)
+    withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+      val map = cast(input, toType).eval().asInstanceOf[MapData]
+      assert(map.numElements() == 2 && map.keyArray().isNullAt(0))
+    }
+  }
+
+  test("TRY_CAST of several maps whose key casts merge keys") {
+    // BIGINT to DOUBLE rounds 2^53 + 1 to 2^53. The cast of each map runs on the same builder in
+    // generated code, so a failing map must not leave entries for the next one.
+    val merged = Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2)
+    val distinct = Map(1L -> 1, 2L -> 2)
+    val input = Literal.create(Seq(merged, distinct, merged, distinct),
+      ArrayType(MapType(LongType, IntegerType, false), false))
+    val toType = ArrayType(MapType(DoubleType, IntegerType, false), true)
+    val castDistinct = Map(1.0D -> 1, 2.0D -> 2)
+    val castMerged = Map((1L << 53).toDouble -> 2)
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(cast(input, toType), Seq(null, castDistinct, null, castDistinct))
+      // Also after a map with a NULL key, as 3000000000 does not fit an INT.
+      checkEvaluation(
+        cast(Literal.create(Seq(Map(3000000000L -> 1), Map(1L -> 2)),
+          ArrayType(MapType(LongType, IntegerType, false), false)),
+          ArrayType(MapType(IntegerType, IntegerType, false), true)),
+        Seq(null, Map(1 -> 2)))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      checkEvaluation(cast(input, toType), Seq(castMerged, castDistinct, castMerged, castDistinct))
     }
   }
 
