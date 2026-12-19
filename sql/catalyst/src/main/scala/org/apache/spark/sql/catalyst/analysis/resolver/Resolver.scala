@@ -765,17 +765,23 @@ class Resolver(
    *
    * `hiddenOutput` and `availableAliases` are reset when [[Distinct]] is reached during tree
    * traversal. The [[QueryBlockScope]]'s [[Aggregate]] context is also cleared so
-   * that upper sibling operators (ORDER BY in particular) do not pick up state from below.
+   * that upper sibling operators (ORDER BY in particular) do not pick up state from below. The
+   * scope of that [[Aggregate]] stays visible to the check that keeps an ungrouped ORDER BY column
+   * from resolving to an outer column or a variable (see
+   * [[NameScope.getAggregateScopeBelowDistinct]]).
    */
   private def resolveDistinct(unresolvedDistinct: Distinct): LogicalPlan = {
     val resolvedDistinct = unresolvedDistinct.copy(child = resolve(unresolvedDistinct.child))
 
     OperatorWithUncomparableTypeValidator.validate(resolvedDistinct, scopes.current.output)
 
+    val aggregateScope =
+      Some(scopes.current).filter(_ => queryBlockScopes.current.getBaseAggregate.isDefined)
     scopes.overwriteCurrent(
       hiddenOutput = Some(scopes.current.output),
       availableAliases = Some(new HashMap[ExprId, Alias])
     )
+    aggregateScope.foreach(scopes.current.setAggregateScopeBelowDistinct)
     queryBlockScopes.current.clearAggregateState()
     resolvedDistinct
   }

@@ -26,6 +26,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{
   withPosition,
   CollationTypeCoercion,
+  ColumnResolutionHelper,
   ExpressionWithUnresolvedIdentifier,
   FunctionResolution,
   GetViewColumnByNameAndOrdinal,
@@ -50,6 +51,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Distinct,
   Filter,
   LogicalPlan,
   Pivot,
@@ -1124,6 +1126,7 @@ class ExpressionResolver(
         extractValueExtractionKey = extractValueExtractionKey,
         optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
         resolvingSortOrder = traversals.current.parentOperator.isInstanceOf[Sort],
+        inAggregateInputOwningClause = isAggregateInputOwningClause,
         planIdTaggedAttribute = planIdTaggedAttributeFor(unresolvedAttribute)
       )
     )
@@ -1230,6 +1233,30 @@ class ExpressionResolver(
   private def isSortOnTopOfAggregate(parentOperator: LogicalPlan): Boolean = {
     parentOperator match {
       case _: Sort if queryBlockScopes.current.getBaseAggregate.isDefined => true
+      case _ => false
+    }
+  }
+
+  /**
+   * Whether the expressions being resolved are in HAVING, in a [[Filter]] directly over the query
+   * block's [[Aggregate]] or in the ordering of a [[Sort]] over it, including a [[Sort]] directly
+   * above a SELECT DISTINCT over it. These are the clauses in which the fixed-point Analyzer keeps
+   * an ungrouped or ambiguous input column of the [[Aggregate]] from resolving to an outer column
+   * or a variable. A [[Sort]] reaches the [[Aggregate]] through the same operators as there (see
+   * [[ColumnResolutionHelper.aggregateOfQueryBlock]]); its [[Project]]s are the query block's own,
+   * because a [[Project]] that does not become an [[Aggregate]], such as a DataFrame `select`,
+   * clears the query block's [[Aggregate]]. Other clauses, such as DISTRIBUTE BY, and a [[Sort]]
+   * over a DISTRIBUTE BY, a repartition or a pipe operator, keep that fallback.
+   */
+  private def isAggregateInputOwningClause: Boolean = {
+    val hasAggregate = queryBlockScopes.current.getBaseAggregate.isDefined
+    traversals.current.parentOperator match {
+      case _ if isHavingContext() => hasAggregate
+      case Filter(_, _: Aggregate) => true
+      case Sort(_, _, _: Distinct, _) => true
+      case sort: Sort =>
+        hasAggregate &&
+          ColumnResolutionHelper.aggregateOfQueryBlock(sort.child, throughProjects = true).isDefined
       case _ => false
     }
   }

@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.SubExprUtils.wrapOuterReference
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -337,10 +338,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       _.containsAnyPattern(UNRESOLVED_ATTRIBUTE, TEMP_RESOLVED_COLUMN)) {
       case u: UnresolvedAttribute if !skip(u) =>
         resolve(u.nameParts).getOrElse(u)
-      // Re-resolves `TempResolvedColumn` as outer references if it has tried to be resolved with
-      // Aggregate but failed.
       case t: TempResolvedColumn if t.hasTried =>
-        resolve(t.nameParts).getOrElse(t)
+        resolveAggregateInputColumnByFallback(t, resolve(t.nameParts))
     }
   }
 
@@ -375,13 +374,11 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
           }
           result
 
-        // Re-resolves `TempResolvedColumn` as variable references if it has tried to be
-        // resolved with Aggregate but failed.
         case t: TempResolvedColumn if t.hasTried => withPosition(t) {
-          resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t)).getOrElse(t) match {
-            case _: UnresolvedAttribute => t
-            case other => other
-          }
+          resolveAggregateInputColumnByFallback(
+            t,
+            resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t))
+              .filterNot(_.isInstanceOf[UnresolvedAttribute]))
         }
 
         case _ => e.mapChildren(innerResolve(_, isTopLevel = false))
@@ -411,10 +408,96 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
           } catch {
             case ae: AnalysisException =>
               logDebug(ae.getMessage)
-              u
+              markAmbiguousAggregateInputColumn(u, agg, ae)
           }
       }
     case _ => e
+  }
+
+  /**
+   * Returns `attribute`, which `error` reports as ambiguous among the input columns of `agg`, as a
+   * `TempResolvedColumn` that `hasTried`, the mark of an input column that is neither grouped nor
+   * aggregated, so that `resolveOuterRef` and `resolveVariables` keep it unresolved. Its child is
+   * one of the input columns the name matches; nothing reads it, because the mark is unresolved.
+   * The mark is a node of the plan that the analysis returns, not of the plan it is given, so a
+   * later analysis of the same plan decides again.
+   */
+  private def markAmbiguousAggregateInputColumn(
+      attribute: UnresolvedAttribute,
+      agg: Aggregate,
+      error: AnalysisException): Expression = {
+    val candidates = if (error.getCondition == "AMBIGUOUS_REFERENCE") {
+      agg.child.output.getCandidatesForResolution(attribute.nameParts, conf.resolver)._1
+    } else {
+      Seq.empty
+    }
+    candidates.headOption.map { candidate =>
+      val tried = TempResolvedColumn(candidate, attribute.nameParts, hasTried = true)
+      tried.copyTagsFrom(attribute)
+      tried
+    }.getOrElse(attribute)
+  }
+
+  /**
+   * Resolves `column`, a name in HAVING or ORDER BY that matches an input column of an Aggregate
+   * but is neither grouped nor aggregated, or that is ambiguous among these input columns (a
+   * `TempResolvedColumn` that `hasTried`). As in the SQL standard, the innermost scope that defines
+   * the name owns it, so the name is kept unresolved and fails with `UNRESOLVED_COLUMN`, instead
+   * of resolving to `fallback`, a same-named outer column, SQL function parameter or SQL variable.
+   * That is the default: when `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is
+   * true, this returns `fallback` instead, if it is defined, as before Spark 4.5.
+   */
+  private def resolveAggregateInputColumnByFallback(
+      column: Expression,
+      fallback: => Option[Expression]): Expression = {
+    if (conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE)) {
+      fallback.getOrElse(column)
+    } else {
+      column
+    }
+  }
+
+  /**
+   * Marks each name in `exprs`, the ordering of `sort`, that is still unresolved and names an
+   * input column of the Aggregate of the Sort's query block that HAVING and ORDER BY cannot
+   * reference, one that is neither grouped nor aggregated or one that is ambiguous among these
+   * input columns, as a `TempResolvedColumn` that `hasTried`. Then `resolveOuterRef` and
+   * `resolveVariables` keep it unresolved, as for a Sort directly over the Aggregate or over a
+   * HAVING on it, which `resolveColWithAgg` and `ResolveAggregateFunctions` mark. See
+   * `ColumnResolutionHelper.aggregateOfQueryBlock` for the plans this looks through.
+   */
+  protected def markUnreferenceableAggregateInputColumns(
+      exprs: Seq[Expression],
+      sort: Sort): Seq[Expression] = {
+    val aggregate = ColumnResolutionHelper.aggregateOfQueryBlock(sort)
+    if (aggregate.isEmpty ||
+        conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE)) {
+      return exprs
+    }
+    val agg = aggregate.get
+    def isGrouped(column: Expression): Boolean =
+      agg.groupingExpressions.exists(_.semanticEquals(column)) ||
+        (column.references.nonEmpty &&
+          column.references.forall(a => agg.groupingExpressions.exists(_.semanticEquals(a))))
+    exprs.map(_.transformWithPruning(_.containsPattern(UNRESOLVED_ATTRIBUTE)) {
+      case u: UnresolvedAttribute =>
+        try {
+          agg.child.resolve(u.nameParts, conf.resolver).map {
+            case a: Alias => a.child
+            case o => o
+          } match {
+            case Some(column) if !isGrouped(column) =>
+              val tried = TempResolvedColumn(column, u.nameParts, hasTried = true)
+              tried.copyTagsFrom(u)
+              tried
+            case _ => u
+          }
+        } catch {
+          case ae: AnalysisException =>
+            logDebug(ae.getMessage)
+            markAmbiguousAggregateInputColumn(u, agg, ae)
+        }
+    })
   }
 
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {
@@ -963,6 +1046,43 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
 }
 
 object ColumnResolutionHelper {
+  /**
+   * Marks a Sort that the SQL parser builds for the ORDER BY or SORT BY of a query block. Every
+   * Project between such a Sort and the Aggregate of its query block is one that the analysis of
+   * that query block builds, such as for a lateral column alias, a SQL function call, a window
+   * function, a generator or a HAVING with an aggregate function missing from the SELECT list.
+   * A Project between another Sort, such as a DataFrame `orderBy`, and an Aggregate can be a
+   * DataFrame `select`, which ends the query block of the Aggregate.
+   */
+  val QUERY_BLOCK_ORDER_BY: TreeNodeTag[Unit] = TreeNodeTag[Unit]("queryBlockOrderBy")
+
+  /**
+   * Returns the Aggregate of the query block of `sort`, if the Sort reaches it only through
+   * operators that the query block adds above its Aggregate: a HAVING or QUALIFY filter, SELECT
+   * DISTINCT, a Window, a Generate and, for an ORDER BY of the SQL query block
+   * (`QUERY_BLOCK_ORDER_BY`), a Project. Any other operator, such as a DataFrame `select`, a
+   * DISTRIBUTE BY, a repartition, a pipe operator or a subquery alias, ends the query block.
+   */
+  def aggregateOfQueryBlock(sort: Sort): Option[Aggregate] =
+    aggregateOfQueryBlock(
+      sort.child, throughProjects = sort.getTagValue(QUERY_BLOCK_ORDER_BY).isDefined)
+
+  /**
+   * See `aggregateOfQueryBlock(Sort)`. `throughProjects` is whether every Project below `plan`
+   * belongs to the query block of the Aggregate.
+   */
+  def aggregateOfQueryBlock(plan: LogicalPlan, throughProjects: Boolean): Option[Aggregate] = {
+    def find(plan: LogicalPlan): Option[Aggregate] = plan match {
+      case aggregate: Aggregate => Some(aggregate)
+      case Project(_, child) if throughProjects => find(child)
+      case Filter(_, child) => find(child)
+      case Distinct(child) => find(child)
+      case window: Window => find(window.child)
+      case generate: Generate => find(generate.child)
+      case _ => None
+    }
+    find(plan)
+  }
 
   /**
    * Returns true if `resolveExprsAndAddMissingAttrs` can resolve a name below `plan` and add the

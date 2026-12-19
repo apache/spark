@@ -1623,6 +1623,12 @@ class AstBuilder extends DataTypeAstBuilder
     }
   }
 
+  /** See [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY]]. */
+  private def withQueryBlockOrderByTag(sort: Sort): Sort = {
+    sort.setTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY, ())
+    sort
+  }
+
   /**
    * Add ORDER BY/SORT BY/CLUSTER BY/DISTRIBUTE BY/LIMIT/WINDOWS clauses to the logical plan. These
    * clauses determine the shape (ordering/partitioning/rows) of the query result.
@@ -1643,10 +1649,12 @@ class AstBuilder extends DataTypeAstBuilder
     val withOrder = if (
       !order.isEmpty && sort.isEmpty && distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.orderByClause
-      Sort(order.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = true, query)
+      withQueryBlockOrderByTag(
+        Sort(order.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = true, query))
     } else if (order.isEmpty && !sort.isEmpty && distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.sortByClause
-      Sort(sort.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = false, query)
+      withQueryBlockOrderByTag(
+        Sort(sort.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = false, query))
     } else if (order.isEmpty && sort.isEmpty && !distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.distributeByClause
       withRepartitionByExpression(ctx, expressionList(distributeBy), query)
