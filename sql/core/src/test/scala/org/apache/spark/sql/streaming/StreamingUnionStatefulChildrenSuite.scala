@@ -271,16 +271,18 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
   }
 
 
-  test("keeps every stateful Union child when inputs have no data") {
-    // b and c declare no watermark, and have no data in the second and third micro-batches,
-    // so their stateful children of the Union are equal plans there.
-    val batches = Seq(
-      Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L)),
-        r = Seq((1, 100L, 0L), (2, 100L, 0L), (3, 100L, 0L))),
-      Batch(a = Seq((4, 110L, 110L)), r = Seq((4, 110L, 0L))),
-      Batch(a = Seq((5, 120L, 120L)), r = Seq((5, 120L, 0L))),
-      Batch(a = Seq((7, 130L, 130L)), b = Seq((6, 130L, 130L)), c = Seq((6, 130L, 130L)),
-        r = Seq((6, 130L, 0L), (7, 130L, 0L)))) ++ flushWithC
+  // b and c declare no watermark, and have no data in the second and third micro-batches, so
+  // their stateful children of the Union are equal plans there.
+  private val noDataBatches = Seq(
+    Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L)),
+      r = Seq((1, 100L, 0L), (2, 100L, 0L), (3, 100L, 0L))),
+    Batch(a = Seq((4, 110L, 110L)), r = Seq((4, 110L, 0L))),
+    Batch(a = Seq((5, 120L, 120L)), r = Seq((5, 120L, 0L))),
+    Batch(a = Seq((7, 130L, 130L)), b = Seq((6, 130L, 130L)), c = Seq((6, 130L, 130L)),
+      r = Seq((6, 130L, 0L), (7, 130L, 0L)))) ++ flushWithC
+
+  test("keeps the joins of a union of joins with one shared right input, when inputs have " +
+      "no data") {
     // Inner joins of each input with one shared right input, unioned under a dedup.
     val joins = (in: Inputs) => {
       val r = in("r")
@@ -288,15 +290,23 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
         .select($"k", $"t1".cast("long"), $"rk", $"rt".cast("long"))
       joined("a").union(joined("b-")).union(joined("c")).dropDuplicates("k")
     }
-    checkJoins(joins, batches, joins = 3)
+    checkJoins(joins, noDataBatches, joins = 3)
+  }
+
+  test("keeps the deduplications of a union of deduplicated inputs, when inputs have no data") {
     // Deduplicated inputs without a join, unioned under a dedup.
     val dedups = (in: Inputs) => in("a-").dropDuplicates("k", "t1")
       .union(in("b-").dropDuplicates("k", "t1")).union(in("c")).dropDuplicates("k")
       .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-    val withoutR = batches.map(_.copy(r = Nil))
-    val result = newQuery(dedups, withoutR)
+    // a and b, which are deduplicated, have no data in the second and third micro-batches, and c
+    // drives them.
+    val batches = Seq(
+      Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L))),
+      Batch(c = Seq((4, 110L, 110L))),
+      Batch(c = Seq((5, 120L, 120L))),
+      Batch(a = Seq((6, 130L, 130L)), b = Seq((7, 130L, 130L)), c = Seq((8, 130L, 130L))))
+    val result = newQuery(dedups, batches)
     assert(result.statefulPerBatch.forall(_ == 3), result.statefulPerBatch)
-    assert(visible(result.rows) === batchAnswer(dedups, withoutR))
+    assert(visible(result.rows) === batchAnswer(dedups, batches))
   }
-
 }
