@@ -319,6 +319,11 @@
       "Duplicated field names in Arrow Struct are not allowed, got <field_names>"
     ]
   },
+  "DUPLICATED_PYTHON_MAP_KEY": {
+    "message": [
+      "Cannot convert a Python map to <type> keys. Two distinct keys convert to the same <type> value, so one entry would be dropped."
+    ]
+  },
   "ERROR_OCCURRED_WHILE_CALLING": {
     "message": [
       "An error occurred while calling <func_name>: <error_msg>."
