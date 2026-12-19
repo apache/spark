@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, LeftSin
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Expand, Filter, LocalRelation, LogicalPlan, WithCTE}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructType}
 
 /**
  * Unit tests for constant propagation in expressions.
@@ -985,48 +985,39 @@ class ConstantPropagationSuite extends PlanTest {
     }
   }
 
-  test("SPARK-63112: ConstantPropagation treats a cast between a boolean and a number as one " +
-      "that can not fail") {
+  test("SPARK-63112: ConstantPropagation handles a cast between a boolean and a number as " +
+      "before") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      // The cast can not fail, so an equality is not moved ahead of it and stays where it is
-      // written, as after `y > 0`, which can not fail either.
+      // In ANSI mode, it counts the cast as one that can fail, as before the cast became total:
+      // `x = 2` is moved ahead of it, and the whole cast is folded with the constants in, where
+      // that does not fail, or kept.
       val relation = LocalRelation($"x".int, $"y".int, $"f".boolean)
       val toBoolean = Cast($"x", BooleanType, evalMode = EvalMode.ANSI)
-      checkOrdered(relation, toBoolean && $"f" && $"x" === 2, toBoolean && $"f" && $"x" === 2)
-      checkOrdered(relation, $"y" > 0 && toBoolean && $"x" === 2,
-        $"y" > 0 && toBoolean && $"x" === 2)
-      // Also after a cast of a boolean to a number, after `x = 2` folds `x > 0` away.
-      val toInt = Cast($"f", IntegerType, evalMode = EvalMode.ANSI)
-      checkOrdered(relation, $"x" > 0 && toInt > 0 && $"x" === 2, toInt > 0 && $"x" === 2)
-      // The cast can not fail, so the constants go into the operands under it, as for the same
-      // conjunct without the cast: `x > 1` becomes TRUE, while `y` keeps the cast.
-      checkOrdered(relation, ($"x" > 1 && $"y" > 0).cast(IntegerType) === 1 && $"x" === 2,
-        ($"y" > 0).cast(IntegerType) === 1 && $"x" === 2)
-      // But where a part under the cast can fail, the whole cast is first folded with the
-      // constants in, as before, if that does not fail: `10 / i` fails to fold with `i = 0` in
-      // and would keep `id > 5`, which decides whether it runs, but the cast folds to 1, so the
-      // conjunct goes. The SPARK-61437 test above checks this with `10 / zero` failing to fold.
-      val ids = LocalRelation($"id".long, $"i".int)
+      checkOrdered(relation, toBoolean && $"f" && $"x" === 2, $"x" === 2 && toBoolean && $"f")
+      val ids = LocalRelation($"id".long, $"i".int, $"y".int)
       checkOrdered(ids,
         ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1 && $"i" === 0 &&
           $"id" === 7L,
         $"i" === 0 && $"id" === 7L)
-      // Where the whole cast fails to fold, the constants go into the operands under it as far as
-      // they can: `id > 5` after `10 / i` becomes TRUE, so the conjunct goes.
-      checkOrdered(ids,
-        (tenDividedBy($"i") > 1.0 || $"id" > 5L).cast(IntegerType) === 1 && $"i" === 0 &&
-          $"id" === 7L,
-        $"i" === 0 && $"id" === 7L)
-      // Not a cast that can fail, which is kept as before: TRUE overflows `DECIMAL(1, 1)`.
-      val toDecimal = Cast($"id" > 5L, DecimalType(1, 1), evalMode = EvalMode.ANSI)
-      checkOrdered(ids, toDecimal === Literal(Decimal(0), DecimalType(1, 1)) && $"id" === 7L,
-        $"id" === 7L && toDecimal === Literal(Decimal(0), DecimalType(1, 1)))
-      // Only such a cast: another operator that can not fail, here a NOT, still keeps the
-      // operand that decides whether the part runs.
-      checkOrdered(ids,
-        Not($"id" > 5L || tenDividedBy($"i") > 1.0) === false && $"i" === 0 && $"id" === 7L,
-        $"i" === 0 && $"id" === 7L &&
-          ($"id" <= 5L && tenDividedBy($"i") <= 1.0) === false)
+      // `i` has no constant here, so the cast is kept as a whole, also `id > 5` under it.
+      val partly = (tenDividedBy($"i") > 1.0 && $"id" > 5L).cast(IntegerType) === $"y"
+      checkOrdered(ids, partly && $"id" === 7L, $"id" === 7L && partly)
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      // In LEGACY and TRY mode, where it could not fail before either, it is one that can not
+      // fail: after `x = 2` folds `x > 0` away, `x = 2` stays after it.
+      val relation = LocalRelation($"x".int, $"f".boolean)
+      Seq(EvalMode.LEGACY, EvalMode.TRY).foreach { mode =>
+        val toInt = Cast($"f", IntegerType, evalMode = mode)
+        checkOrdered(relation, $"x" > 0 && toInt > 0 && $"x" === 2, toInt > 0 && $"x" === 2)
+      }
+      // But to a decimal of a negative scale, it could fail in LEGACY mode before, so `x = 2` goes
+      // first as in ANSI mode.
+      withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+        val toNegativeScale = Cast($"x" > 1, DecimalType(3, -2), evalMode = EvalMode.LEGACY)
+        checkOrdered(relation, toNegativeScale.isNull && $"x" === 2,
+          $"x" === 2 && toNegativeScale.isNull)
+      }
     }
   }
 

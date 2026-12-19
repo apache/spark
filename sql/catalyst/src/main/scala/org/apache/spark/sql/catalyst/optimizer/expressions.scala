@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -449,7 +450,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     val withFoldables = columns.replaceFoldables(after)
     if (withFoldables.fastEquals(before)) {
       NotChecked
-    } else if (ExprUtils.canEvaluateUnconditionally(withFoldables)) {
+    } else if (cannotFail(withFoldables)) {
       FoldsTo(withFoldables)
     } else {
       simplify(withFoldables) match {
@@ -525,7 +526,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * sign of a zero, which only an operator above it that this rejects can tell apart.
    */
   private def keepsEqualValues(e: Expression): Boolean =
-    ExprUtils.isTotalOperator(e) || e.isInstanceOf[BinaryArithmetic]
+    isTotalOperator(e) || e.isInstanceOf[BinaryArithmetic]
 
   /**
    * Simplifies `e` with [[ConstantFolding]] and the other rules of the operator optimization
@@ -667,17 +668,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       def replace(e: Expression): Expression = e match {
         case a: AttributeReference if canReplace(a) => constantsMap(a)
         case _: And | _: Or | _: Coalesce | _: In => replaceOperands(e, replace)
-        // A cast between a boolean and a number is first folded as a whole, as before SPARK-63112
-        // made it one that can not fail in ANSI mode: under it, a part that can fail keeps its
-        // attributes and those of the operands that decide whether it runs, e.g. `id > 5` in
-        // `CAST(id > 5 OR 10 / i > 1 AS INT)` for `id = 7` and `i = 0`, which folds to 1, and the
-        // kept conjunct can fail where the original does not (see TODO(SPARK-61861) in
-        // `replaceOperands`).
-        case c: Cast if Cast.isBetweenBooleanAndNumber(c.child.dataType, c.dataType) &&
-            c.references.nonEmpty && c.references.forall(canFold) =>
-          fold(c.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
-            .getOrElse(c.mapChildren(replace))
-        case _ if ExprUtils.isTotalOperator(e) => e.mapChildren(replace)
+        case _ if isTotalOperator(e) => e.mapChildren(replace)
         case _ if e.references.nonEmpty && e.references.forall(canFold) =>
           fold(e.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
             .getOrElse(e)
@@ -689,7 +680,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
       case b: BinaryComparison if predicates.contains(b) => b
       case b: BinaryComparison => replaceInComparison(b)
       case _: And | _: Or | _: Coalesce | _: In => replaceOperands(e, replaceInCondition)
-      case _ if ExprUtils.isTotalOperator(e) => e.mapChildren(replaceInCondition)
+      case _ if isTotalOperator(e) => e.mapChildren(replaceInCondition)
       // The children of these include the comparisons of a pulled up correlated condition.
       case _: InSubquery | _: ListQuery | _: Exists => e.mapChildren(replaceInCondition)
       case _ => e
@@ -714,7 +705,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         // subexpression elimination of `FilterExec` computes the cast ahead of the OR.
         val newChild = if (laterCanFail) child else f(child)
         (newChild :: laterChildren,
-          laterCanFail || !ExprUtils.canEvaluateUnconditionally(newChild))
+          laterCanFail || !cannotFail(newChild))
     }
     e.withNewChildren(newChildren)
   }
@@ -843,7 +834,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
           val below = failableColumnsOf(child, cache)
           AttributeSet(projectList.collect {
             case a: Alias if a.child.deterministic &&
-                (!ExprUtils.canEvaluateUnconditionally(a.child) ||
+                (!cannotFail(a.child) ||
                   a.child.references.exists(below.contains)) => a.toAttribute
             case a: Attribute if below.contains(a) => a
           })
@@ -867,7 +858,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         case s: SerializeFromObject =>
           AttributeSet(s.serializer.collect {
             case a: Alias if a.child.deterministic &&
-                !ExprUtils.canEvaluateUnconditionally(a.child) => a.toAttribute
+                !cannotFail(a.child) => a.toAttribute
           })
         case u: Union =>
           val children = u.children.map(c => (c.output, failableColumnsOf(c, cache)))
@@ -881,7 +872,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
             case a: Alias =>
               val result = a.child.transform { case e: AggregateExpression => e.resultAttribute }
               Some(a.toAttribute).filter(_ =>
-                result.deterministic && !ExprUtils.canEvaluateUnconditionally(result))
+                result.deterministic && !cannotFail(result))
             case _ => None
           })
         case _ => AttributeSet.empty
@@ -900,6 +891,35 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         .getOrElse(AttributeMap.empty)
     }
 
+  /**
+   * [[ExprUtils.isTotalOperator]] and [[ExprUtils.canEvaluateUnconditionally]], but with a cast
+   * between a boolean and a number counted as one that can fail where it could before SPARK-63112
+   * made it total: in ANSI mode, and from or to a decimal of a negative scale in LEGACY mode.
+   * This rule decides by them where to put the constants and whether
+   * to move the equalities first, and counting such a cast as one that can not fail changes both
+   * in ways that can fail queries that succeeded before, e.g.
+   * `10 / b > 0 AND CAST(a AS BOOLEAN) AND a = 2`, which moves `a = 2` first only while the cast
+   * counts as one that can fail, or `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`, where
+   * the constant would go into `id > 5` under the cast.
+   * TODO(SPARK-XXXXX): Treat such a cast as one that can not fail here too.
+   */
+  private def isTotalOperator(e: Expression): Boolean =
+    ExprUtils.isTotalOperator(e) && !wasFailableCastBetweenBooleanAndNumber(e)
+
+  private def cannotFail(e: Expression): Boolean =
+    ExprUtils.canEvaluateUnconditionally(e) && !e.exists(wasFailableCastBetweenBooleanAndNumber)
+
+  private def wasFailableCastBetweenBooleanAndNumber(e: Expression): Boolean = e match {
+    case c: Cast if Cast.isBetweenBooleanAndNumber(c.child.dataType, c.dataType) =>
+      c.evalMode match {
+        case EvalMode.ANSI => true
+        case EvalMode.LEGACY =>
+          TypeUtils.hasNegativeScale(c.child.dataType) || TypeUtils.hasNegativeScale(c.dataType)
+        case _ => false
+      }
+    case _ => false
+  }
+
   /** The columns of the child of a filter that can fail, and the foldable ones. */
   private class FailableColumns(
       failableColumns: => AttributeSet,
@@ -916,7 +936,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
      * every projection that reads a column twice.
      */
     def canEvaluateUnconditionally(e: Expression): Boolean =
-      ExprUtils.canEvaluateUnconditionally(e) && !reads(e)
+      cannotFail(e) && !reads(e)
 
     /** Whether `e` reads a column that can fail. */
     def reads(e: Expression): Boolean = failable.nonEmpty && e.references.exists(failable.contains)
