@@ -3163,6 +3163,38 @@ class DataFrameSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62902: no filter is inferred with the sign of a zero that an aggregate drops") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES (1, -0.0D, 5, 1.0D), (2, 0.0D, 5, 1.0D), (3, -0.0D, 7, 2.0D), " +
+        "(4, 1.0D, 200, 2.0D) AS t(rid, d, x, y)").coalesce(1).write.parquet(dir.getCanonicalPath)
+      withTempView("t") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
+        // The aggregate makes the key `d` of rid 1 0.0, so `CAST(d AS STRING) = '-0.0'`, which
+        // holds below it, does not hold above it: as a filter above the aggregate, the
+        // constraint of the Filter below with `x = 5` substituted would drop rid 1. In `failable`
+        // the constraint can fail, so only its simplified form could be added. Neither is added,
+        // as a cast of a DOUBLE to STRING can tell the signs of a zero apart
+        // (`Cast.isTotalCast`). The query reads `d` above the aggregate, so that the filter could
+        // be placed there.
+        def query(condition: String): String =
+          "SELECT rid, CAST(d AS STRING) FROM (SELECT *, rand(1) AS r FROM " +
+            "(SELECT rid, d, x, y FROM t WHERE " +
+            s"CAST(d AS STRING) = '-0.0' OR $condition GROUP BY rid, d, x, y)) " +
+            "WHERE x = 5 AND r >= 0"
+        val total = query("x > 100")
+        val failable = query("(x > 100 AND 10 / y > 1)")
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(sql(total), Seq(Row(1, "0.0")))
+              checkAnswer(sql(failable), Seq(Row(1, "0.0")))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60985: a correlated subquery is inferred with its correlation condition") {
     withTempPath { dir =>
       // `r.y` is 0 on one row, which the correlation condition `s.b = 10 / r.y` would divide by.

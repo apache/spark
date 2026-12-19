@@ -76,7 +76,10 @@ private[catalyst] object ConstraintHelper {
    * simplify a constraint that it should have left alone, e.g. fold
    * `CAST(a AS STRING) = '[-0.0]' OR id >= 3` with `a = array(0.0)` to `id >= 3`, and add that
    * as a filter, which drops a row that the query keeps (one where `a` is `array(-0.0)`). A
-   * lost mark changes no filter that is added without the rescue.
+   * lost mark changes no filter that is added without the rescue. A rewrite can also copy a mark
+   * onto a part that the marked constraint shares with the plan, e.g. `y > 1.0` that
+   * [[org.apache.spark.sql.catalyst.optimizer.BooleanSimplification]] gives for
+   * `FALSE OR y > 1.0`, which then counts as marked and is not rescued.
    */
   val INEXACT_SUBSTITUTION = TreeNodeTag[Unit]("INEXACT_SUBSTITUTION")
 
