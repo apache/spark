@@ -950,15 +950,6 @@ object SQLConf {
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
 
-  val OBJECT_TYPE_ENABLED =
-    buildConf("spark.sql.objectType.enabled")
-      .internal()
-      .doc("When true, enables creation of OBJECT values.")
-      .version("4.5.0")
-      .withBindingPolicy(ConfigBindingPolicy.SESSION)
-      .booleanConf
-      .createWithDefault(false)
-
   val FILE_TYPE_MAX_BYTES_TO_READ =
     buildConf("spark.sql.fileType.maxBytesToRead")
       .internal()
@@ -976,6 +967,15 @@ object SQLConf {
         "The value must be positive and at most the largest byte array, " +
           s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
+
+  val OBJECT_TYPE_ENABLED =
+    buildConf("spark.sql.objectType.enabled")
+      .internal()
+      .doc("When true, enables creation of OBJECT values.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +

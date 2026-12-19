@@ -23,7 +23,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SPARK_DOC_ROOT, SparkIllegalArgumentException, SparkNoSuchElementException}
-import org.apache.spark.internal.config.{ConfigBuilder, ConfigEntry}
+import org.apache.spark.internal.config.{ConfigBindingPolicy, ConfigBuilder, ConfigEntry}
 import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -189,6 +189,17 @@ class SQLConfSuite extends SharedSparkSession {
     assert(config.key === "spark.sql.objectType.enabled")
     assert(SQLConf.getConfigEntry(config.key) === config)
     assert(!config.isPublic)
+    assert(config.defaultValue === Some(false))
+    assert(config.bindingPolicy === Some(ConfigBindingPolicy.SESSION))
+
+    sqlConf.clear()
+    assert(sqlConf.getConf(config) === false)
+    withSQLConf(config.key -> "true") {
+      assert(sqlConf.getConf(config) === true)
+    }
+    withSQLConf(config.key -> "false") {
+      assert(sqlConf.getConf(config) === false)
+    }
     assert(sqlConf.getConf(config) === false)
   }
 
