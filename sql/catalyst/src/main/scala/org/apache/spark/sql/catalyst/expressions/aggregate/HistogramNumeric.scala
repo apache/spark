@@ -173,10 +173,10 @@ case class HistogramNumeric(
                 | _: TimeType =>
               coord.x.toLong
             case d: DecimalType =>
-              val bigDecimal = BigDecimal
-                .decimal(coord.x, new java.math.MathContext(d.precision))
-                .setScale(d.scale, BigDecimal.RoundingMode.HALF_UP)
-              Decimal(bigDecimal)
+              // Round the center once to the input scale; rounding to the input precision first
+              // can round it twice, e.g. 1.1247 -> 1.125 -> 1.13 for DECIMAL(4, 2).
+              Decimal(
+                BigDecimal.decimal(coord.x).setScale(d.scale, BigDecimal.RoundingMode.HALF_UP))
             case _ => coord.x
           }
           array(index) = InternalRow.apply(result, coord.y)
