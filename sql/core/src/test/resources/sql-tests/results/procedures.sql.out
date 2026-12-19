@@ -236,3 +236,235 @@ org.apache.spark.sql.AnalysisException
     "fragment" : "missing"
   } ]
 }
+
+
+-- !query
+CREATE PROCEDURE p(IN a INT, OUT b INT, INOUT c INT)
+BEGIN SET b = coalesce(b, 100) + a; SET c = c + b; SELECT b + c AS result; END
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE VARIABLE out_value INT DEFAULT 9
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE VARIABLE inout_value INT DEFAULT 4
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE VARIABLE out_text STRING DEFAULT 'abc'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE VARIABLE out_big BIGINT DEFAULT 2147483648
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+EXPLAIN CALL p(1, out_value, inout_value)
+-- !query schema
+struct<plan:string>
+-- !query output
+== Physical Plan ==
+Call spark_catalog.default.p(1, 9, 4)
+
+
+-- !query
+SELECT out_value, inout_value
+-- !query schema
+struct<out_value:int,inout_value:int>
+-- !query output
+9	4
+
+
+-- !query
+CALL p(3, c => inout_value, b => out_value)
+-- !query schema
+struct<result:int>
+-- !query output
+210
+
+
+-- !query
+SELECT out_value, inout_value
+-- !query schema
+struct<out_value:int,inout_value:int>
+-- !query output
+103	107
+
+
+-- !query
+CALL p(1, out_text, inout_value)
+-- !query schema
+struct<result:int>
+-- !query output
+309
+
+
+-- !query
+SELECT out_text, inout_value
+-- !query schema
+struct<out_text:string,inout_value:int>
+-- !query output
+101	208
+
+
+-- !query
+CALL p(1, out_big, inout_value)
+-- !query schema
+struct<result:int>
+-- !query output
+410
+
+
+-- !query
+SELECT out_big, inout_value
+-- !query schema
+struct<out_big:bigint,inout_value:int>
+-- !query output
+101	309
+
+
+-- !query
+CALL p(1, 2, inout_value)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.SCALAR_WRITEBACK_ARG_NOT_VARIABLE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"2\"",
+    "paramIndex" : "second",
+    "paramName" : "b",
+    "sqlExpr" : "CALL"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 25,
+    "fragment" : "CALL p(1, 2, inout_value)"
+  } ]
+}
+
+
+-- !query
+CALL p(1, CAST(out_value AS INT), inout_value)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.SCALAR_WRITEBACK_ARG_NOT_VARIABLE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"CAST(out_value AS INT)\"",
+    "paramIndex" : "second",
+    "paramName" : "b",
+    "sqlExpr" : "CALL"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 46,
+    "fragment" : "CALL p(1, CAST(out_value AS INT), inout_value)"
+  } ]
+}
+
+
+-- !query
+CALL p(1, out_value, out_value)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DUPLICATE_ASSIGNMENTS",
+  "sqlState" : "42701",
+  "messageParameters" : {
+    "nameList" : "`out_value`"
+  }
+}
+
+
+-- !query
+BEGIN
+  DECLARE result INT DEFAULT 7;
+  DECLARE accumulator INT DEFAULT 1;
+  CALL p(2, result, accumulator);
+  SELECT result, accumulator;
+END
+-- !query schema
+struct<result:int,accumulator:int>
+-- !query output
+102	103
+
+
+-- !query
+DROP TEMPORARY VARIABLE out_value
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE inout_value
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE out_text
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE out_big
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP PROCEDURE p
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT 1 AS done
+-- !query schema
+struct<done:int>
+-- !query output
+1

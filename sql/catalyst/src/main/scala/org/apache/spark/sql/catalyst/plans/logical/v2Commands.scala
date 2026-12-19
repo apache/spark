@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.{ordinalNumber, toSQLExpr}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.write.{DeltaWrite, RowLevelOperation, RowLevelOperationTable, SupportsDelta, Write}
@@ -2562,11 +2563,15 @@ case class CloseCursor(cursor: Expression) extends LeafCommand
 
 /**
  * The logical plan of the CALL statement.
+ *
+ * @param scalarWritebackTargets Caller variables for scalar OUT/INOUT parameters, in declaration
+ *                               order and independent of argument coercion.
  */
 case class Call(
     procedure: LogicalPlan,
     args: Seq[Expression],
-    execute: Boolean = true)
+    execute: Boolean = true,
+    scalarWritebackTargets: Seq[Option[ScalarWritebackTarget]] = Nil)
   extends UnaryNode with ExecutableDuringAnalysis with SupportsNonDeterministicExpression {
 
   override def output: Seq[Attribute] = Nil
@@ -2595,7 +2600,8 @@ case class Call(
 
     args.zip(params).zipWithIndex.collectFirst {
       case ((arg, param), idx)
-          if !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
+          if param.mode() != ProcedureParameter.Mode.OUT &&
+            !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
         DataTypeMismatch(
           errorSubClass = "UNEXPECTED_INPUT_TYPE",
           messageParameters = Map(
@@ -2633,6 +2639,36 @@ case class Call(
 
   override protected def withNewChildInternal(newChild: LogicalPlan): Call =
     copy(procedure = newChild)
+}
+
+/** Resolved caller variable that receives a scalar OUT/INOUT value after CALL. */
+case class ScalarWritebackTarget(variable: VariableReference)
+
+object Call {
+  /** Returns a bare variable after removing the alias introduced by variable resolution. */
+  def scalarWritebackVariable(arg: Expression): Option[VariableReference] = arg match {
+    case variable: VariableReference => Some(variable)
+    case Alias(variable: VariableReference, _) => Some(variable)
+    case _ => None
+  }
+
+  def scalarWritebackArgMismatch(
+      index: Int,
+      arg: Expression,
+      param: ProcedureParameter): DataTypeMismatch = {
+    val fragment = for {
+      text <- arg.origin.sqlText
+      start <- arg.origin.startIndex
+      stop <- arg.origin.stopIndex
+      if start >= 0 && stop >= start && stop < text.length
+    } yield text.substring(start, stop + 1)
+    DataTypeMismatch(
+      errorSubClass = "SCALAR_WRITEBACK_ARG_NOT_VARIABLE",
+      messageParameters = Map(
+        "paramIndex" -> ordinalNumber(index),
+        "paramName" -> param.name(),
+        "inputSql" -> fragment.map(sql => "\"" + sql + "\"").getOrElse(toSQLExpr(arg))))
+  }
 }
 
 /**

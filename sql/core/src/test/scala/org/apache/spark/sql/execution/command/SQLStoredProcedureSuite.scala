@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.ResolvedIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogFunction, LanguageSQL, StoredProcedure, StoredProcedureArg, StoredProcedureDefinition}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog}
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -257,17 +258,77 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
     }
   }
 
-  test("CALL rejects OUT and INOUT parameters") {
-    for (mode <- Seq("OUT", "INOUT")) {
-      try {
-        sql(s"CREATE PROCEDURE ddl_proc($mode value INT) BEGIN END")
-        checkError(
-          exception = intercept[AnalysisException] { sql("CALL ddl_proc(1)") },
-          condition = "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE",
-          parameters = Map("parameterName" -> "value", "mode" -> mode))
-      } finally {
-        sql("DROP PROCEDURE IF EXISTS ddl_proc")
+  test("catalog procedure parameters retain OUT and INOUT modes") {
+    try {
+      sql("CREATE PROCEDURE ddl_proc(IN a INT, OUT b INT, INOUT c INT) " +
+        "BEGIN SET b = a; SET c = c + 1; END")
+      val parameters = spark.sessionState.catalog.getProcedure(ident).inputParameters
+      assert(parameters.map(_.mode()).toSeq == Seq(Mode.IN, Mode.OUT, Mode.INOUT))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("NOT NULL OUT parameters start null and validate before writeback") {
+    def createProcedure(mode: String, body: String): Unit = {
+      sql(s"CREATE PROCEDURE ddl_proc($mode a INT NOT NULL) $body")
+    }
+    sql("DECLARE VARIABLE output_target INT DEFAULT 7")
+    try {
+      createProcedure("OUT", "BEGIN SET a = 9; END")
+      sql("CALL ddl_proc(session.output_target)")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("DROP PROCEDURE ddl_proc")
+
+      createProcedure("OUT", "BEGIN END")
+      val unsetError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
       }
+      assert(unsetError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("DROP PROCEDURE ddl_proc")
+
+      createProcedure("OUT", "BEGIN SET a = NULL; END")
+      val assignmentError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
+      }
+      assert(assignmentError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("DROP PROCEDURE ddl_proc")
+
+      createProcedure("INOUT", "BEGIN SET a = NULL; END")
+      val inoutError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
+      }
+      assert(inoutError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("SET VAR output_target = NULL")
+      val inputError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
+      }
+      assert(inputError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(null))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS output_target")
+    }
+  }
+
+  test("NOT NULL output parameters are validated before any writeback") {
+    sql("CREATE PROCEDURE ddl_proc(OUT a INT, OUT b INT NOT NULL) " +
+      "BEGIN SET a = 42; END")
+    sql("DECLARE VARIABLE first_target INT DEFAULT 7")
+    sql("DECLARE VARIABLE second_target INT DEFAULT 8")
+    try {
+      val error = intercept[SparkException] {
+        sql("CALL ddl_proc(session.first_target, session.second_target)")
+      }
+      assert(error.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT first_target, second_target"), Row(7, 8))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS first_target")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS second_target")
     }
   }
 

@@ -27,6 +27,33 @@ class SQLStoredProcedureWithHandlersSuite extends SharedSparkSession {
     .set(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key, "true")
     .set(StaticSQLConf.CATALOG_IMPLEMENTATION, "in-memory")
 
+  test("nested output parameters are written by the caller handler") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      sql("""CREATE PROCEDURE outer_outputs(OUT x INT, OUT y INT) BEGIN
+          |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO BEGIN SET x = 3; END;
+          |  SET x = 1;
+          |  SET y = 1;
+          |  CALL inner_outputs(x, y);
+          |END""".stripMargin)
+      sql("""CREATE PROCEDURE inner_outputs(OUT x INT, OUT y INT) BEGIN
+          |  SET x = 2;
+          |  SET y = 2;
+          |  SELECT 1 / 0;
+          |END""".stripMargin)
+      try {
+        checkAnswer(sql("""BEGIN
+          |  DECLARE x INT DEFAULT 0;
+          |  DECLARE y INT DEFAULT 0;
+          |  CALL outer_outputs(x, y);
+          |  SELECT x, y;
+          |END""".stripMargin), Row(3, 1))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS inner_outputs")
+        sql("DROP PROCEDURE IF EXISTS outer_outputs")
+      }
+    }
+  }
+
   test("exception handler from the stored procedure handles the error") {
     withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
       sql("""CREATE PROCEDURE handler_proc() BEGIN

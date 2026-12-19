@@ -194,7 +194,8 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     // No built-in rule leads here, but invoking the procedure would ignore the operator.
     object AddProjectUnderCall extends Rule[LogicalPlan] {
       override def apply(plan: LogicalPlan): LogicalPlan = plan.transform {
-        case c @ Call(p: ResolvedBoundProcedure, _, _) => c.copy(procedure = Project(p.output, p))
+        case c @ Call(p: ResolvedBoundProcedure, _, _, _) =>
+          c.copy(procedure = Project(p.output, p))
       }
     }
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
@@ -667,6 +668,25 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
       sql("CALL cat.ns.procedure(1)")
     }
     assert(e.getMessage.contains("Unsupported parameter mode: OUT"))
+  }
+
+  test("connector OUT and INOUT reject even writable variables") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "out_proc"), UnboundOutProcedure)
+    catalog.createProcedure(Identifier.of(Array("ns"), "inout_proc"), UnboundInoutProcedure)
+    sql("DECLARE VARIABLE connector_output INT DEFAULT 7")
+    try {
+      for ((statement, mode) <- Seq(
+          "CALL cat.ns.out_proc(1, connector_output)" -> "OUT",
+          "CALL cat.ns.inout_proc(connector_output)" -> "INOUT")) {
+        checkError(
+          exception = intercept[SparkException] { sql(statement) },
+          condition = "INTERNAL_ERROR",
+          parameters = Map("message" -> s"Unsupported parameter mode: $mode"))
+        checkAnswer(sql("SELECT connector_output"), Row(7))
+      }
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS connector_output")
+    }
   }
 
   test("EXPLAIN") {

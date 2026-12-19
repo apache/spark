@@ -62,11 +62,11 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
           invokeSQLProcedure(procedure, args, c)
         case ResolvedBoundProcedure(_, _, procedure) =>
           session.sessionState.optimizer.execute(c) match {
-            case Call(_: ResolvedBoundProcedure, args, _) => invoke(procedure, args, c)
+            case Call(_: ResolvedBoundProcedure, args, _, _) => invoke(procedure, args, c)
             case optimized =>
               // An operator introduced under CALL cannot be ignored during invocation.
               optimized match {
-                case Call(_, args, _) => checkFoldable(procedure, args)
+                case Call(_, args, _, _) => checkFoldable(procedure, args)
                 case _ =>
               }
               throw SparkException.internalError("Unexpected plan for optimized CALL statement")
@@ -135,19 +135,28 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
   private def evaluateSQLArguments(
       bound: ResolvedBoundSQLProcedure,
       args: Seq[Expression]): Seq[Expression] = {
-    if (args.forall(_.foldable)) {
-      args
-    } else {
-      val expressions = args.zipWithIndex.map { case (arg, index) =>
+    val evaluated = new Array[Expression](args.length)
+    val inputArgs = args.zip(bound.parameters).zipWithIndex.collect {
+      case ((arg, param), index) if param.mode() != ProcedureParameter.Mode.OUT => index -> arg
+    }
+    args.zip(bound.parameters).zipWithIndex.foreach {
+      case ((_, param), index) if param.mode() == ProcedureParameter.Mode.OUT =>
+        evaluated(index) = Literal.create(null, param.dataType())
+      case ((arg, _), index) if inputArgs.forall(_._2.foldable) => evaluated(index) = arg
+      case _ =>
+    }
+    if (!inputArgs.forall(_._2.foldable)) {
+      val expressions = inputArgs.map { case (index, arg) =>
         Alias(arg, s"procedure_input_$index")()
       }
       val input = org.apache.spark.sql.classic.Dataset.ofRows(
         session.asInstanceOf[org.apache.spark.sql.classic.SparkSession],
         Project(expressions, OneRowRelation())).collect().head
-      bound.parameters.zipWithIndex.map { case (param, index) =>
-        Literal.create(input.get(index), param.dataType())
+      inputArgs.zipWithIndex.foreach { case ((index, _), inputIndex) =>
+        evaluated(index) = Literal.create(input.get(inputIndex), bound.parameters(index).dataType())
       }
     }
+    evaluated.toSeq
   }
 
   private def invokeSQLProcedure(
@@ -156,7 +165,15 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
       call: Call): LogicalPlan = {
     val procedure = SQLStoredProcedure.fromStoredProcedure(bound.procedure)
     checkFoldable(procedure.ident.funcName, bound.parameters, args)
-    val input = new GenericInternalRow(args.map(arg => ScalarProcedureArg(arg.eval())).toArray[Any])
+    if (args.size != call.scalarWritebackTargets.size) {
+      throw SparkException.internalError("Missing scalar writeback targets for SQL procedure")
+    }
+    val input = new GenericInternalRow(
+      args.zip(bound.parameters).zip(call.scalarWritebackTargets).map {
+        case ((arg, param), target) =>
+          val value = if (param.mode() == ProcedureParameter.Mode.OUT) null else arg.eval()
+          ScalarProcedureArg(value, target.map(_.variable))
+      }.toArray[Any])
     val relations = procedure.call(input).asScala.map(toRelation).toSeq
     relations match {
       case Nil =>

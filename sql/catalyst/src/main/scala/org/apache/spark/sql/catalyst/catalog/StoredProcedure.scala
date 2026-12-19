@@ -23,8 +23,10 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction.{mapper, propertiesToFunctionResources, INDEX_LENGTH}
+import org.apache.spark.sql.connector.catalog.DefaultValue
 import org.apache.spark.sql.connector.catalog.procedures.{Procedure, ProcedureParameter}
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
+import org.apache.spark.sql.internal.connector.ProcedureParameterImpl
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 
 /** A SQL stored procedure definition. */
@@ -48,15 +50,8 @@ trait StoredProcedure extends Procedure {
 
   def inputParameters: Seq[ProcedureParameter] = inputParam.toSeq.flatMap(_.fields).map { field =>
     val StoredProcedureArg(name, dataType, _, mode, default, comment) = field
-    if (mode.exists(_ != Mode.IN)) {
-      throw new AnalysisException(
-        errorClass = "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE",
-        messageParameters = Map("parameterName" -> name, "mode" -> mode.get.toString))
-    }
-    val builder = ProcedureParameter.in(name, dataType)
-    default.foreach(builder.defaultValue)
-    comment.foreach(builder.comment)
-    builder.build()
+    ProcedureParameterImpl(mode.getOrElse(ProcedureParameter.Mode.IN), name, dataType,
+      default.map(new DefaultValue(_)).orNull, comment.orNull)
   }
 }
 

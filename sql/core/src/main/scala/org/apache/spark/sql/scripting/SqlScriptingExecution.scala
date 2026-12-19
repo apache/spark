@@ -181,7 +181,13 @@ class SqlScriptingExecution(
       if (lastFrame.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE) {
         try {
           if (lastFrame.setOutputParameters) {
-            val outputs = lastFrame.scopes.head.variables.toSeq.collect {
+            val variables = lastFrame.scopes.head.variables.toSeq
+            variables.foreach {
+              case (_, parameter: SQLStoredProcedureVariableDefinition)
+                  if parameter.paramType != Mode.IN => parameter.validateCurrentValue()
+              case _ =>
+            }
+            val outputs = variables.collect {
               case (name, parameter: SQLStoredProcedureVariableDefinition)
                   if parameter.paramType != Mode.IN =>
                 val target = lastFrame.scalarCallerVariables.getOrElse(name, {
