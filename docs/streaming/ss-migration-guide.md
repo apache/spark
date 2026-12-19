@@ -73,6 +73,17 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
+- Since Spark 4.5, in a new streaming query, a streaming union no longer merges two of its inputs
+  that hold stateful operators, such as joins or deduplications, when they are equal plans in a
+  micro-batch in which their sources have no data. Earlier, the number of stateful operators then
+  changed between micro-batches, and the query could fail, for example with
+  `CANNOT_LOAD_STATE_STORE`. This applies to every streaming union, for example to stream-stream
+  joins of each input with one shared right input, unioned under `dropDuplicates`. The query
+  decides this once, when it first starts, from its analyzed plan. If a streaming union of the
+  query has an input that can give different rows in each copy, for example with `rand()`,
+  sampling or a limit, the query merges equal inputs as before. Queries restarted from existing
+  checkpoints keep the plan rules of the Spark version that wrote them.
+
 - Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
   and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs by default. A query
   can fail to restart if its checkpoint records a previously non-nullable result in its state,
