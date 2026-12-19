@@ -592,20 +592,6 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     added.foreach(c => assert(eval(c) == true, s"$c is not true for $row, added: $added"))
   }
 
-  test("SPARK-62902: a constraint with a marked part is not simplified") {
-    // A rule that combines constraints builds a new one around a marked constraint, which keeps
-    // its mark, so the part is looked for in the whole constraint. Here `x > 5` is the marked
-    // part, and the constraint `(failable(y) AND 0 > 5) OR id >= 3` inferred with `x = 0` keeps it.
-    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
-    val Seq(x, y, id) = relation.output
-    val marked = x > 5
-    marked.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
-    val query = relation.where(((failable(y) && marked) || id >= 3L) && x === 0).analyze
-    assert(!addedConjuncts(query, InferOnce.execute(query)).exists(_.semanticEquals(id >= 3L)))
-    val plain = relation.where(((failable(y) && x > 5) || id >= 3L) && x === 0).analyze
-    assert(addedConjuncts(plain, InferOnce.execute(plain)).exists(_.semanticEquals(id >= 3L)))
-  }
-
   private def isRescued(query: LogicalPlan, rescued: Expression): Boolean =
     addedConjuncts(query, InferOnce.execute(query)).exists(_.semanticEquals(rescued))
 
@@ -644,9 +630,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       If(Cast(d, StringType) === "0.0", Coalesce(Seq(e, Literal(-0.0))) > 1.0,
         Coalesce(Seq(e, d)) > 1.0)) && d === 0.0)
     assert(!isRescued(keeps, Coalesce(Seq(e, Literal(-0.0))) > 1.0))
-    // The signs of at most three zeros are tried. A constraint that a condition gives with the
-    // bindings below it holds one substituted zero, so one with more is built here with its
-    // marks.
+    // A constraint that a condition gives with the bindings below it holds the zero of one
+    // binding, so only those of one are tried; one with more is built here with its marks.
     val relation4 = LocalRelation($"y".double, $"id".long)
     val Seq(y4, id4) = relation4.output
     def withZeros(n: Int): Expression = {
@@ -661,16 +646,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       constraint.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, (1L to n.toLong).toSet)
       constraint
     }
-    assert(ConstraintHelper.zeroSignVariants(withZeros(3)).map(_.length) === Some(8))
-    assert(ConstraintHelper.zeroSignVariants(withZeros(4)).isEmpty)
-    // The first is the constraint, and the second the one with every sign changed, so that a
-    // caller that stops at the first variant that differs stops early where only that one does.
-    val variants = ConstraintHelper.zeroSignVariants(withZeros(3)).get
-    def signs(e: Expression): Seq[Long] = e.collect {
-      case l: Literal if ExprUtils.isFloatingZero(l) => ExprUtils.zeroBits(l)
-    }
-    assert(signs(variants.head).forall(_ == 0L) && signs(variants(1)).forall(_ != 0L) &&
-      variants.drop(2).forall(v => signs(v).exists(_ == 0L) && signs(v).exists(_ != 0L)))
+    assert(ConstraintHelper.zeroSignVariants(withZeros(1)).map(_.length) === Some(2))
+    assert(ConstraintHelper.zeroSignVariants(withZeros(2)).isEmpty)
     // A FLOAT too.
     val floats = LocalRelation($"f".float, $"y".double, $"id".long)
     val Seq(f, yf, idf) = floats.output
@@ -727,26 +704,11 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // A mark on a part below the root, as a rule that combines constraints leaves it.
     val inner = marked(d > 1.0, Set(1L))
     assert(variants(inner && d < 5.0).isEmpty)
-    // Inexact.
-    val inexact = Cast(zero(1), StringType) === "0.0"
-    inexact.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
-    assert(variants(marked(inexact && d > 1.0, Set(1L))).isEmpty)
-    // The most that are tried.
-    val four = (1L to 4L).map(id => zero(id) > 1.0).reduce(_ && _)
-    assert(variants(marked(four, (1L to 3L).toSet)).isEmpty)
-    val three = (1L to 3L).map(id => zero(id) > 1.0).reduce(_ && _)
-    val eight = variants(marked(three, (1L to 3L).toSet)).get
-    assert(eight.length == 8)
-    // The first is the constraint, the second has every sign changed, and each is there once.
-    def bits(e: Expression): Seq[Long] = e.collect {
-      case l: Literal if l.dataType == DoubleType && l.value == 0.0 =>
-        java.lang.Double.doubleToRawLongBits(l.value.asInstanceOf[Double])
-    }
-    val negative = java.lang.Double.doubleToRawLongBits(-0.0)
-    assert(eight.head eq three)
-    assert(bits(eight(1)) == Seq.fill(3)(0L))
-    assert(eight.map(bits).toSet.size == 8)
-    assert(eight.tail.tail.forall(v => bits(v).contains(negative) && bits(v).contains(0L)))
+    // The zeros of more than one binding.
+    val two = (1L to 2L).map(id => zero(id) > 1.0).reduce(_ && _)
+    assert(variants(marked(two, Set(1L, 2L))).isEmpty)
+    // The first is the constraint itself.
+    assert(signs.head eq ok)
   }
 
   test("SPARK-62902: a constraint that keeps a zero of the substitution is not inferred") {
@@ -887,8 +849,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
 
   test("SPARK-62902: a mark on a shared literal is ignored, and none is put there") {
     val shared = Seq(Literal.TrueLiteral, Literal.FalseLiteral)
-    val tags = Seq(ConstraintHelper.INEXACT_SUBSTITUTION, ConstraintHelper.SIGNED_ZERO_BINDINGS,
-      ConstraintHelper.SIGNED_ZERO_LITERAL)
+    val tags = Seq(ConstraintHelper.SIGNED_ZERO_BINDINGS, ConstraintHelper.SIGNED_ZERO_LITERAL)
     def clear(): Unit = shared.foreach(l => tags.foreach(l.unsetTagValue(_)))
     clear()
     val relation = LocalRelation($"d".double, $"y".double, $"j".int, $"x".int)
@@ -908,7 +869,6 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // a rule other than this one can put there, e.g. BooleanSimplification over a marked filter.
     val holdsTrue = EqualTo(j > 1, Literal.TrueLiteral)
     try {
-      Literal.TrueLiteral.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
       Literal.TrueLiteral.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, Set(1L))
       Literal.TrueLiteral.setTagValue(ConstraintHelper.SIGNED_ZERO_LITERAL, 1L)
       val unmarked = relation.where(((failable(y) && x > 5) || holdsTrue) && x === 0).analyze
@@ -1308,21 +1268,19 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val relation = LocalRelation($"d".double, $"k".int, $"y".double, $"a".boolean, $"b".boolean)
     val Seq(d, k, y, a, b) = relation.output
     val bindings = ConstraintHelper.SIGNED_ZERO_BINDINGS
-    // A marker at the root marked INEXACT_SUBSTITUTION and with zero bindings, over a child with
-    // zero bindings of its own: substituting `k = 5`, which is exact, keeps the marks of both,
-    // and substituting `y = 0.0D` adds the binding of `y`.
+    // A marker at the root with zero bindings, over a child with zero bindings of its own:
+    // substituting `k = 5` keeps the marks of both, and substituting `y = 0.0D` adds the binding
+    // of `y`.
     def marked(): Expression = {
       val child = Cast(d, StringType) === "-0.0" || k + 1 > 3 || y > 1.0
       child.setTagValue(bindings, Set(99L))
       val marker = InferredFilter(child, Nil)
-      marker.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
       marker.setTagValue(bindings, Set(98L))
       marker
     }
     val fromK = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
       ExpressionSet(Seq(marked(), k === 5))).toSeq.filter(_.references.nonEmpty)
     assert(fromK.length === 1 && !fromK.head.exists(_.isInstanceOf[InferredFilter]), fromK)
-    assert(fromK.head.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION))
     assert(fromK.head.getTagValue(bindings) === Some(Set(98L, 99L)))
     val fromY = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
       ExpressionSet(Seq(marked(), y === 0.0))).toSeq.filter(_.references.nonEmpty)
@@ -1337,18 +1295,18 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // Also a marker below the root, whose marks go to the root.
     Seq[Expression => Expression](e => Or(e, y > 1.0)).foreach { wrap =>
       val inner = InferredFilter(k + 1 > 3, Nil)
-      inner.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+      inner.setTagValue(bindings, Set(97L))
       val fromInner = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
         ExpressionSet(Seq(wrap(inner), k === 5))).toSeq
         .filterNot(_.semanticEquals(Literal(5) === 5))
       assert(fromInner.length === 1 && !fromInner.head.exists(_.isInstanceOf[InferredFilter]) &&
-        fromInner.head.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION), fromInner)
+        fromInner.head.getTagValue(bindings) === Some(Set(97L)), fromInner)
     }
     // A marker over `a` that `a = b` turns into `b`, the attribute of the equality, which other
     // constraints share, puts no mark on it, nor on `a` when the inferred constraints are
     // compared with the unwrapped ones.
     val marker = InferredFilter(a, Nil)
-    marker.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+    marker.setTagValue(bindings, Set(96L))
     val inferred = InferFiltersFromConstraints.inferAdditionalConstraints(
       ExpressionSet(Seq(marker, a === b)))
     assert(inferred.exists(_.semanticEquals(b)), inferred)

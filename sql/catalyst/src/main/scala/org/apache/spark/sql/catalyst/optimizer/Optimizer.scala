@@ -2826,12 +2826,13 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * Which constraints inferred from `sources` may be simplified: none if `sources` holds an
-   * equality that marks what it infers as inexact (see
-   * [[ConstraintHelper.INEXACT_SUBSTITUTION]]), and only one with zero bindings on its root
-   * (see [[ConstraintHelper.SIGNED_ZERO_BINDINGS]]) if `sources` binds an attribute to a FLOAT
-   * or DOUBLE zero. This looks at the equalities themselves, so that a constraint whose mark a
-   * rewrite dropped is not simplified as if it were exact.
+   * Which constraints inferred from `sources` may be simplified. None if `sources` holds an
+   * equality that can carry a value into a column that is only equal to it, e.g. of two DOUBLE
+   * columns (`-0.0 = 0.0`) or of a column and a literal of a type with a DOUBLE in it, as a
+   * constraint inferred through it may not hold for a row where an operator tells the two apart
+   * (SPARK-61139). If `sources` binds an attribute to a FLOAT or DOUBLE zero, only one inferred
+   * through such a binding (see [[ConstraintHelper.SIGNED_ZERO_BINDINGS]]), whose signs are
+   * compared, as one that is not could have been inferred through an equality with the column.
    */
   private[optimizer] def rescuable(sources: ExpressionSet): Expression => Boolean = {
     def inexactBinding(l: Literal): Boolean =
@@ -2871,9 +2872,9 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * What `constraint` simplifies to, if that is the same for every combination of signs of the
-   * FLOAT or DOUBLE zeros that were replaced into it (see
-   * [[ConstraintHelper.zeroSignVariants]]), is not a constant, and `canAdd` accepts it. One
+   * What `constraint` simplifies to, if that is the same for both signs of the FLOAT or DOUBLE
+   * zero that was replaced into it (see [[ConstraintHelper.zeroSignVariants]]), is not a
+   * constant, and `canAdd` accepts it. One
    * that does not differ from it is skipped early, as `canAdd` rejected it already. The result
    * carries no [[ConstraintHelper.SIGNED_ZERO_BINDINGS]], as it holds no substituted zero, while
    * a rewrite of its root may have copied those of `constraint` onto it. None also if

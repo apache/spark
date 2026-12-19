@@ -62,38 +62,17 @@ trait QueryPlanConstraints extends ConstraintHelper { self: LogicalPlan =>
 
 private[catalyst] object ConstraintHelper {
   /**
-   * Marks a constraint that [[ConstraintHelper]] inferred by replacing a value with one that is
-   * only equal to it, so that the constraint may not hold for a row where an operator tells the
-   * two apart: a value of a type with a FLOAT or DOUBLE in it that is not a scalar zero, or an
-   * attribute through an equality of values of such a type, e.g. `a = b` for DOUBLE `a` and `b`
-   * (SPARK-61139). A constraint inferred from a marked one is marked too, as a rewrite of an
-   * expression keeps its tags. The mark is on the constraint itself, and not on what it holds.
-   *
-   * Only the rescue of `InferFiltersFromConstraints` reads the mark. It simplifies only the
-   * constraints that a condition gives from its own conjuncts and the bindings written below it,
-   * so a rule that builds a constraint from others without the mark does not lead it to simplify
-   * one that it should leave alone. A rewrite can copy a mark onto a part that the marked
-   * constraint shares with the plan, e.g. `y > 1.0` that
-   * [[org.apache.spark.sql.catalyst.optimizer.BooleanSimplification]] gives for
-   * `FALSE OR y > 1.0`, which then counts as marked and is not rescued.
-   */
-  val INEXACT_SUBSTITUTION = TreeNodeTag[Unit]("INEXACT_SUBSTITUTION")
-
-  /**
    * On a constraint that was inferred by replacing an attribute with a scalar FLOAT or DOUBLE
    * zero, e.g. `CAST(d AS STRING) = '0.0'` for `d = -0.0`: the ids of those attributes. Such a
    * constraint holds for the zero of either sign if it is simplified to the same expression for
    * both (see [[zeroSignVariants]]). The zeros that replaced them carry [[SIGNED_ZERO_LITERAL]].
    * If the ids on the constraint and on its literals do not agree, e.g. when a rule built the
-   * constraint around marked parts, the constraint is treated as inexact.
+   * constraint around marked parts, it is not simplified.
    */
   val SIGNED_ZERO_BINDINGS = TreeNodeTag[Set[Long]]("SIGNED_ZERO_BINDINGS")
 
   /** On a zero that replaced an attribute: the id of the attribute. */
   val SIGNED_ZERO_LITERAL = TreeNodeTag[Long]("SIGNED_ZERO_LITERAL")
-
-  /** The most attributes of which [[zeroSignVariants]] tries both signs, 2^3 expressions. */
-  val MAX_SIGNED_ZERO_BINDINGS = 3
 
   /**
    * Whether `e` carries `tag` as a mark. A literal carries only [[SIGNED_ZERO_LITERAL]], and only
@@ -131,13 +110,12 @@ private[catalyst] object ConstraintHelper {
   }
 
   /**
-   * The expressions that `constraint` is for each combination of signs of the zeros that
-   * replaced attributes in it, the first being `constraint` and the second, if there is a zero,
-   * the one with the sign of every zero changed, or None if it may hold only for the
-   * sign it has: it holds a part marked [[INEXACT_SUBSTITUTION]], the ids of the zeros in it are
-   * not the ones on its root, which includes a mark on a part below the root (a rule that
-   * combines constraints builds a new one around the marked parts), or it has more than
-   * [[MAX_SIGNED_ZERO_BINDINGS]] of them. Marks are read by [[hasMark]].
+   * The expressions that `constraint` is for each sign of the zero that replaced an attribute in
+   * it: `constraint` itself, and, if it has such a zero, the one with the sign of that zero
+   * changed. None if it may hold only for the sign it has: the ids of the zeros in it are not the
+   * one on its root, which includes a mark on a part below the root, or it has the zeros of more
+   * than one attribute, which a constraint that a condition gives with one binding does not.
+   * Marks are read by [[hasMark]].
    */
   def zeroSignVariants(constraint: Expression): Option[Seq[Expression]] = {
     val declared = zeroBindingsOf(constraint)
@@ -145,26 +123,13 @@ private[catalyst] object ConstraintHelper {
       case l: Literal if hasMark(l, SIGNED_ZERO_LITERAL) => l.getTagValue(SIGNED_ZERO_LITERAL).get
     }.toSet
     val nested = constraint.children.exists(_.exists(hasMark(_, SIGNED_ZERO_BINDINGS)))
-    if (constraint.exists(hasMark(_, INEXACT_SUBSTITUTION)) || nested || used != declared ||
-        declared.size > MAX_SIGNED_ZERO_BINDINGS) {
+    if (nested || used != declared || declared.size > 1) {
       None
+    } else if (declared.isEmpty) {
+      Some(Seq(constraint))
     } else {
-      val ids = declared.toSeq
-      // The one with every sign changed comes second: a caller that stops at the first variant
-      // whose simplified form differs from that of the first then stops there for a constraint
-      // that differs only when every sign changes, e.g. `CAST(d1 AS STRING) = '-0.0' AND
-      // CAST(d2 AS STRING) = '-0.0'` for `d1 = 0.0` and `d2 = 0.0`. Built one at a time, as the
-      // caller looks at them in order.
-      val all = (1 << ids.size) - 1
-      val order = if (all == 0) Seq(0) else 0 +: all +: (1 until all)
-      Some(order.to(LazyList).map { bits =>
-        val negated = ids.zipWithIndex.collect { case (id, i) if (bits & (1 << i)) != 0 => id }
-        if (negated.isEmpty) {
-          constraint
-        } else {
-          negateZeros(constraint, negated.toSet)
-        }
-      })
+      // Built only if the caller gets to it.
+      Some(constraint #:: negateZeros(constraint, declared) #:: LazyList.empty)
     }
   }
 
@@ -229,20 +194,18 @@ trait ConstraintHelper {
         // Also remove EqualNullSafe with the same l and r to avoid Once strategy's idempotence
         // is broken. l = r and l <=> r can infer l <=> l and r <=> r which is useless.
         val candidateConstraints = predicates - eq - EqualNullSafe(l, r)
-        val inexact = ExprUtils.holdsFloating(l.dataType)
-        inferredConstraints ++= replaceConstraints(candidateConstraints, l, r, inexact)
-        inferredConstraints ++= replaceConstraints(candidateConstraints, r, l, inexact)
+        inferredConstraints ++= replaceConstraints(candidateConstraints, l, r)
+        inferredConstraints ++= replaceConstraints(candidateConstraints, r, l)
       case eq @ EqualTo(l @ Cast(_: Attribute, _, _, _), r: Attribute) =>
-        inferredConstraints ++= replaceConstraints(
-          predicates - eq - EqualNullSafe(l, r), r, l, ExprUtils.holdsFloating(r.dataType))
+        inferredConstraints ++= replaceConstraints(predicates - eq - EqualNullSafe(l, r), r, l)
       case eq @ EqualTo(l: Attribute, r @ Cast(_: Attribute, _, _, _)) =>
-        inferredConstraints ++= replaceConstraints(
-          predicates - eq - EqualNullSafe(l, r), l, r, ExprUtils.holdsFloating(l.dataType))
+        inferredConstraints ++= replaceConstraints(predicates - eq - EqualNullSafe(l, r), l, r)
       case _ => // No inference
     }
 
     inferredConstraints -- constraints -- constraints.map(unwrapInferredFilters)
   }
+
 
   /**
    * Infers additional constraints by substituting known attribute-to-literal bindings into
@@ -260,9 +223,6 @@ trait ConstraintHelper {
     // Collect attr -> literal bindings, guarded by binary-stable collation so that
     // the substitution is semantically safe (non-binary-stable collations may equate
     // strings that are binary-distinct, so substituting the literal would change results).
-    // A literal may be only equal to the value (see INEXACT_SUBSTITUTION): two equal FLOAT or
-    // DOUBLE values differ at most in the sign of a zero, so a binding that is itself marked,
-    // being inferred, needs no mark of its own to be exact for another literal.
     val bindings: Map[Attribute, Literal] = constraints.collect {
       case EqualTo(a: Attribute, l: Literal) if isBinaryStable(a.dataType) => a -> l
       case EqualTo(l: Literal, a: Attribute) if isBinaryStable(a.dataType) => a -> l
@@ -292,9 +252,9 @@ trait ConstraintHelper {
         // the tagged zero without its id on its root, so `zeroSignVariants` does not simplify it.
         val zero = Literal(lit.value, lit.dataType)
         zero.setTagValue(ConstraintHelper.SIGNED_ZERO_LITERAL, attr.exprId.id)
-        inferred ++= replaceConstraints(targets, attr, zero, inexact = false, Some(attr.exprId.id))
+        inferred ++= replaceConstraints(targets, attr, zero, Some(attr.exprId.id))
       } else {
-        inferred ++= replaceConstraints(targets, attr, lit, ExprUtils.hasSignedZero(lit))
+        inferred ++= replaceConstraints(targets, attr, lit)
       }
     }
     inferred -- constraints -- constraints.map(unwrapInferredFilters)
@@ -317,15 +277,13 @@ trait ConstraintHelper {
   /**
    * Replaces `source` with `destination` in `constraints`. A constraint that changes loses its
    * `InferredFilter` markers, as it holds on other inputs, and keeps the marks of those markers,
-   * unless it becomes `destination`. With `inexact`, marks the constraints that change as
-   * [[ConstraintHelper.INEXACT_SUBSTITUTION]]. With `zeroOf`, `destination` is a scalar zero that
-   * carries that id, and they get it in [[ConstraintHelper.SIGNED_ZERO_BINDINGS]].
+   * unless it becomes `destination`. With `zeroOf`, `destination` is a scalar zero that carries
+   * that id, and the constraints that change get it in [[ConstraintHelper.SIGNED_ZERO_BINDINGS]].
    */
   private def replaceConstraints(
       constraints: ExpressionSet,
       source: Expression,
       destination: Expression,
-      inexact: Boolean,
       zeroOf: Option[Long] = None): ExpressionSet = {
     def unwrapChanged(before: Expression, after: Expression): Expression = {
       // A substituted constraint must be evaluated on the inputs where it is inferred.
@@ -335,9 +293,6 @@ trait ConstraintHelper {
         val unwrapped = unwrapInferredFilters(after)
         if ((unwrapped ne after) && (unwrapped ne destination)) {
           val markers = after.collect { case f: InferredFilter => f }
-          if (markers.exists(_.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION))) {
-            unwrapped.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
-          }
           val ids = (unwrapped +: markers)
             .flatMap(_.getTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS)).flatten.toSet
           if (ids.nonEmpty) {
@@ -350,14 +305,14 @@ trait ConstraintHelper {
     if (isBinaryStable(source.dataType)) {
       constraints.map(c => markIfChanged(c, unwrapChanged(c, c transform {
         case e: Expression if e.semanticEquals(source) => destination
-      }), destination, inexact, zeroOf))
+      }), destination, zeroOf))
     } else {
       constraints.map(c => markIfChanged(c, unwrapChanged(c, c transform {
         case b: BinaryComparison if sameCollationOperand(b, source) =>
           b.withNewChildren(b.children.map { c =>
             if (c.semanticEquals(source)) destination else c
           })
-      }), destination, inexact, zeroOf))
+      }), destination, zeroOf))
     }
   }
 
@@ -370,12 +325,8 @@ trait ConstraintHelper {
       original: Expression,
       rewritten: Expression,
       destination: Expression,
-      inexact: Boolean,
       zeroOf: Option[Long]): Expression = {
     if ((rewritten ne original) && (rewritten ne destination)) {
-      if (inexact) {
-        rewritten.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
-      }
       zeroOf.foreach { id =>
         // The ids of `original` and of `rewritten`: a new root has copied those of `original`,
         // and the child of a marker at the root of `original` has its own.
