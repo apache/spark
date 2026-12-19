@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
+import scala.util.Try
 
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{LogKeys}
@@ -2538,12 +2539,24 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter
       lazy val failable = failableOutput(child)
-      val newFilters = (filter.constraints --
-        (child.constraints ++ splitConjunctivePredicates(condition))).toSeq.filter { c =>
-          canAdd(c) && !c.references.exists(failable.contains)
+      val existing = child.constraints ++ splitConjunctivePredicates(condition)
+      val candidates = (filter.constraints -- existing).toSeq
+      val (inferred, notNull) = withSimplified(candidates, canAdd,
+        rescue = filter.getTagValue(asOfInputFilterTag).isEmpty, filter.constraints)
+      val newFilters = distinctNew(inferred, existing)
+        .filter { case (p, _) => !p.references.exists(failable.contains) }
+      // The IS NOT NULL of a simplified constraint follows the condition, so that
+      // BooleanSimplification still drops a conjunct of it that the constraint implies, e.g.
+      // `(failable AND x > 5) OR id >= 3` for `id >= 3`.
+      val newNotNull = (ExpressionSet(notNull) -- existing -- newFilters.map(_._1)).toSeq
+        .filter(c => !c.references.exists(failable.contains))
+      if (newFilters.nonEmpty || newNotNull.nonEmpty) {
+        val inferredFirst = if (newFilters.nonEmpty) {
+          withInferredPredicates(newFilters, condition, child)
+        } else {
+          condition
         }
-      if (newFilters.nonEmpty) {
-        Filter(withInferredPredicates(newFilters, condition, child), child)
+        Filter(newNotNull.foldLeft(inferredFirst)(And(_, _)), child)
       } else {
         filter
       }
@@ -2614,10 +2627,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * the prefix until it implies the predicate, then halves the last range; the constraints of each
    * prefix are computed once. If a longer prefix lost a constraint, a predicate would only be
    * placed later. The prefixes and the condition are built as balanced trees, as the parser builds
-   * a long chain of `AND`.
+   * a long chain of `AND`. Each predicate comes with the constraint of the filter that it is
+   * placed by, which is the predicate itself, or the constraint that a rescued predicate is the
+   * simplified form of (see `withSimplified`), as that is the one that the prefixes imply.
    */
   private def withInferredPredicates(
-      inferred: Seq[Expression],
+      inferred: Seq[(Expression, Expression)],
       condition: Expression,
       child: LogicalPlan): Expression = {
     if (conf.evaluateNotNullChecksInOrder) {
@@ -2626,13 +2641,16 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       def impliedBy(k: Int): ExpressionSet = implied.getOrElseUpdate(k,
         Filter(buildBalancedPredicate(conjuncts.take(k + 1), And), child).constraints)
       val placed = Array.fill(conjuncts.length)(Seq.empty[Expression])
+      def isImpliedBy(k: Int)(p: (Expression, Expression)) = impliedBy(k).contains(p._2)
       // Places `preds`, each implied by the first `hi + 1` conjuncts and not by the first `lo`.
-      def place(preds: Seq[Expression], lo: Int, hi: Int): Unit = if (preds.nonEmpty) {
-        if (lo == hi) {
-          placed(lo) = preds
+      def place(preds: Seq[(Expression, Expression)], lo: Int, hi: Int): Unit = {
+        if (preds.isEmpty) {
+          // Nothing to place.
+        } else if (lo == hi) {
+          placed(lo) = preds.map(_._1)
         } else {
           val mid = (lo + hi) / 2
-          val (atOrBefore, after) = preds.partition(impliedBy(mid).contains)
+          val (atOrBefore, after) = preds.partition(isImpliedBy(mid))
           place(atOrBefore, lo, mid)
           place(after, mid + 1, hi)
         }
@@ -2645,7 +2663,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       var hi = 0
       while (remaining.nonEmpty) {
         val (now, later) =
-          if (hi == last) (remaining, Nil) else remaining.partition(impliedBy(hi).contains)
+          if (hi == last) (remaining, Nil) else remaining.partition(isImpliedBy(hi))
         place(now, lo, hi)
         remaining = later
         lo = hi + 1
@@ -2653,7 +2671,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       }
       buildBalancedPredicate(conjuncts.zip(placed).flatMap { case (c, ps) => ps :+ c }, And)
     } else {
-      And(inferred.reduce(And), condition)
+      And(inferred.map(_._1).reduce(And), condition)
     }
   }
 
@@ -2671,12 +2689,15 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   private def inferNewFilter(
       plan: LogicalPlan,
       constraints: ExpressionSet,
-      canAdd: Expression => Boolean = canBeFilter): LogicalPlan = {
-    val newPredicates = (constraints
+      canAdd: Expression => Boolean = canBeFilter,
+      rescue: Boolean = true): LogicalPlan = {
+    val candidates = (constraints
       .union(constructIsNotNullConstraints(constraints, plan.output))
       .filter { c =>
         c.references.nonEmpty && c.references.subsetOf(plan.outputSet) && c.deterministic
-      } -- plan.constraints).toSeq.filter(canAdd)
+      } -- plan.constraints).toSeq
+    val (inferred, notNull) = withSimplified(candidates, canAdd, rescue, constraints)
+    val newPredicates = (ExpressionSet(inferred.map(_._1) ++ notNull) -- plan.constraints).toSeq
     if (newPredicates.isEmpty) {
       plan
     } else {
@@ -2702,9 +2723,176 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     } else {
       canBeAsOfFilter
     }
-    val newPlan = inferNewFilter(plan, constraints, canAdd)
+    val newPlan = inferNewFilter(plan, constraints, canAdd, rescue = false)
     if (newPlan ne plan) newPlan.setTagValue(asOfInputFilterTag, ())
     newPlan
+  }
+
+  /**
+   * The `candidates` that `canAdd` accepts, and, with `rescue`, for each other one, what it
+   * simplifies to (see [[ConstantPropagation.simplify]]) if `canAdd` accepts that, e.g.
+   * `(10 / y > 1 AND 0 > 5) OR id >= 3` to `id >= 3`. 4.3.0 inferred the whole constraint, and
+   * the rules that run after this one (constant folding, [[BooleanSimplification]]) simplified
+   * it in the filter, so a part that can fail was in the constraint and then gone from the
+   * filter. This infers the simplified one instead, as a constraint that can not fail.
+   * Each is paired with the candidate that it is for. Also returns, as the second element, the
+   * IS NOT NULL constraints of the simplified ones, which the whole constraint had as well. The
+   * caller adds them after the condition, which keeps BooleanSimplification from missing that the
+   * condition holds the simplified constraint as one of its disjuncts.
+   *
+   * A simplified constraint is a constraint of its Filter only after this rule has added it, and
+   * a run visits a Join before the Filter below it, so that Join does not see it: the other side
+   * of the join gets no filter from it in the same run (4.3.0 gave that plan too). The rule is
+   * not a fixed point there, as it is not for `id > x AND x = 0 AND id = z` (`z > 0` in a
+   * second run), and the optimizer runs it once.
+   *
+   * Only a constraint that is inferred as the condition writes it is simplified: not one that is
+   * or holds a part marked [[ConstraintHelper.INEXACT_SUBSTITUTION]], as it may not hold for a
+   * row where a value that the condition has replaced with an equal one gives another result, and
+   * a simplification that folds such a value into a constant would drop that row (SPARK-61139).
+   * A constraint inferred through the zero of a FLOAT or DOUBLE `d = -0.0`, which `d = 0.0` is
+   * equal to, e.g. `CAST(-0.0 AS STRING) = '0.0'`, is simplified once for each combination of
+   * signs of up to [[ConstraintHelper.MAX_SIGNED_ZERO_BINDINGS]] such zeros, and added only if
+   * all of them give the same expression, which then holds for a row with either. A zero that is
+   * left in it can not make them differ, since `canAdd` only accepts operators that give equal
+   * results for equal values (see [[Expression.isTotal]]), and the two zeros are equal. A
+   * simplified constraint is not added if it is a constant: TRUE adds nothing, and FALSE or NULL
+   * would drop every row, which regular rules do where it holds. A part that fails to fold stays
+   * as it is if it is in a conditional branch, or if `canAdd` tagged it, as `cannotFail` folds
+   * the whole constraint as a conditional branch, so the simplified constraint that holds it fails
+   * `canAdd` and is not added, unless the simplification drops it as an operand, e.g.
+   * `(10 / 0 > 1 AND y > 0) AND false`. Any other part that fails to fold makes the
+   * simplification fail, and nothing is added for the constraint.
+   *
+   * The simplification may drop an operand that can fail, e.g. `y` of `y AND false`, since the
+   * constraint holds whichever value the operand has, but it adds no operand that can fail, as
+   * it only adds a constraint that `canAdd` accepts. With the legacy flag, or for the filters
+   * that this rule infers for the inputs of an as-of join, which had none before, none is
+   * simplified (a Filter that the user wrote on such an input is, as any other). Neither is a
+   * constraint with no part that can fold into a boolean or a NULL under an operator that the
+   * value decides whether it evaluates the others, see [[hasFoldableBranchPart]]. This makes a
+   * constraint that only a rule that needs no constant simplifies, e.g. `a OR (a AND failable)`,
+   * not rescued.
+   */
+  private def withSimplified(
+      candidates: Seq[Expression],
+      canAdd: Expression => Boolean,
+      rescue: Boolean,
+      sources: ExpressionSet): (Seq[(Expression, Expression)], Seq[Expression]) = {
+    val (accepted, rejected) = candidates.partition(canAdd)
+    val acceptedPairs = accepted.map(c => (c, c))
+    if (!rescue || rejected.isEmpty || conf.legacyInferFailableFiltersFromConstraints) {
+      (acceptedPairs, Nil)
+    } else {
+      val simplified = rejected.filter(rescuable(sources))
+        .flatMap(c => simplifiedForBothSigns(c, canAdd).map(s => (s, c)))
+      val nonNull = constructIsNotNullConstraints(ExpressionSet(simplified.map(_._1)), Nil).toSeq
+      (acceptedPairs ++ simplified, nonNull.filter(canAdd))
+    }
+  }
+
+  /**
+   * Which constraints inferred from `sources` may be simplified, so that a constraint whose mark
+   * a rule dropped is not rescued, rather than rescued as if it were exact. The marks come from
+   * equalities of `sources` (see [[ConstraintHelper.INEXACT_SUBSTITUTION]] and
+   * [[ConstraintHelper.SIGNED_ZERO_BINDINGS]]), so this looks at the equalities themselves: none
+   * is simplified if `sources` holds an equality that marks what it infers as inexact, and only
+   * one with zero bindings on its root is if `sources` binds an attribute to a FLOAT or DOUBLE
+   * zero. It does not see an equality that is not in `sources`, e.g. one below a projection that
+   * does not keep its attributes.
+   */
+  private[optimizer] def rescuable(sources: ExpressionSet): Expression => Boolean = {
+    def inexactBinding(l: Literal): Boolean =
+      ExprUtils.hasSignedZero(l) && !ExprUtils.isFloatingZero(l)
+    val inexact = sources.exists {
+      case EqualTo(l: Attribute, _: Attribute) => ExprUtils.holdsFloating(l.dataType)
+      case EqualTo(Cast(_: Attribute, _, _, _), r: Attribute) => ExprUtils.holdsFloating(r.dataType)
+      case EqualTo(l: Attribute, Cast(_: Attribute, _, _, _)) => ExprUtils.holdsFloating(l.dataType)
+      case EqualTo(_: Attribute, l: Literal) => inexactBinding(l)
+      case EqualTo(l: Literal, _: Attribute) => inexactBinding(l)
+      case _ => false
+    }
+    val zeroBinding = sources.exists {
+      case EqualTo(_: Attribute, l: Literal) => ExprUtils.isFloatingZero(l)
+      case EqualTo(l: Literal, _: Attribute) => ExprUtils.isFloatingZero(l)
+      case _ => false
+    }
+    if (inexact) {
+      _ => false
+    } else if (zeroBinding) {
+      _.getTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS).exists(_.nonEmpty)
+    } else {
+      _ => true
+    }
+  }
+
+  /** The `inferred` that are not in `existing`, each once, by their first. */
+  private def distinctNew(
+      inferred: Seq[(Expression, Expression)],
+      existing: ExpressionSet): Seq[(Expression, Expression)] = {
+    var seen = existing
+    inferred.filter { case (p, _) =>
+      val isNew = !seen.contains(p)
+      seen += p
+      isNew
+    }
+  }
+
+  /**
+   * What `constraint` simplifies to, if that is the same for every combination of signs of the
+   * FLOAT or DOUBLE zeros that were replaced into it (see
+   * [[ConstraintHelper.zeroSignVariants]]), is not a constant, differs from it, and `canAdd`
+   * accepts it.
+   *
+   * That the result holds for a row with either sign rests on two things that are not checked
+   * here. First, the simplification folds a part with no attribute to a literal, unless it fails
+   * to fold, so an operator that tells -0.0 from 0.0 is gone from the result if all of its
+   * operands are zeros, e.g. `CAST(-0.0 AS STRING)`. Second, `canAdd` (`cannotFail`) accepts
+   * what is left only if every operator in it is [[Expression.isTotal]], which gives equal
+   * results for equal operands (-0.0 and 0.0 are equal), so a zero that is left under one
+   * cannot make the signs differ. As
+   * a second barrier, the result is not added if it still holds a zero that the substitution can
+   * have left, see [[ConstraintHelper.holdsSubstitutedZero]], and the signs are compared by raw
+   * bits (see [[ConstraintHelper.sameWithSigns]]), as -0.0 and 0.0 are equal as literals.
+   */
+  private def simplifiedForBothSigns(
+      constraint: Expression,
+      canAdd: Expression => Boolean): Option[Expression] = {
+    if (!hasFoldableBranchPart(constraint)) return None
+    // The variants are simplified one at a time, up to the first that gives no result, keeps a
+    // zero of the substitution or differs from the first, as then nothing is added.
+    val keepsZero = ConstraintHelper.holdsSubstitutedZero(constraint)
+    def simplified(v: Expression): Option[Expression] =
+      ConstantPropagation.simplify(v).collect { case (s, false) => s }
+        .filterNot(keepsZero)
+    ConstraintHelper.zeroSignVariants(constraint).flatMap { variants =>
+      simplified(variants.head).filter { s =>
+        s.references.nonEmpty && !s.fastEquals(constraint) && canAdd(s) &&
+          variants.tail.forall(v => simplified(v).exists(ConstraintHelper.sameWithSigns(_, s)))
+      }
+    }
+  }
+
+  /**
+   * Whether `e` has an operand of an AND, OR, IF, CASE WHEN or COALESCE that folds to a constant
+   * that makes the operator drop another operand: FALSE for an AND, TRUE for an OR, a condition
+   * for an IF or a CASE WHEN, a value that is not NULL for a COALESCE. Only then can the
+   * simplification drop a part that can fail, with a constant, e.g. `10 / y > 1 AND 0 > 5`. A
+   * cheap check, as the simplification clones the expression and runs a few rules over it, for
+   * each constraint that `canAdd` rejects. A constraint that fails it is not simplified, so a
+   * constraint that a rule simplifies without a constant, e.g. `a OR (a AND failable)`, or that
+   * only drops a constant, e.g. `failable AND (a OR 0 > 5)`, is not rescued.
+   */
+  private def hasFoldableBranchPart(e: Expression): Boolean = {
+    def value(c: Expression): Option[Any] = if (c.foldable) Try(c.eval()).toOption else None
+    e.exists {
+      case And(l, r) => value(l).contains(false) || value(r).contains(false)
+      case Or(l, r) => value(l).contains(true) || value(r).contains(true)
+      case If(p, _, _) => value(p).isDefined
+      case CaseWhen(branches, _) => branches.exists { case (cond, _) => value(cond).isDefined }
+      case Coalesce(children) => children.init.exists(c => value(c).exists(_ != null))
+      case _ => false
+    }
   }
 
   private def canBeFilter(constraint: Expression): Boolean =

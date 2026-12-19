@@ -476,11 +476,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * a comparison with an attribute of the same type (see [[isSameCollationAttrRefComparison]]),
    * one outside of a comparison, e.g. in `i IN (1, 2)`, is kept, and one in the correlation of a
    * subquery in a comparison is replaced. Unlike before SPARK-60983, an attribute that
-   * [[hasSignedZero]] marks is kept under an operator that can tell -0.0 from 0.0, which are
-   * equal, i.e. one that [[keepsEqualValues]] rejects, e.g. in `CAST(x * y AS STRING)` for
-   * `x = 0.0`, as [[replaceConstants]] keeps it there. [[replaceConstants]], run first, folds such
-   * an operator where it reaches it and all of its attributes get a constant, as it does for a
-   * column that can not fail, e.g. `CAST(x AS STRING)` (see its `foldOnly`).
+   * [[ExprUtils.hasSignedZero]] marks is kept under an operator that can tell -0.0 from 0.0,
+   * which are equal, i.e. one that [[keepsEqualValues]] rejects, e.g. in `CAST(x * y AS STRING)`
+   * for `x = 0.0`, as [[replaceConstants]] keeps it there. [[replaceConstants]], run first, folds
+   * such an operator where it reaches it and all of its attributes get a constant, as it does for
+   * a column that can not fail, e.g. `CAST(x AS STRING)` (see its `foldOnly`).
    */
   private def replaceConstantsInPlace(
       condition: Expression,
@@ -490,7 +490,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     def replaceInComparison(b: BinaryComparison): Expression = {
       val canReplace = replaceableIn(b, constantsMap)
       val signed = AttributeSet(b.references.filter(a => canReplace(a) &&
-        hasSignedZero(constantsMap(a))))
+        ExprUtils.hasSignedZero(constantsMap(a))))
       // Replaces the attributes, but keeps those of `signed` under an operator that can tell
       // -0.0 from 0.0.
       def replace(e: Expression, keepsEqual: Boolean): Expression = e match {
@@ -503,18 +503,6 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     condition.transformWithPruning(_.containsPattern(BINARY_COMPARISON)) {
       case b: BinaryComparison if !predicates.contains(b) => replaceInComparison(b)
     }
-  }
-
-  /**
-   * Whether `l` may equal a value that an operator can tell from it: a zero of a FLOAT or a
-   * DOUBLE, which equals the zero of the other sign, or any value of a type with a FLOAT or a
-   * DOUBLE in it, as this does not look into the value.
-   */
-  private def hasSignedZero(l: Literal): Boolean = (l.value, l.dataType) match {
-    case (null, _) => false
-    case (d: Double, DoubleType) => d == 0.0
-    case (f: Float, FloatType) => f == 0.0f
-    case (_, dt) => dt.existsRecursively(t => t == FloatType || t == DoubleType)
   }
 
   /**
@@ -537,11 +525,18 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * of `e`, which may be shared with a plan, so that the other rules copy the tag to what they
    * rewrite a part into, as in the batch. If `e` can not be copied, it keeps the parts that failed
    * in a set of its own instead, which misses a part once another rule rewrites it, and leaves
-   * such a part untagged in what it returns, which it then marks so. It runs only the rules that
+   * such a part untagged in what it returns. It runs only the rules that
    * `spark.sql.optimizer.excludedRules` does not exclude, and does not fold if that excludes
    * [[ConstantFolding]].
+   *
+   * The result is None if a rule or the folding throws a non-fatal exception. Otherwise it is the
+   * simplified expression and a Boolean that is true only if `e` was not copied and a part failed
+   * to fold in a conditional branch, i.e. the expression may hold such a part untagged, which a
+   * later [[ConstantFolding]] would fold again. It is false if `e` was copied, where a part that
+   * failed to fold is tagged in the returned copy, and if [[ConstantFolding]] is excluded, where
+   * nothing is simplified and `e` itself is returned.
    */
-  private def simplify(e: Expression): Option[(Expression, Boolean)] = {
+  private[optimizer] def simplify(e: Expression): Option[(Expression, Boolean)] = {
     val excluded = excludedRules
     if (excluded(ConstantFolding.ruleName)) return Some((e, false))
     def included(rules: Seq[Rule[LogicalPlan]]) = rules.filterNot(r => excluded(r.ruleName))

@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.SparkRuntimeException
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
@@ -459,6 +461,590 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         InferFiltersFromConstraints(query),
         relation.where(failable($"x") && notNullAndQuery).analyze)
     }
+  }
+
+  // The rule alone, as the batch `Infer Filters` runs it, once: RuleExecutor checks in tests that
+  // a second run of a `Once` batch changes nothing, which the optimizer does not (it excludes
+  // that batch from the check).
+  object InferOnce extends RuleExecutor[LogicalPlan] {
+    val batches = Batch("Infer Filters", Once, InferFiltersFromConstraints) :: Nil
+  }
+
+  // The same without the check, for a plan that the rule is not a fixed point for: a second run
+  // adds a filter that it did not add in the first. That is so before this change as well, e.g.
+  // `id > x AND x = 0 AND id = z` needs a second run for `z > 0`, and a rescued filter below a
+  // join is not a constraint of that Filter in the run that adds it, which visits the Join first.
+  object InferOnceUnchecked extends RuleExecutor[LogicalPlan] {
+    override protected val excludedOnceBatches: Set[String] = Set("Infer Filters")
+    val batches = Batch("Infer Filters", Once, InferFiltersFromConstraints) :: Nil
+  }
+
+  private def conjunctsOfFilters(plan: LogicalPlan): Seq[Expression] =
+    plan.collect { case Filter(c, _) => splitConjunctivePredicates(c) }.flatten
+
+  /** The conjuncts that `after` has in its filters and `before` has not. */
+  private def addedConjuncts(before: LogicalPlan, after: LogicalPlan): Seq[Expression] = {
+    val old = conjunctsOfFilters(before).map(_.canonicalized)
+    conjunctsOfFilters(after).filterNot(c => old.contains(c.canonicalized))
+  }
+
+  test("SPARK-62902: a constraint that simplifies to one that cannot fail is inferred") {
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = relation.output
+    val query = relation.where(((failable(y) && x > 5) || id >= 3L) && x === 0).analyze
+    // The filter and its IS NOT NULL are added by one run.
+    val added = addedConjuncts(query, InferOnce.execute(query))
+    assert(added.exists(_.semanticEquals(id >= 3L)), added)
+    assert(added.exists(_.semanticEquals(IsNotNull(id))), added)
+    assert(!added.exists(_.exists(_.semanticEquals(failable(y)))), added)
+    // The IS NOT NULL follows the condition, so that BooleanSimplification still finds `id >= 3`
+    // as a disjunct of it.
+    assert(conjunctsOfFilters(InferOnce.execute(query)).last.semanticEquals(IsNotNull(id)))
+    // With the legacy flag, the constraints are added as they are, without simplifying them.
+    withSQLConf(SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+      val legacy = addedConjuncts(query, InferFiltersFromConstraints(query))
+      assert(legacy.exists(_.exists(_.semanticEquals(failable(y)))), legacy)
+    }
+  }
+
+  test("SPARK-62902: a constraint that simplifies to a constant is not inferred") {
+    // With x = 0, `(failable(y) AND x > 5) OR x > 7` is FALSE, which the filter would be, but
+    // a constant is left to the rules that fold the condition.
+    val relation = LocalRelation($"x".int, $"y".double)
+    val Seq(x, y) = relation.output
+    val query = relation.where(((failable(y) && x > 5) || x > 7) && x === 0).analyze
+    val added = addedConjuncts(query, InferOnce.execute(query))
+    assert(!added.exists(_.isInstanceOf[Literal]), added)
+    assert(!added.exists(_.exists(_.semanticEquals(failable(y)))), added)
+  }
+
+  test("SPARK-62902: a constraint with a part that can fail and is not folded is not inferred") {
+    // With x = 0, `10.0 / CAST(x AS DOUBLE)` is 10.0 / 0.0, which fails when it is folded, so
+    // it stays. `failable(y) AND x > 5` is dropped, so the constraint is simplified, but
+    // `(10.0 / 0.0 > 1.0 AND id > 5) OR id >= 3` can still fail, and is not inferred.
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = relation.output
+    val zeroDivision = Divide(Literal(10.0), Cast(x, DoubleType), EvalMode.ANSI) > 1.0
+    val query = relation.where(
+      (((failable(y) && x > 5) || (zeroDivision && id > 5L)) || id >= 3L) && x === 0).analyze
+    val added = addedConjuncts(query, InferOnce.execute(query))
+    assert(!added.exists(_.semanticEquals(id >= 3L)), added)
+    assert(!added.exists(_.exists(_.isInstanceOf[Divide])), added)
+    // The same without the part that fails to fold is inferred.
+    val dropped = relation.where(((failable(y) && x > 5) || id >= 3L) && x === 0).analyze
+    assert(isRescued(dropped, id >= 3L))
+  }
+
+  test("SPARK-62902: a part that fails to fold outside of a conditional branch is kept") {
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = relation.output
+    def zeroDivision(i: Expression): Expression =
+      Divide(Literal(10.0), Cast(i, DoubleType), EvalMode.ANSI) > 1.0
+    // With x = 0, `10.0 / 0.0 > 1.0 AND 0 > 5` fails to fold as a whole. `cannotFail` tags it
+    // as failed to fold, so it is kept, and the constraint is not inferred.
+    val whole = relation.where(((zeroDivision(x) && x > 5) || id >= 3L) && x === 0).analyze
+    val added = addedConjuncts(whole, InferOnce.execute(whole))
+    assert(!added.exists(_.semanticEquals(id >= 3L)), added)
+    assert(!added.exists(_.exists(_.isInstanceOf[Divide])), added)
+    // Here only `10.0 / 0.0 > 1.0` fails to fold, which `cannotFail` tags, and the AND that
+    // holds it is dropped as an operand of `... AND false`, so the constraint is inferred. So
+    // it is with the part in a branch of a CASE WHEN.
+    Seq(
+      (zeroDivision(x) && y > 0.0) && x > 5,
+      CaseWhen(Seq((y > 0.0, zeroDivision(x))), Literal(false)) && x > 5).foreach { part =>
+      val query = relation.where((part || id >= 3L) && x === 0).analyze
+      val added = addedConjuncts(query, InferOnce.execute(query))
+      assert(added.exists(_.semanticEquals(id >= 3L)), added)
+      assert(!added.exists(_.exists(_.isInstanceOf[Divide])), added)
+    }
+    // Simplified alone, an untagged part that fails to fold outside of a conditional branch
+    // makes the simplification fail, and one that is tagged is kept.
+    val constraint = (zeroDivision(Literal(0)) && Literal(0) > 5) || id >= 3L
+    assert(ConstantPropagation.simplify(constraint).isEmpty)
+    constraint.children.head.setTagValue(ConstantFolding.FAILED_TO_EVALUATE, ())
+    assert(ConstantPropagation.simplify(constraint).exists { case (s, untagged) =>
+      s.semanticEquals(constraint) && !untagged
+    })
+  }
+
+  /**
+   * Checks that none of the conjuncts the rule adds to `query` is false or NULL for `row`, a row
+   * of its relation that the written conditions of `query` keep. A Project that renames is
+   * inlined, as the conjuncts are evaluated over the relation.
+   */
+  private def assertAddedKeepRow(query: LogicalPlan, row: Seq[Any]): Unit = {
+    val relation = query.collectFirst { case l: LocalRelation => l }.get
+    val aliases = query.collect { case p: Project => p.projectList.collect {
+      case a: Alias => a.exprId -> a.child
+    } }.flatten.toMap
+    def eval(e: Expression): Any = {
+      val inlined = e.transformUp {
+        case a: AttributeReference if aliases.contains(a.exprId) => aliases(a.exprId)
+      }
+      if (inlined.fastEquals(e)) {
+        BindReferences.bindReference(e, relation.output).eval(InternalRow.fromSeq(row))
+      } else {
+        eval(inlined)
+      }
+    }
+    // The row passes the written conditions.
+    query.collect { case Filter(c, _) => c }.foreach(c => assert(eval(c) == true, c))
+    val added = addedConjuncts(query, InferOnce.execute(query))
+    added.foreach(c => assert(eval(c) == true, s"$c is not true for $row, added: $added"))
+  }
+
+  test("SPARK-62902: a constraint with a marked part is not simplified") {
+    // A rule that combines constraints builds a new one around a marked constraint, which keeps
+    // its mark, so the part is looked for in the whole constraint. Here `x > 5` is the marked
+    // part, and the constraint `(failable(y) AND 0 > 5) OR id >= 3` inferred with `x = 0` keeps it.
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = relation.output
+    val marked = x > 5
+    marked.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+    val query = relation.where(((failable(y) && marked) || id >= 3L) && x === 0).analyze
+    assert(!addedConjuncts(query, InferOnce.execute(query)).exists(_.semanticEquals(id >= 3L)))
+    val plain = relation.where(((failable(y) && x > 5) || id >= 3L) && x === 0).analyze
+    assert(addedConjuncts(plain, InferOnce.execute(plain)).exists(_.semanticEquals(id >= 3L)))
+  }
+
+  private def isRescued(query: LogicalPlan, rescued: Expression): Boolean =
+    addedConjuncts(query, InferOnce.execute(query)).exists(_.semanticEquals(rescued))
+
+  test("SPARK-62902: a constraint inferred with a signed zero is inferred if both signs agree") {
+    // d = -0.0 also holds for 0.0. `CAST(-0.0 AS STRING) = '0.0'` is false, but true for 0.0, so
+    // the constraint it is in is not simplified. Where both signs simplify to the same
+    // expression, that holds for either.
+    val relation = LocalRelation($"d".double, $"e".double, $"y".double, $"id".long)
+    val Seq(d, e, y, id) = relation.output
+    def where(condition: Expression): LogicalPlan = relation.where(condition).analyze
+    // The signs differ.
+    for ((binding, text) <- Seq((d === -0.0, "0.0"), (d === 0.0, "-0.0"), (d === 0.0, "0.0"))) {
+      val differ = where(((failable(y) && Cast(d, StringType) === text) || id >= 3L) && binding)
+      assert(!isRescued(differ, id >= 3L), s"$binding, $text")
+    }
+    // Both signs give `id >= 3`, which holds for a row with either.
+    for (binding <- Seq(d === -0.0, d === 0.0, Literal(0.0) === d)) {
+      val agree = where(((failable(y) && d > 5.0) || id >= 3L) && binding)
+      assert(isRescued(agree, id >= 3L), binding)
+    }
+    // Two zeros: the signs of one decide.
+    val both = where(((failable(y) && Cast(d, StringType) === "0.0" &&
+      Cast(e, StringType) === "0.0") || id >= 3L) && d === -0.0 && e === 0.0)
+    assert(!isRescued(both, id >= 3L))
+    // ... and where those of none do.
+    val none = where(((failable(y) && d > 5.0 && e > 5.0) || id >= 3L) && d === -0.0 && e === 0.0)
+    assert(isRescued(none, id >= 3L))
+    // Both signs give `coalesce(e, -0.0) > 1.0`, but with d = -0.0 the zero is the one that
+    // replaced `d`, so it is not added.
+    val keeps = where(((failable(y) && Cast(d, StringType) === "x") ||
+      If(Cast(d, StringType) === "0.0", Coalesce(Seq(e, Literal(-0.0))) > 1.0,
+        Coalesce(Seq(e, d)) > 1.0)) && d === 0.0)
+    assert(!isRescued(keeps, Coalesce(Seq(e, Literal(-0.0))) > 1.0))
+    // The signs of at most three zeros are tried. A constraint gets one more zero from each of
+    // the Filters above, which bind them one by one.
+    val relation4 = LocalRelation($"a".double, $"b".double, $"c".double, $"d".double,
+      $"y".double, $"id".long)
+    val Seq(a, b, c, d4, y4, id4) = relation4.output
+    def chain(zeros: Seq[Attribute]): LogicalPlan = {
+      val body = (failable(y4) && zeros.map(_ > 5.0).reduce(_ || _)) || id4 >= 3L
+      zeros.foldLeft[LogicalPlan](relation4.where(body))((plan, z) => plan.where(z === 0.0))
+        .analyze
+    }
+    assert(isRescued(chain(Seq(a, b, c)), id4 >= 3L))
+    assert(!isRescued(chain(Seq(a, b, c, d4)), id4 >= 3L))
+    // Every combination of the signs is tried. In the first, only the variant with the sign of
+    // `a` alone changed differs, in the second only the one with the signs of `a` and `b`, and in
+    // the third only the one with every sign changed.
+    def chainOf(signs: Expression): LogicalPlan = Seq(a, b, c).foldLeft[LogicalPlan](
+      relation4.where((failable(y4) && signs) || id4 >= 3L))((plan, z) => plan.where(z === 0.0))
+      .analyze
+    def cast(z: Attribute, text: String): Expression = Cast(z, StringType) === text
+    assert(!isRescued(chainOf(cast(a, "-0.0") && cast(b, "0.0") && cast(c, "0.0")), id4 >= 3L))
+    assert(!isRescued(chainOf(cast(a, "-0.0") && cast(b, "-0.0") && cast(c, "0.0")), id4 >= 3L))
+    assert(!isRescued(chainOf(cast(a, "-0.0") && cast(b, "-0.0") && cast(c, "-0.0")), id4 >= 3L))
+    // A FLOAT too.
+    val floats = LocalRelation($"f".float, $"y".double, $"id".long)
+    val Seq(f, yf, idf) = floats.output
+    val agreeF = floats.where(((failable(yf) && f > 5.0f) || idf >= 3L) &&
+      f === Literal(-0.0f)).analyze
+    assert(isRescued(agreeF, idf >= 3L))
+    val differF = floats.where(((failable(yf) && Cast(f, StringType) === "0.0") || idf >= 3L) &&
+      f === Literal(-0.0f)).analyze
+    assert(!isRescued(differF, idf >= 3L))
+    // A non-zero value is the same for equal values.
+    val exact = where(((failable(y) && d > 5.0) || id >= 3L) && d === 1.0)
+    assert(isRescued(exact, id >= 3L))
+    // A value of a type that holds a DOUBLE is not looked into.
+    val arr = LocalRelation($"a".array(DoubleType), $"y".double, $"id".long)
+    val Seq(ar, y2, id2) = arr.output
+    val onArray = arr.where(((failable(y2) && Cast(ar, StringType) === "[0.0]") || id2 >= 3L) &&
+      ar === Literal.create(Seq(-0.0), ArrayType(DoubleType))).analyze
+    assert(!isRescued(onArray, id2 >= 3L))
+    // ... also where a Project drops the array, and the binding of `z` infers the constraint
+    // anew above it.
+    val arr3 = LocalRelation($"a".array(DoubleType), $"y".double, $"id".long, $"z".double)
+    val Seq(ar3, y3, id3, z3) = arr3.output
+    val droppedArray = arr3.where(ar3 === Literal.create(Seq(-0.0), ArrayType(DoubleType)))
+      .where((failable(y3) && Cast(ar3, StringType) === "[0.0]" && z3 > 0.5) || id3 >= 3L)
+      .select(y3, id3, z3)
+      .where(z3 === 1.0).analyze
+    assert(!isRescued(droppedArray, id3 >= 3L))
+  }
+
+  test("SPARK-62902: the signs of the zeros of a constraint are tried only if its marks agree") {
+    val d = $"d".double
+    def zero(id: Long): Literal = {
+      val l = Literal(-0.0)
+      l.setTagValue(ConstraintHelper.SIGNED_ZERO_LITERAL, id)
+      l
+    }
+    def marked(e: Expression, ids: Set[Long]): Expression = {
+      e.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, ids)
+      e
+    }
+    def variants(e: Expression): Option[Seq[Expression]] = ConstraintHelper.zeroSignVariants(e)
+    // The marks on the root agree with the zeros in it: both signs.
+    val ok = marked(Cast(zero(1), StringType) === "0.0" && d > 1.0, Set(1L))
+    val signs = variants(ok).get
+    assert(signs.length == 2)
+    assert(signs.map(_.collect { case l: Literal if l.dataType == DoubleType => l.value }.head)
+      .map(v => java.lang.Double.doubleToRawLongBits(v.asInstanceOf[Double])).toSet.size == 2)
+    // No zero.
+    assert(variants(d > 1.0).get == Seq(d > 1.0))
+    // A mark of a zero that is not there, or a zero without a mark, or another one.
+    assert(variants(marked(Cast(zero(1), StringType) === "0.0", Set(1L, 2L))).isEmpty)
+    assert(variants(marked(Cast(zero(2), StringType) === "0.0", Set(1L))).isEmpty)
+    assert(variants(Cast(zero(1), StringType) === "0.0").isEmpty)
+    // A mark on a part below the root, as a rule that combines constraints leaves it.
+    val inner = marked(d > 1.0, Set(1L))
+    assert(variants(inner && d < 5.0).isEmpty)
+    // Inexact.
+    val inexact = Cast(zero(1), StringType) === "0.0"
+    inexact.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+    assert(variants(marked(inexact && d > 1.0, Set(1L))).isEmpty)
+    // The most that are tried.
+    val four = (1L to 4L).map(id => zero(id) > 1.0).reduce(_ && _)
+    assert(variants(marked(four, (1L to 3L).toSet)).isEmpty)
+    val three = (1L to 3L).map(id => zero(id) > 1.0).reduce(_ && _)
+    val eight = variants(marked(three, (1L to 3L).toSet)).get
+    assert(eight.length == 8)
+    // The first is the constraint, the second has every sign changed, and each is there once.
+    def bits(e: Expression): Seq[Long] = e.collect {
+      case l: Literal if l.dataType == DoubleType && l.value == 0.0 =>
+        java.lang.Double.doubleToRawLongBits(l.value.asInstanceOf[Double])
+    }
+    val negative = java.lang.Double.doubleToRawLongBits(-0.0)
+    assert(eight.head eq three)
+    assert(bits(eight(1)) == Seq.fill(3)(0L))
+    assert(eight.map(bits).toSet.size == 8)
+    assert(eight.tail.tail.forall(v => bits(v).contains(negative) && bits(v).contains(0L)))
+  }
+
+  test("SPARK-62902: a constraint that keeps a zero of the substitution is not inferred") {
+    // With d = -0.0, `(failable(y) AND d > 5.0) OR isnan(coalesce(e, d))` simplifies to
+    // `isnan(coalesce(e, -0.0))`, and with the other sign to `isnan(coalesce(e, 0.0))`. They hold
+    // the substituted zero, so neither is inferred (their zeros also differ in their bits).
+    // `d * d` folds to 0.0 for either sign, so the two results are the same, but that zero comes
+    // from the substitution, so it is not inferred either. Both filters would be correct: the
+    // check is a second barrier behind `canAdd`, which accepts only operators that give equal
+    // results for -0.0 and 0.0. The same with no zero left is inferred. A zero that a rule folds
+    // out of the substituted one is told from those the condition has by its bits, so the
+    // condition here has none: `failable` holds a 0.0.
+    val relation = LocalRelation($"d".double, $"e".double, $"y".double)
+    val Seq(d, e, y) = relation.output
+    def failable(e: Expression): Expression = Divide(Literal(10.0), e, EvalMode.ANSI) > 1.0
+    def zeros(plan: LogicalPlan): Seq[Expression] = addedConjuncts(plan, InferOnce.execute(plan))
+      .flatMap(_.collect { case l: Literal if ExprUtils.isFloatingZero(l) => l })
+    for (binding <- Seq(d === -0.0, d === 0.0)) {
+      val kept = relation.where(
+        ((failable(y) && d > 5.0) || IsNaN(Coalesce(Seq(e, d)))) && binding).analyze
+      assert(zeros(kept).isEmpty, binding)
+      assert(!isRescued(kept, IsNaN(Coalesce(Seq(e, Literal(0.0))))), binding)
+      val folded = relation.where(
+        ((failable(y) && d > 5.0) || IsNaN(Coalesce(Seq(e, d * d)))) && binding).analyze
+      assert(zeros(folded).isEmpty, binding)
+      assert(!isRescued(folded, IsNaN(Coalesce(Seq(e, Literal(0.0))))), binding)
+      val dropped = relation.where(((failable(y) && d > 5.0) || IsNaN(e)) && binding).analyze
+      assert(isRescued(dropped, IsNaN(e)), binding)
+    }
+    // A zero that a rule folds out of the substituted one, e.g. `CAST(-0.0f AS DOUBLE)`, has no
+    // tag. Where the constraint has zeros of both signs written, it is not told from them, and
+    // only the comparison of the two results by the bits of their zeros keeps it out.
+    val floats = LocalRelation($"f".float, $"e".double, $"y".double)
+    val Seq(f, ef, yf) = floats.output
+    val fromCast = floats.where(((failable(yf) && f > 5.0f && ef > 0.0 && ef > -0.0) ||
+      IsNaN(Coalesce(Seq(ef, Cast(f, DoubleType))))) && f === Literal(-0.0f)).analyze
+    assert(zeros(fromCast).isEmpty)
+    // The checks that it is made of.
+    def tagged(l: Literal, id: Long): Literal = {
+      l.setTagValue(ConstraintHelper.SIGNED_ZERO_LITERAL, id)
+      l
+    }
+    val constraint = (e + tagged(Literal(-0.0), 1L) > 5.0) && d > Literal(0.0)
+    constraint.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, Set(1L))
+    // A tagged zero, or one that the constraint did not have written (it has 0.0 but not -0.0).
+    assert(ConstraintHelper.holdsSubstitutedZero(constraint, e + tagged(Literal(0.0), 1L) > 5.0))
+    assert(ConstraintHelper.holdsSubstitutedZero(constraint, e + Literal(-0.0) > 5.0))
+    assert(ConstraintHelper.holdsSubstitutedZero(constraint, e + Literal(0.0f) > 5.0f))
+    // The written zero, and no zero.
+    assert(!ConstraintHelper.holdsSubstitutedZero(constraint, d > Literal(0.0)))
+    assert(!ConstraintHelper.holdsSubstitutedZero(constraint, e > 5.0))
+    // Without a binding, the zeros are the plan's.
+    assert(!ConstraintHelper.holdsSubstitutedZero(e + Literal(-0.0) > 5.0, e + Literal(-0.0) > 5.0))
+    // Zeros of the two signs are equal as literals, so `semanticEquals` takes expressions that
+    // differ in them as equal, unless it orders their operands by their hash, which differs.
+    def orZero(z: Double): Expression = Coalesce(Seq(e, Literal(z)))
+    assert(orZero(-0.0).semanticEquals(orZero(0.0)))
+    assert(!ConstraintHelper.sameWithSigns(orZero(-0.0), orZero(0.0)))
+    assert(ConstraintHelper.sameWithSigns(orZero(0.0), orZero(0.0)))
+    assert(!ConstraintHelper.sameWithSigns(orZero(0.0), orZero(1.0)))
+  }
+
+  test("SPARK-62902: a constraint is rescued only where no equality can have marked it") {
+    val relation = LocalRelation($"d".double, $"e".double, $"i".int, $"j".int,
+      $"a".array(DoubleType))
+    val Seq(d, e, i, j, a) = relation.output
+    val unmarked = i > 5
+    val marked = i > 6
+    marked.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, Set(1L))
+    def rescuable(sources: Expression*): (Boolean, Boolean) = {
+      val f = InferFiltersFromConstraints.rescuable(ExpressionSet(sources))
+      (f(unmarked), f(marked))
+    }
+    // Exact equalities.
+    assert(rescuable(i === 0) == ((true, true)))
+    assert(rescuable(i === j, d === 1.0, i === Cast(d, IntegerType)) == ((true, true)))
+    // Equalities that mark what they infer as inexact: nothing is rescued.
+    assert(rescuable(d === e) == ((false, false)))
+    assert(rescuable(Cast(i, DoubleType) === d) == ((false, false)))
+    assert(rescuable(d === Cast(i, DoubleType)) == ((false, false)))
+    assert(rescuable(a === Literal.create(Seq(1.0), ArrayType(DoubleType))) == ((false, false)))
+    // A binding of a zero: only constraints marked with zero bindings.
+    assert(rescuable(d === 0.0) == ((false, true)))
+    assert(rescuable(Literal(-0.0) === d, i === 0) == ((false, true)))
+    // In a plan: `id >= 3` from `x = 0` is not rescued next to `d = 0.0`, as a mark lost on a
+    // constraint inferred through `d` would look the same.
+    val plan = LocalRelation($"d".double, $"x".int, $"y".double, $"id".long)
+    val Seq(pd, px, py, pid) = plan.output
+    val alone = plan.where(((failable(py) && px > 5) || pid >= 3L) && px === 0).analyze
+    assert(isRescued(alone, pid >= 3L))
+    val withZero = plan.where(((failable(py) && px > 5) || pid >= 3L) && px === 0 &&
+      pd === 0.0).analyze
+    assert(!isRescued(withZero, pid >= 3L))
+  }
+
+  test("SPARK-62902: a constraint with no part that folds into a branch is not simplified") {
+    // `id >= x OR (id >= x AND failable(y))` with x = 0 has nothing to fold. The simplification
+    // would drop the part that can fail by absorption, but it is not run, as it costs a clone
+    // and a few rules for each constraint that `canAdd` rejects.
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = relation.output
+    val atX = id >= Cast(x, LongType)
+    val query = relation.where((atX || (atX && failable(y))) && x === 0).analyze
+    assert(!isRescued(query, id >= 0L))
+  }
+
+  test("SPARK-62902: a constraint inferred through an equality of a cast is not simplified") {
+    // The constraint inferred through `CAST(i AS DOUBLE) = y` is a constraint of the filter
+    // below the one that infers from it with the binding `i = 0`, which folds it to FALSE.
+    // `y = -0.0` equals `CAST(0 AS DOUBLE)`, but `CAST(-0.0 AS STRING) = '-0.0'` does not hold
+    // for the folded 0.0.
+    val rel2 = LocalRelation($"i".int, $"y".double, $"z".double, $"w".int)
+    val Seq(i, y, z2, w2) = rel2.output
+    val stacked = rel2
+      .where(Cast(i, DoubleType) === y && i === 0)
+      .where((failable(z2) && Cast(y, StringType) === "-0.0") || w2 > 0)
+      .where(z2 > 0.0).analyze
+    assertAddedKeepRow(stacked, Seq[Any](0, -0.0, 1.0, 0))
+    // ... and with the attribute on the left of the cast.
+    val reversed = rel2
+      .where(y === Cast(i, DoubleType) && i === 0)
+      .where((failable(z2) && Cast(y, StringType) === "-0.0") || w2 > 0)
+      .where(z2 > 0.0).analyze
+    assertAddedKeepRow(reversed, Seq[Any](0, -0.0, 1.0, 0))
+    // ... through Projects that rename the columns.
+    val renamed = rel2
+      .where(Cast(i, DoubleType) === y && i === 0)
+      .select(i.as("i1"), y.as("y1"), z2.as("z1"), w2.as("w1")).analyze
+    val Seq(i1, y1, z1, w1) = renamed.output
+    val stackedRenamed = renamed
+      .where((failable(z1) && Cast(y1, StringType) === "-0.0") || w1 > 0)
+      .select(i1, y1.as("y3"), z1, w1)
+      .where($"z1" > 0.0).analyze
+    assertAddedKeepRow(stackedRenamed, Seq[Any](0, -0.0, 1.0, 0))
+    // ... where a Project drops `y`, so that the equality is gone from the constraints of the
+    // Filter that binds `i`, and only the mark keeps the constraint from being rescued.
+    Seq(Cast(i, DoubleType) === y, y === Cast(i, DoubleType)).foreach { eq =>
+      val dropped = rel2
+        .where(eq)
+        .where((failable(z2) && Cast(y, StringType) === "-0.0") || w2 > 0)
+        .select(i, z2, w2)
+        .where(i === 0 && z2 > 0.0).analyze
+      assertAddedKeepRow(dropped, Seq[Any](0, -0.0, 1.0, 0))
+    }
+  }
+
+  test("SPARK-62902: a rescued filter is placed where the constraint it comes from is implied") {
+    // With `evaluateNotNullChecksInOrder`, an inferred predicate goes just before the first
+    // conjunct at which the conjuncts so far imply it. The simplified constraint is implied by
+    // no prefix, so it goes where the constraint it comes from is (before `x = 0` here), not at
+    // the end, after the conjuncts that can fail.
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = relation.output
+    val query = relation.where(
+      ((failable(y) && x > 5) || id >= 3L) && x === 0 && failable(Cast(id, DoubleType))).analyze
+    // The positions of the rescued filter, of the condition that it comes from, and of `x = 0`.
+    def positions(conf: Boolean): (Int, Int, Int) = {
+      withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> conf.toString) {
+        val conjuncts = conjunctsOfFilters(InferOnce.execute(query))
+        (conjuncts.indexWhere(_.semanticEquals(id >= 3L)), conjuncts.indexWhere(_.isInstanceOf[Or]),
+          conjuncts.indexWhere(_.semanticEquals(x === 0)))
+      }
+    }
+    val (inOrder, inOrderCondition, inOrderZero) = positions(conf = true)
+    assert(inOrderCondition >= 0 && inOrderCondition < inOrder && inOrder == inOrderZero - 1,
+      (inOrder, inOrderCondition, inOrderZero))
+    // Otherwise, it goes in front, as every inferred predicate does.
+    val (front, frontCondition, _) = positions(conf = false)
+    assert(front >= 0 && front < frontCondition, (front, frontCondition))
+  }
+
+  test("SPARK-62902: a rescued filter of a join condition is inferred across an inner join") {
+    val left = LocalRelation($"x".int, $"y".double, $"id".long)
+    val Seq(x, y, id) = left.output
+    // The join condition is a constraint of the join: the right side gets the simplified one,
+    // with its IS NOT NULL in the same Filter, as `rid` has no other.
+    val right3 = LocalRelation($"rid".long, $"k".long, $"v".int)
+    val Seq(rid3, k3, v3) = right3.output
+    val inCondition = left.where(x === 0).join(right3, Inner, Some(id === k3 &&
+      ((failable(Cast(v3, DoubleType)) && x > 5) || rid3 >= 3L))).analyze
+    val fromCondition = InferOnce.execute(inCondition)
+    val right2 = fromCondition.collectFirst { case j: Join => j.right }.get
+    assert(conjunctsOfFilters(right2).exists(_.semanticEquals(rid3 >= 3L)), fromCondition)
+    assert(conjunctsOfFilters(right2).exists(_.semanticEquals(IsNotNull(rid3))), fromCondition)
+    assert(!conjunctsOfFilters(right2).exists(_.exists(_.isInstanceOf[Divide])), fromCondition)
+    assert(right2.collect { case f: Filter => f }.size == 1, right2)
+    // With the legacy flag, the constraint is inferred as it is, and not simplified.
+    withSQLConf(SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+      val legacy = InferFiltersFromConstraints(inCondition)
+      val legacyRight = legacy.collectFirst { case j: Join => j.right }.get
+      assert(!conjunctsOfFilters(legacyRight).exists(_.semanticEquals(rid3 >= 3L)), legacy)
+      assert(conjunctsOfFilters(legacyRight).exists(_.exists(_.isInstanceOf[Divide])), legacy)
+    }
+  }
+
+  test("SPARK-62902: a rescued filter below a join is not inferred on the other side in one run") {
+    val left = LocalRelation($"x".int, $"y".double, $"id".long)
+    val right = LocalRelation($"rid".long, $"v".int)
+    val Seq(x, y, id) = left.output
+    val Seq(rid, v) = right.output
+    // The Filter below the join gets `id >= 3` in the run, and the Join, which the run visits
+    // first, does not see it as a constraint of that Filter yet, so the right side gets only its
+    // IS NOT NULL. This is the plan of 4.3.0. The rule is not a fixed point here, see
+    // `InferOnceUnchecked`.
+    val belowJoin = left.where(((failable(y) && x > 5) || id >= 3L) && x === 0)
+      .join(right, Inner, Some(id === rid)).analyze
+    // The checking harness rejects this plan, which is why the unchecked one is used.
+    val broken = intercept[SparkRuntimeException](InferOnce.execute(belowJoin))
+    checkErrorMatchPVals(broken, "_LEGACY_ERROR_TEMP_2172",
+      Map("batchName" -> "Infer Filters", "plan" -> "(?s).*"))
+    val once = InferOnceUnchecked.execute(belowJoin)
+    val leftSide = once.collectFirst { case j: Join => j.left }.get
+    val rightSide = once.collectFirst { case j: Join => j.right }.get
+    assert(conjunctsOfFilters(leftSide).exists(_.semanticEquals(id >= 3L)), once)
+    assert(conjunctsOfFilters(rightSide).exists(_.semanticEquals(IsNotNull(rid))), once)
+    assert(!conjunctsOfFilters(rightSide).exists(_.semanticEquals(rid >= 3L)), once)
+  }
+
+  test("SPARK-62902: filters inferred for the inputs of an as-of join can not fail") {
+    // The right input is filtered by the constraints of the left one on the ON key. Filters
+    // inferred for the inputs of an as-of join did not exist before, so they get only what cannot
+    // fail, as with the legacy flag. A Filter that the user wrote on an input is rescued as any
+    // other.
+    val query = asOfJoin(
+      asOfLeft.where(((failable(Cast(leftKey, DoubleType)) && leftOther > 5) || leftKey >= 3) &&
+        leftOther === 0), asOfRight, Inner).analyze
+    val inferred = InferOnceUnchecked.execute(query)
+    val rightInput = inferred.collectFirst { case j: AsOfJoin => j.right }.get
+    assert(conjunctsOfFilters(rightInput).forall(!_.exists(_.isInstanceOf[Divide])), rightInput)
+    // `leftKey >= 3` is a constraint of the left Filter only after this run, which visits the
+    // AsOfJoin first, so `rightKey >= 3` could only come from a second run.
+    assert(!conjunctsOfFilters(rightInput).exists(_.semanticEquals(rightKey >= 3)), rightInput)
+    assert(conjunctsOfFilters(rightInput).forall(_.semanticEquals(IsNotNull(rightKey))), rightInput)
+    // The checking harness rejects this plan, which is why the unchecked one is used.
+    val broken = intercept[SparkRuntimeException](InferOnce.execute(query))
+    checkErrorMatchPVals(broken, "_LEGACY_ERROR_TEMP_2172",
+      Map("batchName" -> "Infer Filters", "plan" -> "(?s).*"))
+    // The Filter that the user wrote is simplified as any other.
+    val leftFilter = inferred.collectFirst { case j: AsOfJoin => j.left }.get
+    assert(conjunctsOfFilters(leftFilter).exists(_.semanticEquals(leftKey >= 3)), leftFilter)
+  }
+
+  test("SPARK-62902: a Filter inferred for an as-of join input is not rescued") {
+    // `rightKey = 5` gives the left input the filter `leftKey = 5`, a constraint of the Filter that
+    // holds it, and with it the condition of the user's Filter below, which it makes
+    // `(failable AND 5 > 7) OR leftOther >= 3`, so `leftOther >= 3` once it is simplified. A Filter
+    // that is inferred for an input does not get that, a Filter that the user wrote does. (The
+    // right input is not filtered if an expression in it can fail, so the failable part is on the
+    // left.)
+    def leftFilter: LogicalPlan = asOfLeft.where(
+      (failable(Cast(leftOther, DoubleType)) && leftKey > 7) || leftOther >= 3)
+    val query = asOfJoin(leftFilter, asOfRight.where(rightKey === 5), Inner).analyze
+    val leftInput = InferOnceUnchecked.execute(query).collectFirst { case j: AsOfJoin => j.left }
+      .get
+    // The filter for the input is there, and the rescued one is not.
+    assert(conjunctsOfFilters(leftInput).exists(_.semanticEquals(leftKey === 5)), leftInput)
+    assert(!conjunctsOfFilters(leftInput).exists(_.semanticEquals(leftOther >= 3)), leftInput)
+    // The same constraint in a Filter that the user wrote is rescued.
+    val written = leftFilter.where(leftKey === 5).analyze
+    assert(isRescued(written, leftOther >= 3))
+  }
+
+  test("SPARK-62902: a constraint under an InferredFilter keeps its marks once unwrapped") {
+    val relation = LocalRelation($"d".double, $"k".int, $"y".double, $"a".boolean, $"b".boolean)
+    val Seq(d, k, y, a, b) = relation.output
+    val bindings = ConstraintHelper.SIGNED_ZERO_BINDINGS
+    // A marker at the root marked INEXACT_SUBSTITUTION and with zero bindings, over a child with
+    // zero bindings of its own: substituting `k = 5`, which is exact, keeps the marks of both,
+    // and substituting `y = 0.0D` adds the binding of `y`.
+    def marked(): Expression = {
+      val child = Cast(d, StringType) === "-0.0" || k + 1 > 3 || y > 1.0
+      child.setTagValue(bindings, Set(99L))
+      val marker = InferredFilter(child, Nil)
+      marker.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+      marker.setTagValue(bindings, Set(98L))
+      marker
+    }
+    val fromK = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
+      ExpressionSet(Seq(marked(), k === 5))).toSeq.filter(_.references.nonEmpty)
+    assert(fromK.length === 1 && !fromK.head.exists(_.isInstanceOf[InferredFilter]), fromK)
+    assert(fromK.head.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION))
+    assert(fromK.head.getTagValue(bindings) === Some(Set(98L, 99L)))
+    val fromY = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
+      ExpressionSet(Seq(marked(), y === 0.0))).toSeq.filter(_.references.nonEmpty)
+    assert(fromY.length === 1 &&
+      fromY.head.getTagValue(bindings) === Some(Set(98L, 99L, y.exprId.id)), fromY)
+    // Also a marker below the root, or in another one, whose marks go to the root.
+    Seq[Expression => Expression](
+      e => Or(e, y > 1.0),
+      e => InferredFilter(e, Nil)).foreach { wrap =>
+      val inner = InferredFilter(k + 1 > 3, Nil)
+      inner.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+      val fromInner = InferFiltersFromConstraints.inferConstraintsFromLiteralBindings(
+        ExpressionSet(Seq(wrap(inner), k === 5))).toSeq
+        .filterNot(_.semanticEquals(Literal(5) === 5))
+      assert(fromInner.length === 1 && !fromInner.head.exists(_.isInstanceOf[InferredFilter]) &&
+        fromInner.head.containsTag(ConstraintHelper.INEXACT_SUBSTITUTION), fromInner)
+    }
+    // A marker over `a` that `a = b` turns into `b`, the attribute of the equality, which other
+    // constraints share, puts no mark on it, nor on `a` when the inferred constraints are
+    // compared with the unwrapped ones.
+    val marker = InferredFilter(a, Nil)
+    marker.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+    val inferred = InferFiltersFromConstraints.inferAdditionalConstraints(
+      ExpressionSet(Seq(marker, a === b)))
+    assert(inferred.exists(_.semanticEquals(b)), inferred)
+    assert(a.isTagsEmpty && b.isTagsEmpty)
   }
 
   test("SPARK-60985: a constraint that can fail is not inferred on the other side of a join") {
