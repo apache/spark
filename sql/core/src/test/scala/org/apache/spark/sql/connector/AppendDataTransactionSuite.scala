@@ -17,16 +17,20 @@
 
 package org.apache.spark.sql.connector
 
-import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.connector.catalog.{
   Aborted,
   Committed,
+  InMemoryBaseTable,
   TableContext,
   TableWritePrivilege,
   TimeTravel,
   Txn,
   TxnTableCatalog}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
@@ -36,6 +40,97 @@ import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
 class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
+
+  for (survivingScan <- Seq(true, false); rejectScans <- Seq(true, false)) {
+    test(s"cached append source retains AQE-eliminated scans: " +
+        s"survivingScan=$survivingScan, rejectScans=$rejectScans") {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",
+          """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+
+        val antiJoin =
+          s"""SELECT /*+ MERGE(s, t) */ s.pk, s.salary, s.dep
+             |FROM VALUES (2, 200, 'hr') AS s(pk, salary, dep)
+             |LEFT ANTI JOIN (
+             |  SELECT * FROM $tableNameAsString WHERE length(dep) = 99
+             |) t ON s.pk = t.pk
+             |""".stripMargin
+        val source = if (survivingScan) {
+          sql(s"""$antiJoin
+                 |UNION ALL
+                 |SELECT pk + 10, salary, dep FROM $tableNameAsString WHERE pk = 1
+                 |""".stripMargin)
+        } else {
+          sql(antiJoin)
+        }
+        val expected = Seq(Row(2, 200, "hr")) ++
+          Option.when(survivingScan)(Row(11, 100, "hr"))
+
+        source.cache()
+        try {
+          checkAnswer(source, expected)
+          val cachedData = spark.sharedState.cacheManager.lookupCachedData(source).get
+          val adaptive = cachedData.cachedRepresentation.cacheBuilder.cachedPlan
+            .asInstanceOf[AdaptiveSparkPlanExec]
+          assert(adaptive.isFinalPlan)
+          val initialScans = collectWithSubqueries(adaptive.initialPlan) {
+            case scan: BatchScanExec => scan
+          }
+          val finalScans = collectWithSubqueries(adaptive.executedPlan) {
+            case scan: BatchScanExec => scan
+          }
+          assert(initialScans.size == (if (survivingScan) 2 else 1))
+          assert(finalScans.size == (if (survivingScan) 1 else 0))
+          val eliminatedScans = initialScans.filterNot { initial =>
+            finalScans.exists(_.scan eq initial.scan)
+          }
+          assert(eliminatedScans.size == 1)
+          assert(eliminatedScans.head.metrics("numOutputRows").value == 1)
+          if (survivingScan) {
+            val survivor = finalScans.head.scan
+              .asInstanceOf[InMemoryBaseTable#InMemoryBatchScan]
+            val eliminated = eliminatedScans.head.scan
+              .asInstanceOf[InMemoryBaseTable#InMemoryBatchScan]
+            assert(survivor.pushedFilters.contains(sources.EqualTo("pk", 1)))
+            assert(!eliminated.pushedFilters.contains(sources.EqualTo("pk", 1)))
+          }
+
+          catalog.nextTxnRejectRegisteredScansAttempt = rejectScans
+          val executions = withQueryExecutionsCaptured(spark) {
+            source.writeTo(tableNameAsString).append()
+          }
+          val txn = catalog.lastTransaction
+          assert(txn.currentState == Committed)
+          assert(txn.isClosed)
+          val cacheScans = executions.flatMap { execution =>
+            collectWithSubqueries(execution.executedPlan) {
+              case scan: InMemoryTableScanExec => scan
+            }
+          }
+          assert(cacheScans.nonEmpty == !rejectScans)
+          if (rejectScans) {
+            assert(txn.registeredScans.isEmpty)
+          } else {
+            assert(txn.registeredScans.nonEmpty)
+            txn.registeredScans.foreach { registered =>
+              assert(registered.size == initialScans.size)
+              initialScans.foreach { initial =>
+                assert(registered.count(_ eq initial.scan) == 1)
+              }
+            }
+          }
+          checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+            Seq(Row(1, 100, "hr")) ++ expected)
+        } finally {
+          source.unpersist()
+        }
+      }
+    }
+  }
 
   private val targetLoadOption = "targetLoadOption"
   private val targetLoadValue = "loadValue"

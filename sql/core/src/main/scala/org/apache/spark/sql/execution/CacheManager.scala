@@ -39,7 +39,8 @@ import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
-import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.connector.read.Scan
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.CommandUtils
 import org.apache.spark.sql.execution.datasources.{
@@ -647,9 +648,14 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     }.toSet
     if (txnTables.isEmpty) return true
 
-    val scans = collectWithSubqueries(cd.cachedRepresentation.cacheBuilder.cachedPlan) {
-      case b: BatchScanExec if txnTables.contains(b.table) => b.scan
+    def collectScans(plan: SparkPlan): Seq[Scan] = {
+      collectWithSubqueries(plan) {
+        case adaptive: AdaptiveSparkPlanExec => collectScans(adaptive.initialPlan)
+        case batch: BatchScanExec if txnTables.contains(batch.table) => Seq(batch.scan)
+      }.flatten
     }
+    val seenScans = Collections.newSetFromMap(new IdentityHashMap[Scan, java.lang.Boolean])
+    val scans = collectScans(cd.cachedRepresentation.cacheBuilder.cachedPlan).filter(seenScans.add)
     scans.nonEmpty && txn.registerScans(scans.toArray)
   }
 
