@@ -614,7 +614,8 @@ class ConstantPropagationSuite extends PlanTest {
       // Then the equalities are also ordered as since SPARK-60983: `i = 0`, after the conjunct
       // that the constants fold to TRUE, does not count as one that can fail, so the written
       // order is kept. `10 / zero` makes the condition fail to fold once `zero` is in. The
-      // addition, which can overflow, keeps the conjunct one that can fail.
+      // conjunct reads `i` and `id` under an addition, which `ExprUtils.isTotalOperator` rejects
+      // in ANSI mode whatever its operands, so the constants fold the whole addition, to 2.
       val withZero = projected.select($"s", $"id", $"x", $"i", Literal(0.0).as("zero"))
       checkOrdered(withZero,
         $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L &&
@@ -625,7 +626,7 @@ class ConstantPropagationSuite extends PlanTest {
       // Where the condition folds, `id = 7` goes first, as `i = 0`, after the conjunct that it
       // folds to TRUE, can fail.
       checkOrdered(projected,
-        $"x" > 0L && ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1 &&
+        $"x" > 0L && ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) + 1 === 2 &&
           $"i" === 0 && $"id" === 7L,
         $"id" === 7L && $"x" > 0L && $"i" === 0)
 
@@ -988,12 +989,16 @@ class ConstantPropagationSuite extends PlanTest {
 
   test("SPARK-63112: An equality is not moved ahead of a cast between a boolean and a number") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      // The cast can not fail, so the equality stays where it is written, as with a comparison.
+      // The cast can not fail, so the equality stays where it is written, as after `y > 0`, which
+      // can not fail either.
       val relation = LocalRelation($"x".int, $"y".int, $"f".boolean)
       val toBoolean = Cast($"x", BooleanType, evalMode = EvalMode.ANSI)
       checkOrdered(relation, toBoolean && $"f" && $"x" === 2, toBoolean && $"f" && $"x" === 2)
       checkOrdered(relation, $"y" > 0 && toBoolean && $"x" === 2,
         $"y" > 0 && toBoolean && $"x" === 2)
+      // Also after a cast of a boolean to a number, after `x = 2` folds `x > 0` away.
+      val toInt = Cast($"f", IntegerType, evalMode = EvalMode.ANSI)
+      checkOrdered(relation, $"x" > 0 && toInt > 0 && $"x" === 2, toInt > 0 && $"x" === 2)
     }
   }
 

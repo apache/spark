@@ -577,18 +577,22 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
         Decimal(0))),
       (DecimalType(10, 2), Seq(Decimal(BigDecimal("-99999999.99"), 10, 2),
         Decimal(BigDecimal("0.01"), 10, 2), Decimal(BigDecimal(0), 10, 2))),
-      (DecimalType(1, 0), Seq(Decimal(-9), Decimal(0))),
+      (DecimalType(1, 0), Seq(Decimal(BigDecimal(-9), 1, 0), Decimal(BigDecimal(9), 1, 0),
+        Decimal(BigDecimal(0), 1, 0))),
       (DecimalType(38, 37), Seq(Decimal(BigDecimal("-9." + "9" * 37), 38, 37),
         Decimal(BigDecimal("0." + "0" * 36 + "1"), 38, 37), Decimal(BigDecimal(0), 38, 37))))
     numbers.foreach { case (t, values) =>
       evalEach(t, values)(cast(_, BooleanType, EvalMode.ANSI))
     }
     numericTypes.foreach(t => evalEach(BooleanType, Seq(true, false))(cast(_, t, EvalMode.ANSI)))
-    // Equal numbers give equal booleans, also -0.0 and 0.0, and NaN is TRUE, with and without
-    // code generation.
+    // Equal numbers give equal booleans, also -0.0 and 0.0, and NaN and a decimal with only a
+    // fractional part are TRUE, with and without code generation.
     for ((t, values) <- Seq[(DataType, Seq[(Any, Boolean)])](
         (DoubleType, Seq((-0.0, false), (0.0, false), (Double.NaN, true))),
-        (FloatType, Seq((-0.0f, false), (0.0f, false), (Float.NaN, true))));
+        (FloatType, Seq((-0.0f, false), (0.0f, false), (Float.NaN, true))),
+        (DecimalType(10, 2), Seq((Decimal(BigDecimal("0.01"), 10, 2), true),
+          (Decimal(BigDecimal(0), 10, 2), false))),
+        (DecimalType(38, 37), Seq((Decimal(BigDecimal("0." + "0" * 36 + "1"), 38, 37), true))));
         (value, expected) <- values) {
       val e = cast(BoundReference(0, t, nullable = false), BooleanType, EvalMode.ANSI)
       val row = InternalRow(value)
@@ -631,16 +635,27 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       }
     }
     // Like a numeric up-cast to such a decimal, it raises only if the configuration is off when it
-    // runs.
-    val toNegativeScale = withSQLConf(
+    // runs. The types, and so the casts and their generated code, can only be built with it on.
+    val (toNegativeScale, upCast, negativeScaleValue) = withSQLConf(
         SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
-      cast(BoundReference(0, BooleanType, nullable = false), DecimalType(3, -2), EvalMode.ANSI)
+      (cast(BoundReference(0, BooleanType, nullable = false), DecimalType(3, -2), EvalMode.ANSI),
+        cast(BoundReference(0, DecimalType(1, -2), nullable = false), DecimalType(3, -2),
+          EvalMode.ANSI),
+        Decimal.createUnsafe(9L, 1, -2))
     }
-    Seq(toNegativeScale.eval(_: InternalRow),
-        GenerateUnsafeProjection.generate(Seq(toNegativeScale)).apply(_: InternalRow)).foreach {
-      run =>
-        val e = intercept[AnalysisException](run(InternalRow(true)))
-        assert(e.getCondition == "NEGATIVE_SCALE_DISALLOWED", e)
+    for ((e, row) <- Seq((toNegativeScale, InternalRow(true)),
+        (upCast, InternalRow(negativeScaleValue)))) {
+      val projection = withSQLConf(
+          SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+        GenerateUnsafeProjection.generate(Seq(e))
+      }
+      Seq[InternalRow => Any](e.eval, projection.apply).foreach { run =>
+        checkError(
+          exception = intercept[AnalysisException](run(row)),
+          condition = "NEGATIVE_SCALE_DISALLOWED",
+          parameters = Map("scale" -> "-2",
+            "sqlConf" -> "\"spark.sql.legacy.allowNegativeScaleOfDecimal\""))
+      }
     }
   }
 
