@@ -464,9 +464,10 @@ class PandasTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"])
         total_bytes = 0
         total_rows = 0
         average_arrow_row_size = 0.0
+        columns: Optional[pd.Index] = None
 
         def row_stream() -> Iterator[tuple]:
-            nonlocal total_bytes, total_rows, average_arrow_row_size
+            nonlocal total_bytes, total_rows, average_arrow_row_size, columns
             for batch in data:
                 # Short circuit batch size stats if the batch size is
                 # unlimited as computing batch size is computationally
@@ -485,7 +486,10 @@ class PandasTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"])
                     timezone=self._runner_conf.timezone,
                     prefer_int_ext_dtype=self._runner_conf.prefer_int_ext_dtype,
                 )
-                for row in pd.concat(data_pandas, axis=1).itertuples(index=False):
+                pdf = pd.concat(data_pandas, axis=1)
+                if columns is None:
+                    columns = pdf.columns
+                for row in pdf.itertuples(index=False, name=None):
                     batch_key = tuple(row[o] for o in self._key_offsets)
                     yield (batch_key, row)
 
@@ -506,10 +510,10 @@ class PandasTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"])
                         len(rows) >= self._arrow_max_records_per_batch
                         or len(rows) * average_arrow_row_size >= self._arrow_max_bytes_per_batch
                     ):
-                        yield (batch_key, pd.DataFrame(rows))
+                        yield (batch_key, pd.DataFrame(rows, columns=columns))
                         rows = []
                 if rows:
-                    yield (batch_key, pd.DataFrame(rows))
+                    yield (batch_key, pd.DataFrame(rows, columns=columns))
 
         def convert_results(result_iter: Iterable[pd.DataFrame]) -> Iterator[pa.RecordBatch]:
             for result in result_iter:
@@ -618,6 +622,8 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
         total_bytes = 0
         total_rows = 0
         average_arrow_row_size = 0.0
+        data_columns: Optional[pd.Index] = None
+        init_columns: Optional[pd.Index] = None
 
         def flatten_columns(cur_batch: pa.RecordBatch, col_name: str) -> pa.Table:
             struct_column = cur_batch.column(cur_batch.schema.get_field_index(col_name))
@@ -637,7 +643,7 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
             )
 
         def row_stream() -> Iterator[tuple]:
-            nonlocal total_bytes, total_rows, average_arrow_row_size
+            nonlocal total_bytes, total_rows, average_arrow_row_size, data_columns, init_columns
             for batch in data:
                 # Short circuit batch size stats if the batch size is
                 # unlimited as computing batch size is computationally
@@ -662,11 +668,17 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
                 assert not (has_data and has_init)
 
                 if has_data:
-                    for row in pd.concat(to_pandas(data_table), axis=1).itertuples(index=False):
+                    data_pdf = pd.concat(to_pandas(data_table), axis=1)
+                    if data_columns is None:
+                        data_columns = data_pdf.columns
+                    for row in data_pdf.itertuples(index=False, name=None):
                         batch_key = tuple(row[o] for o in self._key_offsets)
                         yield (batch_key, row, None)
                 elif has_init:
-                    for row in pd.concat(to_pandas(init_table), axis=1).itertuples(index=False):
+                    init_pdf = pd.concat(to_pandas(init_table), axis=1)
+                    if init_columns is None:
+                        init_columns = init_pdf.columns
+                    for row in init_pdf.itertuples(index=False, name=None):
                         batch_key = tuple(row[o] for o in self._init_key_offsets)
                         yield (batch_key, None, row)
 
@@ -697,9 +709,13 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
                     ):
                         yield (
                             batch_key,
-                            pd.DataFrame(rows) if rows else empty_dataframe.copy(),
                             (
-                                pd.DataFrame(init_state_rows)
+                                pd.DataFrame(rows, columns=data_columns)
+                                if rows
+                                else empty_dataframe.copy()
+                            ),
+                            (
+                                pd.DataFrame(init_state_rows, columns=init_columns)
                                 if init_state_rows
                                 else empty_dataframe.copy()
                             ),
@@ -709,9 +725,13 @@ class PandasTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.Recor
                 if rows or init_state_rows:
                     yield (
                         batch_key,
-                        pd.DataFrame(rows) if rows else empty_dataframe.copy(),
                         (
-                            pd.DataFrame(init_state_rows)
+                            pd.DataFrame(rows, columns=data_columns)
+                            if rows
+                            else empty_dataframe.copy()
+                        ),
+                        (
+                            pd.DataFrame(init_state_rows, columns=init_columns)
                             if init_state_rows
                             else empty_dataframe.copy()
                         ),
