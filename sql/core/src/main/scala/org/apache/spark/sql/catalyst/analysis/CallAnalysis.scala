@@ -28,6 +28,21 @@ object CallAnalysis {
   private val staged: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
   private val rejection: ThreadLocal[Option[() => Throwable]] =
     ThreadLocal.withInitial(() => None)
+  private val nestedInput: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
+
+  private[sql] def inNestedInput: Boolean = nestedInput.get()
+
+  /**
+   * Run `f`, which builds a DataFrame of the plan of an input of another plan, to compute that
+   * other plan: a CALL that the command execution of the DataFrame would run as its root is
+   * nested under the other plan, so it fails with NESTED_CALL instead, as a CALL under another
+   * operator does.
+   */
+  private[sql] def asNestedInput[T](f: => T): T = {
+    val previous = nestedInput.get()
+    nestedInput.set(true)
+    try f finally nestedInput.set(previous)
+  }
 
   private[sql] def executionSuppressed: Boolean = suppressed.get()
 

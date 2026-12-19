@@ -1519,6 +1519,47 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("a CALL under a relation transform that builds a DataFrame fails with NESTED_CALL") {
+    withCountingProcedure(spark) {
+      withSessionVariable("nested_call") {
+        spark.sql(s"DECLARE VARIABLE nested_call = '$countingCallSql'")
+        def drop(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setDrop(proto.Drop.newBuilder().setInput(input).addColumnNames("arg"))
+          .build()
+        def fillNa(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setFillNa(
+            proto.NAFill
+              .newBuilder()
+              .setInput(input)
+              .addValues(proto.Expression.Literal.newBuilder().setLong(0)))
+          .build()
+        def describe(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setDescribe(proto.StatDescribe.newBuilder().setInput(input))
+          .build()
+        for {
+          call <- Seq(countingCallSql, "EXECUTE IMMEDIATE nested_call")
+          wrap <- Seq[proto.Relation => proto.Relation](drop, fillNa, describe)
+        } {
+          val relation = wrap(sqlRelation(call))
+          // The transform builds a DataFrame of the CALL to compute its plan, for SCHEMA too.
+          Seq(
+            () => analyzeSchema(relation),
+            () => {
+              val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(relation)
+              Dataset.ofRows(spark, plan).collect()
+            }).foreach { run =>
+            val e = intercept[AnalysisException](run())
+            assert(e.getCondition == "UNSUPPORTED_FEATURE.NESTED_CALL", e.getMessage)
+          }
+        }
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
   test("persist rejects a parameterized dynamic CALL with either parameter binding") {
     withCountingProcedure(spark) {
       val handler = new SparkConnectAnalyzeHandler(null)

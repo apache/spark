@@ -45,6 +45,7 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.LookupCatalog
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
@@ -312,6 +313,8 @@ class QueryExecution(
       // that is already staged, as in a script that EXPLAIN staged, is handled the same way.
       case c: Call if CallAnalysis.executionSuppressed =>
         CommandResult(Nil, CallAnalysis.stage(c), LocalTableScanExec(Nil, Nil, None), Nil)
+      case c: Call if c.execute && CallAnalysis.inNestedInput =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
       case c: Call if c.execute =>
         // The CALL of EXECUTE IMMEDIATE does not see the local variables of a SQL script.
         if (c.getTagValue(ResolveExecuteImmediate.HIDE_LOCAL_VARIABLES).isDefined) {
