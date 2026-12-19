@@ -1189,6 +1189,39 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
     assert(node.argString(10) == "{first, second}, [{1, 3}, {1, 2}]")
   }
 
+  test("SPARK-62707: TreeNode.argString redacts maps wrapped in Some") {
+    case class Node(options: Option[Map[String, String]]) extends LeafNode {
+      override def output: Seq[Attribute] = Nil
+    }
+    val sensitive = Node(Some(Map("password" -> "abc123")))
+    assert(sensitive.argString(10) === "[password=*********(redacted)]")
+
+    val nonSensitive = Node(Some(Map("owner" -> "analytics")))
+    assert(nonSensitive.argString(10) === "[owner=analytics]")
+  }
+
+  test("SPARK-62707: OptionList redacts sensitive option values") {
+    val options = OptionList(Seq(
+      "password" -> Literal("abc123"),
+      "owner" -> Literal("analytics")))
+    assert(options.toString ===
+      "optionlist((password,*********(redacted)), (owner,analytics))")
+
+    val tableSpec = UnresolvedTableSpec(
+      properties = Map.empty,
+      provider = Some("parquet"),
+      optionExpression = options,
+      location = None,
+      comment = None,
+      collation = None,
+      serde = None,
+      external = false,
+      constraints = Seq.empty)
+    val printed = tableSpec.simpleString(10)
+    assert(!printed.contains("abc123"))
+    assert(printed.contains("password,*********(redacted)"))
+  }
+
   test("SPARK-38676: truncate before/after sql text if too long") {
     val text =
       """
