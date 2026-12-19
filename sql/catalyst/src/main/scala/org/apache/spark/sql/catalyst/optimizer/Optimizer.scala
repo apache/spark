@@ -3030,47 +3030,56 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether `e` has an operand that folds to a constant that makes its operator drop another
-   * operand: FALSE under an AND, TRUE under an OR, any constant condition of an IF or a CASE
-   * WHEN, or a value that is not NULL before the last operand of a COALESCE, e.g. `0 > 5` in
-   * `10 / y > 1 AND 0 > 5`. It saves cloning and rewriting each constraint that `canAdd`
-   * rejects, though it evaluates such operands. Like constant folding, it evaluates a largest
-   * foldable part as a whole, once, and does not look into it if that succeeds, as it is then a
-   * literal to its operator, and an operator in it that does not evaluate all of its operands,
-   * e.g. an IN that matches its first value, must not have the others evaluated. It looks into
-   * one whose evaluation fails, which the rewrites of the simplification can still simplify. So
-   * a constraint is not rescued if only a NULL operand of an operator that is NULL for it drops
-   * its part that can fail, e.g. `10 / y + NULL > 1 OR id >= 0`, or if the folded operand only
-   * drops a constant, e.g. `failable AND (a OR 0 > 5)`, or if only a rule that compares its
-   * parts would simplify it, e.g. `a OR (a AND failable)`, as the simplification does not
-   * compare parts (see [[simplifyConstraint]]). An operand whose evaluation throws a non-fatal
-   * error counts as not constant.
+   * Whether `e`, outside of the largest parts that fold, has an operand that folds to a constant
+   * that makes its operator drop another operand: FALSE under an AND, TRUE under an OR, any
+   * constant condition of an IF or a CASE WHEN, or a value that is not NULL before the last
+   * operand of a COALESCE, e.g. `0 > 5` in `10 / y > 1 AND 0 > 5`. It saves cloning and
+   * rewriting each constraint that `canAdd` rejects, though it evaluates such operands. It
+   * evaluates what constant folding does: a largest foldable part as a whole, once, without
+   * looking into it if that succeeds, as it is then a literal to its operator, and an operator
+   * in it that does not evaluate all of its operands, e.g. an IN that matches its first value,
+   * must not have the others evaluated. Constant folding keeps a part whose evaluation fails as
+   * it is, in a conditional branch, so in such a part only a literal operand counts, as the
+   * rewrites of the simplification can still drop another operand for it. So a constraint is
+   * not rescued if only a NULL operand of an operator that is NULL for it drops its part that
+   * can fail, e.g. `10 / y + NULL > 1 OR id >= 0`, or if the folded operand only drops a
+   * constant, e.g. `failable AND (a OR 0 > 5)`, or if only a rule that compares its parts would
+   * simplify it, e.g. `a OR (a AND failable)`, as the simplification does not compare parts
+   * (see [[simplifyConstraint]]). An operand whose evaluation throws a non-fatal error counts as
+   * not constant.
    */
   private[optimizer] def hasFoldableBranchPart(e: Expression): Boolean = {
     val values = new java.util.IdentityHashMap[Expression, Option[Any]]()
-    def value(c: Expression): Option[Any] = if (!c.foldable) {
-      None
-    } else {
-      if (!values.containsKey(c)) {
-        values.put(c, try {
-          Some(c.freshCopyIfContainsStatefulExpression().eval())
-        } catch {
-          case NonFatal(_) => None
-        })
+    // The value of a foldable part, None if it fails; in a part that fails, only of a literal.
+    def value(c: Expression, inFailed: Boolean): Option[Any] = c match {
+      case l: Literal => Some(l.value)
+      case _ if inFailed || !c.foldable => None
+      case _ =>
+        if (!values.containsKey(c)) {
+          values.put(c, try {
+            Some(c.freshCopyIfContainsStatefulExpression().eval())
+          } catch {
+            case NonFatal(_) => None
+          })
+        }
+        values.get(c)
+    }
+    def drops(n: Expression, inFailed: Boolean): Boolean = {
+      def v(c: Expression): Option[Any] = value(c, inFailed)
+      n match {
+        case And(l, r) => v(l).contains(false) || v(r).contains(false)
+        case Or(l, r) => v(l).contains(true) || v(r).contains(true)
+        case If(p, _, _) => v(p).isDefined
+        case CaseWhen(branches, _) => branches.exists { case (cond, _) => v(cond).isDefined }
+        case Coalesce(children) => children.init.exists(c => v(c).exists(_ != null))
+        case _ => false
       }
-      values.get(c)
     }
-    def drops(n: Expression): Boolean = n match {
-      case And(l, r) => value(l).contains(false) || value(r).contains(false)
-      case Or(l, r) => value(l).contains(true) || value(r).contains(true)
-      case If(p, _, _) => value(p).isDefined
-      case CaseWhen(branches, _) => branches.exists { case (cond, _) => value(cond).isDefined }
-      case Coalesce(children) => children.init.exists(c => value(c).exists(_ != null))
-      case _ => false
-    }
-    def walk(n: Expression): Boolean =
-      drops(n) || n.children.exists(c => value(c).isEmpty && walk(c))
-    walk(e)
+    def walk(n: Expression, inFailed: Boolean): Boolean = drops(n, inFailed) ||
+      n.children.exists { c =>
+        if (inFailed) walk(c, inFailed = true) else value(c, false).isEmpty && walk(c, c.foldable)
+      }
+    walk(e, inFailed = false)
   }
 
   private def canBeFilter(constraint: Expression): Boolean =

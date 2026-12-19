@@ -908,20 +908,19 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       }
     }
     // In a plan, with an internal error in a branch, which the pre-check evaluates and constant
-    // folding defers: nothing is rescued and nothing fails.
+    // folding defers: nothing fails, and only IS NOT NULL is added.
     val relation = LocalRelation($"x".int, $"y".double, $"id".long, $"w".int)
     val Seq(rx, ry, _, rw) = relation.output
     def internal(): Expression = ThrowsOnEval(() => SparkException.internalError("evaluated"))
     val inBranch = relation.where((If(rw > 0, internal() || rx > 5, Literal(false)) ||
       (failable(ry) && rx > 5)) && rx === 0).analyze
     val added = addedConjuncts(inBranch, InferOnce.execute(inBranch))
-    assert(!added.exists(_.exists(_.isInstanceOf[ThrowsOnEval])), added)
+    assert(added.forall(_.isInstanceOf[IsNotNull]), added)
   }
 
   test("SPARK-62902: the pre-check does not evaluate what constant folding does not") {
     // `1 IN (1, IF(counted, 1, 2))` folds to TRUE without evaluating `counted`, so the pre-check
-    // does not evaluate it either, as the condition of the IF. It looks into a part that fails to
-    // fold, as the simplification can still simplify it, e.g. `failing AND FALSE`.
+    // does not evaluate it either, as the condition of the IF. A foldable part is evaluated once.
     val x = $"x".int
     val count = new java.util.concurrent.atomic.AtomicInteger()
     def counted(result: Boolean): Expression = CountsEval(count, result)
@@ -930,8 +929,24 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3, in(
       counted(true))))))
     assert(count.get == 0)
-    val failing = And(ThrowsOnEval(() => new IllegalStateException("plain")), Literal(false))
-    assert(InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3, failing))))
+    assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3, counted(true)))))
+    assert(count.get == 1)
+    // In a part that fails to fold, which constant folding keeps as it is in a conditional branch,
+    // only a literal operand counts, e.g. FALSE in `failing AND FALSE`, which the simplification
+    // drops the other operand for; the others are not evaluated, e.g. `counted` in
+    // `failing AND counted`, which the AND does not evaluate once `failing` throws.
+    count.set(0)
+    def failing(): Expression = ThrowsOnEval(() => new IllegalStateException("plain"))
+    assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3,
+      And(failing(), counted(false))))))
+    assert(count.get == 0)
+    val id = $"id".long
+    val inBranch = Or(id >= 3L, If(x > 0, And(failing(), Literal(false)), Literal(false)))
+    assert(InferFiltersFromConstraints.hasFoldableBranchPart(inBranch))
+    val rescued = InferFiltersFromConstraints.simplifiedForBothSigns(
+      inBranch, s => !s.exists(_.isInstanceOf[ThrowsOnEval]))
+    assert(rescued.exists(_.semanticEquals(Or(id >= 3L, If(x > 0, Literal(false),
+      Literal(false))))), rescued)
   }
 
   test("SPARK-62902: the rescue simplifies a copy until it no longer changes, with the rules " +
