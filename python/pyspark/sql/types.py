@@ -3470,9 +3470,10 @@ def _infer_type(
                 return ArrayType(
                     _infer_type(
                         obj[0],
-                        infer_dict_as_struct,
-                        infer_array_from_first_element,
-                        prefer_timestamp_ntz,
+                        infer_dict_as_struct=infer_dict_as_struct,
+                        infer_array_from_first_element=infer_array_from_first_element,
+                        infer_map_from_first_pair=infer_map_from_first_pair,
+                        prefer_timestamp_ntz=prefer_timestamp_ntz,
                     ),
                     True,
                 )
@@ -3483,9 +3484,10 @@ def _infer_type(
                         (
                             _infer_type(
                                 v,
-                                infer_dict_as_struct,
-                                infer_array_from_first_element,
-                                prefer_timestamp_ntz,
+                                infer_dict_as_struct=infer_dict_as_struct,
+                                infer_array_from_first_element=infer_array_from_first_element,
+                                infer_map_from_first_pair=infer_map_from_first_pair,
+                                prefer_timestamp_ntz=prefer_timestamp_ntz,
                             )
                             for v in obj
                         ),
@@ -3511,6 +3513,7 @@ def _infer_type(
                 obj,
                 infer_dict_as_struct=infer_dict_as_struct,
                 infer_array_from_first_element=infer_array_from_first_element,
+                infer_map_from_first_pair=infer_map_from_first_pair,
                 prefer_timestamp_ntz=prefer_timestamp_ntz,
             )
         except TypeError:
