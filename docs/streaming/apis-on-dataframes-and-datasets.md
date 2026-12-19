@@ -1594,9 +1594,14 @@ Additional details on supported joins:
 
 - Joins can be cascaded, that is, you can do `df1.join(df2, ...).join(df3, ...).join(df4, ....)`.
 
-- As of Spark 2.4, you can use joins only when the query is in Append output mode. Other output modes are not yet supported.
+- Stream-stream inner and left semi joins run in Append and Update output mode, and stream-stream outer joins
+  only in Append output mode. The output mode of a query with a stateful operator after a join must also be one
+  that the join allows: for example, an aggregation after an inner stream-stream join does not run in Complete
+  output mode, and an aggregation after an outer stream-stream join runs only in Append output mode.
 
-- You cannot use mapGroupsWithState and flatMapGroupsWithState before and after joins.
+- Chains of `mapGroupsWithState` and `flatMapGroupsWithState` with joins follow the rules for chains of
+  stateful operations in [Unsupported Operations](#unsupported-operations), including the condition for
+  correct results.
 
 In append output mode, you can construct a query having non-map-like operations e.g. aggregation, deduplication, stream-stream join before/after join.
 
@@ -1884,7 +1889,7 @@ Since Spark 2.2, this can be done using the legacy `mapGroupsWithState` and `fla
 
 Since the Spark 4.0 release, users are encouraged to use the new `transformWithState` operator to build their complex stateful applications. For more details, please refer to the in-depth documentation [here](./structured-streaming-transform-with-state.html).
 
-Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. For example, in Update mode Spark doesn't expect that the state function will emit rows which are older than current watermark plus allowed late record delay, whereas in Append mode the state function can emit these rows.
+Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. What a stateful operator after a state function gets, and when its results are correct, is described in [Unsupported Operations](#unsupported-operations). `transformWithState` with an event time column fails the query when its function emits a row older than the watermark.
 
 ### Unsupported Operations
 There are a few DataFrame/Dataset operations that are not supported with streaming DataFrames/Datasets.
@@ -1892,7 +1897,10 @@ Some of them are as follows.
 
 - Limit and take the first N rows are not supported on streaming Datasets.
 
-- Distinct operations on streaming Datasets are not supported.
+- Distinct aggregations, such as `count(DISTINCT ...)`, are not supported on streaming Datasets.
+  Use `approx_count_distinct()` instead. Removing duplicate rows with `distinct()`,
+  `dropDuplicates()` or SQL `SELECT DISTINCT` is supported. For SQL `SELECT DISTINCT`, see also the
+  chains of stateful operations below.
 
 - Sorting operations are supported on streaming Datasets only after an aggregation and in Complete Output Mode.
 
@@ -1900,8 +1908,31 @@ Some of them are as follows.
   <a href="#support-matrix-for-joins-in-streaming-queries">support matrix in the Join Operations section</a>
   for more details.
 
-- Chaining multiple stateful operations on streaming Datasets is not supported with Update and Complete mode.
-  - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
+- Some chains of stateful operations on streaming Datasets are not supported; the cases are
+  listed below. Many other chains are supported, subject to the output mode rules of each
+  operator, such as a time window aggregation over another time window aggregation in Append
+  output mode. A query with one of the first two cases below fails at start, because it can return
+  wrong results. For the fixes, see the entry for
+  [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) in the
+  [Structured Streaming migration guide](./ss-migration-guide.html#upgrading-from-structured-streaming-45-to-50).
+  In those two cases, a `dropDuplicates` whose columns do not include the event time column does
+  not count as the later stateful operator.
+
+  A stateful operator after `mapGroupsWithState`, `flatMapGroupsWithState` or
+  `applyInPandasWithState` without an event time timeout is not rejected for that reason, but its
+  results are correct only when each row that the state function emits is a new row, never an
+  update of a row that it emitted in an earlier trigger, and never has an event time older than
+  the watermark. For example, `mapGroupsWithState` without a timeout followed by
+  `groupBy("k").count()` in Update mode counts a key once for each trigger in which the function
+  emits a row for it, so a key with data in three triggers is counted 1, 2 and then 3, without an
+  error. The other places in this guide refer to this condition.
+  - A stateful operator is not supported after a streaming aggregation, SQL `SELECT DISTINCT` or
+    SQL `UNION` (without `ALL`) in Update or Complete output mode. These operators emit rows again
+    in later triggers, which the downstream operator takes as new rows.
+  - A stateful operator is not supported after `flatMapGroupsWithState`, `mapGroupsWithState` or
+    `applyInPandasWithState` with an event time timeout, in any output mode. Its function can emit
+    rows older than the watermark, or a row for a key again in a later trigger, which the downstream
+    operator can drop as late or take as new rows.
   - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
     after a stream-stream join when its event time can come from an input of the join that has a
     watermark but no state cutoff on that event time: no watermark in the join keys and no time
@@ -1927,6 +1958,15 @@ Some of them are as follows.
     inputs' columns, or through a stateful operator that does not drop late rows by it, such as
     transformWithState or flatMapGroupsWithState without an event-time timeout (see
     [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)).
+  - Some combinations of `mapGroupsWithState`, `flatMapGroupsWithState` and
+    `applyInPandasWithState` are not supported, whatever their timeouts: more than one
+    `mapGroupsWithState`, `mapGroupsWithState` together with `flatMapGroupsWithState`, more than
+    one `applyInPandasWithState`, and more than one `flatMapGroupsWithState` unless all of them are
+    in Append mode and the query runs in Append output mode. In a query with a streaming
+    aggregation, also SQL `SELECT DISTINCT` or SQL `UNION` (without `ALL`), `flatMapGroupsWithState`
+    and `applyInPandasWithState` are not supported in Update mode, and `applyInPandasWithState` is
+    not supported after a streaming aggregation. A query with one of these combinations fails at
+    start.
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 
@@ -2215,15 +2255,20 @@ Here is the compatibility matrix.
     <td colspan="2" style="vertical-align: middle;">Queries with <code>mapGroupsWithState</code></td>
     <td style="vertical-align: middle;">Update</td>
     <td style="vertical-align: middle;">
-      Aggregations not allowed in a query with <code>mapGroupsWithState</code>.
+      An aggregation after <code>mapGroupsWithState</code> is not allowed with an event time timeout.
+      Without one, Spark accepts it, and the results are correct only under the condition in
+      <a href="#unsupported-operations">Unsupported Operations</a>.
     </td>
   </tr>
   <tr>
     <td rowspan="2" style="vertical-align: middle;">Queries with <code>flatMapGroupsWithState</code></td>
     <td style="vertical-align: middle;">Append operation mode</td>
-    <td style="vertical-align: middle;">Append</td>
+    <td style="vertical-align: middle;">Append, or the modes of a later aggregation</td>
     <td style="vertical-align: middle;">
-      Aggregations are allowed after <code>flatMapGroupsWithState</code>.
+      An aggregation after <code>flatMapGroupsWithState</code> is not allowed with an event time
+      timeout. Without one, Spark accepts it in an output mode that the aggregation supports, and
+      the results are correct only under the condition in
+      <a href="#unsupported-operations">Unsupported Operations</a>.
     </td>
   </tr>
   <tr>
@@ -2235,9 +2280,10 @@ Here is the compatibility matrix.
   </tr>
   <tr>
       <td colspan="2" style="vertical-align: middle;">Queries with <code>joins</code></td>
-      <td style="vertical-align: middle;">Append</td>
+      <td style="vertical-align: middle;">Append, Update</td>
       <td style="vertical-align: middle;">
-        Update and Complete mode not supported yet. See the
+        Stream-stream outer joins support only Append mode, and Complete mode is not supported
+        without an aggregation. See the
         <a href="#support-matrix-for-joins-in-streaming-queries">support matrix in the Join Operations section</a>
          for more details on what types of joins are supported.
       </td>
