@@ -882,12 +882,16 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
     val df2 = input2.toDF()
       .select($"value" as "rightKey", ($"value" * 3) as "rightValue")
     val joined = df1.join(df2, expr("leftKey < rightKey"))
-    val e = intercept[Exception] {
+    val e = intercept[StreamingQueryException] {
       val q = joined.writeStream.format("memory").queryName("test").start()
       input1.addData(1)
       q.awaitTermination(10000)
     }
-    assert(e.toString.contains("Stream-stream join without equality predicate is not supported"))
+    checkError(
+      exception = e.getCause.asInstanceOf[AnalysisException],
+      condition = "STREAM_STREAM_JOIN_WITHOUT_EQUALITY_PREDICATE",
+      sqlState = "0A000",
+      parameters = Map("joinType" -> "INNER"))
   }
 
   for (leftFirst <- Seq(true, false)) {

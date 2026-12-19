@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.errors
 
+import java.util.Locale
+
 import org.apache.spark.{QueryContext, SparkArithmeticException, SparkException, SparkIllegalArgumentException, SparkNumberFormatException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.trees.Origin
@@ -119,20 +121,22 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
 
   def invalidDayTimeIntervalType(startFieldName: String, endFieldName: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1224",
-      messageParameters = Map("startFieldName" -> startFieldName, "endFieldName" -> endFieldName))
+      errorClass = "INVALID_INTERVAL_TYPE_FIELDS.START_FIELD_AFTER_END_FIELD",
+      messageParameters = Map(
+        "startField" -> startFieldName.toUpperCase(Locale.ROOT),
+        "endField" -> endFieldName.toUpperCase(Locale.ROOT)))
   }
 
   def invalidDayTimeField(field: Byte, supportedIds: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1223",
+      errorClass = "INVALID_INTERVAL_TYPE_FIELDS.DAY_TIME_FIELD_ID",
       messageParameters =
         Map("field" -> field.toString, "supportedIds" -> supportedIds.mkString(", ")))
   }
 
   def invalidYearMonthField(field: Byte, supportedIds: Seq[String]): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1225",
+      errorClass = "INVALID_INTERVAL_TYPE_FIELDS.YEAR_MONTH_FIELD_ID",
       messageParameters =
         Map("field" -> field.toString, "supportedIds" -> supportedIds.mkString(", ")))
   }

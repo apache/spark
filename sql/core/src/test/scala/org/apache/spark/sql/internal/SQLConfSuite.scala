@@ -526,10 +526,16 @@ class SQLConfSuite extends SharedSparkSession {
 
     spark.conf.set(config, defaultValue)
 
-    val e = intercept[AnalysisException] {
-      spark.conf.set(config, !defaultValue)
-    }
-    assert(e.getMessage.contains(config))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.conf.set(config, !defaultValue)
+      },
+      condition = "CANNOT_MODIFY_REMOVED_CONFIG",
+      sqlState = "46110",
+      parameters = Map(
+        "key" -> s""""$config"""",
+        "version" -> "3.0.0",
+        "comment" -> SQLConf.removedSQLConfigs(config).comment))
   }
 
   test("log deprecation warnings") {

@@ -104,11 +104,11 @@ class DescribeTableSuite extends command.DescribeTableSuiteBase
         exception = intercept[AnalysisException] {
           sql(s"DESCRIBE TABLE $tbl PARTITION (id = 1)")
         },
-        condition = "_LEGACY_ERROR_TEMP_1232",
-        parameters = Map(
-          "specKeys" -> "id",
-          "partitionColumnNames" -> "id, city",
-          "tableName" -> s"`$catalog`.`ns`.`table`"))
+        condition = "INVALID_PARTITION_SPEC",
+        sqlState = "42601",
+        parameters = Map("details" ->
+          ("The spec (id) must match the partition spec (id, city) " +
+            s"defined in table `$catalog`.`ns`.`table`")))
     }
   }
 

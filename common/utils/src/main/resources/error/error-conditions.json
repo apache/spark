@@ -562,6 +562,12 @@
     ],
     "sqlState" : "22001"
   },
+  "BOUND_FUNCTION_INPUT_TYPES_MISMATCH" : {
+    "message" : [
+      "The implementation of the function <functionName> is invalid: binding it to <actualNum> argument(s) returned a function that declares <expectedNum> input type(s). The bound function must declare one input type for each argument."
+    ],
+    "sqlState" : "38000"
+  },
   "BUCKETING_MISMATCH" : {
     "message" : [
       "Specified bucketing does not match that of the existing table <tableName>. Specified bucketing: <specifiedBucketing>. Existing bucketing: <existingBucketing>."
@@ -878,6 +884,12 @@
     "message" : [
       "Cannot modify the value of the Spark config: <key>.",
       "See also '<docroot>/sql-migration-guide.html#ddl-statements'."
+    ],
+    "sqlState" : "46110"
+  },
+  "CANNOT_MODIFY_REMOVED_CONFIG" : {
+    "message" : [
+      "Cannot set the SQL config <key> to a value other than its default, because the config was removed in Spark <version>. <comment>"
     ],
     "sqlState" : "46110"
   },
@@ -2905,6 +2917,12 @@
     ],
     "sqlState" : "42604"
   },
+  "EMPTY_MULTIPART_IDENTIFIER" : {
+    "message" : [
+      "The name is empty. A multi-part name must have at least one name part after its catalog name."
+    ],
+    "sqlState" : "42601"
+  },
   "EMPTY_PARTITION_COLUMN_NAME" : {
     "message" : [
       "Found an empty partition column name in the path segment '<columnSpec>'. Each partition directory must have a non-empty column name before the '=' sign (e.g., 'col=value')."
@@ -3452,6 +3470,12 @@
     ],
     "sqlState" : "39000"
   },
+  "FUNCTION_CANNOT_PROCESS_INPUT" : {
+    "message" : [
+      "The function <functionName> cannot process arguments of the types (<argumentTypes>): <reason>."
+    ],
+    "sqlState" : "42883"
+  },
   "GAP_FILL_ARGUMENT_TYPE_MISMATCH" : {
     "message" : [
       "The <clause> expression type <argType> must match the time column type <timeType>."
@@ -3848,6 +3872,16 @@
       }
     },
     "sqlState" : "42601"
+  },
+  "IMPLICIT_CARTESIAN_PRODUCT" : {
+    "message" : [
+      "Detected implicit cartesian product for <joinType> join between logical plans",
+      "<leftPlan>",
+      "and",
+      "<rightPlan>",
+      "Join condition is missing or trivial. Either use the CROSS JOIN syntax to allow cartesian products between these relations, or enable implicit cartesian products by setting the configuration <config> to true."
+    ],
+    "sqlState" : "42000"
   },
   "INCOMPARABLE_PIVOT_COLUMN" : {
     "message" : [
@@ -5159,6 +5193,11 @@
         "message" : [
           "Partitioning expressions must be column names, but got <parameters>."
         ]
+      },
+      "PARTITIONING_SORT_ORDER" : {
+        "message" : [
+          "Partitioning expressions cannot specify a sort order, but got <parameters>. For range partitioning, use the REPARTITION_BY_RANGE hint instead."
+        ]
       }
     },
     "sqlState" : "42601"
@@ -5323,6 +5362,29 @@
       }
     },
     "sqlState" : "22006"
+  },
+  "INVALID_INTERVAL_TYPE_FIELDS" : {
+    "message" : [
+      "Invalid fields for an ANSI interval type:"
+    ],
+    "subClass" : {
+      "DAY_TIME_FIELD_ID" : {
+        "message" : [
+          "<field> is not a day-time interval field id. Supported field ids: <supportedIds>."
+        ]
+      },
+      "START_FIELD_AFTER_END_FIELD" : {
+        "message" : [
+          "INTERVAL <startField> TO <endField> is invalid, because the start field must be a larger unit than the end field."
+        ]
+      },
+      "YEAR_MONTH_FIELD_ID" : {
+        "message" : [
+          "<field> is not a year-month interval field id. Supported field ids: <supportedIds>."
+        ]
+      }
+    },
+    "sqlState" : "22023"
   },
   "INVALID_INTERVAL_WITH_MICROSECONDS_ADDITION" : {
     "message" : [
@@ -6434,6 +6496,18 @@
     ],
     "sqlState" : "22000"
   },
+  "INVALID_TIME_WINDOW_ARGUMENT" : {
+    "message" : [
+      "The window duration, slide duration and start time of `window` must be INT, BIGINT or STRING literals, such as '10 minutes', but got <argument>, which is not a literal."
+    ],
+    "sqlState" : "42K08"
+  },
+  "INVALID_TIME_WINDOW_ARGUMENT_TYPE" : {
+    "message" : [
+      "The window duration, slide duration and start time of `window` must be INT, BIGINT or STRING literals, such as '10 minutes', but got <argument> of the type <argumentType>."
+    ],
+    "sqlState" : "42K09"
+  },
   "INVALID_TYPED_LITERAL" : {
     "message" : [
       "The value of the typed literal <valueType> is invalid: <value>."
@@ -7415,6 +7489,12 @@
       "PARTITION clause cannot contain the non-partition column: <columnName>."
     ],
     "sqlState" : "42000"
+  },
+  "NON_PARTITION_COLUMN_IN_PARTITION_FILTER" : {
+    "message" : [
+      "Cannot filter the partitions of the table <tableName> by <predicates>, because the filter references columns that are not partition columns. A partition filter can only reference the partition columns <partitionColumns>."
+    ],
+    "sqlState" : "42K0E"
   },
   "NON_TIME_WINDOW_NOT_SUPPORTED_IN_STREAMING" : {
     "message" : [
@@ -9437,6 +9517,12 @@
     },
     "sqlState" : "0A000"
   },
+  "STREAM_STREAM_JOIN_WITHOUT_EQUALITY_PREDICATE" : {
+    "message" : [
+      "Stream-stream <joinType> join between two streaming DataFrame/Datasets is not supported without an equality predicate between the two inputs. Add an equality condition that compares a column of each input to the join condition."
+    ],
+    "sqlState" : "0A000"
+  },
   "STRUCT_ARRAY_LENGTH_MISMATCH" : {
     "message" : [
       "Input row doesn't have expected number of values required by the schema. <expected> fields are required while <actual> values are provided."
@@ -10552,6 +10638,11 @@
       "GEOSPATIAL_DISABLED" : {
         "message" : [
           "Geospatial feature is disabled."
+        ]
+      },
+      "HIVE_ALTER_DATABASE_LOCATION" : {
+        "message" : [
+          "Alter the location of the database <database> in this version of the Hive metastore."
         ]
       },
       "HIVE_DATA_SOURCE_FILES" : {
@@ -11829,122 +11920,12 @@
       "Cannot delete from table <table> where <filters>."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1127" : {
-    "message" : [
-      "Invalid partitionExprs specified: <sortOrders> For range partitioning use REPARTITION_BY_RANGE instead."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1181" : {
-    "message" : [
-      "Stream-stream join without equality predicate is not supported."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1182" : {
-    "message" : [
-      "Column <ambiguousAttrs> are ambiguous. It's probably because you joined several Datasets together, and some of these Datasets are the same. This column points to one of the Datasets but Spark is unable to figure out which one. Please alias the Datasets with different names via `Dataset.as` before joining them, and specify the column using qualified name, e.g. `df.as(\"a\").join(df.as(\"b\"), $\"a.id\" > $\"b.id\")`. You can also set <config> to false to disable this check."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1186" : {
-    "message" : [
-      "Multi-part identifier cannot be empty."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1198" : {
-    "message" : [
-      "Function '<unbound>' cannot process input: (<arguments>): <unsupported>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1199" : {
-    "message" : [
-      "Invalid bound function '<bound>: there are <argsLen> arguments but <inputTypesLen> parameters returned from 'inputTypes()'."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1205" : {
-    "message" : [
-      "Expected only partition pruning predicates: <nonPartitionPruningPredicates>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1207" : {
-    "message" : [
-      "The duration and time inputs to window must be an integer, long or string literal."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1210" : {
-    "message" : [
-      "The second argument in <funcName> should be a boolean literal."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1211" : {
-    "message" : [
-      "Detected implicit cartesian product for <joinType> join between logical plans",
-      "<leftPlan>",
-      "and",
-      "<rightPlan>",
-      "Join condition is missing or trivial.",
-      "Either: use the CROSS JOIN syntax to allow cartesian products between these relations, or: enable implicit cartesian products by setting the configuration variable spark.sql.crossJoin.enabled=true."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1212" : {
     "message" : [
       "Found conflicting attributes <conflictingAttrs> in the condition joining outer plan:",
       "<outerPlan>",
       "and subplan:",
       "<subplan>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1213" : {
-    "message" : [
-      "Window expression is empty in <expr>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1214" : {
-    "message" : [
-      "Found different window function type in <windowExpressions>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1218" : {
-    "message" : [
-      "<tableIdentifier> should be converted to HadoopFsRelation."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1219" : {
-    "message" : [
-      "Hive metastore does not support altering database location."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1222" : {
-    "message" : [
-      "Unknown resource type: <resourceType>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1223" : {
-    "message" : [
-      "Invalid field id '<field>' in day-time interval. Supported interval fields: <supportedIds>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1224" : {
-    "message" : [
-      "'interval <startFieldName> to <endFieldName>' is invalid."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1225" : {
-    "message" : [
-      "Invalid field id '<field>' in year-month interval. Supported interval fields: <supportedIds>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1226" : {
-    "message" : [
-      "The SQL config '<configName>' was removed in the version <version>. <comment>"
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1232" : {
-    "message" : [
-      "Partition spec is invalid. The spec (<specKeys>) must match the partition spec (<partitionColumnNames>) defined in table '<tableName>'."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1237" : {
-    "message" : [
-      "The list of partition columns with values in partition specification for table '<table>' in database '<database>' is not a prefix of the list of partition columns defined in the table schema. Expected a prefix of [<schemaColumns>], but got [<specColumns>]."
     ]
   },
   "_LEGACY_ERROR_TEMP_1239" : {

@@ -268,11 +268,11 @@ trait ShowTablesSuiteBase extends QueryTest with DDLCommandTestUtils {
           sql(s"SHOW TABLE EXTENDED IN $catalog.$namespace " +
             s"LIKE '$table' PARTITION(id1 = 1)")
         },
-        condition = "_LEGACY_ERROR_TEMP_1232",
-        parameters = Map(
-          "specKeys" -> "id1",
-          "partitionColumnNames" -> "id1, id2",
-          "tableName" -> s"`$catalog`.`$namespace`.`$table`")
+        condition = "INVALID_PARTITION_SPEC",
+        sqlState = "42601",
+        parameters = Map("details" ->
+          ("The spec (id1) must match the partition spec (id1, id2) " +
+            s"defined in table `$catalog`.`$namespace`.`$table`"))
       )
     }
   }
