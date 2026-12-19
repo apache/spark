@@ -183,9 +183,11 @@ class VariantInRelation {
   lazy val deferCastErrorEnabled: Boolean =
     SQLConf.get.getConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR)
 
-  // Cast to variant/string never triggers an invalid cast error, so there is no need to wrap.
+  // Cast to variant or unconstrained string never triggers an invalid cast error, so there is no
+  // need to wrap.
   def shouldWrapCastError(field: RequestedVariantField): Boolean = field.targetType match {
-    case _: VariantType | _: StringType => false
+    case _: VariantType => false
+    case st: StringType if StringHelper.isPlainString(st) => false
     case _ => field.path.failOnError && deferCastErrorEnabled
   }
 

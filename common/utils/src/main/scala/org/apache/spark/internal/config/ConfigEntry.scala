@@ -17,7 +17,9 @@
 
 package org.apache.spark.internal.config
 
-import org.apache.spark.SparkException
+import scala.jdk.CollectionConverters._
+
+import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.config.ConfigRegistry
 import org.apache.spark.config.protobuf.{BindingPolicy, ConfigEntry => ProtoConfigEntry, ValueType, Visibility}
 import org.apache.spark.util.SparkEnvUtils
@@ -273,7 +275,14 @@ private[spark] class FallbackConfigEntry[T] (
     prependedKey,
     prependSeparator,
     alternatives,
-    fallback.valueConverter,
+    // The converter of the fallback names the fallback's key in its errors, but the value it
+    // converts here is the one of this key.
+    s => try fallback.valueConverter(s) catch {
+      case e: SparkIllegalArgumentException
+          if e.getMessageParameters.get("confName") == fallback.key =>
+        throw new SparkIllegalArgumentException(
+          e.getCondition, e.getMessageParameters.asScala.toMap.updated("confName", key))
+    },
     fallback.stringConverter,
     doc,
     isPublic,
