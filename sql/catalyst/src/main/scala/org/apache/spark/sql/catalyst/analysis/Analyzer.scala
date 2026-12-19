@@ -1162,6 +1162,13 @@ class Analyzer(
       e.exists (g => g.isInstanceOf[Grouping] || g.isInstanceOf[GroupingID])
     }
 
+    // Whether an argument of a grouping()/grouping_id() in `e` is still a TempResolvedColumn. Such
+    // a column refers to the input of the Aggregate, not to one of its grouping columns.
+    private def hasTempResolvedGroupingArgument(e: Expression): Boolean = e.exists {
+      case g @ (_: Grouping | _: GroupingID) => g.containsPattern(TEMP_RESOLVED_COLUMN)
+      case _ => false
+    }
+
     /*
      * Construct [[Aggregate]] operator from Cube/Rollup/GroupingSets.
      */
@@ -1200,6 +1207,23 @@ class Analyzer(
       }
     }
 
+    // Replaces the outer references of `plan` and of its subqueries by the attributes they map to
+    // in `attrMap`. An outer reference inside an aggregate function is kept: the aggregate is an
+    // outer expression of its own, which `UpdateOuterReferences` maps to the Aggregate output.
+    private def remapOuterReferences(
+        plan: LogicalPlan,
+        attrMap: AttributeMap[Attribute]): LogicalPlan = {
+      def remap(e: Expression): Expression = e match {
+        case _: AggregateExpression => e
+        case o @ OuterReference(a: Attribute) if attrMap.contains(a) =>
+          val remapped = o.copy(e = attrMap(a))
+          remapped.copyTagsFrom(o)
+          remapped
+        case _ => e.mapChildren(remap)
+      }
+      plan.transformDownWithSubqueries { case p => p.mapExpressions(remap) }
+    }
+
     private def tryResolveHavingCondition(
         h: UnresolvedHaving,
         aggregate: Aggregate,
@@ -1208,6 +1232,19 @@ class Analyzer(
       // For CUBE/ROLLUP expressions, to avoid resolving repeatedly, here we delete them from
       // groupingExpressions for condition resolving.
       val aggForResolving = aggregate.copy(groupingExpressions = groupByExprs)
+      // HAVING is evaluated before the window functions of the SELECT list, so it cannot
+      // reference their results. Resolve its columns against the SELECT list without the window
+      // functions. A reference to the alias of a window function then stays unresolved, and it
+      // is resolved again when `ExtractWindowExpressions` has put the Filter below the Window
+      // operators, as for a plain GROUP BY.
+      val havingBeforeWindow = conf.getConf(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS) &&
+        aggregate.aggregateExpressions.exists(WindowExpression.hasWindowExpression)
+      val aggForColumnResolving = if (havingBeforeWindow) {
+        aggForResolving.copy(aggregateExpressions =
+          aggForResolving.aggregateExpressions.filterNot(WindowExpression.hasWindowExpression))
+      } else {
+        aggForResolving
+      }
       // HACK ALTER! Ideally we should only resolve GROUPING SETS + HAVING when the having condition
       // is fully resolved, similar to the rule `ResolveAggregateFunctions`. However, Aggregate
       // with GROUPING SETS is marked as unresolved and many analyzer rules can't apply to
@@ -1217,7 +1254,8 @@ class Analyzer(
       //       of the analysis phase.
       val colResolved = h.mapExpressions { e =>
         resolveExpressionByPlanOutput(
-          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true)
+          resolveColWithAgg(e, aggForColumnResolving), aggForColumnResolving,
+          includeLastResort = true)
       }
       val cond = if (SubqueryExpression.hasSubquery(colResolved.havingCondition)) {
         val fake = Project(Alias(colResolved.havingCondition, "fake")() :: Nil, aggregate.child)
@@ -1243,13 +1281,26 @@ class Analyzer(
         .zip(newChild.output))
       val newCond = resolvedHavingCond.transform {
         case a: AttributeReference => attrMap.getOrElse(a, a)
+        // A subquery was resolved against `aggregate.child` above, so its outer references point
+        // to the input of the Aggregate too. The case above remaps the copies that the subquery
+        // expression holds as its children; remap the ones in its plan as well.
+        case s: SubqueryExpression => s.withNewPlan(remapOuterReferences(s.plan, attrMap))
+      }
+
+      // If the SELECT list has window functions, keep the HAVING so that
+      // `ExtractWindowExpressions` puts the Filter between the Aggregate and the Window operators,
+      // as it does for a plain GROUP BY. A Filter here would end up above the Window operators,
+      // so the window functions would see the groups HAVING removes.
+      val having = if (havingBeforeWindow) {
+        UnresolvedHaving(newCond, newChild)
+      } else {
+        Filter(newCond, newChild)
       }
 
       if (extraAggExprs.isEmpty) {
-        Filter(newCond, newChild)
+        having
       } else {
-        Project(newChild.output.dropRight(extraAggExprs.length),
-          Filter(newCond, newChild))
+        Project(newChild.output.dropRight(extraAggExprs.length), having)
       }
     }
 
@@ -1273,8 +1324,13 @@ class Analyzer(
         if aggExprs.forall(_.resolved) =>
         constructAggregate(a, selectedGroupByExprs, groupByExprs, aggExprs, child)
 
-      // We should make sure all expressions in condition have been resolved.
-      case f @ Filter(cond, child) if hasGroupingFunction(cond) && cond.resolved =>
+      // We should make sure all expressions in condition have been resolved. The HAVING condition
+      // of an Aggregate with window functions becomes a Filter in ExtractWindowExpressions, and an
+      // argument of a grouping function there can still be a TempResolvedColumn. Wait until
+      // ResolveAggregateFunctions and ResolveReferences resolve it again against the grouping
+      // columns, as they do before the Filter is built when there are no window functions.
+      case f @ Filter(cond, child) if hasGroupingFunction(cond) && cond.resolved &&
+          !hasTempResolvedGroupingArgument(cond) =>
         val groupingExprs = findGroupingExprs(child)
         // For the grand total this is a resolved Literal(0); otherwise the unresolved
         // spark_grouping_id attribute is resolved by ResolveReferences.
@@ -3577,8 +3633,9 @@ class Analyzer(
       if (extraAggExprs.isEmpty) {
         buildOperator(resolvedExprs, agg)
       } else {
-        Project(agg.output, buildOperator(resolvedExprs, agg.copy(
-          aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)))
+        val newAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)
+        GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(agg, newAgg)
+        Project(agg.output, buildOperator(resolvedExprs, newAgg))
       }
     }
   }
@@ -3849,6 +3906,23 @@ class Analyzer(
     }
 
     /**
+     * Returns the lower-cased name parts of the columns in `condition` that can still be resolved
+     * by name: the [[UnresolvedAttribute]]s and [[TempResolvedColumn]]s, including those in the
+     * plans of its subqueries.
+     */
+    private def columnNames(condition: Expression): Set[String] = {
+      val names = mutable.HashSet.empty[String]
+      def collect(e: Expression): Unit = e.foreach {
+        case u: UnresolvedAttribute => names ++= u.nameParts.map(_.toLowerCase(Locale.ROOT))
+        case t: TempResolvedColumn => names ++= t.nameParts.map(_.toLowerCase(Locale.ROOT))
+        case s: SubqueryExpression => s.plan.foreach(_.expressions.foreach(collect))
+        case _ =>
+      }
+      collect(condition)
+      names.toSet
+    }
+
+    /**
      * From a Seq of [[NamedExpression]]s, extract expressions containing window expressions and
      * other regular expressions that do not contain any window expression. For example, for
      * `col1, Sum(col2 + col3) OVER (PARTITION BY col4 ORDER BY col5)`, we will extract
@@ -3857,12 +3931,17 @@ class Analyzer(
      * `[Sum(_w0) OVER (PARTITION BY _w1 ORDER BY _w2)]` and the second returned value will be
      * [col1, col2 + col3 as _w0, col4 as _w1, col5 as _w2].
      *
+     * @param reservedNames lower-cased names that the extracted expressions must not be named
+     *                      after, so that no column reference with such a name can resolve to
+     *                      them. A name `_w${n}` that is reserved gets the first suffix `_${i}`
+     *                      that makes it unreserved.
      * @return (seq of expressions containing at least one window expression,
      *          seq of non-window expressions)
      */
     private def extract(
         expressions: Seq[NamedExpression],
-        groupExpressions: Seq[Expression] = Nil)
+        groupExpressions: Seq[Expression] = Nil,
+        reservedNames: Set[String] = Set.empty)
       : (Seq[NamedExpression], Seq[NamedExpression]) = {
       // First, we partition the input expressions to two part. For the first part,
       // every expression in it contain at least one WindowExpression.
@@ -3875,9 +3954,18 @@ class Analyzer(
       // we need to make sure that col1 to col5 are all projected from the child of the Window
       // operator.
       val extractedExprMap = mutable.LinkedHashMap.empty[Expression, NamedExpression]
+      def isReserved(name: String): Boolean = reservedNames.contains(name.toLowerCase(Locale.ROOT))
+      def nextName(): String = {
+        val name = s"_w${extractedExprMap.size}"
+        if (isReserved(name)) {
+          Iterator.from(1).map(i => s"${name}_$i").find(!isReserved(_)).get
+        } else {
+          name
+        }
+      }
       def getOrExtract(key: Expression, value: Expression): Expression = {
         extractedExprMap.getOrElseUpdate(key.canonicalized,
-          Alias(value, s"_w${extractedExprMap.size}")()).toAttribute
+          Alias(value, nextName())()).toAttribute
       }
       def extractExpr(expr: Expression): Expression = expr match {
         case ne: NamedExpression =>
@@ -3944,7 +4032,7 @@ class Analyzer(
           // we need to extract SUM(x).
           case agg: AggregateExpression if !seenWindowAggregates.contains(agg) =>
             extractedExprMap.getOrElseUpdate(agg.canonicalized,
-              Alias(agg, s"_w${extractedExprMap.size}")()).toAttribute
+              Alias(agg, nextName())()).toAttribute
 
           // Extracts a non-window sub-expression that matches a grouping expression as a whole
           // (e.g. UPPER(country) when the query groups by UPPER(country)). Without this, the
@@ -4068,9 +4156,19 @@ class Analyzer(
             throw QueryCompilationErrors.lateralColumnAliasInAggWithWindowAndHavingUnsupportedError(
               lcaRef.nameParts)
         })
-        val (windowExpressions, aggregateExpressions) = extract(aggregateExprs, groupingExprs)
+        // The columns of the HAVING condition that are not resolved yet are resolved against the
+        // output of the Aggregate created here. Name the expressions extracted for the window
+        // functions so that none of these columns can resolve to them.
+        val reservedNames = if (conf.getConf(SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS)) {
+          columnNames(condition)
+        } else {
+          Set.empty[String]
+        }
+        val (windowExpressions, aggregateExpressions) =
+          extract(aggregateExprs, groupingExprs, reservedNames)
         // Create an Aggregate operator to evaluate aggregation functions.
         val withAggregate = Aggregate(groupingExprs, aggregateExpressions, child)
+        GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(a, withAggregate)
         // Add a Filter operator for conditions in the Having clause.
         val withFilter = Filter(condition, withAggregate)
         val withWindow = addWindow(windowExpressions, withFilter)
@@ -4090,6 +4188,7 @@ class Analyzer(
         val (windowExpressions, aggregateExpressions) = extract(aggregateExprs, groupingExprs)
         // Create an Aggregate operator to evaluate aggregation functions.
         val withAggregate = Aggregate(groupingExprs, aggregateExpressions, child)
+        GroupingAnalyticsTransformer.copyGrandTotalAggregateTag(a, withAggregate)
         // Add Window operators.
         val withWindow = addWindow(windowExpressions, withAggregate)
 
