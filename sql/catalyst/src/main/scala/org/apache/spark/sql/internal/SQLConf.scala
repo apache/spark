@@ -9854,6 +9854,20 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES =
+    buildConf("spark.sql.legacy.orderByAndHavingSubqueryOuterReferences")
+      .internal()
+      .doc("When true (legacy behavior), a correlated subquery in ORDER BY over an aggregation " +
+        "resolves names only against the SELECT list, and a subquery in HAVING stops resolving " +
+        "a name that is ambiguous among the columns of the FROM clause, so either can resolve " +
+        "such a name to a session or SQL script variable. When false (the default), both " +
+        "resolve a name against the columns of the FROM clause first and then against the " +
+        "SELECT list.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STABLE_DERIVED_COLUMN_ALIAS_ENABLED =
     buildConf("spark.sql.stableDerivedColumnAlias.enabled")
       .internal()
