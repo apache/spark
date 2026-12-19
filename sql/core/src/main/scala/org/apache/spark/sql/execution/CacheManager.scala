@@ -350,20 +350,12 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     // Re-compile dependent cached queries after removing the cached query.
     if (!cascade) {
       recacheByCondition(spark, cd => {
-        // If the cache buffer has already been loaded, we don't need to recompile the cached plan,
-        // as it does not rely on the plan that has been uncached anymore, it will just produce
-        // data from the cache buffer.
-        // Note that the `CachedRDDBuilder.isCachedColumnBuffersLoaded` call is a non-locking
-        // status test and may not return the most accurate cache buffer state. So the worse case
-        // scenario can be:
-        // 1) The buffer has been loaded, but `isCachedColumnBuffersLoaded` returns false, then we
-        //    will clear the buffer and re-compiled the plan. It is inefficient but doesn't affect
-        //    correctness.
-        // 2) The buffer has been cleared, but `isCachedColumnBuffersLoaded` returns true, then we
-        //    will keep it as it is. It means the physical plan has been re-compiled already in the
-        //    other thread.
-        val cacheAlreadyLoaded = cd.cachedRepresentation.cacheBuilder.isCachedColumnBuffersLoaded
-        !cacheAlreadyLoaded && refersToRemoved(cd.plan)
+        // Loaded entries can read their buffers without recompiling the plan. Check the
+        // dependency first: isCachedColumnBuffersLoaded takes the builder's monitor, which
+        // an adaptive shuffle can hold throughout materialization. Checking the status first
+        // would make uncache wait even for unrelated entries.
+        refersToRemoved(cd.plan) &&
+          !cd.cachedRepresentation.cacheBuilder.isCachedColumnBuffersLoaded
       })
     }
   }
