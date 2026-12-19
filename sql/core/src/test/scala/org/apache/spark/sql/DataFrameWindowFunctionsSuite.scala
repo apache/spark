@@ -21,11 +21,14 @@ import org.scalatest.matchers.must.Matchers.the
 
 import org.apache.spark.TestUtils.{assertNotSpilled, assertSpilled}
 import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
+import org.apache.spark.sql.catalyst.expressions.aggregate.Max
 import org.apache.spark.sql.catalyst.optimizer.TransposeWindow
-import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
+import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow, WindowGroupLimit}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.execution.SortExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.expressions.{Aggregator, MutableAggregationBuffer, UserDefinedAggregateFunction, Window}
@@ -1780,6 +1783,89 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       val windows = df.queryExecution.optimizedPlan.collect { case w: LogicalWindow => w }
       assert(windows.size === 1)
     }
+  }
+
+  test("rewrite partitioned row_number top-1 to grouped max") {
+    withTempView("events") {
+      val events = Seq(("a", Some(1)), ("a", Some(5)), ("a", Some(5)), ("a", None),
+        ("b", None), ("b", None), (null, Some(2)), (null, Some(3)))
+      spark.sparkContext.parallelize(events, 2).toDF("k", "v").createOrReplaceTempView("events")
+      val query =
+        """SELECT v AS latest, k AS id FROM (
+          |  SELECT *, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn FROM events
+          |) WHERE 1 = rn""".stripMargin
+      withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+        val df = sql(query)
+        val physical = df.queryExecution.executedPlan
+        assert(physical.exists(_.isInstanceOf[HashAggregateExec]), physical)
+        assert(!physical.exists(_.isInstanceOf[SortExec]), physical)
+        val plan = df.queryExecution.optimizedPlan
+        assert(plan.schema == df.schema)
+        assert(plan.expressions.exists(_.exists(_.isInstanceOf[Max])), plan)
+        checkAnswer(df, Seq(Row(5, "a"), Row(null, "b"), Row(3, null)))
+        withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "-1") {
+          val baseline = sql(query)
+          assert(baseline.queryExecution.optimizedPlan.exists(_.isInstanceOf[LogicalWindow]))
+          checkAnswer(baseline, df)
+        }
+      }
+    }
+  }
+
+  test("grouped max preserves a non-nullable top-1 timestamp and empty input") {
+    for (end <- Seq(0, 4)) {
+      val result = sql(
+        s"""SELECT k, t FROM (
+           |  SELECT k, t, row_number() OVER (PARTITION BY k ORDER BY t DESC NULLS LAST) AS rn
+           |  FROM (SELECT id % 2 AS k, timestamp_seconds(id) AS t FROM range($end))
+           |) WHERE rn = 1 ORDER BY t""".stripMargin)
+      val analyzed = result.queryExecution.analyzed
+      assert(!analyzed.output(1).nullable)
+      val plan = result.queryExecution.optimizedPlan
+      assert(plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[Max]))), plan)
+      assert(!plan.output(1).nullable)
+      val expected = if (end == 0) Nil else Seq(
+        Row(0L, new java.sql.Timestamp(2000L)), Row(1L, new java.sql.Timestamp(3000L)))
+      checkAnswer(result, expected)
+    }
+  }
+
+  test("keep window top-1 when the query cannot be reduced to the partition key and max") {
+    def checkWindow(
+        ranking: String = "row_number()",
+        spec: String = "PARTITION BY k ORDER BY v DESC",
+        output: String = "k, v",
+        predicate: String = "rn = 1",
+        key: String = "id % 2",
+        value: String = "id"): Unit = {
+      val df = sql(
+        s"""SELECT $output FROM (
+           |  SELECT *, $ranking OVER ($spec) AS rn
+           |  FROM (SELECT $key AS k, $value AS v, id + 1 AS payload FROM range(8))
+           |) WHERE $predicate""".stripMargin)
+      val plan = df.queryExecution.optimizedPlan
+      assert(!plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[Max]))), plan)
+      assert(plan.exists {
+        case _: LogicalWindow | _: WindowGroupLimit => true
+        case _ => false
+      }, plan)
+    }
+
+    checkWindow(output = "k, v, payload")
+    checkWindow(output = "k, v, rn")
+    checkWindow(spec = "PARTITION BY k ORDER BY v DESC NULLS FIRST")
+    checkWindow(spec = "PARTITION BY k ORDER BY v ASC")
+    checkWindow(spec = "PARTITION BY k ORDER BY v DESC, payload DESC")
+    checkWindow(spec = "ORDER BY v DESC")
+    checkWindow(key = "cast(id % 2 as double)")
+    checkWindow(key = "cast(id as string) collate UTF8_LCASE")
+    checkWindow(value = "cast(id as string) collate UTF8_LCASE")
+    checkWindow(spec = "PARTITION BY k, payload ORDER BY v DESC")
+    checkWindow(ranking = "rank()")
+    checkWindow(ranking = "dense_rank()")
+    checkWindow(predicate = "rn = 2")
+    checkWindow(predicate = "rn = 1 AND v > 0")
   }
 
   test("SPARK-45543: InferWindowGroupLimit causes bug " +

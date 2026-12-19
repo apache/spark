@@ -148,6 +148,7 @@ class SparkOptimizer(
       Batch("Check Cartesian Products After UDF Extraction", Once,
         CheckCartesianProducts),
       Batch("Infer window group limit", Once,
+        RewriteRowNumberToMax,
         InferWindowGroupLimit,
         LimitPushDown,
         LimitPushDownThroughWindow,
