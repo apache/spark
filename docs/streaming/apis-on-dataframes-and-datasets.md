@@ -562,27 +562,30 @@ then drops intermediate state of a window < watermark, and appends the final
 counts to the Result Table/sink. For example, the final counts of window `12:00 - 12:10` is
 appended to the Result Table only after the watermark is updated to `12:11`.
 
-A filter written after `withWatermark`, or any AND-ed part of one, that is deterministic and does
-not reference the event-time column can be applied before the watermark, for example so that the
-source reads less data; a part that references the event-time column, or that is not
-deterministic, stays after the watermark. The watermark then follows only the rows that pass what
-is applied before it. For example, in both
-`words.withWatermark("timestamp", "10 minutes").where("word = 'dog'")` and
+Spark can apply a condition before the watermark even when the query has it after
+`withWatermark`, for example so that the source reads less data. This can happen to any
+deterministic condition that does not reference the event-time column: an AND-ed part of a
+filter, a part of a join condition, or a condition that Spark derives itself, such as
+`isnotnull` on the key of an inner join. It does not happen to a condition on the input of an
+outer join whose rows without a match the join returns, such as the left input of a left outer
+join. The watermark then follows only the rows that pass. For example, in
 `words.withWatermark("timestamp", "10 minutes").where("word = 'dog' AND timestamp > '2026-12-01'")`,
-the watermark follows only the rows for `dog`. The same holds for a part of a join condition that
-reads only one input, and for a filter that Spark derives from a join, such as `isnotnull` on a
-join key: Spark applies them before that input's watermark under the same rule, so the watermark
-follows only the rows that pass them. Such a watermark is never later than one that follows every
-row, so no additional rows are dropped as late, but the output can be delayed. Under the default
-`min` policy for [multiple watermarks](#policy-for-handling-multiple-watermarks), an input whose
-rows rarely pass such a filter or join condition can hold back the global watermark, and with it
-the output of the whole query.
+the watermark follows only the rows for `dog`.
 
-When the watermark should follow only the rows that pass, write the filter, or the parts of it that
-do not reference the event-time column, before `withWatermark`, so that the query states it. When
-the watermark should follow every row, make sure that rows that pass keep arriving on each input, or
-consider the `max` policy, which lets the global watermark follow the fastest input at the cost of
-dropping more late rows from the slower inputs.
+Such a watermark is never later than one that follows every row, so no additional rows are
+dropped as late, but output and state cleanup can be delayed. Under the default `min` policy
+for [multiple watermarks](#policy-for-handling-multiple-watermarks), an input whose rows rarely
+pass can hold back the whole query.
+
+If the watermark should follow only the rows that pass a filter, write the filter before
+`withWatermark`, so that the query states it. Do not move a part of an outer join's condition
+this way if it reads the input whose rows without a match the join returns, such as the left
+input of a left outer join, as that changes the result: the rows that fail it are dropped
+instead of being returned with nulls. If the watermark should follow every row, make sure that
+rows that pass keep arriving on each input, or consider the `max` policy, which drops more late
+rows from the slower inputs. The checkpoint fixes the policy: a query that restarts from its
+checkpoint keeps the policy it ran with, whatever the session sets, so changing the policy
+requires starting the query with a new checkpoint, which gives up its state and progress.
 
 #### Types of time windows
 
