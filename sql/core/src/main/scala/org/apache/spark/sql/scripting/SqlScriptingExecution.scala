@@ -17,14 +17,26 @@
 
 package org.apache.spark.sql.scripting
 
-import org.apache.spark.SparkThrowable
+import scala.collection.mutable.ListBuffer
+import scala.util.control.NonFatal
+
+import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.SqlScriptingContextManager
-import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CompoundBody, ExceptionHandlerType, LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager}
+import org.apache.spark.sql.catalyst.catalog.{SQLStoredProcedureVariableDefinition, VariableDefinitionBase}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, VariableReference}
+import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CompoundBody, ExceptionHandlerType, LocalRelation, LogicalPlan, OneRowRelation, Project, SetVariable}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.classic.{DataFrame, SparkSession}
+import org.apache.spark.sql.classic.{DataFrame, Dataset, SparkSession}
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
+
+case class SqlStoredProcedureFrameSpec(
+    identifier: FunctionIdentifier,
+    scopeLabel: String,
+    variables: Map[String, VariableDefinitionBase],
+    scalarCallerVariables: Map[String, VariableReference] = Map.empty)
 
 /**
  * SQL scripting executor - executes script and returns result statements.
@@ -41,7 +53,8 @@ import org.apache.spark.sql.types.StructType
 class SqlScriptingExecution(
     sqlScript: CompoundBody,
     session: SparkSession,
-    args: Map[String, Expression]) {
+    args: Map[String, Expression],
+    initialProcedure: Option[SqlStoredProcedureFrameSpec] = None) {
 
   private val interpreter = SqlScriptingInterpreter(session)
 
@@ -49,14 +62,14 @@ class SqlScriptingExecution(
   private val context: SqlScriptingExecutionContext = {
     val ctx = new SqlScriptingExecutionContext()
     val executionPlan = interpreter.buildExecutionPlan(sqlScript, args, ctx)
-    // Add frame which represents SQL Script to the context.
-    ctx.frames.append(
-      new SqlScriptingExecutionFrame(executionPlan, SqlScriptingFrameType.SQL_SCRIPT))
-    // Enter the scope of the top level compound.
-    // We exit this scope explicitly in the getNextStatement method when there are no more
-    // statements to execute.
-    executionPlan.enterScope()
-    // Return the context.
+    initialProcedure match {
+      case Some(procedure) =>
+        SqlScriptingExecution.appendStoredProcedureFrame(session, ctx, executionPlan, procedure)
+      case None =>
+        ctx.frames.append(
+          new SqlScriptingExecutionFrame(executionPlan, SqlScriptingFrameType.SQL_SCRIPT))
+        executionPlan.enterScope()
+    }
     ctx
   }
 
@@ -142,52 +155,117 @@ class SqlScriptingExecution(
     }
   }
 
+  private def injectLeaveStatementFromHandler(
+      frame: SqlScriptingExecutionFrame,
+      label: String): Unit = {
+    if (!frame.leaveStatementInjected) {
+      injectLeaveStatement(frame.executionPlan, label)
+      frame.leaveStatementInjected = true
+    }
+  }
+
+  private def hasActiveExitHandler(frame: SqlScriptingExecutionFrame): Boolean = {
+    context.frames.reverseIterator.takeWhile(_ ne frame)
+      .exists(_.frameType == SqlScriptingFrameType.EXIT_HANDLER)
+  }
+
   /** Helper method to iterate get next statements from the first available frame. */
   private def getNextStatement: Option[CompoundStatementExec] = {
     // Remove frames that are already executed.
     while (context.frames.nonEmpty && !context.frames.last.hasNext) {
       val lastFrame = context.frames.last
 
-      // First frame on stack is always script frame. If there are no more statements to execute,
-      // exit the scope of the script frame.
-      // This scope was entered when the script frame was created and added to the context.
-      if (context.frames.size == 1 && context.frames.last.scopes.size == 1) {
-        context.frames.last.executionPlan.exitScope()
-      }
-
+      lastFrame.executionPlan.exitScope()
       context.frames.remove(context.frames.size - 1)
 
-      // If the last frame is an EXIT handler, set leave statement to be the next one in the
-      // innermost scope that should be exited.
-      if (lastFrame.frameType == SqlScriptingFrameType.EXIT_HANDLER
-          && context.frames.nonEmpty) {
-        // Remove the scope if handler is executed.
-        if (context.firstHandlerScopeLabel.isDefined
-          && lastFrame.scopeLabel.get == context.firstHandlerScopeLabel.get) {
-          context.firstHandlerScopeLabel = None
+      if (lastFrame.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE) {
+        try {
+          if (lastFrame.setOutputParameters) {
+            val variables = lastFrame.scopes.head.variables.toSeq
+            variables.foreach {
+              case (_, parameter: SQLStoredProcedureVariableDefinition)
+                  if parameter.paramType != Mode.IN => parameter.validateCurrentValue()
+              case _ =>
+            }
+            val outputs = variables.collect {
+              case (name, parameter: SQLStoredProcedureVariableDefinition)
+                  if parameter.paramType != Mode.IN =>
+                val target = lastFrame.scalarCallerVariables.getOrElse(name, {
+                  throw SparkException.internalError(
+                    s"Missing caller variable for output parameter $name")
+                })
+                target -> Alias(parameter.currentValue, name)()
+            }
+            if (outputs.nonEmpty) {
+              val values = Project(outputs.map(_._2), OneRowRelation())
+              Dataset.ofRows(session, SetVariable(outputs.map(_._1), values)).collect()
+            }
+          }
+        } finally {
+          lastFrame.scopes.foreach(_.cleanup())
         }
-
-        // Inject leave statement into the execution plan of the last frame.
-        injectLeaveStatement(context.frames.last.executionPlan, lastFrame.scopeLabel.get)
       }
 
-      // If the last frame is a CONTINUE handler, leave the handler without injecting anything, but
-      // skip the conditional statement if the exception originated from its conditional expression.
-      if (lastFrame.frameType == SqlScriptingFrameType.CONTINUE_HANDLER
-          && context.frames.nonEmpty) {
-        // Remove the scope if handler is executed.
-        if (context.firstHandlerScopeLabel.isDefined
-          && lastFrame.scopeLabel.get == context.firstHandlerScopeLabel.get) {
-          context.firstHandlerScopeLabel = None
+      if (lastFrame.frameType == SqlScriptingFrameType.EXIT_HANDLER && context.frames.nonEmpty) {
+        val invoker = lastFrame.invokedFrom.get
+        val frames = context.frames.reverseIterator
+        var done = false
+        while (frames.hasNext && !done) {
+          val frame = frames.next()
+          if (frame eq invoker) {
+            if (frame.firstHandlerScopeLabel == lastFrame.scopeLabel) {
+              frame.firstHandlerScopeLabel = None
+            }
+            injectLeaveStatementFromHandler(frame, lastFrame.scopeLabel.get)
+            done = true
+          } else {
+            if (frame.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE) {
+              frame.setOutputParameters = false
+            }
+            // A crossed frame is abandoned: leave it through its own outermost label. The label of
+            // the completed handler is not visible there, and a block in that frame may reuse it.
+            injectLeaveStatementFromHandler(frame, frame.executionPlan.outerLabel.get)
+          }
         }
+      }
 
-        // Interrupt conditional statements
-        interruptConditionalStatements(context.frames.last.executionPlan)
+      if (lastFrame.frameType == SqlScriptingFrameType.CONTINUE_HANDLER &&
+          context.frames.nonEmpty) {
+        val invoker = lastFrame.invokedFrom.get
+        val frames = context.frames.reverseIterator
+        val plansToContinue = ListBuffer.empty[CompoundBodyExec]
+        var done = false
+        while (frames.hasNext && !done) {
+          val frame = frames.next()
+          if (frame eq invoker) {
+            if (frame.firstHandlerScopeLabel == lastFrame.scopeLabel) {
+              frame.firstHandlerScopeLabel = None
+            }
+            plansToContinue += frame.executionPlan
+            done = true
+          } else {
+            if (!hasActiveExitHandler(frame)) {
+              plansToContinue += frame.executionPlan
+            } else {
+              injectLeaveStatementFromHandler(frame, frame.executionPlan.outerLabel.get)
+            }
+            if (frame.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE) {
+              frame.setOutputParameters = false
+              plansToContinue.foreach { plan =>
+                injectLeaveStatement(plan, plan.outerLabel.get)
+              }
+              plansToContinue.clear()
+            }
+          }
+        }
+        plansToContinue.foreach(interruptConditionalStatements)
       }
     }
     // If there are still frames available, get the next statement.
     if (context.frames.nonEmpty) {
-      return Some(context.frames.last.next())
+      val frame = context.frames.last
+      val statement = try frame.next() finally frame.leaveStatementInjected = false
+      return Some(statement)
     }
     None
   }
@@ -231,14 +309,15 @@ class SqlScriptingExecution(
       case e: SparkThrowable =>
         handleException(e)
         getNextResult // After setup for exception handling, try to get the next result again.
-      case throwable: Throwable =>
-        throw throwable // Uncaught exception will be thrown.
+      case NonFatal(throwable) =>
+        markProcedureFramesFailed()
+        throw throwable
     }
   }
 
   private def handleException(e: SparkThrowable): Unit = {
     context.findHandler(e.getCondition, e.getSqlState) match {
-      case Some(handler) =>
+      case Some((handler, invoker)) =>
         val handlerFrame = new SqlScriptingExecutionFrame(
           handler.body,
           if (handler.handlerType == ExceptionHandlerType.CONTINUE) {
@@ -248,9 +327,8 @@ class SqlScriptingExecution(
           },
           handler.scopeLabel
         )
-        context.frames.append(
-          handlerFrame
-        )
+        handlerFrame.invokedFrom = Some(invoker)
+        context.frames.append(handlerFrame)
         handler.reset()
         handlerFrame.executionPlan.enterScope()
       case None =>
@@ -270,19 +348,77 @@ class SqlScriptingExecution(
     }
   }
 
+  private def markProcedureFramesFailed(): Unit = {
+    context.frames.foreach { frame =>
+      if (frame.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE) {
+        frame.setOutputParameters = false
+      }
+    }
+  }
+
   def withErrorHandling(f: => Unit): Unit = {
     try {
       f
     } catch {
       case sparkThrowable: SparkThrowable =>
         handleException(sparkThrowable)
-      case throwable: Throwable =>
+      case NonFatal(throwable) =>
+        markProcedureFramesFailed()
         throw throwable
     }
   }
 }
 
+class SqlStoredProcedureExecution(
+    sqlScript: CompoundBody,
+    session: SparkSession,
+    args: Map[String, Expression],
+    procedure: SqlStoredProcedureFrameSpec)
+  extends SqlScriptingExecution(sqlScript, session, args, Some(procedure))
+
 object SqlScriptingExecution {
+
+  private val MaxNestedProcedureCalls = 64
+
+  def appendStoredProcedureFrame(
+      session: SparkSession,
+      context: SqlScriptingExecutionContext,
+      executionPlan: CompoundBodyExec,
+      procedure: SqlStoredProcedureFrameSpec): SqlScriptingExecutionFrame = {
+    val configured = session.sessionState.conf
+      .getConf(SQLConf.SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT)
+    val limit = if (configured <= 0) MaxNestedProcedureCalls else {
+      math.min(configured, MaxNestedProcedureCalls)
+    }
+    val depth = context.frames.count(_.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE) + 1
+    if (depth > limit) {
+      throw new SparkException(
+        errorClass = "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED",
+        messageParameters = Map(
+          "procedureName" -> procedure.identifier.funcName,
+          "limit" -> limit.toString),
+        cause = null)
+    }
+    val frame = new SqlScriptingExecutionFrame(
+      executionPlan,
+      SqlScriptingFrameType.SQL_STORED_PROCEDURE,
+      Some(procedure.scopeLabel),
+      Some(procedure.identifier))
+    frame.scalarCallerVariables = procedure.scalarCallerVariables
+    context.frames.append(frame)
+    frame.enterScope(procedure.scopeLabel, TriggerToExceptionHandlerMap.createEmptyMap())
+    frame.currentScope.variables ++= procedure.variables
+    executionPlan.enterScope()
+    frame
+  }
+
+  def executeSqlStoredProcedure(
+      session: SparkSession,
+      script: CompoundBody,
+      procedure: SqlStoredProcedureFrameSpec,
+      args: Map[String, Expression] = Map.empty): LogicalPlan = {
+    execute(new SqlStoredProcedureExecution(script, session, args, procedure))
+  }
 
   /**
    * Executes given script and return the result of the last statement.
@@ -296,7 +432,10 @@ object SqlScriptingExecution {
       session: SparkSession,
       script: CompoundBody,
       args: Map[String, Expression] = Map.empty): LogicalPlan = {
-    val sse = new SqlScriptingExecution(script, session, args)
+    execute(new SqlScriptingExecution(script, session, args))
+  }
+
+  private def execute(sse: SqlScriptingExecution): LogicalPlan = {
     sse.withContextManager {
       var result: Option[Seq[Row]] = None
 

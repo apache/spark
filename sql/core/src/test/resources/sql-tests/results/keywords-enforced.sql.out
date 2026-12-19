@@ -208,6 +208,7 @@ INCREMENT	false
 INDEX	false
 INDEXES	false
 INNER	true
+INOUT	false
 INPATH	false
 INPUT	false
 INPUTFORMAT	false

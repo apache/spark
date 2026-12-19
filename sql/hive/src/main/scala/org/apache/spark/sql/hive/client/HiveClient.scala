@@ -326,6 +326,15 @@ private[hive] trait HiveClient {
   /** Return the names of all functions that match the given pattern in the database. */
   def listFunctions(db: String, pattern: String): Seq[String]
 
+  /** List matching names in the given database, then fetch each matching class marker. */
+  def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
+    val names = listFunctions(db, pattern)
+    if (names.isEmpty) return Seq.empty
+    names.flatMap { name =>
+      getFunctionOption(db, name).map(f => name -> f.className)
+    }
+  }
+
   /** Add a jar into class loader */
   def addJar(path: String): Unit
 
