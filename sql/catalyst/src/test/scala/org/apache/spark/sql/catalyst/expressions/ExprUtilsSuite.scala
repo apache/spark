@@ -621,7 +621,15 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
             Decimal.createUnsafe(_, t.precision, t.scale)))(cast(_, BooleanType, mode))
           evalEach(BooleanType, Seq(true, false))(cast(_, t, mode))
         }
-        // TRUE and FALSE both become 0 of that scale, e.g. 0E+2, with and without code generation.
+        // Such a decimal is TRUE unless it is zero, and TRUE and FALSE both become 0 of that scale,
+        // e.g. 0E+2, with and without code generation.
+        for ((unscaled, expected) <- Seq((0L, false), (9L, true))) {
+          val e = cast(BoundReference(0, t, nullable = false), BooleanType, EvalMode.ANSI)
+          val row = InternalRow(Decimal.createUnsafe(unscaled, t.precision, t.scale))
+          assert(e.eval(row) == expected, (t, unscaled))
+          assert(GenerateUnsafeProjection.generate(Seq(e))(row).getBoolean(0) == expected,
+            (t, unscaled))
+        }
         for (value <- Seq(true, false)) {
           val e = cast(BoundReference(0, BooleanType, nullable = false), t, EvalMode.ANSI)
           val row = InternalRow(value)
