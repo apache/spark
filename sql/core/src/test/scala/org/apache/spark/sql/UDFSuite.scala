@@ -1360,4 +1360,126 @@ class UDFSuite extends SharedSparkSession {
     assert(code.nonEmpty && code.forall(!_.contains("fieldName")))
     checkAnswer(df, Row(1) :: Row(1) :: Nil)
   }
+
+  test("SPARK-62394: A filter on the result of a Scala UDF over a scan evaluates it once") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val calls = spark.sparkContext.longAccumulator("calls")
+      // `id` read from Parquet is nullable, so the result is nullable, as `udf` wraps a
+      // primitive argument in a null check.
+      val f = udf { (i: Long) =>
+        calls.add(1)
+        i - 1
+      }
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 10, 1, 1).write.parquet(path)
+        def scan: DataFrame = spark.read.parquet(path)
+        for (v1 <- Seq("parquet", ""); codegen <- Seq("true", "false")) {
+          withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> v1,
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+            withClue(s"v1=${v1.nonEmpty}, codegen=$codegen: ") {
+              def check(df: DataFrame, numRows: Int, numCalls: Int): Unit = {
+                calls.reset()
+                assert(df.collect().length == numRows)
+                assert(calls.value == numCalls)
+              }
+              // The filter stays above the projection, which evaluates `u` once per row.
+              check(scan.select($"id", f($"id").as("u")).where($"u" >= 0), 9, 10)
+              // With another column, which the filter does not read. `id > 2` is pushed below the
+              // projection, which evaluates `u` for its 7 rows.
+              check(scan.select($"id", f($"id").as("u"), ($"id" + 1).as("v"))
+                .where($"id" > 2 && $"u" >= 5), 4, 7)
+              // The filter does not evaluate `u` on the rows where `when(id > 5, id)` is NULL,
+              // so it is in-lined, and `g` is not called on id 3, on which it fails: 4 calls in
+              // the filter and 4 in the projection.
+              val g = udf { (i: Long) =>
+                calls.add(1)
+                require(i != 3, "id = 3")
+                i - 1
+              }
+              check(scan.select($"id", g($"id").as("u")).where(when($"id" > 5, $"id") + $"u" > 0),
+                4, 8)
+              // Nor does the division on the row where `k` is NULL, as it evaluates `k` first:
+              // 9 calls in the filter and 7 in the projection.
+              check(scan.select($"id", when($"id" =!= 3, $"id" + 1).as("k"), g($"id").as("u"))
+                .where($"u" / $"k" > 0), 7, 16)
+              // A string function of the result evaluates it too.
+              val h = udf { (i: Long) =>
+                calls.add(1)
+                i.toString
+              }
+              check(scan.select($"id", h($"id").as("u")).where(upper($"u") === "5"), 1, 10)
+              check(scan.select($"id", h($"id").as("u")).where($"u".rlike("^5")), 1, 10)
+              // A filter above an outer join: the check over `u` would be pushed alone into the
+              // left input and in-lined there, calling `f` twice per row.
+              val right = scan.select(($"id" * 2).as("rid"), lit(-5L).as("y"))
+              check(scan.select($"id", f($"id").as("u"))
+                .join(right, $"id" === $"rid", "left").where($"u" > coalesce($"y", lit(0L))),
+                9, 10)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62394: No IsNotNull check over a cheap column that can fail is inferred") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      val f = udf((i: Long) => i - 1)
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 10, 1, 1).write.parquet(path)
+        def scan: DataFrame = spark.read.parquet(path)
+        // `q` fails on id 3. A check over it would be pushed below the projection alone.
+        def projected: DataFrame = scan.select($"id", f($"id").as("u"), f($"id").as("v"),
+          (lit(10L) / ($"id" - 3)).as("q"))
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+          assert(projected.where($"u" > 5 && $"q" === $"u").collect().isEmpty)
+        }
+        for (codegen <- Seq("true", "false")) {
+          withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+            assert(projected.where(coalesce($"u", lit(0L)) > 5 && $"q" > $"v").collect().isEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62394: A filter kept above a projection computes another UDF column of it on " +
+      "every row without whole-stage codegen") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val calls = spark.sparkContext.longAccumulator("calls")
+      val f = udf { (i: Long) =>
+        calls.add(1)
+        i - 1
+      }
+      // `g` fails on id 3, which `v > 5` removes.
+      val g = udf { (i: Long) =>
+        require(i != 3, "id = 3")
+        i - 1
+      }
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 10, 1, 1).write.parquet(path)
+        def query: DataFrame = spark.read.parquet(path)
+          .select(f($"id").as("v"), g($"id").as("u")).where($"v" > 5 && $"u" > 0)
+        // With whole-stage codegen, the filter computes `u` only on the rows that `v > 5` keeps,
+        // and `f` is called once per row.
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+          calls.reset()
+          assert(query.collect().length == 3)
+          assert(calls.value == 10)
+        }
+        // Without it, the projection computes `u` on every row, as in 4.3.0, so `g` fails on id 3,
+        // a known difference from the in-lined filter (see the PR description of SPARK-62394);
+        // a fix for it would invert this assertion.
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+          val e = intercept[Exception](query.collect())
+          assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+            .exists(c => String.valueOf(c.getMessage).contains("id = 3")), e)
+        }
+      }
+    }
+  }
 }
