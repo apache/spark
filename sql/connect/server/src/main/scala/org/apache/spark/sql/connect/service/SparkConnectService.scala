@@ -315,9 +315,9 @@ class SparkConnectService(debug: Boolean) extends AsyncService with BindableServ
 object SparkConnectService extends Logging {
 
   /**
-   * Name of SparkContext local property which carries the Spark Connect Session User
-   * This is not a SQLConf, so it can't be set via `spark.conf.set`
-   * External authorization plugins depend on this key like the Kyuubi-Ranger plugin
+   * Name of SparkContext local property which carries the Spark Connect Session User. This is not
+   * a SQLConf, so it can't be set via `spark.conf.set`. External authorization plugins depend on
+   * this key like the Kyuubi-Ranger plugin
    */
   val SPARK_CONNECT_SESSION_USER_KEY: String = "spark.connect.session.user"
 
