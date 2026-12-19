@@ -1711,15 +1711,38 @@ case class StreamingDeduplicateWithinWatermarkExec(
     allowMultipleEventTimeColumns = false).get
   private lazy val delayThresholdMs = eventTimeCol.metadata.getLong(EventTimeWatermark.delayKey)
   private lazy val eventTimeColOrdinal: Int = child.output.indexOf(eventTimeCol)
-  // The event time of a row, in microseconds, as the watermark reads it: the end of the window
-  // for a window struct column.
-  @transient private lazy val eventTimeMicros: UnsafeRow => Long =
+  // The time a key stored for a row expires, in microseconds: the event time of the row as the
+  // watermark reads it, the end of the window for a window struct column, plus the delay.
+  @transient private lazy val expiresAtMicros: UnsafeRow => Long = {
+    // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
+    val delayMicros = DateTimeUtils.millisToMicros(delayThresholdMs)
     EventTimeWatermarkExec.eventTimeValue(eventTimeCol, watermarkReadsWindowEnd) match {
-      case _: Attribute => row => row.getLong(eventTimeColOrdinal)
+      case _: Attribute => row => row.getLong(eventTimeColOrdinal) + delayMicros
       case value =>
         val projection = UnsafeProjection.create(value :: Nil, child.output)
-        row => projection(row).getLong(0)
+        // Only a struct with a TIMESTAMP field named end reads that field as the end of a window.
+        // transformWithState can set any struct as the event time column, and then the second
+        // field is read.
+        val readsWindowEnd = WatermarkSupport.windowEndField(
+          eventTimeCol.dataType.asInstanceOf[StructType]).readsWindowEnd
+        row => {
+          val eventTime = projection(row)
+          if (!eventTime.isNullAt(0)) {
+            eventTime.getLong(0) + delayMicros
+          } else if (readsWindowEnd && !row.isNullAt(eventTimeColOrdinal)) {
+            // A NULL end of a window never expires, so duplicates of its key are dropped, as
+            // dropDuplicates does in a batch.
+            Long.MaxValue
+          } else {
+            // Every other NULL keeps its earlier behavior, as a NULL timestamp does: the key
+            // reads as time 0, so it expires once the watermark passes the delay. This covers a
+            // NULL window and a NULL field of a struct whose end is not read. Stream-stream join
+            // state format 4 differs only for a NULL window, which it keeps (Long.MaxValue).
+            delayMicros
+          }
+        }
     }
+  }
 
   protected def initializeReusedDupInfoRow(): Option[UnsafeRow] = {
     val timeoutToUnsafeRow = UnsafeProjection.create(schemaForValueRow)
@@ -1735,11 +1758,7 @@ case class StreamingDeduplicateWithinWatermarkExec(
     assert(reusedDupInfoRow.isDefined, "This should have reused row.")
     val timeoutRow = reusedDupInfoRow.get
 
-    val timestamp = eventTimeMicros(data)
-    // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
-    val expiresAt = timestamp + DateTimeUtils.millisToMicros(delayThresholdMs)
-
-    timeoutRow.setLong(0, expiresAt)
+    timeoutRow.setLong(0, expiresAtMicros(data))
     store.put(key, timeoutRow)
   }
 
