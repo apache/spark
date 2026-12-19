@@ -108,12 +108,14 @@ class ExecutePlanResponseReattachableIterator(Generator):
         # Initial iterator comes from ExecutePlan request.
         # Note: This is not retried, because no error would ever be thrown here, and GRPC will only
         # throw error on first self._has_next().
-        self._metadata = metadata
+        # Materialize the metadata so one-shot iterables (e.g. generators) are not exhausted by the
+        # first RPC and left empty for ReattachExecute/ReleaseExecute/retries on the same client.
+        self._metadata = list(metadata)
         with disable_gc():
             self._iterator: Optional[Iterator[pb2.ExecutePlanResponse]] = iter(
                 self._stub.ExecutePlan(
                     self._initial_request,
-                    metadata=metadata,
+                    metadata=self._metadata,
                     timeout=self._reattachable_execute_plan_timeout,
                 )
             )
