@@ -278,7 +278,7 @@ def lit(col: Any) -> Column:
     |     [true, false]|     []|       [1.5, 0.1]|           [a, b, c]|
     +------------------+-------+-----------------+--------------------+
     """
-    from pyspark.testing.utils import have_numpy
+    from pyspark.sql.utils import have_numpy
 
     if isinstance(col, Column):
         return col

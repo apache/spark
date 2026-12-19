@@ -22,6 +22,7 @@ import json
 import os
 import pickle
 import re
+import subprocess
 import sys
 import unittest
 from dataclasses import asdict, dataclass
@@ -61,6 +62,8 @@ from pyspark.sql.types import (
     LongType,
     MapType,
     NullType,
+    NumpyArrayConverter,
+    NumpyScalarConverter,
     ShortType,
     StringType,
     StructField,
@@ -92,7 +95,7 @@ from pyspark.testing.objects import (
     PythonOnlyUDT,
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
-from pyspark.testing.utils import PySparkErrorTestUtils
+from pyspark.testing.utils import PySparkErrorTestUtils, have_numpy, numpy_requirement_message
 
 
 class TypesTestsMixin:
@@ -3719,6 +3722,27 @@ class TypesTestsMixin:
 
 
 class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
+    def test_numpy_converters_do_not_import_optional_packages(self):
+        code = (
+            "import sys\n"
+            "from pyspark.sql.types import NumpyArrayConverter, NumpyScalarConverter\n"
+            "assert not NumpyArrayConverter().can_convert('a')\n"
+            "assert not NumpyScalarConverter().can_convert(1)\n"
+            "loaded = ('pandas', 'pyarrow', 'pyspark.testing')\n"
+            "print(','.join(m for m in loaded if m in sys.modules))\n"
+        )
+        output = subprocess.check_output([sys.executable, "-c", code], text=True)
+        self.assertEqual(output.strip(), "")
+
+    @unittest.skipIf(not have_numpy, numpy_requirement_message)
+    def test_numpy_converters_accept_numpy_values(self):
+        import numpy as np
+
+        self.assertTrue(NumpyArrayConverter().can_convert(np.array([1, 2])))
+        self.assertFalse(NumpyArrayConverter().can_convert(np.array([[1], [2]])))
+        self.assertTrue(NumpyScalarConverter().can_convert(np.int64(1)))
+        self.assertFalse(NumpyScalarConverter().can_convert(1))
+
     def test_from_json_does_not_mutate_collation_metadata(self):
         import copy
 

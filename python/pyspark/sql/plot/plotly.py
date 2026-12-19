@@ -166,7 +166,7 @@ def plot_box(data: "DataFrame", **kwargs: Any) -> "Figure":
 
 def plot_kde(data: "DataFrame", **kwargs: Any) -> "Figure":
     from pyspark.sql.pandas.utils import require_minimum_pandas_version
-    from pyspark.testing.utils import have_numpy
+    from pyspark.sql.utils import have_numpy
 
     require_minimum_pandas_version()
 
