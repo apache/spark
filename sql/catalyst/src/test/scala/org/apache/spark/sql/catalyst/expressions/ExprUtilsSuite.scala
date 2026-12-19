@@ -393,8 +393,7 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     }
     // Not from or to a decimal of a negative scale (`spark.sql.legacy.allowNegativeScaleOfDecimal`)
     // outside TRY mode, nor from a string in TRY mode, which runs the LEGACY cast: `Decimal.toLong`
-    // raises for one. A cast between such a decimal and a boolean is accepted, see the SPARK-63112
-    // test.
+    // raises for one. Nor a cast between such a decimal and a boolean, see the SPARK-63112 test.
     withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
       val negativeScale = DecimalType(3, -2)
       Seq[(Expression, DataType)]((AttributeReference("n", negativeScale)(), LongType),
@@ -611,63 +610,32 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       assert(cast(Literal(true), t, EvalMode.LEGACY).eval() == null)
       assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.LEGACY)), t)
     }
-    // Also from and to a decimal of a negative scale
-    // (`spark.sql.legacy.allowNegativeScaleOfDecimal`), to which a boolean rounds to zero.
-    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
-      for (t <- Seq(DecimalType(3, -2), DecimalType(1, -36))) {
-        assert(ExprUtils.canEvaluateUnconditionally(
-          cast(AttributeReference("n", t)(), BooleanType, EvalMode.ANSI)), t)
-        assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.ANSI)), t)
-        for (mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY)) {
-          evalEach(t, Seq(0L, 9L, 123L).filter(_ < math.pow(10, t.precision)).map(
-            Decimal.createUnsafe(_, t.precision, t.scale)))(cast(_, BooleanType, mode))
-          evalEach(BooleanType, Seq(true, false))(cast(_, t, mode))
-        }
-        // Such a decimal is TRUE unless it is zero, and TRUE and FALSE both become 0 of that scale,
-        // e.g. 0E+2, with and without code generation.
-        for ((unscaled, expected) <- Seq((0L, false), (9L, true))) {
-          val e = cast(BoundReference(0, t, nullable = false), BooleanType, EvalMode.ANSI)
-          val row = InternalRow(Decimal.createUnsafe(unscaled, t.precision, t.scale))
-          assert(e.eval(row) == expected, (t, unscaled))
-          assert(GenerateUnsafeProjection.generate(Seq(e))(row).getBoolean(0) == expected,
-            (t, unscaled))
-        }
-        for (value <- Seq(true, false)) {
-          val e = cast(BoundReference(0, BooleanType, nullable = false), t, EvalMode.ANSI)
-          val row = InternalRow(value)
-          Seq(e.eval(row).asInstanceOf[Decimal],
-              GenerateUnsafeProjection.generate(Seq(e))(row).getDecimal(0, t.precision, t.scale))
-            .foreach { d =>
-              assert(d.toJavaBigDecimal.signum == 0 && d.toJavaBigDecimal.scale == t.scale,
-                (t, value, d))
-            }
-        }
-      }
-    }
-    // Like a numeric up-cast to such a decimal, it raises only if the configuration is off when it
-    // runs. The types, and so the casts, can only be built with it on; their code is also
-    // generated with it on here, though that works with it off too.
-    val (toNegativeScale, upCast, negativeScaleValue) = withSQLConf(
+    // But not from or to a decimal of a negative scale
+    // (`spark.sql.legacy.allowNegativeScaleOfDecimal`) outside TRY mode: a boolean rounds to zero
+    // of that scale, but the cast to it raises if the configuration is off when it runs, and the
+    // cast from it is left out with it. The types, and so the casts, can only be built with it on.
+    val toNegativeScale = withSQLConf(
         SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
-      (cast(BoundReference(0, BooleanType, nullable = false), DecimalType(3, -2), EvalMode.ANSI),
-        cast(BoundReference(0, DecimalType(1, -2), nullable = false), DecimalType(3, -2),
-          EvalMode.ANSI),
-        Decimal.createUnsafe(9L, 1, -2))
-    }
-    for ((e, row) <- Seq((toNegativeScale, InternalRow(true)),
-        (upCast, InternalRow(negativeScaleValue)))) {
-      val projection = withSQLConf(
-          SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
-        GenerateUnsafeProjection.generate(Seq(e))
+      for (t <- Seq(DecimalType(3, -2), DecimalType(1, -36))) {
+        val n = AttributeReference("n", t)()
+        for (mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY)) {
+          assert(!ExprUtils.canEvaluateUnconditionally(cast(n, BooleanType, mode)), (t, mode))
+          assert(!ExprUtils.canEvaluateUnconditionally(cast(b, t, mode)), (t, mode))
+        }
+        assert(ExprUtils.canEvaluateUnconditionally(cast(n, BooleanType, EvalMode.TRY)), t)
+        assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.TRY)), t)
       }
-      Seq[InternalRow => Any](e.eval, projection.apply).foreach { run =>
-        checkError(
-          exception = intercept[AnalysisException](run(row)),
-          condition = "NEGATIVE_SCALE_DISALLOWED",
-          parameters = Map("scale" -> "-2",
-            "sqlConf" -> "\"spark.sql.legacy.allowNegativeScaleOfDecimal\""))
-      }
+      val e = cast(BoundReference(0, BooleanType, nullable = false), DecimalType(3, -2),
+        EvalMode.ANSI)
+      val d = e.eval(InternalRow(true)).asInstanceOf[Decimal].toJavaBigDecimal
+      assert(d.signum == 0 && d.scale == -2, d)
+      e
     }
+    checkError(
+      exception = intercept[AnalysisException](toNegativeScale.eval(InternalRow(true))),
+      condition = "NEGATIVE_SCALE_DISALLOWED",
+      parameters = Map("scale" -> "-2",
+        "sqlConf" -> "\"spark.sql.legacy.allowNegativeScaleOfDecimal\""))
   }
 
   test("SPARK-60882: canEvaluateUnconditionally: substring and date and time fields") {
@@ -814,12 +782,12 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(1, 0)) === all)
     assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(1, 1)) ===
       Set(legacyMode, tryCast))
-    // Also from and to a decimal of a negative scale, in LEGACY mode too, while such a decimal to
-    // a BIGINT is still accepted in TRY mode only.
+    // But from and to a decimal of a negative scale in TRY mode only, as such a decimal to a
+    // BIGINT.
     withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
       val n = AttributeReference("n", DecimalType(3, -2))()
-      assert(castModes(n, BooleanType) === all)
-      assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(3, -2)) === all)
+      assert(castModes(n, BooleanType) === Set(tryCast))
+      assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(3, -2)) === Set(tryCast))
       assert(castModes(n, LongType) === Set(tryCast))
     }
     assert(castModes(s, LongType) === Set(legacyMode, tryCast))

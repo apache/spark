@@ -778,13 +778,13 @@ object Cast extends QueryErrorsBase {
       from: DataType, to: DataType, negativeScale: Boolean): Boolean =
     // A numeric up-cast holds also from or to a decimal of a negative scale, as a widening between
     // decimals never calls `Decimal.toLong`; a change to a negative scale only checks that
-    // `spark.sql.legacy.allowNegativeScaleOfDecimal` is on. So do a decimal to a FLOAT or a
-    // DOUBLE, and a cast between a boolean and a number, which compares a decimal with zero, or
-    // rounds 1 and 0 to that scale, e.g. both to 0E+2 for DECIMAL(3, -2). The other ones do not:
-    // `Decimal.toLong` raises for a decimal of a negative scale.
+    // `spark.sql.legacy.allowNegativeScaleOfDecimal` is on. So does a decimal to a FLOAT or a
+    // DOUBLE. The other ones do not: `Decimal.toLong` raises for a decimal of a negative scale, and
+    // a boolean to such a decimal raises if the configuration is off when it runs; a cast from one
+    // to a boolean is left out with it, as the other casts from one are.
     isNumericUpCast(from, to) || isDecimalToFloatOrDouble(from, to) ||
-      isBetweenBooleanAndNumber(from, to) ||
-      (!negativeScale && (isTimestampToDate(from, to) || isToPlainString(from, to)))
+      (!negativeScale && (isBetweenBooleanAndNumber(from, to) || isTimestampToDate(from, to) ||
+        isToPlainString(from, to)))
 
   // The casts that can not fail in the given eval mode but can in another one: outside ANSI mode,
   // the casts that return NULL, wrap or clamp for a value they can not convert.
@@ -819,11 +819,8 @@ object Cast extends QueryErrorsBase {
   }
 
   // A number is FALSE when it is zero, as -0.0 and 0.0 both are, and TRUE otherwise, also NaN. A
-  // BOOLEAN becomes 1 or 0. Every numeric type holds that but two kinds of decimals. To a decimal
-  // without an integral digit, e.g. DECIMAL(1, 1), the cast overflows in ANSI mode, so this
-  // rejects it. To a decimal of a negative scale, 1 and 0 both round to 0, e.g. to 0E+2 for
-  // DECIMAL(3, -2), without overflowing, so unlike `canNullSafeCastToDecimal`, which asks whether
-  // the value is kept, this accepts it.
+  // BOOLEAN becomes 1 or 0. Every numeric type holds that but a decimal without an integral digit,
+  // e.g. DECIMAL(1, 1), to which the cast overflows in ANSI mode, so this rejects it.
   private[catalyst] def isBetweenBooleanAndNumber(from: DataType, to: DataType): Boolean =
     (from, to) match {
       case (_: NumericType, BooleanType) => true

@@ -24,10 +24,10 @@ import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, LeftSingle, PlanTest, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Expand, Filter, LocalRelation, LogicalPlan, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Expand, Filter, LocalRelation, LogicalPlan, SerializeFromObject, WithCTE}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DecimalType, DoubleType, FloatType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, LongType, ObjectType, StringType, StructType}
 
 /**
  * Unit tests for constant propagation in expressions.
@@ -988,10 +988,10 @@ class ConstantPropagationSuite extends PlanTest {
   test("SPARK-63112: ConstantPropagation handles a cast between a boolean and a number as " +
       "before") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      // In ANSI mode, it counts the cast as one that can fail, as before the cast became total:
-      // `x = 2` is moved ahead of it, and the whole cast is folded with the constants in, where
-      // that does not fail, or kept.
-      val relation = LocalRelation($"x".int, $"y".int, $"f".boolean)
+      // In ANSI mode, it counts the cast as one that can fail, as the check did before: `x = 2` is
+      // moved ahead of it, and the whole cast is folded with the constants in, where that does
+      // not fail, or kept.
+      val relation = LocalRelation($"x".int, $"f".boolean)
       val toBoolean = Cast($"x", BooleanType, evalMode = EvalMode.ANSI)
       checkOrdered(relation, toBoolean && $"f" && $"x" === 2, $"x" === 2 && toBoolean && $"f")
       val ids = LocalRelation($"id".long, $"i".int, $"y".int)
@@ -1002,21 +1002,48 @@ class ConstantPropagationSuite extends PlanTest {
       // `i` has no constant here, so the cast is kept as a whole, also `id > 5` under it.
       val partly = (tenDividedBy($"i") > 1.0 && $"id" > 5L).cast(IntegerType) === $"y"
       checkOrdered(ids, partly && $"id" === 7L, $"id" === 7L && partly)
+      // Nor into a comparison under such a cast that is a conjunct.
+      val nested = Cast(Cast($"i" > 1, IntegerType, evalMode = EvalMode.ANSI), BooleanType,
+        evalMode = EvalMode.ANSI)
+      checkOrdered(ids, nested && $"i" === 2, $"i" === 2 && nested)
+      // Nor does the constant go into an operand ahead of such a cast in an OR.
+      val beforeCast = ($"i" > 1 || Cast($"y", BooleanType, evalMode = EvalMode.ANSI)) === true
+      checkOrdered(ids, beforeCast && $"i" === 2, $"i" === 2 && beforeCast)
+      // A column that a projection, an aggregation with grouping keys or a serializer from objects
+      // below computes with such a cast counts as one that can fail: the constant of `c = true` is
+      // propagated in place, and `c = true` is not moved.
+      val boolIds = LocalRelation($"id".long, $"x".int)
+      val objects = LocalRelation(AttributeReference("obj", ObjectType(classOf[Object]))())
+      val written = $"id" > 5L && Cast($"c", LongType, evalMode = EvalMode.TRY) * $"id" > 0L &&
+        $"c" === true
+      val inPlace = $"id" > 5L && Literal(1L) * $"id" > 0L && $"c" === true
+      Seq(
+        boolIds.select($"id", $"x", toBoolean.as("c")),
+        boolIds.groupBy($"id", $"x")($"id", $"x", toBoolean.as("c"))
+      ).foreach(checkOrdered(_, written, inPlace))
+      // The serializer computes the cast of a literal, which `ConstantFolding` folds below the
+      // filter, so the expected plan is optimized too.
+      val serialized = SerializeFromObject(Seq(
+        Alias(Cast(Literal(1), BooleanType, evalMode = EvalMode.ANSI), "c")(),
+        Alias(Literal(7L), "id")()), objects)
+      val optimized = Optimize.execute(serialized.where(written).analyze)
+      val expectedPlan = Optimize.execute(serialized.where(inPlace).analyze)
+      comparePlans(optimized, expectedPlan)
+      assert(conjuncts(optimized) == conjuncts(expectedPlan))
+      // And the zero of a column that can fail is kept under such a cast, which can tell -0.0
+      // from 0.0 in its operand as the check sees it.
+      val doubles = LocalRelation($"s".string, $"z".double, $"g".boolean)
+        .select($"s".cast(DoubleType).as("d"), $"z", $"g")
+      val signed = Cast($"d" * $"z", BooleanType, evalMode = EvalMode.ANSI) === $"g"
+      checkOrdered(doubles, signed && $"d" === 0.0, signed && $"d" === 0.0)
     }
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
-      // In LEGACY and TRY mode, where it could not fail before either, it is one that can not
+      // In LEGACY and TRY mode, where the check accepted it before too, it is one that can not
       // fail: after `x = 2` folds `x > 0` away, `x = 2` stays after it.
       val relation = LocalRelation($"x".int, $"f".boolean)
       Seq(EvalMode.LEGACY, EvalMode.TRY).foreach { mode =>
         val toInt = Cast($"f", IntegerType, evalMode = mode)
         checkOrdered(relation, $"x" > 0 && toInt > 0 && $"x" === 2, toInt > 0 && $"x" === 2)
-      }
-      // But to a decimal of a negative scale, it could fail in LEGACY mode before, so `x = 2` goes
-      // first as in ANSI mode.
-      withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
-        val toNegativeScale = Cast($"x" > 1, DecimalType(3, -2), evalMode = EvalMode.LEGACY)
-        checkOrdered(relation, toNegativeScale.isNull && $"x" === 2,
-          $"x" === 2 && toNegativeScale.isNull)
       }
     }
   }

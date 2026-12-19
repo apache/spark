@@ -32,7 +32,6 @@ import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
-import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -439,7 +438,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   /**
    * What `after`, the conjunct `before` with constants in, folds to with the foldable columns of
    * the filter's child in, if either of them changed it. One that
-   * [[ExprUtils.canEvaluateUnconditionally]] accepts is not folded, as it can not fail, and the
+   * [[cannotFail]] accepts is not folded, as it can not fail, and the
    * constants make it FALSE once they are in the condition, in this or a later iteration.
    */
   private def foldChanged(
@@ -520,7 +519,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
 
   /**
    * Whether `e` gives equal results for equal children, if it does not fail, so that a child can
-   * be replaced with a value equal to it: an operator that [[ExprUtils.isTotalOperator]] accepts,
+   * be replaced with a value equal to it: an operator that [[isTotalOperator]] accepts,
    * or binary arithmetic, which can fail in ANSI mode, but whose results, or failures, are
    * equal for -0.0 and 0.0, e.g. a division by either zero fails, although they may differ in the
    * sign of a zero, which only an operator above it that this rejects can tell apart.
@@ -798,7 +797,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * The columns of `plan` that can fail, i.e. those that a projection at its top, or below the
    * filters, samples, limits, offsets, sorts, joins, lateral joins, unions, CTEs that are not
    * inlined and projections there, or, for a reference to a CTE there, in its definition, computes
-   * with a deterministic expression that [[ExprUtils.canEvaluateUnconditionally]] rejects or that
+   * with a deterministic expression that [[cannotFail]] rejects or that
    * reads such a column, or passes such a column through, the result columns of an aggregation
    * with grouping keys there whose expression, with each aggregate function taken as its value, is
    * deterministic and rejected by it, and those that a serializer from objects there computes with
@@ -893,30 +892,26 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
 
   /**
    * [[ExprUtils.isTotalOperator]] and [[ExprUtils.canEvaluateUnconditionally]], but with a cast
-   * between a boolean and a number counted as one that can fail where it could before SPARK-63112
-   * made it total: in ANSI mode, and from or to a decimal of a negative scale in LEGACY mode.
-   * This rule decides by them where to put the constants and whether
-   * to move the equalities first, and counting such a cast as one that can not fail changes both
-   * in ways that can fail queries that succeeded before, e.g.
-   * `10 / b > 0 AND CAST(a AS BOOLEAN) AND a = 2`, which moves `a = 2` first only while the cast
-   * counts as one that can fail, or `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`, where
-   * the constant would go into `id > 5` under the cast.
-   * TODO(SPARK-XXXXX): Treat such a cast as one that can not fail here too.
+   * between a boolean and a number in ANSI mode counted as one that can fail, as the check counted
+   * it before SPARK-63112. This rule decides by them where to put the constants and whether to move
+   * the equalities first, and counting such a cast as one that can not fail changes both in ways
+   * that fail queries that succeeded before, e.g. `10 / b > 0 AND CAST(a AS BOOLEAN) AND a = 2`,
+   * where `a = 2` is moved first only while the cast counts as one that can fail, or
+   * `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`, where `id = 7` is moved first only while
+   * the constant does not go into `id > 5` under the cast. The rules that [[simplify]] runs use the
+   * check of `ExprUtils` itself, which changes only how they write what they return.
+   * TODO(SPARK-XXXXX): Count such a cast as one that can not fail here too, once where the
+   * constants go and whether the equalities are moved first do not depend on it in such ways.
    */
   private def isTotalOperator(e: Expression): Boolean =
-    ExprUtils.isTotalOperator(e) && !wasFailableCastBetweenBooleanAndNumber(e)
+    ExprUtils.isTotalOperator(e) && !isAnsiCastBetweenBooleanAndNumber(e)
 
   private def cannotFail(e: Expression): Boolean =
-    ExprUtils.canEvaluateUnconditionally(e) && !e.exists(wasFailableCastBetweenBooleanAndNumber)
+    ExprUtils.canEvaluateUnconditionally(e) && !e.exists(isAnsiCastBetweenBooleanAndNumber)
 
-  private def wasFailableCastBetweenBooleanAndNumber(e: Expression): Boolean = e match {
-    case c: Cast if Cast.isBetweenBooleanAndNumber(c.child.dataType, c.dataType) =>
-      c.evalMode match {
-        case EvalMode.ANSI => true
-        case EvalMode.LEGACY =>
-          TypeUtils.hasNegativeScale(c.child.dataType) || TypeUtils.hasNegativeScale(c.dataType)
-        case _ => false
-      }
+  private def isAnsiCastBetweenBooleanAndNumber(e: Expression): Boolean = e match {
+    case c: Cast =>
+      c.evalMode == EvalMode.ANSI && Cast.isBetweenBooleanAndNumber(c.child.dataType, c.dataType)
     case _ => false
   }
 
@@ -928,7 +923,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     private lazy val foldable: AttributeMap[Alias] = foldableColumns
 
     /**
-     * [[ExprUtils.canEvaluateUnconditionally]] of `e`, which must also not read a column that can
+     * [[cannotFail]] of `e`, which must also not read a column that can
      * fail. This gives the result of checking `e` with the expressions of the deterministic
      * columns substituted, and the non-deterministic ones kept as attributes, as the check
      * accepts an expression only if it accepts each of its children, by their types, which a
