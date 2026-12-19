@@ -18,22 +18,30 @@
 package org.apache.spark.sql
 
 import java.time.Instant
+import java.util
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Between, Divide, Expression, LeafExpression, Literal, NullIf, Rand, TypeOf}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
-import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, UpdateTable, V2WriteCommand}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, DateTimeUtils, ResolveDefaultColumns}
-import org.apache.spark.sql.connector.catalog.{InMemoryRowLevelOperationTableCatalog, InMemoryTableCatalog}
+import org.apache.spark.sql.connector.catalog.{BufferedRows, Column => ColumnV2, InMemoryBaseTable, InMemoryRowLevelOperationTableCatalog, InMemoryTable, InMemoryTableCatalog, TableCapability}
+import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.distributions.Distribution
+import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
+import org.apache.spark.sql.connector.write.{LogicalWriteInfo, LogicalWriteInfoImpl, WriteBuilder}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType, MetadataBuilder, StringType, StructField}
+import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType, LongType, MetadataBuilder, StringType, StructField, StructType}
 
 class ResolveDefaultColumnsSuite extends SharedSparkSession {
   test("column without default value defined (null as default)") {
@@ -460,6 +468,418 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
     }
   }
 
+  /** Runs `f` on the name of a new [[IdentityColumnGeneratingTable]] of `schema` and `clauses`. */
+  private def withIdentityColumnTable(schema: String, clauses: String = "")(
+      f: String => Unit): Unit = {
+    withSQLConf("spark.sql.catalog.identitycat" ->
+        classOf[IdentityColumnGeneratingTableCatalog].getName) {
+      val t = "identitycat.ns.t"
+      withTable(t) {
+        sql(s"CREATE TABLE $t ($schema) USING foo $clauses")
+        f(t)
+      }
+    }
+  }
+
+  /** Analyzes `statement` without running it. */
+  private def analyze(statement: String): LogicalPlan = {
+    val parsed = spark.sessionState.sqlParser.parsePlan(statement)
+    spark.sessionState.analyzer.executeAndCheck(parsed, new QueryPlanningTracker)
+  }
+
+  /**
+   * Checks that the INSERT `statement` analyzes into a write of the columns `columns`, by name if
+   * `byName` is true and by position otherwise, with schema evolution if `withSchemaEvolution`.
+   */
+  private def checkWrite(statement: String, byName: Boolean, columns: Seq[String],
+      withSchemaEvolution: Boolean = false): Unit = analyze(statement) match {
+    case write: V2WriteCommand =>
+      assert(write.isByName == byName, write)
+      assert(write.query.output.map(_.name) == columns, write)
+      assert(write.withSchemaEvolution == withSchemaEvolution, write)
+    case other => fail(s"Expected a write, but got:\n$other")
+  }
+
+  /** The values that the UPDATE `statement` analyzes into. */
+  private def updateValues(statement: String): Seq[Expression] = analyze(statement) match {
+    case update: UpdateTable => update.assignments.map(_.value)
+    case other => fail(s"Expected an UPDATE, but got:\n$other")
+  }
+
+  /** Checks that `statement` fails for a DEFAULT of the identity column `colName`. */
+  private def checkIdentityColumnDefaultError(statement: String, colName: String = "`id`"): Unit = {
+    checkError(
+      exception = intercept[AnalysisException](sql(statement)),
+      condition = "IDENTITY_COLUMNS_DEFAULT_PLACEMENT_INVALID",
+      sqlState = Some("42608"),
+      parameters = Map("colName" -> colName))
+  }
+
+  // The key of SQLConf.LEGACY_IDENTITY_COLUMN_DEFAULT_AS_NULL, as a string for older builds.
+  private val legacyIdentityColumnDefaultKey = "spark.sql.legacy.identityColumnDefaultAsNull"
+
+  /** Inserts the names `a` to `f` into `t`: `a` without `id`, the others with `id` as DEFAULT. */
+  private def insertIdentityColumnDefaults(t: String): Unit = {
+    // The table generates the value of an identity column that an INSERT omits.
+    sql(s"INSERT INTO $t (name) VALUES ('a')")
+    // A DEFAULT for the identity column means the same, in each form of INSERT.
+    sql(s"INSERT INTO $t VALUES (DEFAULT, 'b')")
+    sql(s"INSERT INTO $t (name, id) VALUES ('c', DEFAULT)")
+    sql(s"INSERT INTO $t VALUES (DEFAULT, 'd'), (DEFAULT, 'e')")
+    sql(s"INSERT INTO $t SELECT DEFAULT, 'f'")
+  }
+
+  test("DEFAULT for a GENERATED BY DEFAULT identity column generates the next value") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING") { t =>
+      // The INSERT writes the other columns by name, and with a value for `id` all by position.
+      checkWrite(s"INSERT INTO $t VALUES (DEFAULT, 'a')", byName = true, Seq("name"))
+      checkWrite(s"INSERT INTO $t (name, id) VALUES ('a', DEFAULT)", byName = true, Seq("name"))
+      checkWrite(s"INSERT INTO $t SELECT DEFAULT, 'a'", byName = true, Seq("name"))
+      checkWrite(s"INSERT INTO $t VALUES (5L, 'a')", byName = false, Seq("col1", "col2"))
+      insertIdentityColumnDefaults(t)
+      // An explicit value is written as it is.
+      sql(s"INSERT INTO $t VALUES (100L, 'g')")
+      checkAnswer(spark.table(t),
+        "abcdef".zipWithIndex.map { case (name, i) => Row(i + 1L, name.toString) } :+
+          Row(100L, "g"))
+    }
+  }
+
+  test("DEFAULT for a GENERATED ALWAYS identity column generates the next value") {
+    withIdentityColumnTable("id BIGINT GENERATED ALWAYS AS IDENTITY, name STRING") { t =>
+      insertIdentityColumnDefaults(t)
+      // An explicit value is rejected.
+      val e = intercept[IllegalArgumentException](sql(s"INSERT INTO $t VALUES (100L, 'g')"))
+      assert(e.getMessage.contains("GENERATED ALWAYS AS IDENTITY column id"))
+      checkAnswer(spark.table(t),
+        "abcdef".zipWithIndex.map { case (name, i) => Row(i + 1L, name.toString) })
+    }
+  }
+
+  test("DEFAULT for a generated identity column fails where the INSERT cannot omit the column") {
+    Seq("BY DEFAULT", "ALWAYS").foreach { generated =>
+      withIdentityColumnTable(s"id BIGINT GENERATED $generated AS IDENTITY, name STRING") { t =>
+        Seq(
+          // Rows that give the identity column both as DEFAULT and as a value.
+          s"INSERT INTO $t VALUES (DEFAULT, 'a'), (5L, 'b')",
+          s"INSERT INTO $t (name, id) VALUES ('a', DEFAULT), ('b', 5L)",
+          // Lists that are not directly under the INSERT.
+          s"INSERT INTO $t SELECT DEFAULT, 'a' LIMIT 1",
+          s"INSERT INTO $t SELECT DEFAULT, 'a' ORDER BY 2",
+          s"INSERT INTO $t SELECT DEFAULT, 'a' OFFSET 0",
+          s"INSERT INTO $t SELECT * FROM VALUES (DEFAULT, 'a')",
+          s"INSERT INTO $t VALUES (DEFAULT, 'a') AS v(x, y)",
+          // An INSERT with BY NAME, which cannot have a column list.
+          s"INSERT INTO $t BY NAME SELECT DEFAULT, 'a' AS name",
+          // No other column to write.
+          s"INSERT INTO $t (id) VALUES (DEFAULT)").foreach(checkIdentityColumnDefaultError(_))
+        checkAnswer(spark.table(t), Nil)
+      }
+    }
+  }
+
+  test("The error for a DEFAULT of a generated identity column says that a static partition " +
+      "value is not another column") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, p STRING",
+        "PARTITIONED BY (p)") { t =>
+      val message = intercept[AnalysisException](
+        sql(s"INSERT INTO $t PARTITION (p = 'x') VALUES (DEFAULT)")).getMessage
+      assert(message.contains("A static PARTITION value does not count as another column."))
+      // The INSERT that the message suggests omits the identity column.
+      sql(s"INSERT INTO $t (p) VALUES ('x')")
+      checkAnswer(spark.table(t), Row(1L, "x"))
+    }
+  }
+
+  test("DEFAULT for a generated identity column in rows narrower than the table") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING, " +
+        "note STRING") { t =>
+      // The rows give the first columns, so the INSERT lists the other ones among them.
+      checkWrite(s"INSERT INTO $t VALUES (DEFAULT, 'a')", byName = true, Seq("name"))
+      sql(s"INSERT INTO $t VALUES (DEFAULT, 'a')")
+      sql(s"INSERT INTO $t SELECT DEFAULT, 'b'")
+      // No other column, or a value for the column in another row.
+      Seq(s"INSERT INTO $t VALUES (DEFAULT)", s"INSERT INTO $t VALUES (DEFAULT, 'c'), (5L, 'd')")
+        .foreach(checkIdentityColumnDefaultError(_))
+      checkAnswer(spark.table(t), Seq(Row(1L, "a", null), Row(2L, "b", null)))
+    }
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING, " +
+        "note STRING, p STRING", "PARTITIONED BY (p)") { t =>
+      sql(s"INSERT INTO $t PARTITION (p = 'x') VALUES (DEFAULT, 'a')")
+      checkIdentityColumnDefaultError(s"INSERT INTO $t PARTITION (p = 'x') VALUES (DEFAULT)")
+      checkAnswer(spark.table(t), Row(1L, "a", null, "x"))
+    }
+    // A generator that gives several columns counts as one value, so the INSERT lists fewer
+    // columns than its query gives.
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, pos INT, col INT") { t =>
+      checkError(
+        exception = intercept[AnalysisException](
+          sql(s"INSERT INTO $t SELECT DEFAULT, posexplode(array(10, 20))")),
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
+        parameters = Map("tableName" -> "`identitycat`.`ns`.`t`", "tableColumns" -> "`pos`",
+          "dataColumns" -> "`pos`, `col`"))
+      // With a wider column list, an item that may give several columns makes the DEFAULT fail.
+      Seq(s"INSERT INTO $t (id, pos, col) SELECT DEFAULT, posexplode(array(10, 20))",
+          s"INSERT INTO $t (id, pos, col) SELECT DEFAULT, abs(1)")
+        .foreach(checkIdentityColumnDefaultError(_))
+      checkAnswer(spark.table(t), Nil)
+    }
+  }
+
+  test("DEFAULT for a generated identity column keeps the error of a column list that names a " +
+      "column twice") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING") { t =>
+      Seq(
+        s"INSERT INTO $t (id, name, id) VALUES (DEFAULT, 'a', 5L)",
+        s"INSERT INTO $t (id, id, name) VALUES (DEFAULT, 5L, 'a')",
+        s"INSERT INTO $t (id, name, ID) VALUES (DEFAULT, 'a', DEFAULT)").foreach { statement =>
+        checkError(
+          exception = intercept[AnalysisException](sql(statement)),
+          condition = "COLUMN_ALREADY_EXISTS",
+          parameters = Map("columnName" -> "`id`"))
+      }
+      checkAnswer(spark.table(t), Nil)
+    }
+  }
+
+  test("DEFAULT for a generated identity column keeps the error of an INSERT that fails for " +
+      "its shape") {
+    withSQLConf(SQLConf.INSERT_INTO_REPLACE_ON_ENABLED.key -> "true",
+        SQLConf.INSERT_INTO_REPLACE_USING_ENABLED.key -> "true") {
+      withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING, " +
+          "note STRING") { t =>
+        val tableName = Map("tableName" -> "`identitycat`.`ns`.`t`")
+        def notEnough(dataColumns: String): (String, Map[String, String]) =
+          ("INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS", tableName ++
+            Map("tableColumns" -> "`id`, `name`, `note`", "dataColumns" -> dataColumns))
+        val unresolved = ("UNRESOLVED_COLUMN.WITHOUT_SUGGESTION", Map("objectName" -> "`DEFAULT`"))
+        def numColumns(expected: String, actual: String): (String, Map[String, String]) =
+          ("INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH",
+            Map("expectedNumCols" -> expected, "actualNumCols" -> actual, "rowIndex" -> "1"))
+        val replaceOnOrUsing = ("UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          tableName + ("operation" -> "INSERT INTO ... REPLACE ON/USING"))
+        val ifNotExists = ("UNSUPPORTED_FEATURE.INSERT_PARTITION_SPEC_IF_NOT_EXISTS", tableName)
+        // Each statement, its error for any table, and the fragment of the error's query context.
+        Seq(
+          // Rows of another width than the column list.
+          (s"INSERT INTO $t (id, name, note) VALUES (DEFAULT, 'a')",
+            notEnough("`col1`, `col2`"), ""),
+          (s"INSERT INTO $t (id, name, note) SELECT DEFAULT, 'a'", notEnough("`DEFAULT`, `a`"), ""),
+          (s"INSERT INTO $t (id, name, note) SELECT DEFAULT, 'a' LIMIT 1",
+            notEnough("`DEFAULT`, `a`"), ""),
+          // Rows wider than the column list or the table, whose DEFAULTs are not resolved.
+          (s"INSERT INTO $t (id, name) VALUES (DEFAULT, 'a', 'b')", unresolved, "DEFAULT"),
+          (s"INSERT INTO $t VALUES (DEFAULT, 'a', 'b', 'c')", unresolved, "DEFAULT"),
+          // VALUES rows of different widths.
+          (s"INSERT INTO $t VALUES (DEFAULT, 'a', 'x'), (DEFAULT, 'b')", numColumns("3", "2"),
+            s"INSERT INTO $t"),
+          (s"INSERT INTO $t (id, name) VALUES (DEFAULT, 'a'), (DEFAULT)", numColumns("2", "1"),
+            s"INSERT INTO $t (id, name)"),
+          // REPLACE ON, REPLACE USING and IF NOT EXISTS, which no DSv2 table supports.
+          (s"INSERT INTO $t AS x REPLACE ON x.name = 'a' VALUES (DEFAULT, 'a', 'x')",
+            replaceOnOrUsing, ""),
+          (s"INSERT INTO $t REPLACE USING (name) VALUES (DEFAULT, 'a', 'x')", replaceOnOrUsing, ""),
+          (s"INSERT OVERWRITE $t PARTITION (note = 'x') IF NOT EXISTS VALUES (DEFAULT, 'a'), " +
+            "(5L, 'b')", ifNotExists, ""),
+          // A PARTITION clause that names a column that is not a partition column.
+          (s"INSERT INTO $t PARTITION (note = 'x') VALUES (DEFAULT)",
+            ("NON_PARTITION_COLUMN", Map("columnName" -> "`note`")), "")
+        ).foreach { case (statement, (condition, parameters), fragment) =>
+          checkError(
+            exception = intercept[AnalysisException](sql(statement)),
+            condition = condition,
+            parameters = parameters,
+            queryContext = Array(ExpectedContext(fragment)).filter(_.fragment.nonEmpty))
+        }
+        checkAnswer(spark.table(t), Nil)
+      }
+    }
+  }
+
+  test("The error for a DEFAULT of a generated identity column quotes the column name") {
+    // Names with a dot and with a backtick, which are one name part.
+    Seq("`i.d`", "`a``b`").foreach { column =>
+      val schema = s"$column BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING"
+      withIdentityColumnTable(schema) { t =>
+        checkIdentityColumnDefaultError(s"INSERT INTO $t VALUES (DEFAULT, 'x'), (1L, 'y')", column)
+      }
+    }
+  }
+
+  test("DEFAULT for a generated identity column renames struct fields as the column list does") {
+    // The INSERT is analyzed as the INSERT with the column list that omits `id`, which renames the
+    // fields of a struct value by position after the fields of its column.
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, " +
+        "s STRUCT<a: INT, b: INT>") { t =>
+      val struct = "named_struct('b', 1, 'a', 2)"
+      Seq(
+        s"INSERT INTO $t (s) VALUES ($struct)",
+        s"INSERT INTO $t VALUES (DEFAULT, $struct)",
+        s"INSERT INTO $t SELECT DEFAULT, $struct").foreach { statement =>
+        // The struct type that the data source receives.
+        val written = analyze(statement).asInstanceOf[V2WriteCommand].query.schema("s").dataType
+        assert(written.asInstanceOf[StructType].fieldNames.toSeq == Seq("a", "b"), statement)
+        sql(statement)
+      }
+      checkAnswer(spark.table(t), (1L to 3L).map(Row(_, Row(1, 2))))
+    }
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, s STRUCT<x: INT>") { t =>
+      // Renaming the first field to `x` makes a second field `x`.
+      Seq(
+        s"INSERT INTO $t (s) SELECT named_struct('y', 2, 'x', 3)",
+        s"INSERT INTO $t SELECT DEFAULT, named_struct('y', 2, 'x', 3)").foreach { statement =>
+        checkError(
+          exception = intercept[AnalysisException](sql(statement)),
+          condition = "INCOMPATIBLE_DATA_FOR_TABLE.AMBIGUOUS_COLUMN_NAME",
+          parameters = Map("tableName" -> "`identitycat`.`ns`.`t`", "colName" -> "`s`.`x`"))
+      }
+      checkAnswer(spark.table(t), Nil)
+    }
+  }
+
+  test("DEFAULT for the other columns of a table that generates identity values") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, " +
+        "name STRING DEFAULT 'n', note STRING") { t =>
+      sql(s"INSERT INTO $t VALUES (DEFAULT, DEFAULT, DEFAULT)")
+      sql(s"INSERT INTO $t VALUES (5L, DEFAULT, 'x')")
+      sql(s"INSERT INTO $t (note, name) VALUES (DEFAULT, DEFAULT)")
+      checkAnswer(spark.table(t), Seq(Row(1L, "n", null), Row(5L, "n", "x"), Row(2L, "n", null)))
+    }
+  }
+
+  test("DEFAULT for one of two generated identity columns omits only that column") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, " +
+        "id2 BIGINT GENERATED BY DEFAULT AS IDENTITY (START WITH 100), name STRING") { t =>
+      checkWrite(s"INSERT INTO $t VALUES (DEFAULT, 5L, 'a')", byName = true, Seq("id2", "name"))
+      sql(s"INSERT INTO $t VALUES (DEFAULT, 5L, 'a')")
+      sql(s"INSERT INTO $t VALUES (DEFAULT, DEFAULT, 'b')")
+      checkIdentityColumnDefaultError(
+        s"INSERT INTO $t VALUES (DEFAULT, DEFAULT, 'c'), (DEFAULT, 7L, 'd')", "`id2`")
+      checkAnswer(spark.table(t), Seq(Row(1L, 5L, "a"), Row(2L, 100L, "b")))
+    }
+  }
+
+  test("DEFAULT for a generated identity column in a SELECT list over a table") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING") { t =>
+      withTable("src") {
+        sql("CREATE TABLE src (name STRING) USING parquet")
+        sql("INSERT INTO src VALUES ('a'), ('b')")
+        checkWrite(s"INSERT INTO $t SELECT DEFAULT, upper(name) FROM src", byName = true,
+          Seq("name"))
+        sql(s"INSERT INTO $t SELECT DEFAULT, upper(name) FROM src")
+        sql(s"INSERT INTO $t (name, id) SELECT name, DEFAULT FROM src WHERE name = 'a'")
+        checkAnswer(spark.table(t).select("name"), Seq(Row("A"), Row("B"), Row("a")))
+        checkAnswer(spark.table(t).selectExpr("sort_array(collect_list(id))"), Row(Seq(1L, 2L, 3L)))
+      }
+    }
+  }
+
+  test("DEFAULT for an identity column resolves as before for a table that does not generate " +
+      "its values") {
+    // A table that does not accept any schema, for which Spark fills an omitted column with NULL.
+    withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      val t = "testcat.ns.t"
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING) USING foo")
+        checkWrite(s"INSERT INTO $t VALUES (DEFAULT, 'a')", byName = false, Seq("id", "name"))
+        sql(s"INSERT INTO $t VALUES (DEFAULT, 'a'), (5L, 'b')")
+        sql(s"INSERT INTO $t SELECT DEFAULT, 'c' LIMIT 1")
+        sql(s"INSERT INTO $t (id) VALUES (DEFAULT)")
+        checkAnswer(spark.table(t),
+          Seq(Row(null, "a"), Row(5L, "b"), Row(null, "c"), Row(null, null)))
+        assert(updateValues(s"UPDATE $t SET id = DEFAULT") == Seq(Literal(null, LongType)))
+      }
+    }
+    // A table that accepts any schema but has no identity columns.
+    withIdentityColumnTable("id BIGINT, name STRING") { t =>
+      checkWrite(s"INSERT INTO $t VALUES (DEFAULT, 'a')", byName = false, Seq("col1", "col2"))
+      sql(s"INSERT INTO $t VALUES (DEFAULT, 'a'), (5L, 'b')")
+      sql(s"INSERT INTO $t SELECT DEFAULT, 'c' LIMIT 1")
+      checkAnswer(spark.table(t), Seq(Row(null, "a"), Row(5L, "b"), Row(null, "c")))
+      assert(updateValues(s"UPDATE $t SET id = DEFAULT") == Seq(Literal(null, LongType)))
+    }
+  }
+
+  test("DEFAULT for a generated identity column resolves to NULL with the legacy conf") {
+    withSQLConf(legacyIdentityColumnDefaultKey -> "true") {
+      withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING") { t =>
+        checkWrite(s"INSERT INTO $t VALUES (DEFAULT, 'a')", byName = false, Seq("col1", "col2"))
+        sql(s"INSERT INTO $t VALUES (DEFAULT, 'a'), (5L, 'b')")
+        sql(s"INSERT INTO $t SELECT DEFAULT, 'c' LIMIT 1")
+        checkAnswer(spark.table(t), Seq(Row(null, "a"), Row(5L, "b"), Row(null, "c")))
+        assert(updateValues(s"UPDATE $t SET id = DEFAULT") == Seq(Literal(null, LongType)))
+      }
+      withIdentityColumnTable("id BIGINT GENERATED ALWAYS AS IDENTITY, name STRING") { t =>
+        // The data source rejects the NULL written for the column.
+        val e = intercept[IllegalArgumentException](sql(s"INSERT INTO $t VALUES (DEFAULT, 'a')"))
+        assert(e.getMessage.contains("GENERATED ALWAYS AS IDENTITY column id"))
+      }
+    }
+  }
+
+  test("DEFAULT for a generated identity column with static partitions, in INSERT OVERWRITE " +
+      "and with schema evolution") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING, p STRING",
+        "PARTITIONED BY (p)") { t =>
+      checkWrite(s"INSERT INTO $t PARTITION (p = 'x') VALUES (DEFAULT, 'a')", byName = true,
+        Seq("name", "p"))
+      sql(s"INSERT INTO $t PARTITION (p = 'x') VALUES (DEFAULT, 'a')")
+      sql(s"INSERT INTO $t PARTITION (p = 'y') (name, id) VALUES ('b', DEFAULT)")
+      checkAnswer(spark.table(t), Seq(Row(1L, "a", "x"), Row(2L, "b", "y")))
+      sql(s"INSERT OVERWRITE $t PARTITION (p = 'x') VALUES (DEFAULT, 'c')")
+      checkAnswer(spark.table(t), Seq(Row(3L, "c", "x"), Row(2L, "b", "y")))
+    }
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING") { t =>
+      sql(s"INSERT INTO $t VALUES (DEFAULT, 'a')")
+      sql(s"INSERT OVERWRITE $t VALUES (DEFAULT, 'b')")
+      checkAnswer(spark.table(t), Row(2L, "b"))
+      withSQLConf(SQLConf.PARTITION_OVERWRITE_MODE.key -> "dynamic") {
+        checkWrite(s"INSERT OVERWRITE $t VALUES (DEFAULT, 'c')", byName = true, Seq("name"))
+        sql(s"INSERT OVERWRITE $t VALUES (DEFAULT, 'c')")
+      }
+      checkAnswer(spark.table(t), Row(3L, "c"))
+      // The INSERT without the identity column keeps WITH SCHEMA EVOLUTION.
+      val evolution = s"INSERT WITH SCHEMA EVOLUTION INTO $t VALUES (DEFAULT, 'd')"
+      checkWrite(evolution, byName = true, Seq("name"), withSchemaEvolution = true)
+      sql(evolution)
+      checkAnswer(spark.table(t), Seq(Row(3L, "c"), Row(4L, "d")))
+    }
+  }
+
+  test("DEFAULT for a generated identity column in INSERT ... REPLACE WHERE") {
+    withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING") { t =>
+      val replaceWhere = s"INSERT INTO $t REPLACE WHERE id > 0 VALUES (DEFAULT, 'a')"
+      checkWrite(replaceWhere, byName = true, Seq("name"))
+      // Without column lists for REPLACE WHERE, the INSERT cannot omit the column.
+      withSQLConf(SQLConf.INSERT_INTO_REPLACE_WHERE_COLUMN_LIST_ENABLED.key -> "false") {
+        checkIdentityColumnDefaultError(replaceWhere)
+      }
+    }
+    // A newly created table for each INSERT, whose REPLACE WHERE condition the table can apply.
+    Seq(
+      "REPLACE WHERE p = 'x' VALUES (DEFAULT, 'a', 'x')",
+      "(name, p) REPLACE WHERE p = 'x' VALUES ('a', 'x')").foreach { clauses =>
+      withIdentityColumnTable("id BIGINT GENERATED BY DEFAULT AS IDENTITY, name STRING, " +
+          "p STRING", "PARTITIONED BY (p)") { t =>
+        checkWrite(s"INSERT INTO $t $clauses", byName = true, Seq("name", "p"))
+        sql(s"INSERT INTO $t $clauses")
+        checkAnswer(spark.table(t), Row(1L, "a", "x"))
+      }
+    }
+  }
+
+  test("UPDATE fails to set a generated identity column to DEFAULT") {
+    Seq("BY DEFAULT", "ALWAYS").foreach { generated =>
+      withIdentityColumnTable(s"id BIGINT GENERATED $generated AS IDENTITY, " +
+          "name STRING DEFAULT 'n'") { t =>
+        checkIdentityColumnDefaultError(s"UPDATE $t SET id = DEFAULT")
+        checkIdentityColumnDefaultError(s"UPDATE $t AS x SET name = 'a', x.ID = DEFAULT")
+        // DEFAULT for another column resolves as before.
+        assert(updateValues(s"UPDATE $t SET name = DEFAULT") == Seq(Literal("n")))
+      }
+    }
+  }
+
   test("SPARK-60029: UPDATE and MERGE set a default using NULLIF or BETWEEN") {
     // The conf pins the `With` form of NULLIF and BETWEEN.
     withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false",
@@ -637,5 +1057,92 @@ private case class CountingIntLiteral(value: Int, evaluations: AtomicInteger)
   override def eval(input: InternalRow): Any = {
     evaluations.incrementAndGet()
     value
+  }
+}
+
+/** A catalog of [[IdentityColumnGeneratingTable]]s. */
+class IdentityColumnGeneratingTableCatalog extends InMemoryTableCatalog {
+  // scalastyle:off argcount
+  override protected def newInMemoryTable(
+      name: String,
+      columns: Array[ColumnV2],
+      partitioning: Array[Transform],
+      properties: util.Map[String, String],
+      constraints: Array[Constraint],
+      distribution: Distribution,
+      ordering: Array[SortOrder],
+      requiredNumPartitions: Option[Int],
+      advisoryPartitionSize: Option[Long],
+      distributionStrictlyRequired: Boolean,
+      numRowsPerSplit: Int,
+      id: String,
+      schemaAlignmentConfig: SchemaAlignmentConfig): InMemoryBaseTable = {
+    // scalastyle:on argcount
+    new IdentityColumnGeneratingTable(name, columns, partitioning, properties)
+  }
+}
+
+/**
+ * A table that handles identity columns as a connector that generates their values on write
+ * does. It accepts a write of any schema and aligns it with the table columns: by name when all
+ * the written columns are table columns, and by position otherwise. It rejects a write that
+ * provides an identity column that does not allow explicit inserts, and generates the values of
+ * the identity columns that a write does not provide.
+ */
+class IdentityColumnGeneratingTable(
+    name: String,
+    tableColumns: Array[ColumnV2],
+    partitioning: Array[Transform],
+    properties: util.Map[String, String])
+  extends InMemoryTable(name, tableColumns, partitioning, properties) {
+
+  private var writeSchema: StructType = _
+  private val nextIdentityValues = mutable.Map.empty[String, Long]
+
+  override def capabilities(): util.Set[TableCapability] =
+    (super.capabilities().asScala.toSet + TableCapability.ACCEPT_ANY_SCHEMA).asJava
+
+  override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
+    writeSchema = info.schema()
+    columns().foreach { col =>
+      val identity = col.identityColumnSpec()
+      if (identity != null && !identity.isAllowExplicitInsert && writePosition(col).isDefined) {
+        throw new IllegalArgumentException(
+          s"Providing values for GENERATED ALWAYS AS IDENTITY column ${col.name} is not supported")
+      }
+    }
+    // The table stores rows of its own columns, which `withData` makes from the written rows.
+    super.newWriteBuilder(LogicalWriteInfoImpl(info.queryId, schema(), info.options))
+  }
+
+  /** The position of `col` in the written rows, if the write provides it. */
+  private def writePosition(col: ColumnV2): Option[Int] = {
+    if (writeSchema.fieldNames.forall(name => columns().exists(_.name == name))) {
+      writeSchema.getFieldIndex(col.name)
+    } else {
+      Some(columns().indexWhere(_.name == col.name)).filter(_ < writeSchema.length)
+    }
+  }
+
+  override def withData(data: Array[BufferedRows]): InMemoryTable = {
+    val tableRows = data.map { written =>
+      val rows = new BufferedRows(written.key, written.schema)
+      written.rows.foreach { row =>
+        rows.withRow(InternalRow.fromSeq(columns().toSeq.map { col =>
+          writePosition(col).map(i => row.get(i, writeSchema(i).dataType)).getOrElse {
+            val identity = col.identityColumnSpec()
+            if (identity == null) {
+              null
+            } else {
+              val value = nextIdentityValues.getOrElse(col.name, identity.getStart)
+              nextIdentityValues(col.name) = value + identity.getStep
+              value
+            }
+          }
+        }))
+      }
+      rows
+    }
+    super.withData(tableRows)
   }
 }
