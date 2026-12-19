@@ -2900,6 +2900,287 @@ class DynamicPartitionPruningV1SuiteAEOn extends DynamicPartitionPruningV1Suite
     }
   }
 
+  test("SPARK-62401: a pruning subquery holding a movable union shuffle freezes the query") {
+    withSQLConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED.key -> "false",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true") {
+      // The window's source holds a hash shuffle over a union with a branch already laid out
+      // on the window's partition keys, and the union has no REPARTITION_BY_COL child, so only
+      // the gate's subquery check keeps the pruning subquery and the root plan unrewritten.
+      val query = """WITH d AS (
+        | SELECT store_id, country, row_number() OVER
+        | (PARTITION BY store_id, country ORDER BY country) rn FROM (
+        |   SELECT store_id, country FROM (
+        |     SELECT store_id, country, row_number() OVER
+        |     (PARTITION BY store_id, country ORDER BY country) rn2
+        |     FROM dim_stats) WHERE rn2 > 0
+        |   UNION ALL
+        |   SELECT store_id, country FROM dim_stats))
+        | SELECT /*+ BROADCAST(d1) */ f.date_id, d1.country, d1.rn
+        | FROM fact_stats f
+        | JOIN d d1 ON f.store_id = d1.store_id AND d1.country = 'DE'""".stripMargin
+
+      def factPartitions(df: DataFrame): Long = {
+        val scans = collect(df.queryExecution.executedPlan) {
+          case scan: FileSourceScanExec if scan.output.exists(_.name == "date_id") => scan
+        }
+        assert(scans.size === 1)
+        scans.head.metrics("numPartitions").value
+      }
+
+      def unionShuffles(df: DataFrame): Int = {
+        def isUnionPlan(plan: SparkPlan): Boolean = plan match {
+          case _: UnionExec => true
+          case w: WholeStageCodegenExec => isUnionPlan(w.child)
+          case i: InputAdapter => isUnionPlan(i.child)
+          case _ => false
+        }
+        collect(df.queryExecution.executedPlan) {
+          case stage: ShuffleQueryStageExec if isUnionPlan(stage.shuffle.child) => stage
+        }.size
+      }
+
+      val (expected, expectedPartitions) = withSQLConf(
+          SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "false") {
+        val baseline = sql(query)
+        checkPartitionPruningPredicate(baseline, withSubquery = false, withBroadcast = true)
+        assert(unionShuffles(baseline) === 1)
+        (baseline.collect().toSeq, factPartitions(baseline))
+      }
+
+      val df = sql(query)
+      checkPartitionPruningPredicate(df, withSubquery = false, withBroadcast = true)
+      checkAnswer(df, expected)
+      assert(factPartitions(df) === expectedPartitions)
+      assert(unionShuffles(df) === 1, df.queryExecution.executedPlan)
+
+      // The override lifts the freeze, which shows the union is otherwise eligible.
+      withSQLConf(
+          SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED.key -> "true") {
+        val forced = sql(query)
+        checkAnswer(forced, expected)
+        assert(unionShuffles(forced) === 0, forced.queryExecution.executedPlan)
+      }
+    }
+  }
+
+  test("SPARK-62401: a rewritten main union keeps running dynamic pruning") {
+    withSQLConf(
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED.key -> "false",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true") {
+      // The pruning subquery holds no union site, so the main plan's union is rewritten while
+      // the broadcast pruning predicate and its pruned partition count are preserved.
+      val query = """WITH f AS (
+        | SELECT date_id, store_id FROM (
+        |   SELECT date_id, store_id, row_number() OVER
+        |   (PARTITION BY store_id ORDER BY date_id) rn FROM (
+        |     SELECT date_id, store_id FROM (
+        |       SELECT date_id, store_id, row_number() OVER
+        |       (PARTITION BY store_id ORDER BY date_id) rn2 FROM fact_stats) WHERE rn2 > 0
+        |     UNION ALL
+        |     SELECT date_id, store_id FROM fact_np)) WHERE rn > 0)
+        | SELECT /*+ BROADCAST(s) */ f.date_id, f.store_id
+        | FROM f JOIN dim_store s
+        | ON f.store_id = s.store_id AND s.country = 'DE'""".stripMargin
+
+      def factPartitions(df: DataFrame): Long = {
+        val scans = collect(df.queryExecution.executedPlan) {
+          case scan: FileSourceScanExec if scan.output.exists(_.name == "date_id") => scan
+        }
+        assert(scans.size === 2, df.queryExecution.executedPlan)
+        scans.filter(_.metrics.contains("numPartitions"))
+          .map(_.metrics("numPartitions").value).sum
+      }
+
+      def unionShuffles(df: DataFrame): Int = {
+        def isUnionPlan(plan: SparkPlan): Boolean = plan match {
+          case _: UnionExec => true
+          case w: WholeStageCodegenExec => isUnionPlan(w.child)
+          case i: InputAdapter => isUnionPlan(i.child)
+          case _ => false
+        }
+        collect(df.queryExecution.executedPlan) {
+          case stage: ShuffleQueryStageExec if isUnionPlan(stage.shuffle.child) => stage
+        }.size
+      }
+
+      val (expected, expectedPartitions) = withSQLConf(
+          SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "false") {
+        val baseline = sql(query)
+        checkPartitionPruningPredicate(baseline, withSubquery = false, withBroadcast = true)
+        assert(unionShuffles(baseline) === 1, baseline.queryExecution.executedPlan)
+        (baseline.collect().toSeq, factPartitions(baseline))
+      }
+
+      val df = sql(query)
+      checkPartitionPruningPredicate(df, withSubquery = false, withBroadcast = true)
+      checkAnswer(df, expected)
+      assert(factPartitions(df) === expectedPartitions)
+      assert(unionShuffles(df) === 0, df.queryExecution.executedPlan)
+    }
+  }
+
+  test("SPARK-62401: projected broadcast pruning survives the push-down") {
+    import testImplicits._
+    withTable("dpp_projection_dates", "dpp_projection_users", "dpp_projection_target") {
+      Seq(
+        (Date.valueOf("2024-01-01"), "2024-01-01", "us"),
+        (Date.valueOf("2024-01-01"), "2024-01-01", "us"),
+        (Date.valueOf("2024-01-08"), "2024-01-08", "eu"),
+        (Date.valueOf("2024-01-15"), null, "us"),
+        (null.asInstanceOf[Date], "2024-01-22", "apac"),
+        (Date.valueOf("2024-01-29"), "2024-01-29", "latam"))
+        .toDF("cohort_date", "cohort_ds", "region")
+        .write.format(tableFormat).saveAsTable("dpp_projection_dates")
+
+      Seq(
+        ("2024-01-01", "us", "u1", true),
+        ("2024-01-08", "eu", "u2", true),
+        (null, "us", "null-key", true),
+        ("2024-01-22", "apac", "null-value", true),
+        ("2024-01-08", "us", "inactive", false))
+        .toDF("cohort_ds", "region", "user_id", "active")
+        .write.format(tableFormat).saveAsTable("dpp_projection_users")
+
+      Seq(
+        ("u1", "2024-01-07", "p1"),
+        ("u2", "2024-01-14", "p2"),
+        ("ghost", "2024-02-04", "extra-domain"),
+        ("u1", "2024-02-01", "unselected"))
+        .toDF("user_id", "ds", "payload")
+        .write.partitionBy("ds").format(tableFormat).saveAsTable("dpp_projection_target")
+
+      withSQLConf(
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_BROADCAST_PROJECTION_ENABLED.key -> "true",
+          SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED.key -> "false") {
+        // The broadcast source holds a hash shuffle over a union with a branch already laid
+        // out on the window's partition keys, so only marking the projected source's adaptive
+        // plan as a subquery keeps it unrewritten and matching the root plan's broadcast.
+        val query =
+          """
+            |WITH d AS (
+            |  SELECT cohort_date, cohort_ds, region, rn FROM (
+            |    SELECT cohort_date, cohort_ds, region, row_number() OVER
+            |    (PARTITION BY cohort_ds, region ORDER BY cohort_date) rn FROM (
+            |      SELECT cohort_date, cohort_ds, region FROM (
+            |        SELECT cohort_date, cohort_ds, region, row_number() OVER
+            |        (PARTITION BY cohort_ds, region ORDER BY cohort_date) rn2
+            |        FROM dpp_projection_dates) WHERE rn2 > 0 AND region <> 'latam'
+            |      UNION ALL
+            |      SELECT cohort_date, cohort_ds, region FROM dpp_projection_dates
+            |      WHERE region = 'latam')) WHERE rn > 0),
+            |cohorts AS (
+            |  SELECT /*+ BROADCAST(d) */ d.cohort_date, u.user_id
+            |  FROM d JOIN dpp_projection_users u
+            |    ON d.cohort_ds = u.cohort_ds AND d.region = u.region
+            |  WHERE u.active AND u.user_id <> 'filtered')
+            |SELECT c.user_id, w.payload
+            |FROM cohorts c LEFT JOIN dpp_projection_target w
+            |  ON w.user_id = c.user_id
+            | AND w.ds = date_format(date_add(c.cohort_date, 6), 'yyyy-MM-dd')
+            |ORDER BY c.user_id, w.payload
+            |""".stripMargin
+
+        def projected(df: DataFrame): Boolean =
+          collectWithSubqueries(df.queryExecution.executedPlan) {
+            case _: ProjectedBroadcastValueSubqueryExec => ()
+          }.nonEmpty
+
+        def targetPartitions(df: DataFrame): Long = {
+          val scans = collect(df.queryExecution.executedPlan) {
+            case scan: FileSourceScanExec if scan.output.exists(_.name == "payload") => scan
+          }
+          assert(scans.size === 1)
+          scans.head.metrics("numPartitions").value
+        }
+
+        val (expected, expectedPartitions) = withSQLConf(
+            SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "false") {
+          val baseline = sql(query)
+          checkPartitionPruningPredicate(baseline, withSubquery = false, withBroadcast = true)
+          assert(projected(baseline))
+          (baseline.collect().toSeq, targetPartitions(baseline))
+        }
+
+        withSQLConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true") {
+          val df = sql(query)
+          checkPartitionPruningPredicate(df, withSubquery = false, withBroadcast = true)
+          checkAnswer(df, expected)
+          assert(projected(df), df.queryExecution.executedPlan)
+          assert(targetPartitions(df) === expectedPartitions)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62401: a distinct-keys pruning plan keeps the build side unrewritten") {
+    withSQLConf(
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_LOOK_THROUGH_OPERATORS_ENABLED.key -> "true",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ALLOW_WITH_SUBQUERIES_ENABLED.key -> "false") {
+      // The build side holds a hash shuffle over a union with a branch already laid out on the
+      // distinct-keys aggregate's keys, so only marking the pruning plan as a subquery keeps
+      // it unrewritten.
+      val query = """WITH d AS (
+        | SELECT store_id, country, row_number() OVER
+        | (PARTITION BY store_id, country ORDER BY country) rn FROM (
+        |   SELECT store_id, country FROM (
+        |     SELECT store_id, country, row_number() OVER
+        |     (PARTITION BY store_id ORDER BY country) rn2
+        |     FROM dim_stats) WHERE rn2 > 0
+        |   UNION ALL
+        |   SELECT store_id, country FROM dim_stats))
+        | SELECT f.date_id, f.store_id
+        | FROM fact_sk f JOIN d ON f.store_id = d.store_id AND d.country = 'DE'""".stripMargin
+
+      def pruningPlan(df: DataFrame): SparkPlan = {
+        val expr = collectDynamicPruningExpressions(df.queryExecution.executedPlan)
+          .collectFirst { case in: InSubqueryExec => in }.get
+        expr.plan match {
+          case s: SubqueryExec => s.child
+          case other => fail(s"expected a distinct-keys subquery, got $other")
+        }
+      }
+
+      def unionShuffles(plan: SparkPlan): Int = {
+        val root = plan match {
+          case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan
+          case other => other
+        }
+        collect(root) {
+          case stage: ShuffleQueryStageExec
+              if stage.shuffle.child.exists(_.isInstanceOf[UnionExec]) => stage
+        }.size
+      }
+
+      val (expected, expectedShuffles) = withSQLConf(
+          SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "false") {
+        val baseline = sql(query)
+        checkPartitionPruningPredicate(baseline, withSubquery = true, withBroadcast = false)
+        val shuffles = unionShuffles(pruningPlan(baseline))
+        assert(shuffles === 1, pruningPlan(baseline).toString)
+        (baseline.collect().toSeq, shuffles)
+      }
+
+      withSQLConf(SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "true") {
+        val df = sql(query)
+        checkPartitionPruningPredicate(df, withSubquery = true, withBroadcast = false)
+        checkAnswer(df, expected)
+        assert(unionShuffles(pruningPlan(df)) === expectedShuffles,
+          pruningPlan(df).toString)
+      }
+    }
+  }
+
   test("adaptive broadcast value projection survives Catalyst copies") {
     val source = spark.table("product").queryExecution.optimizedPlan
     val key = source.output.head
