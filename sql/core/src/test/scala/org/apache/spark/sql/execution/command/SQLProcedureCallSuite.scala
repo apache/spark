@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.command
 
-import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException, SparkNumberFormatException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
@@ -538,6 +538,432 @@ class SQLProcedureCallSuite extends SharedSparkSession {
       } finally {
         sql("DROP PROCEDURE IF EXISTS set_default_in")
         sql("DROP PROCEDURE IF EXISTS set_default_date")
+      }
+    }
+  }
+
+  test("OUT and INOUT write back to session and script variables") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
+      sql("CREATE PROCEDURE update_proc(IN a INT, OUT b INT, INOUT c INT) " +
+        "BEGIN SET b = coalesce(b, 100) + a; SET c = c + 1; SELECT b, c; END")
+      sql("DECLARE VARIABLE v_out BIGINT DEFAULT 9")
+      sql("DECLARE VARIABLE v_io INT DEFAULT 4")
+      try {
+        checkAnswer(sql("CALL update_proc(3, session.v_out, session.v_io)"), Row(103, 5))
+        checkAnswer(sql("SELECT session.v_out, session.v_io"), Row(103L, 5))
+        checkAnswer(sql("CALL update_proc(1, c => session.v_io, b => session.v_out)"),
+          Row(101, 6))
+        checkAnswer(sql("SELECT session.v_out, session.v_io"), Row(101L, 6))
+        val duplicate = intercept[AnalysisException] {
+          sql("CALL update_proc(1, session.v_io, session.v_io)")
+        }
+        assert(duplicate.getCondition == "DUPLICATE_ASSIGNMENTS")
+        checkAnswer(sql("SELECT session.v_io"), Row(6))
+        checkAnswer(sql("CALL update_proc(session.v_io, session.v_out, session.v_io)"),
+          Row(106, 7))
+        val script = """BEGIN
+          |  DECLARE v_out INT DEFAULT 9;
+          |  DECLARE v_io INT DEFAULT 4;
+          |  CALL update_proc(3, v_out, v_io);
+          |  SELECT v_out, v_io;
+          |END""".stripMargin
+        checkAnswer(sql(script), Row(103, 5))
+        checkAnswer(sql("SELECT session.v_out, session.v_io"), Row(106L, 7))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS v_out")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS v_io")
+        sql("DROP PROCEDURE IF EXISTS update_proc")
+      }
+    }
+  }
+
+  test("output writeback follows body assignments to the target") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
+      sql("CREATE PROCEDURE set_both(OUT o INT) BEGIN SET session_target = 10; SET o = 20; END")
+      sql("CREATE PROCEDURE set_unset(OUT o INT) BEGIN SET session_target = 10; END")
+      sql("CREATE PROCEDURE set_keep(INOUT io INT) BEGIN SET session_target = 10; END")
+      sql("DECLARE VARIABLE session_target INT DEFAULT 1")
+      try {
+        sql("CALL set_both(session.session_target)")
+        checkAnswer(sql("SELECT session.session_target"), Row(20))
+        sql("CALL set_unset(session.session_target)")
+        checkAnswer(sql("SELECT session.session_target"), Row(null))
+        sql("SET VAR session_target = 3")
+        sql("CALL set_keep(session.session_target)")
+        checkAnswer(sql("SELECT session.session_target"), Row(3))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS session_target")
+        sql("DROP PROCEDURE IF EXISTS set_both")
+        sql("DROP PROCEDURE IF EXISTS set_unset")
+        sql("DROP PROCEDURE IF EXISTS set_keep")
+      }
+    }
+  }
+
+  test("quoted named output parameters") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
+      sql("CREATE PROCEDURE quoted_proc(INOUT `Mixed Name` INT) " +
+        "BEGIN SET `Mixed Name` = `Mixed Name` + 1; END")
+      sql("DECLARE VARIABLE v_out INT DEFAULT 5")
+      try {
+        sql("CALL quoted_proc(`Mixed Name` => session.v_out)")
+        checkAnswer(sql("SELECT session.v_out"), Row(6))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS v_out")
+        sql("DROP PROCEDURE IF EXISTS quoted_proc")
+      }
+    }
+  }
+
+  test("labeled LEAVE and handled exceptions preserve output parameters") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      sql("CREATE PROCEDURE leave_proc(INOUT v INT) proc_label: BEGIN " +
+        "SET v = v + 1; LEAVE proc_label; SET v = 999; END proc_label")
+      sql("CREATE PROCEDURE handled_proc(OUT v INT) BEGIN " +
+        "DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO BEGIN SET v = 7; END; " +
+        "SET v = 1; SELECT 1 / 0; SET v = 999; END")
+      sql("DECLARE VARIABLE v_out INT DEFAULT 5")
+      try {
+        sql("CALL leave_proc(session.v_out)")
+        checkAnswer(sql("SELECT session.v_out"), Row(6))
+        sql("CALL handled_proc(session.v_out)")
+        checkAnswer(sql("SELECT session.v_out"), Row(7))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS v_out")
+        sql("DROP PROCEDURE IF EXISTS leave_proc")
+        sql("DROP PROCEDURE IF EXISTS handled_proc")
+      }
+    }
+  }
+
+  test("INOUT value-dependent output cast fails after the body") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "ANSI") {
+      withTable("procedure_value_effect") {
+        sql("CREATE TABLE procedure_value_effect(v INT) USING parquet")
+        sql("CREATE PROCEDURE bad_value(INOUT n STRING) " +
+          "BEGIN INSERT INTO procedure_value_effect VALUES (1); SET n = 'not-an-int'; END")
+        sql("DECLARE VARIABLE input_int INT DEFAULT 7")
+        try {
+          val error = intercept[SparkNumberFormatException] {
+            sql("CALL bad_value(session.input_int)")
+          }
+          assert(error.getCondition == "CAST_INVALID_INPUT")
+          checkAnswer(sql("SELECT * FROM procedure_value_effect"), Row(1))
+          checkAnswer(sql("SELECT session.input_int"), Row(7))
+        } finally {
+          sql("DROP TEMPORARY VARIABLE IF EXISTS input_int")
+          sql("DROP PROCEDURE IF EXISTS bad_value")
+        }
+      }
+    }
+  }
+
+  test("a failing output cast leaves all caller variables unchanged") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "ANSI") {
+      sql("DECLARE VARIABLE atomic_first INT DEFAULT 7")
+      sql("DECLARE VARIABLE atomic_second INT DEFAULT 8")
+      sql("DECLARE VARIABLE atomic_decimal DECIMAL(3, 0) DEFAULT 8")
+      sql("CREATE PROCEDURE atomic_overflow(OUT a BIGINT, OUT b BIGINT) " +
+        "BEGIN SET a = 42; SET b = 1099511627776; END")
+      sql("CREATE PROCEDURE atomic_overflow_reverse(OUT a BIGINT, OUT b BIGINT) " +
+        "BEGIN SET a = 1099511627776; SET b = 42; END")
+      sql("CREATE PROCEDURE atomic_decimal_overflow(OUT a INT, OUT b DECIMAL(10, 0)) " +
+        "BEGIN SET a = 42; SET b = 99999; END")
+      try {
+        intercept[SparkArithmeticException] {
+          sql("CALL atomic_overflow(session.atomic_first, session.atomic_second)")
+        }
+        checkAnswer(sql("SELECT atomic_first, atomic_second"), Row(7, 8))
+        intercept[SparkArithmeticException] {
+          sql("CALL atomic_overflow_reverse(session.atomic_first, session.atomic_second)")
+        }
+        checkAnswer(sql("SELECT atomic_first, atomic_second"), Row(7, 8))
+        intercept[SparkArithmeticException] {
+          sql("CALL atomic_decimal_overflow(session.atomic_first, session.atomic_decimal)")
+        }
+        checkAnswer(sql("SELECT atomic_first, CAST(atomic_decimal AS INT)"), Row(7, 8))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS atomic_overflow")
+        sql("DROP PROCEDURE IF EXISTS atomic_overflow_reverse")
+        sql("DROP PROCEDURE IF EXISTS atomic_decimal_overflow")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_first")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_second")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_decimal")
+      }
+    }
+  }
+
+  test("a removed output target leaves other caller variables unchanged") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
+      Seq(("atomic_first", "atomic_second", 8), ("atomic_second", "atomic_first", 7))
+        .foreach { case (removed, retained, expected) =>
+          sql("DECLARE VARIABLE atomic_first INT DEFAULT 7")
+          sql("DECLARE VARIABLE atomic_second INT DEFAULT 8")
+          sql("CREATE PROCEDURE atomic_drop(OUT a INT, OUT b INT) " +
+            "BEGIN SET a = 42; SET b = 43; " +
+            s"EXECUTE IMMEDIATE 'DROP TEMPORARY VARIABLE session.$removed'; END")
+          try {
+            val error = intercept[AnalysisException] {
+              sql("CALL atomic_drop(session.atomic_first, session.atomic_second)")
+            }
+            assert(error.getCondition == "UNRESOLVED_VARIABLE")
+            checkAnswer(sql(s"SELECT session.$retained"), Row(expected))
+          } finally {
+            sql("DROP PROCEDURE IF EXISTS atomic_drop")
+            sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_first")
+            sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_second")
+          }
+        }
+    }
+  }
+
+  test("a NOT NULL caller parameter rejects all output writeback") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_SCRIPTING_CONTINUE_HANDLER_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false") {
+      sql("DECLARE VARIABLE atomic_first INT DEFAULT 7")
+      sql("DECLARE VARIABLE atomic_second INT DEFAULT 8")
+      sql("DECLARE VARIABLE atomic_seen INT DEFAULT 0")
+      sql("CREATE PROCEDURE atomic_inner(OUT a INT, OUT b INT) " +
+        "BEGIN SET a = 42; SET session.atomic_seen = 1; END")
+      sql("CREATE PROCEDURE atomic_inner_reverse(OUT a INT, OUT b INT) " +
+        "BEGIN SET b = 42; SET session.atomic_seen = 1; END")
+      sql("""CREATE PROCEDURE atomic_outer_reverse(INOUT a INT NOT NULL, INOUT b INT)
+        |BEGIN
+        |  DECLARE CONTINUE HANDLER FOR SQL_PROCEDURE_PARAMETER_NOT_NULL
+        |    SET session.atomic_seen = 2;
+        |  CALL atomic_inner_reverse(a, b);
+        |END""".stripMargin)
+      sql("""CREATE PROCEDURE atomic_outer(INOUT a INT, INOUT b INT NOT NULL)
+        |BEGIN
+        |  DECLARE CONTINUE HANDLER FOR SQL_PROCEDURE_PARAMETER_NOT_NULL
+        |    SET session.atomic_seen = 2;
+        |  CALL atomic_inner(a, b);
+        |END""".stripMargin)
+      try {
+        sql("CALL atomic_outer(session.atomic_first, session.atomic_second)")
+        checkAnswer(sql("SELECT atomic_first, atomic_second, atomic_seen"), Row(7, 8, 2))
+        sql("SET VAR atomic_seen = 0")
+        sql("CALL atomic_outer_reverse(session.atomic_first, session.atomic_second)")
+        checkAnswer(sql("SELECT atomic_first, atomic_second, atomic_seen"), Row(7, 8, 2))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS atomic_inner")
+        sql("DROP PROCEDURE IF EXISTS atomic_inner_reverse")
+        sql("DROP PROCEDURE IF EXISTS atomic_outer")
+        sql("DROP PROCEDURE IF EXISTS atomic_outer_reverse")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_first")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_second")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS atomic_seen")
+      }
+    }
+  }
+
+  test("OUT arguments are not evaluated or cast as inputs") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
+      sql("DECLARE VARIABLE out_calls INT DEFAULT 0")
+      sql("DECLARE VARIABLE out_text STRING DEFAULT 'abc'")
+      sql("DECLARE VARIABLE out_big BIGINT DEFAULT 2147483648")
+      sql("CREATE PROCEDURE set_out(OUT value INT) BEGIN " +
+        "SET session.out_calls = session.out_calls + 1; SET value = 7; END")
+      try {
+        Seq(true, false).foreach { ansi =>
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+            sql("CALL set_out(session.out_text)")
+            checkAnswer(sql("SELECT session.out_text, session.out_calls"), Row("7", 1))
+            sql("CALL set_out(session.out_big)")
+            checkAnswer(sql("SELECT session.out_big, session.out_calls"), Row(7L, 2))
+            sql("SET VAR out_text = 'abc'")
+            sql("SET VAR out_big = 2147483648")
+            sql("SET VAR out_calls = 0")
+          }
+        }
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS set_out")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS out_calls")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS out_text")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS out_big")
+      }
+    }
+  }
+
+  test("OUT target assignment types are checked before the procedure body") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "ANSI") {
+      withTable("procedure_type_effect") {
+        sql("CREATE TABLE procedure_type_effect(v INT) USING parquet")
+        sql("CREATE PROCEDURE bad_out(OUT value INT) " +
+          "BEGIN INSERT INTO procedure_type_effect VALUES (1); SET value = 1; END")
+        sql("DECLARE VARIABLE output_date DATE DEFAULT DATE '2020-01-01'")
+        try {
+          val error = intercept[AnalysisException] {
+            sql("CALL bad_out(session.output_date)")
+          }
+          assert(error.getCondition == "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION")
+          checkAnswer(sql("SELECT * FROM procedure_type_effect"), Seq.empty)
+        } finally {
+          sql("DROP PROCEDURE IF EXISTS bad_out")
+          sql("DROP TEMPORARY VARIABLE IF EXISTS output_date")
+        }
+      }
+    }
+  }
+
+  test("INOUT input casts fail before the procedure body in ANSI mode") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("inout_cast_effect") {
+        sql("CREATE TABLE inout_cast_effect(v INT) USING parquet")
+        sql("DECLARE VARIABLE input_text STRING DEFAULT 'not-an-int'")
+        sql("CREATE PROCEDURE bad_inout(INOUT value INT) BEGIN " +
+          "INSERT INTO inout_cast_effect VALUES (1); SET value = value + 1; END")
+        try {
+          val error = intercept[SparkNumberFormatException] {
+            sql("CALL bad_inout(session.input_text)")
+          }
+          assert(error.getCondition == "CAST_INVALID_INPUT")
+          checkAnswer(sql("SELECT * FROM inout_cast_effect"), Seq.empty)
+          checkAnswer(sql("SELECT session.input_text"), Row("not-an-int"))
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+            sql("CALL bad_inout(session.input_text)")
+            checkAnswer(sql("SELECT * FROM inout_cast_effect"), Row(1))
+            checkAnswer(sql("SELECT session.input_text"), Row(null))
+          }
+        } finally {
+          sql("DROP PROCEDURE IF EXISTS bad_inout")
+          sql("DROP TEMPORARY VARIABLE IF EXISTS input_text")
+        }
+      }
+    }
+  }
+
+  test("OUT and INOUT arguments must be bare variables before execution") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
+      sql("DECLARE VARIABLE out_calls INT DEFAULT 0")
+      sql("DECLARE VARIABLE out_value INT DEFAULT 9")
+      sql("CREATE PROCEDURE require_out(IN x INT, OUT y INT) BEGIN " +
+        "SET session.out_calls = session.out_calls + 1; SET y = x; END")
+      sql("CREATE PROCEDURE require_inout(IN x INT, INOUT y INT) BEGIN " +
+        "SET session.out_calls = session.out_calls + 1; SET y = y + x; END")
+      try {
+        val rejected = Seq(
+          "CALL require_out(x => 1, y => 42)" -> "\"42\"",
+          "CALL require_out(1, NULL)" -> "\"NULL\"",
+          "CALL require_out(x => 1, y => 1 + 1)" -> "\"1 + 1\"",
+          "CALL require_out(x => 1, y => CAST(out_value AS INT))" ->
+            "\"CAST(out_value AS INT)\"",
+          "CALL require_inout(x => 1, y => 99)" -> "\"99\"")
+        rejected.foreach { case (statement, inputSql) =>
+          val error = intercept[AnalysisException] { sql(statement) }
+          assert(error.getCondition == "DATATYPE_MISMATCH.SCALAR_WRITEBACK_ARG_NOT_VARIABLE")
+          assert(error.getMessageParameters.get("paramIndex") == "second")
+          assert(error.getMessageParameters.get("paramName") == "y")
+          assert(error.getMessageParameters.get("inputSql") == inputSql)
+          checkAnswer(sql("SELECT out_calls"), Row(0))
+        }
+        Seq("CALL require_out(1, DEFAULT)", "CALL require_inout(1, DEFAULT)").foreach {
+          statement =>
+            intercept[AnalysisException] { sql(statement) }
+            checkAnswer(sql("SELECT out_calls"), Row(0))
+        }
+        sql("EXPLAIN CALL require_out(1, out_value)").collect()
+        checkAnswer(sql("SELECT out_calls, out_value"), Row(0, 9))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS require_out")
+        sql("DROP PROCEDURE IF EXISTS require_inout")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS out_calls")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS out_value")
+      }
+    }
+  }
+
+  test("failed procedures do not write output parameters") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      sql("CREATE PROCEDURE fail_out(OUT a INT, INOUT b INT) " +
+        "BEGIN SET a = 42; SET b = 22; SELECT 1 / 0; END")
+      sql("DECLARE VARIABLE v_out INT DEFAULT 7")
+      sql("DECLARE VARIABLE v_io INT DEFAULT 8")
+      try {
+        val error = intercept[SparkArithmeticException] {
+          sql("CALL fail_out(session.v_out, session.v_io)")
+        }
+        assert(error.getCondition == "DIVIDE_BY_ZERO")
+        checkAnswer(sql("SELECT session.v_out, session.v_io"), Row(7, 8))
+        val script = """BEGIN
+          |  DECLARE v_out INT DEFAULT 7;
+          |  DECLARE v_io INT DEFAULT 8;
+          |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO BEGIN SELECT v_out, v_io; END;
+          |  CALL fail_out(v_out, v_io);
+          |END""".stripMargin
+        checkAnswer(sql(script), Row(7, 8))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS v_out")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS v_io")
+        sql("DROP PROCEDURE IF EXISTS fail_out")
+      }
+    }
+  }
+
+  test("nested SQL procedures write back to the calling procedure") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_ENABLED.key -> "true", SQLConf.PATH_ENABLED.key -> "false") {
+      sql("CREATE PROCEDURE nested_bump(INOUT v INT) BEGIN SET v = v + 1; END")
+      sql("CREATE PROCEDURE nested_relay(INOUT v INT) BEGIN CALL nested_bump(v); END")
+      sql("DECLARE VARIABLE v_out INT DEFAULT 5")
+      try {
+        val result = sql("CALL nested_relay(session.v_out)")
+        assert(result.schema.isEmpty)
+        checkAnswer(result, Seq.empty)
+        checkAnswer(sql("SELECT session.v_out"), Row(6))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS v_out")
+        sql("DROP PROCEDURE IF EXISTS nested_relay")
+        sql("DROP PROCEDURE IF EXISTS nested_bump")
+      }
+    }
+  }
+
+  test("recursive procedure output writeback obeys the nesting limit") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT.key -> "4") {
+      sql("""CREATE PROCEDURE factorial(IN n INT, OUT fact INT) BEGIN
+          |  DECLARE previous INT;
+          |  IF n > 1 THEN
+          |    CALL factorial(n - 1, previous);
+          |    SET fact = n * previous;
+          |  ELSE
+          |    SET fact = 1;
+          |  END IF;
+          |END""".stripMargin)
+      sql("DECLARE VARIABLE factorial_result INT DEFAULT 99")
+      try {
+        sql("CALL factorial(4, factorial_result)")
+        checkAnswer(sql("SELECT factorial_result"), Row(24))
+        val error = intercept[SparkException] { sql("CALL factorial(5, factorial_result)") }
+        assert(error.getCondition == "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED")
+        checkAnswer(sql("SELECT factorial_result"), Row(24))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS factorial")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS factorial_result")
       }
     }
   }

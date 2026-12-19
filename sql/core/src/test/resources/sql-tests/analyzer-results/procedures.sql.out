@@ -203,3 +203,209 @@ org.apache.spark.sql.AnalysisException
     "fragment" : "missing"
   } ]
 }
+
+
+-- !query
+CREATE PROCEDURE p(IN a INT, OUT b INT, INOUT c INT)
+BEGIN SET b = coalesce(b, 100) + a; SET c = c + b; SELECT b + c AS result; END
+-- !query analysis
+CreateProcedureCommand IN a INT, OUT b INT, INOUT c INT, StructType(StructField(a,IntegerType,true),StructField(b,IntegerType,true),StructField(c,IntegerType,true)), BEGIN SET b = coalesce(b, 100) + a; SET c = c + b; SELECT b + c AS result; END, LanguageSQL, false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.p
+
+
+-- !query
+DECLARE VARIABLE out_value INT DEFAULT 9
+-- !query analysis
+CreateVariable default(cast(9 as int), sql='9'), false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.out_value
+
+
+-- !query
+DECLARE VARIABLE inout_value INT DEFAULT 4
+-- !query analysis
+CreateVariable default(cast(4 as int), sql='4'), false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.inout_value
+
+
+-- !query
+DECLARE VARIABLE out_text STRING DEFAULT 'abc'
+-- !query analysis
+CreateVariable default(cast(abc as string), sql=''abc''), false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.out_text
+
+
+-- !query
+DECLARE VARIABLE out_big BIGINT DEFAULT 2147483648
+-- !query analysis
+CreateVariable default(cast(2147483648 as bigint), sql='2147483648'), false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.out_big
+
+
+-- !query
+EXPLAIN CALL p(1, out_value, inout_value)
+-- !query analysis
+ExplainCommand Call p(1, 'out_value, 'inout_value), SimpleMode
+
+
+-- !query
+SELECT out_value, inout_value
+-- !query analysis
+Project [variablereference(system.session.out_value=9) AS out_value#x, variablereference(system.session.inout_value=4) AS inout_value#x]
++- OneRowRelation
+
+
+-- !query
+CALL p(3, c => inout_value, b => out_value)
+-- !query analysis
+CommandResult [result#x], LocalTableScan [result#x], [[210]]
+   +- Call spark_catalog.default.p(3, variablereference(system.session.out_value=9), variablereference(system.session.inout_value=4))
+      +- ResolvedBoundSQLProcedure spark_catalog.default.p
+
+
+-- !query
+SELECT out_value, inout_value
+-- !query analysis
+Project [variablereference(system.session.out_value=103) AS out_value#x, variablereference(system.session.inout_value=107) AS inout_value#x]
++- OneRowRelation
+
+
+-- !query
+CALL p(1, out_text, inout_value)
+-- !query analysis
+CommandResult [result#x], LocalTableScan [result#x], [[309]]
+   +- Call spark_catalog.default.p(1, variablereference(system.session.out_text='abc') AS out_text#x, variablereference(system.session.inout_value=107) AS inout_value#x)
+      +- ResolvedBoundSQLProcedure spark_catalog.default.p
+
+
+-- !query
+SELECT out_text, inout_value
+-- !query analysis
+Project [variablereference(system.session.out_text='101') AS out_text#x, variablereference(system.session.inout_value=208) AS inout_value#x]
++- OneRowRelation
+
+
+-- !query
+CALL p(1, out_big, inout_value)
+-- !query analysis
+CommandResult [result#x], LocalTableScan [result#x], [[410]]
+   +- Call spark_catalog.default.p(1, variablereference(system.session.out_big=2147483648L) AS out_big#xL, variablereference(system.session.inout_value=208) AS inout_value#x)
+      +- ResolvedBoundSQLProcedure spark_catalog.default.p
+
+
+-- !query
+SELECT out_big, inout_value
+-- !query analysis
+Project [variablereference(system.session.out_big=101L) AS out_big#xL, variablereference(system.session.inout_value=309) AS inout_value#x]
++- OneRowRelation
+
+
+-- !query
+CALL p(1, 2, inout_value)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.SCALAR_WRITEBACK_ARG_NOT_VARIABLE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"2\"",
+    "paramIndex" : "second",
+    "paramName" : "b",
+    "sqlExpr" : "CALL"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 25,
+    "fragment" : "CALL p(1, 2, inout_value)"
+  } ]
+}
+
+
+-- !query
+CALL p(1, CAST(out_value AS INT), inout_value)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.SCALAR_WRITEBACK_ARG_NOT_VARIABLE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"CAST(out_value AS INT)\"",
+    "paramIndex" : "second",
+    "paramName" : "b",
+    "sqlExpr" : "CALL"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 46,
+    "fragment" : "CALL p(1, CAST(out_value AS INT), inout_value)"
+  } ]
+}
+
+
+-- !query
+CALL p(1, out_value, out_value)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DUPLICATE_ASSIGNMENTS",
+  "sqlState" : "42701",
+  "messageParameters" : {
+    "nameList" : "`out_value`"
+  }
+}
+
+
+-- !query
+BEGIN
+  DECLARE result INT DEFAULT 7;
+  DECLARE accumulator INT DEFAULT 1;
+  CALL p(2, result, accumulator);
+  SELECT result, accumulator;
+END
+-- !query analysis
+LocalRelation [result#x, accumulator#x]
+
+
+-- !query
+DROP TEMPORARY VARIABLE out_value
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.out_value
+
+
+-- !query
+DROP TEMPORARY VARIABLE inout_value
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.inout_value
+
+
+-- !query
+DROP TEMPORARY VARIABLE out_text
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.out_text
+
+
+-- !query
+DROP TEMPORARY VARIABLE out_big
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.out_big
+
+
+-- !query
+DROP PROCEDURE p
+-- !query analysis
+DropProcedureCommand false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.p
+
+
+-- !query
+SELECT 1 AS done
+-- !query analysis
+Project [1 AS done#x]
++- OneRowRelation

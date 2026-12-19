@@ -2337,6 +2337,11 @@
           "A range window frame cannot be used in an unordered window specification."
         ]
       },
+      "SCALAR_WRITEBACK_ARG_NOT_VARIABLE" : {
+        "message" : [
+          "The <paramIndex> parameter <paramName> is declared as scalar OUT or INOUT and requires a variable as the argument so output values can be written back. Received <inputSql>."
+        ]
+      },
       "SEQUENCE_WRONG_INPUT_TYPES" : {
         "message" : [
           "<functionName> uses the wrong parameter type. The parameter type must conform to:",
@@ -8628,12 +8633,6 @@
       "SQL procedure <procedureName> parameter <parameterName> is NOT NULL and cannot be assigned NULL."
     ],
     "sqlState" : "23502"
-  },
-  "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE" : {
-    "message" : [
-      "SQL procedure parameter <parameterName> has mode <mode>. Only IN parameters are supported."
-    ],
-    "sqlState" : "0A000"
   },
   "SQL_SCRIPT_IN_EXECUTE_IMMEDIATE" : {
     "message" : [

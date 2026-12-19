@@ -95,10 +95,20 @@ case class SQLStoredProcedure(
       val name = normalize(field.name)
       // The default text of a parameter is not its DEFAULT clause, which a CALL applies to an
       // omitted argument: `SET x = DEFAULT` assigns this text, coerced to the parameter type.
+      val value = if (params(index).mode() == ProcedureParameter.Mode.OUT) null else arg.value
       val variable = SQLStoredProcedureVariableDefinition(
-        Identifier.of(Array(scope), name), "0", Literal(arg.value, field.dataType),
+        Identifier.of(Array(scope), name), "0", Literal(value, field.dataType),
         params(index).mode(), field.nullable)
       name -> variable
+    }.toMap
+    val scalarCallerVariables = fields.zipWithIndex.collect {
+      case (field, index) if params(index).mode() != ProcedureParameter.Mode.IN =>
+        val arg = inputRow.values(index).asInstanceOf[ScalarProcedureArg]
+        val callerVariable = arg.callerVariable.getOrElse {
+          throw SparkException.internalError(
+            s"Missing resolved caller variable for output parameter ${field.name}")
+        }
+        normalize(field.name) -> callerVariable
     }.toMap
     // A wrapper allows the procedure body to have its own label.
     val parsed = parseBody()
@@ -112,7 +122,8 @@ case class SQLStoredProcedure(
     }
     val classic = session.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
     val spec = SqlStoredProcedureFrameSpec(
-      ident, scope, values, collation = properties.get(SupportsNamespaces.PROP_COLLATION))
+      ident, scope, values, scalarCallerVariables,
+      collation = properties.get(SupportsNamespaces.PROP_COLLATION))
     SqlScriptingContextManager.get().map(_.getContext) match {
       case Some(context: SqlScriptingExecutionContext) =>
         val plan = SqlScriptingInterpreter(classic).buildExecutionPlan(body, Map.empty, context)
