@@ -560,11 +560,10 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // Simplified alone, an untagged part that fails to fold outside of a conditional branch
     // makes the simplification fail, and one that is tagged is kept.
     val constraint = (zeroDivision(Literal(0)) && Literal(0) > 5) || id >= 3L
-    assert(ConstantPropagation.simplify(constraint).isEmpty)
+    assert(InferFiltersFromConstraints.simplifyConstraint(constraint).isEmpty)
     constraint.children.head.setTagValue(ConstantFolding.FAILED_TO_EVALUATE, ())
-    assert(ConstantPropagation.simplify(constraint).exists { case (s, untagged) =>
-      s.semanticEquals(constraint) && !untagged
-    })
+    assert(InferFiltersFromConstraints.simplifyConstraint(constraint)
+      .exists(_.semanticEquals(constraint)))
   }
 
   /**
@@ -798,6 +797,70 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(!ConstraintHelper.sameWithSigns(orZero(-0.0), orZero(0.0)))
     assert(ConstraintHelper.sameWithSigns(orZero(0.0), orZero(0.0)))
     assert(!ConstraintHelper.sameWithSigns(orZero(0.0), orZero(1.0)))
+  }
+
+  test("SPARK-62902: the signs of a zero are compared by rewrites that a literal decides") {
+    // With d = 0.0 (or -0.0), `startswith(CAST(coalesce(y, 1.0) - d AS STRING), '0') AND NOT
+    // startswith(CAST(coalesce(y, 1.0) - (-d) AS STRING), '0')` is true on a row with y = -0.0
+    // and d = -0.0, which the binding keeps. Its two sides differ only in the sign of the zero
+    // that replaced `d`, and a Literal takes -0.0 and 0.0 as equal, so BooleanSimplification
+    // takes `a AND NOT a` for both variants, which would leave `x > 5` and drop that row.
+    val relation = LocalRelation($"d".double, $"x".int, $"y".double)
+    val Seq(d, x, y) = relation.output
+    def startsWithZero(e: Expression): Expression =
+      StartsWith(Cast(e, StringType), Literal("0"))
+    val signTelling = startsWithZero(Coalesce(Seq(y, Literal(1.0))) - d) &&
+      !startsWithZero(Coalesce(Seq(y, Literal(1.0))) - UnaryMinus(d))
+    for (binding <- Seq(d === 0.0, d === -0.0)) {
+      val query = relation.where(
+        (signTelling || x > 5 || (d > 1.0 && failable(y))) && binding).analyze
+      assert(!isRescued(query, x > 5), binding)
+      // The same with a part that both signs fold to the same is rescued.
+      val agree = relation.where(
+        ((d > 5.0 && x > 100) || x > 5 || (d > 1.0 && failable(y))) && binding).analyze
+      assert(isRescued(agree, x > 5), binding)
+    }
+    // Also without a zero binding: with `i = 7`, the two sides below differ only in the sign of
+    // a zero once folded, while the condition keeps them apart. The row with y = -0.0 passes.
+    val ints = LocalRelation($"i".int, $"x".int, $"y".double)
+    val Seq(i, ix, iy) = ints.output
+    def minus(z: Double, other: Double): Expression =
+      startsWithZero(Coalesce(Seq(iy, Literal(1.0))) - If(i === 7, Literal(z), Literal(other)))
+    val folded = ints.where(((minus(-0.0, 1.0) && !minus(0.0, 2.0)) || ix > 5 ||
+      (i < 0 && failable(iy))) && i === 7).analyze
+    assert(!isRescued(folded, ix > 5))
+    val notFolded = ints.where(((minus(-0.0, 1.0) && i > 100) || ix > 5 ||
+      (i < 0 && failable(iy))) && i === 7).analyze
+    assert(isRescued(notFolded, ix > 5))
+    // The zeros are compared by their positions too: these two have the same zeros, but in other
+    // places. `semanticEquals` takes them as equal.
+    val one = Coalesce(Seq(y, Literal(-0.0))) === Coalesce(Seq(y, Literal(0.0)))
+    val other = Coalesce(Seq(y, Literal(0.0))) === Coalesce(Seq(y, Literal(-0.0)))
+    assert(one.semanticEquals(other))
+    assert(!ConstraintHelper.sameWithSigns(one, other))
+    assert(ConstraintHelper.sameWithSigns(one, one.clone()))
+    // A literal that is not a scalar can hold a zero that the substitution left in it, e.g.
+    // `array(-0.0)` from `array(d)`, which equals `array(0.0)`.
+    val arrays = LocalRelation($"d".double, $"a".array(DoubleType), $"y".double, $"x".int)
+    val Seq(ad, aa, ay, ax) = arrays.output
+    val inArray = arrays.where(((failable(ay) && ad > 5.0) || CreateArray(Seq(ad)) === aa) &&
+      ad === -0.0).analyze
+    assert(!addedConjuncts(inArray, InferOnce.execute(inArray)).exists(_.references.contains(aa)))
+    val withoutArray = arrays.where(((failable(ay) && ad > 5.0) || ax > 1) && ad === -0.0).analyze
+    assert(isRescued(withoutArray, ax > 1))
+    val zeroBound = (aa === Literal.create(Seq(-0.0), ArrayType(DoubleType))) && ax > 1
+    zeroBound.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, Set(1L))
+    assert(ConstraintHelper.holdsSubstitutedZero(zeroBound,
+      aa === Literal.create(Seq(1.0), ArrayType(DoubleType))))
+    assert(!ConstraintHelper.holdsSubstitutedZero(zeroBound,
+      aa === Literal.create(null, ArrayType(DoubleType))))
+    // A user-defined type stored as an array of DOUBLE holds a DOUBLE, so an equality of two
+    // such values marks what it infers as inexact, and nothing is rescued next to it.
+    val udt = new TestUDT.MyDenseVectorUDT()
+    assert(ExprUtils.holdsFloating(udt))
+    val u = AttributeReference("u", udt)()
+    val v = AttributeReference("v", udt)()
+    assert(!InferFiltersFromConstraints.rescuable(ExpressionSet(Seq(u === v)))(x > 5))
   }
 
   test("SPARK-62902: a constraint is rescued only where no equality can have marked it") {

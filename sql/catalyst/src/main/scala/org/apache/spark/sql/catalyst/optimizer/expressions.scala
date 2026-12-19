@@ -525,18 +525,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * of `e`, which may be shared with a plan, so that the other rules copy the tag to what they
    * rewrite a part into, as in the batch. If `e` can not be copied, it keeps the parts that failed
    * in a set of its own instead, which misses a part once another rule rewrites it, and leaves
-   * such a part untagged in what it returns. It runs only the rules that
+   * such a part untagged in what it returns, which it then marks so. It runs only the rules that
    * `spark.sql.optimizer.excludedRules` does not exclude, and does not fold if that excludes
    * [[ConstantFolding]].
-   *
-   * The result is None if a rule or the folding throws a non-fatal exception. Otherwise it is the
-   * simplified expression and a Boolean that is true only if `e` was not copied and a part failed
-   * to fold in a conditional branch, i.e. the expression may hold such a part untagged, which a
-   * later [[ConstantFolding]] would fold again. It is false if `e` was copied, where a part that
-   * failed to fold is tagged in the returned copy, and if [[ConstantFolding]] is excluded, where
-   * nothing is simplified and `e` itself is returned.
    */
-  private[optimizer] def simplify(e: Expression): Option[(Expression, Boolean)] = {
+  private def simplify(e: Expression): Option[(Expression, Boolean)] = {
     val excluded = excludedRules
     if (excluded(ConstantFolding.ruleName)) return Some((e, false))
     def included(rules: Seq[Rule[LogicalPlan]]) = rules.filterNot(r => excluded(r.ruleName))
@@ -573,7 +566,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * The rules that `spark.sql.optimizer.excludedRules` excludes. Unlike `Optimizer.batches`, this
    * does not leave out the non-excludable rules, none of which this rule checks.
    */
-  private def excludedRules: Set[String] =
+  private[optimizer] def excludedRules: Set[String] =
     conf.optimizerExcludedRules.toSeq.flatMap(Utils.stringToSeq).toSet
 
   /** The most times that [[simplify]] simplifies an expression. */

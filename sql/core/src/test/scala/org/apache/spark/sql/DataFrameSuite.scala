@@ -3128,6 +3128,41 @@ class DataFrameSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62902: no filter is inferred from parts that differ only in the sign of a zero") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES (1, 7L, 0, 1.0D, 0.0D), (2, 7L, 1, 0.0D, -0.0D), " +
+        "(3, 7L, 5, -0.0D, -0.0D), (4, 7L, 0, 100.0D, 0.0D), (5, 1L, 0, 0.0D, 1.0D) " +
+        "AS t(rid, id, x, y, d)").coalesce(1).write.parquet(dir.getCanonicalPath)
+      withTempView("t") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
+        // On rid 3 (y = -0.0, d = -0.0), `coalesce(y, 1.0D) - d` is 0.0 and
+        // `coalesce(y, 1.0D) - (-d)` is -0.0, so the first disjunct holds there. With `d = 0.0D`
+        // substituted, the two sides differ only in the sign of a zero, which a Literal takes as
+        // equal, so a rule that merges equal parts would turn it into FALSE, and the filter
+        // `x > 5` would drop that row.
+        def startsWithZero(e: String): String = s"startswith(CAST(coalesce(y, 1.0D) - $e AS " +
+          "STRING), '0')"
+        val zeroBinding = "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE d = 0.0D) " +
+          s"WHERE ((${startsWithZero("d")} AND NOT ${startsWithZero("(-d)")}) OR x > 5 OR " +
+          "(d > 1.0D AND 10 / y > 1)) AND r >= 0"
+        // The same with written zeros, which differ only in their signs once `id = 7` is
+        // substituted and folded.
+        val intBinding = "SELECT rid FROM (SELECT *, rand(1) AS r FROM t WHERE id = 7) " +
+          s"WHERE ((${startsWithZero("IF(id = 7, -0.0D, 1.0D)")} AND NOT " +
+          s"${startsWithZero("IF(id = 7, 0.0D, 2.0D)")}) OR x > 5 OR (id < 0 AND 10 / y > 1)) " +
+          "AND r >= 0"
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(sql(zeroBinding), Seq(Row(3)))
+              checkAnswer(sql(intBinding), Seq(Row(3)))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60985: a correlated subquery is inferred with its correlation condition") {
     withTempPath { dir =>
       // `r.y` is 0 on one row, which the correlation condition `s.b = 10 / r.y` would divide by.

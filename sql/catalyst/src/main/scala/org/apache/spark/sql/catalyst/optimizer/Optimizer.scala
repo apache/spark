@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{LogKeys}
@@ -2730,7 +2731,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
 
   /**
    * The `candidates` that `canAdd` accepts, and, with `rescue`, for each other one, what it
-   * simplifies to (see [[ConstantPropagation.simplify]]) if `canAdd` accepts that, e.g.
+   * simplifies to (see [[simplifyConstraint]]) if `canAdd` accepts that, e.g.
    * `(10 / y > 1 AND 0 > 5) OR id >= 3` to `id >= 3`. 4.3.0 inferred the whole constraint, and
    * the rules that run after this one (constant folding, [[BooleanSimplification]]) simplified
    * it in the filter, so a part that can fail was in the constraint and then gone from the
@@ -2853,7 +2854,16 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * cannot make the signs differ. As
    * a second barrier, the result is not added if it still holds a zero that the substitution can
    * have left, see [[ConstraintHelper.holdsSubstitutedZero]], and the signs are compared by raw
-   * bits (see [[ConstraintHelper.sameWithSigns]]), as -0.0 and 0.0 are equal as literals.
+   * bits and position (see [[ConstraintHelper.sameWithSigns]]), as -0.0 and 0.0 are equal as
+   * literals.
+   *
+   * The simplification is only by rewrites that a literal decides (see [[simplifyConstraint]]).
+   * The other rules of the batch merge or drop parts that are `semanticEquals`, which takes -0.0
+   * and 0.0 as equal, so two variants that differ, e.g. `a AND NOT b` with `a` and `b` equal but
+   * for the sign of a zero, would simplify to the same expression, and so would a constraint
+   * with no zero bindings whose parts differ only in the sign of a zero once a binding folds
+   * them, e.g. `y - IF(id = 7, -0.0, 1.0)` and `y - IF(id = 7, 0.0, 2.0)` for `id = 7`, while
+   * the condition keeps them apart.
    */
   private def simplifiedForBothSigns(
       constraint: Expression,
@@ -2863,13 +2873,106 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // zero of the substitution or differs from the first, as then nothing is added.
     val keepsZero = ConstraintHelper.holdsSubstitutedZero(constraint)
     def simplified(v: Expression): Option[Expression] =
-      ConstantPropagation.simplify(v).collect { case (s, false) => s }
-        .filterNot(keepsZero)
+      simplifyConstraint(v).filterNot(keepsZero)
     ConstraintHelper.zeroSignVariants(constraint).flatMap { variants =>
       simplified(variants.head).filter { s =>
         s.references.nonEmpty && !s.fastEquals(constraint) && canAdd(s) &&
           variants.tail.forall(v => simplified(v).exists(ConstraintHelper.sameWithSigns(_, s)))
       }
+    }
+  }
+
+  /**
+   * A copy of `constraint` simplified by rewrites that a literal decides, applied until it no
+   * longer changes, at most 10 times, or None if one of the rules it stands for is excluded,
+   * `constraint` cannot be copied or its copy shares a node with it, or a rewrite throws. The
+   * rewrites are [[ConstantFolding]] and the cases of [[BooleanSimplification]],
+   * [[SimplifyConditionals]] and [[NullPropagation]] that a TRUE, FALSE or NULL literal decides
+   * (see [[simplifyByLiterals]]). A filter that is added because its simplified copy cannot fail
+   * relies on those rules simplifying the constraint in the plan, so the exclusion of any of
+   * them gives None. No rewrite merges or drops a part because it equals another one, as those
+   * rules decide by `semanticEquals`, which takes -0.0 and 0.0 as equal. It works on a copy, with
+   * the tags of its parts, because [[ConstantFolding]] tags a constant part that fails to fold,
+   * and the parts of `constraint` can be in the plan.
+   */
+  private[optimizer] def simplifyConstraint(constraint: Expression): Option[Expression] = {
+    val excluded = ConstantPropagation.excludedRules
+    if (Seq(ConstantFolding, BooleanSimplification, SimplifyConditionals, NullPropagation)
+        .exists(r => excluded(r.ruleName))) {
+      None
+    } else {
+      def once(e: Expression): Expression =
+        simplifyByLiterals(ConstantFolding.constantFolding(e))
+      // Whether `to`, a clone of `from`, shares no node with it.
+      def fresh(from: Expression, to: Expression): Boolean = !(to eq from) &&
+        from.children.zip(to.children).forall { case (f, t) => fresh(f, t) }
+      try {
+        Some(constraint.clone()).filter(fresh(constraint, _)).map { copy =>
+          var current = once(copy)
+          var next = once(current)
+          var iterations = 2
+          while (!next.fastEquals(current) && iterations < 10) {
+            current = next
+            next = once(current)
+            iterations += 1
+          }
+          next
+        }
+      } catch {
+        case NonFatal(_) => None
+      }
+    }
+  }
+
+  /**
+   * The rewrites of [[BooleanSimplification]], [[SimplifyConditionals]] and [[NullPropagation]]
+   * whose result a TRUE, FALSE or NULL literal operand decides, bottom up. A TRUE or FALSE result
+   * is a new literal, not [[Literal.TrueLiteral]] or [[Literal.FalseLiteral]]: `transformUp`
+   * copies the tags of the node it replaces onto a result that has none, and those two are
+   * shared by every plan.
+   */
+  private def simplifyByLiterals(e: Expression): Expression = {
+    import Literal.{FalseLiteral, TrueLiteral}
+    def falseOrNull(c: Expression): Boolean = c match {
+      case FalseLiteral | Literal(null, _) => true
+      case _ => false
+    }
+    e.transformUp {
+      case And(TrueLiteral, r) => r
+      case And(l, TrueLiteral) => l
+      case And(FalseLiteral, _) | And(_, FalseLiteral) => Literal(false, BooleanType)
+      case Or(FalseLiteral, r) => r
+      case Or(l, FalseLiteral) => l
+      case Or(TrueLiteral, _) | Or(_, TrueLiteral) => Literal(true, BooleanType)
+      case If(TrueLiteral, t, _) => t
+      case If(c, _, f) if falseOrNull(c) => f
+      case w @ CaseWhen(branches, elseValue) if branches.exists(b => falseOrNull(b._1)) =>
+        val kept = branches.filterNot(b => falseOrNull(b._1))
+        if (kept.isEmpty) elseValue.getOrElse(Literal.create(null, w.dataType))
+        else w.copy(branches = kept)
+      // A TRUE branch drops the branches after it and the ELSE value. A leading one leaves
+      // `CASE WHEN TRUE THEN v END`, which compares between variants as `v` does, and which
+      // ConstantFolding folds when `v` is a literal.
+      case CaseWhen(branches, _) if branches.exists(_._1 == TrueLiteral) =>
+        val (before, from) = branches.span(_._1 != TrueLiteral)
+        CaseWhen(before :+ from.head, None)
+      case c @ Coalesce(children) if children.exists(_.isInstanceOf[Literal]) =>
+        // A null literal is dropped, and a non-null literal ends the list.
+        val nonNull = children.filter {
+          case Literal(null, _) => false
+          case _ => true
+        }
+        val end = nonNull.indexWhere(_.isInstanceOf[Literal])
+        nonNull.take(if (end >= 0) end + 1 else nonNull.length) match {
+          case Seq() => Literal.create(null, c.dataType)
+          case Seq(only) => only
+          case kept => Coalesce(kept)
+        }
+      case n if n.nullIntolerant && n.children.exists {
+          case Literal(null, _) => true
+          case _ => false
+        } =>
+        Literal.create(null, n.dataType)
     }
   }
 

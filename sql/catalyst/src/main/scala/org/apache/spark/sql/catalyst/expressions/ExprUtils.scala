@@ -34,7 +34,7 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, Que
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
 import org.apache.spark.sql.types.{DataType, DoubleType, FileType, FloatType, MapType, StringType,
-  StructType, VariantType}
+  StructType, UserDefinedType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 object ExprUtils extends EvalHelper with QueryErrorsBase {
@@ -317,9 +317,18 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
    */
   def isTotalOperator(e: Expression): Boolean = e.isTotal
 
-  /** Whether `dt` is a FLOAT or a DOUBLE, or has one in it. */
-  private[catalyst] def holdsFloating(dt: DataType): Boolean =
-    dt.existsRecursively(t => t == FloatType || t == DoubleType)
+  /**
+   * Whether `dt` is a FLOAT or a DOUBLE, or has one in it, also in the SQL type of a
+   * user-defined type, e.g. one stored as an array of DOUBLE.
+   */
+  private[catalyst] def holdsFloating(dt: DataType): Boolean = dt.existsRecursively {
+    case u: UserDefinedType[_] => holdsFloating(u.sqlType)
+    case t => isFloatingScalar(t)
+  }
+
+  /** Whether `dt` is a FLOAT or a DOUBLE. */
+  private[catalyst] def isFloatingScalar(dt: DataType): Boolean =
+    dt == FloatType || dt == DoubleType
 
   /** Whether `l` is a zero of a FLOAT or a DOUBLE, which equals the zero of the other sign. */
   private[catalyst] def isFloatingZero(l: Literal): Boolean = (l.value, l.dataType) match {

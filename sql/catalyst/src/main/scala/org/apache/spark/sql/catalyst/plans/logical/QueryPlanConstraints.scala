@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.INFERRED_FILTER
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable
 import org.apache.spark.sql.internal.connector.InferredFilter
+import org.apache.spark.sql.types.DataType
 
 
 trait QueryPlanConstraints extends ConstraintHelper { self: LogicalPlan =>
@@ -95,6 +96,10 @@ private[catalyst] object ConstraintHelper {
   /** The most attributes of which [[zeroSignVariants]] tries both signs, 2^3 expressions. */
   val MAX_SIGNED_ZERO_BINDINGS = 3
 
+  /** The ids of the [[SIGNED_ZERO_BINDINGS]] of `constraint`, which are on its root. */
+  def zeroBindingsOf(constraint: Expression): Set[Long] =
+    constraint.getTagValue(SIGNED_ZERO_BINDINGS).getOrElse(Set.empty)
+
   // In two steps, as `transform` keeps a node that is equal to what its rule gives, and a zero
   // equals the one of the other sign: the zeros become attributes, which become the other zeros.
   private def negateZeros(e: Expression, ids: Set[Long]): Expression = {
@@ -152,10 +157,13 @@ private[catalyst] object ConstraintHelper {
   /**
    * Whether `simplified`, what a variant of `constraint` (see [[zeroSignVariants]]) simplified
    * to, still holds a FLOAT or DOUBLE zero that the substitution of a zero into `constraint` can
-   * have left: one that carries [[SIGNED_ZERO_LITERAL]], or one that is not a zero that
-   * `constraint` had before it (by its raw bits, which tell -0.0 from 0.0), e.g. one that a
-   * rule folded out of it or that lost its tag. A constraint with no zero bindings is not looked
-   * at, as it holds only the zeros of the plan.
+   * have left: a scalar zero that carries [[SIGNED_ZERO_LITERAL]], or one that is not a zero
+   * that `constraint` had before it (by its raw bits, which tell -0.0 from 0.0), e.g. one that a
+   * rule folded out of it or that lost its tag, or any non-null literal of a type with a FLOAT
+   * or DOUBLE in it that is not a scalar, e.g. `array(-0.0D)` folded from `array(d)`, as this
+   * does not look into its value, and [[sameWithSigns]] compares such literals by `==`, which
+   * takes `array(-0.0D)` and `array(0.0D)` as equal. A constraint with no zero bindings is not
+   * looked at, as it holds only the zeros of the plan.
    */
   def holdsSubstitutedZero(constraint: Expression, simplified: Expression): Boolean =
     holdsSubstitutedZero(constraint)(simplified)
@@ -173,21 +181,25 @@ private[catalyst] object ConstraintHelper {
         case l: Literal if ExprUtils.isFloatingZero(l) =>
           l.containsTag(SIGNED_ZERO_LITERAL) ||
             !written.contains((l.dataType, ExprUtils.zeroBits(l)))
+        case l: Literal => l.value != null && !ExprUtils.isFloatingScalar(l.dataType) &&
+          ExprUtils.holdsFloating(l.dataType)
         case _ => false
       }
     }
   }
 
   /**
-   * Whether `a` and `b` are semantically equal and have the same zeros by raw bits, since
-   * `semanticEquals` takes -0.0 and 0.0 as equal.
+   * Whether `a` and `b` are the same expression with the same zeros in the same places: equal as
+   * trees, without canonicalization, and with the same FLOAT and DOUBLE zeros, by raw bits, in
+   * the same order. Tree equality alone takes -0.0 and 0.0 as equal, and a comparison that
+   * reorders operands, as `semanticEquals` does, or ignores where each zero is, can take two
+   * variants that differ only in where a -0.0 sits as the same.
    */
   def sameWithSigns(a: Expression, b: Expression): Boolean = {
-    def zeros(e: Expression): Seq[(String, Long)] = e.collect {
-      case l: Literal if ExprUtils.isFloatingZero(l) =>
-        (l.dataType.catalogString, ExprUtils.zeroBits(l))
-    }.sorted
-    a.semanticEquals(b) && zeros(a) == zeros(b)
+    def zeros(e: Expression): Seq[(DataType, Long)] = e.collect {
+      case l: Literal if ExprUtils.isFloatingZero(l) => (l.dataType, ExprUtils.zeroBits(l))
+    }
+    a == b && zeros(a) == zeros(b)
   }
 }
 
