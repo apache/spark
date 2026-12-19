@@ -241,20 +241,31 @@ class UserDefinedFunction:
         # user-supplied kwargs against this positional parameter list so
         # the JVM-side ``_udf_param_N`` substitution sees the inputs in
         # the right order. Empty list when transpilation didn't happen.
+        self._try_transpile()
+
+    def _try_transpile(self) -> None:
+        """Set the transpiled options, or leave them empty so the UDF runs as interpreted Python.
+
+        Run at construction and again by ``asNondeterministic()``. A nondeterministic UDF keeps
+        only options that draw from ``random.random()`` (SPARK-57673): a plain Catalyst rewrite
+        could be folded, reordered or duplicated by the optimizer, discarding the nondeterminism
+        barrier, while ``rand`` is nondeterministic itself and keeps it.
+        """
+        self.transpiled = []
+        self._transpiled_param_names = []
+        self._transpiled_input_categories = []
+        self._positional_only_param_names = frozenset()
+        func = self.func
         from pyspark.sql import SparkSession
 
         session = SparkSession._instantiatedSession
 
-        # A nondeterministic UDF must not be transpiled: replacing it with a plain
-        # Catalyst expression would let the optimizer fold/reorder/duplicate it,
-        # discarding the nondeterminism barrier. (asNondeterministic() also clears
-        # any options set here, for the udf(f).asNondeterministic() ordering.)
         # Conf values are compared case-insensitively: `SET conf=True` stores
         # the literal "True", which would otherwise silently disable
         # transpilation (or mis-trigger the ANSI warning below).
         #
         # Each conf read is a JVM roundtrip, so keep the default construction
-        # path cheap: the experimental gate is only read for deterministic
+        # path cheap: the experimental gate is only read for
         # batched UDFs (the only shape we transpile), and the ANSI conf is only
         # read once the gate is known to be on. When ``default`` is given it is
         # passed through to ``RuntimeConfig.get`` so construction never depends
@@ -272,10 +283,8 @@ class UserDefinedFunction:
             return value is not None and value.lower() == "true"
 
         try:
-            transpile_enabled = (
-                deterministic
-                and evalType == PythonEvalType.SQL_BATCHED_UDF
-                and _conf_is_true("spark.sql.experimental.optimizer.transpilePyUDFs", "false")
+            transpile_enabled = self.evalType == PythonEvalType.SQL_BATCHED_UDF and _conf_is_true(
+                "spark.sql.experimental.optimizer.transpilePyUDFs", "false"
             )
             # Transpilation only attempts to reproduce ANSI-mode Spark SQL
             # semantics (no silent integer overflow, divide-by-zero raises,
@@ -308,7 +317,9 @@ class UserDefinedFunction:
                     self._transpiled_param_names,
                     self._transpiled_input_categories,
                     positional_only,
-                ) = _transpile_func(session, func, self.returnType)
+                ) = _transpile_func(
+                    session, func, self.returnType, allow_draws=not self.deterministic
+                )
                 self._positional_only_param_names = frozenset(positional_only)
                 if not self.transpiled:
                     detail = f": {errors}" if errors else ""
@@ -756,15 +767,9 @@ class UserDefinedFunction:
         # with 'deterministic' updated. See SPARK-23233.
         self._judf_placeholder = None
         self.deterministic = False
-        # A transpiled rewrite replaces the (now nondeterministic) Python UDF
-        # with a plain Catalyst expression, which the optimizer is free to
-        # fold, reorder, or duplicate -- discarding the nondeterminism barrier
-        # the caller just asked for. Drop any transpiled options so a
-        # nondeterministic UDF always runs as interpreted Python.
-        self.transpiled = []
-        self._transpiled_param_names = []
-        self._transpiled_input_categories = []
-        self._positional_only_param_names = frozenset()
+        # The deterministic options are plain rewrites the optimizer may fold, reorder or duplicate,
+        # dropping the barrier just asked for; retry as nondeterministic, keeping options that draw.
+        self._try_transpile()
         return self
 
 
