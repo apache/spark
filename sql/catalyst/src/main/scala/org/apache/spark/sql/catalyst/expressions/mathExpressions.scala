@@ -2194,7 +2194,7 @@ object WidthBucket {
       } else if (value >= upper) {
         numBucket + 1L
       } else {
-        (numBucket.toDouble * (value - lower) / (upper - lower)).toLong + 1L
+        bucketWithin(numBucket, min, value, max)
       }
     } else { // `min > max` case
       if (value > upper) {
@@ -2202,8 +2202,26 @@ object WidthBucket {
       } else if (value <= lower) {
         numBucket + 1L
       } else {
-        (numBucket.toDouble * (upper - value) / (upper - lower)).toLong + 1L
+        bucketWithin(numBucket, min, value, max)
       }
+    }
+  }
+
+  /**
+   * Returns the bucket, from 1 to `numBucket`, of a `value` from `start` (inclusive) to `end`
+   * (exclusive), where `end` may be less than `start`. A quotient that rounds up to `numBucket` is
+   * clamped, because `value` is before `end`.
+   */
+  private def bucketWithin(numBucket: Long, start: Double, value: Double, end: Double): Long = {
+    val width = end - start
+    val scaled = numBucket.toDouble * (value - start)
+    if (jl.Double.isInfinite(width) || jl.Double.isInfinite(scaled)) {
+      // Scaling by a power of two keeps the quotient. `numBucket` is at most 2^63 and `width` is
+      // less than 2^1025, so nothing overflows after scaling by 2^-65.
+      bucketWithin(
+        numBucket, Math.scalb(start, -65), Math.scalb(value, -65), Math.scalb(end, -65))
+    } else {
+      Math.min((scaled / width).toLong, numBucket - 1L) + 1L
     }
   }
 }
