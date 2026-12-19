@@ -396,6 +396,10 @@ private case class PostgresDialect()
 
   override def supportsJoin: Boolean = true
 
+  // Postgres may miss collation conflicts during planning if tables lack statistics.
+  override def getJoinValidationQuery(query: String): Option[String] =
+    Some(s"SELECT * FROM $query LIMIT 0")
+
   override def compileTableSample(sample: TableSampleInfo): Option[String] = {
     if (sample.withReplacement) return None
     Some(s"TABLESAMPLE ${sample.sampleMethod.toString.toUpperCase(Locale.ROOT)}" +

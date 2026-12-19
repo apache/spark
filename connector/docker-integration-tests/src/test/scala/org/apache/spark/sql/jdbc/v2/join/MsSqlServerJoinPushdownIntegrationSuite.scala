@@ -48,4 +48,29 @@ class MsSqlServerJoinPushdownIntegrationSuite
   override def dataPreparation(connection: Connection): Unit = {
     super.dataPreparation()
   }
+
+  override protected def supportsConflictingCollationJoin: Boolean = true
+
+  override protected def prepareConflictingCollationJoin(): (String, String) = {
+    val schema = quoteSchemaName(namespace)
+    withConnection { conn =>
+      Seq(
+        s"CREATE TABLE $schema.COLLATION_CI " +
+          "(ID INT, NAME VARCHAR(20) COLLATE Latin1_General_CI_AS)",
+        s"CREATE TABLE $schema.COLLATION_CS " +
+          "(ID INT, NAME VARCHAR(20) COLLATE Latin1_General_CS_AS)",
+        s"INSERT INTO $schema.COLLATION_CI VALUES (1, 'a'), (2, 'B'), (3, 'c')",
+        s"INSERT INTO $schema.COLLATION_CS VALUES (2, 'B'), (3, 'c'), (4, 'd')"
+      ).foreach(conn.prepareStatement(_).executeUpdate())
+    }
+    val sqlQuery =
+      s"""
+         |SELECT a.ID, b.ID FROM $catalogAndNamespace.COLLATION_CI a
+         |JOIN $catalogAndNamespace.COLLATION_CS b ON a.NAME = b.NAME
+         |""".stripMargin
+    val remoteQuery =
+      s"SELECT a.ID, b.ID FROM $schema.COLLATION_CI a " +
+        s"JOIN $schema.COLLATION_CS b ON a.NAME = b.NAME"
+    (sqlQuery, remoteQuery)
+  }
 }

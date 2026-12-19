@@ -44,4 +44,30 @@ class PostgresJoinPushdownIntegrationSuite
   override def dataPreparation(connection: Connection): Unit = {
     super.dataPreparation()
   }
+
+  override protected def supportsConflictingCollationJoin: Boolean = true
+
+  override protected def prepareConflictingCollationJoin(): (String, String) = {
+    val schema = quoteSchemaName(namespace)
+    withConnection { conn =>
+      Seq(
+        s"""CREATE TABLE $schema."collation_posix" (id INT, name VARCHAR(20) COLLATE "POSIX")""",
+        s"""CREATE TABLE $schema."collation_c" (id INT, name VARCHAR(20) COLLATE "C")""",
+        s"""INSERT INTO $schema."collation_posix" VALUES (1, 'a'), (2, 'B'), (3, 'c')""",
+        s"""INSERT INTO $schema."collation_c" VALUES (2, 'B'), (3, 'c'), (4, 'd')""",
+        // ANALYZE lets Postgres detect this collation conflict while planning.
+        s"""ANALYZE $schema."collation_posix"""",
+        s"""ANALYZE $schema."collation_c""""
+      ).foreach(conn.prepareStatement(_).executeUpdate())
+    }
+    val sqlQuery =
+      s"""
+         |SELECT a.id, b.id FROM $catalogAndNamespace.collation_posix a
+         |JOIN $catalogAndNamespace.collation_c b ON a.name = b.name
+         |""".stripMargin
+    val remoteQuery =
+      s"""SELECT a.id, b.id FROM $schema."collation_posix" a """ +
+        s"""JOIN $schema."collation_c" b ON a.name = b.name"""
+    (sqlQuery, remoteQuery)
+  }
 }

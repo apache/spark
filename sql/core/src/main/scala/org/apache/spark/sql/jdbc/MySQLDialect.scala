@@ -477,6 +477,9 @@ private case class MySQLDialect() extends JdbcDialect with SQLConfHelper with No
 
   override def supportsJoin: Boolean = true
 
+  override def getJoinValidationQuery(query: String): Option[String] =
+    Some(s"SELECT * FROM $query LIMIT 0")
+
   // ONLY_FULL_GROUP_BY (on by default) rejects an ORDER BY term that uses a column outside an
   // aggregate, unless that column is itself grouped or the term equals a GROUP BY expression.
   override def supportsTopN(
