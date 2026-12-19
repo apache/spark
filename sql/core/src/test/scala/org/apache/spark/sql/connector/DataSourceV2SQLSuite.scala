@@ -6032,6 +6032,25 @@ class DataSourceV2SQLSuiteV1Filter
       s"REPLACE TABLE testcat.$tblName(a INT, b INT GENERATED ALWAYS AS ($expr)) USING foo"
     checkUnresolvedRoutineException(tblName, tableDef, expr, routineName, createFirst = true)
   }
+
+  test("SPARK-62922: NULL scalar subquery in a string runtime filter on a partition column") {
+    val tbl = s"${catalogAndNamespace}tbl"
+    val dim = s"${catalogAndNamespace}dim"
+    withTable(tbl, dim) {
+      sql(s"CREATE TABLE $tbl (part STRING, data STRING) USING $v2Format PARTITIONED BY (part)")
+      sql(s"INSERT INTO $tbl VALUES ('abc', 'abc'), ('xyz', 'xyz')")
+      sql(s"CREATE TABLE $dim (pat STRING) USING $v2Format")
+      sql(s"INSERT INTO $dim VALUES ('ab')")
+      checkAnswer(
+        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
+          s"(SELECT max(pat) FROM $dim WHERE pat = 'missing'))"),
+        Seq.empty)
+      checkAnswer(
+        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
+          s"CAST(TRY_CAST((SELECT max(pat) FROM $dim) AS DATE) AS STRING))"),
+        Seq.empty)
+    }
+  }
 }
 
 @DataSourceV2Test
@@ -6086,6 +6105,32 @@ class DataSourceV2SQLSuiteV2Filter extends DataSourceV2SQLSuite {
       val numPartitions = batchScan.filteredPartitions.count(_.isDefined)
       assert(numPartitions == 1,
         s"Expected 1 partition after scalar subquery pruning, got $numPartitions")
+    }
+  }
+
+  test("SPARK-62922: NULL scalar subquery in a runtime filter on a partition column") {
+    val tbl = s"${catalogAndNamespace}tbl"
+    val dim = s"${catalogAndNamespace}dim"
+    withTable(tbl, dim) {
+      sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Format PARTITIONED BY (part)")
+      for (i <- 0 until 10) {
+        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
+      }
+      sql(s"CREATE TABLE $dim (val INT) USING $v2Format")
+
+      Seq(
+        s"part = (SELECT max(val) FROM $dim) OR part = 3",
+        s"NOT (part = (SELECT max(val) FROM $dim) AND part <> 3)").foreach { condition =>
+        val df = sql(s"SELECT * FROM $tbl WHERE $condition")
+        checkAnswer(df, Row(3, 3))
+
+        val batchScan = collect(df.queryExecution.executedPlan) {
+          case b: BatchScanExec => b
+        }.head
+        val numPartitions = batchScan.filteredPartitions.count(_.isDefined)
+        assert(numPartitions == 1,
+          s"Expected 1 partition after scalar subquery pruning, got $numPartitions")
+      }
     }
   }
 
