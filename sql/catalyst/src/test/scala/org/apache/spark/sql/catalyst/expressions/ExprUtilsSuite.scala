@@ -556,6 +556,55 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-XXXXX: canEvaluateUnconditionally: casts between booleans and numbers") {
+    val b = AttributeReference("b", BooleanType)()
+    def cast(e: Expression, to: DataType, mode: EvalMode.Value): Cast = Cast(e, to, None, mode)
+    val numericTypes = Seq[DataType](ByteType, ShortType, IntegerType, LongType, FloatType,
+      DoubleType, DecimalType(1, 0), DecimalType(10, 2), DecimalType(38, 0), DecimalType(38, 37))
+    // In every mode: a number to a boolean, and a boolean to a number of a type that holds 1.
+    for (mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY); t <- numericTypes) {
+      assert(ExprUtils.canEvaluateUnconditionally(
+        cast(AttributeReference("n", t)(), BooleanType, mode)), (t, mode))
+      assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, mode)), (t, mode))
+    }
+    val numbers = Seq[(DataType, Seq[Any])]((ByteType, Seq(Byte.MinValue, 0.toByte)),
+      (ShortType, Seq(Short.MaxValue, 0.toShort)), (IntegerType, Seq(Int.MinValue, 0)),
+      (LongType, Seq(Long.MinValue, 0L, Long.MaxValue)),
+      (FloatType, Seq(Float.NaN, -0.0f, 0.0f, Float.MinPositiveValue, Float.NegativeInfinity)),
+      (DoubleType, Seq(Double.NaN, -0.0, 0.0, Double.MinPositiveValue, Double.MaxValue)),
+      (DecimalType(38, 0), Seq(Decimal(BigDecimal("9" * 38)), Decimal(0))),
+      (DecimalType(38, 37), Seq(Decimal(BigDecimal("-9." + "9" * 37), 38, 37),
+        Decimal(BigDecimal("0." + "0" * 36 + "1"), 38, 37), Decimal(BigDecimal(0), 38, 37))))
+    numbers.foreach { case (t, values) =>
+      evalEach(t, values)(cast(_, BooleanType, EvalMode.ANSI))
+    }
+    numericTypes.foreach(t => evalEach(BooleanType, Seq(true, false))(cast(_, t, EvalMode.ANSI)))
+    // Equal numbers give equal booleans, also -0.0 and 0.0.
+    assert(cast(Literal(-0.0), BooleanType, EvalMode.ANSI).eval() == false)
+    assert(cast(Literal(-0.0f), BooleanType, EvalMode.ANSI).eval() == false)
+    // Not to a decimal without an integral digit in ANSI mode, where 1 overflows.
+    Seq(DecimalType(1, 1), DecimalType(38, 38)).foreach { t =>
+      assert(!ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.ANSI)), t)
+      intercept[ArithmeticException](cast(Literal(true), t, EvalMode.ANSI).eval())
+      assert(cast(Literal(true), t, EvalMode.LEGACY).eval() == null)
+      assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.LEGACY)), t)
+    }
+    // Also from and to a decimal of a negative scale
+    // (`spark.sql.legacy.allowNegativeScaleOfDecimal`), to which a boolean rounds to zero.
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      for (t <- Seq(DecimalType(3, -2), DecimalType(1, -36))) {
+        assert(ExprUtils.canEvaluateUnconditionally(
+          cast(AttributeReference("n", t)(), BooleanType, EvalMode.ANSI)), t)
+        assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.ANSI)), t)
+        evalEach(t, Seq(0L, 9L, 123L).filter(_ < math.pow(10, t.precision)).map(
+          Decimal.createUnsafe(_, t.precision, t.scale)))(cast(_, BooleanType, EvalMode.ANSI))
+        evalEach(BooleanType, Seq(true, false))(cast(_, t, EvalMode.ANSI))
+      }
+      assert(cast(Literal(true), DecimalType(3, -2), EvalMode.ANSI).eval() ==
+        Decimal.createUnsafe(0L, 3, -2))
+    }
+  }
+
   test("SPARK-60882: canEvaluateUnconditionally: substring and date and time fields") {
     val s = AttributeReference("s", StringType)()
     assert(ExprUtils.canEvaluateUnconditionally(Substring(s, Literal(2), Literal(3))))
@@ -696,6 +745,10 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     assert(castModes(dec, DoubleType) === all)
     assert(castModes(a, StringType) === all)
     assert(castModes(a, IntegerType) === Set(legacyMode, tryCast))
+    assert(castModes(a, BooleanType) === all)
+    assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(1, 0)) === all)
+    assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(1, 1)) ===
+      Set(legacyMode, tryCast))
     assert(castModes(s, LongType) === Set(legacyMode, tryCast))
     assert(castModes(s, DateType) === Set(legacyMode, tryCast))
     assert(castModes(date, TimestampType) === Set(tryCast))

@@ -574,6 +574,25 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       Some("l.x".attr === "r.y".attr))
   }
 
+  test("SPARK-XXXXX: a cast between a boolean and a number is inferred in ANSI mode") {
+    val ints = LocalRelation($"x".int, $"y".int)
+    val booleans = LocalRelation($"x".boolean, $"y".boolean)
+    Seq[(LocalRelation, Expression => Expression)](
+        (ints, Cast(_, BooleanType, evalMode = EvalMode.ANSI)),
+        (booleans, Cast(_, IntegerType, evalMode = EvalMode.ANSI) > 0),
+        (booleans, Cast(_, DecimalType(3, 2), evalMode = EvalMode.ANSI) > 0.5)).foreach {
+      case (relation, condition) =>
+        val query = relation.where($"x" === $"y" && condition($"y")).analyze
+        comparePlans(InferFiltersFromConstraints(query), relation.where(condition($"x") &&
+          IsNotNull($"x") && IsNotNull($"y") && $"x" === $"y" && condition($"y")).analyze)
+    }
+    // But not to a decimal without an integral digit, to which TRUE overflows.
+    val condition = (e: Expression) => Cast(e, DecimalType(2, 2), evalMode = EvalMode.ANSI) > 0.5
+    val query = booleans.where($"x" === $"y" && condition($"y")).analyze
+    comparePlans(InferFiltersFromConstraints(query), booleans.where(
+      IsNotNull($"x") && IsNotNull($"y") && $"x" === $"y" && condition($"y")).analyze)
+  }
+
   test("SPARK-61823: a constraint over a column that can fail is not inferred as a filter") {
     // `i` can fail as the cast does, and `j` as it reads `i`, also through the sample, the
     // projection and the filter above them. So no constraint over either, e.g. `i > 0` from
