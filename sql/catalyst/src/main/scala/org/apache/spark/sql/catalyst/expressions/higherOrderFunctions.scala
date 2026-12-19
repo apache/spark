@@ -664,7 +664,8 @@ case class ArraySort(
       secondElemVar.value.set(o2)
       val cmp = f.eval(inputRow)
       if (!allowNullComparisonResult && cmp == null) {
-        throw QueryExecutionErrors.comparatorReturnsNull(String.valueOf(o1), String.valueOf(o2))
+        throw QueryExecutionErrors.comparatorReturnsNull(
+          toSQLValue(o1, elementType), toSQLValue(o2, elementType))
       }
       cmp.asInstanceOf[Int]
     }

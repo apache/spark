@@ -1005,7 +1005,17 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
           Literal.create(Seq(3, null, 1), ArrayType(IntegerType)),
           (left, right) => Subtract(left, right)),
         condition = "COMPARATOR_RETURNS_NULL",
-        parameters = Map("firstValue" -> "null", "secondValue" -> "3")
+        parameters = Map("firstValue" -> "NULL", "secondValue" -> "3")
+      )
+
+      // A null element and a string element whose value is literally "null"
+      // should be distinguishable in the error message.
+      checkErrorInExpression[SparkException](
+        expression = arraySort(
+          Literal.create(Seq("null", null), ArrayType(StringType)),
+          (_, _) => Literal.create(null, IntegerType)),
+        condition = "COMPARATOR_RETURNS_NULL",
+        parameters = Map("firstValue" -> "NULL", "secondValue" -> "'null'")
       )
     }
   }
