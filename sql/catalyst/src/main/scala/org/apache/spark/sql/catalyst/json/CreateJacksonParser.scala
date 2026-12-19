@@ -19,9 +19,11 @@ package org.apache.spark.sql.catalyst.json
 
 import java.io.{ByteArrayInputStream, InputStream, InputStreamReader, Reader}
 import java.nio.channels.Channels
-import java.nio.charset.StandardCharsets
+import java.nio.charset.{Charset, StandardCharsets}
 
 import com.fasterxml.jackson.core.{JsonFactory, JsonParser}
+import org.apache.commons.io.ByteOrderMark
+import org.apache.commons.io.input.BOMInputStream
 import org.apache.hadoop.io.Text
 
 import org.apache.spark.sql.catalyst.InternalRow
@@ -47,6 +49,33 @@ object CreateJacksonParser extends Serializable {
     jsonFactory.createParser(record.getBytes, 0, record.getLength)
   }
 
+  // Fixed-endian Unicode charsets and UTF-8 do not strip a leading BOM in Java's CharsetDecoder
+  // (unlike endian-neutral UTF-16 and UTF-32, which consume the BOM to determine byte order).
+  // Decoding a leading BOM yields U+FEFF, which Jackson's ReaderBasedJsonParser rejects.
+  private def bomForCharset(charset: Charset): ByteOrderMark = charset.name() match {
+    case "UTF-8" => ByteOrderMark.UTF_8
+    case "UTF-16BE" => ByteOrderMark.UTF_16BE
+    case "UTF-16LE" => ByteOrderMark.UTF_16LE
+    case "UTF-32BE" => ByteOrderMark.UTF_32BE
+    case "UTF-32LE" => ByteOrderMark.UTF_32LE
+    case _ => null
+  }
+
+  private def bomLength(charset: Charset, bytes: Array[Byte], length: Int): Int = {
+    val bom = bomForCharset(charset)
+    if (bom == null || length < bom.length()) {
+      return 0
+    }
+    var i = 0
+    while (i < bom.length()) {
+      if (bytes(i) != bom.get(i).toByte) {
+        return 0
+      }
+      i += 1
+    }
+    bom.length()
+  }
+
   // Jackson parsers can be ranked according to their performance:
   // 1. Array based with actual encoding UTF-8 in the array. This is the fastest parser
   //    but it doesn't allow to set encoding explicitly. Actual encoding is detected automatically
@@ -63,11 +92,13 @@ object CreateJacksonParser extends Serializable {
       length: Int,
       legacyCharsets: Boolean,
       legacyErrorAction: Boolean): Reader = {
-    val bais = new ByteArrayInputStream(in, 0, length)
-    val byteChannel = Channels.newChannel(bais)
-    val decodingBufferSize = Math.min(length, 8192)
     val decoder = CharsetProvider.newDecoder(
       enc, legacyCharsets, legacyErrorAction, caller = "Jackson Parser")
+    val offset = bomLength(decoder.charset(), in, length)
+    val remaining = length - offset
+    val bais = new ByteArrayInputStream(in, offset, remaining)
+    val byteChannel = Channels.newChannel(bais)
+    val decodingBufferSize = Math.min(remaining, 8192)
     Channels.newReader(byteChannel, decoder, decodingBufferSize)
   }
 
@@ -87,7 +118,18 @@ object CreateJacksonParser extends Serializable {
   }
 
   def inputStream(enc: String, jsonFactory: JsonFactory, is: InputStream): JsonParser = {
-    jsonFactory.createParser(new InputStreamReader(is, enc))
+    val charset = Charset.forName(enc)
+    val bom = bomForCharset(charset)
+    val stream = if (bom != null) {
+      BOMInputStream.builder()
+        .setInputStream(is)
+        .setByteOrderMarks(bom)
+        .setInclude(false)
+        .get()
+    } else {
+      is
+    }
+    jsonFactory.createParser(new InputStreamReader(stream, charset))
   }
 
   def internalRow(jsonFactory: JsonFactory, row: InternalRow): JsonParser = {
