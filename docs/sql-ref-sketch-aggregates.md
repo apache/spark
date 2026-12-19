@@ -68,7 +68,7 @@ Sketches are compact data structures that summarize large datasets, supporting d
   * [approx_top_k_combine](#approx_top_k_combine)
   * [approx_top_k_estimate](#approx_top_k_estimate)
 * [Best Practices](#best-practices)
-  * [Choosing Between HLL and Theta Sketches](#choosing-between-hll-and-theta-sketches)
+  * [Choosing Between HLL, Theta, and Tuple Sketches](#choosing-between-hll-theta-and-tuple-sketches)
   * [Accuracy vs. Memory Trade-offs](#accuracy-vs-memory-trade-offs)
   * [Storing and Reusing Sketches](#storing-and-reusing-sketches)
 * [Common Use Cases and Examples](#common-use-cases-and-examples)
