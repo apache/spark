@@ -604,8 +604,8 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       assert(!ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.ANSI)), t)
       val overflow = cast(BoundReference(0, BooleanType, nullable = false), t, EvalMode.ANSI)
       intercept[ArithmeticException](overflow.eval(InternalRow(true)))
-      intercept[ArithmeticException](
-        GenerateUnsafeProjection.generate(Seq(overflow))(InternalRow(true)))
+      val projection = GenerateUnsafeProjection.generate(Seq(overflow))
+      intercept[ArithmeticException](projection(InternalRow(true)))
       assert(cast(Literal(true), t, EvalMode.LEGACY).eval() == null)
       assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.LEGACY)), t)
     }

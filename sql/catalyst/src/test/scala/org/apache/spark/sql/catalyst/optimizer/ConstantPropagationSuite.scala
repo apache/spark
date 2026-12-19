@@ -614,8 +614,9 @@ class ConstantPropagationSuite extends PlanTest {
       // Then the equalities are also ordered as since SPARK-60983: `i = 0`, after the conjunct
       // that the constants fold to TRUE, does not count as one that can fail, so the written
       // order is kept. `10 / zero` makes the condition fail to fold once `zero` is in. The
-      // conjunct reads `i` and `id` under an addition, which `ExprUtils.isTotalOperator` rejects
-      // in ANSI mode whatever its operands, so the constants fold the whole addition, to 2.
+      // conjunct reads `i` and `id` under an addition of INTs, which `ExprUtils.isTotalOperator`
+      // rejects in ANSI mode whatever the values of its operands, so the constants fold the whole
+      // addition, to 2.
       val withZero = projected.select($"s", $"id", $"x", $"i", Literal(0.0).as("zero"))
       checkOrdered(withZero,
         $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L &&
