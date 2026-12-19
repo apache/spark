@@ -158,6 +158,12 @@ class EquivalentExpressions(
   //   3. HigherOrderFunction: lambda functions operate in the context of local lambdas and can't
   //        be called outside of that scope, only always-evaluated arguments can be evaluated
   //        ahead of time.
+  //   4. `And`/`Or`/`In`: their short-circuit is on a value or a match, not on NULL, so the
+  //        nullable-guard rule does not apply; use all children.
+  //   5. Any other expression: use its children up to and including the first nullable one.
+  //        A child after a nullable child is evaluated only when the earlier child is not
+  //        NULL, so it is conditional like a branch of `If` / `CaseWhen` (SPARK-62644).
+  //        See `conditionalChildren`.
   // The caller has already applied `skipForShortcut`, so these cases are asked about the operand
   // that the peel lands on rather than about the `And`/`Or`/`In` above it.
   private def childrenToRecurse(expr: Expression): Seq[Expression] = expr match {
@@ -173,7 +179,34 @@ class EquivalentExpressions(
     // `updateExprTree` the input itself rather than the operand its peel lands on.
     case c: ConditionalExpression => c.alwaysEvaluatedInputs.map(skipForShortcut)
     case h: HigherOrderFunction => h.alwaysEvaluatedArguments
-    case other => other.children
+    // `And`/`Or`/`In` override the default `BinaryExpression.eval` and short-circuit on a
+    // value or a match, not on NULL: `And.eval` and `Or.eval` still evaluate the right
+    // child when the left is NULL, and `In.eval` still evaluates later list elements when
+    // an earlier one is NULL. The nullable-guard rule would be wrong for them, and their
+    // short-circuit is already handled by `skipForShortcut`.
+    case _: And | _: Or | _: In => expr.children
+    case other => conditionalChildren(other)
+  }
+
+  // A child after a nullable child is evaluated only when the earlier child is not NULL,
+  // like the branches of a conditional expression: the default `eval` and `nullSafeCodeGen`
+  // of `BinaryExpression` and `TernaryExpression` skip it when an earlier child is NULL.
+  // A common subexpression inside such a child must not be evaluated ahead of its guard,
+  // or a query can fail on rows where the guard skips it (SPARK-62644). Recurse into a
+  // conditional child only when it can be evaluated unconditionally, or when it equals an
+  // earlier child that is always evaluated, so it is evaluated anyway.
+  private def conditionalChildren(expr: Expression): Seq[Expression] = {
+    val children = expr.children
+    val firstNullable = children.indexWhere(_.nullable)
+    if (firstNullable < 0) {
+      children
+    } else {
+      val (alwaysEvaluated, conditional) = children.splitAt(firstNullable + 1)
+      alwaysEvaluated ++ conditional.filter { child =>
+        ExprUtils.canEvaluateUnconditionally(child) ||
+          alwaysEvaluated.exists(_.semanticEquals(child))
+      }
+    }
   }
 
   private def alwaysEvaluatedDefinitions(withExpr: With): Seq[Expression] = {
