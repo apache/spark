@@ -1309,6 +1309,41 @@ class Expression(google.protobuf.message.Message):
             self, oneof_group: typing_extensions.Literal["_plan_id", b"_plan_id"]
         ) -> typing_extensions.Literal["plan_id"] | None: ...
 
+    class UnresolvedNumericAggregate(google.protobuf.message.Message):
+        """Applies an aggregate function to columns of the input of an Aggregate relation, as
+        RelationalGroupedDataset.sum, avg, min and max do, for clients that cannot read the input
+        schema, for example inside a pipeline query function. Once the input is resolved, it expands
+        into one aggregate expression per column. Each named column must be numeric, otherwise the
+        analysis fails. With no named columns, every numeric column of the input is aggregated. It is
+        only valid as a top-level aggregate expression of an Aggregate relation that is not a pivot.
+        """
+
+        DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+        FUNCTION_NAME_FIELD_NUMBER: builtins.int
+        COL_NAMES_FIELD_NUMBER: builtins.int
+        function_name: builtins.str
+        """(Required) The name of the aggregate function: "avg", "max", "min" or "sum"."""
+        @property
+        def col_names(
+            self,
+        ) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+            """(Optional) The columns to aggregate, each parsed by 'parseAttributeName' in the server
+            side.
+            """
+        def __init__(
+            self,
+            *,
+            function_name: builtins.str = ...,
+            col_names: collections.abc.Iterable[builtins.str] | None = ...,
+        ) -> None: ...
+        def ClearField(
+            self,
+            field_name: typing_extensions.Literal[
+                "col_names", b"col_names", "function_name", b"function_name"
+            ],
+        ) -> None: ...
+
     class UnresolvedExtractValue(google.protobuf.message.Message):
         """Extracts a value or values from an Expression"""
 
@@ -1503,6 +1538,7 @@ class Expression(google.protobuf.message.Message):
     TYPED_AGGREGATE_EXPRESSION_FIELD_NUMBER: builtins.int
     SUBQUERY_EXPRESSION_FIELD_NUMBER: builtins.int
     DIRECT_SHUFFLE_PARTITION_ID_FIELD_NUMBER: builtins.int
+    UNRESOLVED_NUMERIC_AGGREGATE_FIELD_NUMBER: builtins.int
     EXTENSION_FIELD_NUMBER: builtins.int
     @property
     def common(self) -> global___ExpressionCommon: ...
@@ -1551,6 +1587,8 @@ class Expression(google.protobuf.message.Message):
     @property
     def direct_shuffle_partition_id(self) -> global___Expression.DirectShufflePartitionID: ...
     @property
+    def unresolved_numeric_aggregate(self) -> global___Expression.UnresolvedNumericAggregate: ...
+    @property
     def extension(self) -> google.protobuf.any_pb2.Any:
         """This field is used to mark extensions to the protocol. When plugins generate arbitrary
         relations they can add them here. During the planning the correct resolution is done.
@@ -1581,6 +1619,7 @@ class Expression(google.protobuf.message.Message):
         typed_aggregate_expression: global___TypedAggregateExpression | None = ...,
         subquery_expression: global___SubqueryExpression | None = ...,
         direct_shuffle_partition_id: global___Expression.DirectShufflePartitionID | None = ...,
+        unresolved_numeric_aggregate: global___Expression.UnresolvedNumericAggregate | None = ...,
         extension: google.protobuf.any_pb2.Any | None = ...,
     ) -> None: ...
     def HasField(
@@ -1626,6 +1665,8 @@ class Expression(google.protobuf.message.Message):
             b"unresolved_function",
             "unresolved_named_lambda_variable",
             b"unresolved_named_lambda_variable",
+            "unresolved_numeric_aggregate",
+            b"unresolved_numeric_aggregate",
             "unresolved_regex",
             b"unresolved_regex",
             "unresolved_star",
@@ -1679,6 +1720,8 @@ class Expression(google.protobuf.message.Message):
             b"unresolved_function",
             "unresolved_named_lambda_variable",
             b"unresolved_named_lambda_variable",
+            "unresolved_numeric_aggregate",
+            b"unresolved_numeric_aggregate",
             "unresolved_regex",
             b"unresolved_regex",
             "unresolved_star",
@@ -1714,6 +1757,7 @@ class Expression(google.protobuf.message.Message):
             "typed_aggregate_expression",
             "subquery_expression",
             "direct_shuffle_partition_id",
+            "unresolved_numeric_aggregate",
             "extension",
         ]
         | None
