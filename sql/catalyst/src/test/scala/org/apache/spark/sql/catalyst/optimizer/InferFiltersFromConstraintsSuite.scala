@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -921,6 +921,13 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     }
   }
 
+  test("SPARK-62902: the simplification does not hide an internal error") {
+    val error = intercept[SparkException] {
+      InferFiltersFromConstraints.simplifyConstraint(Or(InternalErrorOnEval(), $"x".int > 5))
+    }
+    assert(error.isInternalError, error)
+  }
+
   test("SPARK-62902: the rescue simplifies a copy until it no longer changes, with the rules " +
     "that it stands for") {
     val relation = LocalRelation($"x".int, $"y".double, $"id".long, $"w".int)
@@ -1018,8 +1025,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // The constraint inferred through `CAST(i AS DOUBLE) = y` is a constraint of the filter
     // below the one with the binding `i = 0`, which would fold it to FALSE. `y = -0.0` equals
     // `CAST(0 AS DOUBLE)`, but `CAST(-0.0 AS STRING) = '-0.0'` does not hold for the folded
-    // 0.0. Such a constraint is not one that the condition gives as written, so none of these
-    // is simplified, and no added filter drops the row that the written conditions keep.
+    // 0.0. Such a constraint is not one that the condition gives as written, so it is not
+    // simplified, and no added filter drops the row that the written conditions keep.
     val rel2 = LocalRelation($"i".int, $"y".double, $"z".double, $"w".int)
     val Seq(i, y, z2, w2) = rel2.output
     val stacked = rel2
@@ -1027,6 +1034,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       .where((failable(z2) && Cast(y, StringType) === "-0.0") || w2 > 0)
       .where(z2 > 0.0).analyze
     assertAddedKeepRow(stacked, Seq[Any](0, -0.0, 1.0, 0))
+    assert(!isRescued(stacked, w2 > 0))
     // ... and with the attribute on the left of the cast.
     val reversed = rel2
       .where(y === Cast(i, DoubleType) && i === 0)
@@ -1125,10 +1133,25 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val boundKey = rel.where(d === 1.0).groupBy(d)(d, max(y).as("y"), max(w).as("w")).analyze
     val Seq(d6, y6, w6) = boundKey.output
     assert(isRescued(boundKey.where((failable(y6) && d6 > 5.0) || w6 > 0).analyze, w6 > 0))
+    // ... and through the other operators that pass a column through with its values.
+    val passThrough: Seq[LogicalPlan => LogicalPlan] = Seq(
+      _.orderBy(d.asc), _.limit(10), _.sample(0.0, 0.5, withReplacement = true, seed = 1),
+      _.repartition(2), _.distribute(d)(2), _.as("sub"),
+      _.generate(Explode(CreateArray(Seq(Literal(1), Literal(2)))), outputNames = Seq("g")),
+      p => Deduplicate(Seq(d), p),
+      _.window(Seq(windowExpr(RowNumber(), windowSpec(Nil, Seq(d.asc), UnspecifiedFrame))
+        .as("rn")), Nil, Seq(d.asc)))
+    passThrough.foreach { wrap =>
+      val wrapped = wrap(rel.where(d === 1.0)).analyze
+      val Seq(d8, y8, w8) = Seq("d", "y", "w").map(n => wrapped.output.find(_.name == n).get)
+      assert(isRescued(wrapped.where((failable(y8) && d8 > 5.0) || w8 > 0).analyze, w8 > 0),
+        wrapped)
+    }
     // A binding of the null-extended side of an outer join does not hold for its rows: with
     // `k = 5` on the right of a left outer join, `(failable AND coalesce(k, 0) < 3) OR id >= 3`
     // holds for a left row without a match and with id < 3 where `failable` does, while `id >= 3`
-    // would drop it. With an inner join, it is used.
+    // would drop it. The constraints of the join leave that side out already, so the candidate
+    // is not there to be simplified. With an inner join, it is used.
     val lj = LocalRelation($"y".double, $"id".long, $"lk".long)
     val rj = LocalRelation($"rk".long, $"k".long)
     val Seq(ly, lid, lk) = lj.output
@@ -1965,4 +1988,14 @@ private case class SelfClone(child: Expression) extends UnaryExpression with Pre
     child.genCode(ctx)
   override protected def withNewChildInternal(newChild: Expression): SelfClone =
     copy(child = newChild)
+}
+
+/** A constant that raises an internal error when it is evaluated. */
+private case class InternalErrorOnEval() extends LeafExpression with Predicate {
+  override def foldable: Boolean = true
+  override def nullable: Boolean = false
+  override def eval(input: InternalRow): Any =
+    throw SparkException.internalError("evaluated")
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    throw SparkException.internalError("evaluated")
 }

@@ -22,7 +22,7 @@ import scala.collection.mutable.ListBuffer
 import scala.util.Try
 import scala.util.control.NonFatal
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.internal.{LogKeys}
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis._
@@ -2799,10 +2799,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
 
   /**
    * The conjuncts `a = literal` of the conditions of the Filters in `plan` that hold for its
-   * output rows: those below operators that output rows of their child, or of a join side that
-   * is not null-extended. A projection or an aggregate that does not keep `a` as it is outputs
-   * another attribute, which a condition above cannot refer to as `a`. Under any other operator,
-   * e.g. a union or an expand, there are none.
+   * output rows: those below operators that pass the column through with its values, e.g. a
+   * sort, a limit, an aggregate that groups by it, or a join side that is not null-extended. A
+   * projection or an aggregate that does not keep `a` as it is outputs another attribute, which
+   * a condition above cannot refer to as `a`. Under any other operator, e.g. a union or an
+   * expand, there are none. The join types mirror `Join.validConstraints`, which already leaves
+   * the constraints of a null-extended side out of the candidates.
    */
   private def writtenBindings(plan: LogicalPlan): Seq[Expression] = plan match {
     case Filter(condition, child) =>
@@ -2875,8 +2877,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * that does not differ from it is skipped early, as `canAdd` rejected it already. The result
    * carries no [[ConstraintHelper.SIGNED_ZERO_BINDINGS]], as it holds no substituted zero, while
    * a rewrite of its root may have copied those of `constraint` onto it. None also if
-   * [[hasFoldableBranchPart]] rejects `constraint`, or if anything throws, except an internal
-   * error.
+   * [[hasFoldableBranchPart]] rejects `constraint` (an operand whose evaluation throws counts as
+   * not constant there), or if anything else throws, except an internal error.
    *
    * That the result holds for a row with either sign rests on two things that are not checked
    * here. First, the simplification folds a part with no attribute to a literal, unless it fails
@@ -2915,7 +2917,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         }
       }
     } catch {
-      case e: SparkException if e.getCondition.startsWith("INTERNAL_ERROR") => throw e
+      case e: Throwable with SparkThrowable if e.isInternalError => throw e
       case NonFatal(_) => None
     }
     result.foreach(_.unsetTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS))
@@ -2961,7 +2963,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
           next
         }
       } catch {
-        case e: SparkException if e.getCondition.startsWith("INTERNAL_ERROR") => throw e
+        case e: Throwable with SparkThrowable if e.isInternalError => throw e
         case NonFatal(_) => None
       }
     }
