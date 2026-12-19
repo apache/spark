@@ -2783,21 +2783,28 @@ class MergeSubplansSuite extends PlanTest {
     }
   }
 
+  /** Sums `column` over a scan of `table` that was passed `id > lower`, `a > 0` and `b > 0`. */
+  private def rewritingSubquery(
+      table: TestRewritingTable,
+      column: String,
+      lower: Int): ScalarSubquery = {
+    val relation = DataSourceV2Relation.create(table, None, None)
+    val id = relation.output.find(_.name == "id").get
+    val a = relation.output.find(_.name == "a").get
+    val b = relation.output.find(_.name == "b").get
+    val attr = relation.output.find(_.name == column).get
+    val pushed = V2ScanRelationPushDown(
+      Project(Seq(id, a, b), Filter(And(And(id > lower, a > 0), b > 0), relation)))
+    ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+  }
+
   test("do not merge scans of a source that returns a rewritten filter") {
     // The source evaluates the filter on id and returns the two others as one rewritten filter.
     // Spark cannot tell which filters such a scan enforces, and takes none as fully pushed. The
-    // scans enforce different filters on id, which nothing above them evaluates, so one scan
-    // cannot replace both.
+    // scans enforce different filters on id, so one scan cannot replace both.
     val table = new TestRewritingTable
     val subqueries = Seq("a" -> 0, "b" -> 5).map { case (column, lower) =>
-      val relation = DataSourceV2Relation.create(table, None, None)
-      val id = relation.output.find(_.name == "id").get
-      val a = relation.output.find(_.name == "a").get
-      val b = relation.output.find(_.name == "b").get
-      val attr = relation.output.find(_.name == column).get
-      val pushed = V2ScanRelationPushDown(
-        Project(Seq(id, a, b), Filter(And(And(id > lower, a > 0), b > 0), relation)))
-      ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+      rewritingSubquery(table, column, lower)
     }
     subqueries.foreach { subquery =>
       assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
@@ -2809,6 +2816,30 @@ class MergeSubplansSuite extends PlanTest {
     }
     assert(evaluated.sortBy(_.mkString) == Seq(Seq("(id > 0)"), Seq("(id > 5)")),
       s"expected each scan to keep the filter that it evaluates:\n$optimized")
+  }
+
+  test("do not reuse a scan of a source that returns a rewritten filter for another scan") {
+    // As above, but the scans do not record the filters that they evaluate, so two scans that
+    // enforce different filters on id compare equal. They have no fully pushed filter to tell
+    // them apart either. Spark evaluates all filters of the query after such a scan, and these
+    // differ.
+    val table = new TestRewritingTable(recordsFilters = false)
+    val subqueries = Seq("a" -> 0, "b" -> 5).map { case (column, lower) =>
+      rewritingSubquery(table, column, lower)
+    }
+    val Seq(scan1, scan2) = subqueries.map(subquery => v2Scans(subquery.plan).head)
+    assert(scan1.canonicalized == scan2.canonicalized,
+      "the test needs two scans that compare equal")
+
+    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+    val evaluated = optimized.collectWithSubqueries {
+      case Filter(condition, _: DataSourceV2ScanRelation) =>
+        splitConjunctivePredicates(condition).map(_.sql).toSet
+    }
+    assert(evaluated.toSet == Set(
+      Set("(id > 0)", "(a > 0)", "(b > 0)"),
+      Set("(id > 5)", "(a > 0)", "(b > 0)")),
+      s"expected each scan to keep all filters of its subquery above it:\n$optimized")
   }
 
   test("SPARK-40259: do not merge DSv2 scans when a pushdown is merge-blocking") {
@@ -4049,9 +4080,10 @@ private class TestConjunctionReturningTable
 /**
  * Evaluates the filters on `id`, and returns the other filters that it is passed as one filter
  * that is equivalent to their conjunction without being one: `NOT (NOT f1 OR NOT f2)` for the
- * filters `f1` and `f2`. The scan records the filters that it evaluates.
+ * filters `f1` and `f2`. The scan records the filters that it evaluates when `recordsFilters` is
+ * set. Otherwise two scans compare equal whatever they evaluate.
  */
-private class TestRewritingTable
+private class TestRewritingTable(recordsFilters: Boolean = true)
   extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
@@ -4069,7 +4101,8 @@ private class TestRewritingTable
 
       override def pushedFilters: Array[Predicate] = Array.empty
 
-      override def build(): Scan = TestV2Scan(requiredSchema, evaluated.map(_.sql))
+      override def build(): Scan =
+        TestV2Scan(requiredSchema, if (recordsFilters) evaluated.map(_.sql) else Nil)
     }
 }
 
