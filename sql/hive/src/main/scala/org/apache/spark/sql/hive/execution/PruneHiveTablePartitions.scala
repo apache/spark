@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.FilterEstimation
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.execution.datasources.DataSourceStrategy
+import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, DataSourceUtils}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -63,8 +63,15 @@ private[sql] class PruneHiveTablePartitions(session: SparkSession)
           !f.exists(_.isInstanceOf[PythonUDF])
       }, relation.output)
     val partitionColumnSet = AttributeSet(relation.partitionCols)
+    // External UDFs might exist because this rule is applied before ``PlanExternalUDFs``.
+    // Check for them in the extracted filters, so that `(p = 1 AND ext(a) = 1) OR p = 2` still
+    // prunes by `p = 1 OR p = 2`. Filters with Python UDFs keep the check on the whole filter
+    // above, as before, so the driver does not evaluate the rest of their partition part either.
+    // A UDF over partition columns only, as in `(p = 1 AND ext(p) = 1) OR p = 2`, stays in what
+    // is extracted, so that filter prunes nothing.
     ExpressionSet(
-      normalizedFilters.flatMap(extractPredicatesWithinOutputSet(_, partitionColumnSet)))
+      normalizedFilters.flatMap(extractPredicatesWithinOutputSet(_, partitionColumnSet))
+        .filterNot(DataSourceUtils.containsWorkerUDF))
   }
 
   /**

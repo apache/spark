@@ -17,13 +17,23 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.sql.StatisticsCollectionTestBase
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BinaryOperator, Expression, IsNotNull, Literal}
+import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.api.python.PythonEvalType
+import org.apache.spark.sql.{Row, StatisticsCollectionTestBase}
+import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BinaryOperator, Expression, IsNotNull, Literal, PythonUDF}
+import org.apache.spark.sql.catalyst.plans.logical.{BatchEvalPython, Filter, LocalRelation}
+import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, FileScan}
+import org.apache.spark.sql.execution.externalUDF.ExternalUDFTestUtils
+import org.apache.spark.sql.execution.python.DummyUDF
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.internal.SQLConf.ADAPTIVE_EXECUTION_ENABLED
+import org.apache.spark.sql.types.StringType
 
-abstract class PrunePartitionSuiteBase extends StatisticsCollectionTestBase {
+abstract class PrunePartitionSuiteBase extends StatisticsCollectionTestBase
+  with ExternalUDFTestUtils {
 
   protected def format: String
 
@@ -73,6 +83,125 @@ abstract class PrunePartitionSuiteBase extends StatisticsCollectionTestBase {
             """.stripMargin, 2, "((p = '1') || (p = '2'))")
         }
       }
+    }
+  }
+
+  test("SPARK-63104: extracted partition filters with an external UDF do not prune partitions") {
+    withExternalUDF("ext") {
+      withTable("t") {
+        createPartitionedTable(3)
+
+        val udfOnPartition = "SELECT * FROM t WHERE ext(p) = 1"
+        val udfAndPartition = "SELECT * FROM t WHERE p = '1' AND ext(p) = 1"
+        // Only the part of the filter without the UDF prunes partitions: p = '1' OR p = '2'.
+        val udfOnDataInOr = "SELECT * FROM t WHERE (p = '1' AND ext(i) = 1) OR p = '2'"
+        // The UDF is over partition columns only, so nothing prunes partitions.
+        val udfOnPartitionInOr = "SELECT * FROM t WHERE (p = '1' AND ext(p) = 1) OR p = '2'"
+        Seq(udfOnPartition, udfAndPartition, udfOnDataInOr, udfOnPartitionInOr).foreach { query =>
+          assertFiltersByExternalUDF(sql(query).queryExecution.optimizedPlan)
+        }
+        // The conf has no effect with the in-memory catalog of PruneFileSourcePartitionsSuite.
+        Seq(true, false).foreach { metastorePruning =>
+          withSQLConf(SQLConf.HIVE_METASTORE_PARTITION_PRUNING.key -> metastorePruning.toString) {
+            assertPrunedPartitions(udfOnPartition, 3, "")
+            assertPrunedPartitions(udfAndPartition, 1, "(p = '1')")
+            // The scan shows no partition filter for the OR filters: they read the result of the
+            // UDF, so they stay above the operator that evaluates it.
+            assertPrunedPartitions(udfOnDataInOr, 2, "")
+            assertPrunedPartitions(udfOnPartitionInOr, 3, "")
+          }
+        }
+
+        // A metadata-only query lists the partitions on the driver too.
+        withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+          val plan = sql("SELECT max(p) FROM t WHERE ext(p) = 1").queryExecution.optimizedPlan
+          assert(plan.exists(_.isInstanceOf[LocalRelation]), plan)
+          assertFiltersByExternalUDF(plan)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63104: a filter with an external UDF needs the external UDF conf") {
+    withExternalUDF("ext", enabled = false) {
+      withTable("t") {
+        createPartitionedTable(2)
+        Seq(false, true).foreach { metadataOnly =>
+          withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> metadataOnly.toString) {
+            checkError(
+              exception = intercept[SparkUnsupportedOperationException] {
+                sql("SELECT max(p) FROM t WHERE ext(p) = 1").queryExecution.optimizedPlan
+              },
+              condition = "UNSUPPORTED_FEATURE.EXTERNAL_UDF",
+              parameters = Map(
+                "config" -> s"\"${StaticSQLConf.UNIFIED_UDF_EXECUTION_ENABLED.key}\""))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63104: a filter with a Python UDF is not used to prune or list partitions") {
+    // Only planned, so a Python UDF that cannot run is enough.
+    spark.sessionState.functionRegistry.createOrReplaceTempFunction("pyudf",
+      children => PythonUDF("pyudf", new DummyUDF, StringType, children,
+        PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = true),
+      "python_udf")
+    withUserDefinedFunction("pyudf" -> true) {
+      withTable("t") {
+        createPartitionedTable(3)
+        sql("ALTER TABLE t ADD PARTITION (p = 'b')")
+
+        Seq(true, false).foreach { metastorePruning =>
+          withSQLConf(SQLConf.HIVE_METASTORE_PARTITION_PRUNING.key -> metastorePruning.toString) {
+            assertPrunedPartitions(
+              "SELECT * FROM t WHERE (p = '1' AND pyudf(i) = '1') OR p = '2'", 4, "")
+            // Using `p = '1' OR CAST(p AS INT) = 2` would cast 'b' on the driver and fail, though
+            // no row reaches the cast.
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+              assertPrunedPartitions(
+                "SELECT * FROM t WHERE (p = '1' AND pyudf(i) = '1') OR CAST(p AS INT) = 2", 4, "")
+            }
+          }
+        }
+
+        // A metadata-only query lists the partitions on the driver.
+        withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+          val plan = sql("SELECT max(p) FROM t WHERE pyudf(p) = '1'").queryExecution.optimizedPlan
+          assert(plan.exists(_.isInstanceOf[LocalRelation]), plan)
+          // The filter stays, over the result of the Python UDF.
+          val results = plan.collect { case e: BatchEvalPython => e.resultAttrs }.flatten
+          assert(results.nonEmpty && plan.exists {
+            case Filter(condition, _) => condition.references.exists(results.contains)
+            case _ => false
+          }, plan)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63104: a metadata-only query with a Python UDF filter") {
+    assume(shouldTestPythonUDFs)
+    registerTestUDF(TestPythonUDF(name = "pyudf"), spark)
+    withUserDefinedFunction("pyudf" -> true) {
+      withTable("t") {
+        createPartitionedTable(2)
+        withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+          checkAnswer(sql("SELECT max(p) FROM t WHERE pyudf(p) = '1'"), Row("1"))
+        }
+      }
+    }
+  }
+
+  /** Creates table `t` with partitions p = '1' to p = 'n'; partition p = 'k' holds row i = k. */
+  private def createPartitionedTable(n: Int): Unit = {
+    sql(
+      s"""
+         |CREATE TABLE t(i INT, p STRING)
+         |USING $format
+         |PARTITIONED BY (p)""".stripMargin)
+    for (part <- 1 to n) {
+      sql(s"INSERT OVERWRITE TABLE t PARTITION (p='$part') SELECT $part")
     }
   }
 

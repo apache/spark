@@ -88,8 +88,15 @@ private[sql] object PruneFileSourcePartitions extends Rule[LogicalPlan] {
           }
         },
         logicalRelation.output)
-      val (partitionKeyFilters, _) = DataSourceUtils
-        .getPartitionFiltersAndDataFilters(partitionSchema, normalizedFilters)
+      // External UDFs might exist because this rule is applied before ``PlanExternalUDFs``.
+      // Check for them in the extracted filters, so that `(p = 1 AND ext(a) = 1) OR p = 2` still
+      // prunes by `p = 1 OR p = 2`. Filters with Python UDFs keep the check on the whole filter
+      // above, as before, so the driver does not evaluate the rest of their partition part either.
+      // A UDF over partition columns only, as in `(p = 1 AND ext(p) = 1) OR p = 2`, stays in what
+      // is extracted, so that filter prunes nothing.
+      val partitionKeyFilters = DataSourceUtils
+        .getPartitionFiltersAndDataFilters(partitionSchema, normalizedFilters)._1
+        .filterNot(DataSourceUtils.containsWorkerUDF)
 
       if (partitionKeyFilters.nonEmpty) {
         val prunedFileIndex = catalogFileIndex.filterPartitions(partitionKeyFilters)

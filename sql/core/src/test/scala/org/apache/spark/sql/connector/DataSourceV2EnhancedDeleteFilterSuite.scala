@@ -17,20 +17,22 @@
 
 package org.apache.spark.sql.connector
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.plans.logical.ReplaceData
 import org.apache.spark.sql.connector.catalog.{InMemoryPartitionPredicateDeleteCatalog, InMemoryPartitionPredicateDeleteTable}
 import org.apache.spark.sql.connector.expressions.PartitionFieldReference
 import org.apache.spark.sql.connector.expressions.filter.PartitionPredicate
 import org.apache.spark.sql.connector.write.RowLevelOperationTable
-import org.apache.spark.sql.execution.{QueryExecution, SparkPlan}
+import org.apache.spark.sql.execution.{CommandExecutionMode, QueryExecution, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DeleteFromTableExec, ReplaceDataExec, WriteDeltaExec}
+import org.apache.spark.sql.execution.externalUDF.{EchoExternalUDFWorker, ExternalUDFTestUtils}
 import org.apache.spark.sql.execution.joins.BaseJoinExec
 import org.apache.spark.sql.functions.udf
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{LongType, StructField, StructType}
+import org.apache.spark.sql.types.{LongType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.tags.DataSourceV2Test
 
@@ -41,7 +43,7 @@ import org.apache.spark.tags.DataSourceV2Test
  */
 @DataSourceV2Test
 class DataSourceV2EnhancedDeleteFilterSuite extends SharedSparkSession
-  with AdaptiveSparkPlanHelper {
+  with AdaptiveSparkPlanHelper with ExternalUDFTestUtils {
 
   import testImplicits._
 
@@ -333,6 +335,56 @@ class DataSourceV2EnhancedDeleteFilterSuite extends SharedSparkSession
       checkAnswer(
         sql(s"SELECT * FROM $deleteTableName"),
         Seq(Row(2, "hr", 200), Row(3, "software", 300)))
+    }
+  }
+
+  test("SPARK-63104: DELETE with an external UDF on a partition column is not metadata-only") {
+    // A metadata-only DELETE has the source evaluate its PartitionPredicate on the driver, and an
+    // external UDF runs only in a worker that the tasks start. The default worker specification
+    // starts no worker, so the test only plans the DELETE.
+    withExternalUDF("ext") {
+      withTable(deleteTableName) {
+        sql(s"CREATE TABLE $deleteTableName (pk INT, dep STRING, salary INT) " +
+          s"USING $v2Source PARTITIONED BY (dep)")
+        sql(s"INSERT INTO $deleteTableName VALUES (1, 'hr', 100), (2, 'software', 200)")
+
+        val delete = s"DELETE FROM $deleteTableName WHERE ext(dep) = 1"
+        val plan = spark.sessionState.executePlan(
+          spark.sessionState.sqlParser.parsePlan(delete), CommandExecutionMode.SKIP).optimizedPlan
+        assert(plan.isInstanceOf[ReplaceData], plan)
+        assertFiltersByExternalUDF(plan)
+      }
+    }
+  }
+
+  test("SPARK-63104: DELETE with an external UDF on a partition column needs the conf") {
+    withExternalUDF("ext", enabled = false) {
+      withTable(deleteTableName) {
+        sql(s"CREATE TABLE $deleteTableName (pk INT, dep STRING, salary INT) " +
+          s"USING $v2Source PARTITIONED BY (dep)")
+        sql(s"INSERT INTO $deleteTableName VALUES (1, 'hr', 100), (2, 'software', 200)")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql(s"DELETE FROM $deleteTableName WHERE ext(dep) = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.EXTERNAL_UDF",
+          parameters = Map("config" -> s"\"${StaticSQLConf.UNIFIED_UDF_EXECUTION_ENABLED.key}\""))
+      }
+    }
+  }
+
+  test("SPARK-63104: DELETE with an external UDF on a partition column deletes its rows") {
+    assume(EchoExternalUDFWorker.available, EchoExternalUDFWorker.unavailableMessage)
+    withExternalUDF("echo", EchoExternalUDFWorker.spec, StringType) {
+      withTable(deleteTableName) {
+        sql(s"CREATE TABLE $deleteTableName (pk INT, dep STRING, salary INT) " +
+          s"USING $v2Source PARTITIONED BY (dep)")
+        sql(s"INSERT INTO $deleteTableName VALUES " +
+          "(1, 'hr', 100), (2, 'hr', 200), (3, 'software', 300)")
+
+        assertDeleteWithRowLevel(s"DELETE FROM $deleteTableName WHERE echo(dep) = 'hr'")
+        checkAnswer(sql(s"SELECT * FROM $deleteTableName"), Row(3, "software", 300) :: Nil)
+      }
     }
   }
 
