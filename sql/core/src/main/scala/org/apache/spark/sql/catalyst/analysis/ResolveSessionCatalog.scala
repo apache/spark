@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.V1CommandUtils.supportsV1Command
 import org.apache.spark.sql.catalyst.catalog.{ClusterBySpec, HiveTableRelation}
@@ -380,6 +381,23 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
     case CreateUserDefinedFunction(
         ResolvedIdentifier(catalog, _), _, _, _, _, _, _, _, _, _, _, _, _) =>
       throw QueryCompilationErrors.missingCatalogCreateFunctionAbilityError(catalog)
+
+    case c: CreateProcedure => c.child match {
+      case ResolvedIdentifier(catalog, _) if isSessionCatalog(catalog) =>
+        CreateProcedureCommand(c.child, c.paramText, c.paramSchema, c.codeLiteral, c.comment,
+          c.collation, c.isDeterministic, c.language, c.ignoreIfExists, c.replace)
+      case ResolvedIdentifier(catalog, _) =>
+        throw new AnalysisException("UNSUPPORTED_PROCEDURE_CATALOG", Map("catalog" -> catalog.name))
+      case _ => c
+    }
+
+    case d: DropProcedure => d.child match {
+      case ResolvedIdentifier(catalog, _) if isSessionCatalog(catalog) =>
+        DropProcedureCommand(d.child, d.ifExists)
+      case ResolvedIdentifier(catalog, _) =>
+        throw new AnalysisException("UNSUPPORTED_PROCEDURE_CATALOG", Map("catalog" -> catalog.name))
+      case _ => d
+    }
   }
 
   private object CreateFunctionInSessionCatalog
