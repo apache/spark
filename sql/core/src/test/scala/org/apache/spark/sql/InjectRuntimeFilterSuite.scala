@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.InjectRuntimeFilter
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.connector.{CatalystFilterLimitDataSourceV2, CatalystFilterScanBuilder, RotatingLimitDataSourceV2, StorageFilterTestSource}
+import org.apache.spark.sql.connector.{CatalystFilterDataSourceV2, CatalystFilterLimitDataSourceV2, CatalystFilterScanBuilder, RotatingLimitDataSourceV2, StorageFilterTestSource}
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.execution.{FileSourceScanExec, InSubqueryExec, ProjectedBroadcastValueSubqueryExec, ReusedSubqueryExec, SubqueryBroadcastExec, SubqueryExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
@@ -1491,6 +1491,49 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }
   }
 
+  gridTest("inferred filters retain runtime bloom filter eligibility")(Seq(false, true)) {
+      cboEnabled =>
+    withSQLConf(
+        SQLConf.CBO_ENABLED.key -> cboEnabled.toString,
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "1",
+        SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> "10MB") {
+      val creation = spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.NEGATE_I_TO_J)
+        .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+        .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "10")
+        .option(CatalystFilterScanBuilder.REPORT_COLUMN_STATS, "true")
+        .load().filter("i > 7").select("j")
+      val application = spark.range(-100000L, 0L).selectExpr("CAST(id AS INT) AS k")
+      val query = creation.join(application, creation("j") === application("k"))
+      assert(getNumBloomFilters(query.queryExecution.optimizedPlan) == 1)
+      checkAnswer(query, Seq(Row(-8, -8), Row(-9, -9)))
+    }
+  }
+
+  test("inferred filters retain bloom filters after DPP is dropped") {
+    withDppTestConf(
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "false",
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true") {
+      withTempView("inferred_dpp_creation") {
+        spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+          .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+            CatalystFilterScanBuilder.NEGATE_I_TO_J)
+          .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+          .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "10")
+          .load().createOrReplaceTempView("inferred_dpp_creation")
+        val query = "SELECT * FROM (SELECT f5, SUM(a5) FROM bf5part GROUP BY f5) t " +
+          "JOIN inferred_dpp_creation v ON t.f5 = v.j WHERE v.i > 7"
+        assertRewroteWithBloomFilterForDroppedDpp(query)
+      }
+    }
+  }
+
   test("SPARK-60702: keep the dropped dpp filter of the key out of the bloom filter's creation " +
     "side") {
     // `q` is too small to take the bloom filter, so `b` takes it, and `q` is its creation side.
@@ -2372,6 +2415,30 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
       }
     } finally {
       conf.setConf(StaticSQLConf.UNIFIED_UDF_EXECUTION_ENABLED, unifiedUDFExecution)
+    }
+  }
+
+  test("do not add bloom filter that reads a file") {
+    // A runtime filter's subquery would evaluate the creation side again, and read its files
+    // again. No file is read here, as only the optimized plans are checked.
+    def read(column: String): String =
+      s"length(try_cast(cast(named_struct('uri', concat('file:///no/such/dir/', $column), " +
+        "'offset', cast(null as bigint), 'size', cast(null as bigint), " +
+        "'content_type', cast(null as string), 'checksum', cast(null as string)) as file) " +
+        "as string))"
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true",
+      SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
+      val queries = Seq(
+        // In a filter of the creation side.
+        s"select * from bf1 join bf2 on bf1.c1 = bf2.c2 where ${read("bf2.a2")} = 62",
+        // In the key of the creation side, in the join condition.
+        s"select * from bf1 join bf2 on bf1.c1 = ${read("bf2.c2")} where bf2.a2 = 62",
+        // In the key of the application side.
+        s"select * from bf1 join bf2 on ${read("bf1.c1")} = bf2.c2 where bf2.a2 = 62",
+        "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62")
+      assert(queries.map(q => getNumBloomFilters(sql(q).queryExecution.optimizedPlan)) ==
+        Seq(0, 0, 0, 1))
     }
   }
 

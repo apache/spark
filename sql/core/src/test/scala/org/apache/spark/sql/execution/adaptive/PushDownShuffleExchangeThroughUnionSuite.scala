@@ -2524,14 +2524,14 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
           .createOrReplaceTempView("huge")
         val sql =
           """SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v) rn FROM (
-            | SELECT /*+ REPARTITION(10000, k) */ k, v FROM small
+            | SELECT /*+ REPARTITION(1000, k) */ k, v FROM small
             | UNION ALL SELECT k, v FROM huge)""".stripMargin
 
         val expected = expectedResult(sql)
         val df = spark.sql(sql)
         checkAnswer(df, expected)
 
-        // The 10000-partition layout exceeds the plan's own scale and the config, so the union
+        // The 1000-partition layout exceeds the plan's own scale and the config, so the union
         // exchange stays above the union at the config's 200 partitions.
         val initial = aqeInitialPlan(df)
         assert(numShufflesOnUnion(initial) === 1,

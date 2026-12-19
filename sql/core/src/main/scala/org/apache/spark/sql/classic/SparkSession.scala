@@ -49,7 +49,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Exp
 import org.apache.spark.sql.catalyst.parser.{HybridParameterContext, NamedParameterContext, ParserInterface, PositionalParameterContext}
 import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession.applyAndLoadExtensions
 import org.apache.spark.sql.errors.SqlScriptingErrors
 import org.apache.spark.sql.execution._
@@ -693,34 +693,12 @@ class SparkSession private(
     // Even if args is empty, we need to detect and reject parameter markers in the SQL.
     val parsedPlan = if (args.nonEmpty) {
       // Resolve and validate parameter arguments
-      val paramMap = args.zipWithIndex.map { case (arg, idx) =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        val expr = arg match {
-          case literal: Literal =>
-            // Already a Literal expression from ResolveExecuteImmediate - use it directly
-            literal
-          case _ =>
-            // Raw value or Column - convert to expression using lit()
-            lit(arg).expr
-        }
-        name -> expr
-      }.toMap
-
-      val resolvedParams = resolveAndValidateParameters(paramMap)
-      val paramExpressions = args.indices.map { idx =>
-        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
-          paramNames(idx)
-        } else {
-          s"_pos_$idx"
-        }
-        resolvedParams(name)
-      }.toSeq
-
-      val paramContext = HybridParameterContext(paramExpressions, paramNames.toSeq)
+      val expressions = args.map {
+        case literal: Literal => literal
+        case arg => lit(arg).expr
+      }.toImmutableArraySeq
+      val paramContext = HybridParameterContext.prepare(
+        expressions, paramNames.toImmutableArraySeq)(resolveAndValidateParameters)
       val parsed = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
 
       // In legacy mode, wrap with GeneralParameterizedQuery for analyzer binding
@@ -925,6 +903,8 @@ class SparkSession private(
   private[sql] def applySchemaToPythonRDD(
       rdd: RDD[Array[Any]],
       schema: StructType): DataFrame = {
+    // A FILE in Python local data needs the same flag as in a query.
+    TypeUtils.failIfFileTypeDisabled(schema, sessionState.conf)
     val rowRdd = rdd.mapPartitions { iter =>
       val fromJava = python.EvaluatePython.makeFromJava(schema)
       iter.map(r => fromJava(r).asInstanceOf[InternalRow])
