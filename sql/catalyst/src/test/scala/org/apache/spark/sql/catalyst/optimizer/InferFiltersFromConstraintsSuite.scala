@@ -899,6 +899,9 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       assert(InferFiltersFromConstraints.simplifyConstraint(Or(throwing(), x > 5)).isEmpty)
       assert(InferFiltersFromConstraints.simplifiedForBothSigns(
         Or(And(Literal(false), x > 7), And(throwing(), x > 5)), _ => true).isEmpty)
+      // ... and with an error from `canAdd`, on what the constraint simplifies to.
+      assert(InferFiltersFromConstraints.simplifiedForBothSigns(
+        Or(And(Literal(false), x > 7), x > 5), _ => throw error()).isEmpty)
     }
     // In a plan, with an internal error in a branch, which the pre-check evaluates and constant
     // folding defers: nothing is rescued and nothing fails.
