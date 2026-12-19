@@ -7191,7 +7191,8 @@ object SQLConf {
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .doc("When true, SQL stored procedures can be created, dropped and called with " +
-        "CREATE PROCEDURE, DROP PROCEDURE and CALL.")
+        "CREATE PROCEDURE, DROP PROCEDURE and CALL, and their definitions can be shown with " +
+        "SHOW CREATE PROCEDURE and DESCRIBE PROCEDURE EXTENDED.")
       .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
