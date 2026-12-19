@@ -593,6 +593,20 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       IsNotNull($"x") && IsNotNull($"y") && $"x" === $"y" && condition($"y")).analyze)
   }
 
+  test("SPARK-XXXXX: a cast between a boolean and a number is inferred on the other side of a " +
+    "join in ANSI mode") {
+    val left = LocalRelation($"x".int)
+    val right = LocalRelation($"y".int)
+    val condition = (e: Expression) => Cast(e, BooleanType, evalMode = EvalMode.ANSI)
+    testConstraintsAfterJoin(
+      left.subquery("l"),
+      right.where(condition($"y")).subquery("r"),
+      left.where(IsNotNull($"x") && condition($"x")).subquery("l"),
+      right.where(IsNotNull($"y") && condition($"y")).subquery("r"),
+      Inner,
+      Some("l.x".attr === "r.y".attr))
+  }
+
   test("SPARK-61823: a constraint over a column that can fail is not inferred as a filter") {
     // `i` can fail as the cast does, and `j` as it reads `i`, also through the sample, the
     // projection and the filter above them. So no constraint over either, e.g. `i > 0` from

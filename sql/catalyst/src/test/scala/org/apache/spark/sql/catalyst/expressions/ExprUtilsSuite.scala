@@ -607,12 +607,23 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
         assert(ExprUtils.canEvaluateUnconditionally(
           cast(AttributeReference("n", t)(), BooleanType, EvalMode.ANSI)), t)
         assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.ANSI)), t)
-        evalEach(t, Seq(0L, 9L, 123L).filter(_ < math.pow(10, t.precision)).map(
-          Decimal.createUnsafe(_, t.precision, t.scale)))(cast(_, BooleanType, EvalMode.ANSI))
-        evalEach(BooleanType, Seq(true, false))(cast(_, t, EvalMode.ANSI))
+        for (mode <- Seq(EvalMode.ANSI, EvalMode.LEGACY)) {
+          evalEach(t, Seq(0L, 9L, 123L).filter(_ < math.pow(10, t.precision)).map(
+            Decimal.createUnsafe(_, t.precision, t.scale)))(cast(_, BooleanType, mode))
+          evalEach(BooleanType, Seq(true, false))(cast(_, t, mode))
+        }
+        // TRUE and FALSE both become 0 of that scale, e.g. 0E+2, with and without code generation.
+        for (value <- Seq(true, false)) {
+          val e = cast(BoundReference(0, BooleanType, nullable = false), t, EvalMode.ANSI)
+          val row = InternalRow(value)
+          Seq(e.eval(row).asInstanceOf[Decimal],
+              GenerateUnsafeProjection.generate(Seq(e))(row).getDecimal(0, t.precision, t.scale))
+            .foreach { d =>
+              assert(d.toJavaBigDecimal.signum == 0 && d.toJavaBigDecimal.scale == t.scale,
+                (t, value, d))
+            }
+        }
       }
-      assert(cast(Literal(true), DecimalType(3, -2), EvalMode.ANSI).eval() ==
-        Decimal.createUnsafe(0L, 3, -2))
     }
   }
 
