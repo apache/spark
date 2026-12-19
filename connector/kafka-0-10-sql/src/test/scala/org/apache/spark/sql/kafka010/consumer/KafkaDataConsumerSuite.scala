@@ -27,6 +27,7 @@ import scala.util.Random
 
 import org.apache.kafka.clients.admin.{Admin, AdminClientConfig, RecordsToDelete}
 import org.apache.kafka.clients.consumer.ConsumerConfig._
+import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.serialization.ByteArrayDeserializer
 import org.scalatest.PrivateMethodTester
@@ -34,7 +35,8 @@ import org.scalatest.PrivateMethodTester
 import org.apache.spark.{SparkConf, TaskContext, TaskContextImpl}
 import org.apache.spark.kafka010.KafkaDelegationTokenTest
 import org.apache.spark.sql.kafka010.{KafkaIllegalStateException, KafkaTestUtils, RecordBuilder}
-import org.apache.spark.sql.kafka010.consumer.KafkaDataConsumer.CacheKey
+import org.apache.spark.sql.kafka010.consumer.KafkaDataConsumer.{AvailableOffsetRange, CacheKey,
+  UNKNOWN_OFFSET}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.ResetSystemProperties
 
@@ -397,6 +399,41 @@ class KafkaDataConsumerSuite
       assertFetchedDataPoolStatistic(fetchedDataPool, expectedNumCreated = 1, expectedNumTotal = 1)
 
       consumer2.release()
+    }
+  }
+
+  test("SPARK-62928: fetch skips the offset range lookup for contiguous offsets") {
+    val topic = "topic" + Random.nextInt()
+    testUtils.createTopic(topic, 1)
+    testUtils.sendMessages(topic, (0 until 10).map(_.toString).toArray)
+    val consumer = new InternalKafkaConsumer(new TopicPartition(topic, 0), getKafkaParams())
+    try {
+      val (records, _, range) = consumer.fetch(0, 10000)
+      assert(records.asScala.map(_.offset) === (0L until 10L))
+      assert(range === AvailableOffsetRange(UNKNOWN_OFFSET, UNKNOWN_OFFSET))
+    } finally {
+      consumer.close()
+    }
+  }
+
+  test("SPARK-62928: fetch looks up the offset range for an offset gap") {
+    val topic = "topic" + Random.nextInt()
+    testUtils.createTopic(topic, 1)
+    // Each transaction writes one record and one commit marker: offsets 0-1 and 2-3.
+    testUtils.withTransactionalProducer { producer =>
+      (0 until 2).foreach { i =>
+        producer.beginTransaction()
+        producer.send(new ProducerRecord[String, String](topic, i.toString)).get()
+        producer.commitTransaction()
+      }
+    }
+    val consumer = new InternalKafkaConsumer(new TopicPartition(topic, 0), getKafkaParams())
+    try {
+      val (records, _, range) = consumer.fetch(1, 10000)
+      assert(records.asScala.map(_.offset) === Seq(2L))
+      assert(range === AvailableOffsetRange(0, 4))
+    } finally {
+      consumer.close()
     }
   }
 

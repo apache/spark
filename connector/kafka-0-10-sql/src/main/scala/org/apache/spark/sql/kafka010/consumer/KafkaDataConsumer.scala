@@ -76,6 +76,11 @@ private[kafka010] class InternalKafkaConsumer(
    * some messages but all of them are not visible messages (either transaction messages,
    * or aborted messages when `isolation.level` is `read_committed`).
    *
+   * It also returns the available offset range at the time of the poll. The range is only needed
+   * when the list is empty or its offsets have a gap, so when the list holds contiguous offsets
+   * starting at `offset`, the range is not looked up and both of its offsets are `UNKNOWN_OFFSET`.
+   * This saves two ListOffsets requests to the broker per poll.
+   *
    * @throws OffsetOutOfRangeException if `offset` is out of range.
    * @throws TimeoutException if the consumer position is not changed after polling. It means the
    *                          consumer polls nothing before timeout.
@@ -90,7 +95,13 @@ private[kafka010] class InternalKafkaConsumer(
     logDebug(s"Polled $groupId ${p.partitions()}  ${r.size}")
     val offsetAfterPoll = consumer.position(topicPartition)
     logDebug(s"Offset changed from $offset to $offsetAfterPoll after polling")
-    val range = getAvailableOffsetRange()
+    val isContiguous = !r.isEmpty && r.get(0).offset == offset &&
+      r.get(r.size - 1).offset - offset + 1 == r.size
+    val range = if (isContiguous) {
+      AvailableOffsetRange(UNKNOWN_OFFSET, UNKNOWN_OFFSET)
+    } else {
+      getAvailableOffsetRange()
+    }
     val fetchedData = (r, offsetAfterPoll, range)
     if (r.isEmpty) {
       // We cannot fetch anything after `poll`. Two possible cases:
@@ -159,7 +170,9 @@ private[kafka010] class InternalKafkaConsumer(
  *                                 should check if the pre-fetched data is still valid.
  * @param _offsetAfterPoll the Kafka offset after calling `poll`. We will use this offset to
  *                           poll when `records` is drained.
- * @param _availableOffsetRange the available offset range in Kafka when polling the records.
+ * @param _availableOffsetRange the available offset range in Kafka when polling the records, or
+ *                              `UNKNOWN_OFFSET` for both offsets when the polled records have
+ *                              contiguous offsets (see `InternalKafkaConsumer.fetch`).
  */
 private[consumer] case class FetchedData(
     private var _records: ju.ListIterator[ConsumerRecord[Array[Byte], Array[Byte]]],
@@ -653,6 +666,9 @@ private[kafka010] class KafkaDataConsumer(
       // available offset. Hence we need to handle offset mismatch.
       if (record.offset > offset) {
         val (earliestOffset, _) = fetchedData.availableOffsetRange
+        // A gap means the poll was not contiguous, so `fetch` looked up the range.
+        assert(earliestOffset != UNKNOWN_OFFSET,
+          s"Unknown available offset range for an offset gap from $offset to ${record.offset}")
         if (earliestOffset <= offset) {
           // `offset` is still valid but the corresponding message is invisible. We should skip it
           // and jump to `record.offset`. Here we move `fetchedData` back so that the next call of
