@@ -2861,6 +2861,15 @@ class Analyzer(
         c.copy(
           procedure = ResolvedBoundProcedure(catalog, ident, boundProcedure),
           args = rearrangedArgs)
+      case c @ Call(ResolvedSQLProcedure(catalog, ident), args, _)
+          if args.forall(_.resolved) =>
+        val procedure = v1SessionCatalog.getProcedure(ident.asFunctionIdentifier)
+        val parameters = procedure.inputParameters
+        val rearrangedArgs = NamedParametersSupport.rearrangeProcedureParameters(
+          procedure.ident, parameters, args, SQLConf.get.resolver)
+        c.copy(
+          procedure = ResolvedBoundSQLProcedure(catalog, ident, procedure, parameters),
+          args = rearrangedArgs)
     }
 
     private def extractInputType(args: Seq[Expression]): StructType = {

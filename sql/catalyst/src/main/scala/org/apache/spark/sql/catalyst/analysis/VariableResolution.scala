@@ -160,10 +160,11 @@ class VariableResolution(
   def lookupVariable(nameParts: Seq[String]): Option[VariableReference] = {
     val namePartsCaseAdjusted = normalizeNameParts(nameParts)
 
-    lookupScriptLocal(nameParts, namePartsCaseAdjusted)
+    val variable = lookupScriptLocal(nameParts, namePartsCaseAdjusted)
       .orElse(lookupSuppliedLocal(nameParts, namePartsCaseAdjusted))
       .orElse(lookupUnqualifiedSuppliedLocal(nameParts, namePartsCaseAdjusted))
       .orElse(lookupSession(nameParts, namePartsCaseAdjusted))
+    variable
   }
 
   // If variable name is qualified with session.<varName> treat it as a session variable.

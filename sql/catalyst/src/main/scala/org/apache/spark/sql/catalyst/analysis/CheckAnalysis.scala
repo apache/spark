@@ -1192,6 +1192,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                     throw QueryCompilationErrors.subqueryInCallError(
                       procedure.name, subquery.origin)
                   }
+              case procedure: ResolvedBoundSQLProcedure
+                  if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
+                c.args.iterator
+                  .filter(_.containsPattern(PLAN_EXPRESSION))
+                  .flatMap(_.collectFirst { case s: SubqueryExpression => s })
+                  .nextOption()
+                  .foreach { subquery =>
+                    throw QueryCompilationErrors.subqueryInCallError(
+                      procedure.procedure.ident.funcName, subquery.origin)
+                  }
               // The legacy config is set. An unbound procedure has failed the analysis above.
               case _ =>
             }

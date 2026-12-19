@@ -23,7 +23,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction.{mapper, propertiesToFunctionResources, INDEX_LENGTH}
-import org.apache.spark.sql.connector.catalog.procedures.Procedure
+import org.apache.spark.sql.connector.catalog.procedures.{Procedure, ProcedureParameter}
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 
@@ -45,6 +45,19 @@ trait StoredProcedure extends Procedure {
   def getCreateTime: Date = new Date(createTimeMs)
   def getSQLConfigs: Map[String, String] = UserDefinedFunction.propertiesToSQLConfigs(properties)
   def toCatalogFunction: CatalogFunction = StoredProcedure.toCatalogFunction(this)
+
+  def inputParameters: Seq[ProcedureParameter] = inputParam.toSeq.flatMap(_.fields).map { field =>
+    val StoredProcedureArg(name, dataType, _, mode, default, comment) = field
+    if (mode.exists(_ != Mode.IN)) {
+      throw new AnalysisException(
+        errorClass = "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE",
+        messageParameters = Map("parameterName" -> name, "mode" -> mode.get.toString))
+    }
+    val builder = ProcedureParameter.in(name, dataType)
+    default.foreach(builder.defaultValue)
+    comment.foreach(builder.comment)
+    builder.build()
+  }
 }
 
 /** The catalog representation of a SQL procedure; execution is supplied by the SQL layer. */

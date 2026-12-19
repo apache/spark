@@ -888,6 +888,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
           Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
             Row("Parameters:  ()")))
         sql("CREATE PROCEDURE default.connector_proc() BEGIN SELECT 200; END")
+        checkAnswer(sql("CALL spark_catalog.default.connector_proc()"), Row(100))
         checkAnswer(sql("DESCRIBE PROCEDURE spark_catalog.default.connector_proc"),
           Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
             Row("Parameters:  ()")))

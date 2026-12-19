@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.command
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.ResolvedIdentifier
@@ -59,6 +59,38 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
         FunctionIdentifier("off_proc", Some("default"))))
     } finally {
       sql("DROP PROCEDURE IF EXISTS off_proc")
+    }
+  }
+
+  test("not null IN parameters reject null arguments before executing the body") {
+    sql("DECLARE VARIABLE null_test INT DEFAULT 0")
+    sql("CREATE PROCEDURE ddl_proc(a INT NOT NULL) " +
+      "BEGIN SET session.null_test = 1; END")
+    try {
+      val error = intercept[SparkException] { sql("CALL ddl_proc(NULL)") }
+      assert(error.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      assert(error.getMessageParameters.get("parameterName") == "a")
+      assert(error.getMessageParameters.get("procedureName") == "ddl_proc")
+      val nestedError = intercept[SparkException] { sql("BEGIN CALL ddl_proc(NULL); END") }
+      assert(nestedError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      assert(nestedError.getMessageParameters.get("procedureName") == "ddl_proc")
+      checkAnswer(sql("SELECT session.null_test"), Row(0))
+      sql("CALL ddl_proc(2)")
+      checkAnswer(sql("SELECT session.null_test"), Row(1))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS null_test")
+    }
+  }
+
+  test("not null IN parameters reject null assignments in the body") {
+    sql("CREATE PROCEDURE ddl_proc(a INT NOT NULL) BEGIN SET a = NULL; END")
+    try {
+      val error = intercept[SparkException] { sql("CALL ddl_proc(1)") }
+      assert(error.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      assert(error.getMessageParameters.get("parameterName") == "a")
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
     }
   }
 
@@ -139,6 +171,122 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
       sql("DROP PROCEDURE IF EXISTS ddl_proc")
     } finally {
       sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("EXIT handler in a called procedure leaves its body on every loop iteration") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      sql("DECLARE VARIABLE handler_count INT DEFAULT 0")
+      try {
+        sql("""CREATE PROCEDURE ddl_proc()
+          |BEGIN
+          |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+          |    SET session.handler_count = session.handler_count + 1;
+          |  SELECT 1 / 0;
+          |  SET session.handler_count = session.handler_count + 100;
+          |END""".stripMargin)
+        sql("""BEGIN
+          |  FOR r AS (SELECT * FROM VALUES (1), (2) t(x)) DO
+          |    CALL ddl_proc();
+          |  END FOR;
+          |END""".stripMargin)
+        checkAnswer(sql("SELECT session.handler_count"), Row(2))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS ddl_proc")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS handler_count")
+      }
+    }
+  }
+
+  test("procedure result names use aliases and written variable names") {
+    sql("DECLARE VARIABLE result_name_session INT DEFAULT 2")
+    try {
+      val outside = sql("SELECT session.result_name_session + 1").schema.fieldNames.head
+      assert(outside.toLowerCase(java.util.Locale.ROOT).contains("variablereference("))
+      val identifierName =
+        sql("SELECT IDENTIFIER('session.result_name_session')").schema.fieldNames.head
+      assert(identifierName.toLowerCase(java.util.Locale.ROOT).startsWith("variablereference("))
+      val cases = Seq(
+        ("p", "p", 1),
+        ("p + 1 AS result", "result", 2),
+        ("local_name", "local_name", 3),
+        ("session.result_name_session + 1 AS result", "result", 3))
+      cases.foreach { case (expression, name, value) =>
+        sql(s"""CREATE OR REPLACE PROCEDURE ddl_proc(p INT)
+          |BEGIN
+          |  DECLARE local_name INT DEFAULT 3;
+          |  SELECT $expression;
+          |END""".stripMargin)
+        val result = sql("CALL ddl_proc(1)")
+        assert(result.schema.fieldNames.toSeq == Seq(name))
+        checkAnswer(result, Row(value))
+      }
+      assert(sql("SELECT session.result_name_session + 1").schema.fieldNames.head == outside)
+      assert(sql("SELECT IDENTIFIER('session.result_name_session')").schema.fieldNames.head ==
+        identifierName)
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS result_name_session")
+    }
+  }
+
+  test("aliased procedure result columns have stable names") {
+    try {
+      sql("CREATE PROCEDURE ddl_proc(a INT) BEGIN SELECT a + 1 AS result; END")
+      val first = sql("CALL ddl_proc(1)").schema
+      val second = sql("CALL ddl_proc(2)").schema
+      assert(first == second)
+      assert(first.fieldNames.toSeq == Seq("result"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("procedure result names do not expose session variable values") {
+    sql("DECLARE VARIABLE result_var INT DEFAULT 1")
+    try {
+      sql("CREATE PROCEDURE ddl_proc() BEGIN SELECT result_var + 1 AS result; END")
+      val first = sql("CALL ddl_proc()").schema
+      sql("SET VAR result_var = 2")
+      val second = sql("CALL ddl_proc()").schema
+      assert(first == second)
+      assert(first.fieldNames.toSeq == Seq("result"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS result_var")
+    }
+  }
+
+  test("CALL rejects OUT and INOUT parameters") {
+    for (mode <- Seq("OUT", "INOUT")) {
+      try {
+        sql(s"CREATE PROCEDURE ddl_proc($mode value INT) BEGIN END")
+        checkError(
+          exception = intercept[AnalysisException] { sql("CALL ddl_proc(1)") },
+          condition = "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE",
+          parameters = Map("parameterName" -> "value", "mode" -> mode))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      }
+    }
+  }
+
+  test("a handler in a called procedure resolves a shadowing local before the parameter") {
+    sql(
+      """CREATE PROCEDURE proc_shadow(IN x INT) BEGIN
+        |  DECLARE x INT DEFAULT 10;
+        |  BEGIN
+        |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |      SELECT x AS local_x, proc_shadow.x AS param_x;
+        |    SELECT 1 / 0;
+        |  END;
+        |END""".stripMargin)
+    try {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        checkAnswer(sql("CALL proc_shadow(4)"), Row(10, 4))
+      }
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS proc_shadow")
     }
   }
 

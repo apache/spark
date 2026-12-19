@@ -21,6 +21,7 @@ import javax.annotation.concurrent.GuardedBy
 
 import scala.collection.mutable
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{FakeSystemCatalog, ResolvedIdentifier}
 import org.apache.spark.sql.catalyst.expressions.Literal
@@ -131,8 +132,18 @@ case class SQLStoredProcedureVariableDefinition(
     override val identifier: Identifier,
     override val defaultValueSQL: String,
     override val currentValue: Literal,
-    paramType: Mode)
+    paramType: Mode,
+    nullable: Boolean = true)
   extends VariableDefinitionBase(identifier, defaultValueSQL, currentValue) {
+  if (!nullable && currentValue.value == null) {
+    throw new SparkException(
+      errorClass = "SQL_PROCEDURE_PARAMETER_NOT_NULL",
+      messageParameters = Map(
+        "procedureName" -> identifier.namespace().last,
+        "parameterName" -> identifier.name()),
+      cause = null)
+  }
+
   override def withNewValue(
       identifier: Identifier,
       value: Literal): SQLStoredProcedureVariableDefinition =
