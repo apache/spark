@@ -1736,20 +1736,138 @@ class SessionCatalog(
    *                        in the specified database.
    */
   def createFunction(funcDefinition: CatalogFunction, ignoreIfExists: Boolean): Unit = {
+    requireValidFunctionClass(funcDefinition)
     val qualifiedIdent = qualifyIdentifier(funcDefinition.identifier)
     val db = qualifiedIdent.database.get
     requireDbExists(db)
     val newFuncDefinition = funcDefinition.copy(identifier = qualifiedIdent)
+    if (procedureExists(qualifiedIdent)) {
+      throw routineKindConflict(qualifiedIdent, "function", "procedure")
+    }
     if (!functionExists(qualifiedIdent)) {
       try {
         externalCatalog.createFunction(db, newFuncDefinition)
       } catch {
         case e: FunctionAlreadyExistsException if ignoreIfExists =>
-          // Ignore the exception as ignoreIfNotExists is set to true
+          if (procedureExists(qualifiedIdent)) {
+            throw routineKindConflict(qualifiedIdent, "function", "procedure")
+          }
       }
     } else if (!ignoreIfExists) {
       throw new FunctionAlreadyExistsException(Seq(db, qualifiedIdent.funcName))
     }
+  }
+
+  private def requireValidFunctionClass(function: CatalogFunction): Unit = {
+    if (StoredProcedure.isSQLProcedure(function.className)) {
+      throw new AnalysisException(
+        errorClass = "RESERVED_ROUTINE_CLASS",
+        messageParameters = Map("className" -> function.className))
+    }
+  }
+
+  // Procedures and functions share the metastore function namespace, but never resolve as
+  // the other kind of routine. IF NOT EXISTS does not hide a cross-kind name collision.
+  private def routineKindConflict(
+      name: FunctionIdentifier,
+      newKind: String,
+      existingKind: String): AnalysisException = {
+    new FunctionAlreadyExistsException(
+      errorClass = if (newKind == existingKind) "ROUTINE_ALREADY_EXISTS" else {
+        "ROUTINE_KIND_CONFLICT"
+      },
+      messageParameters = Map(
+        "routineName" -> QueryCompilationErrors.toSQLId(
+          Seq(CatalogManager.SESSION_CATALOG_NAME, name.database.get, name.funcName)),
+        "newRoutineType" -> newKind,
+        "existingRoutineType" -> existingKind))
+  }
+
+  private def storedFunction(db: String, name: String): Option[CatalogFunction] = {
+    try {
+      Some(externalCatalog.getFunction(db, name))
+    } catch {
+      case _: NoSuchPermanentFunctionException | _: NoSuchFunctionException => None
+    }
+  }
+
+  private def isStoredProcedure(db: String, name: String): Boolean = {
+    storedFunction(db, name).exists(f => StoredProcedure.isSQLProcedure(f.className))
+  }
+
+  def procedureExists(ident: FunctionIdentifier): Boolean = {
+    val qualifiedIdent = qualifyIdentifier(ident)
+    val db = qualifiedIdent.database.get
+    requireDbExists(db)
+    isStoredProcedure(db, qualifiedIdent.funcName)
+  }
+
+  def createProcedure(procedure: StoredProcedure, ignoreIfExists: Boolean): Unit = {
+    val ident = qualifyIdentifier(procedure.ident)
+    val db = ident.database.get
+    requireDbExists(db)
+    storedFunction(db, ident.funcName) match {
+      case Some(existing) if !StoredProcedure.isSQLProcedure(existing.className) =>
+        throw routineKindConflict(ident, "procedure", "function")
+      case Some(_) if !ignoreIfExists =>
+        throw routineKindConflict(ident, "procedure", "procedure")
+      case Some(_) =>
+      case None =>
+        try {
+          externalCatalog.createFunction(db, procedure.copyWithNewName(ident).toCatalogFunction)
+        } catch {
+          case e: FunctionAlreadyExistsException if ignoreIfExists =>
+            if (!isStoredProcedure(db, ident.funcName)) {
+              throw routineKindConflict(ident, "procedure", "function")
+            }
+        }
+    }
+  }
+
+  private def noSuchProcedure(name: FunctionIdentifier): AnalysisException = {
+    new AnalysisException(
+      errorClass = "ROUTINE_NOT_FOUND",
+      messageParameters = Map("routineName" -> QueryCompilationErrors.toSQLId(
+        Seq(CatalogManager.SESSION_CATALOG_NAME, name.database.get, name.funcName))))
+  }
+
+  def getProcedure(ident: FunctionIdentifier): StoredProcedure = {
+    val qualifiedIdent = qualifyIdentifier(ident)
+    val db = qualifiedIdent.database.get
+    requireDbExists(db)
+    val function = storedFunction(db, qualifiedIdent.funcName)
+      .filter(f => StoredProcedure.isSQLProcedure(f.className))
+      .getOrElse(throw noSuchProcedure(qualifiedIdent))
+    StoredProcedure.fromCatalogFunction(function.copy(identifier = qualifiedIdent))
+  }
+
+  def dropProcedure(ident: FunctionIdentifier, ignoreIfNotExists: Boolean): Unit = {
+    val qualifiedIdent = qualifyIdentifier(ident)
+    val db = qualifiedIdent.database.get
+    if (!databaseExists(db)) {
+      if (ignoreIfNotExists) return
+      throw new NoSuchNamespaceException(Seq(CatalogManager.SESSION_CATALOG_NAME, db))
+    }
+    if (isStoredProcedure(db, qualifiedIdent.funcName)) {
+      externalCatalog.dropFunction(db, qualifiedIdent.funcName)
+    } else if (!ignoreIfNotExists) {
+      throw noSuchProcedure(qualifiedIdent)
+    }
+  }
+
+  def listProcedures(db: String): Seq[StoredProcedure] = listProcedures(db, "*")
+
+  def listProcedures(db: String, pattern: String): Seq[StoredProcedure] = {
+    listProcedureNames(db, pattern).map(getProcedure)
+  }
+
+  def listProcedureNames(db: String, pattern: String): Seq[FunctionIdentifier] = {
+    val dbName = format(db)
+    requireDbExists(dbName)
+    externalCatalog.listFunctionsWithClass(dbName, pattern)
+      .collect { case (name, className) if StoredProcedure.isSQLProcedure(className) =>
+        FunctionIdentifier(name, Some(dbName))
+      }
   }
 
   /**
@@ -1760,6 +1878,9 @@ class SessionCatalog(
     val qualifiedIdent = qualifyIdentifier(name)
     val db = qualifiedIdent.database.get
     val funcName = qualifiedIdent.funcName
+    // A cached function may outlive its metastore entry or a cross-session replacement.
+    functionRegistry.dropFunction(qualifiedIdent)
+    tableFunctionRegistry.dropFunction(qualifiedIdent)
     if (!databaseExists(db)) {
       if (ignoreIfNotExists) {
         return
@@ -1767,16 +1888,8 @@ class SessionCatalog(
         throw new NoSuchNamespaceException(Seq(CatalogManager.SESSION_CATALOG_NAME, db))
       }
     }
-    if (functionExists(qualifiedIdent)) {
-      if (functionRegistry.functionExists(qualifiedIdent)) {
-        // If we have loaded this function into the FunctionRegistry,
-        // also drop it from there.
-        // For a permanent function, because we loaded it to the FunctionRegistry
-        // when it's first used, we also need to drop it from the FunctionRegistry.
-        functionRegistry.dropFunction(qualifiedIdent)
-      } else if (tableFunctionRegistry.functionExists(qualifiedIdent)) {
-        tableFunctionRegistry.dropFunction(qualifiedIdent)
-      }
+    val function = storedFunction(db, funcName)
+    if (function.exists(f => !StoredProcedure.isSQLProcedure(f.className))) {
       externalCatalog.dropFunction(db, funcName)
     } else if (!ignoreIfNotExists) {
       throw new NoSuchPermanentFunctionException(db = db, func = funcName)
@@ -1788,21 +1901,21 @@ class SessionCatalog(
    * If no database is specified, assume the function is in the current database.
    */
   def alterFunction(funcDefinition: CatalogFunction): Unit = {
+    requireValidFunctionClass(funcDefinition)
     val qualifiedIdent = qualifyIdentifier(funcDefinition.identifier)
     val db = qualifiedIdent.database.get
     requireDbExists(db)
     val newFuncDefinition = funcDefinition.copy(identifier = qualifiedIdent)
-    if (functionExists(qualifiedIdent)) {
-      if (functionRegistry.functionExists(qualifiedIdent)) {
-        // If we have loaded this function into the FunctionRegistry,
-        // also drop it from there.
-        // For a permanent function, because we loaded it to the FunctionRegistry
-        // when it's first used, we also need to drop it from the FunctionRegistry.
-        functionRegistry.dropFunction(qualifiedIdent)
-      }
-      externalCatalog.alterFunction(db, newFuncDefinition)
-    } else {
-      throw new NoSuchPermanentFunctionException(db = db, func = qualifiedIdent.funcName)
+    storedFunction(db, qualifiedIdent.funcName) match {
+      case Some(existing) if StoredProcedure.isSQLProcedure(existing.className) =>
+        throw routineKindConflict(qualifiedIdent, "function", "procedure")
+      case Some(_) =>
+        if (functionRegistry.functionExists(qualifiedIdent)) {
+          functionRegistry.dropFunction(qualifiedIdent)
+        }
+        externalCatalog.alterFunction(db, newFuncDefinition)
+      case None =>
+        throw new NoSuchPermanentFunctionException(db = db, func = qualifiedIdent.funcName)
     }
   }
 
@@ -1816,7 +1929,11 @@ class SessionCatalog(
     val qualifiedIdent = qualifyIdentifier(name)
     val db = qualifiedIdent.database.get
     requireDbExists(db)
-    externalCatalog.getFunction(db, qualifiedIdent.funcName).copy(identifier = qualifiedIdent)
+    val function = externalCatalog.getFunction(db, qualifiedIdent.funcName)
+    if (StoredProcedure.isSQLProcedure(function.className)) {
+      throw new NoSuchPermanentFunctionException(db, qualifiedIdent.funcName)
+    }
+    function.copy(identifier = qualifiedIdent)
   }
 
   /**
@@ -1827,7 +1944,8 @@ class SessionCatalog(
       val qualifiedIdent = qualifyIdentifier(name)
       val db = qualifiedIdent.database.get
       requireDbExists(db)
-      externalCatalog.functionExists(db, qualifiedIdent.funcName)
+      storedFunction(db, qualifiedIdent.funcName)
+        .exists(f => !StoredProcedure.isSQLProcedure(f.className))
     }
   }
 
@@ -2551,7 +2669,8 @@ class SessionCatalog(
     val qualifiedIdent = qualifyIdentifier(name)
     val db = qualifiedIdent.database.get
     val funcName = qualifiedIdent.funcName
-    databaseExists(db) && externalCatalog.functionExists(db, funcName)
+    databaseExists(db) && storedFunction(db, funcName)
+      .exists(f => !StoredProcedure.isSQLProcedure(f.className))
   }
 
   /**
@@ -2806,17 +2925,16 @@ class SessionCatalog(
    */
   def lookupPersistentFunction(name: FunctionIdentifier): ExpressionInfo = {
     val qualifiedIdent = qualifyIdentifier(name)
-    // Check if already cached in either registry
-    functionRegistry.lookupFunction(qualifiedIdent)
+    val cached = functionRegistry.lookupFunction(qualifiedIdent)
       .orElse(tableFunctionRegistry.lookupFunction(qualifiedIdent))
-      .getOrElse {
-        val funcMetadata = fetchCatalogFunction(qualifiedIdent)
-        if (funcMetadata.isUserDefinedFunction) {
-          UserDefinedFunction.fromCatalogFunction(funcMetadata, parser).toExpressionInfo
-        } else {
-          makeExprInfoForHiveFunction(funcMetadata)
-        }
+    cached.getOrElse {
+      val funcMetadata = fetchCatalogFunction(qualifiedIdent)
+      if (funcMetadata.isUserDefinedFunction) {
+        UserDefinedFunction.fromCatalogFunction(funcMetadata, parser).toExpressionInfo
+      } else {
+        makeExprInfoForHiveFunction(funcMetadata)
       }
+    }
   }
 
   /**
@@ -2840,7 +2958,6 @@ class SessionCatalog(
     // Check cache first (no synchronization needed for reads)
     functionRegistry.lookupFunctionEntry(qualifiedIdent) match {
       case Some((cachedInfo, cachedBuilder)) =>
-        // Already cached - return with eager builder
         V1Function(cachedInfo, cachedBuilder)
 
       case None =>
@@ -2891,7 +3008,6 @@ class SessionCatalog(
       arguments: Seq[Expression]): LogicalPlan = synchronized {
     val qualifiedIdent = qualifyIdentifier(name)
     if (tableFunctionRegistry.functionExists(qualifiedIdent)) {
-      // Already cached
       tableFunctionRegistry.lookupFunction(qualifiedIdent, arguments)
     } else {
       // Load from catalog
@@ -2923,7 +3039,11 @@ class SessionCatalog(
       // So, it is possible that qualifiedIdent is not exactly the same as
       // catalogFunction.identifier (difference is on case-sensitivity).
       // At here, we preserve the input from the user.
-      externalCatalog.getFunction(db, funcName).copy(identifier = qualifiedIdent)
+      val function = externalCatalog.getFunction(db, funcName)
+      if (StoredProcedure.isSQLProcedure(function.className)) {
+        failFunctionLookup(qualifiedIdent)
+      }
+      function.copy(identifier = qualifiedIdent)
     } catch {
       case _: NoSuchPermanentFunctionException | _: NoSuchFunctionException =>
         failFunctionLookup(qualifiedIdent)
@@ -2995,8 +3115,10 @@ class SessionCatalog(
   def listFunctions(db: String, pattern: String): Seq[(FunctionIdentifier, String)] = {
     val dbName = format(db)
     requireDbExists(dbName)
-    val dbFunctions = externalCatalog.listFunctions(dbName, pattern).map { f =>
-      FunctionIdentifier(f, Some(dbName)) }
+    val dbFunctions = externalCatalog.listFunctionsWithClass(dbName, pattern)
+      .collect { case (name, className) if !StoredProcedure.isSQLProcedure(className) =>
+        FunctionIdentifier(name, Some(dbName))
+      }
     val loadedFunctions = listBuiltinAndTempFunctions(pattern)
     val functions = dbFunctions ++ loadedFunctions
     // The session catalog caches some persistent functions in the FunctionRegistry
@@ -3045,9 +3167,14 @@ class SessionCatalog(
       dropTable(table, ignoreIfNotExists = false, purge = false)
     }
     // Temp functions are dropped below, we only need to drop permanent functions here.
-    externalCatalog.listFunctions(DEFAULT_DATABASE, "*").map { f =>
-      FunctionIdentifier(f, Some(DEFAULT_DATABASE))
-    }.foreach(dropFunction(_, ignoreIfNotExists = false))
+    externalCatalog.listFunctionsWithClass(DEFAULT_DATABASE, "*").foreach { case (f, className) =>
+      val ident = FunctionIdentifier(f, Some(DEFAULT_DATABASE))
+      if (StoredProcedure.isSQLProcedure(className)) {
+        dropProcedure(ident, ignoreIfNotExists = false)
+      } else {
+        dropFunction(ident, ignoreIfNotExists = false)
+      }
+    }
     clearTempTables()
     globalTempViewManager.clear()
     functionRegistry.clear()

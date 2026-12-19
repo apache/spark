@@ -21,11 +21,13 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{Row, SparkSession}
-import org.apache.spark.sql.catalyst.analysis.ResolvedProcedure
+import org.apache.spark.sql.catalyst.analysis.{ResolvedProcedure, ResolvedSQLProcedure}
+import org.apache.spark.sql.catalyst.catalog.{ArgMode, StoredProcedure}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.procedures.{ProcedureParameter, SimpleProcedure, UnboundProcedure}
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{StringType, StructType}
 
 /**
  * A command for users to describe a procedure.
@@ -36,14 +38,18 @@ import org.apache.spark.sql.types.StringType
  */
 case class DescribeProcedureCommand(
     child: LogicalPlan,
+    isExtended: Boolean,
     override val output: Seq[Attribute] = Seq(
       AttributeReference("procedure_desc", StringType, nullable = false)()
     )) extends UnaryRunnableCommand {
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     child match {
-      case ResolvedProcedure(catalog, ident, procedure: UnboundProcedure) =>
+      case ResolvedProcedure(_, _, procedure: UnboundProcedure) =>
         describeV2Procedure(procedure)
+      case ResolvedSQLProcedure(_, ident) =>
+        describeSQLStoredProcedure(sparkSession.sessionState.catalog.getProcedure(
+          ident.asFunctionIdentifier))
       case _ =>
         throw SparkException.internalError(s"Invalid procedure identifier: ${child.getClass}")
     }
@@ -106,6 +112,48 @@ case class DescribeProcedureCommand(
   private def tabulate(inputs: Seq[String]): Seq[String] = {
     val maxLen = inputs.map(_.length).max
     inputs.map { input => input.padTo(maxLen, " ").mkString }
+  }
+
+  private def formatParameters(params: StructType): Seq[String] = {
+    val modes = tabulate(params.map(ArgMode.extract).map(_.name))
+    val names = tabulate(params.map(_.name))
+    val dataTypes = tabulate(params.map { param =>
+      param.dataType.sql + (if (param.nullable) "" else " NOT NULL")
+    })
+    val defaults = params.map { p =>
+      if (isExtended) p.getDefault().map(d => s" DEFAULT $d").getOrElse("") else ""
+    }
+    val comments = params.map { p =>
+      if (isExtended) p.getComment().map(c => s" '$c'").getOrElse("") else ""
+    }
+    modes.zip(names).zip(dataTypes).zip(defaults).zip(comments).map {
+      case ((((mode, name), dataType), default), comment) =>
+        s"$mode $name $dataType$default$comment".trim
+    }
+  }
+
+  private def describeSQLStoredProcedure(p: StoredProcedure): Seq[Row] = {
+    val buffer = new ArrayBuffer[(String, String)]
+    append(buffer, "Procedure:", p.ident.toString)
+    p.inputParam.filter(_.nonEmpty) match {
+      case Some(input) =>
+        val params = formatParameters(input)
+        append(buffer, "Parameters:", params.head)
+        params.tail.foreach(s => append(buffer, "", s))
+      case None => append(buffer, "Parameters:", "()")
+    }
+    if (isExtended) {
+      p.comment.foreach(c => append(buffer, "Comment:", c))
+      p.deterministic.foreach(d => append(buffer, "Deterministic:", d.toString))
+      append(buffer, "Data Access:", "MODIFIES SQL DATA")
+      append(buffer, "Security Type:", "INVOKER")
+      p.owner.foreach(o => append(buffer, "Owner:", o))
+      append(buffer, "Create Time:", p.getCreateTime.toString)
+      append(buffer, "Body:", p.codeLiteral)
+      append(buffer, "Language:", p.language.name)
+    }
+    val keys = tabulate(buffer.map(_._1).toSeq)
+    keys.zip(buffer.map(_._2)).map { case (key, value) => Row(s"$key $value") }
   }
 
   override protected def withNewChildInternal(newChild: LogicalPlan): LogicalPlan = {
