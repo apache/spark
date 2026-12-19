@@ -464,7 +464,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       // WatermarkSupport.watermarkExpression.
       case GetStructField(a: AttributeReference, ordinal, _) if compared.contains(a.exprId) &&
           (a.dataType match {
-            // The analyzer runs on the driver, with the conf of the run.
+            // Only the stream-stream join watermark direction check reaches this read. It runs
+            // on the driver when a run starts or at its first micro-batch, with the session's
+            // confs and the values that the checkpoint records.
             case struct: StructType =>
               EventTimeWatermark.windowEndOrdinalByName(struct,
                 SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END))

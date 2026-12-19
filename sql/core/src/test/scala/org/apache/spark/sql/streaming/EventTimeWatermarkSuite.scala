@@ -1034,6 +1034,48 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
       matchPVals = true)
   }
 
+  test("SPARK-63077: foreachBatch that runs a batch in a job of another session keeps the " +
+      "readWindowEnd value of the query") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    val input = MemoryStream[Int]
+    // The end comes first, so the old read takes the start as the event time.
+    val counts = input.toDF()
+      .select(window(timestamp_seconds($"value"), "10 seconds").as("rawWindow"))
+      .select(struct($"rawWindow.end".as("end"), $"rawWindow.start".as("start")).as("w"))
+      .withWatermark("w", "15 seconds")
+      .groupBy($"w")
+      .agg(count("*").as("count"))
+      .select($"w.start".cast("long"), $"count")
+    val output = new ju.concurrent.ConcurrentLinkedQueue[(Long, Long)]()
+    withTempDir { checkpoint =>
+      // A new query records true in its checkpoint.
+      val query = withSQLConf(key -> "true") {
+        counts.writeStream
+          .option("checkpointLocation", checkpoint.getCanonicalPath)
+          .foreachBatch { (batch: DataFrame, _: Long) =>
+            // The tasks of the batch run in a job of `spark`, which has the other value.
+            spark.createDataFrame(batch.rdd, batch.schema).collect().foreach { row =>
+              output.add((row.getLong(0), row.getLong(1)))
+            }
+          }
+          .start()
+      }
+      try {
+        withSQLConf(key -> "false") {
+          Seq(100001, 100002, 100012, 100003, 100022).foreach { time =>
+            input.addData(time)
+            query.processAllAvailable()
+          }
+        }
+      } finally {
+        query.stop()
+      }
+    }
+    // The batch at 100012 moves the watermark to 100005, before the end of window
+    // [100000, 100010), so the row at 100003 is counted, and the batch at 100022 emits it.
+    assert(output.toArray.toSeq === Seq((100000L, 3L)))
+  }
+
   test("test no-data flag") {
     val flagKey = SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key
 
