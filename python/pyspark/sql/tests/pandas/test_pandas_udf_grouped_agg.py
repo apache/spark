@@ -108,6 +108,17 @@ class GroupedAggPandasUDFTestsMixin:
 
         return weighted_mean
 
+    def test_plan_merging_with_grouped_aggregate_udf(self):
+        @sf.pandas_udf("long")
+        def max_pandas(values: pd.Series) -> int:
+            return int(values.max())
+
+        data = self.spark.range(5)
+        pandas = data.agg(max_pandas("id").alias("v"))
+        native = data.agg(sf.max("id").alias("w"))
+        self.assertEqual(pandas.crossJoin(native).collect(), [Row(v=4, w=4)])
+        self.assertEqual(pandas.exceptAll(pandas).collect(), [])
+
     def test_manual(self):
         df = self.data
         sum_udf = self.pandas_agg_sum_udf
