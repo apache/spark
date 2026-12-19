@@ -695,6 +695,47 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
     assert(!ofCollated.areKeysCompatible(ofBinary, allowReduce = true))
     assert(ofBinary.areKeysCompatible(ofBinary.copy(), allowReduce = true))
 
+    // Nor where a position covers another cluster key only through its transform's argument:
+    // `transformOf(s COLLATE UTF8_BINARY)` covers its key 1 through the argument, while its
+    // reference `s`, the collated key 0, is not covered. A side whose argument is its key 2 meets
+    // it on no key both cover, so the two are not one key space; one whose argument is its key 1
+    // is.
+    val w = AttributeReference("w", StringType)()
+    val x = AttributeReference("x", lcase)()
+    val z = AttributeReference("z", StringType)()
+    val left = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(Cast(s, StringType))), keys),
+      ClusteredDistribution(Seq(s, Cast(s, StringType), w)))
+    val crossed = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(Cast(x, StringType))), keys),
+      ClusteredDistribution(Seq(x, z, Cast(x, StringType))))
+    val aligned = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(Cast(x, StringType))), keys),
+      ClusteredDistribution(Seq(x, Cast(x, StringType), z)))
+    Seq("false", "true").foreach { subset =>
+      withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset,
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+        assert(!left.isCompatibleWith(crossed), s"subset=$subset")
+        assert(left.pairedProjections(crossed).isEmpty, s"subset=$subset")
+        assert(left.isCompatibleWith(aligned), s"subset=$subset")
+      }
+    }
+    // Nor two transforms that are cluster keys of their own at different keys: each one's
+    // reference is the collated key 0, which neither covers, and `transformArgument` refuses their
+    // arguments `s` and `x`, which are key 0 too.
+    val ownLeft = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(s)), keys),
+      ClusteredDistribution(Seq(s, transformOf(s), w)))
+    val ownCrossed = KeyedShuffleSpec(KeyedPartitioning(Seq(transformOf(x)), keys),
+      ClusteredDistribution(Seq(x, z, transformOf(x))))
+    assert(!ownLeft.isCompatibleWith(ownCrossed))
+
+    // A transform of a collated field, clustered on the field itself, covers it only through the
+    // transform's argument, since its reference is the struct, so only the argument's own type
+    // decides. The legacy conf takes the argument whatever its type.
+    val wf = AttributeReference("wf", StructType(Seq(StructField("c", lcase))))()
+    val field = GetStructField(wf, 0)
+    checkSatisfied(transformedBy(field), ClusteredDistribution(Seq(field)), false)
+    withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> "true") {
+      checkSatisfied(transformedBy(field), ClusteredDistribution(Seq(field)), true)
+    }
+
     // `spark.sql.legacy.v2.bucketing.transformClustersUnstableColumns.enabled` restores the rule
     // from before: a reference that is a cluster key covers it, whatever its type.
     withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> "true") {

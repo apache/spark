@@ -3558,6 +3558,56 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62150: a bucket of a collated key's binary form pairs on that form only") {
+    // A broadcast hash join reports the streamed side's `bucket(n, b)` over its build key
+    // `c.s COLLATE UTF8_BINARY`. That bucket covers a cluster key `s COLLATE UTF8_BINARY` through
+    // its argument, and its reference `s`, a collated key, through nothing. So two such layouts
+    // pair as they stand where they meet on the binary form, and must not pair on `s` itself
+    // where their binary forms sit at different keys.
+    withFunction(UnboundStringBucketFunction) {
+      Seq("f1" -> "('A'), ('B')", "f2" -> "('a'), ('B')", "g" -> "('A'), ('B')").foreach {
+        case (t, rows) =>
+          createTable(t, Array(Column.create("b", StringType)),
+            Array(bucket(separatingBucketCount, "b")))
+          sql(s"INSERT INTO testcat.ns.$t VALUES $rows")
+      }
+      createTable("c1", Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("w", StringType)), Array.empty)
+      createTable("c2", Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("z", StringType)), Array.empty)
+      sql("INSERT INTO testcat.ns.c1 VALUES ('A', 'a'), ('B', 'x')")
+      sql("INSERT INTO testcat.ns.c2 VALUES ('a', 'A'), ('B', 'x')")
+      withSQLConf(
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8") {
+        // Crossed: each side's binary form is at a different key, so they pair on nothing.
+        val crossed = "SELECT count(*) FROM " +
+          "(SELECT /*+ BROADCAST(c1) */ c1.s, c1.w FROM testcat.ns.f1 f1 JOIN testcat.ns.c1 c1 " +
+          "ON f1.b = c1.s COLLATE UTF8_BINARY) l, " +
+          "(SELECT /*+ BROADCAST(c2) */ c2.s, c2.z FROM testcat.ns.f2 f2 JOIN testcat.ns.c2 c2 " +
+          "ON f2.b = c2.s COLLATE UTF8_BINARY) r " +
+          "WHERE l.s = r.s AND l.s COLLATE UTF8_BINARY = r.z AND l.w = r.s COLLATE UTF8_BINARY"
+        checkAnswer(sql(crossed), Seq(Row(1L)))
+        // Aligned: both layouts meet on the binary form, which keeps their plan.
+        val aligned = sql("SELECT /*+ BROADCAST(c1) */ count(*) FROM testcat.ns.f1 f1 " +
+          "JOIN testcat.ns.c1 c1 ON f1.b = c1.s COLLATE UTF8_BINARY " +
+          "JOIN testcat.ns.g g ON c1.s COLLATE UTF8_BINARY = g.b")
+        checkAnswer(aligned, Seq(Row(2L)))
+        assert(shuffleCount(aligned) == 1)
+        // Two such layouts whose binary forms are at one key pair as they stand.
+        val alignedPair = sql("SELECT count(*) FROM " +
+          "(SELECT /*+ BROADCAST(c1) */ c1.s, c1.w FROM testcat.ns.f1 f1 JOIN testcat.ns.c1 c1 " +
+          "ON f1.b = c1.s COLLATE UTF8_BINARY) l, " +
+          "(SELECT /*+ BROADCAST(c2) */ c2.s, c2.z FROM testcat.ns.f2 f2 JOIN testcat.ns.c2 c2 " +
+          "ON f2.b = c2.s COLLATE UTF8_BINARY) r " +
+          "WHERE l.s = r.s AND l.s COLLATE UTF8_BINARY = r.s COLLATE UTF8_BINARY AND l.w = r.z")
+        checkAnswer(alignedPair, Seq(Row(1L)))
+        assert(shuffleCount(alignedPair) == 0)
+      }
+    }
+  }
+
   test("SPARK-62150: a one-side shuffle's layout over a collated key does not cluster it") {
     // With `spark.sql.sources.v2.bucketing.shuffle.enabled`, the unpartitioned side is shuffled
     // onto the keyed side's layout, which is then reported over its own join key, here
@@ -3616,6 +3666,13 @@ class KeyGroupedPartitioningSuite
       assert(shuffleCount(aggregate) == 1)
       checkAnswer(
         sql("SELECT count(*) FROM (SELECT DISTINCT d FROM testcat.ns.signed)"), Seq(Row(2L)))
+      createTable("signed2", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("sign_bit", Expressions.column("d"))))
+      sql("INSERT INTO testcat.ns.signed2 VALUES (-0.0D), (0.0D), (2.0D)")
+      // A correlated scalar subquery aggregates its side by the column, so it would split 0.0
+      // from -0.0 and match each outer row twice.
+      checkAnswer(sql("SELECT (SELECT count(*) FROM testcat.ns.signed2 b WHERE b.d = a.d) " +
+        "FROM testcat.ns.signed a"), Seq(Row(0L), Row(2L), Row(2L)))
     }
     withFunction(UnboundStringBucketFunction) {
       createTable("f", Array(Column.create("str", StringType)),

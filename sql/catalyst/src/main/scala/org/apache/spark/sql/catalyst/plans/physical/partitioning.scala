@@ -1059,13 +1059,15 @@ case class KeyedPartitioning(
    *    field `st.a` as a key of its own covers `st`;
    *  - the expression *itself* is a cluster key, as a `years(ts)` under a clustering that names
    *    `years(ts)` rather than `ts`;
-   *  - the argument of its transform is a cluster key, as a `bucket(4, b + c)` covers `b + c`.
+   *  - the argument of its transform is a cluster key that stores equal values alike, as a
+   *    `bucket(4, b + c)` covers `b + c` (`transformArgument`).
    *
    * `EnsureRequirements.resolveKeyedPartitioning`, `reportedSpecOf` and `keysSatisfy` read
    * `projectablePositions`, which filters these through `isFunctionOfClusterKeys`, so the
    * predicate deciding whether a projection is needed and the one choosing the positions to
-   * project onto cannot drift apart. `KeyedShuffleSpec.coveringPositions` reads this set too, so
-   * the pairing does not meet two sides on a position outside it.
+   * project onto cannot drift apart. `isKeyCompatible`, which pairs positions, does not read this
+   * set: its reference clause asks the reference form alone
+   * (`KeyedShuffleSpec.coveringPositions`), and its argument clause asks `transformArgument`.
    *
    * Not the same question as `KeyedShuffleSpec.keyPositions`, and the two must not be merged. That
    * one answers, per expression, which cluster key the expression is a function *of*. That is
@@ -1077,13 +1079,14 @@ case class KeyedPartitioning(
    * identity form and a transform argument widen this set; where `keyPositions` finds nothing,
    * `createShuffleSpec` refuses to project rather than projecting onto nothing. And `keyPositions`
    * maps a function of a key whose equal values are stored differently, e.g. a bucket of a
-   * collated column, which this set does not count, since such a function can split rows that
-   * share the key (`KeyedPartitioning.coversKey`).
+   * collated column, to that key, while this set does not count the position for that key, since
+   * such a function can split rows that share the key (`KeyedPartitioning.coversKey`). It can still
+   * count the position for another key, one that the transform's argument is.
    */
   def positionsCoveringClusterKeys(required: ClusteredDistribution): BitSet =
     expressions.zipWithIndex.collect {
       case (e, i) if required.isClusterKey(e) ||
-          e.references.exists(KeyedPartitioning.coversKey(required, e)) ||
+          KeyedPartitioning.coversByReference(required, e) ||
           transformArgument(e, required).isDefined => i
     }.to(BitSet)
 
@@ -1129,9 +1132,9 @@ case class KeyedPartitioning(
    * that way. Unlike `positionsCoveringClusterKeys`, this does not count an expression that is
    * itself the key; it reads the references and the transform's argument. So it counts, by its
    * reference, a function of a cluster key that does not cover it (`KeyedPartitioning.coversKey`),
-   * e.g. a bucket of a collated column, which `createShuffleSpec` projects away and
-   * `KeyedShuffleSpec.isKeyCompatible` does not pair on; `mayCoPartition` asks this of a projected
-   * side too.
+   * e.g. a bucket of a collated column, which `createShuffleSpec` projects away where another
+   * position can be projected onto, and `KeyedShuffleSpec.isKeyCompatible` does not pair on;
+   * `mayCoPartition` asks this of a projected side too.
    */
   def meetsCoPartitionKeyRequirement(required: ClusteredDistribution): Boolean =
     !SQLConf.get.v2BucketingRequireAllClusterKeysForCoPartition ||
@@ -1173,7 +1176,8 @@ case class KeyedPartitioning(
    *
    * Shared by `subsetProjectablePositions`, `EnsureRequirements.resolveKeyedPartitioning` and
    * `reportedSpecOf`, so the planner, its `GroupPartitionsExec` and a reported spec project onto
-   * the same positions.
+   * the same positions. `createShuffleSpec` projects onto those of them that
+   * `KeyedShuffleSpec.keyPositions` maps.
    */
   private[sql] def projectablePositions(
       required: ClusteredDistribution): BitSet = {
@@ -1478,6 +1482,16 @@ object KeyedPartitioning {
         }
       }
     }
+
+  /**
+   * Whether a reference of `e` covers a cluster key of `required` (`coversKey`): the reference
+   * form of `positionsCoveringClusterKeys`, and the only form `KeyedShuffleSpec.coveringPositions`
+   * reads.
+   */
+  private[physical] def coversByReference(
+      required: ClusteredDistribution,
+      e: Expression): Boolean =
+    e.references.exists(coversKey(required, e))
 
   /**
    * Whether a transform of the cluster key `key` keeps the rows sharing it together, see
@@ -2589,7 +2603,7 @@ case class KeyedShuffleSpec(
    * `KeyedPartitioning.positionsCoveringClusterKeys` counts it and `identityPositions` maps it for
    * the pairing. And a function of a key whose equal values are stored differently, e.g. a bucket
    * of a collated column, maps to that key here, while `positionsCoveringClusterKeys` does not
-   * count it, since such a function can split rows that share the key
+   * count it for that key, since such a function can split rows that share the key
    * (`KeyedPartitioning.coversKey`). See `positionsCoveringClusterKeys` for why the two stay apart.
    *
    * Only an expression with a single reference maps to a position. With one reference, "some
@@ -2653,14 +2667,21 @@ case class KeyedShuffleSpec(
   }
 
   /**
-   * The positions that keep the rows sharing a cluster key together
-   * (`KeyedPartitioning.positionsCoveringClusterKeys`). `keyPositions` maps a function of a key
-   * whose equal values are stored differently, e.g. a bucket of a collated column, to that key,
-   * and such a position is not in this set: `isKeyCompatible` pairs two sides through the reference
-   * form only at positions in it on both sides.
+   * The positions whose reference covers its cluster key (`KeyedPartitioning.coversKey`), the form
+   * `keyPositions` maps. A bucket of a collated column maps to that column in `keyPositions` and is
+   * not in this set, and neither is one that covers another cluster key only through its
+   * transform's argument, e.g. `bucket(n, s COLLATE UTF8_BINARY)` under a clustering on
+   * `(s, s COLLATE UTF8_BINARY)`, which `keyPositions` maps to `s`. `isKeyCompatible` pairs two
+   * sides through the reference form only at positions in this set on both sides. An own-key
+   * position outside this set, e.g. a transform the clustering names, pairs through the identity
+   * form (`pairsAsItsKey`), or through the argument form where `transformArgument` takes its
+   * transform's argument, e.g. `t(s COLLATE UTF8_BINARY)` but not `t(s)` over a collated `s`,
+   * and never through the reference form.
    */
   private lazy val coveringPositions: BitSet =
-    partitioning.positionsCoveringClusterKeys(distribution)
+    partitioning.expressions.zipWithIndex.collect {
+      case (e, i) if KeyedPartitioning.coversByReference(distribution, e) => i
+    }.to(BitSet)
 
   /**
    * This spec with `partitioning` projected onto `positions` and grouped, the layout a
