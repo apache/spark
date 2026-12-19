@@ -4829,6 +4829,283 @@ class WholeStageCodegenSuite extends SharedSparkSession
       checkAnswer(df, Seq(Row(0), Row(1), Row(2)))
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // SPARK-59787: wide join field-based extraction tests
+  // ---------------------------------------------------------------------------
+
+  // Helper: build a DataFrame with `numCols` columns, mixing nullable and non-nullable types.
+  // Even-indexed columns are non-nullable Long (id + i), odd-indexed are nullable String
+  // (cast to string, with null when id % 7 == i % 3 to exercise null propagation).
+  private def wideDF(rows: Int, numCols: Int, prefix: String): DataFrame = {
+    val base = spark.range(rows).toDF("id")
+    (0 until numCols).foldLeft(base) { (df, i) =>
+      if (i % 2 == 0) {
+        // Non-nullable Long
+        df.withColumn(s"${prefix}_c$i", $"id" + i)
+      } else {
+        // Nullable String -- null when id % 7 == i % 3
+        df.withColumn(s"${prefix}_c$i",
+          when($"id" % 7 === lit(i % 3), lit(null: String))
+            .otherwise(concat(lit(s"${prefix}_"), $"id".cast(StringType))))
+      }
+    }
+  }
+
+  // Shared config for SMJ tests: disable broadcast, raise maxFields so codegen stays on for
+  // wide schemas.
+  private val wideSMJConf = Seq(
+    SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+    SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "300"
+  )
+
+  // Columns per side. 120+120 output columns are over the field-based threshold, and on master
+  // processNext() is ~8.6K bytes, over the 8K JIT limit.
+  private val WIDE_COLS = 120
+
+  // Semi/anti/existence joins only output the streamed side, so only its columns count towards
+  // the threshold. The buffered side stays narrow, which also checks that its columns are not
+  // counted.
+  private val WIDE_STREAMED_COLS = 220
+  private val NARROW_COLS = 5
+
+  // Assert that a SortMergeJoinExec is inside a WholeStageCodegenExec in the plan.
+  // This proves codegen compiled successfully -- a silent fallback would show
+  // SortMergeJoinExec outside WholeStageCodegenExec.
+  private def assertSMJCodegenUsed(df: DataFrame): Unit = {
+    val plan = df.queryExecution.executedPlan
+    val codegenWithSMJ = plan.collect {
+      case ws: WholeStageCodegenExec if ws.find(_.isInstanceOf[SortMergeJoinExec]).isDefined => ws
+    }
+    assert(codegenWithSMJ.nonEmpty,
+      s"Expected SortMergeJoinExec inside WholeStageCodegenExec, but plan was:\n$plan")
+  }
+
+  /** Whether the SMJ in `df`'s stages extracts its streamed columns into fields. */
+  private def takesFieldPath(df: DataFrame): Boolean =
+    genCode(df).exists(c => "smj_streamVar_\\d".r.findFirstIn(c.body).nonEmpty)
+
+  private def assertFieldPath(df: DataFrame): Unit = {
+    assertSMJCodegenUsed(df)
+    assert(takesFieldPath(df), "Expected the SMJ to take the field-based extraction path")
+  }
+
+  test("SPARK-59787: wide inner SortMergeJoin with mixed nullable columns") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_COLS, "l")
+      val right = wideDF(100, WIDE_COLS, "r")
+      def joined: DataFrame = left.join(right, left("id") === right("id"))
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+    }
+  }
+
+  test("SPARK-59787: wide left outer SortMergeJoin with null output rows") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_COLS, "l")
+      val right = wideDF(100, WIDE_COLS, "r").where($"id" >= 50)
+      def joined: DataFrame = left.join(right, left("id") === right("id"), "left_outer")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      val nullCount = joined.where(right("id").isNull).count()
+      assert(nullCount == 50, s"Expected 50 null-output rows, got $nullCount")
+    }
+  }
+
+  test("SPARK-59787: wide right outer SortMergeJoin with null output rows") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_COLS, "l").where($"id" >= 50)
+      val right = wideDF(100, WIDE_COLS, "r")
+      def joined: DataFrame = left.join(right, left("id") === right("id"), "right_outer")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      val nullCount = joined.where(left("id").isNull).count()
+      assert(nullCount == 50, s"Expected 50 null-output rows, got $nullCount")
+    }
+  }
+
+  test("SPARK-59787: wide left semi SortMergeJoin") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_STREAMED_COLS, "l")
+      val right = wideDF(100, NARROW_COLS, "r").where($"id" >= 50)
+      def joined: DataFrame = left.join(right, left("id") === right("id"), "left_semi")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      assert(joined.count() == 50)
+    }
+  }
+
+  test("SPARK-59787: wide left anti SortMergeJoin") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_STREAMED_COLS, "l")
+      val right = wideDF(100, NARROW_COLS, "r").where($"id" >= 50)
+      def joined: DataFrame = left.join(right, left("id") === right("id"), "left_anti")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      assert(joined.count() == 50)
+    }
+  }
+
+  test("SPARK-59787: wide existence SortMergeJoin") {
+    withSQLConf(
+      (wideSMJConf :+ (SQLConf.ENABLE_EXISTENCE_SORT_MERGE_JOIN_CODEGEN.key -> "true")): _*
+    ) {
+      val left = wideDF(100, WIDE_STREAMED_COLS, "l")
+      val right = wideDF(100, NARROW_COLS, "r").where($"id" >= 50)
+      left.createOrReplaceTempView("wide_left")
+      right.createOrReplaceTempView("wide_right")
+      // The streamed-only conjunct keeps the wide columns below the join; without it they are
+      // computed above it and the SMJ's streamed child is only `id`.
+      def joined: DataFrame = spark.sql(
+        "SELECT wide_left.*, EXISTS (SELECT 1 FROM wide_right WHERE wide_left.id = wide_right.id" +
+        " AND wide_left.l_c2 > 60) AS has_match FROM wide_left")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      val matchCount = joined.where($"has_match").count()
+      assert(matchCount == 41)
+    }
+  }
+
+  test("SPARK-59787: wide inner SortMergeJoin with extra join condition") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_COLS, "l")
+      val right = wideDF(100, WIDE_COLS, "r")
+      // Condition references both sides and rejects ~1/3 of pairs
+      def joined: DataFrame = left.join(right,
+        left("id") === right("id") && (left("l_c0") + right("r_c0")) % 3 =!= 0)
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      // Verify some pairs were actually rejected
+      assert(joined.count() < 100, "Condition should reject some pairs")
+      assert(joined.count() > 0, "Condition should accept some pairs")
+    }
+  }
+
+  test("SPARK-59787: wide left outer SortMergeJoin with extra join condition") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_COLS, "l")
+      val right = wideDF(100, WIDE_COLS, "r")
+      // Cross-side condition that rejects some matched pairs
+      def joined: DataFrame = left.join(right,
+        left("id") === right("id") && (left("l_c0") + right("r_c0")) % 3 =!= 0,
+        "left_outer")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      // All 100 left rows present (outer join), but some with null right side
+      assert(joined.count() == 100)
+      val nullCount = joined.where(right("r_c0").isNull).count()
+      assert(nullCount > 0, "Some pairs should be rejected, producing null right side")
+    }
+  }
+
+  test("SPARK-59787: wide left anti SortMergeJoin with extra join condition") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_STREAMED_COLS, "l")
+      val right = wideDF(100, NARROW_COLS, "r")
+      // Pairs rejected by the condition make the streamed row an anti-join hit; all of its
+      // columns (not just the condition's) must be extracted before it is output.
+      def joined: DataFrame = left.join(right,
+        left("id") === right("id") && (left("l_c0") + right("r_c0")) % 3 =!= 0,
+        "left_anti")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      assert(joined.count() > 0, "Condition should reject some pairs")
+    }
+  }
+
+  test("SPARK-59787: wide SortMergeJoin without join condition (equi-only)") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(50, WIDE_COLS, "l")
+      val right = wideDF(50, WIDE_COLS, "r")
+      def joined: DataFrame = left.join(right, Seq("id"))
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+    }
+  }
+
+  test("SPARK-59787: wide SMJ with large CASE WHEN compiles with EmptyBlock") {
+    // Reverting field-based ExprCodes from EmptyBlock to code"" makes collectInputs refuse the
+    // whole-stage split, so the CASE WHEN stays inline and exceeds 64KB.
+    withSQLConf(wideSMJConf: _*) {
+      withSplitAlways {
+        val left = wideDF(10, WIDE_COLS, "l")
+        val right = wideDF(10, WIDE_COLS, "r")
+        def df: DataFrame = left.join(right, Seq("id"))
+          .selectExpr("*", s"${largeCaseWhen("r_c0", 2000)} AS v")
+        assertFieldPath(df)
+        checkAnswer(df, withoutWholeStage(df))
+      }
+    }
+  }
+
+  test("SPARK-59787: field-based extraction keeps processNext under JIT limit") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(10, WIDE_COLS, "l")
+      val right = wideDF(10, WIDE_COLS, "r")
+      def joined: DataFrame = left.join(right, left("id") === right("id"))
+      assertFieldPath(joined)
+      assert(maxStageMethodSize(joined) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT,
+        "processNext() bytecode should stay under 8K with field-based extraction")
+    }
+  }
+
+  test("SPARK-59787: wide left semi SortMergeJoin with extra join condition") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, WIDE_STREAMED_COLS, "l")
+      val right = wideDF(100, NARROW_COLS, "r")
+      def joined: DataFrame = left.join(right,
+        left("id") === right("id") && (left("l_c0") + right("r_c0")) % 3 =!= 0,
+        "left_semi")
+      assertFieldPath(joined)
+      checkAnswer(joined, withoutWholeStage(joined))
+      assert(joined.count() > 0 && joined.count() < 100)
+    }
+  }
+
+  test("SPARK-59787: wide SortMergeJoin with streamed-side condition guard") {
+    withSQLConf(
+      (wideSMJConf :+ (SQLConf.SPLIT_STREAMED_SIDE_JOIN_CONDITION.key -> "true")): _*
+    ) {
+      val left = wideDF(100, WIDE_STREAMED_COLS, "l")
+      val right = wideDF(100, NARROW_COLS, "r")
+      // `l_c2 > 40` is hoisted into the guard; the cross-side conjunct stays in the loop.
+      val cond = left("id") === right("id") && left("l_c2") > 40 &&
+        (left("l_c0") + right("r_c0")) % 3 =!= 0
+      Seq("left_outer", "left_anti").foreach { joinType =>
+        def joined: DataFrame = left.join(right, cond, joinType)
+        assertFieldPath(joined)
+        assert(genCode(joined).exists(c =>
+          "streamedOnlyValue_\\d".r.findFirstIn(c.body).nonEmpty),
+          s"Expected the streamed-side guard in the $joinType join")
+        checkAnswer(joined, withoutWholeStage(joined))
+      }
+    }
+  }
+
+  test("SPARK-59787: narrow SortMergeJoin is not split") {
+    withSQLConf(wideSMJConf: _*) {
+      val left = wideDF(100, NARROW_COLS, "l")
+      val right = wideDF(100, NARROW_COLS, "r")
+      def joined: DataFrame = left.join(right,
+        left("id") === right("id") && (left("l_c0") + right("r_c0")) % 3 =!= 0)
+      assertSMJCodegenUsed(joined)
+      assert(!takesFieldPath(joined), "A narrow join should keep the local-variable path")
+      checkAnswer(joined, withoutWholeStage(joined))
+    }
+  }
+
+  test("SPARK-59787: wide SortMergeJoin is not split with whole stage splitting off") {
+    withSQLConf(
+      (wideSMJConf :+ (SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false")): _*
+    ) {
+      val left = wideDF(10, WIDE_COLS, "l")
+      val right = wideDF(10, WIDE_COLS, "r")
+      def joined: DataFrame = left.join(right, left("id") === right("id"))
+      assertSMJCodegenUsed(joined)
+      assert(!takesFieldPath(joined), "With the conf off the join should take master's path")
+      checkAnswer(joined, withoutWholeStage(joined))
+    }
+  }
 }
 
 /** Hands out the values and null flags its child hands out as fields as local variables. */
