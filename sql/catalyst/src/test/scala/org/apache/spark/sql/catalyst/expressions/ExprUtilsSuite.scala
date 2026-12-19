@@ -393,7 +393,8 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     }
     // Not from or to a decimal of a negative scale (`spark.sql.legacy.allowNegativeScaleOfDecimal`)
     // outside TRY mode, nor from a string in TRY mode, which runs the LEGACY cast: `Decimal.toLong`
-    // raises for one. Nor a cast between such a decimal and a boolean, see the SPARK-63112 test.
+    // raises for one. Nor, outside TRY mode, a cast between such a decimal and a boolean, see the
+    // SPARK-63112 test.
     withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
       val negativeScale = DecimalType(3, -2)
       Seq[(Expression, DataType)]((AttributeReference("n", negativeScale)(), LongType),
@@ -612,10 +613,10 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     }
     // But not from or to a decimal of a negative scale
     // (`spark.sql.legacy.allowNegativeScaleOfDecimal`) outside TRY mode, as before. A boolean
-    // rounds to zero of that scale, and only a boolean to such a decimal raises, if the
+    // rounds to zero of that scale, and only a boolean to such a decimal raises, and only if the
     // configuration is off when it runs, with and without code generation. The types, and so the
     // casts, can only be built with it on.
-    val (toNegativeScale, projection) = withSQLConf(
+    val (toNegativeScale, projection, fromNegativeScale, hundred) = withSQLConf(
         SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
       for (t <- Seq(DecimalType(3, -2), DecimalType(1, -36))) {
         val n = AttributeReference("n", t)()
@@ -630,8 +631,13 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
         EvalMode.ANSI)
       val d = e.eval(InternalRow(true)).asInstanceOf[Decimal].toJavaBigDecimal
       assert(d.signum == 0 && d.scale == -2, d)
-      (e, GenerateUnsafeProjection.generate(Seq(e)))
+      val from = cast(BoundReference(0, DecimalType(3, -2), nullable = false), BooleanType,
+        EvalMode.ANSI)
+      (e, GenerateUnsafeProjection.generate(Seq(e)), from,
+        InternalRow(Decimal(BigDecimal("1E+2"), 3, -2)))
     }
+    assert(fromNegativeScale.eval(hundred) == true)
+    assert(GenerateUnsafeProjection.generate(Seq(fromNegativeScale))(hundred).getBoolean(0))
     Seq[InternalRow => Any](toNegativeScale.eval, projection.apply).foreach { run =>
       checkError(
         exception = intercept[AnalysisException](run(InternalRow(true))),

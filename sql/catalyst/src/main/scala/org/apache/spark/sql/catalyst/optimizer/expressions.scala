@@ -893,16 +893,20 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
   /**
    * [[ExprUtils.isTotalOperator]] and [[ExprUtils.canEvaluateUnconditionally]], but with a cast
    * between a boolean and a number in ANSI mode counted as one that can fail, as the check counted
-   * it before SPARK-63112. This rule decides by them where to put the constants and whether to move
-   * the equalities first, and counting such a cast as one that can not fail changes both in ways
-   * that fail queries that succeeded before, e.g. `10 / b > 0 AND CAST(a AS BOOLEAN) AND a = 2`,
-   * where `a = 2` is moved first only while the cast counts as one that can fail, or
-   * `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`, where `id = 7` is moved first only while
-   * the constant does not go into `id > 5` under the cast. So this rule keeps counting the cast as
-   * before. The rules that [[simplify]] runs use the check of `ExprUtils` itself, which can make
-   * them return an equivalent condition that evaluates other operands, e.g. `b AND c` instead of
-   * `NOT a AND b` for `(a OR b) AND c`, where `a` is `NOT c`, `c` is not nullable and `b` can not
-   * fail.
+   * it before SPARK-63112. This rule decides by them where to put the constants, whether to move
+   * the equalities first, which columns below can fail and whether to fold a conjunct with the
+   * foldable columns below in, and counting such a cast as one that can not fail changes these in
+   * ways that fail queries that succeeded before, e.g.
+   * `10 / b > 0 AND CAST(a AS BOOLEAN) AND a = 2`, where `a = 2` is moved first only while the
+   * cast counts as one that can fail, or `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`,
+   * where `id = 7` is moved first only while the constant does not go into `id > 5` under the
+   * cast. So this rule keeps counting the cast as before, which relies on `Cast.isTotalCast`
+   * leaving out the casts between a boolean and a decimal of a negative scale outside TRY mode.
+   * The other rules, e.g. `InferFiltersFromConstraints` and `PredicateHelper.failableOutput`, and
+   * the ones that [[simplify]] runs use the check of `ExprUtils` itself, which can make the latter
+   * return an equivalent condition that evaluates other operands, e.g. `b AND c` instead of
+   * `NOT a AND b` for `(a OR b) AND c`, where `a` is `NOT c`, `c` is not nullable and `b` is such
+   * a cast, which only `ExprUtils` counts as one that can not fail.
    */
   private def isTotalOperator(e: Expression): Boolean =
     ExprUtils.isTotalOperator(e) && !isAnsiCastBetweenBooleanAndNumber(e)

@@ -989,8 +989,8 @@ class ConstantPropagationSuite extends PlanTest {
       "before") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       // In ANSI mode, it counts the cast as one that can fail, as the check did before: `x = 2` is
-      // moved ahead of it, and the whole cast is folded with the constants in, where that does
-      // not fail, or kept.
+      // moved ahead of a conjunct that is the cast, which is kept, and a comparison over such a
+      // cast is folded as a whole with the constants in, where that does not fail, or kept.
       val relation = LocalRelation($"x".int, $"f".boolean)
       val toBoolean = Cast($"x", BooleanType, evalMode = EvalMode.ANSI)
       checkOrdered(relation, toBoolean && $"f" && $"x" === 2, $"x" === 2 && toBoolean && $"f")
@@ -1010,9 +1010,9 @@ class ConstantPropagationSuite extends PlanTest {
       val beforeCast = ($"i" > 1 || Cast($"y", BooleanType, evalMode = EvalMode.ANSI)) === true
       checkOrdered(ids, beforeCast && $"i" === 2, $"i" === 2 && beforeCast)
       // A conjunct that is such a cast, which a foldable column below makes constant, is folded
-      // with it as before, so the condition folds to FALSE even where another conjunct fails to
-      // fold with the constants. This batch has no `FoldablePropagation`, so only this rule puts
-      // the zero of `z` into the cast.
+      // with the foldable column in, as before, so the condition folds to FALSE even where another
+      // conjunct fails to fold with the constants. This batch has no `FoldablePropagation`, so only
+      // the check of this rule sees the cast with the zero of `z` in.
       val withZero = LocalRelation($"s".string, $"y".int)
         .select(Literal(0).as("z"), $"s".cast(IntegerType).as("i"), $"y")
       comparePlans(
@@ -1031,8 +1031,9 @@ class ConstantPropagationSuite extends PlanTest {
         boolIds.select($"id", $"x", toBoolean.as("c")),
         boolIds.groupBy($"id", $"x")($"id", $"x", toBoolean.as("c"))
       ).foreach(checkOrdered(_, written, inPlace))
-      // The serializer computes the cast of a literal, which `ConstantFolding` would fold to `true`
-      // below the filter, making `c` a column that can not fail, so this runs the rule alone, once.
+      // The serializer computes the cast of a literal, which `ConstantFolding` would also fold
+      // below the filter, so this runs the rule alone, once, to compare with the serializer as
+      // written.
       val serialized = SerializeFromObject(Seq(
         Alias(Cast(Literal(1), BooleanType, evalMode = EvalMode.ANSI), "c")(),
         Alias(Literal(7L), "id")()), objects)
