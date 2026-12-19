@@ -418,18 +418,28 @@ private object ArrowCachedBatchSerializer {
         selectedBuffers.add(window)
         pos += alignedSizes(k)
       }
-      val recordBatch = new ArrowRecordBatch(
+      // The constructor retains each window (slice() itself does not). `body` keeps its own
+      // reference until the batch is closed: VectorLoader releases a compressed buffer before it
+      // retains it again, so with a single window (e.g. a struct with no fields, which has only a
+      // validity buffer) the windows alone would drop the shared allocation to zero mid-load.
+      new ArrowRecordBatch(
         batch.length().toInt,
         selectedNodes,
         selectedBuffers,
         compression,
         selectedVariadic,
-        false)
-      // The constructor retained each window (slice() itself does not), so the batch now holds one
-      // reference per window into `body`. Drop `body`'s original allocation reference; the batch is
-      // then the sole owner and the caller's recordBatch.close() frees the single allocation.
-      body.close()
-      recordBatch
+        false) {
+        private var bodyReleased = false
+        override def close(): Unit = {
+          try super.close()
+          finally {
+            if (!bodyReleased) {
+              bodyReleased = true
+              body.close()
+            }
+          }
+        }
+      }
     } catch {
       case t: Throwable =>
         body.close()
