@@ -63,7 +63,7 @@ import org.apache.spark.scheduler.MyRDD
 import org.apache.spark.serializer.JavaSerializerInstance
 import org.apache.spark.shuffle.ShuffleHandle
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
-import org.apache.spark.util.{ErrorNotifier, NextIterator, SslTestUtils, ThreadUtils}
+import org.apache.spark.util.{ErrorNotifier, NextIterator, SslTestUtils, ThreadUtils, Utils}
 
 class StreamingShuffleSuite
   extends SparkFunSuite
@@ -349,6 +349,8 @@ class StreamingShuffleSuite
       (true, Some("AES/GCM/NoPadding"))
     ).foreach { case (aesEncryption, cipherOpt) =>
       val conf = sparkConf.clone
+        .set("spark.shuffle.io.clientThreads", "2")
+        .set(s"spark.streaming-shuffle-reader-$shuffleId-1.io.clientThreads", "1")
         .set(NETWORK_AUTH_ENABLED, true)
         .set(AUTH_SECRET, "secret")
         .set(NETWORK_CRYPTO_ENABLED, aesEncryption)
@@ -364,7 +366,10 @@ class StreamingShuffleSuite
           await(w1)
           g.readers.foreach { reader =>
             val channels = Seq(0L, 1L).map(id => reader.clientMap.get(id).getChannel)
-            assert(channels.head.eventLoop() eq channels.last.eventLoop())
+            val group = clientWorkerGroup(reader.clientFactory)
+            assert(channels.forall(_.eventLoop().parent() eq group))
+            val expectedLoops = if (reader.reducePartitionId == 0) 2 else 1
+            assert(channels.map(_.eventLoop()).distinct.size == expectedLoops)
           }
         }
       UserGroupInformation.createUserForTesting("authMultiWriterTest", Array()).doAs(readAndWrite)
@@ -1801,8 +1806,30 @@ class StreamingShuffleSuite
     }
   }
 
-  test("client factories are closed and EventLoopGroup threads are cleaned up after read") {
-    withSpark(new SparkContext("local", "StreamingShuffleSuite", sparkConf)) { sc =>
+  test("reader bounds its default client threads by writer count and available processors") {
+    val conf = sparkConf.clone.remove("spark.shuffle.io.clientThreads")
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
+      val cores = Runtime.getRuntime.availableProcessors()
+      Seq(0 -> 1, 1 -> 1, 2 -> math.min(2, cores), 200 -> math.min(4, cores)).foreach {
+        case (writers, expected) =>
+          val rdd = new MockRDD[Int, Int](sc, writers, Nil)
+          val dep = new PipelinedShuffleDependency[Int, Int, Int](rdd, new HashPartitioner(1))
+          val handle = Utils.clone(dep.shuffleHandle, sc.env.closureSerializer.newInstance())
+          val context = createTaskContext(sc.conf, 0)
+          try {
+            val reader = new StreamingShuffleReader[Int, Int](
+              handle, context, reducePartitionId = 0)
+            assert(clientWorkerGroup(reader.clientFactory).iterator().asScala.size == expected)
+          } finally {
+            context.markTaskCompleted(None)
+          }
+      }
+    }
+  }
+
+  test("reader honors one shuffle client thread and closes its event loop group after read") {
+    val conf = sparkConf.clone.set("spark.shuffle.io.clientThreads", "1")
+    withSpark(new SparkContext("local", "StreamingShuffleSuite", conf)) { sc =>
       val g = new ShuffleGroup[Int](sc, 2, 1)
 
       g.writers(0).write(Iterator((1, 1), (2, 2)))

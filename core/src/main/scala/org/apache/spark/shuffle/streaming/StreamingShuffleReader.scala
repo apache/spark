@@ -116,12 +116,19 @@ class StreamingShuffleReader[K, C](
 
   private val securityManager = SparkEnv.get.securityManager
 
-  private val clientConf = SparkTransportConf.fromSparkConf(
-    conf,
-    s"streaming-shuffle-reader-${streamingShuffleHandle.shuffleId}-$reducePartitionId",
-    1, // a client should only need to use 1 thread
-    role,
-    Some(securityManager.getRpcSSLOptions()))
+  private val clientConf = {
+    val module = s"streaming-shuffle-reader-${streamingShuffleHandle.shuffleId}-$reducePartitionId"
+    val readerConf = conf.getOption("spark.shuffle.io.clientThreads").map { threads =>
+      conf.clone().setIfMissing(s"spark.$module.io.clientThreads", threads)
+    }.getOrElse(conf)
+    // Spread writer connections across event loops, but cap the default per reduce task.
+    // The dependency retains the map count even though its RDD is transient on executors.
+    val numWriters = streamingShuffleHandle.dependency.numPartitions
+    val maxThreads = math.min(4, Runtime.getRuntime.availableProcessors())
+    val numThreads = math.max(1, math.min(numWriters, maxThreads))
+    SparkTransportConf.fromSparkConf(
+      readerConf, module, numThreads, role, Some(securityManager.getRpcSSLOptions()))
+  }
 
   private val clientBootstraps: Seq[TransportClientBootstrap] =
     if (securityManager.isAuthenticationEnabled()) {
@@ -165,7 +172,7 @@ class StreamingShuffleReader[K, C](
 
   private var currentDataMessage: StreamingShuffleMessage = _
 
-  // A reader uses one connection per writer. Share its event loop and allocator across writers,
+  // A reader uses one connection per writer. Share its event loop group and allocator,
   // while each connection keeps its own sequence numbers, receive quota, and termination acks.
   private var _clientContext: TransportContext = _
   private var _clientFactory: TransportClientFactory = _
