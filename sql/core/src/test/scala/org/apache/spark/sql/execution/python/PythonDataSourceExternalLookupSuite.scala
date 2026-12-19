@@ -182,6 +182,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       checkError(
         exception = intercept[AnalysisException] { lookup.queryExecution.optimizedPlan },
         condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        sqlState = "0A000",
         parameters = Map("tableName" -> quotedName, "operation" -> "batch scan"))
     }
   }
@@ -210,6 +211,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
           lookup.join(stream, lookup("id") === stream("value"))
         },
         condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.LOOKUP_TABLE_ON_LEFT",
+        sqlState = "0A000",
         parameters = Map("relation" -> quotedName))
     }
   }
@@ -233,6 +235,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
               checkError(
                 exception = intercept[AnalysisException](command()),
                 condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+                sqlState = "0A000",
                 parameters = Map("tableName" -> quotedName, "operation" -> "batch scan"))
               checkAnswer(spark.table("target"), Row(7L, 0, "kept"))
           }
@@ -426,10 +429,12 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       checkError(
         exception = planningError("[]"),
         condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NO_LOOKUP_PREDICATE",
+        sqlState = "0A000",
         parameters = Map("table" -> quotedName))
       checkError(
         exception = planningError("[0, 0]"),
         condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.DUPLICATE_SELECTED_PREDICATE",
+        sqlState = "KD000",
         parameters = Map("table" -> quotedName, "position" -> "0", "predicate" -> "id = ?"))
       // The first violation in the order of the selection is reported, as for a Scala
       // connector: a repeat before a position out of range, and a position out of range before
@@ -438,21 +443,25 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
         checkError(
           exception = planningError(select),
           condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.DUPLICATE_SELECTED_PREDICATE",
+          sqlState = "KD000",
           parameters = Map("table" -> quotedName, "position" -> "0", "predicate" -> "id = ?"))
       }
       checkError(
         exception = planningError("[0, 1, 0]"),
         condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_SELECTED_PREDICATE_POSITION",
+        sqlState = "KD000",
         parameters = Map("table" -> quotedName, "position" -> "1", "maxPosition" -> "0"))
       // Spark rejects the selection before it asks for the request size, as for a Scala
       // connector, so a request size that would break the contract does not matter then.
       checkError(
         exception = planningError("[]", "maxRows" -> "None"),
         condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NO_LOOKUP_PREDICATE",
+        sqlState = "0A000",
         parameters = Map("table" -> quotedName))
       checkError(
         exception = planningError("[0, 0]", "maxRows" -> "None"),
         condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.DUPLICATE_SELECTED_PREDICATE",
+        sqlState = "KD000",
         parameters = Map("table" -> quotedName, "position" -> "0", "predicate" -> "id = ?"))
       // The contract violations that Python finds are reported with the errors of a Scala
       // connector.
@@ -460,6 +469,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
         checkError(
           exception = planningError(s"[$position]"),
           condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_SELECTED_PREDICATE_POSITION",
+          sqlState = "KD000",
           parameters = Map(
             "table" -> quotedName,
             "position" -> (if (position == "2 ** 40") "1099511627776" else position),
@@ -468,6 +478,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       checkError(
         exception = planningError("None"),
         condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.NULL_RESULT",
+        sqlState = "KD000",
         parameters = Map(
           "table" -> quotedName,
           "method" -> "DataSourceLookupReader.selectLookupPredicates()"))
@@ -476,17 +487,28 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       checkError(
         exception = planningError("(candidates.clear(), [0])[1]"),
         condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.MODIFIED_CANDIDATES",
+        sqlState = "KD000",
         parameters = Map("table" -> quotedName, "position" -> "0", "predicate" -> "id = ?"))
-      Seq("candidates[0]" -> "EqualTo", "candidates" -> "list holding EqualTo",
-          "[True]" -> "list holding bool").foreach { case (select, pythonType) =>
+      checkError(
+        exception = planningError("candidates[0]"),
+        condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_RESULT_TYPE",
+        sqlState = "KD000",
+        parameters = Map(
+          "table" -> quotedName,
+          "method" -> "DataSourceLookupReader.selectLookupPredicates()",
+          "type" -> "EqualTo",
+          "expected" -> "Sequence[int]"))
+      Seq("candidates" -> "EqualTo", "[True]" -> "bool").foreach { case (select, elementType) =>
         checkError(
           exception = planningError(select),
-          condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_RESULT_TYPE",
+          condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_RESULT_ELEMENT_TYPE",
+          sqlState = "KD000",
           parameters = Map(
             "table" -> quotedName,
             "method" -> "DataSourceLookupReader.selectLookupPredicates()",
-            "type" -> pythonType,
-            "expected" -> "a sequence of ints"))
+            "type" -> "list",
+            "elementType" -> elementType,
+            "expected" -> "Sequence[int]"))
       }
     }
   }
@@ -505,6 +527,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
             planned(maxRows).queryExecution.optimizedPlan
           },
           condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.NON_POSITIVE_MAX_PARAMETER_ROWS",
+          sqlState = "KD000",
           parameters = Map("table" -> quotedName, "value" -> maxRows))
       }
       Seq("True" -> "bool", "'5'" -> "str").foreach { case (maxRows, pythonType) =>
@@ -513,11 +536,12 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
             planned(maxRows).queryExecution.optimizedPlan
           },
           condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_RESULT_TYPE",
+          sqlState = "KD000",
           parameters = Map(
             "table" -> quotedName,
             "method" -> "DataSourceLookupReader.maxParameterRowsPerRequest()",
             "type" -> pythonType,
-            "expected" -> "an int"))
+            "expected" -> "int"))
       }
     }
   }
@@ -565,6 +589,7 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
           joinWithStream(lookupTable().hint("EXTERNAL_LOOKUP")).queryExecution.optimizedPlan
         },
         condition = "PYTHON_DATA_SOURCE_ERROR",
+        sqlState = Some("38000"),
         parameters = Map(
           "action" -> "plan",
           "type" -> "lookup",

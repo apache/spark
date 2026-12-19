@@ -2531,9 +2531,14 @@
           "The lookup result cursor returned the input ordinal <ordinal>, but the request had <numParameterRows> parameter rows."
         ]
       },
+      "INVALID_RESULT_ELEMENT_TYPE" : {
+        "message" : [
+          "`<method>` returned type <type> with element type <elementType>, but it must return <expected>."
+        ]
+      },
       "INVALID_RESULT_TYPE" : {
         "message" : [
-          "`<method>` returned a value of the type <type>, but it must return <expected>."
+          "`<method>` returned a value of type <type>, but it must return a value of type <expected>."
         ]
       },
       "INVALID_SELECTED_PREDICATE_POSITION" : {
