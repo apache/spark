@@ -602,9 +602,20 @@ case class CatalogTable(
    * Return temporary variable names the current view was referred. should be empty if the
    * CatalogTable is not a Temporary View or created by older versions of Spark(before 3.4.0).
    */
-  def viewReferredTempVariableNames: Seq[Seq[String]] = {
+  def viewReferredTempVariableNames: Seq[Seq[String]] =
+    variableNamesProperty(VIEW_REFERRED_TEMP_VARIABLE_NAMES)
+
+  /**
+   * Return the names among [[viewReferredTempVariableNames]] that referred to local variables of
+   * a SQL script when the current view was created in the script. The other names refer to
+   * session variables. Empty if the CatalogTable is not a temporary view.
+   */
+  def viewReferredLocalVariableNames: Seq[Seq[String]] =
+    variableNamesProperty(VIEW_REFERRED_LOCAL_VARIABLE_NAMES)
+
+  private def variableNamesProperty(key: String): Seq[Seq[String]] = {
     try {
-      properties.get(VIEW_REFERRED_TEMP_VARIABLE_NAMES).map { json =>
+      properties.get(key).map { json =>
         parse(json).asInstanceOf[JArray].arr.map { namePartsJson =>
           namePartsJson.asInstanceOf[JArray].arr.map(_.asInstanceOf[JString].s)
         }
@@ -810,6 +821,7 @@ object CatalogTable {
   val VIEW_REFERRED_TEMP_VIEW_NAMES = VIEW_PREFIX + "referredTempViewNames"
   val VIEW_REFERRED_TEMP_FUNCTION_NAMES = VIEW_PREFIX + "referredTempFunctionsNames"
   val VIEW_REFERRED_TEMP_VARIABLE_NAMES = VIEW_PREFIX + "referredTempVariablesNames"
+  val VIEW_REFERRED_LOCAL_VARIABLE_NAMES = VIEW_PREFIX + "referredLocalVariablesNames"
 
   val VIEW_SCHEMA_MODE = VIEW_PREFIX + "schemaMode"
 
