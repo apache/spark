@@ -66,6 +66,7 @@ import org.slf4j.Logger
 
 import org.apache.spark.{SPARK_VERSION, _}
 import org.apache.spark.deploy.SparkHadoopUtil
+import org.apache.spark.executor.Executor
 import org.apache.spark.executor.Executor.TASK_THREAD_NAME_PREFIX
 import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys
@@ -1337,6 +1338,52 @@ private[spark] object Utils
       case NonFatal(t) =>
         logError(
           log"Uncaught exception in thread ${MDC(THREAD_NAME, Thread.currentThread().getName)}", t)
+    }
+  }
+
+  /**
+   * Executes `block`, and if it throws, runs `failureCallback` and rethrows the original
+   * throwable. A non-fatal callback failure is logged and suppressed on the original throwable.
+   * A fatal callback failure takes precedence over a non-fatal original throwable, which is
+   * suppressed on it, so that the executor can detect the fatal error. Use this to release
+   * resources that `block` would otherwise hand off to its caller.
+   *
+   * Unlike [[tryWithSafeFinallyAndFailureCallbacks]], this neither logs the original error nor
+   * marks the task as failed, so it can also be used where the caller might handle the error or
+   * where the error is a task kill.
+   */
+  def tryWithSafeFailureCallback[T](block: => T)(failureCallback: => Unit): T = {
+    try {
+      block
+    } catch {
+      case t: Throwable =>
+        // Purposefully not using NonFatal: some errors it does not match, such as an
+        // InterruptedException from a task kill, end the task without killing the executor,
+        // so the resources must be released for them too.
+        try {
+          failureCallback
+        } catch {
+          case callbackError: Throwable if callbackError ne t =>
+            // Use the executor's fatal error check, but always check the direct error even when
+            // the configured depth is zero, so a fatal cleanup error can take precedence.
+            val fatalDepth = Option(SparkEnv.get)
+              .map(_.conf.get(KILL_ON_FATAL_ERROR_DEPTH)).getOrElse(5).max(1)
+            if (Executor.isFatalError(callbackError, fatalDepth) &&
+                !Executor.isFatalError(t, fatalDepth)) {
+              callbackError.addSuppressed(t)
+              throw callbackError
+            }
+            t.addSuppressed(callbackError)
+            // Log it, since callers such as the task-kill path do not log the suppressed errors.
+            try {
+              logWarning(log"Suppressing exception in failure callback: " +
+                log"${MDC(ERROR, callbackError.getMessage)}", callbackError)
+            } catch {
+              case NonFatal(loggingError) if loggingError ne t => t.addSuppressed(loggingError)
+              case NonFatal(_) =>
+            }
+        }
+        throw t
     }
   }
 

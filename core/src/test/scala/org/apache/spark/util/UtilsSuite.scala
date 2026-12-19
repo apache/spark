@@ -39,14 +39,19 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.fs.audit.CommonAuditContext.currentAuditContext
 import org.apache.hadoop.ipc.{CallerContext => HadoopCallerContext}
 import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.core.LogEvent
+import org.apache.logging.log4j.core.appender.AbstractAppender
+import org.apache.logging.log4j.core.config.Property
 import org.mockito.Mockito.when
 import org.scalatest.time.SpanSugar._
 import org.scalatestplus.mockito.MockitoSugar.mock
 
 import org.apache.spark.{SparkConf, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.executor.Executor
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.Tests.IS_TESTING
 import org.apache.spark.launcher.SparkLauncher
+import org.apache.spark.memory.SparkOutOfMemoryError
 import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.scheduler.SparkListener
 import org.apache.spark.util.collection.Utils.createArray
@@ -1426,6 +1431,129 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     // if the try, catch and finally blocks don't throw exceptions
     Utils.tryWithSafeFinallyAndFailureCallbacks {}(catchBlock = {}, finallyBlock = {})
     TaskContext.unset()
+  }
+
+  test("tryWithSafeFailureCallback") {
+    // Set a task context, so that the checks below can see whether the helper fails the task.
+    val tc = TaskContext.empty()
+    TaskContext.setTaskContext(tc)
+    // On success, the result is returned and the callback is not run.
+    var callbackRuns = 0
+    assert(Utils.tryWithSafeFailureCallback(1)(callbackRuns += 1) === 1)
+    assert(callbackRuns === 0)
+
+    // On failure, the callback runs and the original throwable is rethrown, including errors
+    // that NonFatal does not match. Unlike tryWithSafeFinallyAndFailureCallbacks, the helper
+    // neither logs the original error nor marks the task as failed.
+    val e = new InterruptedException("Block")
+    val blockLogs = new LogAppender("block error")
+    var e1: InterruptedException = null
+    withLogAppender(blockLogs, level = Some(Level.WARN)) {
+      e1 = intercept[InterruptedException] {
+        Utils.tryWithSafeFailureCallback(throw e)(callbackRuns += 1)
+      }
+    }
+    assert(e1 eq e)
+    assert(e1.getSuppressed.isEmpty)
+    assert(callbackRuns === 1)
+    assert(!tc.isFailed())
+    assert(!blockLogs.loggingEvents.exists(_.getLevel == Level.ERROR))
+    assert(!blockLogs.loggingEvents.exists(_.getThrown eq e))
+
+    // A throwable from the callback is suppressed into the original one.
+    val blockError = new Error("Block")
+    val callbackError = new Error("Callback")
+    val logAppender = new LogAppender("suppressed callback error")
+    withLogAppender(logAppender, level = Some(Level.WARN)) {
+      val e2 = intercept[Error] {
+        Utils.tryWithSafeFailureCallback(throw blockError)(throw callbackError)
+      }
+      assert(e2 eq blockError)
+      assert(e2.getSuppressed.toSeq === Seq(callbackError))
+    }
+    // The suppressed error is logged, since callers might not log suppressed errors.
+    assert(logAppender.loggingEvents.exists(_.getThrown eq callbackError))
+
+    // If the callback rethrows the original throwable, it is not added to itself as suppressed,
+    // which would throw an IllegalArgumentException.
+    val sameError = new Error("Same")
+    val e3 = intercept[Error] {
+      Utils.tryWithSafeFailureCallback(throw sameError)(throw sameError)
+    }
+    assert(e3 eq sameError)
+    assert(e3.getSuppressed.isEmpty)
+    TaskContext.unset()
+  }
+
+  test("SPARK-62048: tryWithSafeFailureCallback preserves fatal callback errors") {
+    val original = new InterruptedException("task interrupted")
+    val cleanup = new OutOfMemoryError("cleanup failed")
+    val thrown = intercept[OutOfMemoryError] {
+      Utils.tryWithSafeFailureCallback(throw original)(throw cleanup)
+    }
+    assert(thrown eq cleanup)
+    assert(thrown.getSuppressed.toSeq === Seq(original))
+    assert(Executor.isFatalError(thrown, 1))
+
+    val fatalOriginal = new OutOfMemoryError("block failed")
+    val secondFatal = new OutOfMemoryError("cleanup failed")
+    val thrownOriginal = intercept[OutOfMemoryError] {
+      Utils.tryWithSafeFailureCallback(throw fatalOriginal)(throw secondFatal)
+    }
+    assert(thrownOriginal eq fatalOriginal)
+    assert(thrownOriginal.getSuppressed.toSeq === Seq(secondFatal))
+
+    def taskMemoryError(): SparkOutOfMemoryError = {
+      new SparkOutOfMemoryError(
+        "_LEGACY_ERROR_USER_RAISED_EXCEPTION", java.util.Collections.singletonMap(
+          "errorMessage", "task memory exhausted"))
+    }
+    val taskFailure = new IllegalStateException("block failed")
+    val taskMemoryCleanup = taskMemoryError()
+    val thrownTaskFailure = intercept[IllegalStateException] {
+      Utils.tryWithSafeFailureCallback(throw taskFailure)(throw taskMemoryCleanup)
+    }
+    assert(thrownTaskFailure eq taskFailure)
+    assert(thrownTaskFailure.getSuppressed.toSeq === Seq(taskMemoryCleanup))
+
+    val taskMemoryOriginal = taskMemoryError()
+    val fatalCleanup = new OutOfMemoryError("cleanup failed")
+    val thrownFatalCleanup = intercept[OutOfMemoryError] {
+      Utils.tryWithSafeFailureCallback(throw taskMemoryOriginal)(throw fatalCleanup)
+    }
+    assert(thrownFatalCleanup eq fatalCleanup)
+    assert(thrownFatalCleanup.getSuppressed.toSeq === Seq(taskMemoryOriginal))
+
+    val blockFailure = new IllegalStateException("block failed")
+    val wrappedFatal = new RuntimeException("cleanup failed", new OutOfMemoryError("fatal"))
+    val thrownWrapped = intercept[RuntimeException] {
+      Utils.tryWithSafeFailureCallback(throw blockFailure)(throw wrappedFatal)
+    }
+    assert(thrownWrapped eq wrappedFatal)
+    assert(thrownWrapped.getSuppressed.toSeq === Seq(blockFailure))
+    assert(Executor.isFatalError(thrownWrapped, 5))
+  }
+
+  test("tryWithSafeFailureCallback preserves the original error if logging fails") {
+    val original = new IllegalStateException("block failed")
+    val cleanup = new IllegalStateException("cleanup failed")
+    val logging = new IllegalStateException("logging failed")
+    val appender = new AbstractAppender("failingAppender", null, null, false,
+      Property.EMPTY_ARRAY) {
+      override def append(event: LogEvent): Unit = {
+        if (event.getMessage.getFormattedMessage.contains("Suppressing exception in failure")) {
+          throw logging
+        }
+      }
+    }
+    withLogAppender(appender, level = Some(Level.WARN)) {
+      val thrown = intercept[IllegalStateException] {
+        Utils.tryWithSafeFailureCallback(throw original)(throw cleanup)
+      }
+      assert(thrown eq original)
+      assert(thrown.getSuppressed.contains(cleanup))
+      assert(thrown.getSuppressed.exists(e => (e eq logging) || e.getCause == logging))
+    }
   }
 
   test("load extensions") {

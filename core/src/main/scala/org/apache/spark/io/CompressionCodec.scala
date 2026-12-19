@@ -20,6 +20,8 @@ package org.apache.spark.io
 import java.io._
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import com.github.luben.zstd.{NoPool, RecyclingBufferPool, ZstdInputStreamNoFinalizer, ZstdOutputStreamNoFinalizer}
 import com.ning.compress.lzf.{LZFInputStream, LZFOutputStream}
 import com.ning.compress.lzf.parallel.PLZFOutputStream
@@ -175,13 +177,55 @@ class LZFCompressionCodec(conf: SparkConf) extends CompressionCodec {
 
   override def compressedOutputStream(s: OutputStream): OutputStream = {
     if (parallelCompression) {
-      new PLZFOutputStream(s)
+      new FailureGuardedLZFOutputStream(new PLZFOutputStream(s), s)
     } else {
       new LZFOutputStream(s).setFinishBlockOnFlush(true)
     }
   }
 
   override def compressedInputStream(s: InputStream): InputStream = new LZFInputStream(s)
+}
+
+/**
+ * Stops using a parallel LZF stream if a buffer-pool operation is interrupted or a fatal error
+ * occurs. If a write is interrupted while waiting for a free buffer, compress-lzf 1.2.1 keeps the
+ * buffer it has already submitted as its current buffer, so a later write() or close() can submit
+ * it again and block forever. After such a failure, write() and flush() throw, and close() closes
+ * only `sink`, the stream that `out` writes to, leaving the failed codec to the garbage collector.
+ * Other failures still allow close() to release the codec's resources.
+ */
+private[io] class FailureGuardedLZFOutputStream(out: OutputStream, sink: OutputStream)
+  extends OutputStream {
+  private var failed = false
+  private var sinkClosed = false
+
+  private def guard(f: => Unit): Unit = {
+    if (failed) {
+      throw new IOException("Cannot use the parallel LZF output stream after a failure")
+    }
+    try f catch {
+      case t: Throwable if !NonFatal(t) || (t.getClass == classOf[RuntimeException] &&
+          t.getCause.isInstanceOf[InterruptedException]) =>
+        failed = true
+        throw t
+    }
+  }
+
+  override def write(b: Int): Unit = guard(out.write(b))
+
+  override def write(bytes: Array[Byte], off: Int, len: Int): Unit =
+    guard(out.write(bytes, off, len))
+
+  override def flush(): Unit = guard(out.flush())
+
+  override def close(): Unit = {
+    if (!failed) {
+      guard(out.close())
+    } else if (!sinkClosed) {
+      sinkClosed = true
+      sink.close()
+    }
+  }
 }
 
 
