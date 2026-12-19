@@ -1641,16 +1641,20 @@ class StreamingJoinRangeEvictionSuite extends StateStoreMetricsTest {
   }
 
   // The eviction checks run with the other checks of unsupported operations, so turning those off
-  // runs the outer join of an input bounded only through a cast column, which is never evicted.
+  // runs the outer join of an input bounded only through a STRING column cast to TIMESTAMP outside
+  // TRY mode. A new checkpoint never evicts that input, so with the checks on the join fails at its
+  // first micro-batch.
   test("an outer join of an input bounded only through a cast column runs with unsupported " +
       "operation checks off") {
-    withJoinConf(2, SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false") {
-      val (leftInput, rightInput, result) = joinWithDate("left_outer")
-      testStream(result)(
-        AddData(leftInput, (1, 100L, 1)),
+    withJoinConf(2, SQLConf.UNSUPPORTED_OPERATION_CHECK_ENABLED.key -> "false",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val leftInput = MemoryStream[(Int, Long, String)]
+      val rightInput = MemoryStream[(Int, Long)]
+      testStream(joinWithCastEnd(leftInput, rightInput, $"end"))(
+        AddData(leftInput, (1, 100L, "1970-01-01 00:33:20")),
         CheckNewAnswer(),
-        AddData(rightInput, (1, 100L)),
-        CheckNewAnswer(Row(1, 100L, 100L)))
+        AddData(rightInput, (1, 460L)),
+        CheckNewAnswer(Row(1, 460L, 100L)))
     }
   }
 
