@@ -1587,15 +1587,33 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(!store.diskStore.contains("list4"), "list4 was in disk store")
     assert(!store.diskStore.contains("list5"), "list5 was in disk store")
 
-    // remove block - list2 should be removed from disk
+    // SPARK-29319: 2 updated blocks - list3 is kicked out of memory while list2 is brought back
+    // from disk
     val updatedBlocks6 = getUpdatedBlocks {
+      store.getLocalValues("list2").foreach(_.data.toArray)
+    }
+    assert(updatedBlocks6.size === 2)
+    updatedBlocks6.foreach { case (id, status) =>
+      id match {
+        case TestBlockId("list2") => assert(status.storageLevel === StorageLevel.MEMORY_AND_DISK)
+        case TestBlockId("list3") => assert(status.storageLevel === StorageLevel.NONE)
+        case _ => fail("Updated block is neither list2 nor list3")
+      }
+    }
+    assert(store.diskStore.contains("list2"), "list2 was not in disk store")
+    assert(store.memoryStore.contains("list2"), "list2 was not in memory store")
+    assert(!store.memoryStore.contains("list3"), "list3 was in memory store")
+
+    // remove block - list2 should be removed from disk and memory.
+    val updatedBlocks7 = getUpdatedBlocks {
       store.removeBlock(
         "list2", tellMaster = true)
     }
-    assert(updatedBlocks6.size === 1)
-    assert(updatedBlocks6.head._1 === TestBlockId("list2"))
-    assert(updatedBlocks6.head._2.storageLevel == StorageLevel.NONE)
+    assert(updatedBlocks7.size === 1)
+    assert(updatedBlocks7.head._1 === TestBlockId("list2"))
+    assert(updatedBlocks7.head._2.storageLevel == StorageLevel.NONE)
     assert(!store.diskStore.contains("list2"), "list2 was in disk store")
+    assert(!store.memoryStore.contains("list2"), "list2 was in memory store")
   }
 
   test("query block statuses") {

@@ -1052,10 +1052,8 @@ private[spark] class BlockManager(
   private[spark] def reportBlockStatus(
       blockId: BlockId,
       status: BlockStatus,
-      droppedMemorySize: Long = 0L,
       checksum: Option[Long] = None): Unit = {
-    val needReregister =
-      !tryToReportBlockStatus(blockId, status, droppedMemorySize, checksum)
+    val needReregister = !tryToReportBlockStatus(blockId, status, checksum)
     if (needReregister) {
       logInfo(log"Got told to re-register updating block ${MDC(BLOCK_ID, blockId)}")
       // Re-registering will report our new block for free.
@@ -1072,10 +1070,9 @@ private[spark] class BlockManager(
   private def tryToReportBlockStatus(
       blockId: BlockId,
       status: BlockStatus,
-      droppedMemorySize: Long = 0L,
       checksum: Option[Long] = None): Boolean = {
     val storageLevel = status.storageLevel
-    val inMemSize = Math.max(status.memSize, droppedMemorySize)
+    val inMemSize = status.memSize
     val onDiskSize = status.diskSize
     // Yet `blockId` could only be `ShuffleIndexBlockId` or `ShuffleDataBlockId` when it's a
     // shuffle block because of decommission.
@@ -2066,7 +2063,12 @@ private[spark] class BlockManager(
               // The memory store put() failed, so it returned the iterator back to us:
               iter
             case Right(_) =>
-              // The put() succeeded, so we can read the values back:
+              // The put() succeeded, so we report a block status change and read the values back:
+              val status = getCurrentBlockStatus(blockId, blockInfo)
+              if (blockInfo.tellMaster) {
+                reportBlockStatus(blockId, status.copy(diskSize = 0L))
+              }
+              addUpdatedBlockStatusToTaskMetrics(blockId, status)
               memoryStore.getValues(blockId).get
           }
         }
@@ -2282,6 +2284,7 @@ private[spark] class BlockManager(
     logInfo(log"Dropping block ${MDC(BLOCK_ID, blockId)} from memory")
     val info = blockInfoManager.assertBlockIsLockedForWriting(blockId)
     var blockIsUpdated = false
+    var blockIsUpdatedInDisk = false
     val level = info.level
 
     // Drop to disk, if storage level requires
@@ -2309,6 +2312,7 @@ private[spark] class BlockManager(
           diskStore.putBytes(blockId, bytes)
       }
       blockIsUpdated = true
+      blockIsUpdatedInDisk = true
     }
 
     // Actually drop from memory store
@@ -2324,7 +2328,9 @@ private[spark] class BlockManager(
 
     val status = getCurrentBlockStatus(blockId, info)
     if (info.tellMaster) {
-      reportBlockStatus(blockId, status, droppedMemorySize, checksum = info.checksum)
+      val increasedDiskSize = if (blockIsUpdatedInDisk) status.diskSize else 0L
+      val updateStatus = status.copy(memSize = droppedMemorySize, diskSize = increasedDiskSize)
+      reportBlockStatus(blockId, updateStatus, checksum = info.checksum)
     }
     if (blockIsUpdated) {
       addUpdatedBlockStatusToTaskMetrics(blockId, status)
