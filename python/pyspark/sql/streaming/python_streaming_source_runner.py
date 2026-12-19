@@ -94,9 +94,10 @@ REPORT_LATEST_OFFSET_FUNC_ID = 892
 MERGE_OFFSETS_FUNC_ID = 893
 PREPARE_FOR_REAL_TIME_MODE_FUNC_ID = 894
 POLL_RESULT = 0
-REQUEST_POLL_PERMISSION = 1
 POLL_DATA = 2
 POLL_DATA_END = 3
+POLL_COMPLETED = 0
+POLL_SKIPPED = 1
 POLL_FUNC_ID = 895
 STOP_FUNC_ID = 897
 PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 898
@@ -276,15 +277,17 @@ def poll_func(
     infile: IO,
     outfile: IO,
 ) -> None:
-    def authorize_next_poll() -> int:
-        write_int(REQUEST_POLL_PERMISSION, outfile)
-        outfile.flush()
-        return read_long(infile)
-
-    records = partition_reader.pollBatch(read_long(infile), authorize_next_poll)
+    budget_ms = read_long(infile)
+    if budget_ms <= 0:
+        raise PySparkValueError(
+            errorClass="VALUE_NOT_POSITIVE",
+            messageParameters={"arg_name": "real-time poll budget", "arg_value": str(budget_ms)},
+        )
+    # The window starts when the budget is received, so that any later delay counts against it.
+    deadline = partition_reader.windowDeadline(budget_ms)
+    records: Union[Iterator[Tuple], Iterator[pa.RecordBatch]] = partition_reader.pollBatch(deadline)
     write_int(POLL_RESULT, outfile)
     arrow_output = _RealTimeArrowOutput(outfile)
-    records: Union[Iterator[Tuple], Iterator[pa.RecordBatch]]
 
     if len(schema) == 0:
         original_records = records
@@ -323,10 +326,15 @@ def poll_func(
         ArrowStreamSerializer(flush_per_batch=True).dump_stream(
             chain([first_batch], batches), arrow_output
         )
-    position = json.dumps(partition_reader.offset, allow_nan=False).encode("utf-8")
-    write_int(POLL_DATA_END, outfile)
-    write_int(0, outfile)
-    write_with_length(position, outfile)
+    if partition_reader.polled:
+        position = json.dumps(partition_reader.offset, allow_nan=False).encode("utf-8")
+        write_int(POLL_DATA_END, outfile)
+        write_int(POLL_COMPLETED, outfile)
+        write_with_length(position, outfile)
+    else:
+        # The window ended before its first poll, so no position is reported.
+        write_int(POLL_DATA_END, outfile)
+        write_int(POLL_SKIPPED, outfile)
 
 
 def _encode_real_time_offset(offset: dict) -> bytes:

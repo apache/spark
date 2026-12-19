@@ -48,7 +48,7 @@ import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress, Trigger}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.{ManualClock, UninterruptibleThread}
+import org.apache.spark.util.{Clock, ManualClock, SystemClock, UninterruptibleThread}
 
 private object PythonRealTimeSinkGate {
   @volatile var firstRow = new CountDownLatch(1)
@@ -57,6 +57,21 @@ private object PythonRealTimeSinkGate {
 
 class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
   import testImplicits._
+
+  // LowLatencyClock is global, and a suite that ran earlier in this JVM can leave a manual clock
+  // that never reaches a real-time batch deadline. Run each test on a real clock and restore the
+  // clock that the test found.
+  private var clockBeforeTest: Clock = _
+
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    clockBeforeTest = LowLatencyClock.getClock
+    LowLatencyClock.setClock(new SystemClock)
+  }
+
+  override def afterEach(): Unit = {
+    try LowLatencyClock.setClock(clockBeforeTest) finally super.afterEach()
+  }
 
   private val sourceName = "FinitePythonSource"
   private val sourceScript = s"""
@@ -227,7 +242,13 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                 val rows = Vector.newBuilder[Int]
                 val deadline = System.currentTimeMillis() + 1000L
                 (1 to 2).foreach { _ =>
-                  assert(reader.readNext(deadline))
+                  // A 2 ms window can end before its first poll; a skipped window reports
+                  // nothing, so retry it until the deadline.
+                  while (!reader.readNext(deadline)) {
+                    assert(!reader.hasPendingRecords)
+                    assert(reader.completedOffset.isEmpty)
+                    assert(System.currentTimeMillis() < deadline, "No row before the deadline")
+                  }
                   rows += reader.get().getInt(0)
                 }
                 assert(!release.exists(), "Two rows must arrive before releasing the third")
@@ -723,63 +744,30 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  test("the JVM engine clock grants each additional poll independently") {
-    val source = registerSource(sourceScript
-      .replace("import time", "import time\nimport pyarrow as pa")
-      .replace("time.sleep(0.02)", "pass")
-      .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
-        "return iter([pa.record_batch([pa.array([1, 2, 3], type=pa.int32())], names=['id'])]), 1"))
-    val ds = new PythonDataSourceV2
-    ds.setShortName(sourceName)
-    val schema = StructType.fromDDL("id INT")
-    val options = CaseInsensitiveStringMap.empty()
-    val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
-      ds, sourceName, schema, options)
-    try {
-      driver.init()
-      driver.prepareForRealTimeMode()
-      val pair = driver.planRealTimePartitions(driver.initialOffset()).head
-      val function = source.createPythonFunction(
-        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
-      val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
-        val clock = new ManualClock(0L)
-        val previous = LowLatencyClock.getClock
-        try {
-          LowLatencyClock.setClock(clock)
-          val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 2, 1000000000L, function.envVars.asScala.toMap, None)
-            .createReader(PythonRealTimeInputPartition(0, input))
-            .asInstanceOf[SupportsRealTimeBatchRead]
-          try {
-            val rows = Vector.newBuilder[Int]
-            assert(reader.readNext(2000L))
-            rows += reader.get().getInt(0)
-            clock.setTime(3000L)
-            while (reader.readNext(2000L)) rows += reader.get().getInt(0)
-            (rows.result(),
-              reader.completedOffset.get.asInstanceOf[PythonStreamingSourcePartitionOffset].json)
-          } finally reader.close()
-        } finally LowLatencyClock.setClock(previous)
-      }.collect().head
-      assert(result._1 == Vector(1, 2, 3))
-      assert(parse(result._2) == parse("""{"partition":0,"offset":1}"""))
-    } finally driver.stop()
-  }
-
-  test("JVM grants admit additional polls beyond the Arrow batch size") {
+  /**
+   * A source whose window admits exactly two polls of three rows each. The Python clock stays at
+   * zero until the second poll, then jumps past the window.
+   */
+  private val twoPollScript = {
     val pollResult = """values = [self.start + i for i in (1, 2, 3)]
       |        self.start += 3
       |        assert self.start <= 6, "An extra connector poll was admitted"
-      |        if self.start == 3:
-      |            return iter([(value,) for value in values]), self.start
-      |        return iter([pa.record_batch([pa.array(values, type=pa.int32())],
-      |            names=['id'])]), self.start""".stripMargin
-    val source = registerSource(sourceScript
+      |        if self.start == 6:
+      |            time.monotonic = lambda: 1e9
+      |            return iter([pa.record_batch([pa.array(values, type=pa.int32())],
+      |                names=['id'])]), self.start
+      |        return iter([(value,) for value in values]), self.start""".stripMargin
+    sourceScript
       .replace("import time", "import time\nimport pyarrow as pa")
       .replace("self.start = start", "self.start = start\n        time.monotonic = lambda: 0.0")
       .replace("time.sleep(0.02)", "pass")
       .replace("assert not self.polled, \"A second poll was admitted\"", "pass")
-      .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3", pollResult))
+      .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3", pollResult)
+  }
+
+  private def withRealTimeDriver[T](script: String)(
+      body: (PythonStreamingSourceRunner, PythonFunction, Array[Byte]) => T): T = {
+    val source = registerSource(script)
     val ds = new PythonDataSourceV2
     ds.setShortName(sourceName)
     val schema = StructType.fromDDL("id INT")
@@ -792,7 +780,14 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val pair = driver.planRealTimePartitions(driver.initialOffset()).head
       val function = source.createPythonFunction(
         ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
-      val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+      body(driver, function, pair)
+    } finally driver.stop()
+  }
+
+  test("one window admits polls beyond the Arrow batch size without JVM grants") {
+    val result = withRealTimeDriver(twoPollScript) { (_, function, pair) =>
+      val schema = StructType.fromDDL("id INT")
+      spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
         val clock = new ManualClock(0L)
         val previous = LowLatencyClock.getClock
         try {
@@ -806,6 +801,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             while (reader.readNext(2000L)) {
               val row = reader.get().getInt(0)
               rows += row
+              // The JVM deadline passes inside the window and is applied only after it.
               if (row == 4) clock.setTime(3000L)
             }
             (rows.result(),
@@ -813,44 +809,116 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           } finally reader.close()
         } finally LowLatencyClock.setClock(previous)
       }.collect().head
-      assert(result._1 == Vector(1, 2, 3, 4, 5, 6))
-      assert(parse(result._2) == parse("""{"partition":0,"offset":6}"""))
-    } finally driver.stop()
+    }
+    assert(result._1 == Vector(1, 2, 3, 4, 5, 6))
+    assert(parse(result._2) == parse("""{"partition":0,"offset":6}"""))
   }
 
-  test("early successful finalization denies further polls and reports the completed response") {
-    val source = registerSource(sourceScript
-      .replace("time.sleep(0.02)", "pass")
-      .replace("self.start = start", "self.start = start\n        time.monotonic = lambda: 0.0"))
-    val ds = new PythonDataSourceV2
-    ds.setShortName(sourceName)
-    val schema = StructType.fromDDL("id INT")
-    val options = CaseInsensitiveStringMap.empty()
-    val driver = PythonMicroBatchStream.createPythonStreamingSourceRunner(
-      ds, sourceName, schema, options)
-    try {
-      driver.init()
-      driver.prepareForRealTimeMode()
-      val pair = driver.planRealTimePartitions(driver.initialOffset()).head
-      val function = source.createPythonFunction(
-        ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
-      val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
-      val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
-        val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 1, 1000000000L, function.envVars.asScala.toMap, None)
-          .createReader(PythonRealTimeInputPartition(0, input))
-          .asInstanceOf[SupportsRealTimeBatchRead]
-        val wrapper = new RealTimeBatchReaderWrap(
-          reader, LowLatencyClock.getTimeMillis() + 60000L, reports)
-        assert(wrapper.next())
-        wrapper.get().getInt(0)
-      }.collect().toVector
-      assert(result == Vector(1))
-      assert(reports.value.size() == 1)
-      assert(reports.value.get(0).partitionOffset
-        .asInstanceOf[PythonStreamingSourcePartitionOffset].json ==
-        """{"partition":0,"offset":3}""")
-    } finally driver.stop()
+  Seq("stop", "deadline").foreach { mode =>
+    test(s"JVM $mode decisions apply after the window and its admitted polls finish") {
+      val result = withRealTimeDriver(twoPollScript) { (_, function, pair) =>
+        val schema = StructType.fromDDL("id INT")
+        val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
+        val rows = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+          val clock = new ManualClock(0L)
+          val previous = LowLatencyClock.getClock
+          try {
+            LowLatencyClock.setClock(clock)
+            val reader = new PythonRealTimePartitionReaderFactory(
+              function, schema, 1, 1000000000L, function.envVars.asScala.toMap, None)
+              .createReader(PythonRealTimeInputPartition(0, input))
+              .asInstanceOf[SupportsRealTimeBatchRead]
+            if (mode == "stop") {
+              // Early finalization stops polling after the first row, then drains the window.
+              val wrapper = new RealTimeBatchReaderWrap(reader, 60000L, reports)
+              assert(wrapper.next())
+              Vector(wrapper.get().getInt(0))
+            } else {
+              try {
+                val emitted = Vector.newBuilder[Int]
+                assert(reader.readNext(2000L))
+                emitted += reader.get().getInt(0)
+                clock.setTime(3000L)
+                while (reader.readNext(2000L)) emitted += reader.get().getInt(0)
+                reports.add(PartitionOffsetWithIndex(0, reader.completedOffset.get))
+                emitted.result()
+              } finally reader.close()
+            }
+          } finally LowLatencyClock.setClock(previous)
+        }.collect().head
+        (rows, reports.value.asScala.toSeq)
+      }
+      assert(result._1 == (if (mode == "stop") Vector(1) else Vector(1, 2, 3, 4, 5, 6)))
+      assert(result._2.size == 1)
+      assert(result._2.head.partitionOffset.asInstanceOf[PythonStreamingSourcePartitionOffset]
+        .json == """{"partition":0,"offset":6}""")
+    }
+  }
+
+  Seq("missing", "completed-none", "completed-value").foreach { earlier =>
+    test(s"a window that ends before its first poll reports nothing new - $earlier") {
+      // Once ticking, each read of the Python clock advances it by one second, past any window.
+      val poll = if (earlier == "missing") {
+        """raise AssertionError("An expired window polled the connector")"""
+      } else {
+        val position = if (earlier == "completed-none") "None" else "7"
+        s"""assert not self.polled, "A second poll was admitted"
+          |        self.polled = True
+          |        self.ticking = True
+          |        return iter([]), $position""".stripMargin
+      }
+      val ticking = if (earlier == "missing") "True" else "False"
+      val script = sourceScript
+        .replace("self.start = start", s"""self.start = start
+          |        import itertools
+          |        self.ticking = $ticking
+          |        ticks = itertools.count(1)
+          |        time.monotonic = lambda: float(next(ticks)) if self.ticking else 0.0"""
+          .stripMargin)
+      val pollStart = script.indexOf("    def poll(self, timeout):")
+      val pollEnd = script.indexOf("class ", pollStart)
+      val withPoll = script.substring(0, pollStart) +
+        s"    def poll(self, timeout):\n        $poll\n\n" + script.substring(pollEnd)
+      val (offset, merged) = withRealTimeDriver(withPoll) { (driver, function, pair) =>
+        val schema = StructType.fromDDL("id INT")
+        val offset = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+          // A clock that only this task advances bounds the loop to exactly three windows.
+          val clock = new ManualClock(0L)
+          val previous = LowLatencyClock.getClock
+          try {
+            LowLatencyClock.setClock(clock)
+            val reader = new PythonRealTimePartitionReaderFactory(
+              function, schema, 1, 10000000L, function.envVars.asScala.toMap, None)
+              .createReader(PythonRealTimeInputPartition(0, input))
+              .asInstanceOf[SupportsRealTimeBatchRead]
+            try {
+              var windows = 0
+              while (clock.getTimeMillis() < 300L) {
+                assert(!reader.readNext(300L))
+                windows += 1
+                clock.advance(100L)
+              }
+              assert(windows == 3)
+              reader.completedOffset.map(
+                _.asInstanceOf[PythonStreamingSourcePartitionOffset].json)
+            } finally reader.close()
+          } finally LowLatencyClock.setClock(previous)
+        }.collect().head
+        // The driver merges only completed reports; nothing reported keeps the planned start.
+        (offset, driver.mergeOffsets(offset.toArray))
+      }
+      earlier match {
+        case "missing" =>
+          assert(offset.isEmpty)
+          assert(parse(merged) == parse("""{"0":0}"""))
+        case "completed-none" =>
+          assert(offset.map(parse(_)) == Some(parse("""{"partition":0,"offset":null}""")))
+          assert(parse(merged) == parse("""{"0":null}"""))
+        case "completed-value" =>
+          assert(offset.map(parse(_)) == Some(parse("""{"partition":0,"offset":7}""")))
+          assert(parse(merged) == parse("""{"0":7}"""))
+      }
+    }
   }
 
   Seq("success", "iterator", "offset", "cancel", "empty", "native-empty",
@@ -1534,7 +1602,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
   }
 
   Seq("rows", "empty", "iterator-error").foreach { mode =>
-    test(s"positive-grant zero-delay response uses normal transport - $mode") {
+    test(s"positive-budget zero-delay response uses normal transport - $mode") {
       val response = mode match {
         case "empty" => "return iter([]), self.start"
         case "iterator-error" =>
@@ -1566,7 +1634,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             val previousClock = LowLatencyClock.getClock
             LowLatencyClock.setClock(new ManualClock(0L))
             try {
-              // Each replacement attempt receives a positive grant before its response overruns.
+              // Each replacement attempt receives a positive budget before its response overruns.
               (1 to 2).map { _ =>
                 LowLatencyClock.getClock.asInstanceOf[ManualClock].setTime(0L)
                 val reader = new PythonRealTimePartitionReaderFactory(
@@ -1942,7 +2010,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     val source = registerSource(sourceScript.replace(
       "return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
       "return iter([]), None"))
-    withSQLConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "500us") {
+    // A zero delay polls once per window, so the single read below always completes.
+    withSQLConf(SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0") {
       val ds = new PythonDataSourceV2
       ds.setShortName(sourceName)
       val schema = StructType.fromDDL("id INT")
@@ -1958,7 +2027,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
         val positions = spark.sparkContext.parallelize(pairs.toSeq, 1).map { pair =>
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 1, 500000L, function.envVars.asScala.toMap, None)
+            function, schema, 1, 0L, function.envVars.asScala.toMap, None)
             .createReader(PythonRealTimeInputPartition(0, pair))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {

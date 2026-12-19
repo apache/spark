@@ -5284,11 +5284,22 @@ object SQLConf {
     buildConf("spark.sql.streaming.pythonSource.realTimeMode.maxBatchDelay")
       .internal()
       .doc("Maximum extra wait combining finite Python real-time source polls in one response. " +
-        "Also caps each connector poll's timeout, including the first poll. An admitted poll " +
-        "completes even after this delay or the trigger deadline. Zero disables extra " +
-        "coalescing and polls without waiting, which can busy-poll idle partitions. Captured " +
-        "at query startup; restart the query to change it. A compute restart is not required.")
+        "Also caps each connector poll's timeout, including the first poll. Each response uses " +
+        "one window, fixed when the Python worker receives the remaining trigger budget: at " +
+        "most this delay and at most that budget. The time the budget takes to reach the " +
+        "worker is not measured, so a window can end after the trigger deadline by up to that " +
+        "time. Inside a window the worker does not ask the JVM again, so a later stop request " +
+        "or deadline change takes effect after the window ends and its admitted polls finish. " +
+        "Task cancellation still stops the worker at any time. An admitted poll completes " +
+        "even after this delay or the trigger deadline. If the window has ended before its " +
+        "first poll, no poll runs and no position is reported. A positive delay shorter " +
+        "than the worker's dispatch latency can end every window before its first poll, so " +
+        "no data is read; use 0 to poll once without waiting. Zero disables extra " +
+        "coalescing and polls once without waiting, which can busy-poll idle partitions. " +
+        "Captured at query startup; restart the query to change it. A compute restart is " +
+        "not required.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .timeConf(TimeUnit.NANOSECONDS)
       .checkValue(delay => delay >= 0 && delay < Long.MaxValue,
         "The batch delay must be nonnegative and representable in nanoseconds")

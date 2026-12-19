@@ -224,47 +224,12 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     }
   }
 
-  test("poll completion requires an explicit success trailer") {
-    val success = new ByteArrayOutputStream()
-    val successOut = new DataOutputStream(success)
-    successOut.writeInt(0)
-    PythonWorkerUtils.writeUTF("null", successOut)
-    assert(PythonRealTimePollCompletion.read(new DataInputStream(
-      new ByteArrayInputStream(success.toByteArray))) == "null")
-    (4 until success.size()).foreach { length =>
-      intercept[EOFException] {
-        PythonRealTimePollCompletion.read(new DataInputStream(
-          new ByteArrayInputStream(success.toByteArray.take(length))))
-      }
-    }
-    (0 to 3).foreach { length =>
-      intercept[EOFException] {
-        PythonRealTimePollCompletion.read(
-          new DataInputStream(new ByteArrayInputStream(Array.fill(length)(0.toByte))))
-      }
-    }
-
-    val output = new ByteArrayOutputStream()
-    val dataOut = new DataOutputStream(output)
-    dataOut.writeInt(SpecialLengths.PYTHON_EXCEPTION_THROWN)
-    PythonWorkerUtils.writeUTF("serialization failed", dataOut)
-    val error = intercept[SparkException] {
-      PythonRealTimePollCompletion.read(
-        new DataInputStream(new ByteArrayInputStream(output.toByteArray)))
-    }
-    assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
-    assert(error.getMessageParameters.get("action") == "complete poll")
-    assert(error.getMessageParameters.get("msg") == "serialization failed")
-  }
-
-  test("Arrow frames preserve bytes and process permission requests between chunks") {
+  test("Arrow frames preserve bytes across short reads without permission requests") {
     import PythonStreamingSourceRunner._
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
-    dataOut.writeInt(REQUEST_POLL_PERMISSION)
     dataOut.writeInt(POLL_DATA)
     PythonWorkerUtils.writeBytes(Array[Byte](1, 2), dataOut)
-    dataOut.writeInt(REQUEST_POLL_PERMISSION)
     dataOut.writeInt(POLL_DATA)
     PythonWorkerUtils.writeBytes(Array[Byte](3), dataOut)
     dataOut.writeInt(POLL_DATA_END)
@@ -274,8 +239,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
         super.read(bytes, offset, math.min(length, 1))
     }
     val dataIn = new DataInputStream(shortReads)
-    var permissions = 0
-    val input = new PythonRealTimeArrowInput(dataIn, () => permissions += 1)
+    val input = new PythonRealTimeArrowInput(dataIn)
     val bytes = new Array[Byte](8)
     val received = ArrayBuffer.empty[Byte]
     while (received.size < 3) {
@@ -284,10 +248,23 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
       received ++= bytes.take(count)
     }
     assert(received.toSeq == Seq[Byte](1, 2, 3))
-    assert(permissions == 2)
     assert(input.read() == -1)
     assert(input.read(bytes, 0, 0) == 0)
     assert(dataIn.readInt() == 42)
+  }
+
+  test("Arrow frames reject the removed permission request frame") {
+    import PythonStreamingSourceRunner._
+    val output = new ByteArrayOutputStream()
+    val dataOut = new DataOutputStream(output)
+    dataOut.writeInt(POLL_DATA)
+    PythonWorkerUtils.writeBytes(Array[Byte](1), dataOut)
+    dataOut.writeInt(1)
+    val input = new PythonRealTimeArrowInput(
+      new DataInputStream(new ByteArrayInputStream(output.toByteArray)))
+    assert(input.read() == 1)
+    val error = intercept[SparkException](input.read())
+    assert(error.getMessage.contains("Unknown real-time Arrow frame 1"))
   }
 
   test("Arrow frames reject incomplete chunks and connector errors") {
@@ -298,7 +275,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     dataOut.writeInt(2)
     dataOut.writeByte(1)
     val input = new PythonRealTimeArrowInput(
-      new DataInputStream(new ByteArrayInputStream(output.toByteArray)), () => fail())
+      new DataInputStream(new ByteArrayInputStream(output.toByteArray)))
     assert(input.read() == 1)
     intercept[EOFException](input.read())
     Seq(0, -7).foreach { length =>
@@ -308,7 +285,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
       invalidOut.writeInt(length)
       intercept[Exception] {
         new PythonRealTimeArrowInput(new DataInputStream(
-          new ByteArrayInputStream(invalid.toByteArray)), () => fail()).read()
+          new ByteArrayInputStream(invalid.toByteArray))).read()
       }
     }
     val error = new ByteArrayOutputStream()
@@ -317,21 +294,26 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     PythonWorkerUtils.writeUTF("later poll failed", errorOut)
     assert(intercept[SparkException] {
       new PythonRealTimeArrowInput(new DataInputStream(
-        new ByteArrayInputStream(error.toByteArray)), () => fail()).read()
+        new ByteArrayInputStream(error.toByteArray))).read()
     }.getMessage.contains("later poll failed"))
   }
 
-  test("cancellation during a coalesced poll permission request closes Arrow vectors") {
+  test("cancellation in the middle of a multi-poll response closes Arrow vectors") {
     import PythonStreamingSourceRunner._
     val (bytes, firstBatchEnd) = arrowStreamBytesWithFirstBatchEnd(Seq(1, 2), Seq(3))
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
     dataOut.writeInt(POLL_DATA)
     PythonWorkerUtils.writeBytes(bytes.take(firstBatchEnd), dataOut)
-    dataOut.writeInt(REQUEST_POLL_PERMISSION)
-    val canceled = new InterruptedIOException("task canceled during coalescing")
-    val input = new PythonRealTimeArrowInput(new DataInputStream(
-      new ByteArrayInputStream(output.toByteArray)), () => throw canceled)
+    val canceled = new InterruptedIOException("task canceled during a later poll")
+    val frames = output.toByteArray
+    val transport = new ByteArrayInputStream(frames) {
+      override def read(bytes: Array[Byte], offset: Int, length: Int): Int = {
+        if (available() == 0) throw canceled
+        super.read(bytes, offset, length)
+      }
+    }
+    val input = new PythonRealTimeArrowInput(new DataInputStream(transport))
     val allocator = newReaderAllocator()
     val rows = IncrementalArrowRows(input, allocator, schema)
     try {
@@ -345,11 +327,166 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     }
   }
 
-  private def dataInput(value: Int): DataInputStream = {
+  private def stream(write: DataOutputStream => Unit): DataInputStream = {
+    val output = new ByteArrayOutputStream()
+    write(new DataOutputStream(output))
+    new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+  }
+
+  private def writeSuccessTrailer(out: DataOutputStream, offset: String): Unit = {
+    out.writeInt(PythonStreamingSourceRunner.POLL_COMPLETED)
+    PythonWorkerUtils.writeUTF(offset, out)
+  }
+
+  /**
+   * Builds an EMPTY poll response followed by `trailer`, reads the EMPTY status as `poll()`
+   * does, and returns the response input and the worker stream positioned for completion.
+   */
+  private def emptyResponse(
+      extraData: Array[Byte] = Array.empty)(
+      trailer: DataOutputStream => Unit): (DataInputStream, DataInputStream) = {
+    import PythonStreamingSourceRunner._
+    val dataIn = stream { out =>
+      val data = new ByteArrayOutputStream()
+      new DataOutputStream(data).writeInt(EMPTY_PYARROW_RECORD_BATCHES)
+      data.write(extraData)
+      out.writeInt(POLL_DATA)
+      PythonWorkerUtils.writeBytes(data.toByteArray, out)
+      out.writeInt(POLL_DATA_END)
+      trailer(out)
+    }
+    val responseInput = new DataInputStream(new PythonRealTimeArrowInput(dataIn))
+    assert(responseInput.readInt() == EMPTY_PYARROW_RECORD_BATCHES)
+    (responseInput, dataIn)
+  }
+
+  private val earlierCompletions = Seq(None, Some("null"), Some("""{"k":1}"""))
+
+  test("a skipped poll window keeps every earlier completion state") {
+    import PythonStreamingSourceRunner._
+    earlierCompletions.foreach { earlier =>
+      val (skippedResponse, skippedIn) = emptyResponse()(_.writeInt(POLL_SKIPPED))
+      assert(PythonRealTimePollCompletion.complete(
+        skippedResponse, skippedIn, hadData = false, earlier) == earlier)
+      assert(skippedIn.read() == -1)
+      val (completedResponse, completedIn) = emptyResponse()(writeSuccessTrailer(_, "3"))
+      assert(PythonRealTimePollCompletion.complete(
+        completedResponse, completedIn, hadData = false, earlier).contains("3"))
+      assert(completedIn.read() == -1)
+    }
+  }
+
+  test("a skipped poll window cannot follow poll data") {
+    import PythonStreamingSourceRunner._
+    val (responseInput, dataIn) = emptyResponse()(_.writeInt(POLL_SKIPPED))
+    intercept[IllegalArgumentException] {
+      PythonRealTimePollCompletion.complete(responseInput, dataIn, hadData = true, Some("1"))
+    }
+  }
+
+  test("poll window completion rejects an unknown status") {
+    Seq(false, true).foreach { hadData =>
+      val (responseInput, dataIn) = emptyResponse()(_.writeInt(7))
+      val error = intercept[SparkException] {
+        PythonRealTimePollCompletion.complete(responseInput, dataIn, hadData, Some("1"))
+      }
+      assert(error.getMessage.contains("Unknown real-time poll completion 7"))
+    }
+  }
+
+  test("a skipped poll window consumes only its status before the next response") {
+    import PythonStreamingSourceRunner._
+    val (responseInput, dataIn) = emptyResponse() { out =>
+      out.writeInt(POLL_SKIPPED)
+      out.writeInt(POLL_RESULT)
+      out.writeInt(42)
+    }
+    assert(PythonRealTimePollCompletion.complete(
+      responseInput, dataIn, hadData = false, Some("1")).contains("1"))
+    PythonRealTimePollCompletion.readResponseStart(dataIn)
+    assert(dataIn.readInt() == 42)
+  }
+
+  test("an offset after a skipped poll window is rejected at the next response") {
+    import PythonStreamingSourceRunner._
+    // A trailer that starts with int 0 cannot be told apart from the next response start.
+    val (responseInput, dataIn) = emptyResponse() { out =>
+      out.writeInt(POLL_SKIPPED)
+      PythonWorkerUtils.writeUTF("null", out)
+    }
+    assert(PythonRealTimePollCompletion.complete(
+      responseInput, dataIn, hadData = false, None).isEmpty)
+    intercept[IllegalArgumentException](PythonRealTimePollCompletion.readResponseStart(dataIn))
+  }
+
+  test("poll completion rejects bytes after the Arrow response") {
+    import PythonStreamingSourceRunner._
+    val (emptyInput, emptyIn) = emptyResponse(Array[Byte](9))(writeSuccessTrailer(_, "1"))
+    assert(intercept[IllegalArgumentException] {
+      PythonRealTimePollCompletion.complete(emptyInput, emptyIn, hadData = false, None)
+    }.getMessage.contains("Unexpected bytes after Arrow response"))
+
+    val dataIn = stream { out =>
+      val data = new ByteArrayOutputStream()
+      val dataOut = new DataOutputStream(data)
+      dataOut.writeInt(NON_EMPTY_PYARROW_RECORD_BATCHES)
+      dataOut.writeInt(SpecialLengths.START_ARROW_STREAM)
+      data.write(arrowStreamBytes(Seq(Seq(1, 2))))
+      data.write(9)
+      out.writeInt(POLL_DATA)
+      PythonWorkerUtils.writeBytes(data.toByteArray, out)
+      out.writeInt(POLL_DATA_END)
+      writeSuccessTrailer(out, "2")
+    }
+    val responseInput = new DataInputStream(new PythonRealTimeArrowInput(dataIn))
+    assert(responseInput.readInt() == NON_EMPTY_PYARROW_RECORD_BATCHES)
+    assert(responseInput.readInt() == SpecialLengths.START_ARROW_STREAM)
+    val allocator = newReaderAllocator()
+    val rows = IncrementalArrowRows(responseInput, allocator, schema)
+    try {
+      assert(rows.nextRow().map(_.getInt(0)).contains(1))
+      assert(rows.nextRow().map(_.getInt(0)).contains(2))
+      assert(rows.nextRow().isEmpty)
+    } finally {
+      rows.close()
+      allocator.close()
+    }
+    assert(intercept[IllegalArgumentException] {
+      PythonRealTimePollCompletion.complete(responseInput, dataIn, hadData = true, None)
+    }.getMessage.contains("Unexpected bytes after Arrow response"))
+  }
+
+  test("poll completion requires an explicit success trailer") {
+    val success = new ByteArrayOutputStream()
+    writeSuccessTrailer(new DataOutputStream(success), "null")
+    val (responseInput, dataIn) = emptyResponse()(_.write(success.toByteArray))
+    assert(PythonRealTimePollCompletion.complete(
+      responseInput, dataIn, hadData = false, None).contains("null"))
+    (4 until success.size()).foreach { length =>
+      intercept[EOFException] {
+        PythonRealTimePollCompletion.readWindow(new DataInputStream(
+          new ByteArrayInputStream(success.toByteArray.take(length))), hadData = false)
+      }
+    }
+    (0 to 3).foreach { length =>
+      intercept[EOFException] {
+        PythonRealTimePollCompletion.readWindow(
+          new DataInputStream(new ByteArrayInputStream(Array.fill(length)(0.toByte))),
+          hadData = false)
+      }
+    }
+
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
-    dataOut.writeInt(value)
-    new DataInputStream(new ByteArrayInputStream(output.toByteArray))
+    dataOut.writeInt(SpecialLengths.PYTHON_EXCEPTION_THROWN)
+    PythonWorkerUtils.writeUTF("serialization failed", dataOut)
+    val error = intercept[SparkException] {
+      PythonRealTimePollCompletion.readWindow(
+        new DataInputStream(new ByteArrayInputStream(output.toByteArray)), hadData = false)
+    }
+    assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
+    assert(error.getMessageParameters.get("action") == "complete poll")
+    assert(error.getMessageParameters.get("msg") == "serialization failed")
   }
 
   private def newReaderAllocator(): BufferAllocator =

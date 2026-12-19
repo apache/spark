@@ -109,66 +109,175 @@ class RealTimeSourceTests(unittest.TestCase):
         # The helper stays report-only; the driver overlays only its inherited implementation.
         self.assertNotIn("1", reader.mergeOffsets([{"partition": 0, "offset": 18}]))
 
+    class Clock:
+        """A fake monotonic clock that tests move forward explicitly."""
+
+        def __init__(self, now=0.0):
+            self.now = now
+
+        def __call__(self):
+            return self.now
+
+    def _patch_clock(self, clock):
+        return patch("pyspark.sql.streaming.real_time_source.time.monotonic", clock)
+
+    @staticmethod
+    def _then(records, clock, now):
+        """Yields the records, then moves the clock to `now`."""
+        yield from records
+        clock.now = now
+
+    def _window(self, helper, clock, budget_ms):
+        """Starts one window at the clock's current time, as the worker does on receipt."""
+        with self._patch_clock(clock):
+            return helper.windowDeadline(budget_ms)
+
+    def _poll_window(self, helper, clock, budget_ms):
+        deadline = self._window(helper, clock, budget_ms)
+        with self._patch_clock(clock):
+            return list(helper.pollBatch(deadline))
+
     def test_zero_delay_admits_one_complete_poll(self):
         reader = self.Reader([(iter([(1,), (2,), (3,)]), 3)])
         helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
-        rows = list(helper.pollBatch(1000, lambda: 0))
-        offset = helper.offset
-        self.assertEqual(list(rows), [(1,), (2,), (3,)])
-        self.assertEqual(offset, 3)
-        self.assertEqual(len(reader.calls), 1)
+        rows = self._poll_window(helper, self.Clock(), 1000)
+        self.assertEqual(rows, [(1,), (2,), (3,)])
+        self.assertEqual(helper.offset, 3)
+        self.assertTrue(helper.polled)
+        self.assertEqual(reader.calls, [0.0])
         helper.close()
         self.assertTrue(reader.closed)
 
     def test_unconsumed_response_has_no_completed_offset(self):
         reader = self.Reader([])
         helper = _RealTimePartitionReader(reader, InputPartition(17))
-        rows = helper.pollBatch(100, lambda: self.fail())
-        rows.close()
+        clock = self.Clock()
+        deadline = self._window(helper, clock, 100)
+        with self._patch_clock(clock):
+            helper.pollBatch(deadline).close()
         self.assertEqual(reader.calls, [])
         self.assertIsNone(helper.offset)
+        self.assertFalse(helper.polled)
 
-    def test_coalescing_window_starts_before_lazy_iteration(self):
-        now = 0.0
-        reader = self.Reader([(iter([(1,)]), 1)])
+    def test_short_budget_is_used_as_is_and_recalculated_before_each_poll(self):
+        # P-W1: budget 3 ms under a 10 ms cap.
+        clock = self.Clock()
+        reader = self.Reader(
+            [
+                (self._then(iter([(1,)]), clock, 0.001), 1),
+                (self._then(iter([(2,)]), clock, 0.003), 2),
+            ]
+        )
         helper = _RealTimePartitionReader(reader, InputPartition(0))
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", lambda: now):
-            rows = helper.pollBatch(1000, lambda: self.fail())
-            now = 0.02
-            self.assertEqual(list(rows), [(1,)])
-        self.assertEqual(reader.calls, [0.0])
-        self.assertEqual(helper.offset, 1)
+        self.assertEqual(self._poll_window(helper, clock, 3), [(1,), (2,)])
+        self.assertEqual(len(reader.calls), 2)
+        self.assertAlmostEqual(reader.calls[0], 0.003, places=9)
+        self.assertAlmostEqual(reader.calls[1], 0.002, places=9)
+        self.assertEqual(helper.offset, 2)
 
-    def test_deadline_checked_before_each_additional_poll(self):
-        now = 0.0
+    def test_budget_equal_to_and_longer_than_the_cap_uses_the_cap(self):
+        # P-W2 and P-W3.
+        for budget in (10, 1000):
+            with self.subTest(budget=budget):
+                clock = self.Clock()
+                reader = self.Reader(
+                    [
+                        (self._then(iter([(1,)]), clock, 0.004), 1),
+                        (self._then(iter([(2,)]), clock, 0.010), 2),
+                    ]
+                )
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
+                self.assertEqual(self._poll_window(helper, clock, budget), [(1,), (2,)])
+                self.assertAlmostEqual(reader.calls[0], 0.01, places=9)
+                self.assertAlmostEqual(reader.calls[1], 0.006, places=9)
+                self.assertEqual(helper.offset, 2)
 
-        def records():
-            nonlocal now
-            yield (1,)
-            now = 0.020
-
-        reader = self.Reader([(records(), 1)])
+    def test_poll_just_before_the_deadline_is_admitted_and_exact_expiry_is_denied(self):
+        # P-W4.
+        clock = self.Clock()
+        reader = self.Reader(
+            [
+                (self._then(iter([(1,)]), clock, 0.0095), 1),
+                (self._then(iter([(2,)]), clock, 0.010), 2),
+            ]
+        )
         helper = _RealTimePartitionReader(reader, InputPartition(0))
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", lambda: now):
-            rows = list(helper.pollBatch(5, lambda: self.fail("No further poll is eligible")))
-        self.assertEqual(rows, [(1,)])
-        self.assertEqual(helper.offset, 1)
-        self.assertEqual(reader.calls, [0.005])
+        self.assertEqual(self._poll_window(helper, clock, 1000), [(1,), (2,)])
+        self.assertEqual(len(reader.calls), 2)
+        self.assertAlmostEqual(reader.calls[1], 0.0005, places=9)
+
+    def test_repeated_empty_polls_shrink_the_timeout_until_the_deadline(self):
+        # P-W5.
+        clock = self.Clock()
+        results = [
+            (self._then(iter([]), clock, (index + 1) * 0.001), index + 1) for index in range(6)
+        ]
+        reader = self.Reader(results)
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 5_000_000)
+        self.assertEqual(self._poll_window(helper, clock, 1000), [])
+        self.assertEqual(len(reader.calls), 5)
+        for actual, expected in zip(reader.calls, [0.005, 0.004, 0.003, 0.002, 0.001]):
+            self.assertAlmostEqual(actual, expected, places=9)
+        self.assertEqual(helper.offset, 5)
+
+    def test_delay_after_receipt_counts_against_the_window(self):
+        # P-W6: the deadline is fixed at receipt and never rebased.
+        clock = self.Clock()
+        reader = self.Reader([(self._then(iter([(1,)]), clock, 0.010), 1)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        deadline = self._window(helper, clock, 1000)
+        clock.now = 0.004
+        with self._patch_clock(clock):
+            self.assertEqual(list(helper.pollBatch(deadline)), [(1,)])
+        self.assertEqual(len(reader.calls), 1)
+        self.assertAlmostEqual(reader.calls[0], 0.006, places=9)
+
+    def test_window_expired_before_first_poll_skips_without_a_connector_call(self):
+        # P-W7: each state of an earlier completion is preserved.
+        for earlier in ("missing", "none", "value"):
+            with self.subTest(earlier=earlier):
+                clock = self.Clock()
+                results = []
+                if earlier != "missing":
+                    position = None if earlier == "none" else {"k": 1}
+                    results.append((self._then(iter([(1,)]), clock, 0.010), position))
+                reader = self.Reader(results)
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
+                if earlier != "missing":
+                    self._poll_window(helper, clock, 1000)
+                    self.assertTrue(helper.polled)
+                calls = list(reader.calls)
+                before = helper.offset
+                deadline = self._window(helper, clock, 1000)
+                clock.now += 0.012
+                with self._patch_clock(clock):
+                    self.assertEqual(list(helper.pollBatch(deadline)), [])
+                self.assertEqual(reader.calls, calls)
+                self.assertFalse(helper.polled)
+                self.assertEqual(helper.offset, before)
+
+    def test_zero_cap_admits_one_immediate_poll_even_after_delay(self):
+        # P-W8.
+        for delay in (0.0, 0.5):
+            with self.subTest(delay=delay):
+                clock = self.Clock()
+                reader = self.Reader([(iter([(1,)]), 1), (iter([(2,)]), 2)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+                deadline = self._window(helper, clock, 1000)
+                clock.now = delay
+                with self._patch_clock(clock):
+                    self.assertEqual(list(helper.pollBatch(deadline)), [(1,)])
+                self.assertEqual(reader.calls, [0.0])
+                self.assertTrue(helper.polled)
 
     def test_submillisecond_delay_is_preserved(self):
-        now = 0.0
-
-        def records():
-            nonlocal now
-            yield (1,)
-            now = 0.001
-
-        reader = self.Reader([(records(), 1)])
+        # P-W9.
+        clock = self.Clock()
+        reader = self.Reader([(self._then(iter([(1,)]), clock, 0.001), 1)])
         helper = _RealTimePartitionReader(reader, InputPartition(None), 500000)
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", lambda: now):
-            rows = list(helper.pollBatch(1000, lambda: self.fail("The window is exhausted")))
-        self.assertEqual(rows, [(1,)])
-        self.assertEqual(reader.calls, [0.0005])
+        self.assertEqual(self._poll_window(helper, clock, 1000), [(1,)])
+        self.assertEqual(len(reader.calls), 1)
+        self.assertAlmostEqual(reader.calls[0], 0.0005, places=9)
 
     def test_invalid_poll_result_fails(self):
         for result in [iter([]), ([], 1), (iter([]), 1, 2)]:
@@ -176,130 +285,211 @@ class RealTimeSourceTests(unittest.TestCase):
                 reader = self.Reader([result])
                 helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
                 with self.assertRaises(TypeError):
-                    list(helper.pollBatch(100, lambda: 0))
+                    self._poll_window(helper, self.Clock(), 100)
+                self.assertFalse(helper.polled)
 
-    def test_delayed_dispatch_preserves_one_admitted_poll_and_denies_the_next(self):
-        engine_deadline = 1.000
-        engine_receipt_time = 1.003
-        position = 1
-        reader = self.Reader([(iter([(1,)]), position), (iter([(2,)]), 2)])
-        helper = _RealTimePartitionReader(reader, InputPartition(17))
-        permissions = []
-
-        def authorize():
-            permissions.append(engine_receipt_time)
-            return int(max(0, engine_deadline - engine_receipt_time) * 1000)
-
-        # The Python monotonic origin is unrelated to the engine clock.
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=9000.0):
-            rows = list(helper.pollBatch(2, authorize))
-            offset = helper.offset
-        self.assertEqual(list(rows), [(1,)])
-        self.assertEqual(offset, position)
-        self.assertEqual(len(reader.calls), 1)
-        self.assertEqual(len(permissions), 1)
-
-    def test_additional_poll_requires_one_grant_and_can_complete_with_none(self):
-        reader = self.Reader([(iter([(1,)]), 1), (iter([(2,)]), None)])
-        helper = _RealTimePartitionReader(reader, InputPartition(17))
-        permissions = []
-
-        def authorize():
-            grant = 3 if not permissions else 0
-            permissions.append(grant)
-            return grant
-
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            rows = list(helper.pollBatch(1000, authorize))
-            offset = helper.offset
-        self.assertEqual(list(rows), [(1,), (2,)])
-        self.assertIsNone(offset)
-        self.assertEqual(permissions, [3, 0])
-        self.assertEqual(reader.calls, [0.01, 0.003])
-
-    def test_positive_grant_delayed_past_local_window_still_admits_one_poll(self):
-        now = 0.0
-        permissions = []
-
-        def first():
-            nonlocal now
-            yield (1,)
-            now = 0.002
-
-        def authorize():
-            nonlocal now
-            permissions.append(6)
-            now = 0.012
-            return 6
-
-        reader = self.Reader([(first(), 1), (iter([(2,)]), 2)])
+    def test_overrunning_poll_is_drained_and_ends_admissions(self):
+        # P-W11.
+        clock = self.Clock()
+        reader = self.Reader([(self._then(iter([(1,), (2,)]), clock, 0.015), 1), (iter([(3,)]), 2)])
         helper = _RealTimePartitionReader(reader, InputPartition(0))
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", lambda: now):
-            rows = list(helper.pollBatch(10, authorize))
-        self.assertEqual(rows, [(1,), (2,)])
-        self.assertEqual(helper.offset, 2)
-        self.assertEqual(permissions, [6])
-        self.assertEqual(reader.calls, [0.01, 0.0])
+        self.assertEqual(self._poll_window(helper, clock, 1000), [(1,), (2,)])
+        self.assertEqual(len(reader.calls), 1)
+        self.assertEqual(helper.offset, 1)
 
-    def test_expired_local_window_and_zero_delay_do_not_request_permission(self):
+    def test_slow_iterator_delivers_every_row_past_the_deadline(self):
+        # P-W12.
+        clock = self.Clock()
+
+        def records():
+            yield (1,)
+            clock.now = 0.020
+            yield (2,)
+            yield (3,)
+
+        reader = self.Reader([(records(), 3), (iter([(4,)]), 4)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        self.assertEqual(self._poll_window(helper, clock, 1000), [(1,), (2,), (3,)])
+        self.assertEqual(len(reader.calls), 1)
+        self.assertEqual(helper.offset, 3)
+
+    def test_later_poll_failure_keeps_the_previous_offset(self):
+        # P-W15.
+        for failure in ("poll", "iterator"):
+            with self.subTest(failure=failure):
+                clock = self.Clock()
+
+                def failing():
+                    yield (2,)
+                    raise RuntimeError("later records failed")
+
+                class Reader(self.Reader):
+                    def poll(self, timeout):
+                        if len(self.calls) == 1 and failure == "poll":
+                            self.calls.append(timeout)
+                            raise RuntimeError("later poll failed")
+                        return super().poll(timeout)
+
+                reader = Reader([(self._then(iter([(1,)]), clock, 0.001), 1), (failing(), 2)])
+                helper = _RealTimePartitionReader(reader, InputPartition(0))
+                helper.offset = "earlier"
+                with self.assertRaises(RuntimeError):
+                    self._poll_window(helper, clock, 1000)
+                self.assertEqual(len(reader.calls), 2)
+                self.assertEqual(helper.offset, "earlier")
+                self.assertFalse(helper.polled)
+
+    def test_closing_mid_window_stops_polling_and_keeps_the_offset(self):
+        # P-W16.
+        clock = self.Clock()
+        reader = self.Reader([(iter([(1,)]), 1), (iter([(2,)]), 2)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        deadline = self._window(helper, clock, 1000)
+        with self._patch_clock(clock):
+            rows = helper.pollBatch(deadline)
+            self.assertEqual(next(rows), (1,))
+            rows.close()
+        self.assertEqual(len(reader.calls), 1)
+        self.assertIsNone(helper.offset)
+        self.assertFalse(helper.polled)
+
+    def test_later_polls_need_no_grant_and_can_complete_with_none(self):
+        clock = self.Clock()
+        reader = self.Reader(
+            [
+                (self._then(iter([(1,)]), clock, 0.007), 1),
+                (self._then(iter([(2,)]), clock, 0.012), None),
+            ]
+        )
+        helper = _RealTimePartitionReader(reader, InputPartition(17))
+        self.assertEqual(self._poll_window(helper, clock, 1000), [(1,), (2,)])
+        self.assertIsNone(helper.offset)
+        self.assertTrue(helper.polled)
+        self.assertEqual(len(reader.calls), 2)
+        self.assertAlmostEqual(reader.calls[0], 0.01, places=9)
+        self.assertAlmostEqual(reader.calls[1], 0.003, places=9)
+
+    def test_deadline_ends_admissions_for_expired_window_and_zero_delay(self):
         for delay, last_time in [(0, 0.0), (10_000_000, 0.01)]:
             with self.subTest(delay=delay):
-                now = 0.0
-
-                def records():
-                    nonlocal now
-                    yield (1,)
-                    now = last_time
-
-                reader = self.Reader([(records(), 1)])
+                clock = self.Clock()
+                reader = self.Reader(
+                    [(self._then(iter([(1,)]), clock, last_time), 1), (iter([(2,)]), 2)]
+                )
                 helper = _RealTimePartitionReader(reader, InputPartition(0), delay)
-                with patch("pyspark.sql.streaming.real_time_source.time.monotonic", lambda: now):
-                    rows = list(helper.pollBatch(1000, lambda: self.fail("No grant is eligible")))
-                self.assertEqual(rows, [(1,)])
+                self.assertEqual(self._poll_window(helper, clock, 1000), [(1,)])
                 self.assertEqual(helper.offset, 1)
                 self.assertEqual(len(reader.calls), 1)
 
-    def test_permission_frame_and_success_footer_are_unambiguous(self):
-        position = {"id": "A", "position": None}
-        reader = self.Reader([(iter([(1,)]), position)])
-        helper = _RealTimePartitionReader(reader, InputPartition(0))
+    def _request(self, budget_ms):
         request = io.BytesIO()
-        write_long(2, request)
-        write_long(0, request)
+        write_long(budget_ms, request)
         request.seek(0)
-        response = io.BytesIO()
-        schema = StructType([StructField("id", LongType())])
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            poll_func(helper, DataSource({}), schema, 2, request, response)
-        response.seek(0)
-        self.assertEqual(read_int(response), worker.POLL_RESULT)
-        permissions = []
-        arrow_data = self._read_arrow_frames(response, permissions)
-        self.assertEqual(permissions, [worker.REQUEST_POLL_PERMISSION])
-        self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
-        self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
-        self.assertEqual(
-            [batch.to_pydict() for batch in ArrowStreamSerializer().load_stream(arrow_data)],
-            [{"id": [1]}],
-        )
-        self.assertEqual(read_int(response), 0)
-        self.assertEqual(json.loads(response.read(read_int(response))), position)
-        self.assertEqual(response.read(), b"")
-        self.assertEqual(request.read(), b"")
-        self.assertEqual(len(reader.calls), 1)
+        return request
 
-    def _read_arrow_frames(self, response, permissions=None):
+    def _read_arrow_frames(self, response):
         chunks = []
         while True:
             frame = read_int(response)
             if frame == worker.POLL_DATA_END:
                 return io.BytesIO(b"".join(chunks))
-            if frame == worker.REQUEST_POLL_PERMISSION:
-                if permissions is not None:
-                    permissions.append(frame)
-            else:
-                self.assertEqual(frame, worker.POLL_DATA)
-                chunks.append(response.read(read_int(response)))
+            self.assertEqual(frame, worker.POLL_DATA)
+            chunks.append(response.read(read_int(response)))
+
+    def test_window_has_no_jvm_round_trip_and_success_footer_is_unambiguous(self):
+        # P-W13.
+        clock = self.Clock()
+        position = {"id": "A", "position": None}
+        reader = self.Reader(
+            [
+                (self._then(iter([(1,)]), clock, 0.004), 1),
+                (self._then(iter([(2,)]), clock, 0.020), position),
+            ]
+        )
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        request, response = self._request(1000), io.BytesIO()
+        schema = StructType([StructField("id", LongType())])
+        with self._patch_clock(clock):
+            poll_func(helper, DataSource({}), schema, 2, request, response)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        arrow_data = self._read_arrow_frames(response)
+        self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
+        self.assertEqual(
+            [batch.to_pydict() for batch in ArrowStreamSerializer().load_stream(arrow_data)],
+            [{"id": [1, 2]}],
+        )
+        self.assertEqual(read_int(response), worker.POLL_COMPLETED)
+        self.assertEqual(json.loads(response.read(read_int(response))), position)
+        self.assertEqual(response.read(), b"")
+        self.assertEqual(request.read(), b"")
+        self.assertEqual(len(reader.calls), 2)
+
+    def test_expired_window_writes_the_skipped_footer(self):
+        # P-W7 on the wire: no position, distinct from every success footer.
+        times = iter([0.0])
+
+        def clock():
+            # Receipt at 0; the first admission check happens after the window ended.
+            return next(times, 0.020)
+
+        reader = self.Reader([])
+        helper = _RealTimePartitionReader(reader, InputPartition(0))
+        helper.offset = {"k": 1}
+        request, response = self._request(1000), io.BytesIO()
+        with self._patch_clock(clock):
+            poll_func(helper, DataSource({}), StructType([]), 2, request, response)
+        response.seek(0)
+        self.assertEqual(read_int(response), worker.POLL_RESULT)
+        arrow_data = self._read_arrow_frames(response)
+        self.assertEqual(read_int(arrow_data), worker.EMPTY_PYARROW_RECORD_BATCHES)
+        self.assertEqual(arrow_data.read(), b"")
+        self.assertEqual(read_int(response), worker.POLL_SKIPPED)
+        self.assertEqual(response.read(), b"")
+        self.assertEqual(request.read(), b"")
+        self.assertEqual(reader.calls, [])
+        self.assertEqual(helper.offset, {"k": 1})
+        self.assertFalse(helper.polled)
+
+    def test_nonpositive_budget_fails_before_any_response(self):
+        # P-W14.
+        from pyspark.errors import PySparkValueError
+
+        for budget in (0, -1):
+            for delay in (0, 10_000_000):
+                for earlier in (None, {"k": 1}):
+                    with self.subTest(budget=budget, delay=delay, earlier=earlier):
+                        reader = self.Reader([(iter([(1,)]), 1)])
+                        helper = _RealTimePartitionReader(reader, InputPartition(0), delay)
+                        helper.offset = earlier
+                        request, response = self._request(budget), io.BytesIO()
+                        with self.assertRaises(PySparkValueError) as error:
+                            poll_func(helper, DataSource({}), StructType([]), 2, request, response)
+                        self.assertEqual(error.exception.getCondition(), "VALUE_NOT_POSITIVE")
+                        self.assertEqual(reader.calls, [])
+                        self.assertEqual(response.getvalue(), b"")
+                        self.assertEqual(helper.offset, earlier)
+
+    def test_delayed_dispatch_uses_the_received_budget_from_an_unrelated_clock(self):
+        # P-W10: the Python monotonic origin is unrelated to the engine clock.
+        clock = self.Clock(9000.0)
+        reader = self.Reader(
+            [
+                (self._then(iter([(1,)]), clock, 9000.001), 1),
+                (self._then(iter([(2,)]), clock, 9000.002), 2),
+            ]
+        )
+        helper = _RealTimePartitionReader(reader, InputPartition(17))
+        request, response = self._request(2), io.BytesIO()
+        schema = StructType([StructField("id", LongType())])
+        with self._patch_clock(clock):
+            poll_func(helper, DataSource({}), schema, 2, request, response)
+        self.assertEqual(request.read(), b"")
+        self.assertEqual(len(reader.calls), 2)
+        self.assertAlmostEqual(reader.calls[0], 0.002, places=9)
+        self.assertAlmostEqual(reader.calls[1], 0.001, places=9)
+        self.assertEqual(helper.offset, 2)
 
     def test_arrow_delivery_precedes_completion_of_later_poll(self):
         class Output(io.BytesIO):
@@ -310,6 +500,7 @@ class RealTimeSourceTests(unittest.TestCase):
 
         response = Output()
         helper = None
+        clock = self.Clock()
 
         def later_records():
             yield (2,)
@@ -320,11 +511,8 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(read_int(prefix), worker.POLL_RESULT)
             chunks = []
             while prefix.tell() < len(prefix.getvalue()):
-                frame = read_int(prefix)
-                if frame == worker.POLL_DATA:
-                    chunks.append(prefix.read(read_int(prefix)))
-                else:
-                    self.assertEqual(frame, worker.REQUEST_POLL_PERMISSION)
+                self.assertEqual(read_int(prefix), worker.POLL_DATA)
+                chunks.append(prefix.read(read_int(prefix)))
             arrow_data = io.BytesIO(b"".join(chunks))
             self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
             self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
@@ -336,16 +524,13 @@ class RealTimeSourceTests(unittest.TestCase):
             yield (7,)
             yield (8,)
             yield (9,)
+            clock.now = 0.020
 
         reader = self.Reader([(iter([(1,)]), 1), (later_records(), None)])
         helper = _RealTimePartitionReader(reader, InputPartition(0))
-        request = io.BytesIO()
-        write_long(1000, request)
-        write_long(1000, request)
-        write_long(0, request)
-        request.seek(0)
+        request = self._request(1000)
         schema = StructType([StructField("id", LongType())])
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
+        with self._patch_clock(clock):
             poll_func(helper, DataSource({}), schema, 4, request, response)
         response.seek(0)
         self.assertEqual(read_int(response), worker.POLL_RESULT)
@@ -354,21 +539,22 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
         batches = list(ArrowStreamSerializer().load_stream(arrow_data))
         self.assertEqual([b.num_rows for b in batches], [4, 4, 1])
-        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), worker.POLL_COMPLETED)
         self.assertIsNone(json.loads(response.read(read_int(response))))
+        self.assertEqual(request.read(), b"")
         self.assertEqual(len(reader.calls), 2)
 
-    def test_arrow_batch_size_does_not_limit_time_authorized_polls(self):
+    def test_arrow_batch_size_does_not_limit_polls_within_the_window(self):
         import pyarrow as pa
 
-        for mode, ending, batch_size in (
-            ("tuple", "denial", 10000),
-            ("empty-tuple", "denial", 2),
-            ("empty-native", "denial", 2),
-            ("zero-column", "deadline", 2),
+        for mode, batch_size in (
+            ("tuple", 10000),
+            ("empty-tuple", 2),
+            ("empty-native", 2),
+            ("zero-column", 2),
         ):
-            with self.subTest(mode=mode, ending=ending):
-                clock = [0.0]
+            with self.subTest(mode=mode):
+                clock = self.Clock()
                 first_count = 0 if mode.startswith("empty") else batch_size + 1
                 second_count = batch_size + 2
                 native = mode.endswith("native")
@@ -379,8 +565,6 @@ class RealTimeSourceTests(unittest.TestCase):
                 )
 
                 def records(start, count, last=False):
-                    if last and ending == "deadline":
-                        clock[0] = 0.02
                     if native:
                         yield pa.record_batch(
                             [pa.array(range(start, start + count), type=pa.int64())],
@@ -389,6 +573,8 @@ class RealTimeSourceTests(unittest.TestCase):
                     else:
                         for value in range(start, start + count):
                             yield () if mode == "zero-column" else (value,)
+                    if last:
+                        clock.now = 0.02
 
                 reader = self.Reader(
                     [
@@ -397,22 +583,13 @@ class RealTimeSourceTests(unittest.TestCase):
                     ]
                 )
                 helper = _RealTimePartitionReader(reader, InputPartition(17))
-                request, response = io.BytesIO(), io.BytesIO()
-                write_long(1000, request)
-                write_long(1000, request)
-                if ending == "denial":
-                    write_long(0, request)
-                request.seek(0)
-                # The clock changes inside an admitted poll to verify complete consumption.
-                with patch(
-                    "pyspark.sql.streaming.real_time_source.time.monotonic",
-                    side_effect=lambda: clock[0],
-                ):
+                request, response = self._request(1000), io.BytesIO()
+                # The clock moves inside the last admitted poll to verify complete consumption.
+                with self._patch_clock(clock):
                     poll_func(helper, DataSource({}), schema, batch_size, request, response)
                 response.seek(0)
                 self.assertEqual(read_int(response), worker.POLL_RESULT)
-                permissions = []
-                arrow_data = self._read_arrow_frames(response, permissions)
+                arrow_data = self._read_arrow_frames(response)
                 self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
                 self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
                 batches = list(ArrowStreamSerializer().load_stream(arrow_data))
@@ -433,12 +610,11 @@ class RealTimeSourceTests(unittest.TestCase):
                         [value for batch in batches for value in batch.column(0).to_pylist()],
                         list(range(expected_count)),
                     )
-                self.assertEqual(read_int(response), 0)
+                self.assertEqual(read_int(response), worker.POLL_COMPLETED)
                 self.assertIsNone(json.loads(response.read(read_int(response))))
                 self.assertEqual(response.read(), b"")
                 self.assertEqual(request.read(), b"")
                 self.assertEqual(len(reader.calls), 2)
-                self.assertEqual(len(permissions), 2 if ending == "denial" else 1)
 
     def test_poll_formats_can_change_after_an_arrow_batch(self):
         import pyarrow as pa
@@ -463,17 +639,16 @@ class RealTimeSourceTests(unittest.TestCase):
                     second_count = 5
                     total = first_count + second_count
 
+                    clock = self.Clock()
+
                     def records(start, count, native, last=False):
                         if last and (first_native or first_count >= 2):
                             prefix = io.BytesIO(response.flushed)
                             self.assertEqual(read_int(prefix), worker.POLL_RESULT)
                             chunks = []
                             while prefix.tell() < len(prefix.getvalue()):
-                                frame = read_int(prefix)
-                                if frame == worker.POLL_DATA:
-                                    chunks.append(prefix.read(read_int(prefix)))
-                                else:
-                                    self.assertEqual(frame, worker.REQUEST_POLL_PERMISSION)
+                                self.assertEqual(read_int(prefix), worker.POLL_DATA)
+                                chunks.append(prefix.read(read_int(prefix)))
                             arrow_data = io.BytesIO(b"".join(chunks))
                             self.assertEqual(
                                 read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES
@@ -490,6 +665,8 @@ class RealTimeSourceTests(unittest.TestCase):
                             )
                         else:
                             yield from ((value,) for value in range(start, start + count))
+                        if last:
+                            clock.now = 2.0
 
                     reader = self.Reader(
                         [
@@ -498,19 +675,13 @@ class RealTimeSourceTests(unittest.TestCase):
                         ]
                     )
                     helper = _RealTimePartitionReader(reader, InputPartition(0), 1_000_000_000)
-                    request = io.BytesIO()
-                    for budget in (1000, 1000, 0):
-                        write_long(budget, request)
-                    request.seek(0)
-                    # Fixed time keeps both format transitions inside the coalescing window.
-                    with patch(
-                        "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
-                    ):
+                    request = self._request(1000)
+                    # Both format transitions stay inside the window; the last poll ends it.
+                    with self._patch_clock(clock):
                         poll_func(helper, DataSource({}), schema, 2, request, response)
                     response.seek(0)
                     self.assertEqual(read_int(response), worker.POLL_RESULT)
-                    permissions = []
-                    arrow_data = self._read_arrow_frames(response, permissions)
+                    arrow_data = self._read_arrow_frames(response)
                     self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
                     self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
                     batches = list(ArrowStreamSerializer().load_stream(arrow_data))
@@ -534,41 +705,37 @@ class RealTimeSourceTests(unittest.TestCase):
                     self.assertEqual(json.loads(response.read(read_int(response))), total)
                     self.assertEqual(response.read(), b"")
                     self.assertEqual(request.read(), b"")
-                    self.assertEqual(permissions, [worker.REQUEST_POLL_PERMISSION] * 2)
                     self.assertEqual(len(reader.calls), 2)
 
     def test_zero_column_formats_can_change_between_polls(self):
         import pyarrow as pa
 
-        def records(count, native):
+        def records(count, native, clock=None):
             if native:
                 yield pa.RecordBatch.from_arrays([pa.nulls(count)], names=["row"]).select([])
             else:
                 yield from (() for _ in range(count))
+            if clock is not None:
+                clock.now = 0.02
 
         for first_native in (False, True):
             for first_count in (0, 3):
                 with self.subTest(first_native=first_native, first_count=first_count):
+                    clock = self.Clock()
                     reader = self.Reader(
                         [
                             (records(first_count, first_native), first_count),
-                            (records(5, not first_native), first_count + 5),
+                            (records(5, not first_native, clock), first_count + 5),
                         ]
                     )
                     helper = _RealTimePartitionReader(reader, InputPartition(0))
-                    request, response = io.BytesIO(), io.BytesIO()
-                    for budget in (1000, 1000, 0):
-                        write_long(budget, request)
-                    request.seek(0)
-                    # Fixed time makes the final denied grant end both polls.
-                    with patch(
-                        "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
-                    ):
+                    request, response = self._request(1000), io.BytesIO()
+                    # The second poll ends the window.
+                    with self._patch_clock(clock):
                         poll_func(helper, DataSource({}), StructType([]), 2, request, response)
                     response.seek(0)
                     self.assertEqual(read_int(response), worker.POLL_RESULT)
-                    permissions = []
-                    arrow_data = self._read_arrow_frames(response, permissions)
+                    arrow_data = self._read_arrow_frames(response)
                     self.assertEqual(read_int(arrow_data), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
                     self.assertEqual(read_int(arrow_data), SpecialLengths.START_ARROW_STREAM)
                     batches = list(ArrowStreamSerializer().load_stream(arrow_data))
@@ -583,7 +750,6 @@ class RealTimeSourceTests(unittest.TestCase):
                     self.assertEqual(json.loads(response.read(read_int(response))), first_count + 5)
                     self.assertEqual(response.read(), b"")
                     self.assertEqual(request.read(), b"")
-                    self.assertEqual(permissions, [worker.REQUEST_POLL_PERMISSION] * 2)
                     self.assertEqual(len(reader.calls), 2)
 
     def test_later_native_schema_error_has_no_success_footer(self):
@@ -597,14 +763,9 @@ class RealTimeSourceTests(unittest.TestCase):
                 bad = pa.record_batch([pa.array(["wrong type"])], names=["id"])
                 reader = self.Reader([(first, 2), (iter([bad]), 3)])
                 helper = _RealTimePartitionReader(reader, InputPartition(0))
-                request, response = io.BytesIO(), io.BytesIO()
-                for budget in (1000, 1000, 0):
-                    write_long(budget, request)
-                request.seek(0)
+                request, response = self._request(1000), io.BytesIO()
                 # Fixed time admits the poll with the invalid native schema.
-                with patch(
-                    "pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0
-                ):
+                with self._patch_clock(self.Clock()):
                     with self.assertRaises(Exception) as error:
                         poll_func(
                             helper,
@@ -619,11 +780,9 @@ class RealTimeSourceTests(unittest.TestCase):
                 response.seek(0)
                 self.assertEqual(read_int(response), worker.POLL_RESULT)
                 while response.tell() < len(response.getvalue()):
-                    frame = read_int(response)
-                    if frame == worker.POLL_DATA:
-                        response.read(read_int(response))
-                    else:
-                        self.assertEqual(frame, worker.REQUEST_POLL_PERMISSION)
+                    self.assertEqual(read_int(response), worker.POLL_DATA)
+                    response.read(read_int(response))
+                self.assertFalse(helper.polled)
 
     def test_failed_response_has_no_completion_or_offset_footer(self):
         for failure in ("poll", "conversion", "offset"):
@@ -765,7 +924,7 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(response.read(read_int(response)), memoryview(value).tobytes())
         self.assertEqual(response.read(), b"")
 
-    def test_native_batches_pass_through_until_permission_is_denied(self):
+    def test_native_batches_pass_through_until_the_window_ends(self):
         import pyarrow as pa
 
         def batch(count):
@@ -774,24 +933,17 @@ class RealTimeSourceTests(unittest.TestCase):
         first_sizes = [2, 10001]
         first = [batch(count) for count in first_sizes]
         second = batch(4)
-        reader = self.Reader([(iter(first), 1), (iter([second]), 2)])
+        clock = self.Clock()
+        reader = self.Reader(
+            [(iter(first), 1), (self._then(iter([second]), clock, 2.0), 2), (iter([]), 3)]
+        )
         helper = _RealTimePartitionReader(reader, InputPartition(0), 1_000_000_000)
-        grants = []
-
-        def authorize():
-            grant = 1000 if not grants else 0
-            grants.append(grant)
-            return grant
-
-        # Fixed time makes permission denial end the response.
-        with patch("pyspark.sql.streaming.real_time_source.time.monotonic", return_value=0.0):
-            actual = list(helper.pollBatch(1000, authorize))
+        actual = self._poll_window(helper, clock, 1000)
         expected = first + [second]
         self.assertEqual(len(actual), len(expected))
         for result, original in zip(actual, expected):
             self.assertIs(result, original)
         self.assertEqual(reader.calls, [1.0, 1.0])
-        self.assertEqual(grants, [1000, 0])
         self.assertEqual(helper.offset, 2)
 
     def test_native_empty_batches_preserve_response_rows_and_footer(self):

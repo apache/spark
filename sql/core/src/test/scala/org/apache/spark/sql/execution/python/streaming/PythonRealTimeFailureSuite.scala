@@ -56,7 +56,7 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     |    def poll(self, timeout):
     |        self.calls += 1
     |        if (self.options["mode"] == "block" or
-    |                self.options["mode"] == "block_after_grant" and self.calls == 2):
+    |                self.options["mode"] == "block_in_later_poll" and self.calls == 2):
     |            with open(self.options["path"], "w") as f:
     |                f.write(str(os.getpid()))
     |            time.sleep(600)
@@ -71,7 +71,7 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     |            return records(), 2
     |        if self.options["mode"] == "bad":
     |            return iter([("wrong type",)]), 9
-    |        if self.options["mode"] == "block_after_grant":
+    |        if self.options["mode"] == "block_in_later_poll":
     |            return iter([(1,)]), 1
     |        return iter([(1,), (2,)]), 2
     |    def close(self):
@@ -105,8 +105,9 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
       driver.prepareForRealTimeMode()
       val pair = driver.planRealTimePartitions(driver.initialOffset()).head
       val factory = new PythonRealTimePartitionReaderFactory(
-        function, schema, if (mode == "block_after_grant") 2 else 1,
-        if (mode == "block_after_grant") 1000000000L else 0L, function.envVars.asScala.toMap, None)
+        function, schema, if (mode == "block_in_later_poll") 2 else 1,
+        if (mode == "block_in_later_poll") 1000000000L else 0L, function.envVars.asScala.toMap,
+        None)
       (factory, PythonRealTimeInputPartition(0, pair))
     } finally driver.stop()
   }
@@ -239,7 +240,7 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  Seq("block", "block_after_grant").foreach { mode =>
+  Seq("block", "block_in_later_poll").foreach { mode =>
     test(s"task cancellation stops a Python process blocked inside poll - mode=$mode") {
       withTempDir { directory =>
         val marker = new File(directory, "pid")

@@ -17,7 +17,7 @@
 
 import time
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, Callable, Tuple
+from typing import TYPE_CHECKING, Any, Tuple
 
 from pyspark.errors import PySparkTypeError
 
@@ -35,6 +35,7 @@ class _RealTimePartitionReader:
     ) -> None:
         self.reader = reader
         self.offset: Any = None
+        self.polled = False
         self.reader.open(partition)
         self.batch_delay_seconds = batch_delay_ns / 1_000_000_000.0
 
@@ -59,36 +60,43 @@ class _RealTimePartitionReader:
             )
         return records, offset
 
-    def pollBatch(
-        self,
-        timeout_ms: int,
-        authorize_next_poll: Callable[[], int],
-    ) -> Iterator[Tuple]:
-        deadline = time.monotonic() + min(
-            max(timeout_ms / 1000.0, 0.0),
-            self.batch_delay_seconds,
-        )
+    def windowDeadline(self, budget_ms: int) -> float:
+        """
+        Returns the monotonic deadline of the window that starts when the JVM's budget is
+        received. The window is at most the configured batch delay and at most the budget.
+        """
+        return time.monotonic() + min(budget_ms / 1000.0, self.batch_delay_seconds)
+
+    def pollBatch(self, deadline: float) -> Iterator[Tuple]:
+        """
+        Polls until the fixed monotonic deadline of one window, without asking the JVM again.
+
+        A poll is admitted only while time remains, and each poll's timeout is the time left
+        until the deadline. A zero batch delay admits exactly one poll without waiting. An
+        admitted poll's records are always drained, even after the deadline. The JVM's later
+        stop and deadline decisions are not seen inside the window.
+
+        After the records are drained, ``polled`` tells whether any poll ran. The offset is
+        updated only when one did.
+        """
+        self.polled = False
 
         def records() -> Iterator[Tuple]:
             latest_offset = None
-            first_poll = True
+            polled = False
             while True:
-                now = time.monotonic()
-                if not first_poll and now >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and (polled or self.batch_delay_seconds > 0):
                     break
-                remaining_ms = max(0.0, deadline - now) * 1000.0
-                if not first_poll:
-                    authorized_ms = authorize_next_poll()
-                    if authorized_ms <= 0:
-                        break
-                    remaining_ms = min(
-                        authorized_ms, max(0.0, deadline - time.monotonic()) * 1000.0
-                    )
-                first_poll = False
-                poll_records, offset = self.poll(remaining_ms)
+                poll_records, offset = self.poll(max(remaining, 0.0) * 1000.0)
                 yield from poll_records
                 latest_offset = offset
-            self.offset = latest_offset
+                polled = True
+                if remaining <= 0:
+                    break
+            if polled:
+                self.offset = latest_offset
+            self.polled = polled
 
         return records()
 

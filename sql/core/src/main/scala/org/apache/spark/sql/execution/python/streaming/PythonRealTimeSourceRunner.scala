@@ -34,6 +34,7 @@ import org.apache.arrow.vector.ipc.message.{MessageChannelReader, MessageResult}
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonFunction, PythonWorker, PythonWorkerFactory, PythonWorkerUtils, SpecialLengths}
 import org.apache.spark.internal.Logging
+import org.apache.spark.internal.LogKeys.TASK_ATTEMPT_ID
 import org.apache.spark.internal.config.{BUFFER_SIZE, EXECUTOR_CORES}
 import org.apache.spark.internal.config.Python.{PYSPARK_EXECUTOR_MEMORY, PYTHON_AUTH_SOCKET_TIMEOUT, PYTHON_TASK_KILL_TIMEOUT}
 import org.apache.spark.resource.ResourceProfile
@@ -106,8 +107,8 @@ class PythonRealTimeSourceRunner(
     ) {
       try {
         logWarning(
-          s"Incomplete task interrupted. Attempting to kill Python real-time reader worker. " +
-            s"taskAttemptId=${context.taskAttemptId()}")
+          log"Incomplete task interrupted. Attempting to kill Python real-time reader worker. " +
+            log"taskAttemptId=${MDC(TASK_ATTEMPT_ID, context.taskAttemptId())}")
         factory.stopWorker(pythonWorker)
       } catch {
         case NonFatal(exception) =>
@@ -182,15 +183,13 @@ class PythonRealTimeSourceRunner(
       dataOut.writeInt(POLL_FUNC_ID)
       dataOut.writeLong(remainingMs)
       dataOut.flush()
-      require(readStatus(dataIn, "poll") == POLL_RESULT)
-      responseInput = new DataInputStream(new PythonRealTimeArrowInput(
-        dataIn, () => {
-          dataOut.writeLong(remainingPollBudget(deadlineMs))
-          dataOut.flush()
-        }))
+      PythonRealTimePollCompletion.readResponseStart(dataIn)
+      // Python fixes one window from this budget and does not ask again, so a later stop or
+      // deadline change is applied only when the window ends and its admitted polls finish.
+      responseInput = new DataInputStream(new PythonRealTimeArrowInput(dataIn))
       readStatus(responseInput, "poll") match {
         case EMPTY_PYARROW_RECORD_BATCHES =>
-          completePoll()
+          completePoll(hadData = false)
           None
         case NON_EMPTY_PYARROW_RECORD_BATCHES =>
           startArrowResponse()
@@ -233,7 +232,7 @@ class PythonRealTimeSourceRunner(
           row
         case None =>
           arrowRows = None
-          completePoll()
+          completePoll(hadData = true)
           None
       }
     } catch {
@@ -250,9 +249,9 @@ class PythonRealTimeSourceRunner(
     rowsToClose.foreach(_.close())
   }
 
-  private def completePoll(): Unit = {
-    require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
-    currentOffset = Some(PythonRealTimePollCompletion.read(dataIn))
+  private def completePoll(hadData: Boolean): Unit = {
+    currentOffset =
+      PythonRealTimePollCompletion.complete(responseInput, dataIn, hadData, currentOffset)
     responseInput = null
   }
 
@@ -345,8 +344,7 @@ class PythonRealTimeSourceRunner(
 }
 
 private[streaming] final class PythonRealTimeArrowInput(
-    input: DataInputStream,
-    authorizeNextPoll: () => Unit) extends InputStream {
+    input: DataInputStream) extends InputStream {
   import PythonStreamingSourceRunner._
 
   private var remaining = 0
@@ -361,7 +359,6 @@ private[streaming] final class PythonRealTimeArrowInput(
     if (length == 0) return 0
     while (remaining == 0 && !finished) {
       readStatus(input, "poll data") match {
-        case REQUEST_POLL_PERMISSION => authorizeNextPoll()
         case POLL_DATA =>
           remaining = readStatus(input, "poll data length")
           require(remaining > 0, s"Invalid real-time Arrow chunk length $remaining")
@@ -380,11 +377,45 @@ private[streaming] final class PythonRealTimeArrowInput(
 }
 
 private[streaming] object PythonRealTimePollCompletion {
-  def read(dataIn: DataInputStream): String = {
-    require(PythonStreamingSourceRunner.readStatus(dataIn, "complete poll") == 0)
-    PythonWorkerUtils.readUTF(
-      PythonStreamingSourceRunner.readStatus(dataIn, "poll offset"), dataIn)
+  import PythonStreamingSourceRunner._
+
+  /** Reads the start of a poll response. */
+  def readResponseStart(dataIn: DataInputStream): Unit = {
+    require(readStatus(dataIn, "poll") == POLL_RESULT)
   }
+
+  /**
+   * Completes a poll response after its Arrow data was read, and returns the completed offset.
+   * A window that ended before its first poll keeps the current offset, including None when
+   * no completion was reported yet.
+   */
+  def complete(
+      responseInput: InputStream,
+      dataIn: DataInputStream,
+      hadData: Boolean,
+      current: Option[String]): Option[String] = {
+    require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
+    readWindow(dataIn, hadData).orElse(current)
+  }
+
+  /**
+   * Reads the trailer of a poll window. Returns the offset of a completed window, or None when
+   * the window ended before its first poll. Such a window has no data and reports no position.
+   */
+  def readWindow(dataIn: DataInputStream, hadData: Boolean): Option[String] = {
+    readStatus(dataIn, "complete poll") match {
+      case POLL_COMPLETED => Some(readOffset(dataIn))
+      case POLL_SKIPPED =>
+        require(!hadData, "A skipped poll window cannot have data")
+        None
+      case status =>
+        throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+          action = "poll", s"Unknown real-time poll completion $status")
+    }
+  }
+
+  private def readOffset(dataIn: DataInputStream): String =
+    PythonWorkerUtils.readUTF(readStatus(dataIn, "poll offset"), dataIn)
 }
 
 private[streaming] object PythonRealTimeStopUtils {
