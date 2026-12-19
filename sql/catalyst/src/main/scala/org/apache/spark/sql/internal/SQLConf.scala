@@ -10187,6 +10187,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_SORTED_INPUT =
+    buildConf("spark.sql.legacy.orderingAwareLimitOffset.ignoreSortedInputWithoutGlobalSort")
+      .internal()
+      .doc("When true, the local sort for a non-root LIMIT/OFFSET is inserted only for a " +
+        "global sort below the limit, and not for other sorted inputs, such as the scan of a " +
+        "cached global sort or a range partitioned input sorted within each partition, so the " +
+        "limit may keep arbitrary rows of them.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
     .doc(
