@@ -3224,9 +3224,11 @@ class WholeStageCodegenSuite extends SharedSparkSession
       val stage = stageOf(sql(caseWhenOverT(300, end = -1)))
       val recorded = stage.generate(WholeStageSplit.Record)
       val ctx = recorded._1
-      assert(ctx.wholeStageSplitsRecorded.length === 1)
+      // The CASE WHEN's branches, and the CASE WHEN as a whole, whose code `reduceCodeSize` could
+      // move into a method of its own.
+      assert(ctx.wholeStageSplitsRecorded.length === 2)
       // The method the CASE WHEN's code lands in.
-      val Seq(method) = ctx.wholeStageSplitMarkersByFunction.get(0).toSeq.flatten
+      val Seq(method) = ctx.wholeStageSplitMarkersByFunction.values.flatten.toSeq.distinct
       val failure = new IllegalStateException("does not compile")
       // Whether `body` holds and warns that the split failed to compile, carrying `failure` where
       // `withFailure`, the split's compile having reported nothing of it.
@@ -3288,7 +3290,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
       def sizes(m: (String, Int)*): Try[Option[Map[String, Int]]] = Success(Some(m.toMap))
       val notCompiling = Failure(failure)
       val unknown = Success(None)
-      val recordedOnly = Some(Set(ctx.wholeStageSplitsRecorded.head))
+      val recordedOnly = Some(ctx.wholeStageSplitsRecorded.toSet)
       // The split is kept where it lowers the bytes past the limit, and the code in one piece
       // leaves the compile cache.
       val kept = new Run(sizes(method -> 20000), sizes(method -> 3000))
@@ -3875,9 +3877,11 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-33301: a split common subexpression under a keyed aggregate takes the buffer") {
     withSplitAlways {
       // The same expression in two aggregates is one subexpression; holding two large CASE
-      // WHENs, whose grouped calls are past the split threshold, it is split into a `subExpr`
-      // method of its own. A `nullif` branch makes a split method of the first CASE WHEN take
-      // the aggregate's buffer, so the `subExpr` method, which calls it, must take it too.
+      // WHENs, whose grouped calls are past the split threshold, its code moves into a method of
+      // its own, the one `reduceCodeSize` names after the `Add`, which leaves too little for
+      // subexpression elimination to split into a `subExpr` method. A `nullif` branch makes a
+      // split method of the first CASE WHEN take the aggregate's buffer, so the method that
+      // calls it must take it too.
       withTempView("t") {
         spark.range(1000).selectExpr("id % 7 AS k", "CAST(id % 400 AS INT) AS v")
           .createOrReplaceTempView("t")
@@ -3887,9 +3891,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
         val query = s"SELECT k, sum($caseWhen), max($caseWhen) FROM t GROUP BY k"
         val df = sql(query)
         assert(splitCaseWhenTakesRow(df))
-        // A `subExpr` method takes the buffer and passes it on to the CASE WHEN's method, the
-        // call naming its parameter.
-        val passesBuffer = ("(?s)private void \\w*subExpr_\\d+\\([^)]*InternalRow (\\w+)" +
+        // The method holding the subexpression's code takes the buffer and passes it on to the
+        // CASE WHEN's method, the call naming its parameter.
+        val passesBuffer = ("(?s)private int \\w*Add_\\d+\\([^)]*InternalRow (\\w+)" +
           "[^)]*\\) \\{(?:(?!\\n(?:private|protected|public) ).)*?" +
           "caseWhen_\\w*\\([^)]*\\b\\1\\b").r
         assert(genCode(df).exists(c => passesBuffer.findFirstIn(c.body).nonEmpty))
@@ -3954,6 +3958,194 @@ class WholeStageCodegenSuite extends SharedSparkSession
           })
           checkAnswer(df, withoutWholeStage(df))
         }
+      }
+    }
+  }
+
+  /** An OR of `n` predicates `<v> = <base + i>`, whose literals tell them apart. */
+  private def orOverV(n: Int, base: Int, v: String = "v"): String =
+    (0 until n).map(i => s"$v = ${base + i}").mkString("(", " OR ", ")")
+
+  /**
+   * Whether the code of an expression of `df`'s stages named `node` moved into a method of its own
+   * (`Expression.reduceCodeSize`), whose name carries the prefix of the operator it was generated
+   * for, such as `filter_Or_0`.
+   */
+  private def movesIntoMethod(df: DataFrame, node: String = "Or"): Boolean =
+    genCode(df).exists(c => s"private \\w+ \\w*${node}_\\d+\\(".r.findFirstIn(c.body).nonEmpty)
+
+  test("SPARK-60047: a filter of 500 ORs too large for one method is split under whole stage " +
+      "codegen") {
+    // Outside a stage `Expression.reduceCodeSize` moves the code of an `Or` longer than
+    // `spark.sql.codegen.methodSplitThreshold` into a method taking the input row. Inside a stage
+    // the inputs are local variables of the stage's method, and the code of the 500 predicates
+    // stayed there: the method went past the JVM's 64KB limit and failed to compile, and the
+    // stage fell back to running without whole stage codegen (under testing, the compile error is
+    // thrown). Split, every method of the stage is small enough for HotSpot to compile.
+    withTempPath { path =>
+      // Row `id` holds `{"col<id>": <id * 50000>}`, so the rows from 2 on pass the filter.
+      val value = """concat('{"col', CAST(id AS STRING), '": ', """ +
+        """CAST(id * 50000 AS STRING), '}') AS value"""
+      spark.range(10).selectExpr(value).write.parquet(path.getCanonicalPath)
+      val predicate = (0 until 500)
+        .map(i => s"CAST(get_json_object(value, '$$.col$i') AS INT) >= 100000")
+        .mkString(" OR ")
+      def df: DataFrame = spark.read.parquet(path.getCanonicalPath).where(predicate)
+      assert(df.queryExecution.executedPlan.exists {
+        case w: WholeStageCodegenExec => w.child.exists(_.isInstanceOf[FilterExec])
+        case _ => false
+      })
+      assert(movesIntoMethod(df))
+      assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+      checkAnswer(df, (2 until 10).map(i => Row(s"""{"col$i": ${i * 50000}}""")))
+      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+        // Janino wraps the error once per enclosing construct, so it is a cause of the one thrown.
+        val e = intercept[Exception](maxStageMethodSize(df))
+        assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+          .exists(c => String.valueOf(c.getMessage).contains("grows beyond 64 KB")), e)
+      }
+    }
+  }
+
+  test("SPARK-60047: the move keeps a stage's method JIT-compilable, and can be turned off") {
+    // Below the 64KB limit the method the OR stays in still goes past HotSpot's 8000 bytes, and
+    // is then never JIT-compiled.
+    withTempView("t") {
+      spark.range(10000).selectExpr("id AS v").createOrReplaceTempView("t")
+      def query: DataFrame = sql(s"SELECT v FROM t WHERE ${orOverV(600, 9000)}")
+      assert(movesIntoMethod(query))
+      assert(maxStageMethodSize(query) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+      checkAnswer(query, (9000L until 9600L).map(Row(_)))
+      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+        assert(!movesIntoMethod(query))
+        val size = maxStageMethodSize(query)
+        assert(size > CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT && size <= 65535, size)
+        checkAnswer(query, (9000L until 9600L).map(Row(_)))
+      }
+    }
+  }
+
+  test("SPARK-60047: a stage the JIT compiles whole keeps the code it had without the move") {
+    // An OR of 64 predicates is past the split threshold, so it is recorded, but it leaves the
+    // stage's method under 8000 bytes: the stage keeps the code it has with the conf off, and
+    // moves the OR into methods only when told to always split.
+    withTempView("t") {
+      spark.range(10000).selectExpr("id AS v").createOrReplaceTempView("t")
+      def query: DataFrame = sql(s"SELECT v FROM t WHERE ${orOverV(64, 7000)}")
+      assert(recordedSplits(query) > 0)
+      val off = withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+        genCode(query).map(_.body)
+      }
+      assert(genCode(query).map(_.body) === off)
+      assert(!movesIntoMethod(query))
+      assert(withSplitAlways(movesIntoMethod(query)))
+      checkAnswer(query, (7000L until 7064L).map(Row(_)))
+    }
+  }
+
+  test("SPARK-60047: a stage moves only the expressions in its methods past the limit") {
+    // The filter's OR is generated into `processNext`, which stays under the limit; the
+    // projection's into a method of its own, past it. Only the projection's OR moves into
+    // methods: the filter's would only be slowed down by the calls, in a method the JIT compiles
+    // whole.
+    withTempView("t") {
+      spark.range(10000).selectExpr("id AS v").createOrReplaceTempView("t")
+      def query: DataFrame =
+        sql(s"SELECT ${orOverV(600, 9000)} AS r FROM t WHERE ${orOverV(64, 7000)}")
+      val code = stageOf(query).doCodeGen()._2
+      assert(methodsHolding(code, "9001L").nonEmpty &&
+        methodsHolding(code, "9001L").forall(_.startsWith("project_Or")),
+        "the projection's OR moves")
+      assert(methodsHolding(code, "7001L").nonEmpty &&
+        !methodsHolding(code, "7001L").exists(_.contains("_Or_")), "the filter's OR stays")
+      checkAnswer(query, (7000L until 7064L).map(_ => Row(false)))
+    }
+  }
+
+  test("SPARK-60047: an OR reading inputs not evaluated yet stays inline") {
+    withSplitAlways {
+      // Each `c<i>` is read once, so the projection leaves its reading to where it is used, and
+      // that code names locals of the scan that no method could take. Every OR of the chain reads
+      // one, so none moves into a method, and none is recorded either, so the gate compiles no
+      // trial for it. Read twice, the columns are evaluated before the OR, and it moves.
+      withTempPath { path =>
+        spark.range(10).selectExpr((1 to 40).map(i => s"id + $i AS c$i"): _*)
+          .write.parquet(path.getCanonicalPath)
+        def df(predicate: Int => String): DataFrame = spark.read.parquet(path.getCanonicalPath)
+          .selectExpr((1 to 40).map(predicate).mkString("(", " OR ", ") AS r"))
+        val once = df(i => s"c$i = ${i + 5}")
+        assert(!movesIntoMethod(once))
+        assert(recordedSplits(once) === 0)
+        checkAnswer(once, withoutWholeStage(once))
+        val twice = df(i => s"c$i = ${i + 5} OR c$i = ${-i}")
+        assert(movesIntoMethod(twice))
+        assert(recordedSplits(twice) > 0)
+        checkAnswer(twice, withoutWholeStage(twice))
+      }
+    }
+  }
+
+  test("SPARK-60047: a large OR in a join condition moves into methods") {
+    withSplitAlways {
+      // A join generates its condition inside the loop over the matches, where `INPUT_ROW` names
+      // the row of the build side. With `splitStreamedSideJoinCondition`, an outer join evaluates
+      // the part that reads only the streamed side before that loop, where `INPUT_ROW` names a
+      // row declared later; unlike a CASE WHEN, an OR of comparisons qualifies for that part. The
+      // methods take `INPUT_ROW` only where the code reads it. A sort merge join reads the
+      // columns of the streamed row where that part first uses them, so there the part reads
+      // inputs not evaluated yet, and stays inline.
+      withTempView("l", "r") {
+        spark.range(200).selectExpr("id % 20 AS k", "id % 300 AS v").createOrReplaceTempView("l")
+        spark.range(100).selectExpr("id % 20 AS k", "id % 7 AS w").createOrReplaceTempView("r")
+        val both = (0 until 300).map(i => s"l.v + r.w = $i").mkString("(", " OR ", ")")
+        val streamedOnly = orOverV(300, 100, "l.v")
+        for (split <- Seq("false", "true"); hint <- Seq("MERGE", "BROADCAST")) {
+          withSQLConf("spark.sql.join.splitStreamedSideJoinCondition" -> split) {
+            val select = s"SELECT /*+ $hint(r) */ l.k, l.v, r.w FROM l"
+            val inner = s"$select JOIN r ON l.k = r.k AND $both"
+            val outer = s"$select LEFT JOIN r ON l.k = r.k AND $streamedOnly AND r.w > 2"
+            val outerInline = split == "true" && hint == "MERGE"
+            for ((query, moves) <- Seq(inner -> true, outer -> !outerInline)) {
+              val df = sql(query)
+              assert(movesIntoMethod(df) === moves, s"split=$split: $query")
+              checkAnswer(df, withoutWholeStage(sql(query)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60047: a large OR in a lambda function moves into methods") {
+    // The OR is evaluated per element in a lambda function, whose variable every generation of
+    // the stage copies afresh, so the generation that moves it matches the recorded OR with the
+    // values of the lambda variables ignored. Unmoved, the method is past the JIT limit and
+    // compiles.
+    withTempView("t") {
+      spark.range(100).selectExpr("array(id, id + 300, id + 600) AS a")
+        .createOrReplaceTempView("t")
+      def df: DataFrame = sql(s"SELECT filter(a, x -> ${orOverV(600, 0, "x")}) AS f FROM t")
+      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+        val size = maxStageMethodSize(df)
+        assert(size > CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT && size <= 65535, size)
+      }
+      assert(movesIntoMethod(df))
+      assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+      checkAnswer(df, withoutWholeStage(df))
+    }
+  }
+
+  test("SPARK-60047: a large OR that is a common subexpression moves into methods") {
+    withSplitAlways {
+      // The same OR in two columns is one subexpression, and its code moves into methods where
+      // subexpression elimination generates it.
+      withTempView("t") {
+        spark.range(1000).selectExpr("id AS v").createOrReplaceTempView("t")
+        val or = orOverV(300, 0)
+        // A cast, as the optimizer would push a NOT into the OR.
+        def df: DataFrame = sql(s"SELECT $or AS a, CAST($or AS INT) AS b FROM t")
+        assert(movesIntoMethod(df))
+        checkAnswer(df, (0L until 1000L).map(v => Row(v < 300, if (v < 300) 1 else 0)))
       }
     }
   }
