@@ -1876,7 +1876,7 @@ class JDBCSuite extends SharedSparkSession {
       assert(mySqlDialect.getCatalystType(java.sql.Types.TIMESTAMP, "TIMESTAMP", 1,
         metadata.putBoolean("isTimestampNTZ", true)) === None)
       mySqlDialect.getJDBCType(TimestampNTZType).foreach { jdbcType =>
-        assert(jdbcType.databaseTypeDefinition === "TIMESTAMP")
+        assert(jdbcType.databaseTypeDefinition === "TIMESTAMP(6)")
       }
     }
     withSQLConf(SQLConf.LEGACY_MYSQL_TIMESTAMPNTZ_MAPPING_ENABLED.key -> "false") {
@@ -1885,9 +1885,11 @@ class JDBCSuite extends SharedSparkSession {
           metadata.putBoolean("isTimestampNTZ", isTimestampNTZ)) === Some(TimestampType))
       })
       mySqlDialect.getJDBCType(TimestampNTZType).foreach { jdbcType =>
-        assert(jdbcType.databaseTypeDefinition === "DATETIME")
+        assert(jdbcType.databaseTypeDefinition === "DATETIME(6)")
       }
     }
+    assert(mySqlDialect.getJDBCType(TimestampType).map(_.databaseTypeDefinition) ===
+      Some("TIMESTAMP(6)"))
   }
 
   test("SPARK-35446: MySQLDialect type mapping of float") {
