@@ -3249,11 +3249,14 @@ class BaseUDTFTestsMixin:
                 "spark.sql.execution.pyspark.udf.killOnIdleTimeout": "true",
             }
         ):
+            # Both subtests sleep well past the 1s idle timeout. The worker is killed at
+            # about 1s regardless, so this does not slow the test; a 2s sleep left a 1s
+            # margin that a late or re-armed idle wait could cross.
             with self.subTest(method="eval"):
 
                 class TestUDTF:
                     def eval(self):
-                        time.sleep(2)
+                        time.sleep(30)
                         yield "x"
 
                 self._check_result_or_exception(
@@ -3268,7 +3271,7 @@ class BaseUDTFTestsMixin:
                 class TestUDTFWithAnalyze:
                     @staticmethod
                     def analyze():
-                        time.sleep(2)
+                        time.sleep(30)
                         return AnalyzeResult(StructType().add("x", StringType()))
 
                     def eval(self):

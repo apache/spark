@@ -1301,7 +1301,10 @@ class BaseUDFTestsMixin:
 
             @udf
             def f(x):
-                time.sleep(2)
+                # Sleep well past the 1s idle timeout. The worker is killed at about 1s
+                # regardless, so this does not slow the test; a 2s sleep left a 1s margin
+                # that a late or re-armed idle wait could cross.
+                time.sleep(30)
                 return str(x)
 
             with self.assertRaisesRegex(
