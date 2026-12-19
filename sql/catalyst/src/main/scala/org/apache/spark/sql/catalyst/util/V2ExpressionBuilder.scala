@@ -31,8 +31,8 @@ import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression =>
 import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg, Count, CountStar, GeneralAggregateFunc, Max, Min, Sum, UserDefinedAggregateFunc}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, IntegerType,
-  StringType, TimestampNTZNanosType, TimestampNTZType}
+import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, DecimalType,
+  IntegerType, StringType, TimestampNTZNanosType, TimestampNTZType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -47,15 +47,24 @@ import org.apache.spark.unsafe.types.UTF8String
  *                      (CHECK constraint predicates, column defaults, generation expressions) pass
  *                      `false`: their V2 forms describe the condition or value rather than a
  *                      source evaluation, and Spark itself consumes them on write.
+ * @param checkResultScale whether to refuse decimal arithmetic whose result Spark rounds to its
+ *                         result scale (see [[V2ExpressionBuilder.isRoundedDecimalArithmetic]]).
+ *                         Push-down keeps the default. DDL metadata conversions pass `false` for
+ *                         the same reason as `checkTimeZone`.
  */
 class V2ExpressionBuilder(
     e: Expression,
     isPredicate: Boolean = false,
-    checkTimeZone: Boolean = true) extends Logging  {
+    checkTimeZone: Boolean = true,
+    checkResultScale: Boolean = true) extends Logging  {
 
   // The legacy conf restores the zone-ignoring translation for every caller.
   private val guardTimeZone: Boolean =
     checkTimeZone && !SQLConf.get.getConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE)
+
+  // The legacy conf restores the translation of rounded decimal arithmetic for every caller.
+  private val guardResultScale: Boolean = checkResultScale &&
+    !SQLConf.get.getConf(SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE)
 
   // Gives casts of 'epoch' their values first, so that the folding case also folds the
   // expressions around them.
@@ -132,6 +141,7 @@ class V2ExpressionBuilder(
   private def canTranslate(b: BinaryOperator) = b match {
     case _: BinaryComparison => true
     case _: BitwiseAnd | _: BitwiseOr | _: BitwiseXor => true
+    case _ if guardResultScale && V2ExpressionBuilder.isRoundedDecimalArithmetic(b) => false
     case add: Add => add.evalMode == EvalMode.ANSI
     case sub: Subtract => sub.evalMode == EvalMode.ANSI
     case mul: Multiply => mul.evalMode == EvalMode.ANSI
@@ -623,6 +633,26 @@ class V2ExpressionBuilder(
   } else {
     SortValue(expr, SortDirection.ASCENDING, NullOrdering.NULLS_FIRST)
   }
+}
+
+object V2ExpressionBuilder {
+  /**
+   * A V2 arithmetic expression carries no result type, so a source computes it with its own
+   * decimal rules. Spark rounds (HALF_UP) the result of a decimal division to the scale of its
+   * result type (the operator's `resultDecimalType`), and likewise the result of a decimal
+   * addition, subtraction or multiplication whose exact scale exceeds its result scale, while a
+   * database such as PostgreSQL or SQL Server keeps a scale of its own. Exact decimal arithmetic
+   * gives the same value everywhere.
+   */
+  def isRoundedDecimalArithmetic(b: BinaryOperator): Boolean =
+    (b, b.left.dataType, b.right.dataType, b.dataType) match {
+      case (_: Divide, _, _, _: DecimalType) => true
+      case (_: Add | _: Subtract, DecimalType.Fixed(_, s1), DecimalType.Fixed(_, s2),
+          DecimalType.Fixed(_, s)) => s < math.max(s1, s2)
+      case (_: Multiply, DecimalType.Fixed(_, s1), DecimalType.Fixed(_, s2),
+          DecimalType.Fixed(_, s)) => s < s1 + s2
+      case _ => false
+    }
 }
 
 object ColumnOrField {
