@@ -497,6 +497,17 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
     }
   }
 
+  test("Metric view functions are unsupported") {
+    for {
+      name <- Seq("measure", "agg")
+      prefix <- Seq("", "builtin.", "system.builtin.")
+    } {
+      checkResolverGuard(
+        s"SELECT $prefix$name(1)",
+        unsupportedReason = Some(s"unsupported function $name"))
+    }
+  }
+
   test("Higher-order functions") {
     checkResolverGuard("SELECT transform(array(1, 2), x -> x + 1)")
     checkResolverGuard("SELECT filter(array(1, 2), x -> x > 1)")
