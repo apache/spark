@@ -615,14 +615,19 @@ object StructType extends AbstractDataType {
           rightMapped
             .get(normalize(leftName))
             .map { case rightField @ StructField(rightName, rightType, rightNullable, _) =>
-              try {
-                leftField.copy(
-                  dataType = merge(leftType, rightType, caseSensitive),
-                  nullable = leftNullable || rightNullable)
-              } catch {
-                case NonFatal(e) =>
-                  throw DataTypeErrors.cannotMergeIncompatibleDataTypesError(leftType, rightType)
-              }
+              val mergedField =
+                try {
+                  leftField.copy(
+                    dataType = merge(leftType, rightType, caseSensitive),
+                    nullable = leftNullable || rightNullable)
+                } catch {
+                  case NonFatal(e) =>
+                    throw DataTypeErrors.cannotMergeIncompatibleDataTypesError(
+                      leftType,
+                      rightType)
+                }
+              StructTypeCharVarcharMerge
+                .mergeDeclaredType(leftField, rightField, mergedField, caseSensitive)
             }
             .orElse {
               Some(leftField)
@@ -737,5 +742,73 @@ object StructType extends AbstractDataType {
     } else {
       Some(StructType(newFields.toArray))
     }
+  }
+}
+
+/**
+ * Rebuilds the declared CHAR/VARCHAR type string of a field merged by `StructType.merge`. It
+ * lives outside `object StructType`, whose computed `serialVersionUID` is audited for Scala UDF
+ * payloads (`UdfSerialization.auditedTransitions`).
+ */
+private[types] object StructTypeCharVarcharMerge {
+
+  /**
+   * The merged field, with its declared CHAR/VARCHAR type rebuilt when the left declared type is
+   * stale: the merged type differs from it, or the right field declares a different type. A right
+   * field without a declared type (for example a field requested by column pruning) keeps the
+   * left declaration.
+   */
+  def mergeDeclaredType(
+      leftField: StructField,
+      rightField: StructField,
+      mergedField: StructField,
+      caseSensitive: Boolean): StructField = {
+    if (mergedField.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
+      (mergedField.dataType != leftField.dataType ||
+        declaredTypeString(rightField).exists(r => !declaredTypeString(leftField).contains(r))) &&
+      !SqlApiConf.get.legacySchemaMergeKeepStaleCharVarcharTypeString) {
+      mergedField.copy(metadata =
+        mergeCharVarcharTypeString(mergedField, rightField, caseSensitive))
+    } else {
+      mergedField
+    }
+  }
+
+  // Mirrors `CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY` in sql/catalyst.
+  private val CHAR_VARCHAR_TYPE_STRING_METADATA_KEY = "__CHAR_VARCHAR_TYPE_STRING"
+
+  private def declaredTypeString(field: StructField): Option[String] =
+    if (field.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)) {
+      Some(field.metadata.getString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
+    } else {
+      None
+    }
+
+  // Rebuilds the declared type from both sides, or removes it (the field stays STRING-based)
+  // when the declared types do not merge into one matching the merged type.
+  private def mergeCharVarcharTypeString(
+      mergedField: StructField,
+      rightField: StructField,
+      caseSensitive: Boolean): Metadata = {
+    def declaredType(field: StructField): DataType =
+      declaredTypeString(field).map(DataTypeParser.parseDataType).getOrElse(field.dataType)
+    def storageType(dt: DataType): DataType =
+      DataType.replaceCharVarcharWithCollationPreservingString(dt)
+    val mergedTypeString = Try {
+      StructType.merge(declaredType(mergedField), declaredType(rightField), caseSensitive)
+    }.toOption
+      .filter { raw =>
+        DataType.equalsIgnoreNullability(storageType(raw), storageType(mergedField.dataType)) &&
+        // Keep only a type string that parses back to the same type.
+        Try(DataTypeParser.parseDataType(raw.catalogString)).toOption
+          .exists(DataType.equalsIgnoreNullability(_, raw))
+      }
+      .map(_.catalogString)
+    val builder = new MetadataBuilder().withMetadata(mergedField.metadata)
+    mergedTypeString match {
+      case Some(raw) => builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, raw)
+      case None => builder.remove(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)
+    }
+    builder.build()
   }
 }
