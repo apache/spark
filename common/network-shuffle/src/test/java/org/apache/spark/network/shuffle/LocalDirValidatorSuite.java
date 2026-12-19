@@ -127,4 +127,69 @@ public class LocalDirValidatorSuite {
       JavaUtils.deleteRecursively(root);
     }
   }
+
+  @Test
+  public void rejectsEveryDirWhenNoConfiguredRootCanBeResolved() throws Exception {
+    File candidate = Files.createTempDirectory("ess-candidate").toFile();
+    try {
+      String unresolvableRoot = candidate.getPath() + File.separator + "bad\u0000root";
+      LocalDirValidator standaloneValidator = new LocalDirValidator(
+        new String[] { unresolvableRoot }, false);
+      IllegalArgumentException standaloneEx = assertThrows(IllegalArgumentException.class,
+        () -> standaloneValidator.validate(new String[] { candidate.getPath() }, "app0"),
+        "validate must fail closed when configured roots cannot be resolved");
+      assertTrue(standaloneEx.getMessage().contains("No configured local directories"),
+        "exception message should indicate that configured roots could not be canonicalized");
+      assertThrows(IllegalArgumentException.class,
+        () -> standaloneValidator.validate(null, "app0"),
+        "validate must reject null localDirs when roots are configured");
+      // Empty localDirs array is still allowed.
+      standaloneValidator.validate(new String[0], "app0");
+
+      // Also fail closed when unresolvable roots are mixed with null/empty entries or app-scoped.
+      LocalDirValidator yarnValidator = new LocalDirValidator(
+        new String[] { null, "", unresolvableRoot }, true);
+      assertThrows(IllegalArgumentException.class,
+        () -> yarnValidator.validate(new String[] { candidate.getPath() }, "app0"),
+        "validate must fail closed when app-scoped configured roots cannot be resolved");
+    } finally {
+      JavaUtils.deleteRecursively(candidate);
+    }
+  }
+
+  @Test
+  public void acceptsDirUnderValidRootWhenAnotherConfiguredRootCannotBeResolved() throws Exception {
+    File validRoot = Files.createTempDirectory("ess-local-root").toFile();
+    File outsideDir = Files.createTempDirectory("ess-outside-root").toFile();
+    try {
+      File ownDir = new File(validRoot, "spark-x/executor-x/blockmgr-x");
+      assertTrue(ownDir.mkdirs(), "precondition: directory created");
+      String unresolvableRoot = validRoot.getPath() + File.separator + "bad\u0000root";
+      LocalDirValidator validator = new LocalDirValidator(
+        new String[] { unresolvableRoot, validRoot.getPath() }, false);
+      validator.validate(new String[] { ownDir.getPath() }, "app0");
+      assertThrows(IllegalArgumentException.class,
+        () -> validator.validate(new String[] { outsideDir.getPath() }, "app0"),
+        "validate must still reject directories outside the valid configured root");
+    } finally {
+      JavaUtils.deleteRecursively(validRoot);
+      JavaUtils.deleteRecursively(outsideDir);
+    }
+  }
+
+  @Test
+  public void acceptsAnyDirWhenNoRootsAreConfigured() throws Exception {
+    File candidate = Files.createTempDirectory("ess-candidate").toFile();
+    try {
+      String[] dirs = new String[] { candidate.getPath() };
+      LocalDirValidator.ACCEPT_ALL.validate(dirs, "app0");
+      new LocalDirValidator(null, false).validate(dirs, "app0");
+      new LocalDirValidator(new String[0], false).validate(dirs, "app0");
+      new LocalDirValidator(new String[] { null, "" }, false).validate(dirs, "app0");
+      new LocalDirValidator(new String[0], true).validate(dirs, "app0");
+      new LocalDirValidator(new String[] { null, "" }, true).validate(dirs, "app0");
+    } finally {
+      JavaUtils.deleteRecursively(candidate);
+    }
+  }
 }
