@@ -314,7 +314,10 @@ object ResolveDefaultColumns extends QueryErrorsBase
     }
     val analyzed: Expression = plan.collectFirst {
       case Project(Seq(a: Alias), OneRowRelation()) => a.child
-    }.get
+    }.getOrElse {
+      // An expression such as an aggregate function turns the plan into another shape.
+      throw QueryCompilationErrors.defaultValueNotConstantError(statementType, colName, defaultSQL)
+    }
 
     if (!analyzed.foldable) {
       throw QueryCompilationErrors.defaultValueNotConstantError(statementType, colName, defaultSQL)
