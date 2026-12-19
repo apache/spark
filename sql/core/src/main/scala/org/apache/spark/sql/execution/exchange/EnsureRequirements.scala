@@ -1096,7 +1096,9 @@ case class EnsureRequirements(
 
   /**
    * Push SPJ parameters down to every scan below `plan`, composing join-key positions with any
-   * already pushed by an inner join instead of replacing them.
+   * already pushed by an inner join instead of replacing them. It also sorts the child of an
+   * operator on the way down whose required ordering the pushed parameters break, since that
+   * operator was planned against the scan's earlier ordering.
    */
   private def populateSpjParams(
       plan: SparkPlan,
@@ -1125,10 +1127,20 @@ case class EnsureRequirements(
     // Nor does the input of a shuffle.
     case s: ShuffleExchangeLike => s
     case node =>
-      // Recurse through every child down to the scans.
-      node.mapChildren(child => populateSpjParams(
-        child, commonPartitionValues, joinKeyPositions, reducers,
-        applyPartialClustering, replicatePartitions))
+      // Recurse through every child down to the scans. A pushed reduce or projection can merge
+      // the splits of several keys in one task, so an ordering a scan reported before the push
+      // may no longer hold. Re-check the orderings this node was planned against.
+      node.withNewChildren(node.children.zip(node.requiredChildOrdering).map {
+        case (child, requiredOrdering) =>
+          val pushed = populateSpjParams(child, commonPartitionValues, joinKeyPositions,
+            reducers, applyPartialClustering, replicatePartitions)
+          if (requiredOrdering.isEmpty ||
+              SortOrder.orderingSatisfies(pushed.outputOrdering, requiredOrdering)) {
+            pushed
+          } else {
+            SortExec(requiredOrdering, global = false, child = pushed)
+          }
+      })
   }
 
   private def reducePartValues(
