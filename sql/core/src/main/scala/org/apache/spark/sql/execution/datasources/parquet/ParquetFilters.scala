@@ -1002,22 +1002,29 @@ class ParquetFilters(
       case FrameworkFilterOps(ops) =>
         ops.acceptsValue(value) && readType.exists(ops.acceptsReadType)
       case ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, INT32, _) =>
-        isDecimalMatched(value, decimalType)
+        isDecimalMatched(value, decimalType, physicalBits = 32)
       case ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, INT64, _) =>
-        isDecimalMatched(value, decimalType)
-      case
-        ParquetSchemaType(decimalType: DecimalLogicalTypeAnnotation, FIXED_LEN_BYTE_ARRAY, _) =>
-        isDecimalMatched(value, decimalType)
+        isDecimalMatched(value, decimalType, physicalBits = 64)
+      case ParquetSchemaType(
+          decimalType: DecimalLogicalTypeAnnotation, FIXED_LEN_BYTE_ARRAY, length) =>
+        isDecimalMatched(value, decimalType, physicalBits = 8 * length)
       case _ => false
     })
   }
 
   // Decimal type must make sure that filter value's scale matched the file.
   // If doesn't matched, which would cause data corruption.
-  private def isDecimalMatched(value: Any,
-      decimalLogicalType: DecimalLogicalTypeAnnotation): Boolean = value match {
+  // The unscaled value must also fit the field's physical type, which can be narrower than the
+  // value when the field is read as a wider decimal type, e.g. a DECIMAL(9, 2) stored as INT32
+  // and read as DECIMAL(18, 2). Converting a value that doesn't fit wraps it around, so the pushed
+  // filter would prune row groups that match.
+  private def isDecimalMatched(
+      value: Any,
+      decimalLogicalType: DecimalLogicalTypeAnnotation,
+      physicalBits: Int): Boolean = value match {
     case decimal: JBigDecimal =>
-      decimal.scale == decimalLogicalType.getScale
+      decimal.scale == decimalLogicalType.getScale &&
+        decimal.unscaledValue().bitLength() < physicalBits
     case _ => false
   }
 
