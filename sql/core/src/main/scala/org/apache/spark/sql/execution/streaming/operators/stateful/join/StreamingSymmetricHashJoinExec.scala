@@ -579,7 +579,7 @@ case class StreamingSymmetricHashJoinExec(
    * that it already wrote, the join does not run the batch again, and the next batch reads the
    * state that the attempt stored under its own order as if it followed this query's order,
    * without an error.
-   * SPARK-XXXXX tracks failing such a restart.
+   * SPARK-63109 tracks failing such a restart.
    * It runs with the state schema check, spark.sql.streaming.stateStore.stateSchemaCheck. A run
    * with that check off records its own order at its first micro-batch, and the next run is
    * compared with it only once that batch committed: a run that stopped earlier leaves the
