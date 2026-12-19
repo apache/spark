@@ -55,6 +55,23 @@ class ProcedureParserSuite extends AnalysisTest {
   private def bodyStatements(plan: CreateProcedure): Seq[SingleStatement] =
     parsedBody(plan).collection.collect { case s: SingleStatement => s }
 
+  test("SHOW CREATE and DESCRIBE PROCEDURE") {
+    val unqualified = parsePlan("SHOW CREATE PROCEDURE proc")
+      .asInstanceOf[ShowCreateProcedureCommand]
+    assert(unqualified.child ==
+      org.apache.spark.sql.catalyst.analysis.UnresolvedProcedure(Seq("proc")))
+    val show = parsePlan("SHOW CREATE PROCEDURE catalog.schema.proc")
+      .asInstanceOf[ShowCreateProcedureCommand]
+    assert(show.child ==
+      org.apache.spark.sql.catalyst.analysis.UnresolvedProcedure(
+        Seq("catalog", "schema", "proc")))
+    val describe = parsePlan("DESCRIBE PROCEDURE EXTENDED schema.proc")
+      .asInstanceOf[DescribeProcedureCommand]
+    assert(describe.isExtended)
+    intercept("SHOW CREATE PROCEDURE")
+    intercept("SHOW PROCEDURES LIKE 'p*'")
+  }
+
   test("basic CREATE PROCEDURE") {
     val plan = parseProcedure("CREATE PROCEDURE p() BEGIN SELECT 1; END")
     assert(plan.child == UnresolvedIdentifier(Seq("p")))
@@ -236,6 +253,23 @@ class ProcedureParserSuite extends AnalysisTest {
         // The message does not advertise the internal configuration.
         assert(!error.getMessage.contains(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key), statement)
       }
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE and DESCRIBE PROCEDURE EXTENDED require the flag") {
+    withSQLConf(
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "false") {
+      Seq(
+        "SHOW CREATE PROCEDURE p",
+        "DESCRIBE PROCEDURE EXTENDED p",
+        "DESC PROCEDURE EXTENDED s.p").foreach { statement =>
+        val error = intercept[SqlScriptingException] { parser.parsePlan(statement) }
+        assert(error.getCondition == "PROCEDURE_NOT_SUPPORTED", statement)
+      }
+      // The statements for procedures of catalogs parse as before.
+      assert(parser.parsePlan("DESCRIBE PROCEDURE s.p").isInstanceOf[DescribeProcedureCommand])
+      assert(parser.parsePlan("SHOW PROCEDURES IN s").isInstanceOf[ShowProceduresCommand])
     }
   }
 
