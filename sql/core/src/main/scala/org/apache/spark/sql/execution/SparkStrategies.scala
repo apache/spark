@@ -620,6 +620,10 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    */
   object Aggregation extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+      case PhysicalAggregation(keys, functions, results,
+          org.apache.spark.sql.catalyst.optimizer.MandatoryGroups(groups, input)) =>
+        AggUtils.planWithMandatoryGroups(keys, functions, results, planLater(input), groups)
+
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
         if !aggExpressions.exists(ae => ae.aggregateFunction.isInstanceOf[PythonUDAF] ||
           ae.aggregateFunction.isInstanceOf[PythonAggregate]) =>

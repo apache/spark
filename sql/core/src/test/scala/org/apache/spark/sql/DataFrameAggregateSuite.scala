@@ -149,6 +149,42 @@ class DataFrameAggregateSuite extends SharedSparkSession
     checkAnswer(spark.range(3).rollup().count(), Row(3L))
   }
 
+  test("GH-61334: mixed grouping sets preserve each grand total on empty input") {
+    withSQLConf(
+        SQLConf.LOWER_EMPTY_GROUPING_SET_TO_GLOBAL_AGGREGATE.key -> "true",
+        SQLConf.LEGACY_INTEGER_GROUPING_ID.key -> "false") {
+      checkAnswer(sql(
+        "SELECT a, sum(x) FROM (SELECT 1 a, 2 x) t WHERE 1=0 GROUP BY ROLLUP(a)"),
+        Row(null, null))
+      checkAnswer(sql(
+        "SELECT id, count(*) FROM range(10) WHERE id < 0 GROUP BY ROLLUP(id)"),
+        Row(null, 0L))
+      checkAnswer(sql(
+        "SELECT id, count(*) FROM range(0) GROUP BY ROLLUP(id) HAVING grouping_id() = 1"),
+        Row(null, 0L))
+      checkAnswer(sql("SELECT id FROM range(0) GROUP BY ROLLUP(id) LIMIT 1"), Row(null))
+      checkAnswer(sql(
+        "SELECT count(*) FROM (SELECT id, id + 1 AS x FROM range(0)) GROUP BY ROLLUP(id)"),
+        Row(0L))
+      for {
+        predicate <- Seq("false", "id < 0")
+        grouping <- Seq("ROLLUP(id)", "CUBE(id)", "GROUPING SETS ((id), ())")
+      } {
+        checkAnswer(sql(
+          s"""SELECT id, grouping_id(), sum(id), count(*), count(DISTINCT id),
+             | count(*) FILTER (WHERE id > 0) FROM range(10)
+             | WHERE $predicate GROUP BY $grouping""".stripMargin),
+          Row(null, 1L, null, 0L, 0L, 0L))
+      }
+      checkAnswer(sql("SELECT count(*) FROM range(0) GROUP BY GROUPING SETS ((id), (), ())"),
+        Seq(Row(0L), Row(0L)))
+      checkAnswer(sql(
+        """SELECT a, grouping_id(), count(*), sum(x) FROM VALUES
+          | (CAST(NULL AS INT), 1), (2, 3) AS t(a, x) GROUP BY ROLLUP(a)""".stripMargin),
+        Seq(Row(null, 0L, 1L, 1L), Row(2, 0L, 1L, 3L), Row(null, 1L, 2L, 4L)))
+    }
+  }
+
   test("rollup") {
     checkAnswer(
       courseSales.rollup("course", "year").sum("earnings"),

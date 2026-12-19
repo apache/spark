@@ -68,6 +68,34 @@ object AggUtils {
       child = child)
   }
 
+  // Merge an initialized partial buffer for each mandatory key. The regular final shuffle
+  // assigns it to the same partition as any matching real group, including with AQE enabled.
+  def planWithMandatoryGroups(
+      keys: Seq[NamedExpression],
+      functions: Seq[AggregateExpression],
+      results: Seq[NamedExpression],
+      input: SparkPlan,
+      groups: Seq[Seq[Expression]]): Seq[SparkPlan] = {
+    import org.apache.spark.sql.execution.{LocalTableScanExec, ProjectExec, UnionExec}
+
+    val partial = functions.map(_.copy(mode = Partial))
+    val attributes = partial.flatMap(_.aggregateFunction.aggBufferAttributes)
+    val buffers = partial.flatMap(_.aggregateFunction.inputAggBufferAttributes)
+    val real = createAggregate(None, false, keys, partial, attributes, 0,
+      keys.map(_.toAttribute) ++ buffers, input)
+    // Zero partitions would never initialize the partial buffer.
+    val empty = LocalTableScanExec(input.output, Nil, None, useSingleTask = true)
+    val seeds = groups.map { values =>
+      val literals = values.zip(keys).map { case (value, key) => Alias(value, key.name)() }
+      val initial = createAggregate(None, false, Nil, partial, attributes, 0, buffers, empty)
+      ProjectExec(literals ++ buffers, initial)
+    }
+    val merged = functions.map(_.copy(mode = Final))
+    Seq(createAggregate(Some(keys), false, keys, merged,
+      merged.map(_.resultAttribute),
+      keys.size, results, UnionExec(real +: seeds)))
+  }
+
   private def createAggregate(
       requiredChildDistributionExpressions: Option[Seq[Expression]] = None,
       isStreaming: Boolean = false,

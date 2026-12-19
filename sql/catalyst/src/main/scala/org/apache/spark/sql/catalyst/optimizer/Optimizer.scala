@@ -375,6 +375,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
     // However, because we also use the analyzer to canonicalized queries (for view definition),
     // we do not eliminate subqueries or compute current time in the analyzer.
     private val rules = Seq(
+      PreserveGrandTotals,
       EliminateResolvedHint,
       EliminateSubqueryAliases,
       EliminatePipeOperators,
@@ -1113,9 +1114,11 @@ object LimitPushDown extends Rule[LogicalPlan] {
     case LocalLimit(exp, project @ Project(_, join: Join)) =>
       LocalLimit(exp, project.copy(child = pushLocalLimitThroughJoin(exp, join)))
     // Push down limit 1 through Aggregate and turn Aggregate into Project if it is group only.
-    case Limit(le @ IntegerLiteral(1), a: Aggregate) if a.groupOnly =>
+    case Limit(le @ IntegerLiteral(1), a: Aggregate) if a.groupOnly &&
+        !a.child.isInstanceOf[MandatoryGroups] =>
       Limit(le, pushLimitOneThroughGroupOnlyAggregate(le, a))
-    case Limit(le @ IntegerLiteral(1), p @ Project(_, a: Aggregate)) if a.groupOnly =>
+    case Limit(le @ IntegerLiteral(1), p @ Project(_, a: Aggregate)) if a.groupOnly &&
+        !a.child.isInstanceOf[MandatoryGroups] =>
       Limit(le, p.copy(child = pushLimitOneThroughGroupOnlyAggregate(le, a)))
     // Merge offset value and limit value into LocalLimit and pushes down LocalLimit through Offset.
     case LocalLimit(le, Offset(oe, grandChild)) =>
@@ -1717,6 +1720,8 @@ object ColumnPruning extends Rule[LogicalPlan] {
       d.copy(child = prunedChild(child, d.references))
 
     // Prunes the unused columns from child of Aggregate/Expand/Generate/ScriptTransformation
+    case a @ Aggregate(_, _, m: MandatoryGroups, _) if !m.outputSet.subsetOf(a.references) =>
+      a.copy(child = m.copy(child = prunedChild(m.child, a.references)))
     case a @ Aggregate(_, _, child, _) if !child.outputSet.subsetOf(a.references) =>
       a.copy(child = prunedChild(child, a.references))
     case f @ FlatMapGroupsInPandas(_, _, _, child) if !child.outputSet.subsetOf(f.references) =>
@@ -3107,7 +3112,9 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     // stays up is not pushed, though (see `splitPushable`). This includes a predicate over a
     // throwable alias of the aggregate.
     case filter @ Filter(condition, aggregate: Aggregate)
-      if aggregate.aggregateExpressions.forall(_.deterministic)
+      // The final aggregate also produces mandatory keys that are absent from its input.
+      if !aggregate.child.isInstanceOf[MandatoryGroups]
+        && aggregate.aggregateExpressions.forall(_.deterministic)
         && aggregate.groupingExpressions.nonEmpty =>
       val (pushDown, stayUp) = pushBelowAggregate(splitConjunctivePredicates(condition), aggregate)
 
