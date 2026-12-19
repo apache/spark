@@ -1117,6 +1117,11 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       assert(isRescued(wrapped.where((failable(y8) && d8 > 5.0) || w8 > 0).analyze, w8 > 0),
         wrapped)
     }
+    // A binding of a column that a projection drops is not used: it cannot be in the condition,
+    // and a zero one, `d = 0.0` here, would stop the rescue of the others.
+    val pruned = rel.where(d === 0.0 && w === 0).select(y, w, Rand(1).as("r")).analyze
+    val Seq(y9, w9, _) = pruned.output
+    assert(isRescued(pruned.where((failable(y9) && w9 > 5) || y9 > 1.0).analyze, y9 > 1.0))
     // A binding of the null-extended side of an outer join does not hold for its rows: with
     // `k = 5` on the right of a left outer join, `(failable AND coalesce(k, 0) < 3) OR id >= 3`
     // holds for a left row without a match and with id < 3 where `failable` does, while `id >= 3`
