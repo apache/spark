@@ -1232,6 +1232,48 @@ class PlanParserSuite extends AnalysisTest {
     }
   }
 
+  test("asof join - row value match condition stays a struct comparison") {
+    def fieldEq(l: Expression, r: Expression): Expression = UnresolvedFunction(
+      Seq("row_value_field_eq"), Seq(l, r), isDistinct = false, isInternal = true)
+    withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
+      // Only the match condition orders row values as structs, also in redundant parentheses.
+      // A row value comparison in the ON clause is compared field by field.
+      Seq(
+        "select * from t asof join u match_condition ((t.a, t.b) >= (u.a, u.b)) " +
+          "on (t.c, t.d) = (u.c, u.d)",
+        "select * from t asof join u match_condition ((((t.a, t.b) >= (u.a, u.b)))) " +
+          "on (t.c, t.d) = (u.c, u.d)").foreach { sql =>
+        assertEqual(
+          sql,
+          AsOfJoin.fromMatchCondition(
+            table("t"),
+            table("u"),
+            CreateStruct(Seq($"t.a", $"t.b")),
+            GreaterThanOrEqualOp,
+            CreateStruct(Seq($"u.a", $"u.b")),
+            Some(fieldEq($"t.c", $"u.c") && fieldEq($"t.d", $"u.d")),
+            Inner).select(star()))
+      }
+      // Row values anywhere in the match condition's operands keep struct semantics too, and
+      // the ON clause still checks every field.
+      assertEqual(
+        "select * from t asof join u " +
+          "match_condition (if((t.a, t.b) is null and (t.c, t.d) < (1, 2), t.k + 2, t.k) >= u.k) " +
+          "on (t.c, t.d) is not null",
+        AsOfJoin.fromMatchCondition(
+          table("t"),
+          table("u"),
+          $"if".function(
+            CreateStruct(Seq($"t.a", $"t.b")).isNull &&
+              CreateStruct(Seq($"t.c", $"t.d")) < CreateStruct(Seq(Literal(1), Literal(2))),
+            $"t.k" + 2, $"t.k"),
+          GreaterThanOrEqualOp,
+          $"u.k",
+          Some($"t.c".isNotNull && $"t.d".isNotNull),
+          Inner).select(star()))
+    }
+  }
+
   test("asof join - using with a single join column") {
     withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
       assertEqual(
