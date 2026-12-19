@@ -581,6 +581,136 @@ class FilterEstimationSuite extends StatsEstimationTestBase {
       expectedRowCount = 10)
   }
 
+  test("cstring startsWith 'A' - bounded by the non-null fraction") {
+    // Only non-null rows can match, so selectivity <= 1 - nullPercent = 0.5.
+    val colStatNullableString = colStatString.copy(nullCount = Some(5))
+    validateEstimatedStats(
+      Filter(StartsWith(attrString, Literal("A")),
+        childStatsTestPlan(Seq(attrString), tableRowCount = 10L,
+          attributeMap = AttributeMap(Seq(attrString -> colStatNullableString)))),
+      Seq(attrString -> colStatString.copy(distinctCount = Some(5))),
+      expectedRowCount = 5)
+  }
+
+  test("cstring endsWith / contains 'A' - bounded by the non-null fraction") {
+    val colStatNullableString = colStatString.copy(nullCount = Some(5))
+    Seq(EndsWith(attrString, Literal("A")), Contains(attrString, Literal("A"))).foreach { cond =>
+      validateEstimatedStats(
+        Filter(cond,
+          childStatsTestPlan(Seq(attrString), tableRowCount = 10L,
+            attributeMap = AttributeMap(Seq(attrString -> colStatNullableString)))),
+        Seq(attrString -> colStatString.copy(distinctCount = Some(5))),
+        expectedRowCount = 5)
+    }
+  }
+
+  test("cstring startsWith operand longer than maxLen matches nothing") {
+    // colStatString.maxLen is 2, so a 3-character prefix cannot match any value.
+    validateEstimatedStats(
+      Filter(StartsWith(attrString, Literal("abc")), childStatsTestPlan(Seq(attrString), 10L)),
+      Seq(attrString -> colStatString),
+      expectedRowCount = 0)
+  }
+
+  test("cstring startsWith on an all-null column matches nothing") {
+    val colStatAllNull = colStatString.copy(nullCount = Some(10))
+    validateEstimatedStats(
+      Filter(StartsWith(attrString, Literal("A")),
+        childStatsTestPlan(Seq(attrString), tableRowCount = 10L,
+          attributeMap = AttributeMap(Seq(attrString -> colStatAllNull)))),
+      Seq(attrString -> colStatAllNull),
+      expectedRowCount = 0)
+  }
+
+  test("cstring startsWith on a non-null column is unchanged (selectivity 1.0)") {
+    validateEstimatedStats(
+      Filter(StartsWith(attrString, Literal("A")), childStatsTestPlan(Seq(attrString), 10L)),
+      Seq(attrString -> colStatString),
+      expectedRowCount = 10)
+  }
+
+  test("Not(cstring startsWith / endsWith / contains) falls back to the default") {
+    // The positive estimate is only an upper bound, so it must not be complemented: on a
+    // non-null column the bound is 1.0 and its complement would estimate no rows.
+    val colStatNullableString = colStatString.copy(nullCount = Some(5))
+    Seq(colStatString, colStatNullableString).foreach { colStat =>
+      Seq(StartsWith(attrString, Literal("A")), EndsWith(attrString, Literal("A")),
+          Contains(attrString, Literal("A")), StartsWith(attrString, Literal("abc"))).foreach {
+        cond =>
+          validateEstimatedStats(
+            Filter(Not(cond), childStatsTestPlan(Seq(attrString), tableRowCount = 10L,
+              attributeMap = AttributeMap(Seq(attrString -> colStat)))),
+            Seq(attrString -> colStat),
+            expectedRowCount = 10)
+      }
+    }
+    // Not-operator pushdown reaches the same case: Not(A AND B) => Not(A) OR Not(B).
+    validateEstimatedStats(
+      Filter(Not(And(StartsWith(attrString, Literal("A")), EqualTo(attrInt, Literal(3)))),
+        childStatsTestPlan(Seq(attrInt, attrString), 10L)),
+      Seq(attrInt -> colStatInt, attrString -> colStatString),
+      expectedRowCount = 10)
+  }
+
+  test("cstring IS NULL AND startsWith / endsWith / contains matches nothing in either order") {
+    // A null input never matches these predicates. IsNull leaves no non-null value
+    // (distinctCount = 0) without updating nullCount, so that state must be honored too.
+    val colStatNullableString = colStatString.copy(nullCount = Some(5))
+    Seq(StartsWith(attrString, Literal("A")), EndsWith(attrString, Literal("A")),
+        Contains(attrString, Literal("A"))).foreach { cond =>
+      Seq(And(IsNull(attrString), cond), And(cond, IsNull(attrString))).foreach { condition =>
+        validateEstimatedStats(
+          Filter(condition, childStatsTestPlan(Seq(attrString), tableRowCount = 10L,
+            attributeMap = AttributeMap(Seq(attrString -> colStatNullableString)))),
+          Nil,
+          expectedRowCount = 0)
+      }
+    }
+  }
+
+  test("cstring IS NOT NULL AND startsWith / endsWith / contains counts the nulls once") {
+    // InferFiltersFromConstraints adds IsNotNull to a null-intolerant predicate, so this is the
+    // condition an optimized plan has. Both conjuncts are bounded by the non-null fraction (0.5),
+    // and whichever comes first sets nullCount to 0, so the bound is not applied a second time:
+    // 5 rows, not 0.5 * 0.5 * 10 rounded up to 3.
+    val colStatNullableString = colStatString.copy(nullCount = Some(5))
+    Seq(StartsWith(attrString, Literal("A")), EndsWith(attrString, Literal("A")),
+        Contains(attrString, Literal("A"))).foreach { cond =>
+      Seq(And(IsNotNull(attrString), cond), And(cond, IsNotNull(attrString))).foreach {
+        condition =>
+          validateEstimatedStats(
+            Filter(condition, childStatsTestPlan(Seq(attrString), tableRowCount = 10L,
+              attributeMap = AttributeMap(Seq(attrString -> colStatNullableString)))),
+            Seq(attrString -> colStatString.copy(distinctCount = Some(5))),
+            expectedRowCount = 5)
+      }
+    }
+  }
+
+  test("string predicates are estimated only under binary-equality collations") {
+    // CHAR/VARCHAR use binary equality, so the maxLen bound applies to an operand typed like the
+    // column (as LikeSimplification creates it).
+    Seq(attrChar -> colStatChar, attrVarchar -> colStatVarchar).foreach { case (attr, colStat) =>
+      validateEstimatedStats(
+        Filter(StartsWith(attr, Literal.create("abc", attr.dataType)),
+          childStatsTestPlan(Seq(attr), 10L)),
+        Nil,
+        expectedRowCount = 0)
+    }
+    // Under other collations a value can match a longer operand (e.g. RTRIM ignores the operand's
+    // trailing spaces, and case mapping can change the length), so these fall back even when the
+    // operand is longer than maxLen.
+    Seq("UTF8_LCASE", "UTF8_BINARY_RTRIM", "UNICODE_CI").foreach { collation =>
+      val attr = AttributeReference("cstring_collated", StringType(collation))()
+      validateEstimatedStats(
+        Filter(StartsWith(attr, Literal.create("A  ", attr.dataType)),
+          childStatsTestPlan(Seq(attr), tableRowCount = 10L,
+            attributeMap = AttributeMap(Seq(attr -> colStatString)))),
+        Seq(attr -> colStatString),
+        expectedRowCount = 10)
+    }
+  }
+
   test("SPARK-59273: CHAR/VARCHAR equality, IN, and range fall back like STRING") {
     Seq(attrChar -> colStatChar, attrVarchar -> colStatVarchar).foreach {
       case (attr, colStat) =>
@@ -644,6 +774,38 @@ class FilterEstimationSuite extends StatsEstimationTestBase {
         // column stats don't change
         Seq(attrInt -> colStatInt, attrIntLargerRange -> colStatIntLargerRange),
         expectedRowCount = 30)
+    }
+  }
+
+  // Same limitation as above: string predicates only use `nullCount` if the child is a leaf node.
+  test("don't estimate string predicates from nullCount if the child is a non-leaf node") {
+    val colStatNullableString = colStatString.copy(distinctCount = Some(2), nullCount = Some(5))
+    val leafChild = StatsTestPlan(
+      outputList = Seq(attrInt, attrString),
+      rowCount = 10,
+      attributeStats = AttributeMap(Seq(attrInt -> colStatInt,
+        attrString -> colStatNullableString)))
+    // An Aggregate keeps its child's nullCount (5) while its row count drops to the number of
+    // groups (2 distinct values plus null = 3), so nullCount exceeds the row count.
+    val aggregate = Aggregate(Seq(attrString), Seq(attrString), leafChild)
+    val leftOuterJoin = Join(leafChild, childStatsTestPlan(Seq(attrInt2), 10L), LeftOuter,
+      Some(EqualTo(attrInt, attrInt2)), JoinHint.NONE)
+
+    Seq(aggregate, leftOuterJoin).foreach { nonLeafChild =>
+      val nonLeafChildStats = nonLeafChild.stats
+      Seq(StartsWith(attrString, Literal("A")), EndsWith(attrString, Literal("A")),
+          Contains(attrString, Literal("A"))).foreach { predicate =>
+        validateEstimatedStats(
+          Filter(predicate, nonLeafChild),
+          // column stats don't change
+          nonLeafChildStats.attributeStats.toSeq,
+          expectedRowCount = nonLeafChildStats.rowCount.get.toInt)
+      }
+      // The maxLen bound does not depend on nullCount, so it still applies.
+      validateEstimatedStats(
+        Filter(StartsWith(attrString, Literal("abc")), nonLeafChild),
+        Nil,
+        expectedRowCount = 0)
     }
   }
 
@@ -1043,6 +1205,44 @@ class FilterEstimationSuite extends StatsEstimationTestBase {
     val intChild = childStatsTestPlan(Seq(attrInt), tableRowCount = 10L)
     assert(Filter(EqualTo(Cast(attrInt, StringType), Literal("1")), intChild).stats.rowCount
       .contains(BigInt(10)))
+  }
+
+  test("string predicates on a padded CHAR read use at least the CHAR length as maxLen") {
+    // colStatString describes values of at most 2 characters, as statistics collected without the
+    // read-side padding, or reported by a connector, can for a CHAR(5) column. A read pads the
+    // values to 5 characters, so an operand of up to 5 characters can match: 'A0   ' starts with
+    // 'A0 '. colStatString has no nulls over 10 rows, so the bound is then every row.
+    val child = childStatsTestPlan(Seq(attrString), tableRowCount = 10L)
+    val charColumn = charAttr("cstring", 5).withExprId(attrString.exprId)
+    val paddedReads = Seq(
+      CharVarcharUtils.addPaddingForScan(charColumn),
+      firstClassRead(charColumn, standardSemantics = false),
+      firstClassRead(charColumn, standardSemantics = true))
+    paddedReads.foreach { read =>
+      assert(read match {
+        case CharVarcharUtils.ReadSidePaddingOrCheck(_: Attribute, 5, true) => true
+        case _ => false
+      }, s"expected a read padding cstring to 5 characters, got $read")
+    }
+    // A comparison with a STRING casts a first-class CHAR read to it.
+    paddedReads.flatMap(read => Seq(read, Cast(read, StringType))).foreach { read =>
+      Seq(
+        StartsWith(read, Literal("A0 ")) -> 10,
+        EndsWith(read, Literal("   ")) -> 10,
+        Contains(read, Literal("0  ")) -> 10,
+        StartsWith(read, Literal("A0   ")) -> 10,
+        // The padded values are no longer than 5 characters either.
+        StartsWith(read, Literal("A0    ")) -> 0).foreach { case (condition, expectedRows) =>
+        assert(Filter(condition, child).stats.rowCount.contains(BigInt(expectedRows)), condition)
+      }
+    }
+    // The VARCHAR check never makes a value longer, and a VARCHAR column is otherwise read as it
+    // is, so no value is longer than maxLen.
+    val varcharColumn = varcharAttr("cstring", 5).withExprId(attrString.exprId)
+    Seq(true, false).map(firstClassRead(varcharColumn, _)).foreach { read =>
+      assert(Filter(StartsWith(read, Literal("A0 ")), child).stats.rowCount.contains(BigInt(0)),
+        read)
+    }
   }
 
   test("SPARK-60810: equality on a string or binary column with a reported histogram") {
