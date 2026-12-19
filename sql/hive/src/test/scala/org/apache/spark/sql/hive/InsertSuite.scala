@@ -27,9 +27,11 @@ import org.scalatest.BeforeAndAfter
 import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{QueryTest, _}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.hive.execution.HiveTempPath
+import org.apache.spark.sql.execution.CommandExecutionMode
+import org.apache.spark.sql.hive.execution.{HiveTempPath, InsertIntoHiveTable}
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -960,6 +962,193 @@ class InsertSuite extends QueryTest with TestHiveSingleton with BeforeAndAfter {
     }
   }
 
+  test("multi-insert rejects archiving rows of a Hive text table that an earlier clause prunes") {
+    withTable("events", "events_archive") {
+      // Hive serde text tables are written by InsertIntoHiveTable and read as HiveTableRelation.
+      sql("CREATE TABLE events (id INT, d STRING) USING hive")
+      sql("CREATE TABLE events_archive (id INT, d STRING) USING hive")
+      sql("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-06-01')")
+      // The archiving clause runs after the overwrite, so it would not find the old rows.
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(
+            """FROM events
+              |INSERT OVERWRITE TABLE events SELECT * WHERE d >= '2026-03-01'
+              |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+              |""".stripMargin)
+        },
+        condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+        sqlState = Some("42809"),
+        parameters = Map(
+          "relationId" -> "`spark_catalog`.`default`.`events`",
+          "readingClause" -> "2",
+          "writingClause" -> "1"))
+      checkAnswer(spark.table("events"), Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01")))
+      checkAnswer(spark.table("events_archive"), Nil)
+
+      sql(
+        """FROM events
+          |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+          |INSERT OVERWRITE TABLE events SELECT * WHERE d >= '2026-03-01'
+          |""".stripMargin)
+      checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
+      checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+    }
+  }
+
+  private def checkMultiInsertReadAfterWrite(
+      query: String,
+      relationId: String,
+      readingClause: Int,
+      writingClause: Int): Unit = {
+    checkError(
+      exception = intercept[AnalysisException](sql(query)),
+      condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+      sqlState = Some("42809"),
+      parameters = Map(
+        "relationId" -> relationId,
+        "readingClause" -> readingClause.toString,
+        "writingClause" -> writingClause.toString))
+  }
+
+  // Creates the Hive serde text tables t1 = (1), (2), t2 = (3) and an empty t3, which are written
+  // by InsertIntoHiveTable and read as HiveTableRelation.
+  private def withHiveTextMultiInsertTables(f: => Unit): Unit = {
+    withTable("t1", "t2", "t3") {
+      Seq("t1", "t2", "t3").foreach(t => sql(s"CREATE TABLE $t (i INT) STORED AS TEXTFILE"))
+      sql("INSERT INTO t1 VALUES (1), (2)")
+      sql("INSERT INTO t2 VALUES (3)")
+      val insertPlan = spark.sessionState.executePlan(
+        spark.sessionState.sqlParser.parsePlan("INSERT INTO t3 SELECT i FROM t1"),
+        CommandExecutionMode.SKIP).analyzed
+      assert(insertPlan.exists {
+        case i: InsertIntoHiveTable => i.query.exists(_.isInstanceOf[HiveTableRelation])
+        case _ => false
+      })
+      f
+    }
+  }
+
+  // The shapes of the multi-insert tests of SQLInsertTestSuite on Hive serde text tables.
+  // HiveSQLInsertTestSuite runs them on Parquet tables that Spark converts to file source
+  // relations.
+  Seq(
+    ("that reads the source an earlier clause appends to",
+      "FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i", 2, 1),
+    ("whose subquery reads a table an earlier clause writes",
+      "FROM t2 INSERT INTO t1 SELECT i " +
+        "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)", 2, 1),
+    ("that reads an earlier clause's target through a view",
+      "FROM t2 INSERT INTO t3 SELECT i INSERT INTO t1 SELECT i " +
+        "INSERT INTO t3 SELECT i WHERE EXISTS (SELECT 1 FROM v)", 3, 2)
+  ).foreach { case (shape, query, readingClause, writingClause) =>
+    test(s"multi-insert rejects a clause $shape on Hive text tables") {
+      withHiveTextMultiInsertTables {
+        withTempView("v") {
+          sql("CREATE TEMPORARY VIEW v AS SELECT i FROM t1")
+          checkMultiInsertReadAfterWrite(
+            query, "`spark_catalog`.`default`.`t1`", readingClause, writingClause)
+        }
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(2)))
+        checkAnswer(spark.table("t2"), Row(3))
+        checkAnswer(spark.table("t3"), Nil)
+      }
+    }
+  }
+
+  test("multi-insert allows a clause to read a table that only a later clause writes on Hive " +
+      "text tables") {
+    withHiveTextMultiInsertTables {
+      sql("FROM t1 INSERT INTO t3 SELECT i INSERT INTO t1 SELECT i + 10")
+      checkAnswer(spark.table("t3"), Seq(Row(1), Row(2)))
+      checkAnswer(spark.table("t1"), Seq(Row(1), Row(2), Row(11), Row(12)))
+    }
+  }
+
+  test("multi-insert allows several clauses to write the same table on Hive text tables") {
+    withHiveTextMultiInsertTables {
+      sql("FROM t1 INSERT INTO t3 SELECT i WHERE i < 2 INSERT INTO t3 SELECT i * 10 WHERE i >= 2")
+      checkAnswer(spark.table("t3"), Seq(Row(1), Row(20)))
+    }
+  }
+
+  test("multi-insert runs a clause that reads an earlier clause's target under the legacy conf " +
+      "on Hive text tables") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_MULTI_INSERT_READ_AFTER_WRITE.key -> "true") {
+      withHiveTextMultiInsertTables {
+        // The second clause reads t1 after the first clause appended to it, as it did before the
+        // check was added, so the contents of t3 are not checked.
+        sql("FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i")
+        checkAnswer(spark.table("t1"), Seq(Row(1), Row(1), Row(2), Row(2)))
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a Hive table at the location that an earlier " +
+      "clause writes") {
+    withTable("events", "events_alias", "events_archive") {
+      sql("CREATE TABLE events (id INT, d STRING) STORED AS TEXTFILE")
+      sql("CREATE TABLE events_archive (id INT, d STRING) STORED AS TEXTFILE")
+      sql("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-06-01')")
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("events")).location
+      sql("CREATE EXTERNAL TABLE events_alias (id INT, d STRING) STORED AS TEXTFILE " +
+        s"LOCATION '$location'")
+      // events_alias reads the files that the overwrite of events replaces.
+      checkMultiInsertReadAfterWrite(
+        """FROM events_alias
+          |INSERT OVERWRITE TABLE events SELECT * WHERE d >= '2026-03-01'
+          |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+          |""".stripMargin,
+        "`spark_catalog`.`default`.`events`",
+        readingClause = 2,
+        writingClause = 1)
+      checkAnswer(spark.table("events"), Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01")))
+      checkAnswer(spark.table("events_alias"), Seq(Row(1, "2026-01-01"), Row(2, "2026-06-01")))
+      checkAnswer(spark.table("events_archive"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads by path a Hive table that an earlier clause " +
+      "writes") {
+    withTable("events", "events_archive") {
+      sql("CREATE TABLE events (id INT, d STRING) STORED AS TEXTFILE")
+      sql("CREATE TABLE events_archive (id INT, d STRING) STORED AS TEXTFILE")
+      sql("INSERT INTO events VALUES (1, '2026-01-01')")
+      val location = spark.sessionState.catalog.getTableMetadata(TableIdentifier("events")).location
+      withTempView("src") {
+        sql("CREATE TEMPORARY VIEW src AS SELECT * FROM VALUES (2, '2026-06-01') AS src(id, d)")
+        checkMultiInsertReadAfterWrite(
+          "FROM src INSERT INTO events SELECT * " +
+            s"INSERT INTO events_archive SELECT * WHERE EXISTS (SELECT 1 FROM text.`$location`)",
+          "`spark_catalog`.`default`.`events`",
+          readingClause = 2,
+          writingClause = 1)
+      }
+      checkAnswer(spark.table("events"), Row(1, "2026-01-01"))
+      checkAnswer(spark.table("events_archive"), Nil)
+    }
+  }
+
+  test("multi-insert rejects a clause that reads as a Hive table the location that an earlier " +
+      "file source clause writes") {
+    withTempDir { dir =>
+      withTable("logs_text", "logs_hive", "logs_archive") {
+        // A data source table and a Hive serde table over one directory.
+        sql(s"CREATE TABLE logs_text (value STRING) USING text LOCATION '${dir.toURI}'")
+        sql("CREATE EXTERNAL TABLE logs_hive (value STRING) STORED AS TEXTFILE " +
+          s"LOCATION '${dir.toURI}'")
+        sql("CREATE TABLE logs_archive (value STRING) STORED AS TEXTFILE")
+        sql("INSERT INTO logs_text VALUES ('a')")
+        checkMultiInsertReadAfterWrite(
+          "FROM logs_hive INSERT INTO logs_text SELECT value INSERT INTO logs_archive SELECT value",
+          "`spark_catalog`.`default`.`logs_text`",
+          readingClause = 2,
+          writingClause = 1)
+        checkAnswer(spark.table("logs_hive"), Row("a"))
+        checkAnswer(spark.table("logs_archive"), Nil)
+      }
+    }
+  }
 
   test("insert overwrite to dir from non-existent table") {
     withTempDir { dir =>
