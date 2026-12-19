@@ -394,6 +394,10 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
 
       case w: With if w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE).isDefined =>
         inlineWithsThatGainNothing(w)
+      // The first condition of a CASE is always evaluated, but a project would read its copy of a
+      // nondeterministic operand apart from the copies in the other conditions.
+      case _ if !e.deterministic && e.containsTag(CaseWhen.SIMPLE_CASE_OPERAND) =>
+        inlineWithsThatGainNothing(e)
       // Do not handle nested With in one pass. Leave it to the next rule executor batch.
       case w: With if !isNestedWith =>
         // Rewrite nested With expressions first
