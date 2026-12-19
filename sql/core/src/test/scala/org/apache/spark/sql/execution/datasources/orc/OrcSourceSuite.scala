@@ -35,9 +35,11 @@ import org.apache.orc.TypeDescription
 import org.apache.orc.impl.RecordReaderImpl
 
 import org.apache.spark.{SPARK_VERSION_SHORT, SparkConf, SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
-import org.apache.spark.sql.{QueryTestBase, Row, SPARK_VERSION_METADATA_KEY}
+import org.apache.spark.sql.{DataFrame, QueryTestBase, Row, SPARK_VERSION_METADATA_KEY}
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.{CommonFileDataSourceSuite, SchemaMergeUtils}
 import org.apache.spark.sql.execution.datasources.orc.OrcCompressionCodec._
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -694,6 +696,53 @@ abstract class OrcSourceSuite extends OrcSuite with SharedSparkSession {
           },
           condition = "EXCEED_LIMIT_LENGTH",
           parameters = Map("limit" -> "4"))
+      }
+    }
+  }
+
+  test("SPARK-60791: nested schema pruning with positional ORC evolution") {
+    def readSchema(df: DataFrame): Option[String] = df.queryExecution.sparkPlan.collectFirst {
+      case scan: FileSourceScanExec => scan.requiredSchema.catalogString
+      case scan: BatchScanExec => scan.scan.readSchema().catalogString
+    }
+
+    Seq(true, false).foreach { vectorized =>
+      withSQLConf(
+          SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> vectorized.toString,
+          SQLConf.ORC_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized.toString,
+          SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+        withTempPath { dir =>
+          spark.sql(
+            """SELECT array(named_struct('sibling', 11, 'wanted', 22)) AS arr,
+              |  named_struct('s1', 1, 's2', 2) AS st,
+              |  map('k', named_struct('m1', 5, 'm2', 6)) AS mp""".stripMargin)
+            .write.orc(dir.getCanonicalPath)
+          val df = spark.read
+            .option(FORCE_POSITIONAL_EVOLUTION.getAttribute, "true")
+            .orc(dir.getCanonicalPath)
+          val pruned = df.selectExpr("arr[0].wanted", "st.s2", "mp['k'].m2")
+          assert(readSchema(pruned) === Some("struct<arr:array<struct<wanted:int>>," +
+            "st:struct<s2:int>,mp:map<string,struct<m2:int>>>"))
+          checkAnswer(pruned, Row(22, 2, 6))
+          checkAnswer(df.selectExpr("arr.wanted"), Row(Seq(22)))
+          checkAnswer(df.where("st.s2 = 2").selectExpr("arr[0].wanted"), Row(22))
+        }
+
+        // A file written by an old version of Hive has no field names, so it is read by position
+        // without the option as well.
+        withTempPath { dir =>
+          spark.sql(
+            """SELECT array(named_struct('sibling', 11, 'wanted', 22)) AS _col0,
+              |  named_struct('s1', 1, 's2', 2) AS _col1, 7 AS p""".stripMargin)
+            .write.partitionBy("p").orc(dir.getCanonicalPath)
+          val df = spark.read
+            .schema("arr array<struct<sibling:int,wanted:int>>, st struct<s1:int,s2:int>, " +
+              "missing struct<m1:int,m2:int>, p int")
+            .orc(dir.getCanonicalPath)
+          checkAnswer(df.selectExpr("arr[0].wanted", "st.s2", "missing.m2", "p"),
+            Row(22, 2, null, 7))
+          checkAnswer(df.where("st.s2 = 2").selectExpr("arr.wanted"), Row(Seq(22)))
+        }
       }
     }
   }
