@@ -2546,9 +2546,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         rescue = filter.getTagValue(asOfInputFilterTag).isEmpty, filter.constraints)
       val newFilters = distinctNew(inferred, existing)
         .filter { case (p, _) => !p.references.exists(failable.contains) }
-      // The IS NOT NULL of a simplified constraint follows the condition, so that
-      // BooleanSimplification still drops a conjunct of it that the constraint implies, e.g.
-      // `(failable AND x > 5) OR id >= 3` for `id >= 3`.
+      // The IS NOT NULL of a simplified constraint follows the condition, as no prefix of the
+      // condition implies it (`withInferredPredicates` puts such a predicate there too).
       val newNotNull = (ExpressionSet(notNull) -- existing -- newFilters.map(_._1)).toSeq
         .filter(c => !c.references.exists(failable.contains))
       if (newFilters.nonEmpty || newNotNull.nonEmpty) {
@@ -2731,49 +2730,20 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
 
   /**
    * The `candidates` that `canAdd` accepts, and, with `rescue`, for each other one, what it
-   * simplifies to (see [[simplifyConstraint]]) if `canAdd` accepts that, e.g.
-   * `(10 / y > 1 AND 0 > 5) OR id >= 3` to `id >= 3`. 4.3.0 inferred the whole constraint, and
-   * the rules that run after this one (constant folding, [[BooleanSimplification]]) simplified
-   * it in the filter, so a part that can fail was in the constraint and then gone from the
-   * filter. This infers the simplified one instead, as a constraint that can not fail.
+   * simplifies to (see [[simplifiedForBothSigns]]) if `canAdd` accepts that, e.g.
+   * `(10 / y > 1 AND 0 > 5) OR id >= 3` to `id >= 3`. 4.3.0 added the whole constraint, and
+   * later rules simplified it in the filter, so the part that can fail was gone from the filter.
    * Each is paired with the candidate that it is for. Also returns, as the second element, the
-   * IS NOT NULL constraints of the simplified ones, which the whole constraint had as well. The
-   * caller adds them after the condition, which keeps BooleanSimplification from missing that the
-   * condition holds the simplified constraint as one of its disjuncts.
+   * IS NOT NULL constraints of the simplified ones, which the whole constraint implies, so that
+   * a second run adds nothing. A Filter adds them after its condition.
    *
    * A simplified constraint is a constraint of its Filter only after this rule has added it, and
-   * a run visits a Join before the Filter below it, so that Join does not see it: the other side
-   * of the join gets no filter from it in the same run (4.3.0 gave that plan too). The rule is
-   * not a fixed point there, as it is not for `id > x AND x = 0 AND id = z` (`z > 0` in a
-   * second run), and the optimizer runs it once.
-   *
-   * Only a constraint that is inferred as the condition writes it is simplified: not one that is
-   * or holds a part marked [[ConstraintHelper.INEXACT_SUBSTITUTION]], as it may not hold for a
-   * row where a value that the condition has replaced with an equal one gives another result, and
-   * a simplification that folds such a value into a constant would drop that row (SPARK-61139).
-   * A constraint inferred through the zero of a FLOAT or DOUBLE `d = -0.0`, which `d = 0.0` is
-   * equal to, e.g. `CAST(-0.0 AS STRING) = '0.0'`, is simplified once for each combination of
-   * signs of up to [[ConstraintHelper.MAX_SIGNED_ZERO_BINDINGS]] such zeros, and added only if
-   * all of them give the same expression, which then holds for a row with either. A zero that is
-   * left in it can not make them differ, since `canAdd` only accepts operators that give equal
-   * results for equal values (see [[Expression.isTotal]]), and the two zeros are equal. A
-   * simplified constraint is not added if it is a constant: TRUE adds nothing, and FALSE or NULL
-   * would drop every row, which regular rules do where it holds. A part that fails to fold stays
-   * as it is if it is in a conditional branch, or if `canAdd` tagged it, as `cannotFail` folds
-   * the whole constraint as a conditional branch, so the simplified constraint that holds it fails
-   * `canAdd` and is not added, unless the simplification drops it as an operand, e.g.
-   * `(10 / 0 > 1 AND y > 0) AND false`. Any other part that fails to fold makes the
-   * simplification fail, and nothing is added for the constraint.
-   *
-   * The simplification may drop an operand that can fail, e.g. `y` of `y AND false`, since the
-   * constraint holds whichever value the operand has, but it adds no operand that can fail, as
-   * it only adds a constraint that `canAdd` accepts. With the legacy flag, or for the filters
-   * that this rule infers for the inputs of an as-of join, which had none before, none is
-   * simplified (a Filter that the user wrote on such an input is, as any other). Neither is a
-   * constraint with no part that can fold into a boolean or a NULL under an operator that the
-   * value decides whether it evaluates the others, see [[hasFoldableBranchPart]]. This makes a
-   * constraint that only a rule that needs no constant simplifies, e.g. `a OR (a AND failable)`,
-   * not rescued.
+   * a run visits a Join before the Filter below it, so the other side of that join gets no filter
+   * from it in the same run, as in 4.3.0. Only a constraint that is inferred as the condition
+   * writes it is simplified, see [[rescuable]] and [[ConstraintHelper.zeroSignVariants]]. With
+   * the legacy flag, `canAdd` accepts every candidate, so none is simplified. Neither is one for
+   * an input of an as-of join, which had no filters before, nor one with no part that folds into
+   * a constant that drops another operand (see [[hasFoldableBranchPart]]).
    */
   private def withSimplified(
       candidates: Seq[Expression],
@@ -2782,7 +2752,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       sources: ExpressionSet): (Seq[(Expression, Expression)], Seq[Expression]) = {
     val (accepted, rejected) = candidates.partition(canAdd)
     val acceptedPairs = accepted.map(c => (c, c))
-    if (!rescue || rejected.isEmpty || conf.legacyInferFailableFiltersFromConstraints) {
+    if (!rescue || rejected.isEmpty) {
       (acceptedPairs, Nil)
     } else {
       val simplified = rejected.filter(rescuable(sources))
@@ -2842,8 +2812,11 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * What `constraint` simplifies to, if that is the same for every combination of signs of the
    * FLOAT or DOUBLE zeros that were replaced into it (see
-   * [[ConstraintHelper.zeroSignVariants]]), is not a constant, differs from it, and `canAdd`
-   * accepts it.
+   * [[ConstraintHelper.zeroSignVariants]]), is not a constant, and `canAdd` accepts it. One
+   * that does not differ from it is skipped early, as `canAdd` rejected it already. The result
+   * carries no [[ConstraintHelper.SIGNED_ZERO_BINDINGS]], as it holds no substituted zero, while
+   * a rewrite of its root may have copied those of `constraint` onto it. Variants that cannot be
+   * built give None.
    *
    * That the result holds for a row with either sign rests on two things that are not checked
    * here. First, the simplification folds a part with no attribute to a literal, unless it fails
@@ -2874,18 +2847,24 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     val keepsZero = ConstraintHelper.holdsSubstitutedZero(constraint)
     def simplified(v: Expression): Option[Expression] =
       simplifyConstraint(v).filterNot(keepsZero)
-    ConstraintHelper.zeroSignVariants(constraint).flatMap { variants =>
-      simplified(variants.head).filter { s =>
-        s.references.nonEmpty && !s.fastEquals(constraint) && canAdd(s) &&
-          variants.tail.forall(v => simplified(v).exists(ConstraintHelper.sameWithSigns(_, s)))
+    val result = try {
+      ConstraintHelper.zeroSignVariants(constraint).flatMap { variants =>
+        simplified(variants.head).filter { s =>
+          s.references.nonEmpty && !s.fastEquals(constraint) && canAdd(s) &&
+            variants.tail.forall(v => simplified(v).exists(ConstraintHelper.sameWithSigns(_, s)))
+        }
       }
+    } catch {
+      case NonFatal(_) => None
     }
+    result.foreach(_.unsetTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS))
+    result
   }
 
   /**
    * A copy of `constraint` simplified by rewrites that a literal decides, applied until it no
    * longer changes, at most 10 times, or None if one of the rules it stands for is excluded,
-   * `constraint` cannot be copied or its copy shares a node with it, or a rewrite throws. The
+   * `constraint` cannot be copied, or a rewrite throws. The
    * rewrites are [[ConstantFolding]] and the cases of [[BooleanSimplification]],
    * [[SimplifyConditionals]] and [[NullPropagation]] that a TRUE, FALSE or NULL literal decides
    * (see [[simplifyByLiterals]]). A filter that is added because its simplified copy cannot fail
@@ -2903,11 +2882,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     } else {
       def once(e: Expression): Expression =
         simplifyByLiterals(ConstantFolding.constantFolding(e))
-      // Whether `to`, a clone of `from`, shares no node with it.
-      def fresh(from: Expression, to: Expression): Boolean = !(to eq from) &&
-        from.children.zip(to.children).forall { case (f, t) => fresh(f, t) }
       try {
-        Some(constraint.clone()).filter(fresh(constraint, _)).map { copy =>
+        Some(constraint.clone()).map { copy =>
           var current = once(copy)
           var next = once(current)
           var iterations = 2
@@ -2977,16 +2953,16 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether `e` has an operand of an AND, OR, IF, CASE WHEN or COALESCE that folds to a constant
-   * that makes the operator drop another operand: FALSE for an AND, TRUE for an OR, a condition
-   * for an IF or a CASE WHEN, a value that is not NULL for a COALESCE, e.g. `0 > 5` in
+   * Whether `e` has an operand that folds to a constant that makes its operator drop another
+   * operand: FALSE under an AND, TRUE under an OR, any constant condition of an IF or a CASE
+   * WHEN, or a value that is not NULL before the last operand of a COALESCE, e.g. `0 > 5` in
    * `10 / y > 1 AND 0 > 5`. A cheap check, as the simplification clones the expression and
-   * rewrites it, for each constraint that `canAdd` rejects. A constraint that fails it is not
-   * simplified, so one whose part that can fail only a NULL operand of an operator that is NULL
-   * for a NULL operand drops, e.g. `10 / y + NULL > 1 OR id >= 0`, or that only drops a constant,
-   * e.g. `failable AND (a OR 0 > 5)`, is not rescued. Neither is one that only a rule that
-   * compares its parts would simplify, e.g. `a OR (a AND failable)`, as the simplification does
-   * not compare parts (see [[simplifyConstraint]]).
+   * rewrites it, for each constraint that `canAdd` rejects. So a constraint is not rescued if
+   * only a NULL operand of an operator that is NULL for it drops its part that can fail, e.g.
+   * `10 / y + NULL > 1 OR id >= 0`, or if the folded operand only drops a constant, e.g.
+   * `failable AND (a OR 0 > 5)`, or if only a rule that compares its parts would simplify it,
+   * e.g. `a OR (a AND failable)`, as the simplification does not compare parts (see
+   * [[simplifyConstraint]]).
    */
   private def hasFoldableBranchPart(e: Expression): Boolean = {
     def value(c: Expression): Option[Any] = if (c.foldable) Try(c.eval()).toOption else None

@@ -72,12 +72,14 @@ private[catalyst] object ConstraintHelper {
    *
    * Propagation of the mark is best-effort. A rule that builds a constraint without rewriting a
    * marked one, e.g. by taking its parts, loses the mark, and the constraint is then treated as
-   * exact. The only effect of that is in the rescue (see `InferFiltersFromConstraints`): it can
+   * exact. The only effect of that is in the rescue (see `InferFiltersFromConstraints`), where
+   * the equality that marked it is not among the constraints that it is inferred from: it can
    * simplify a constraint that it should have left alone, e.g. fold
-   * `CAST(a AS STRING) = '[-0.0]' OR id >= 3` with `a = array(0.0)` to `id >= 3`, and add that
-   * as a filter, which drops a row that the query keeps (one where `a` is `array(-0.0)`). A
-   * lost mark changes no filter that is added without the rescue. A rewrite can also copy a mark
-   * onto a part that the marked constraint shares with the plan, e.g. `y > 1.0` that
+   * `(10 / y > 1 AND CAST(a AS STRING) = '[-0.0]') OR id >= 3` inferred with `a = array(0.0)`
+   * to `id >= 3`, and add that as a filter, which drops a row that the query keeps (one where
+   * `a` is `array(-0.0)`). A lost mark changes no filter that is added without the rescue. A
+   * rewrite can also copy a mark onto a part that the marked constraint shares with the plan,
+   * e.g. `y > 1.0` that
    * [[org.apache.spark.sql.catalyst.optimizer.BooleanSimplification]] gives for
    * `FALSE OR y > 1.0`, which then counts as marked and is not rescued.
    */
@@ -111,13 +113,12 @@ private[catalyst] object ConstraintHelper {
     case _ => e.containsTag(tag)
   }
 
-  /** The ids of the [[SIGNED_ZERO_BINDINGS]] of `constraint`, which are on its root. */
+  /**
+   * The ids of the [[SIGNED_ZERO_BINDINGS]] of `constraint`, which are on its root. A constraint
+   * has an attribute, so it is not a literal, whose marks [[hasMark]] ignores.
+   */
   def zeroBindingsOf(constraint: Expression): Set[Long] =
-    if (hasMark(constraint, SIGNED_ZERO_BINDINGS)) {
-      constraint.getTagValue(SIGNED_ZERO_BINDINGS).get
-    } else {
-      Set.empty
-    }
+    constraint.getTagValue(SIGNED_ZERO_BINDINGS).getOrElse(Set.empty)
 
   // In two steps, as `transform` keeps a node that is equal to what its rule gives, and a zero
   // equals the one of the other sign: the zeros become attributes, which become the other zeros.
@@ -174,20 +175,16 @@ private[catalyst] object ConstraintHelper {
   }
 
   /**
-   * Whether `simplified`, what a variant of `constraint` (see [[zeroSignVariants]]) simplified
-   * to, still holds a FLOAT or DOUBLE zero that the substitution of a zero into `constraint` can
-   * have left: a scalar zero that carries [[SIGNED_ZERO_LITERAL]], or one that is not a zero
-   * that `constraint` had before it (by its raw bits, which tell -0.0 from 0.0), e.g. one that a
-   * rule folded out of it or that lost its tag, or any non-null literal of a type with a FLOAT
-   * or DOUBLE in it that is not a scalar, e.g. `array(-0.0D)` folded from `array(d)`, as this
-   * does not look into its value, and [[sameWithSigns]] compares such literals by `==`, which
-   * takes `array(-0.0D)` and `array(0.0D)` as equal. A constraint with no zero bindings is not
-   * looked at, as it holds only the zeros of the plan.
+   * For `constraint`, whether `simplified`, what a variant of it (see [[zeroSignVariants]])
+   * simplified to, still holds a FLOAT or DOUBLE zero that the substitution of a zero into
+   * `constraint` can have left: a scalar zero that carries [[SIGNED_ZERO_LITERAL]], or one that is
+   * not a zero that `constraint` had before it (by its raw bits, which tell -0.0 from 0.0), e.g.
+   * one that a rule folded out of it or that lost its tag, or any non-null literal of a type with a
+   * FLOAT or DOUBLE in it that is not a scalar, e.g. `array(-0.0D)` folded from `array(d)`, as this
+   * does not look into its value, and [[sameWithSigns]] compares such literals by `==`, which takes
+   * `array(-0.0D)` and `array(0.0D)` as equal. A constraint with no zero bindings is not looked at,
+   * as it holds only the zeros of the plan. `constraint` is read once for all of its variants.
    */
-  def holdsSubstitutedZero(constraint: Expression, simplified: Expression): Boolean =
-    holdsSubstitutedZero(constraint)(simplified)
-
-  /** [[holdsSubstitutedZero]] of `constraint`, which reads `constraint` once for all variants. */
   def holdsSubstitutedZero(constraint: Expression): Expression => Boolean = {
     if (zeroBindingsOf(constraint).isEmpty) {
       _ => false

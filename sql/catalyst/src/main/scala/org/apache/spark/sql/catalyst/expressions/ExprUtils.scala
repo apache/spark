@@ -22,6 +22,7 @@ import java.util.Locale
 
 import scala.util.control.NonFatal
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
@@ -341,14 +342,14 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
   private[catalyst] def zeroBits(l: Literal): Long = l.value match {
     case d: Double => java.lang.Double.doubleToRawLongBits(d)
     case f: Float => java.lang.Float.floatToRawIntBits(f).toLong
-    case _ => 0L
+    case _ => throw SparkException.internalError(s"Not a FLOAT or DOUBLE zero: $l")
   }
 
   /** The zero of `l`, a [[isFloatingZero]] literal, with the other sign. */
   private[catalyst] def negateZero(l: Literal): Literal = (l.value, l.dataType) match {
     case (d: Double, DoubleType) => Literal(-d, DoubleType)
     case (f: Float, FloatType) => Literal(-f, FloatType)
-    case _ => l
+    case _ => throw SparkException.internalError(s"Not a FLOAT or DOUBLE zero: $l")
   }
 
   /**

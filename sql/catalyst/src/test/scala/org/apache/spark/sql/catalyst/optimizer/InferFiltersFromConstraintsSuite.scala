@@ -22,7 +22,6 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
@@ -626,6 +625,10 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     for (binding <- Seq(d === -0.0, d === 0.0, Literal(0.0) === d)) {
       val agree = where(((failable(y) && d > 5.0) || id >= 3L) && binding)
       assert(isRescued(agree, id >= 3L), binding)
+      // It holds no substituted zero, so it carries no zero bindings, which a rewrite of its
+      // root could have copied from the constraint.
+      val added = addedConjuncts(agree, InferOnce.execute(agree)).filter(_.semanticEquals(id >= 3L))
+      assert(added.forall(!_.containsTag(ConstraintHelper.SIGNED_ZERO_BINDINGS)), added)
     }
     // Two zeros: the signs of one decide.
     val both = where(((failable(y) && Cast(d, StringType) === "0.0" &&
@@ -783,14 +786,15 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val constraint = (e + tagged(Literal(-0.0), 1L) > 5.0) && d > Literal(0.0)
     constraint.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, Set(1L))
     // A tagged zero, or one that the constraint did not have written (it has 0.0 but not -0.0).
-    assert(ConstraintHelper.holdsSubstitutedZero(constraint, e + tagged(Literal(0.0), 1L) > 5.0))
-    assert(ConstraintHelper.holdsSubstitutedZero(constraint, e + Literal(-0.0) > 5.0))
-    assert(ConstraintHelper.holdsSubstitutedZero(constraint, e + Literal(0.0f) > 5.0f))
+    assert(ConstraintHelper.holdsSubstitutedZero(constraint)(e + tagged(Literal(0.0), 1L) > 5.0))
+    assert(ConstraintHelper.holdsSubstitutedZero(constraint)(e + Literal(-0.0) > 5.0))
+    assert(ConstraintHelper.holdsSubstitutedZero(constraint)(e + Literal(0.0f) > 5.0f))
     // The written zero, and no zero.
-    assert(!ConstraintHelper.holdsSubstitutedZero(constraint, d > Literal(0.0)))
-    assert(!ConstraintHelper.holdsSubstitutedZero(constraint, e > 5.0))
+    assert(!ConstraintHelper.holdsSubstitutedZero(constraint)(d > Literal(0.0)))
+    assert(!ConstraintHelper.holdsSubstitutedZero(constraint)(e > 5.0))
     // Without a binding, the zeros are the plan's.
-    assert(!ConstraintHelper.holdsSubstitutedZero(e + Literal(-0.0) > 5.0, e + Literal(-0.0) > 5.0))
+    val written = e + Literal(-0.0) > 5.0
+    assert(!ConstraintHelper.holdsSubstitutedZero(written)(written))
     // Zeros of the two signs are equal as literals, so `semanticEquals` takes expressions that
     // differ in them as equal, unless it orders their operands by their hash, which differs.
     def orZero(z: Double): Expression = Coalesce(Seq(e, Literal(z)))
@@ -862,9 +866,9 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(isRescued(withoutArray, ax > 1))
     val zeroBound = (aa === Literal.create(Seq(-0.0), ArrayType(DoubleType))) && ax > 1
     zeroBound.setTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS, Set(1L))
-    assert(ConstraintHelper.holdsSubstitutedZero(zeroBound,
+    assert(ConstraintHelper.holdsSubstitutedZero(zeroBound)(
       aa === Literal.create(Seq(1.0), ArrayType(DoubleType))))
-    assert(!ConstraintHelper.holdsSubstitutedZero(zeroBound,
+    assert(!ConstraintHelper.holdsSubstitutedZero(zeroBound)(
       aa === Literal.create(null, ArrayType(DoubleType))))
     // A user-defined type stored as an array of DOUBLE holds a DOUBLE, so an equality of two
     // such values marks what it infers as inexact, and nothing is rescued next to it.
@@ -929,9 +933,6 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           assert(!isRescued(plain, id >= 3L), rule.ruleName)
         }
     }
-    // A copy that shares a node with the constraint is not simplified, as the folding can tag
-    // the nodes it works on, which would then be the plan's.
-    assert(InferFiltersFromConstraints.simplifyConstraint(SelfClone(x > 5) || false).isEmpty)
     assert(InferFiltersFromConstraints.simplifyConstraint((x > 5) || false)
       .exists(_.semanticEquals(x > 5)))
   }
@@ -1003,7 +1004,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(!isRescued(query, id >= 0L))
   }
 
-  test("SPARK-62902: a constraint inferred through an equality of a cast is not simplified") {
+  test("SPARK-62902: a constraint inferred through an equality that can change the sign of a " +
+    "zero is not simplified") {
     // The constraint inferred through `CAST(i AS DOUBLE) = y` is a constraint of the filter
     // below the one that infers from it with the binding `i = 0`, which folds it to FALSE.
     // `y = -0.0` equals `CAST(0 AS DOUBLE)`, but `CAST(-0.0 AS STRING) = '-0.0'` does not hold
@@ -1041,6 +1043,18 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         .where(i === 0 && z2 > 0.0).analyze
       assertAddedKeepRow(dropped, Seq[Any](0, -0.0, 1.0, 0))
     }
+    // ... and through an equality of two DOUBLE columns, which a Project drops too. `d = e`
+    // holds for d = 0.0 and e = -0.0, so the constraint with `e` replaced by `d` is marked, and
+    // with `d = 0.0` either sign would simplify it to `w > 0`, which drops that row.
+    val rel3 = LocalRelation($"d".double, $"e".double, $"z".double, $"w".int)
+    val Seq(d, e, z3, w3) = rel3.output
+    val floatEq = rel3
+      .where(d === e)
+      .where((failable(z3) && Cast(e, StringType) === "-0.0" && Cast(d, StringType) === "0.0") ||
+        w3 > 0)
+      .select(d, z3, w3)
+      .where(d === 0.0 && z3 > 0.0).analyze
+    assertAddedKeepRow(floatEq, Seq[Any](0.0, -0.0, 1.0, 0))
   }
 
   test("SPARK-62902: a rescued filter is placed where the constraint it comes from is implied") {
@@ -1829,14 +1843,4 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         asOfRight.where(IsNotNull(rightKey) && rightKey === 1).orderBy(rightKey.asc),
         LeftOuter).analyze)
   }
-}
-
-/** An expression whose copy is itself, which `clone` of a parent then shares. */
-private case class SelfClone(child: Expression) extends UnaryExpression with Predicate {
-  override def clone(): Expression = this
-  override def eval(input: InternalRow): Any = child.eval(input)
-  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    child.genCode(ctx)
-  override protected def withNewChildInternal(newChild: Expression): SelfClone =
-    copy(child = newChild)
 }

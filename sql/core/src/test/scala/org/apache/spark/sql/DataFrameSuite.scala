@@ -32,7 +32,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, Divide, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NullPropagation}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, OneRowRelation, Project}
@@ -3075,9 +3075,9 @@ class DataFrameSuite extends SharedSparkSession
         "AS t(rid, s, id, x, y, d)").coalesce(1).write.parquet(dir.getCanonicalPath)
       withTempView("t") {
         spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("t")
-        // `x = 0` goes below the aggregate, so the rows with x = 1 do not reach the condition,
-        // and the filter on `id`, the result of `max(id)`, stays above it. On rid 5 (x = 0,
-        // y = 0.0, id = 1) the condition divides by zero. The binding `x = 0` turns
+        // `x = 0` goes below the aggregate, so the rows where x is not 0 do not reach the
+        // condition, and the filter on `id`, the result of `max(id)`, stays above it. On rid 5
+        // (x = 0, y = 0.0, id = 1) the condition divides by zero. The binding `x = 0` turns
         // `(10 / y > 1 AND x > 5) OR id >= 3` into `id >= 3`, which is inferred and drops that
         // row before the division.
         def query(condition: String): String =
@@ -3110,6 +3110,13 @@ class DataFrameSuite extends SharedSparkSession
           Seq("true", "false").foreach { codegen =>
             withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
               checkAnswer(sql(nz2), Seq(Row(1), Row(4)))
+              // BooleanSimplification drops the conjunct that `id >= 3` implies, so the division
+              // is gone from the plan.
+              val conditions = sql(nz2).queryExecution.optimizedPlan.collect {
+                case f: Filter => f.condition
+              }
+              assert(conditions.nonEmpty && !conditions.exists(_.exists(_.isInstanceOf[Divide])),
+                conditions)
               checkAnswer(sql(nd), Seq(Row(1), Row(4)))
               checkAnswer(sql(q1070), Seq(1, 2, 3, 4, 8).map(Row(_)))
               Seq(q1240, q0939).foreach { q =>
