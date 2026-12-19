@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
-import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, ResolvedHint, SubqueryAlias, View}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, DeleteFromTable, LogicalPlan, ResolvedHint, SubqueryAlias, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.catalyst.util.sideBySide
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
@@ -679,7 +679,10 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     //   that a lookup side reads keep using cached data. Today the whole definition is skipped.
     val lookupSidePlans =
       if (entries.isEmpty) Nil else ExternalLookupJoinEligibility.lookupSidePlans(plan)
-    val newPlan = plan.transformDownWithPruning(node => !lookupSidePlans.exists(_ eq node)) {
+    // The planner needs the relation of a DELETE target, so do not replace it with cached data.
+    // The subqueries of its condition still get cached data below.
+    val newPlan = plan.transformDownWithPruning(
+      node => !node.isInstanceOf[DeleteFromTable] && !lookupSidePlans.exists(_ eq node)) {
       case command: Command => command
 
       case currentFragment =>
