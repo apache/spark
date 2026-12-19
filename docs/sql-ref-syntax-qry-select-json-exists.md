@@ -49,7 +49,8 @@ JSON_EXISTS ( json_expr, path [ { TRUE | FALSE | UNKNOWN | ERROR } ON ERROR ] )
     wildcards (`.*` / `['*']`) are supported, and arrays are auto-wrapped/unwrapped (a member, index,
     or wildcard step applied to an array is applied to each element, and a non-array value is treated
     as a single-element array). A structural mismatch is a non-match, not an error. A syntactically
-    invalid path is rejected during analysis.
+    invalid path is rejected during analysis. A member name that holds a space, a dot or other
+    special characters is written in double quotes, for example `'$."first name"'`.
 
 * **{ TRUE | FALSE | UNKNOWN | ERROR } ON ERROR**
 

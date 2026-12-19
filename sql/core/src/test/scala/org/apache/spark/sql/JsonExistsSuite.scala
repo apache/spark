@@ -208,6 +208,21 @@ class JsonExistsSuite extends QueryTest with SharedSparkSession {
     checkAnswer(sql(s"SELECT json_exists('$doc', '$$.addr.city')"), Row(true))
   }
 
+  test("SPARK-62749: quoted member name in the path") {
+    checkAnswer(sql("""SELECT json_exists('{"a b":5}', '$."a b"')"""), Row(true))
+    checkAnswer(sql("""SELECT json_exists('{"a b":5}', '$."a c"')"""), Row(false))
+    checkAnswer(
+      sql("""SELECT json_exists('{"x y":[{"z w":1},{"q":2}]}', '$."x y"[*]."z w"')"""), Row(true))
+    checkAnswer(sql("""SELECT json_exists('{"a b":{"c":1}}', '$."a b".*')"""), Row(true))
+    // A quoted `*` names the member `*`; it is not a wildcard.
+    checkAnswer(sql("""SELECT json_exists('{"*":1}', '$."*"')"""), Row(true))
+    checkAnswer(sql("""SELECT json_exists('{"b":1}', '$."*"')"""), Row(false))
+    val e = intercept[AnalysisException] {
+      sql("""SELECT json_exists('{}', '$."a')""").collect()
+    }
+    assert(e.getCondition == "DATATYPE_MISMATCH.INVALID_JSON_PATH")
+  }
+
   test("sql escapes a quoted path literal so the rendering re-parses") {
     // A bracket-quoted path contains single quotes; the `sql` rendering must escape them, otherwise
     // it would emit invalid SQL such as JSON_EXISTS('{}', '$['a']['b']'). The plain rendering has
