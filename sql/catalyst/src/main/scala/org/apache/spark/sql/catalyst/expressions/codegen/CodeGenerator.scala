@@ -175,7 +175,8 @@ private[sql] object InputPolicy {
 
   /**
    * A method split out of an expression's code under whole stage codegen, such as a block of a
-   * `CaseWhen`'s branches; see `CodegenContext.splitExpressionsWithSources`. The method is called
+   * `CaseWhen`'s branches (`CodegenContext.splitExpressionsWithSources`), or the whole code of an
+   * expression (`CodegenContext.reduceWholeStageCodeSize`). The method is called
    * where the code was, inside the operator's method or a method that operator split out, so it
    * takes `INPUT_ROW` only where the code reads it, since an operator may leave `INPUT_ROW` naming
    * a local that is out of scope there; and a state's variables where the code reads the state,
@@ -209,8 +210,8 @@ private[sql] object WholeStageSplit {
   case object Off extends WholeStageSplit
 
   /**
-   * The code stays in one piece, and the code of each expression a split could take is marked
-   * with its index in `CodegenContext.wholeStageSplitsRecorded`
+   * The code stays in one piece, and the code of each expression a split or a move could take is
+   * marked with its index in `CodegenContext.wholeStageSplitsRecorded`
    * (`CodeGenerator.wholeStageSplitMarker`), so that the methods it lands in can be found.
    */
   case object Record extends WholeStageSplit
@@ -424,9 +425,10 @@ class CodegenContext extends Logging {
       // the same way, but not through this arm: a `CommonExpressionRef` carries `COMMON_EXPR_REF`,
       // not `WITH_EXPRESSION`, so a short one reaches a method only through the length arm. Nothing
       // builds that tree today (`With.refsToBind` says why). The length arm keeps one body from
-      // being split once per reference; it fires in the band just under the threshold where
-      // `reduceCodeSize` applies, since `body` is assembled after `definition.genCode` already ran
-      // it.
+      // being split once per reference; where `reduceCodeSize` moves the definition's code into a
+      // method of its own, it fires in the band just under the threshold, since `body` is
+      // assembled after `definition.genCode` already ran it. Under whole stage codegen the code
+      // moves only in a generation that splits it, so in the others the arm fires past it too.
       val worthAMethod = definition.containsPattern(WITH_EXPRESSION) ||
         body.length > SQLConf.get.methodSplitThreshold
       (if (worthAMethod) methodArgs else None) match {
@@ -488,7 +490,8 @@ class CodegenContext extends Logging {
 
   /**
    * The functions added so far that take `INPUT_ROW`: the methods `CommonExprSlots.build` makes
-   * of `With` definitions, and the split and group functions of a whole stage split. Code that
+   * of `With` definitions, the split and group functions of a whole stage split, and the methods
+   * the code of an expression moves into (`reduceWholeStageCodeSize`). Code that
    * calls one passes the row, so a method split out of that code must take the row too, whether
    * the row is read there or passed on - a CASE WHEN inside a CASE WHEN's branch, split first,
    * leaves its calls in the outer one's block. Known by the function's name, which is in the code
@@ -1553,10 +1556,10 @@ class CodegenContext extends Logging {
 
   /**
    * Under `WholeStageSplit.Split`, how many blocks [[splitExpressionsWithSources]] has turned into
-   * methods, and expressions [[reduceWholeStageCodeSize]] has moved into one, in this generation:
-   * none, and the code is the code in one piece, whatever the split was asked for, but for the
-   * helper functions of a discarded subexpression elimination pass, which only a split generation
-   * removes.
+   * methods, and expressions [[reduceWholeStageCodeSize]] has moved into a method of their own, in
+   * this generation: none, and the code is the code in one piece, whatever the split was asked for,
+   * but for the helper functions of a discarded subexpression elimination pass, which only a split
+   * generation removes, and the fields of the expressions such a pass moved.
    */
   private[sql] var wholeStageBlocksSplit: Int = 0
 
@@ -1591,18 +1594,20 @@ class CodegenContext extends Logging {
   /**
    * `Expression.reduceCodeSize` under whole stage codegen, for `expr`, whose code is `eval`. Code
    * longer than `methodSplitThreshold` moves into a method of its own, as it does outside whole
-   * stage codegen, but the method takes the locals the code reads ([[wholeStageSplitArguments]])
-   * in place of `INPUT_ROW`, and the code moves only where `wholeStageSplit` splits this
-   * expression; where it records, the code is marked instead. Code that reads a local no method
-   * could take stays where it is.
+   * stage codegen, but the method takes the locals the code reads, and `INPUT_ROW` only where the
+   * code reads it or passes it on ([[wholeStageSplitArguments]]); and the code moves only where
+   * `wholeStageSplit` splits this expression, and is marked instead where it records. Code that
+   * reads a local no method could take, or more than a method's parameters can hold, stays where
+   * it is.
    *
-   * Every expression takes a key, whatever the length of its code: in a generation that splits,
-   * the code of an expression is shorter where the code of its children moved into methods, so a
-   * key taken only past the threshold would shift the occurrence of the expressions equal to it
-   * that follow. There the length is checked again, as outside whole stage codegen, so that a chain
-   * such as an `Or` of `Or`s moves into methods level by level. A mark goes only into code that is
-   * past the threshold already, so the code other decisions on that threshold see is as long as it
-   * is with the split off, and they decide the same.
+   * Every expression whose code is generated here takes a key, whatever the length of its code:
+   * in a generation that splits, the code of an expression is shorter where the code of its
+   * children moved into methods, so a key taken only past the threshold would shift the
+   * occurrence of the expressions equal to it that follow. There the length is checked again, as
+   * outside whole stage codegen, so that an `Or` of `Or`s moves into methods level by level. A
+   * mark goes only into code that is past the threshold already, so code holding a mark is past
+   * the threshold with or without it, and a decision whether a code, or a sum of codes, is past
+   * that threshold comes out as it does with the split off.
    */
   private[sql] def reduceWholeStageCodeSize(expr: Expression, eval: ExprCode): Unit = {
     if (wholeStageSplit != WholeStageSplit.Off) {
@@ -1648,12 +1653,16 @@ class CodegenContext extends Logging {
     }
     val javaType = CodeGenerator.javaType(expr.dataType)
     val newValue = freshName("value")
-    val call = splitCall(freshName(expr.nodeName), arguments, javaType,
+    val name = freshName(expr.nodeName)
+    val body =
       s"""
          |${eval.code}
          |$setIsNull
          |return ${eval.value};
-       """.stripMargin, audited = true)
+       """.stripMargin
+    // The method takes what the split functions it calls take, as any method code moves into.
+    assertSplitCallsWithin(body, arguments.map(_._2), name)
+    val call = splitCall(name, arguments, javaType, body, audited = true)
     eval.value = JavaCode.variable(newValue, expr.dataType)
     eval.code = code"$javaType $newValue = ${call.call};"
     wholeStageBlocksSplit += 1

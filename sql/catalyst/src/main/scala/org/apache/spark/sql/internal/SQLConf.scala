@@ -3856,11 +3856,13 @@ object SQLConf {
       .internal()
       .doc("When true, whole stage codegen splits the generated code of an expression that " +
         "supports it, such as a CASE WHEN with many branches, into methods that take the input " +
-        "variables they read as parameters, and moves the code of any expression longer than " +
-        "spark.sql.codegen.methodSplitThreshold into a method of its own, the way code " +
-        "generation outside whole stage codegen does. In a stage whose expressions are split, " +
-        "the methods that subexpression " +
-        "elimination's discarded first pass added are removed. When false, the code stays in " +
+        "variables they read as parameters, the way code generation outside whole stage codegen " +
+        "splits it, and moves the code of an expression longer than " +
+        "spark.sql.codegen.methodSplitThreshold characters into a method of its own that takes " +
+        "the variables it reads, as code generation outside whole stage codegen does with the " +
+        "input row; code that reads an input not evaluated yet stays in place. In a stage whose " +
+        "expressions are split, the methods that subexpression elimination's discarded first " +
+        "pass added are removed. When false, the code stays in " +
         "the method of its operator, where a large enough expression goes past the JVM's 64KB " +
         "method limit and fails to compile.")
       .version("4.4.0")

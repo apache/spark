@@ -826,15 +826,15 @@ case class WholeStageCodegenExec(child: SparkPlan)(val codegenStageId: Int)
    * the codegen metrics, are made for the code kept.
    *
    *  - Where it fails to compile, the split of every expression is the code that can run, and is
-   *    compiled as a trial too; where that fails as well, or no block could be split, the code in
-   *    one piece is left to [[doExecute]], which reports its failure, falls back or throws it, as
-   *    without the split.
+   *    compiled as a trial too; where that fails as well, or no block could be split nor
+   *    expression moved, the code in one piece is left to [[doExecute]], which reports its
+   *    failure, falls back or throws it, as without the split.
    *  - Otherwise the methods run for each row past the limit - the lower of
    *    `spark.sql.codegen.wholeStage.splitExpressions.methodLimit` (HotSpot's JIT limit by default)
    *    and `spark.sql.codegen.hugeMethodLimit` - are the ones a split could help, and the
    *    expressions marked in them are split: an expression in a method the JIT compiles whole
    *    would only be slowed down by a split's calls. Where none is marked in them, or no block of
-   *    them could be split, the code in one piece is kept.
+   *    them could be split nor expression moved, the code in one piece is kept.
    *  - The split is kept if it lowers the bytes of the methods past the limit, and compiles;
    *    otherwise the code in one piece runs, as it did before the split existed.
    *
@@ -888,9 +888,10 @@ case class WholeStageCodegenExec(child: SparkPlan)(val codegenStageId: Int)
         (CodegenContext, CodeAndComment)) = {
     import WholeStageCodegenExec._
     val (ctx, whole) = recorded
-    // Whether the split generation `splitCode` turned any block into a method. Where it did not,
-    // the split would change nothing but drop the helper functions of a discarded subexpression
-    // pass, so the code in one piece is kept, as it is with no split compiled.
+    // Whether the split generation `splitCode` turned any block into a method, or moved an
+    // expression into one. Where it did not, the split would change nothing but drop the helper
+    // functions of a discarded subexpression pass, so the code in one piece is kept, as it is with
+    // no split compiled.
     def splitsSomething(splitCode: (CodegenContext, CodeAndComment)): Boolean =
       splitCode._1.wholeStageBlocksSplit > 0
     // A split that fails to compile is thrown under testing (`throwSplitFailure`), and warned

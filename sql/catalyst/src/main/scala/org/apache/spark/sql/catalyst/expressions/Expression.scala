@@ -259,11 +259,12 @@ abstract class Expression extends TreeNode[Expression] {
   }
 
   private def reduceCodeSize(ctx: CodegenContext, eval: ExprCode): Unit = {
-    val splitThreshold = SQLConf.get.methodSplitThreshold
     if (ctx.currentVars != null) {
-      // Under whole stage codegen the method takes the local variables the code reads.
+      // Under whole stage codegen the inputs are local variables of the operator's method;
+      // `CodegenContext.reduceWholeStageCodeSize` decides whether the code moves, and what the
+      // method takes.
       ctx.reduceWholeStageCodeSize(this, eval)
-    } else if (eval.code.length > splitThreshold && ctx.INPUT_ROW != null) {
+    } else if (eval.code.length > SQLConf.get.methodSplitThreshold && ctx.INPUT_ROW != null) {
       val setIsNull = if (!eval.isNull.isInstanceOf[LiteralValue]) {
         val globalIsNull = ctx.addMutableState(CodeGenerator.JAVA_BOOLEAN, "globalIsNull")
         val localIsNull = eval.isNull

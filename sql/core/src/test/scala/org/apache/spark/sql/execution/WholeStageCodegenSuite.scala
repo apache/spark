@@ -35,7 +35,7 @@ import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.rdd.{MapPartitionsWithEvaluatorRDD, RDD}
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, TransformExpression, Unnest, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, Or, TransformExpression, Unnest, With}
 import org.apache.spark.sql.catalyst.expressions.codegen.{ByteCodeStats, CodeAndComment, CodegenContext, CodeGenerator, ExprCode, ExprValue, GlobalValue, JavaCode, WholeStageSplit, WholeStageSplitKey}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSingle}
@@ -3874,6 +3874,17 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  /**
+   * The code of `df`'s stages generated with the blocks of their CASE WHENs split and none of the
+   * expressions `reduceCodeSize` could move moved: a CASE WHEN's key has a piece per branch, the
+   * key of an expression whose code could move has one, the expression.
+   */
+  private def caseWhenBlocksOnly(df: DataFrame): Seq[CodeAndComment] =
+    df.queryExecution.executedPlan.collect { case w: WholeStageCodegenExec =>
+      val recorded = w.generate(WholeStageSplit.Record)._1.wholeStageSplitsRecorded
+      w.generate(WholeStageSplit.Split(Some(recorded.filter(_.sources.length > 1).toSet)))._2
+    }
+
   test("SPARK-33301: a split common subexpression under a keyed aggregate takes the buffer") {
     withSplitAlways {
       // The same expression in two aggregates is one subexpression; holding two large CASE
@@ -3897,20 +3908,35 @@ class WholeStageCodegenSuite extends SharedSparkSession
           "[^)]*\\) \\{(?:(?!\\n(?:private|protected|public) ).)*?" +
           "caseWhen_\\w*\\([^)]*\\b\\1\\b").r
         assert(genCode(df).exists(c => passesBuffer.findFirstIn(c.body).nonEmpty))
+        // Where only the CASE WHENs' blocks are split, the subexpression's code stays where it
+        // is, past the threshold, and subexpression elimination splits it into a `subExpr`
+        // method, which calls the CASE WHEN's method, and so must take the buffer too.
+        val blocksOnly = caseWhenBlocksOnly(df)
+        val subExprPassesBuffer = ("(?s)private void \\w*subExpr_\\d+\\([^)]*InternalRow (\\w+)" +
+          "[^)]*\\) \\{(?:(?!\\n(?:private|protected|public) ).)*?" +
+          "caseWhen_\\w*\\([^)]*\\b\\1\\b").r
+        assert(blocksOnly.exists(c => subExprPassesBuffer.findFirstIn(c.body).nonEmpty))
+        blocksOnly.foreach(CodeGenerator.compile)
         checkAnswer(df, withoutWholeStage(sql(query)))
       }
     }
   }
 
   /**
-   * The CASE WHEN, `With` and group methods declared in `df`'s stages that nothing in the stage
-   * calls.
+   * The CASE WHEN, `With` and group methods declared in `codes` that nothing in their stage calls,
+   * and the methods `reduceCodeSize` moved an expression's code into, named after its node, such
+   * as `project_Add_0`.
    */
-  private def uncalledSplitMethods(df: DataFrame): Seq[String] = genCode(df).flatMap { c =>
-    val declared = "private \\w+ (\\w*(?:caseWhen|computeCommonExpr)\\w*)\\(".r
-      .findAllMatchIn(c.body).map(_.group(1)).toSeq
-    declared.filter(name => s"(?<![\\w$$])$name\\(".r.findAllIn(c.body).length == 1)
+  private def uncalledSplitMethodsIn(codes: Seq[CodeAndComment]): Seq[String] = codes.flatMap {
+    c =>
+      val declared =
+        "private \\w+ (\\w*(?:caseWhen|computeCommonExpr)\\w*|\\w*_[A-Z]\\w*_\\d+)\\(".r
+          .findAllMatchIn(c.body).map(_.group(1)).toSeq
+      declared.filter(name => s"(?<![\\w$$])$name\\(".r.findAllIn(c.body).length == 1)
   }
+
+  /** [[uncalledSplitMethodsIn]] the code of `df`'s stages. */
+  private def uncalledSplitMethods(df: DataFrame): Seq[String] = uncalledSplitMethodsIn(genCode(df))
 
   test("SPARK-33301: functions added in a discarded pass of subexpression elimination go") {
     withSplitAlways {
@@ -3928,6 +3954,12 @@ class WholeStageCodegenSuite extends SharedSparkSession
       assert(splitsCaseWhen(df))
       assert(uncalledSplitMethods(df).isEmpty, uncalledSplitMethods(df))
       checkAnswer(df, withoutWholeStage(df))
+      // Moved by `reduceCodeSize`, the code of the subexpressions can leave too little for the
+      // split pass; split in its CASE WHENs' blocks only, it still takes it, as here.
+      val blocksOnly = caseWhenBlocksOnly(df)
+      assert(blocksOnly.exists(_.body.contains("subExpr_")))
+      assert(uncalledSplitMethodsIn(blocksOnly).isEmpty, uncalledSplitMethodsIn(blocksOnly))
+      blocksOnly.foreach(CodeGenerator.compile)
       // With the split off, the class keeps what the first pass added, as before the split: here
       // the `computeCommonExpr` method of the first generation of the `nullif`.
       withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
@@ -3998,7 +4030,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
       assert(movesIntoMethod(df))
       assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
       checkAnswer(df, (2 until 10).map(i => Row(s"""{"col$i": ${i * 50000}}""")))
-      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+      // Janino's error, which javac words differently.
+      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false",
+          SQLConf.CODEGEN_COMPILER.key -> "janino") {
         // Janino wraps the error once per enclosing construct, so it is a cause of the one thrown.
         val e = intercept[Exception](maxStageMethodSize(df))
         assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
@@ -4026,20 +4060,34 @@ class WholeStageCodegenSuite extends SharedSparkSession
   }
 
   test("SPARK-60047: a stage the JIT compiles whole keeps the code it had without the move") {
-    // An OR of 64 predicates is past the split threshold, so it is recorded, but it leaves the
-    // stage's method under 8000 bytes: the stage keeps the code it has with the conf off, and
-    // moves the OR into methods only when told to always split.
-    withTempView("t") {
-      spark.range(10000).selectExpr("id AS v").createOrReplaceTempView("t")
-      def query: DataFrame = sql(s"SELECT v FROM t WHERE ${orOverV(64, 7000)}")
-      assert(recordedSplits(query) > 0)
-      val off = withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
-        genCode(query).map(_.body)
+    // An OR of 64 predicates is past the split threshold, so it is recorded, but it leaves its
+    // stage's methods under 8000 bytes: in a filter, a projection reading it twice, a keyed
+    // aggregate, a lambda function, a `nullif` and a join condition, the stage keeps the code it
+    // has with the conf off, and moves the OR into methods only when told to always split.
+    withTempView("t", "r") {
+      spark.range(10000).selectExpr("id AS v", "id % 7 AS k", "array(id, id + 1) AS a")
+        .createOrReplaceTempView("t")
+      spark.range(100).selectExpr("id % 7 AS k", "id AS w").createOrReplaceTempView("r")
+      val or = orOverV(64, 7000)
+      Seq(
+        s"SELECT v FROM t WHERE $or",
+        s"SELECT $or AS x, CAST($or AS INT) AS y FROM t",
+        s"SELECT k, sum(IF($or, v, 0)) FROM t GROUP BY k",
+        s"SELECT filter(a, x -> ${orOverV(64, 7000, "x")}) FROM t",
+        s"SELECT IF(v < 0, 0, nullif(CAST($or AS INT), 0)) FROM t",
+        s"SELECT /*+ BROADCAST(r) */ v, w FROM t JOIN r ON t.k = r.k AND " +
+          orOverV(64, 7000, "v + w")
+      ).foreach { query =>
+        def df: DataFrame = sql(query)
+        assert(recordedSplits(df) > 0, query)
+        val off = withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+          genCode(df).map(_.body)
+        }
+        assert(genCode(df).map(_.body) === off, query)
+        assert(!movesIntoMethod(df), query)
+        assert(withSplitAlways(movesIntoMethod(df)), query)
+        checkAnswer(df, withoutWholeStage(df))
       }
-      assert(genCode(query).map(_.body) === off)
-      assert(!movesIntoMethod(query))
-      assert(withSplitAlways(movesIntoMethod(query)))
-      checkAnswer(query, (7000L until 7064L).map(Row(_)))
     }
   }
 
@@ -4087,7 +4135,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
   test("SPARK-60047: an OR reading inputs not evaluated yet stays inline") {
     withSplitAlways {
       // Each `c<i>` is read once, so the projection leaves its reading to where it is used, and
-      // that code names locals of the scan that no method could take. Every OR of the chain reads
+      // that code names locals of the scan that no method could take. Every OR of the tree reads
       // one, so none moves into a method, and none is recorded either, so the gate compiles no
       // trial for it. Read twice, the columns are evaluated before the OR, and it moves.
       withTempPath { path =>
@@ -4169,10 +4217,92 @@ class WholeStageCodegenSuite extends SharedSparkSession
       withTempView("t") {
         spark.range(1000).selectExpr("id AS v").createOrReplaceTempView("t")
         val or = orOverV(300, 0)
-        // A cast, as the optimizer would push a NOT into the OR.
+        // A cast rather than a NOT, which the optimizer would push into the OR's operands,
+        // leaving no common subexpression.
         def df: DataFrame = sql(s"SELECT $or AS a, CAST($or AS INT) AS b FROM t")
         assert(movesIntoMethod(df))
+        // The OR is generated once, into the methods of the subexpression's code.
+        assert(methodsHolding(stageOf(df).doCodeGen()._2, "299L").size === 1)
         checkAnswer(df, (0L until 1000L).map(v => Row(v < 300, if (v < 300) 1 else 0)))
+      }
+    }
+  }
+
+  test("SPARK-60047: a moved OR inside a subexpression's method") {
+    withSplitAlways {
+      // Eight subexpressions, each a cast of an OR that a column reads twice. Each OR moves into
+      // methods, leaving each subexpression short but all of them past the threshold together,
+      // so subexpression elimination takes its split pass: a `subExpr` method calls the methods
+      // of an OR, and takes what they take.
+      def df: DataFrame = spark.range(100).selectExpr((0 until 8).map { j =>
+        val s = s"CAST(${orOverV(40, 10 * j, "id")} AS STRING)"
+        s"concat($s, $s) AS c$j"
+      }: _*)
+      val callsOr = ("(?s)private void \\w*subExpr_\\d+\\([^)]*\\) \\{" +
+        "(?:(?!\\n(?:private|protected|public) ).)*?\\w*_Or_\\d+\\(").r
+      assert(genCode(df).exists(c => callsOr.findFirstIn(c.body).nonEmpty))
+      checkAnswer(df, withoutWholeStage(df))
+    }
+  }
+
+  test("SPARK-60047: a moved OR inside an aggregate function's method") {
+    withSplitAlways {
+      // The aggregate puts the update of each aggregate function into a method of its own, which
+      // calls the methods the OR in it moved into, and takes what they take: with grouping keys,
+      // the buffer is a row; without, its slots are fields.
+      withTempView("t") {
+        spark.range(1000).selectExpr("id % 7 AS k", "id AS v").createOrReplaceTempView("t")
+        val sums = (0 until 6).map(j => s"sum(IF(${orOverV(100, 100 * j)}, v, 0))")
+          .mkString(", ")
+        val callsOr = ("(?s)private void \\w*doAggregate_\\w*\\([^)]*\\)[^{]*\\{" +
+          "(?:(?!\\n(?:private|protected|public) ).)*?\\w*_Or_\\d+\\(").r
+        Seq(s"SELECT k, $sums FROM t GROUP BY k", s"SELECT $sums FROM t").foreach { query =>
+          val df = sql(query)
+          assert(genCode(df).exists(c => callsOr.findFirstIn(c.body).nonEmpty), query)
+          checkAnswer(df, withoutWholeStage(sql(query)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-60047: a left-deep OR and a left-deep sum move into methods") {
+    // The SQL parser builds a balanced tree of a long OR; a DataFrame's `reduce` builds a
+    // left-deep one, as long arithmetic does, whose every level holds the code of all below it.
+    // Each level past the threshold moves into a method of its own, level by level.
+    withTempView("t") {
+      spark.range(10000).selectExpr("id AS v").createOrReplaceTempView("t")
+      def orChain: DataFrame =
+        spark.table("t").where((0 until 600).map(i => col("v") === 9000 + i).reduce(_ || _))
+      assert(movesIntoMethod(orChain))
+      assert(maxStageMethodSize(orChain) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+      checkAnswer(orChain, (9000L until 9600L).map(Row(_)))
+      withSplitAlways {
+        def sumChain: DataFrame =
+          spark.table("t").select((1 to 200).map(i => col("v") * i).reduce(_ + _).as("s"))
+        assert(movesIntoMethod(sumChain, "Add"))
+        checkAnswer(sumChain, withoutWholeStage(sumChain))
+      }
+    }
+  }
+
+  test("SPARK-60047: an OR reading a value no parameter can name stays inline") {
+    withSplitAlways {
+      // `posexplode_outer` gives its position the nullness `index == -1`, an expression rather
+      // than a name, which no method can take: an OR reading the position stays where it is,
+      // and is not recorded.
+      withTempView("t") {
+        spark.range(100).selectExpr("IF(id % 5 = 0, array(), array(id, id + 1)) AS a")
+          .createOrReplaceTempView("t")
+        def df: DataFrame = sql(s"SELECT p, x, ${orOverV(64, 0, "p")} AS r FROM t " +
+          "LATERAL VIEW posexplode_outer(a) AS p, x")
+        assert(!movesIntoMethod(df))
+        // Other code of the stage may be recorded, but no OR.
+        val recorded = df.queryExecution.executedPlan.collect {
+          case w: WholeStageCodegenExec =>
+            w.generate(WholeStageSplit.Record)._1.wholeStageSplitsRecorded
+        }.flatten
+        assert(!recorded.exists(_.sources.flatten.exists(_.isInstanceOf[Or])), recorded)
+        checkAnswer(df, withoutWholeStage(df))
       }
     }
   }

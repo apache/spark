@@ -18,11 +18,12 @@
 package org.apache.spark.sql.catalyst.expressions.codegen
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StringType}
 
 /**
  * The policies of `CodegenContext.collectInputs`, one test per point where the places that move
@@ -258,6 +259,69 @@ class CollectInputsSuite extends SparkFunSuite with SQLHelper {
         ctx.assertSplitCallsWithin(code, Seq("value_0"), "m")
       }
       assert(e.getMessage.contains("passing isNull_0, which m does not take"), e.getMessage)
+    }
+  }
+
+  test("SPARK-60047: reduceCodeSize under whole stage codegen moves the code into a method " +
+      "taking the inputs it reads") {
+    withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+      val ctx = context()
+      ctx.wholeStageSplit = WholeStageSplit.Split(None)
+      ctx.currentVars = Seq(evaluated(0))
+      val code = Add(input(0), Literal(1)).genCode(ctx).code.toString
+      assert("int value_\\d+ = Add_\\d+\\(value_0, isNull_0\\);".r.findFirstIn(code).nonEmpty, code)
+      assert(ctx.wholeStageBlocksSplit == 1)
+      // The method is audited as any split method: a method the code moves into in turn takes
+      // what it takes.
+      ctx.assertSplitCallsWithin(code, Seq("value_0", "isNull_0"), "m")
+      val e = intercept[AssertionError](ctx.assertSplitCallsWithin(code, Seq("value_0"), "m"))
+      assert(e.getMessage.contains("passing isNull_0, which m does not take"), e.getMessage)
+    }
+  }
+
+  test("SPARK-60047: reduceCodeSize leaves code reading an input not evaluated yet in place") {
+    withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+      val ctx = context()
+      ctx.wholeStageSplit = WholeStageSplit.Split(None)
+      ctx.currentVars = Seq(deferred(0))
+      val code = Add(input(0), Literal(1)).genCode(ctx).code.toString
+      assert(code.contains("int value_0 = row.getInt(0);"), code)
+      assert(ctx.wholeStageBlocksSplit == 0)
+    }
+  }
+
+  /** An expression whose code ends with a line that keeps a margin char after two strips. */
+  private case class MarginLine(child: Expression) extends UnaryExpression {
+    override def dataType: DataType = IntegerType
+    override def eval(input: InternalRow): Any = throw new UnsupportedOperationException
+    override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+      val c = child.genCode(ctx)
+      ev.copy(code =
+        code"""${c.code}
+           |int ${ev.value} = ${c.value}
+           |  ||| 0;""".stripMargin, isNull = FalseLiteral)
+    }
+    override protected def withNewChildInternal(newChild: Expression): MarginLine =
+      copy(child = newChild)
+  }
+
+  test("SPARK-60047: without its marks, the code reduceCodeSize records is the code with the " +
+      "split off") {
+    withSQLConf(SQLConf.CODEGEN_METHOD_SPLIT_THRESHOLD.key -> "1") {
+      def generate(mode: WholeStageSplit): (CodegenContext, String) = {
+        val ctx = context()
+        ctx.wholeStageSplit = mode
+        ctx.currentVars = Seq(evaluated(0))
+        ctx -> MarginLine(Add(input(0), Literal(1))).genCode(ctx).code.toString
+      }
+      val (offCtx, off) = generate(WholeStageSplit.Off)
+      val (recordCtx, recorded) = generate(WholeStageSplit.Record)
+      assert(offCtx.wholeStageSplitsRecorded.isEmpty)
+      assert(recordCtx.wholeStageSplitsRecorded.nonEmpty)
+      assert(recorded != off)
+      // The marked code is not stripped of its margin once more, which would take a `|` off.
+      assert(off.contains("|| 0;"), off)
+      assert(CodeGenerator.stripWholeStageSplitMarkers(recorded) == off)
     }
   }
 }
