@@ -148,6 +148,19 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   public static final UTF8String EMPTY_UTF8 = UTF8String.fromString("");
   public static final UTF8String ZERO_UTF8 = UTF8String.fromString("0");
   public static final UTF8String SPACE_UTF8 = UTF8String.fromString(" ");
+  private static final UTF8String TRUE_UTF8 = UTF8String.fromString("true");
+  private static final UTF8String FALSE_UTF8 = UTF8String.fromString("false");
+
+  private static final boolean UNALIGNED = Platform.unaligned();
+
+  // ASCII digit pairs "00", "01", ..., "99", so that fromLong can write two digits per division.
+  private static final byte[] DIGIT_PAIRS = new byte[200];
+  static {
+    for (int i = 0; i < 100; i++) {
+      DIGIT_PAIRS[2 * i] = (byte) ('0' + i / 10);
+      DIGIT_PAIRS[2 * i + 1] = (byte) ('0' + i % 10);
+    }
+  }
 
 
   /**
@@ -197,6 +210,97 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     byte[] spaces = new byte[length];
     Arrays.fill(spaces, (byte) ' ');
     return fromBytes(spaces);
+  }
+
+  /**
+   * Creates an UTF8String holding the base-10 representation of a long, with the same text as
+   * `Long.toString(value)` but without allocating an intermediate `java.lang.String`.
+   * Callers with narrower integral types (byte, short, int) can widen to long without changing the
+   * result.
+   *
+   * Zero returns the shared {@link #ZERO_UTF8} instance, so callers must not modify the bytes of
+   * the result (see {@link #getBytes()}).
+   */
+  public static UTF8String fromLong(long value) {
+    if (value == 0) {
+      return ZERO_UTF8;
+    }
+    boolean negative = value < 0;
+    // Extract digits in negative space so that Long.MIN_VALUE is representable (it cannot be
+    // negated). For a negative v and q = v / 100, `q * 100 - v` is the remainder in [0, 99].
+    long v = negative ? value : -value;
+    byte[] bytes = new byte[digitCount(v) + (negative ? 1 : 0)];
+    int pos = bytes.length;
+    // Write two digits per division: in long arithmetic until the value fits in an int, then in
+    // cheaper int arithmetic.
+    while (v <= Integer.MIN_VALUE) {
+      long q = v / 100;
+      int r = (int) (q * 100 - v);
+      v = q;
+      pos -= 2;
+      putDigitPair(bytes, pos, r);
+    }
+    int iv = (int) v;
+    while (iv <= -100) {
+      int q = iv / 100;
+      int r = q * 100 - iv;
+      iv = q;
+      pos -= 2;
+      putDigitPair(bytes, pos, r);
+    }
+    // One or two digits are left, iv is in [-99, -1].
+    if (iv <= -10) {
+      pos -= 2;
+      putDigitPair(bytes, pos, -iv);
+    } else {
+      bytes[--pos] = (byte) ('0' - iv);
+    }
+    if (negative) {
+      bytes[0] = (byte) '-';
+    }
+    UTF8String result = fromBytes(bytes);
+    result.isFullAscii = IsFullAscii.FULL_ASCII;
+    result.isValid = UTF8StringValidity.IS_VALID;
+    return result;
+  }
+
+  /**
+   * Copies the two ASCII digits of `pair`, which must be in [0, 99], into `bytes` at `pos`. Where
+   * the platform allows unaligned access, both bytes are copied at once. That copy is not
+   * bounds-checked, so the caller must leave room for both bytes.
+   */
+  private static void putDigitPair(byte[] bytes, int pos, int pair) {
+    if (UNALIGNED) {
+      Platform.putShort(bytes, BYTE_ARRAY_OFFSET + pos,
+        Platform.getShort(DIGIT_PAIRS, BYTE_ARRAY_OFFSET + 2 * pair));
+    } else {
+      bytes[pos] = DIGIT_PAIRS[2 * pair];
+      bytes[pos + 1] = DIGIT_PAIRS[2 * pair + 1];
+    }
+  }
+
+  /**
+   * Returns the number of decimal digits of a negative long, without dividing.
+   */
+  private static int digitCount(long negativeValue) {
+    long bound = -10;
+    for (int digits = 1; digits < 18; digits++) {
+      if (negativeValue > bound) {
+        return digits;
+      }
+      bound *= 10;
+    }
+    // bound is -10^18 here, the smallest power of ten that fits in a long.
+    return negativeValue > bound ? 18 : 19;
+  }
+
+  /**
+   * Creates an UTF8String holding the string representation of a boolean ("true" or "false"),
+   * matching `String.valueOf(boolean)`. Returns a shared, cached instance without allocating, so
+   * callers must not modify the bytes of the result (see {@link #getBytes()}).
+   */
+  public static UTF8String fromBoolean(boolean value) {
+    return value ? TRUE_UTF8 : FALSE_UTF8;
   }
 
   /**
