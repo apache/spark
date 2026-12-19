@@ -4926,8 +4926,9 @@ object SQLConf {
         "with a fractional part, such as a time, to an integral type, or to a DECIMAL with " +
         "fewer fractional digits than its input; and by 2^-23 of a bound on the values " +
         "rounded, about twice the largest of them, for each cast to FLOAT and each FLOAT " +
-        "addition or subtraction. The checkpoint pins the value across restarts. Checkpoints " +
-        "written without this setting restore true.")
+        "addition or subtraction. When true, a join also never evicts the state of an input " +
+        "without a watermark of its own, as in Spark 4.4 and earlier. The checkpoint pins the " +
+        "value across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -4962,8 +4963,10 @@ object SQLConf {
         "global watermark, an input has a cutoff only when a conjunct that, written as " +
         "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
         "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
-        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
-        "across restarts. Checkpoints written without this setting restore true.")
+        "join's included, has an event time but no such cutoff. When true, a join also never " +
+        "evicts the state of an input without a watermark of its own, as in Spark 4.4 and " +
+        "earlier. The checkpoint pins the value across restarts. Checkpoints written without " +
+        "this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -4999,10 +5002,11 @@ object SQLConf {
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
-        "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
-        "TIMESTAMP, is evicted by a scan of its whole state in every micro-batch, and so is a " +
-        "left input that a new checkpoint evicts by the right input's watermarked key at another " +
-        "position. NOTE: version 1 is DEPRECATED and should not be explicitly set by users.")
+        "evicts by a TIMESTAMP column other than its event time, by a column cast to " +
+        "TIMESTAMP, or an input without a watermark of its own, is evicted by a scan of its " +
+        "whole state in every micro-batch, and so is a left input that a new checkpoint evicts " +
+        "by the right input's watermarked key at another position. NOTE: version 1 is " +
+        "DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
