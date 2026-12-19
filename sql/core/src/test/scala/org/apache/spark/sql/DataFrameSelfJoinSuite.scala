@@ -17,16 +17,18 @@
 
 package org.apache.spark.sql
 
+import java.io.File
+
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, EqualTo, NamedExpression, PythonUDF, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, Join, ScriptInputOutputSchema, ScriptTransformation, Window => WindowPlan}
 import org.apache.spark.sql.classic.{Dataset => DatasetImpl}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, explode, sum, year}
+import org.apache.spark.sql.functions.{array, array_contains, array_repeat, col, count, exists, explode, expr, lit, rand, size, struct, sum, year}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.test.SQLTestData.TestData
-import org.apache.spark.sql.types.{IntegerType, LongType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, LongType, MetadataBuilder, StructField, StructType}
 
 class DataFrameSelfJoinSuite extends SharedSparkSession {
   import testImplicits._
@@ -96,7 +98,24 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
   private def assertAmbiguousSelfJoin(df: => DataFrame): Unit = {
     val e = intercept[AnalysisException](df)
     assert(e.message.contains("ambiguous"))
+    // A join that is not rebound reports the same ambiguous references as without rebinding.
+    if (e.getCondition == "_LEGACY_ERROR_TEMP_1182" &&
+        spark.sessionState.conf.getConf(SQLConf.REBIND_RENEWED_SELF_JOIN_COLUMN_REFERENCES)) {
+      withSQLConf(SQLConf.REBIND_RENEWED_SELF_JOIN_COLUMN_REFERENCES.key -> "false") {
+        val original = intercept[AnalysisException](df)
+        assert(e.getMessageParameters == original.getMessageParameters)
+      }
+    }
   }
+
+  // Tests use the single-pass analyzer when it supports the query. The fixed-point analyzer, the
+  // default outside tests, updates the nullability of some references only after the rebinding.
+  private def fixedPointTest(name: String)(f: => Unit): Unit = test(name)(withFixedPointAnalyzer(f))
+
+  private def withFixedPointAnalyzer(f: => Unit): Unit = withSQLConf(
+    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+    SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")(f)
 
   test("SPARK-28344: fail ambiguous self join - column ref in join condition") {
     val df1 = spark.range(3)
@@ -414,8 +433,18 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
     val df15 = Seq((1, Seq(1, 2, 3))).toDF("a", "intList").select($"a", explode($"intList"))
       .queryExecution.optimizedPlan.find(_.isInstanceOf[Generate]).get.toDF()
     val df16 = df15.filter($"a" > 0)
-    assertAmbiguousSelfJoin(df15.join(df16, df15("a") === df16("col")))
-    assertAmbiguousSelfJoin(df16.join(df15, df15("a") === df16("col")))
+    // The right-side reference is still bound to the left side, but its Dataset identifies only
+    // the renewed right-side column, so it is rebound.
+    withFixedPointAnalyzer {
+      checkAnswer(df15.join(df16, df15("a") === df16("col")),
+        Seq(Row(1, 1, 1, 1), Row(1, 2, 1, 1), Row(1, 3, 1, 1)))
+      checkAnswer(df16.join(df15, df15("a") === df16("col")),
+        Seq(Row(1, 1, 1, 1), Row(1, 1, 1, 2), Row(1, 1, 1, 3)))
+      withSQLConf(SQLConf.REBIND_RENEWED_SELF_JOIN_COLUMN_REFERENCES.key -> "false") {
+        assertAmbiguousSelfJoin(df15.join(df16, df15("a") === df16("col")))
+        assertAmbiguousSelfJoin(df16.join(df15, df15("a") === df16("col")))
+      }
+    }
 
     // Test for Expand
     // Ensure that the root of the plan is Expand
@@ -563,5 +592,242 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
           .join(df.alias("df2"), joinExprs = $"df1.id" === $"df2.id", joinType = "left")
           .count() == 1)
     }
+  }
+
+  fixedPointTest("SPARK-63092: chained lookup joins of filters of one Dataset " +
+      "do not fail as ambiguous") {
+    withTempDir { dir =>
+      val mainPath = new File(dir, "main").getCanonicalPath
+      val lookupPath = new File(dir, "lookup").getCanonicalPath
+      Seq[(Int, String, String, String)](
+        (1, "k1", "k2", "k1"), (2, "k2", "k1", "k2"), (3, "k9", "k1", "k2"),
+        (4, "k1", "k9", "k1"), (5, null, "k2", null))
+        .toDF("id", "a_key", "b_key", "c_key").write.parquet(mainPath)
+      Seq(
+        ("A", "k1", "a1"), ("A", "k2", "a2"),
+        ("B", "k1", "b1"), ("B", "k2", "b2"),
+        ("C", "k1", "c1"), ("C", "k2", "c2")).toDF("kind", "key", "value").write.parquet(lookupPath)
+
+      def chainedLookups(): DataFrame = {
+        val main = spark.read.parquet(mainPath)
+        val lookup = spark.read.parquet(lookupPath)
+        val Seq(lookupA, lookupB, lookupC) =
+          Seq("A", "B", "C").map(kind => lookup.filter($"kind" === kind).select("key", "value"))
+        main
+          .join(lookupA, main("a_key") === lookupA("key"), "left")
+          .join(lookupB, main("b_key") === lookupB("key"), "left")
+          .join(lookupC, main("c_key") === lookupC("key"), "left")
+      }
+
+      val expected = Seq(
+        Row(1, "k1", "k2", "k1", "k1", "a1", "k2", "b2", "k1", "c1"),
+        Row(2, "k2", "k1", "k2", "k2", "a2", "k1", "b1", "k2", "c2"),
+        Row(3, "k9", "k1", "k2", null, null, "k1", "b1", "k2", "c2"),
+        Row(4, "k1", "k9", "k1", "k1", "a1", null, null, "k1", "c1"),
+        Row(5, null, "k2", null, null, null, "k2", "b2", null, null))
+
+      for (guardEnabled <- Seq(true, false)) {
+        withSQLConf(
+          SQLConf.DONT_DEDUPLICATE_EXPRESSION_IF_EXPR_ID_IN_OUTPUT.key -> guardEnabled.toString) {
+          checkAnswer(chainedLookups(), expected)
+        }
+      }
+
+      // Without rebinding, the guard binds the second lookup key to the first lookup's key, so
+      // the ambiguous self-join check fails.
+      withSQLConf(
+        SQLConf.REBIND_RENEWED_SELF_JOIN_COLUMN_REFERENCES.key -> "false",
+        SQLConf.DONT_DEDUPLICATE_EXPRESSION_IF_EXPR_ID_IN_OUTPUT.key -> "true") {
+        assertAmbiguousSelfJoin(chainedLookups())
+      }
+    }
+  }
+
+  fixedPointTest("SPARK-63092: chained left joins of filters of one Dataset " +
+      "rebind right-side references") {
+    val base = Seq((1, "x"), (2, "y")).toDF("k", "v")
+    val po = Seq((1, "x"), (2, "y"), (2, "z"), (3, "x")).toDF("x", "y")
+    val a = base.filter($"k" === 1)
+    val b = base.filter($"k" === 2)
+    // Both key columns of `b` are still bound to `a` before they are rebound.
+    val joined = po.join(a, po("x") === a("k"), "left")
+      .join(b, po("x") === b("k") && po("y") === b("v"), "left")
+    checkAnswer(joined, Seq(
+      Row(1, "x", 1, "x", null, null), Row(2, "y", null, null, 2, "y"),
+      Row(2, "z", null, null, null, null), Row(3, "x", null, null, null, null)))
+
+    val join = joined.queryExecution.analyzed.asInstanceOf[Join]
+    val references = join.condition.get.collect { case a: AttributeReference => a }
+    assert(references.count(join.right.outputSet.contains) == 2)
+    assert(references.forall { a =>
+      !a.metadata.contains(DatasetImpl.DATASET_ID_KEY) &&
+        !a.metadata.contains(DatasetImpl.COL_POS_KEY)
+    })
+
+    // A lookup can be keyed by a column of an earlier lookup, which the earlier left join made
+    // nullable without changing its reference.
+    val hierarchy = Seq((1, 10, 100), (2, 100, 0)).toDF("kind", "k", "parent")
+    val country = hierarchy.filter($"kind" === 1)
+    val region = hierarchy.filter($"kind" === 2)
+    val codes = Seq(10, 20).toDF("x")
+    checkAnswer(
+      codes.join(country, codes("x") === country("k"), "left")
+        .join(region, country("parent") === region("k"), "left"),
+      Seq(Row(10, 1, 10, 100, 2, 100, 0), Row(20, null, null, null, null, null, null)))
+    // A nested type built from that column would not become nullable with it, so `isNull` could
+    // drop the region row for code 20. The join is not rebound.
+    val first = codes.join(country, codes("x") === country("k"), "left")
+    assertAmbiguousSelfJoin(first.join(region, array_contains(
+      array_repeat(struct(country("parent")), 1).getField("parent"), region("k")).isNull, "left"))
+    assertAmbiguousSelfJoin(first.join(region,
+      struct(country("parent")).withField("extra", lit(1)).getField("parent") === region("k"),
+      "left"))
+    // `first("parent")` has the same expr ID, but it is already nullable in the nested type.
+    checkAnswer(
+      first.join(region,
+        country("parent") === region("k") && array_contains(array(first("parent")), 100),
+        "left"),
+      Seq(Row(10, 1, 10, 100, 2, 100, 0), Row(20, null, null, null, null, null, null)))
+
+    // References that share an old expr ID are all rebound, also through different Datasets.
+    val left = po.join(a, po("x") === a("k"), "left")
+    val expected = Seq(
+      Row(1, "x", 1, "x", null, null), Row(2, "y", null, null, 2, "y"),
+      Row(2, "z", null, null, 2, "y"), Row(3, "x", null, null, null, null))
+    checkAnswer(left.join(b, po("x") === b("k") && b("k") > 0, "left"), expected)
+    val b2 = b.filter(lit(true))
+    checkAnswer(left.join(b2, po("x") === b("k") && b2("k") > 0, "left"), expected)
+  }
+
+  fixedPointTest("SPARK-63092: ambiguous self-joins that can't be rebound safely still fail") {
+    val base = Seq((1, "x"), (2, "y")).toDF("k", "v")
+    val po = Seq(1, 2, 3).toDF("x")
+    val a = base.filter($"k" === 1)
+    val b = base.filter($"k" === 2)
+    val left = po.join(a, po("x") === a("k"), "left")
+
+    // A column of `b` captured without Dataset id metadata can't be attributed to a side.
+    var untrackedB: Column = null
+    var untrackedV: Column = null
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "false") {
+      untrackedB = b("k")
+      untrackedV = b("v")
+    }
+    assertAmbiguousSelfJoin(left.join(b, po("x") === b("k") && untrackedB === 2, "left"))
+    // The same applies to another column of `b`, which would compare `a("v")` instead.
+    assertAmbiguousSelfJoin(left.join(b, po("x") === b("k") && untrackedV === "y", "left"))
+
+    // A subquery in the condition is not rebound.
+    assertAmbiguousSelfJoin(left.join(b, po("x") === b("k") && expr("(SELECT 1) = 1"), "left"))
+
+    // An unchecked equality (SPARK-6231) may compare the left column with itself, so the other
+    // references are not rebound.
+    val all = base.filter($"k" > 0)
+    assertAmbiguousSelfJoin(left.join(all, a("k") === all("k") && all("v") === "y", "left"))
+    checkError(
+      exception = intercept[AnalysisException](left.join(all,
+        a("k").cast("long") === all("k").cast("long") && all("v") === "y", "left")),
+      condition = "_LEGACY_ERROR_TEMP_1182",
+      parameters = Map(
+        "ambiguousAttrs" -> all("v").expr.toString,
+        "config" -> SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key))
+
+    // `b("k")` identifies two columns of the right side.
+    assertAmbiguousSelfJoin(left.join(b.crossJoin(b), po("x") === b("k"), "left"))
+
+    // Rebinding to a nullable column would invalidate the non-nullable lambda variable.
+    val nullable = b.select($"k").union(Seq[Integer](null).toDF("k"))
+    assertAmbiguousSelfJoin(
+      left.join(nullable, exists(array(b("k")), _.isNull) && po("x") === 3, "left"))
+
+    // The only visible column of `b` in a nested right side is rebound, also for a right join.
+    val pair = a.as("l").crossJoin(b.as("r"))
+    checkAnswer(left.join(pair, po("x") === b("k"), "right"), Row(2, null, null, 1, "x", 2, "y"))
+    // Rebinding `b("k")` would compare the projected column of `b` with itself.
+    val projected = pair.select($"r.k")
+    assertAmbiguousSelfJoin(left.join(projected, b("k") === projected("k")))
+
+    // The only column of `b` that is visible on the right side is not under a plan of `b`.
+    val hiddenB = pair.select($"l.k")
+    val checkpointB = pair.select($"r.k").localCheckpoint()
+    assertAmbiguousSelfJoin(hiddenB.join(checkpointB, b("k") === checkpointB("k")))
+    // The same applies when that column comes from a sibling of the plan of `b`.
+    assertAmbiguousSelfJoin(
+      left.join(hiddenB.crossJoin(checkpointB), po("x") === b("k"), "left"))
+
+    // `c("k")` stays ambiguous, so `b("k")` is not rebound alone.
+    val c = pair.select($"r.k").localCheckpoint()
+    assertAmbiguousSelfJoin(a.join(pair.select($"r.k").crossJoin(c), b("k") === c("k")))
+
+    // `b("v")` is visible on neither side, so it would still compare `a("v")`.
+    assertAmbiguousSelfJoin(
+      left.join(b.select("k"), po("x") === b("k") && b("v") === "y", "left"))
+    val checkpointed = b.localCheckpoint()
+    assertAmbiguousSelfJoin(
+      left.join(checkpointed, po("x") === checkpointed("k") && b("v") === "y", "left"))
+
+    // Analysis removes the alias after this rule, which would create an unchecked equality.
+    assertAmbiguousSelfJoin(
+      left.join(b, po("x") === b("k") && b("k").as("rhs") === b("k"), "left"))
+
+    // The join is invalid apart from the ambiguous reference.
+    assertAmbiguousSelfJoin(left.join(b, b("k"), "left"))
+    assertAmbiguousSelfJoin(left.join(b, po("x") === b("k") && rand(7L) > 0.5, "left"))
+    assertAmbiguousSelfJoin(left.join(b, po("x") === b("k") && sum(lit(1)) > 0L, "left"))
+
+    // Dataset column metadata copied to an input column does not identify its Dataset.
+    val copied = po.select($"x".as("lk", b("k").expr.asInstanceOf[AttributeReference].metadata))
+    assertAmbiguousSelfJoin(copied.join(b, $"lk" < b("k")))
+    val forged = new MetadataBuilder()
+      .putString(DatasetImpl.DATASET_ID_KEY, "x").putLong(DatasetImpl.COL_POS_KEY, 0).build()
+    val source = base.select($"k".as("k", forged))
+    val sourceB = source.filter($"k" === 2)
+    assertAmbiguousSelfJoin(source.filter($"k" === 1).join(sourceB, sourceB("k") > 0))
+
+    // `a("k")` keeps the old expr ID of `b("k")`, which rebinding would not change.
+    assertAmbiguousSelfJoin(left.join(b, po("x") === b("k") && a("k") > 0, "left"))
+  }
+
+  fixedPointTest("SPARK-63092: rebinding requires the data type " +
+      "and nullability of the join input") {
+    val base = spark.range(1).select(array(lit(1)).as("xs"))
+    val withNull = spark.range(1).select(array(lit(null).cast("int")).as("xs"))
+    val left = base.filter(lit(true))
+    val child = base.filter(lit(true))
+    // The union widens `xs` to an array that may contain nulls.
+    val right = child.union(withNull)
+
+    // `right("xs")` has the data type of the union output, so it is rebound, while `child("xs")`
+    // keeps failing. A higher-order function is not rebound, as its lambda variable is already
+    // resolved.
+    checkAnswer(left.join(right, right("xs").getItem(0).isNull), Row(Seq(1), Seq(null)))
+    assertAmbiguousSelfJoin(left.join(right, size(child("xs")) === 1))
+    assertAmbiguousSelfJoin(left.join(right, exists(right("xs"), _.isNull)))
+
+    // A reference that is not rebound must also have the data type of its join input.
+    val lookup = Seq((1, "x"), (2, "y")).toDF("k", "v")
+    val a = lookup.filter($"k" === 1)
+    val b = lookup.filter($"k" === 2)
+    val widened = right.crossJoin(a)
+    assertAmbiguousSelfJoin(widened.join(b, b("k") === 2 && child("xs").getItem(0).isNull))
+    checkAnswer(widened.join(b, b("k") === 2 && right("xs").getItem(0).isNull),
+      Row(Seq(null), 1, "x", 2, "y"))
+    // The left output has the expr ID of `child("xs")` with two data types.
+    val duplicated = right.select(right("xs"), child("xs")).crossJoin(a)
+    assertAmbiguousSelfJoin(duplicated.join(b, b("k") === 2 && child("xs").getItem(0).isNull))
+
+    // The union keeps the expr ID of `ids("id")` but makes it nullable. A repair that would make
+    // the reference nullable keeps failing: the expressions above it were resolved with a
+    // non-nullable reference.
+    val idBase = spark.range(1).toDF()
+    val idLeft = idBase.filter(lit(true))
+    val ids = idBase.filter(lit(true))
+    val idRight = ids.union(spark.range(1).select(lit(null).cast("long").as("id")))
+    assertAmbiguousSelfJoin(idLeft.join(idRight, ids("id").isNull))
+    assertAmbiguousSelfJoin(
+      idLeft.join(idRight, size(array(ids("id")).cast(ArrayType(DoubleType, false))) === 1))
+    // `GetArrayStructFields` would keep a non-nullable field, so the null row would be dropped.
+    assertAmbiguousSelfJoin(idLeft.join(idRight,
+      array_contains(array_repeat(struct(ids("id")), 1).getField("id"), 0L).isNull))
   }
 }
