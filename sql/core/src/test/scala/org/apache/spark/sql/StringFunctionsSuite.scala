@@ -988,6 +988,25 @@ class StringFunctionsSuite extends SharedSparkSession {
         stop = 47))
   }
 
+  test("rlike with an invalid literal pattern fails only when a non-null row is evaluated") {
+    Seq("true", "false").foreach { wholeStage =>
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        checkAnswer(sql("select rlike(cast(null as string), '(')"), Row(null))
+        checkAnswer(sql("select rlike(s, '(') from values (cast(null as string)) as t(s)"),
+          Row(null))
+        assert(sql("select rlike(s, '(') from values ('a') as t(s) where false").collect()
+          .isEmpty)
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("select rlike(s, '(') from values ('a') as t(s)").collect()
+          },
+          condition = "INVALID_PARAMETER_VALUE.PATTERN",
+          parameters = Map(
+            "parameter" -> "`regexp`", "functionName" -> "`rlike`", "value" -> "'('"))
+      }
+    }
+  }
+
   test("SPARK-41780: INVALID_PARAMETER_VALUE.PATTERN - " +
     "invalid parameters `regexp` in regexp_replace & regexp_extract") {
     checkError(
