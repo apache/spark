@@ -104,7 +104,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       if (!foldable) {
         throw QueryCompilationErrors.nonLiteralPivotValError(value)
       }
-      if (!Cast.canCast(value.dataType, pivotColumn.dataType)) {
+      if (!Cast.canCast(value.dataType, pivotColumn.dataType) ||
+          Cast.convertsUuid(value.dataType, pivotColumn.dataType)) {
         throw QueryCompilationErrors.pivotValDataTypeMismatchError(value, pivotColumn)
       }
       Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone)).eval(EmptyRow)
