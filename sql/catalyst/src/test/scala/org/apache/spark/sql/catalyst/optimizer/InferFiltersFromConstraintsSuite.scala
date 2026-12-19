@@ -884,9 +884,10 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
 
   test("SPARK-62902: an error in the rescue only stops it") {
     // As `cannotFail`, which folds every part as one in a conditional branch, does not fail the
-    // query, neither does the rescue, also for an internal error: the pre-check, the
-    // simplification, and the rescue that calls them, with a constraint whose pre-check finds
-    // `FALSE AND x > 7` before it gets to the error.
+    // query, neither does the rescue, also for an internal error: the pre-check, which goes on
+    // past an operand that fails, the simplification, the rescue through the simplification, with
+    // a constraint whose pre-check finds `FALSE AND x > 7` before it gets to the error, and the
+    // rescue's own handling, with an error from `canAdd`.
     val x = $"x".int
     val errors: Seq[() => Throwable] = Seq(
       () => SparkException.internalError("evaluated"),
@@ -895,13 +896,16 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       () => new IllegalStateException("plain"))
     errors.foreach { error =>
       def throwing(): Expression = ThrowsOnEval(error)
-      assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(throwing(), x > 5)))
-      assert(InferFiltersFromConstraints.simplifyConstraint(Or(throwing(), x > 5)).isEmpty)
-      assert(InferFiltersFromConstraints.simplifiedForBothSigns(
-        Or(And(Literal(false), x > 7), And(throwing(), x > 5)), _ => true).isEmpty)
-      // ... and with an error from `canAdd`, on what the constraint simplifies to.
-      assert(InferFiltersFromConstraints.simplifiedForBothSigns(
-        Or(And(Literal(false), x > 7), x > 5), _ => throw error()).isEmpty)
+      withClue(error().getClass.getName) {
+        assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(throwing(), x > 5)))
+        assert(InferFiltersFromConstraints.hasFoldableBranchPart(
+          Or(And(x > 5, throwing()), And(Literal(false), x > 7))))
+        assert(InferFiltersFromConstraints.simplifyConstraint(Or(throwing(), x > 5)).isEmpty)
+        assert(InferFiltersFromConstraints.simplifiedForBothSigns(
+          Or(And(Literal(false), x > 7), And(throwing(), x > 5)), _ => true).isEmpty)
+        assert(InferFiltersFromConstraints.simplifiedForBothSigns(
+          Or(And(Literal(false), x > 7), x > 5), _ => throw error()).isEmpty)
+      }
     }
     // In a plan, with an internal error in a branch, which the pre-check evaluates and constant
     // folding defers: nothing is rescued and nothing fails.
@@ -910,7 +914,24 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     def internal(): Expression = ThrowsOnEval(() => SparkException.internalError("evaluated"))
     val inBranch = relation.where((If(rw > 0, internal() || rx > 5, Literal(false)) ||
       (failable(ry) && rx > 5)) && rx === 0).analyze
-    assert(!isRescued(inBranch, rw > 0))
+    val added = addedConjuncts(inBranch, InferOnce.execute(inBranch))
+    assert(!added.exists(_.exists(_.isInstanceOf[ThrowsOnEval])), added)
+  }
+
+  test("SPARK-62902: the pre-check does not evaluate what constant folding does not") {
+    // `1 IN (1, IF(counted, 1, 2))` folds to TRUE without evaluating `counted`, so the pre-check
+    // does not evaluate it either, as the condition of the IF. It looks into a part that fails to
+    // fold, as the simplification can still simplify it, e.g. `failing AND FALSE`.
+    val x = $"x".int
+    val count = new java.util.concurrent.atomic.AtomicInteger()
+    def counted(result: Boolean): Expression = CountsEval(count, result)
+    def in(c: Expression): Expression =
+      In(Literal(1), Seq(Literal(1), If(c, Literal(1), Literal(2))))
+    assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3, in(
+      counted(true))))))
+    assert(count.get == 0)
+    val failing = And(ThrowsOnEval(() => new IllegalStateException("plain")), Literal(false))
+    assert(InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3, failing))))
   }
 
   test("SPARK-62902: the rescue simplifies a copy until it no longer changes, with the rules " +
@@ -977,8 +998,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // A binding of a zero: only constraints marked with zero bindings.
     assert(rescuable(d === 0.0) == ((false, true)))
     assert(rescuable(Literal(-0.0) === d, i === 0) == ((false, true)))
-    // In a plan: `id >= 3` from `x = 0` is not rescued next to `d = 0.0`, as the gate leaves out
-    // conservatively the constraints that are not inferred through a zero binding.
+    // In a plan: `id >= 3` from `x = 0` is not rescued next to `d = 0.0`, as the gate
+    // conservatively leaves out the constraints that are not inferred through a zero binding.
     val plan = LocalRelation($"d".double, $"x".int, $"y".double, $"id".long)
     val Seq(pd, px, py, pid) = plan.output
     val alone = plan.where(((failable(py) && px > 5) || pid >= 3L) && px === 0).analyze
@@ -1985,6 +2006,16 @@ private case class SelfClone(child: Expression) extends UnaryExpression with Pre
     child.genCode(ctx)
   override protected def withNewChildInternal(newChild: Expression): SelfClone =
     copy(child = newChild)
+}
+
+/** A constant that counts its evaluations in `count`. */
+private case class CountsEval(count: java.util.concurrent.atomic.AtomicInteger, result: Boolean)
+  extends LeafExpression with Predicate {
+  override def foldable: Boolean = true
+  override def nullable: Boolean = false
+  override def eval(input: InternalRow): Any = { count.incrementAndGet(); result }
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    throw new UnsupportedOperationException
 }
 
 /** A constant whose evaluation throws `error()`. */
