@@ -64,28 +64,8 @@ import org.apache.spark.unsafe.Platform
 case class VectorCosineSimilarity(left: Expression, right: Expression)
     extends RuntimeReplaceable with QueryErrorsBase {
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    (left.dataType, right.dataType) match {
-      case (ArrayType(FloatType, _), ArrayType(FloatType, _)) =>
-        TypeCheckResult.TypeCheckSuccess
-      case (ArrayType(FloatType, _), _) =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(1),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(right),
-            "inputType" -> toSQLType(right.dataType)))
-      case _ =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(0),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(left),
-            "inputType" -> toSQLType(left.dataType)))
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    VectorExpressionsSupport.checkTwoVectorInputs(left, right)
 
   override lazy val replacement: Expression = StaticInvoke(
     classOf[VectorFunctionImplUtils],
@@ -128,28 +108,8 @@ case class VectorCosineSimilarity(left: Expression, right: Expression)
 case class VectorInnerProduct(left: Expression, right: Expression)
     extends RuntimeReplaceable with QueryErrorsBase {
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    (left.dataType, right.dataType) match {
-      case (ArrayType(FloatType, _), ArrayType(FloatType, _)) =>
-        TypeCheckResult.TypeCheckSuccess
-      case (ArrayType(FloatType, _), _) =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(1),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(right),
-            "inputType" -> toSQLType(right.dataType)))
-      case _ =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(0),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(left),
-            "inputType" -> toSQLType(left.dataType)))
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    VectorExpressionsSupport.checkTwoVectorInputs(left, right)
 
   override lazy val replacement: Expression = StaticInvoke(
     classOf[VectorFunctionImplUtils],
@@ -192,28 +152,8 @@ case class VectorInnerProduct(left: Expression, right: Expression)
 case class VectorL2Distance(left: Expression, right: Expression)
     extends RuntimeReplaceable with QueryErrorsBase {
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    (left.dataType, right.dataType) match {
-      case (ArrayType(FloatType, _), ArrayType(FloatType, _)) =>
-        TypeCheckResult.TypeCheckSuccess
-      case (ArrayType(FloatType, _), _) =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(1),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(right),
-            "inputType" -> toSQLType(right.dataType)))
-      case _ =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(0),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(left),
-            "inputType" -> toSQLType(left.dataType)))
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    VectorExpressionsSupport.checkTwoVectorInputs(left, right)
 
   override lazy val replacement: Expression = StaticInvoke(
     classOf[VectorFunctionImplUtils],
@@ -263,28 +203,8 @@ case class VectorNorm(vector: Expression, degree: Expression)
 
   def this(vector: Expression) = this(vector, Literal(2.0f))
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    (vector.dataType, degree.dataType) match {
-      case (ArrayType(FloatType, _), FloatType) =>
-        TypeCheckResult.TypeCheckSuccess
-      case (ArrayType(FloatType, _), _) =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(1),
-            "requiredType" -> toSQLType(FloatType),
-            "inputSql" -> toSQLExpr(degree),
-            "inputType" -> toSQLType(degree.dataType)))
-      case _ =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(0),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(vector),
-            "inputType" -> toSQLType(vector.dataType)))
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    VectorExpressionsSupport.checkVectorAndDegreeInputs(vector, degree)
 
   override lazy val replacement: Expression = StaticInvoke(
     classOf[VectorFunctionImplUtils],
@@ -336,28 +256,8 @@ case class VectorNormalize(vector: Expression, degree: Expression)
 
   def this(vector: Expression) = this(vector, Literal(2.0f))
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    (vector.dataType, degree.dataType) match {
-      case (ArrayType(FloatType, _), FloatType) =>
-        TypeCheckResult.TypeCheckSuccess
-      case (ArrayType(FloatType, _), _) =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(1),
-            "requiredType" -> toSQLType(FloatType),
-            "inputSql" -> toSQLExpr(degree),
-            "inputType" -> toSQLType(degree.dataType)))
-      case _ =>
-        DataTypeMismatch(
-          errorSubClass = "UNEXPECTED_INPUT_TYPE",
-          messageParameters = Map(
-            "paramIndex" -> ordinalNumber(0),
-            "requiredType" -> toSQLType(ArrayType(FloatType)),
-            "inputSql" -> toSQLExpr(vector),
-            "inputType" -> toSQLType(vector.dataType)))
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    VectorExpressionsSupport.checkVectorAndDegreeInputs(vector, degree)
 
   override lazy val replacement: Expression = StaticInvoke(
     classOf[VectorFunctionImplUtils],
@@ -905,4 +805,53 @@ object VectorSum {
   }
 
   private val kernels: Seq[VectorAggregateKernel] = Seq(FloatSum, DoubleSum)
+}
+
+
+private object VectorExpressionsSupport extends QueryErrorsBase {
+  def checkTwoVectorInputs(left: Expression, right: Expression): TypeCheckResult = {
+    (left.dataType, right.dataType) match {
+      case (ArrayType(FloatType, _), ArrayType(FloatType, _)) =>
+        TypeCheckResult.TypeCheckSuccess
+      case (ArrayType(FloatType, _), _) =>
+        DataTypeMismatch(
+          errorSubClass = "UNEXPECTED_INPUT_TYPE",
+          messageParameters = Map(
+            "paramIndex" -> ordinalNumber(1),
+            "requiredType" -> toSQLType(ArrayType(FloatType)),
+            "inputSql" -> toSQLExpr(right),
+            "inputType" -> toSQLType(right.dataType)))
+      case _ =>
+        DataTypeMismatch(
+          errorSubClass = "UNEXPECTED_INPUT_TYPE",
+          messageParameters = Map(
+            "paramIndex" -> ordinalNumber(0),
+            "requiredType" -> toSQLType(ArrayType(FloatType)),
+            "inputSql" -> toSQLExpr(left),
+            "inputType" -> toSQLType(left.dataType)))
+    }
+  }
+
+  def checkVectorAndDegreeInputs(vector: Expression, degree: Expression): TypeCheckResult = {
+    (vector.dataType, degree.dataType) match {
+      case (ArrayType(FloatType, _), FloatType) =>
+        TypeCheckResult.TypeCheckSuccess
+      case (ArrayType(FloatType, _), _) =>
+        DataTypeMismatch(
+          errorSubClass = "UNEXPECTED_INPUT_TYPE",
+          messageParameters = Map(
+            "paramIndex" -> ordinalNumber(1),
+            "requiredType" -> toSQLType(FloatType),
+            "inputSql" -> toSQLExpr(degree),
+            "inputType" -> toSQLType(degree.dataType)))
+      case _ =>
+        DataTypeMismatch(
+          errorSubClass = "UNEXPECTED_INPUT_TYPE",
+          messageParameters = Map(
+            "paramIndex" -> ordinalNumber(0),
+            "requiredType" -> toSQLType(ArrayType(FloatType)),
+            "inputSql" -> toSQLExpr(vector),
+            "inputType" -> toSQLType(vector.dataType)))
+    }
+  }
 }

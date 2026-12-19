@@ -23,13 +23,12 @@ import org.apache.spark.{QueryContext, SparkException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLId, toSQLType}
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_ARITHMETIC, TreePattern}
 import org.apache.spark.sql.catalyst.types.{PhysicalDecimalType, PhysicalFractionalType, PhysicalIntegerType, PhysicalIntegralType, PhysicalLongType}
 import org.apache.spark.sql.catalyst.util.{IntervalMathUtils, IntervalUtils, MathUtils, TypeUtils}
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -1648,23 +1647,8 @@ case class Least(children: Seq[Expression]) extends ComplexTypeMergingExpression
 
   private lazy val ordering = TypeUtils.getInterpretedOrdering(dataType)
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    if (children.length <= 1) {
-      throw QueryCompilationErrors.wrongNumArgsError(
-        toSQLId(prettyName), Seq("> 1"), children.length
-      )
-    } else if (!TypeCoercion.haveSameType(inputTypesForMerging)) {
-      DataTypeMismatch(
-        errorSubClass = "DATA_DIFF_TYPES",
-        messageParameters = Map(
-          "functionName" -> toSQLId(prettyName),
-          "dataType" -> children.map(_.dataType).map(toSQLType).mkString("[", ", ", "]")
-        )
-      )
-    } else {
-      TypeUtils.checkForOrderingExpr(dataType, prettyName)
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    LeastGreatestSupport.checkInputDataTypes(children, inputTypesForMerging, prettyName, dataType)
 
   override def eval(input: InternalRow): Any = {
     children.foldLeft[Any](null)((r, c) => {
@@ -1743,23 +1727,8 @@ case class Greatest(children: Seq[Expression]) extends ComplexTypeMergingExpress
 
   private lazy val ordering = TypeUtils.getInterpretedOrdering(dataType)
 
-  override def checkInputDataTypes(): TypeCheckResult = {
-    if (children.length <= 1) {
-      throw QueryCompilationErrors.wrongNumArgsError(
-        toSQLId(prettyName), Seq("> 1"), children.length
-      )
-    } else if (!TypeCoercion.haveSameType(inputTypesForMerging)) {
-      DataTypeMismatch(
-        errorSubClass = "DATA_DIFF_TYPES",
-        messageParameters = Map(
-          "functionName" -> toSQLId(prettyName),
-          "dataType" -> children.map(_.dataType).map(toSQLType).mkString("[", ", ", "]")
-        )
-      )
-    } else {
-      TypeUtils.checkForOrderingExpr(dataType, prettyName)
-    }
-  }
+  override def checkInputDataTypes(): TypeCheckResult =
+    LeastGreatestSupport.checkInputDataTypes(children, inputTypesForMerging, prettyName, dataType)
 
   override def eval(input: InternalRow): Any = {
     children.foldLeft[Any](null)((r, c) => {
@@ -1807,5 +1776,29 @@ case class Greatest(children: Seq[Expression]) extends ComplexTypeMergingExpress
 
   override lazy val canonicalized: Expression = {
     Greatest(orderCommutative({ case Greatest(children) => children }))
+  }
+}
+
+private object LeastGreatestSupport extends QueryErrorsBase {
+  def checkInputDataTypes(
+      children: Seq[Expression],
+      inputTypesForMerging: => Seq[DataType],
+      prettyName: String,
+      dataType: => DataType): TypeCheckResult = {
+    if (children.length <= 1) {
+      throw QueryCompilationErrors.wrongNumArgsError(
+        toSQLId(prettyName), Seq("> 1"), children.length
+      )
+    } else if (!TypeCoercion.haveSameType(inputTypesForMerging)) {
+      DataTypeMismatch(
+        errorSubClass = "DATA_DIFF_TYPES",
+        messageParameters = Map(
+          "functionName" -> toSQLId(prettyName),
+          "dataType" -> children.map(_.dataType).map(toSQLType).mkString("[", ", ", "]")
+        )
+      )
+    } else {
+      TypeUtils.checkForOrderingExpr(dataType, prettyName)
+    }
   }
 }
