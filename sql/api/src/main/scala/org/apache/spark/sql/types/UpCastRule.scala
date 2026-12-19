@@ -52,6 +52,7 @@ private[sql] object UpCastRule {
       true
 
     case (s1: StringType, s2: StringType) => StringHelper.isMoreConstrained(s1, s2)
+    case (UuidType, _) => false
     // TODO: allow upcast from int/double/decimal to char/varchar of sufficient length
     case (_: AtomicType, s: StringType) => StringHelper.isPlainString(s)
     case (_: CalendarIntervalType, s: StringType) => StringHelper.isPlainString(s)

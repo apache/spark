@@ -130,7 +130,7 @@ object TypeUtils extends QueryErrorsBase {
    * as sets or maps.
    */
   def typeWithProperEquals(dataType: DataType): Boolean = dataType match {
-    case BinaryType => false
+    case BinaryType | UuidType => false
     case s: StringType => s.supportsBinaryEquality
     case _: AtomicType => true
     case _ => false
@@ -178,6 +178,9 @@ object TypeUtils extends QueryErrorsBase {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
     failIfFileTypeDisabled(dataType, conf)
+    if (!conf.isUuidTypeEnabled && dataType.existsRecursively(_.isInstanceOf[UuidType])) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
