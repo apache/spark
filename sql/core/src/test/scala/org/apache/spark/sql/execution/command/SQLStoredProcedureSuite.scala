@@ -18,10 +18,10 @@
 package org.apache.spark.sql.execution.command
 
 import org.apache.spark.SparkConf
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.ResolvedIdentifier
-import org.apache.spark.sql.catalyst.catalog.{LanguageSQL, StoredProcedureArg}
+import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, ResolvedSQLProcedure}
+import org.apache.spark.sql.catalyst.catalog.{CatalogFunction, LanguageSQL, StoredProcedure, StoredProcedureArg, StoredProcedureDefinition}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog}
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
@@ -33,6 +33,8 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
     .set(StaticSQLConf.CATALOG_IMPLEMENTATION, "in-memory")
     .set(SQLConf.SQL_SCRIPTING_ENABLED.key, "true")
     .set(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key, "true")
+    .set(SQLConf.PATH_ENABLED.key, "false")
+    .set(SQLConf.LEGACY_NON_IDENTIFIER_OUTPUT_CATALOG_NAME.key, "false")
 
   private val ident = FunctionIdentifier("ddl_proc", Some("default"))
 
@@ -328,6 +330,198 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
       assert(spark.sessionState.catalog.procedureExists(ident))
     } finally {
       sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("SHOW and DESCRIBE procedures from the session catalog") {
+    val catalog = spark.sessionState.catalog
+    val procedure = StoredProcedureDefinition(ident, None, "BEGIN END", Some("comment"),
+      Some(false), Map("sqlConfig.spark.sql.ansi.enabled" -> "true"),
+      owner = Some("owner"), createTimeMs = 0L)
+    catalog.createProcedure(procedure, ignoreIfExists = false)
+    try {
+      for (statement <- Seq("SHOW PROCEDURES", "SHOW PROCEDURES IN default",
+          "SHOW PROCEDURES FROM spark_catalog.default")) {
+        checkAnswer(sql(statement),
+          Seq(Row("spark_catalog", Seq("default"), "default", "ddl_proc")))
+      }
+      val simple = sql("DESCRIBE PROCEDURE spark_catalog.default.ddl_proc")
+        .collect().map(_.getString(0)).toSeq
+      assert(simple == Seq("Procedure:  spark_catalog.default.ddl_proc", "Parameters: ()"))
+      val extended = sql("DESCRIBE PROCEDURE EXTENDED ddl_proc")
+        .collect().map(_.getString(0)).toSeq
+      assert(extended.exists(_.contains("Comment:       comment")))
+      assert(extended.exists(_.contains("Deterministic: false")))
+      assert(extended.exists(_.contains("Data Access:   MODIFIES SQL DATA")))
+      assert(extended.exists(_.contains("Security Type: INVOKER")))
+      assert(!extended.exists(_.contains("Configs:")))
+      assert(extended.exists(_.contains("Owner:         owner")))
+      assert(extended.exists(_.contains("Body:          BEGIN END")))
+      assert(extended.exists(_.contains("Language:      SQL")))
+    } finally {
+      catalog.dropProcedure(ident, ignoreIfNotExists = true)
+    }
+  }
+
+  test("SHOW PROCEDURES lists names even if a catalog record is corrupt") {
+    val catalog = spark.sessionState.catalog
+    val corrupt = FunctionIdentifier("corrupt_proc", Some("default"))
+    catalog.externalCatalog.createFunction(
+      "default", CatalogFunction(corrupt, StoredProcedure.CLASS_NAME, Seq.empty))
+    try {
+      sql("CREATE PROCEDURE ddl_proc() BEGIN SELECT 1; END")
+      assert(intercept[AnalysisException] {
+        catalog.getProcedure(corrupt)
+      }.getCondition == "CORRUPTED_CATALOG_PROCEDURE")
+      checkAnswer(sql("SHOW PROCEDURES IN default"), Seq(
+        Row("spark_catalog", Seq("default"), "default", "corrupt_proc"),
+        Row("spark_catalog", Seq("default"), "default", "ddl_proc")))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      catalog.externalCatalog.dropFunction("default", "corrupt_proc")
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE round trips names, modes, defaults and comments") {
+    try {
+      sql("""CREATE PROCEDURE ddl_proc(INOUT `my param` INT NOT NULL,
+        |  OUT `col.with.dots` STRING NOT NULL,
+        |  `default value` INT DEFAULT 2 COMMENT 'argument')
+        |  LANGUAGE SQL SQL SECURITY INVOKER COMMENT 'procedure' NOT DETERMINISTIC
+        |  AS BEGIN SELECT 1; END""".stripMargin)
+      val ddl = sql("SHOW CREATE PROCEDURE spark_catalog.default.ddl_proc")
+        .collect().head.getString(0)
+      assert(ddl.contains("CREATE PROCEDURE `spark_catalog`.`default`.`ddl_proc`"))
+      assert(ddl.contains("INOUT `my param` INT NOT NULL"))
+      assert(ddl.contains("OUT `col.with.dots` STRING COLLATE UTF8_BINARY NOT NULL"))
+      assert(ddl.contains("IN `default value` INT DEFAULT 2 COMMENT 'argument'"))
+      assert(ddl.contains("COMMENT 'procedure'"))
+      assert(ddl.contains("NOT DETERMINISTIC"))
+      assert(ddl.contains("SQL SECURITY INVOKER"))
+      val plain = sql("DESCRIBE PROCEDURE ddl_proc").collect().map(_.getString(0)).mkString("\n")
+      val extended = sql("DESCRIBE PROCEDURE EXTENDED ddl_proc")
+        .collect().map(_.getString(0)).mkString("\n")
+      assert(plain.contains("INT NOT NULL") && plain.contains("STRING NOT NULL"))
+      assert(extended.contains("INT NOT NULL") && extended.contains("STRING NOT NULL"))
+      assert(!plain.contains("DEFAULT 2") && !plain.contains("argument"))
+      assert(extended.contains("DEFAULT 2") && extended.contains("argument"))
+      sql("DROP PROCEDURE ddl_proc")
+      sql(ddl)
+      assert(sql("SHOW CREATE PROCEDURE ddl_proc").collect().head.getString(0) == ddl)
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE keeps the default collation and the collation of the parameters") {
+    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      try {
+        sql("CREATE PROCEDURE collated_proc(x STRING) DEFAULT COLLATION UTF8_LCASE " +
+          "BEGIN SELECT 1; END")
+        val ddl = sql("SHOW CREATE PROCEDURE collated_proc").collect().head.getString(0)
+        assert(ddl.contains("DEFAULT COLLATION UTF8_LCASE"))
+        assert(ddl.contains("IN x STRING COLLATE UTF8_LCASE"))
+        sql("DROP PROCEDURE collated_proc")
+        sql(ddl)
+        assert(sql("SHOW CREATE PROCEDURE collated_proc").collect().head.getString(0) == ddl)
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS collated_proc")
+      }
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE shows the binary collation of parameters without a default") {
+    withSQLConf(
+        SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true",
+        SQLConf.SCHEMA_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      try {
+        sql("CREATE SCHEMA show_create_schema")
+        sql("CREATE PROCEDURE show_create_schema.plain_proc(x STRING) BEGIN SELECT 1; END")
+        val ddl = sql("SHOW CREATE PROCEDURE show_create_schema.plain_proc")
+          .collect().head.getString(0)
+        assert(ddl.contains("IN x STRING COLLATE UTF8_BINARY"))
+        // The binary collation of the body is written out too.
+        assert(ddl.contains("DEFAULT COLLATION UTF8_BINARY"))
+        // A schema default that is set later does not change the parameter after a replay.
+        sql("DROP PROCEDURE show_create_schema.plain_proc")
+        sql("ALTER SCHEMA show_create_schema DEFAULT COLLATION UTF8_LCASE")
+        sql(ddl)
+        val replayed = sql("SHOW CREATE PROCEDURE show_create_schema.plain_proc")
+          .collect().head.getString(0)
+        assert(replayed.contains("IN x STRING COLLATE UTF8_BINARY"))
+        assert(replayed.contains("DEFAULT COLLATION UTF8_BINARY"))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS show_create_schema.plain_proc")
+        sql("DROP SCHEMA IF EXISTS show_create_schema CASCADE")
+      }
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE quotes parameter names that are reserved keywords") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
+      try {
+        sql("CREATE PROCEDURE reserved_proc(IN `select` INT, OUT `plain` INT) BEGIN SELECT 1; END")
+        val ddl = sql("SHOW CREATE PROCEDURE reserved_proc").collect().head.getString(0)
+        assert(ddl.contains("IN `select` INT"))
+        assert(ddl.contains("OUT plain INT"))
+        sql("DROP PROCEDURE reserved_proc")
+        sql(ddl)
+        assert(sql("SHOW CREATE PROCEDURE reserved_proc").collect().head.getString(0) == ddl)
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS reserved_proc")
+      }
+    }
+  }
+
+  test("resolution carries the definition of a SQL procedure") {
+    try {
+      sql("CREATE PROCEDURE carried_proc() BEGIN SELECT 1; END")
+      val plan = sql("DESCRIBE PROCEDURE carried_proc").queryExecution.analyzed
+      val resolved = plan.collectFirst { case r: ResolvedSQLProcedure => r }
+      assert(resolved.map(_.procedure.codeLiteral).contains("BEGIN SELECT 1; END"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS carried_proc")
+    }
+  }
+
+  test("DESCRIBE and SHOW CREATE reject nonexistent procedures") {
+    for (statement <- Seq("DESCRIBE PROCEDURE missing_proc",
+        "DESCRIBE PROCEDURE EXTENDED missing_proc", "SHOW CREATE PROCEDURE missing_proc")) {
+      assert(intercept[AnalysisException] {
+        sql(statement)
+      }.getCondition == "UNRESOLVED_ROUTINE")
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE escapes comments and handles no parameters") {
+    val catalog = spark.sessionState.catalog
+    val procedure = StoredProcedureDefinition(ident, None, "BEGIN END", Some("it's \\ tricky"),
+      None, Map.empty)
+    catalog.createProcedure(procedure, ignoreIfExists = false)
+    try {
+      val ddl = sql("SHOW CREATE PROCEDURE ddl_proc").collect().head.getString(0)
+      assert(ddl.contains("`ddl_proc`()"))
+      catalog.dropProcedure(ident, ignoreIfNotExists = false)
+      sql(ddl)
+      assert(catalog.getProcedure(ident).comment == procedure.comment)
+      assert(sql("SHOW CREATE PROCEDURE ddl_proc").collect().head.getString(0) == ddl)
+    } finally {
+      catalog.dropProcedure(ident, ignoreIfNotExists = true)
+    }
+  }
+
+  test("SHOW PROCEDURES is scoped to the requested database") {
+    sql("CREATE SCHEMA procedure_listing")
+    try {
+      sql("CREATE PROCEDURE procedure_listing.ddl_proc() BEGIN END")
+      checkAnswer(sql("SHOW PROCEDURES IN default"), Nil)
+      checkAnswer(sql("SHOW PROCEDURES FROM procedure_listing"),
+        Row("spark_catalog", Seq("procedure_listing"), "procedure_listing", "ddl_proc"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS procedure_listing.ddl_proc")
+      sql("DROP SCHEMA procedure_listing")
     }
   }
 

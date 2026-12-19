@@ -29,8 +29,8 @@ import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{CurrentNamespace,
   GlobalTempView, LocalTempView, PersistedView,
   SchemaEvolution, SchemaTypeEvolution, UnresolvedAttribute,
-  UnresolvedIdentifier, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedProcedure,
-  UnresolvedTableOrViewSearchPathMode}
+  UnresolvedIdentifier, UnresolvedNamespace, UnresolvedPartitionSpec,
+  UnresolvedProcedure, UnresolvedTableOrViewSearchPathMode}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
 import org.apache.spark.sql.catalyst.parser._
@@ -1761,8 +1761,18 @@ class SparkSqlAstBuilder extends AstBuilder {
 
   override def visitDescribeProcedure(
       ctx: DescribeProcedureContext): LogicalPlan = withOrigin(ctx) {
+    // The EXTENDED form describes SQL stored procedures.
+    if (ctx.EXTENDED != null) checkSqlStoredProcedureEnabled()
     withIdentClause(ctx.identifierReference(), procIdentifier =>
-      DescribeProcedureCommand(UnresolvedProcedure(procIdentifier)))
+      DescribeProcedureCommand(
+        UnresolvedProcedure(procIdentifier), ctx.EXTENDED != null))
+  }
+
+  override def visitShowCreateProcedure(
+      ctx: ShowCreateProcedureContext): LogicalPlan = withOrigin(ctx) {
+    checkSqlStoredProcedureEnabled()
+    withIdentClause(ctx.identifierReference(), procIdentifier =>
+      ShowCreateProcedureCommand(UnresolvedProcedure(procIdentifier)))
   }
 
   override def visitCreatePipelineInsertIntoFlow(
