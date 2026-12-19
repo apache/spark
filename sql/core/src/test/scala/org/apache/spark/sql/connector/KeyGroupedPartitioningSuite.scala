@@ -31,7 +31,7 @@ import org.apache.spark.sql.connector.distributions.{Distribution, Distributions
 import org.apache.spark.sql.connector.expressions._
 import org.apache.spark.sql.connector.expressions.Expressions._
 import org.apache.spark.sql.connector.read.{HasPartitionKey, Scan, ScanBuilder}
-import org.apache.spark.sql.execution.{RDDScanExec, SparkPlan}
+import org.apache.spark.sql.execution.{RDDScanExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
@@ -2323,6 +2323,240 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
             assert(shuffles.nonEmpty, "SPJ should not be triggered")
           }
         }
+    }
+  }
+
+  private def createOrderedTable(
+      table: String,
+      columns: Array[Column],
+      partitions: Array[Transform],
+      ordering: Array[String]): Unit = {
+    val sortOrders = ordering.map(c => sort(FieldReference(c), SortDirection.ASCENDING))
+    catalog.createTable(Identifier.of(Array("ns"), table),
+      columns, partitions, emptyProps, Distributions.unspecified(), sortOrders, None, None,
+      numRowsPerSplit = 1)
+  }
+
+  test("SPARK-62930: a reduce drops the ordering the source reports") {
+    // `bucket(8, id)` reports `[id]`, with one split per key: 8 -> 0, 4 -> 4, 9 -> 1, 5 -> 5.
+    // Reduced onto `bucket(4, id)`, the task of key 0 reads id 8 and then id 4, so `[id]` no
+    // longer holds there, and the join has to sort that side.
+    createOrderedTable("l8", Array(Column.create("id", LongType)), Array(bucket(8, "id")),
+      Array("id"))
+    createTable("r4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    Seq("l8", "r4").foreach { table =>
+      sql(s"INSERT INTO testcat.ns.$table VALUES (8), (4), (9), (5)")
+    }
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+        val df = sql(
+          s"""
+             |${selectWithMergeJoinHint("l8", "r4")}
+             |l8.id FROM testcat.ns.l8 JOIN testcat.ns.r4 ON l8.id = r4.id
+             |""".stripMargin)
+        checkAnswer(df, Seq(4L, 5L, 8L, 9L).map(Row(_)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          "SPJ should be triggered")
+        val l8Scan = collectScans(df.queryExecution.executedPlan)
+          .filter(_.table.name() == "testcat.ns.l8")
+        assert(l8Scan.size == 1 && l8Scan.head.outputOrdering.isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62930: a projection onto a subset of the partition keys keeps the ordering " +
+      "on the kept key") {
+    // The join on `a` projects `[a, b]` onto `[a]`, so a task reads the splits of `(1, 1)` and
+    // `(1, 2)` one after the other. `[a, c]` holds within each split, but only `[a]` holds across
+    // them, and that is all the join needs.
+    val abc = Array(Column.create("a", LongType), Column.create("b", LongType),
+      Column.create("c", LongType))
+    createOrderedTable("l", abc, Array(identity("a"), identity("b")), Array("a", "c"))
+    sql("INSERT INTO testcat.ns.l VALUES (1, 1, 5), (1, 2, 3), (2, 1, 7), (2, 2, 6)")
+    createTable("r", abc, Array(identity("a"), identity("b")))
+    sql("INSERT INTO testcat.ns.r VALUES (1, 1, 0), (2, 1, 0)")
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_JOIN_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+        val df = sql(
+          s"""
+             |${selectWithMergeJoinHint("l", "r")}
+             |l.a, l.b, l.c, r.b FROM testcat.ns.l JOIN testcat.ns.r ON l.a = r.a
+             |""".stripMargin)
+        // `b` is read on both sides: a scan that prunes a partition column reports no partitioning.
+        checkAnswer(df, Seq(Row(1L, 1L, 5L, 1L), Row(1L, 2L, 3L, 1L), Row(2L, 1L, 7L, 1L),
+          Row(2L, 2L, 6L, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          "SPJ should be triggered")
+        val lScan = collectScans(df.queryExecution.executedPlan)
+          .filter(_.table.name() == "testcat.ns.l")
+        assert(lScan.size == 1 &&
+          lScan.head.outputOrdering.flatMap(_.child.references.map(_.name)) == Seq("a"))
+        val sortedTables = collect(df.queryExecution.executedPlan) { case s: SortExec => s }
+          .flatMap(collectScans(_).map(_.table.name()))
+        assert(!sortedTables.contains("testcat.ns.l"), "the join should not sort l")
+      }
+    }
+  }
+
+  test("SPARK-62930: a projected side keeps its ordering only where a task reads one split") {
+    // The join on `a` and `c` projects `l` from `[a, b]` onto `[a]`, and `l` reports `[a, c]`.
+    // Without partial clustering, a task reads the splits of `(1, 1)` and `(1, 2)`, so only `[a]`
+    // holds and the join has to sort `l`. With it, the side the join does not replicate reads a
+    // single split in a task, so `[a, c]` still holds there. The replicated side reads all the
+    // splits of a key in a task, so it keeps only `[a]`. The side on the right is replicated here.
+    val abc = Array(Column.create("a", LongType), Column.create("b", LongType),
+      Column.create("c", LongType))
+    createOrderedTable("l", abc, Array(identity("a"), identity("b")), Array("a", "c"))
+    sql("INSERT INTO testcat.ns.l VALUES (1, 1, 5), (1, 2, 3), (2, 1, 7), (2, 2, 6)")
+    createTable("r", abc, Array(identity("a")))
+    sql("INSERT INTO testcat.ns.r VALUES (1, 0, 5), (1, 0, 3), (2, 0, 7), (2, 0, 6)")
+    val lJoinR = "l.a, l.b, l.c FROM testcat.ns.l JOIN testcat.ns.r ON l.a = r.a AND l.c = r.c"
+    val rJoinL = "l.a, l.b, l.c FROM testcat.ns.r JOIN testcat.ns.l ON r.a = l.a AND r.c = l.c"
+    Seq(
+      // (partially clustered, the join, whether `l` is replicated, `l`'s ordering)
+      (false, selectWithMergeJoinHint("l", "r") + lJoinR, false, Seq("a")),
+      (true, selectWithMergeJoinHint("l", "r") + lJoinR, false, Seq("a", "c")),
+      (true, selectWithMergeJoinHint("r", "l") + rJoinL, true, Seq("a"))
+    ).foreach { case (partiallyClustered, query, replicated, expected) =>
+      Seq(true, false).foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key ->
+              partiallyClustered.toString,
+            SQLConf.V2_BUCKETING_ALLOW_JOIN_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+          val df = sql(query)
+          checkAnswer(df, Seq(Row(1L, 1L, 5L), Row(1L, 2L, 3L), Row(2L, 1L, 7L), Row(2L, 2L, 6L)))
+          val plan = df.queryExecution.executedPlan
+          assert(collectAllShuffles(plan).isEmpty, "SPJ should be triggered")
+          val lScan = collectScans(plan).filter(_.table.name() == "testcat.ns.l")
+          assert(lScan.size == 1)
+          assert(lScan.head.spjParams.applyPartialClustering == partiallyClustered &&
+            lScan.head.spjParams.replicatePartitions == replicated,
+            s"test setup: l is ${if (replicated) "" else "not "}replicated")
+          assert(lScan.head.outputOrdering.flatMap(_.child.references.map(_.name)) == expected)
+          val sortedTables = collect(plan) { case s: SortExec => s }
+            .flatMap(collectScans(_).map(_.table.name()))
+          assert(sortedTables.contains("testcat.ns.l") == (expected == Seq("a")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62930: a projection for a one-side shuffle keeps only the ordering on the kept key") {
+    // `u` is not partitioned, so it is shuffled onto the layout of `l`, which is projected from
+    // `[a, b]` onto `[a]` with no common partition values. A task reads the splits of `(1, 1)` and
+    // `(1, 2)`, so only `[a]` of the reported `[a, c]` holds, and the join has to sort `l`.
+    val abc = Array(Column.create("a", LongType), Column.create("b", LongType),
+      Column.create("c", LongType))
+    createOrderedTable("l", abc, Array(identity("a"), identity("b")), Array("a", "c"))
+    sql("INSERT INTO testcat.ns.l VALUES (1, 1, 5), (1, 2, 3), (2, 1, 7), (2, 2, 6)")
+    createTable("u", abc, Array.empty)
+    sql("INSERT INTO testcat.ns.u VALUES (1, 0, 5), (1, 0, 3), (2, 0, 7), (2, 0, 6)")
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_JOIN_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+        val df = sql(
+          s"""
+             |${selectWithMergeJoinHint("l", "u")}
+             |l.a, l.b, l.c FROM testcat.ns.l JOIN testcat.ns.u ON l.a = u.a AND l.c = u.c
+             |""".stripMargin)
+        checkAnswer(df, Seq(Row(1L, 1L, 5L), Row(1L, 2L, 3L), Row(2L, 1L, 7L), Row(2L, 2L, 6L)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).size == 1, "only u should be shuffled")
+        val lScan = collectScans(plan).filter(_.table.name() == "testcat.ns.l")
+        assert(lScan.size == 1 && lScan.head.spjParams.joinKeyPositions.isDefined,
+          "test setup: l is projected")
+        assert(lScan.head.outputOrdering.flatMap(_.child.references.map(_.name)) == Seq("a"))
+        val sortedTables = collect(plan) { case s: SortExec => s }
+          .flatMap(collectScans(_).map(_.table.name()))
+        assert(sortedTables.contains("testcat.ns.l"))
+      }
+    }
+  }
+
+  test("SPARK-62930: a projection onto all the partition keys keeps the ordering the source " +
+      "reports") {
+    // With `allowJoinKeysSubsetOfPartitionKeys` on, a join on every partition key still projects
+    // the keys, onto all of them. A task then reads the splits of a single key, so `[id]` holds
+    // and neither side needs a sort.
+    Seq("l8", "r8").foreach { table =>
+      createOrderedTable(table, Array(Column.create("id", LongType)), Array(bucket(8, "id")),
+        Array("id"))
+      sql(s"INSERT INTO testcat.ns.$table VALUES (8), (4), (9), (5)")
+    }
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_JOIN_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+        val df = sql(
+          s"""
+             |${selectWithMergeJoinHint("l8", "r8")}
+             |l8.id FROM testcat.ns.l8 JOIN testcat.ns.r8 ON l8.id = r8.id
+             |""".stripMargin)
+        checkAnswer(df, Seq(4L, 5L, 8L, 9L).map(Row(_)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, "SPJ should be triggered")
+        assert(collectScans(plan).forall(_.outputOrdering.nonEmpty))
+        assert(collect(plan) { case s: SortExec => s }.isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62930: an enclosing join's reduce drops the ordering of a scan under an inner " +
+      "join") {
+    // The inner join pairs `a8` and `c8` on `bucket(8, id)`, and `a8` reports `[id]`, so the
+    // inner join does not sort `a8`. The enclosing join then reduces both onto `bucket(4, id)`, so
+    // a task of `a8` reads id 8 and then id 4, and the inner join has to sort `a8` after all.
+    createOrderedTable("a8", Array(Column.create("id", LongType)), Array(bucket(8, "id")),
+      Array("id"))
+    createTable("c8", Array(Column.create("id", LongType)), Array(bucket(8, "id")))
+    createTable("b4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    Seq("a8", "c8", "b4").foreach { table =>
+      sql(s"INSERT INTO testcat.ns.$table VALUES (8), (4), (9), (5)")
+    }
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+        val df = sql(
+          s"""
+             |${selectWithMergeJoinHint("x", "b4")}
+             |x.id FROM (
+             |  ${selectWithMergeJoinHint("a8", "c8")}
+             |  a8.id FROM testcat.ns.a8 JOIN testcat.ns.c8 ON a8.id = c8.id) x
+             |JOIN testcat.ns.b4 ON x.id = b4.id
+             |""".stripMargin)
+        checkAnswer(df, Seq(4L, 5L, 8L, 9L).map(Row(_)))
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).isEmpty, "SPJ should be triggered")
+        val a8Scan = collectScans(plan).filter(_.table.name() == "testcat.ns.a8")
+        assert(a8Scan.size == 1 && a8Scan.head.outputOrdering.isEmpty)
+        // The sorts right above a scan, below any join. `a8` has one now.
+        val sortedTables = collect(plan) {
+          case s: SortExec if s.find(_.isInstanceOf[SortMergeJoinExec]).isEmpty => s
+        }.flatMap(collectScans(_).map(_.table.name()))
+        assert(sortedTables.contains("testcat.ns.a8"), "the inner join should sort a8")
+      }
     }
   }
 
