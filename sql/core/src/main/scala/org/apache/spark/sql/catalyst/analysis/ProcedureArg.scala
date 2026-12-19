@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.expressions.VariableReference
 
-/** A scalar CALL argument and, for future writeback, the caller's resolved variable. */
+/** A scalar CALL argument and, for output parameters, the caller's resolved variable. */
 sealed trait ProcedureArg
 
 case class ScalarProcedureArg(

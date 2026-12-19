@@ -54,6 +54,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, ResolveDefaultColumns}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
 import org.apache.spark.sql.types.{DataType, Metadata, NullType, StringHelper, StringType, StructType}
 
@@ -84,14 +85,17 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
    */
   object ProcedureArgumentCoercion extends Rule[LogicalPlan] {
     override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-      case c @ Call(procedure: BoundProcedureReference, args, _) if c.resolved =>
+      case c @ Call(procedure: BoundProcedureReference, args, _, _) if c.resolved =>
+        val sqlProcedure = procedure.isInstanceOf[ResolvedBoundSQLProcedure]
         val coercedArgs = args.zip(procedure.parameters).map { case (arg, param) =>
-          implicitCast(arg, param.dataType()).orElse {
-            procedure match {
-              case _: ResolvedBoundSQLProcedure => adoptParameterCollation(arg, param.dataType())
-              case _ => None
-            }
-          }.getOrElse(arg)
+          if (sqlProcedure && param.mode() == ProcedureParameter.Mode.OUT) {
+            // The argument of an OUT parameter is a variable that is written, not an input.
+            arg
+          } else {
+            implicitCast(arg, param.dataType()).orElse {
+              if (sqlProcedure) adoptParameterCollation(arg, param.dataType()) else None
+            }.getOrElse(arg)
+          }
         }
         c.copy(args = coercedArgs)
     }

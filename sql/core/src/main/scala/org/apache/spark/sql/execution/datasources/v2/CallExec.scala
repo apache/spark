@@ -23,7 +23,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.ScalarProcedureArg
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow}
-import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, ScalarWritebackTarget}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
@@ -69,7 +69,8 @@ private[sql] case class CallExec(
     procedureName: String,
     procedure: BoundProcedure,
     args: Seq[Expression],
-    executionResult: CallExecutionResult) extends LeafV2CommandExec {
+    executionResult: CallExecutionResult,
+    writebackTargets: Seq[Option[ScalarWritebackTarget]] = Nil) extends LeafV2CommandExec {
 
   override protected def stringArgs: Iterator[Any] = Iterator(procedureName, args)
 
@@ -112,7 +113,14 @@ private[sql] case class CallExec(
   // connectors.
   private def toInternalRow(args: Seq[Expression]): InternalRow = procedure match {
     case _: SQLStoredProcedure =>
-      new GenericInternalRow(args.map(arg => ScalarProcedureArg(arg.eval())).toArray[Any])
+      val parameters = procedure.parameters
+      new GenericInternalRow(args.zipWithIndex.map { case (arg, index) =>
+        // An OUT parameter starts as NULL, and its argument is the variable of the caller that
+        // the procedure writes when it completes: it is not an input, so it is not evaluated.
+        val isOut = parameters(index).mode() == ProcedureParameter.Mode.OUT
+        val value = if (isOut) null else arg.eval()
+        ScalarProcedureArg(value, writebackTargets.lift(index).flatten.map(_.variable))
+      }.toArray[Any])
     case _ =>
       new GenericInternalRow(args.map(_.eval()).toArray)
   }
@@ -142,9 +150,13 @@ private[sql] object CallExec {
   def checkFoldable(
       procedureName: String,
       parameters: Seq[ProcedureParameter],
-      args: Seq[Expression]): Unit = {
+      args: Seq[Expression],
+      skipOutParameters: Boolean = false): Unit = {
     args.zip(parameters).foreach { case (arg, param) =>
-      if (!arg.foldable) {
+      // The argument of an OUT parameter of a SQL procedure is a variable that is written, not
+      // an input.
+      val isInput = !(skipOutParameters && param.mode() == ProcedureParameter.Mode.OUT)
+      if (isInput && !arg.foldable) {
         throw QueryCompilationErrors.nonFoldableArgumentError(
           procedureName, param.name, param.dataType)
       }

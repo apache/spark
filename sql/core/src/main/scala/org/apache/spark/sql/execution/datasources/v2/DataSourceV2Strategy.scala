@@ -1056,21 +1056,25 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         systemScope,
         pattern) :: Nil
 
-    case c @ Call(ResolvedBoundProcedure(catalog, ident, procedure), args, _) if c.execute =>
+    case c @ Call(ResolvedBoundProcedure(catalog, ident, procedure), args, _, _) if c.execute =>
       CallExec.checkFoldable(procedure, args)
       val name = V2TableUtil.toQualifiedName(catalog, ident)
       CallExec(name, procedure, args, new CallExecutionResult) :: Nil
 
     // A SQL procedure runs as a `CallExec` too, which passes its arguments wrapped. The legacy
     // config `spark.sql.legacy.runCallDuringAnalysis` runs it during analysis instead.
-    case c @ Call(bound: ResolvedBoundSQLProcedure, args, _) if c.execute =>
+    case c @ Call(bound: ResolvedBoundSQLProcedure, args, _, targets) if c.execute =>
       if (!SQLConf.get.getConf(SQLConf.SQL_SCRIPTING_ENABLED)) {
         throw SqlScriptingErrors.sqlScriptingNotEnabled(c.origin)
       }
       val procedure = SQLStoredProcedure.fromStoredProcedure(bound.procedure)
-      CallExec.checkFoldable(bound.procedureName, bound.parameters, args)
+      if (args.size != targets.size) {
+        throw SparkException.internalError("Missing scalar writeback targets for SQL procedure")
+      }
+      CallExec.checkFoldable(
+        bound.procedureName, bound.parameters, args, skipOutParameters = true)
       val name = V2TableUtil.toQualifiedName(bound.catalog, bound.ident)
-      CallExec(name, procedure, args, new CallExecutionResult) :: Nil
+      CallExec(name, procedure, args, new CallExecutionResult, targets) :: Nil
 
     // An optimizer rule such as `ExtractPythonUDFs` can put an operator under a `Call` to evaluate
     // an argument, which then reads that operator's output and does not fold. Invoking the
