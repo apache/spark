@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 
 /**
@@ -30,7 +30,7 @@ import org.apache.spark.sql.execution.joins.ShuffledJoin
  * A SinglePartition candidate can extend the candidate chain into its child.
  *
  * Pipelined exchanges remain inline rather than becoming ShuffleQueryStageExec nodes, so they
- * give up AQE coalescing and skew optimization. If any shuffle would remain regular, skip the
+ * give up AQE coalescing and skew optimization. Regular prefixes not cut by a policy block the
  * rewrite: a mixed plan can lose its materialized outputs between actions, and the pipelined
  * group cannot recover those outputs. Reused exchanges and unsupported consumers also retain
  * regular execution. The shared environment gate excludes streaming, RDD and cache boundaries.
@@ -87,12 +87,15 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
       case s: ShuffleExchangeExec =>
         (!s.pipelined && !toFlip.contains(s.id)) || hasRegularPrefix(s.child)
       case _: CTEReuseQueryStageExec | _: CTEReuseExchange => true
+      case q: ShuffleQueryStageExec if q.isMaterialized &&
+          q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier) => false
       case q: QueryStageExec => hasRegularPrefix(q.plan)
       case r: ReusedExchangeExec => hasRegularPrefix(r.child)
       case other => other.children.exists(hasRegularPrefix)
     }
     if (hasRegularPrefix(plan)) return plan
-    if (!PipelinedShuffleEligibility.fitsLocalCapacity(plan, toFlip.toSet)) return plan
+    val ids = PipelinedExchangePlacementPolicy.localSuffix(plan, toFlip.toSet, isAdaptive = true)
+    if (ids.isEmpty || !PipelinedShuffleEligibility.fitsLocalCapacity(plan, ids)) return plan
 
     // transformDown, NOT transformUp: candidates can be nested (a SinglePartition candidate
     // above a hash candidate). transformUp rebuilds children first, so by the time it
@@ -101,7 +104,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     // dropped -- leaving a regular exchange above a pipelined one, which the scheduler then
     // rejects. transformDown hands each candidate to the pattern before its subtree is
     // rebuilt, so both nested flips apply.
-    PipelinedShuffleEligibility.markExchanges(plan)(s => toFlip.contains(s.id))
+    PipelinedShuffleEligibility.markExchanges(plan)(s => ids(s.id))
   }
 
   private def isCandidate(s: ShuffleExchangeExec, shared: Set[SparkPlan]): Boolean =
