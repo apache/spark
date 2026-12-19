@@ -999,6 +999,22 @@ class ConstantPropagationSuite extends PlanTest {
       // Also after a cast of a boolean to a number, after `x = 2` folds `x > 0` away.
       val toInt = Cast($"f", IntegerType, evalMode = EvalMode.ANSI)
       checkOrdered(relation, $"x" > 0 && toInt > 0 && $"x" === 2, toInt > 0 && $"x" === 2)
+      // A conjunct with such a cast is no longer folded as a whole with the constants in, but its
+      // operands under the cast are rewritten, as for the same conjunct without the cast. Here
+      // `10 / i` fails to fold with `i = 0` in, so where `10 / zero` makes the condition fail to
+      // fold, the conjunct is kept, though with all of the constants in it folds to TRUE, and the
+      // equalities go first.
+      val conjunct = ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1
+      val withZero = projected.select($"s", $"id", $"x", $"i", Literal(0.0).as("zero"))
+      checkOrdered(withZero,
+        $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L && conjunct &&
+          $"i" === 0 && $"id" === 7L,
+        $"i" === 0 && $"id" === 7L && $"x".cast(DoubleType) > Literal(10.0) / $"zero" &&
+          $"x" > 0L && conjunct)
+      // Where the condition folds, it is still replaced with what it folds to, without the
+      // conjunct.
+      checkOrdered(projected, $"x" > 0L && conjunct && $"i" === 0 && $"id" === 7L,
+        $"id" === 7L && $"x" > 0L && $"i" === 0)
     }
   }
 

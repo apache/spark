@@ -643,7 +643,8 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       }
     }
     // Like a numeric up-cast to such a decimal, it raises only if the configuration is off when it
-    // runs. The types, and so the casts and their generated code, can only be built with it on.
+    // runs. The types, and so the casts, can only be built with it on; their code is also generated
+    // with it on here, though that works with it off too.
     val (toNegativeScale, upCast, negativeScaleValue) = withSQLConf(
         SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
       (cast(BoundReference(0, BooleanType, nullable = false), DecimalType(3, -2), EvalMode.ANSI),
