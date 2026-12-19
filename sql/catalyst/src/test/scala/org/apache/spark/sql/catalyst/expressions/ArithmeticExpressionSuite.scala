@@ -119,19 +119,23 @@ class ArithmeticExpressionSuite extends SparkFunSuite with ExpressionEvalHelper 
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       checkErrorInExpression[SparkArithmeticException](
         UnaryMinus(Literal(Long.MinValue)), "ARITHMETIC_OVERFLOW",
-        Map("message" -> "overflow", "alternative" -> "",
+        Map("message" -> "overflow",
+          "alternative" -> " Use 'try_negative' to tolerate overflow and return NULL instead.",
           "config" -> toSQLConf(SqlApiConf.ANSI_ENABLED_KEY)))
       checkErrorInExpression[SparkArithmeticException](
         UnaryMinus(Literal(Int.MinValue)), "ARITHMETIC_OVERFLOW",
-        Map("message" -> "overflow", "alternative" -> "",
+        Map("message" -> "overflow",
+          "alternative" -> " Use 'try_negative' to tolerate overflow and return NULL instead.",
           "config" -> toSQLConf(SqlApiConf.ANSI_ENABLED_KEY)))
       checkErrorInExpression[SparkArithmeticException](
         UnaryMinus(Literal(Short.MinValue)), "ARITHMETIC_OVERFLOW",
-        Map("message" -> "overflow", "alternative" -> "",
+        Map("message" -> "overflow",
+          "alternative" -> " Use 'try_negative' to tolerate overflow and return NULL instead.",
           "config" -> toSQLConf(SqlApiConf.ANSI_ENABLED_KEY)))
       checkErrorInExpression[SparkArithmeticException](
         UnaryMinus(Literal(Byte.MinValue)), "ARITHMETIC_OVERFLOW",
-        Map("message" -> "overflow", "alternative" -> "",
+        Map("message" -> "overflow",
+          "alternative" -> " Use 'try_negative' to tolerate overflow and return NULL instead.",
           "config" -> toSQLConf(SqlApiConf.ANSI_ENABLED_KEY)))
       checkEvaluation(UnaryMinus(positiveShortLit), (- positiveShort).toShort)
       checkEvaluation(UnaryMinus(negativeShortLit), (- negativeShort).toShort)
@@ -597,7 +601,11 @@ class ArithmeticExpressionSuite extends SparkFunSuite with ExpressionEvalHelper 
     )
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
       minValues.foreach { v =>
-        checkExceptionInExpression[ArithmeticException](Abs(v), "overflow")
+        checkErrorInExpression[SparkArithmeticException](
+          Abs(v), "ARITHMETIC_OVERFLOW",
+          Map("message" -> "overflow",
+            "alternative" -> " Use 'try_abs' to tolerate overflow and return NULL instead.",
+            "config" -> toSQLConf(SqlApiConf.ANSI_ENABLED_KEY)))
       }
     }
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
