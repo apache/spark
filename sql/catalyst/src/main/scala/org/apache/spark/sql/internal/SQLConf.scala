@@ -7858,6 +7858,23 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val UPDATE_OUTER_REFERENCES_OVER_PROJECTS_ENABLED =
+    buildConf("spark.sql.analyzer.updateOuterReferencesOverProjects.enabled")
+      .internal()
+      .doc("When true, the analyzer also points the outer references of a correlated subquery " +
+        "in a filter over Projects, and the Generates of the generators they select, that end " +
+        "at an Aggregate, such as the HAVING filter of a query whose SELECT list references a " +
+        "lateral column alias, at the outputs of those Projects when the Projects cannot " +
+        "evaluate them as written, such as aggregates of the outer query and renamed grouping " +
+        "columns. It also records the updated outer references as the outer attributes of the " +
+        "subquery, which it does for a filter directly over an Aggregate when those attributes " +
+        "read a column that the Aggregate does not output. When false, the analyzer handles " +
+        "these subqueries as in earlier releases.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val OPTIMIZE_ONE_ROW_RELATION_SUBQUERY =
     buildConf("spark.sql.optimizer.optimizeOneRowRelationSubquery")
       .internal()
