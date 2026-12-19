@@ -658,6 +658,49 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     verifySqlScriptResult(script, Seq(Seq(Row(10))))
   }
 
+  test("handler lookup skips handlers suspended outside the current handler's scope") {
+    val script = """
+      |BEGIN
+      |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 1;
+      |  BEGIN
+      |    DECLARE EXIT HANDLER FOR CAST_INVALID_INPUT SELECT 1 / 0;
+      |    BEGIN
+      |      DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+      |      BEGIN
+      |        DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 2;
+      |        SELECT CAST('bad' AS INT);
+      |      END;
+      |      SELECT 1 / 0;
+      |    END;
+      |  END;
+      |END
+      |""".stripMargin
+    // The division in the CAST handler is not enclosed by the handler that returns 2: only the
+    // outermost handler can catch it.
+    verifySqlScriptResult(script, Seq(Seq(Row(1))))
+  }
+
+  test("an error raised by a handler in a procedure reaches the handler of the caller") {
+    val caller = procedureBody("""
+      |BEGIN
+      |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT 1 AS caller_handler;
+      |  SELECT 100;
+      |  SELECT 200;
+      |END
+      |""".stripMargin)
+    val sse = new SqlScriptingExecution(caller, spark, Map.empty)
+    sse.withContextManager {
+      assert(sse.getNextResult.get.collect().toSeq == Seq(Row(100)))
+      appendProcedure("""
+        |BEGIN
+        |  DECLARE EXIT HANDLER FOR CAST_INVALID_INPUT SELECT 1 / 0;
+        |  SELECT CAST('bad' AS INT);
+        |END
+        |""".stripMargin, procedureSpec(Mode.IN, 0))
+      assert(drain(sse) == Seq(Seq(Row(1))))
+    }
+  }
+
   test("handler frame exit cleans up its open cursors") {
     withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
       val body = procedureBody("""

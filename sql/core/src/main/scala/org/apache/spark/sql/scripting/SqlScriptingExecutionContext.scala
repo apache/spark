@@ -256,7 +256,16 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
           frame.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE)) {
         removeFramesFrom(index)
       }
-      index -= 1
+      // The body of a handler is looked up from the frame its handler was invoked from. The
+      // handlers of the frames suspended in between do not enclose it. A procedure or script
+      // frame continues in the frame below it, which called it.
+      val invoker = frame.frameType match {
+        case SqlScriptingFrameType.EXIT_HANDLER | SqlScriptingFrameType.CONTINUE_HANDLER =>
+          frame.invokedFrom.map(from => frames.indexWhere(_ eq from))
+            .filter(i => i >= 0 && i < index)
+        case _ => None
+      }
+      index = invoker.getOrElse(index - 1)
     }
     None
   }
