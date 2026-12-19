@@ -45,6 +45,18 @@ object GroupingAnalyticsTransformer extends SQLConfHelper with AliasHelper {
   val GRAND_TOTAL_AGGREGATE_TAG = TreeNodeTag[Unit]("grandTotalAggregate")
 
   /**
+   * Marks `to` with [[GRAND_TOTAL_AGGREGATE_TAG]] if `from` has it. A rule that replaces a lowered
+   * grand-total [[Aggregate]] by a new one must keep the marker, or a grouping function above the
+   * new node fails as over an aggregate without GROUP BY. Only this tag is carried: the other tags
+   * of `from`, such as a plan id, belong to the node that replaces `from` in the plan.
+   */
+  def copyGrandTotalAggregateTag(from: Aggregate, to: Aggregate): Unit = {
+    if (from.getTagValue(GRAND_TOTAL_AGGREGATE_TAG).isDefined) {
+      to.setTagValue(GRAND_TOTAL_AGGREGATE_TAG, ())
+    }
+  }
+
+  /**
    * Transform a grouping analytics operation (CUBE/ROLLUP/GROUPING SETS) into an [[Expand]]
    * followed by an [[Aggregate]] operator.
    *

@@ -147,6 +147,53 @@ class AnalysisConfOverrideSuite extends SharedSparkSession {
     }
   }
 
+  gridTest("view and SQL function bodies follow the session value of the config that evaluates " +
+      "HAVING before window functions")(Seq(true, false)) { memoize =>
+    val key = SQLConf.HAVING_BEFORE_WINDOW_FUNCTIONS.key
+    // With the config on, HAVING removes the grand total of the ROLLUP before RANK() and
+    // COUNT(*) OVER () see the groups; with the config off, the window functions also see it.
+    val ranked =
+      """SELECT region, SUM(amount) AS revenue,
+        |       RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk,
+        |       COUNT(*) OVER () AS cnt
+        |FROM VALUES ('east', 100), ('east', 50), ('west', 80), ('north', 60) AS t(region, amount)
+        |GROUP BY ROLLUP(region)
+        |HAVING region IS NOT NULL""".stripMargin
+    def checkBodies(enabled: Boolean): Unit = {
+      val viewRows = if (enabled) {
+        Seq(Row("east", 150L, 1, 3L), Row("west", 80L, 2, 3L), Row("north", 60L, 3, 3L))
+      } else {
+        Seq(Row("east", 150L, 2, 4L), Row("west", 80L, 3, 4L), Row("north", 60L, 4, 4L))
+      }
+      checkAnswer(spark.table("ranked_regions_temp_view"), viewRows)
+      checkAnswer(spark.table("ranked_regions_view"), viewRows)
+      // The number of groups that COUNT(*) OVER () sees.
+      checkAnswer(spark.sql("SELECT ranked_regions_func()"), Row(if (enabled) 3L else 4L))
+    }
+
+    withSQLConf(
+        key -> "true",
+        SQLConf.ANALYZER_MEMOIZE_RETAINED_RESOLUTION_CONFIGS.key -> memoize.toString) {
+      withTempView("ranked_regions_temp_view") {
+        withView("ranked_regions_view") {
+          withUserDefinedFunction("ranked_regions_func" -> true) {
+            spark.sql(s"CREATE TEMPORARY VIEW ranked_regions_temp_view AS $ranked")
+            spark.sql(s"CREATE VIEW ranked_regions_view AS $ranked")
+            spark.sql("CREATE TEMPORARY FUNCTION ranked_regions_func() RETURNS BIGINT " +
+              s"RETURN (SELECT MAX(cnt) FROM ($ranked))")
+            checkBodies(enabled = true)
+
+            spark.sql(s"SET $key=false")
+            checkBodies(enabled = false)
+
+            spark.sql(s"SET $key=true")
+            checkBodies(enabled = true)
+          }
+        }
+      }
+    }
+  }
+
   testOverride("simple plan") { case (key, value) =>
     ValidateConfOverrideRule.withConfValidationEnabled(key, value) {
       spark.sql("SELECT * FROM TaBlE")
