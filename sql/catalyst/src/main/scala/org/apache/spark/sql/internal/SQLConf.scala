@@ -4926,8 +4926,9 @@ object SQLConf {
         "with a fractional part, such as a time, to an integral type, or to a DECIMAL with " +
         "fewer fractional digits than its input; and by 2^-23 of a bound on the values " +
         "rounded, about twice the largest of them, for each cast to FLOAT and each FLOAT " +
-        "addition or subtraction. The checkpoint pins the value across restarts. Checkpoints " +
-        "written without this setting restore true.")
+        "addition or subtraction. When true, a join also never evicts the state of an input " +
+        "without a watermark of its own, as in Spark 4.4 and earlier. The checkpoint pins the " +
+        "value across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -4962,8 +4963,10 @@ object SQLConf {
         "global watermark, an input has a cutoff only when a conjunct that, written as " +
         "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
         "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
-        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
-        "across restarts. Checkpoints written without this setting restore true.")
+        "join's included, has an event time but no such cutoff. When true, a join also never " +
+        "evicts the state of an input without a watermark of its own, as in Spark 4.4 and " +
+        "earlier. The checkpoint pins the value across restarts. Checkpoints written without " +
+        "this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -4999,10 +5002,11 @@ object SQLConf {
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
-        "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
-        "TIMESTAMP, is evicted by a scan of its whole state in every micro-batch, and so is a " +
-        "left input that a new checkpoint evicts by the right input's watermarked key at another " +
-        "position. NOTE: version 1 is DEPRECATED and should not be explicitly set by users.")
+        "evicts by a TIMESTAMP column other than its event time, by a column cast to " +
+        "TIMESTAMP, or an input without a watermark of its own, is evicted by a scan of its " +
+        "whole state in every micro-batch, and so is a left input that a new checkpoint evicts " +
+        "by the right input's watermarked key at another position. NOTE: version 1 is " +
+        "DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
@@ -5068,24 +5072,24 @@ object SQLConf {
       .doc("When true, a streaming query in which an operator that drops late rows follows a " +
         "stream-stream join, and the operator's event time can come from an input of the join " +
         "that has a watermark but no state cutoff on that event time, only logs a warning " +
-        "instead of failing. Such an input is either never evicted or evicted by another of " +
-        "its TIMESTAMP columns, or by one of its columns cast to TIMESTAMP, that the join " +
-        "condition bounds, so that its state keeps rows of any event time: the join keys have " +
-        "no watermark, and either no range condition bounds its event time by the other " +
-        "input's watermark or its event time is only inside a struct, array or map column. " +
-        "Such a query can drop joined rows " +
-        "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
-        "not checked: when that key is the input's event-time column plus one constant that " +
-        "moves it forward, the join's output watermark accounts for the shift, and other keys " +
-        "are not checked yet, except a left input that a new checkpoint evicts by the right " +
-        "input's watermarked key at another position, which this conf also lowers to a " +
-        "warning. For a checkpoint that keeps the join reporting the watermark itself for a " +
-        "key that is the input's event-time column plus one constant that moves it forward, the " +
-        "check logs a warning that says to start the query from a new checkpoint location. The " +
-        "checkpoint " +
-        "records the session value, false by default, and pins it across restarts. A checkpoint " +
-        "written before this conf existed restores true, so that a query restarted from it " +
-        "keeps running.")
+        "instead of failing. The join keys of such an input have no watermark, and one of the " +
+        "following holds: the join never evicts the input, as no range condition gives it a " +
+        "cutoff from the other input's watermark; the join evicts the input only by another " +
+        "column, or by a column cast to TIMESTAMP, which the condition bounds, so its state " +
+        "keeps rows of any event time; or the " +
+        "input's event time is only inside a struct, array or map column, which eviction does " +
+        "not use. Such a query can drop joined rows as late. Whatever this conf's value, an " +
+        "input evicted by a watermarked join key is not checked: when that key is the input's " +
+        "event-time column plus one constant that moves it forward, the join's output watermark " +
+        "accounts for the shift, and other keys are not checked yet, except a left input that a " +
+        "new checkpoint evicts by the right input's watermarked key at another position, which " +
+        "this conf also lowers to a warning. For a checkpoint that keeps the join reporting the " +
+        "watermark itself for a key that is the input's event-time column plus one constant " +
+        "that moves it forward, the check logs a warning that says to start the query from a " +
+        "new checkpoint location. The checkpoint records " +
+        "the session value, false by default, and pins it across restarts. A checkpoint written " +
+        "before this conf existed restores true, so that a query restarted from it keeps " +
+        "running.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
