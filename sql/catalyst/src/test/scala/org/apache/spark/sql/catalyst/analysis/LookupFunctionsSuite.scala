@@ -23,7 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.catalog.{CatalogDatabase, InMemoryCatalog, SessionCatalog}
+import org.apache.spark.sql.catalyst.catalog.{CatalogDatabase, CatalogFunction, InMemoryCatalog, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions.{Alias, ExpressionInfo}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -83,6 +83,9 @@ class LookupFunctionsSuite extends PlanTest {
       catalog.createDatabase(
         CatalogDatabase("default", "", new URI("loc"), Map.empty),
         ignoreIfExists = false)
+      externalCatalog.createFunction("default",
+        CatalogFunction(FunctionIdentifier("func", Some("default")), "test.Function", Nil))
+      externalCatalog.resetFunctionLookupCounts()
       new Analyzer(catalogManager)
     }
 
@@ -97,6 +100,7 @@ class LookupFunctionsSuite extends PlanTest {
     analyzer.LookupFunctions.apply(plan)
 
     assert(externalCatalog.getFunctionExistsCalledTimes == 1)
+    assert(externalCatalog.getFunctionCalledTimes == 1)
   }
 
   test("SPARK-23486: the lookupFunction for the Registered function check") {
@@ -271,13 +275,25 @@ class CustomerFunctionRegistry extends SimpleFunctionRegistry {
 
 class CustomInMemoryCatalog extends InMemoryCatalog {
   private var functionExistsCalledTimes: Int = 0
+  private var functionCalledTimes: Int = 0
 
   override def functionExists(db: String, funcName: String): Boolean = synchronized {
     functionExistsCalledTimes += 1
-    funcName != "undefined_fn"
+    super.functionExists(db, funcName)
+  }
+
+  override def getFunction(db: String, funcName: String): CatalogFunction = synchronized {
+    functionCalledTimes += 1
+    super.getFunction(db, funcName)
+  }
+
+  def resetFunctionLookupCounts(): Unit = {
+    functionExistsCalledTimes = 0
+    functionCalledTimes = 0
   }
 
   def getFunctionExistsCalledTimes: Int = functionExistsCalledTimes
+  def getFunctionCalledTimes: Int = functionCalledTimes
 }
 
 class CustomV2SessionCatalog(v1Catalog: SessionCatalog) extends FunctionCatalog {

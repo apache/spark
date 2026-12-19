@@ -38,7 +38,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{DATABASE_NAME, INCOMPATIBLE_TYPES, PROVIDER, SCHEMA, SCHEMA2, TABLE_NAME}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
+import org.apache.spark.sql.catalyst.analysis.{NoSuchFunctionException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
 import org.apache.spark.sql.catalyst.expressions._
@@ -1480,8 +1480,10 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   }
 
   override def getFunction(db: String, funcName: String): CatalogFunction = withClient {
-    requireFunctionExists(db, funcName)
-    client.getFunction(db, funcName)
+    client.getFunctionOption(db, funcName).getOrElse {
+      requireDbExists(db)
+      throw new NoSuchFunctionException(db, funcName)
+    }
   }
 
   override def functionExists(db: String, funcName: String): Boolean = withClient {
@@ -1493,6 +1495,12 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     requireDbExists(db)
     client.listFunctions(db, pattern)
   }
+
+  override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] =
+    withClient {
+      requireDbExists(db)
+      client.listFunctionsWithClass(db, pattern)
+    }
 
 }
 

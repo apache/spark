@@ -326,6 +326,22 @@ private[hive] trait HiveClient {
   /** Return the names of all functions that match the given pattern in the database. */
   def listFunctions(db: String, pattern: String): Seq[String]
 
+  /**
+   * List matching names in the given database, then fetch each matching function to read its
+   * class marker. The Hive client lists names only, so this costs one metastore call per match on
+   * top of the listing. Procedures created by other sessions have to stay hidden from function
+   * listings, which is why the marker is read. Clients and metastores that return full function
+   * records for a database and pattern (`getFunctionsRequest` with `returnNames = false`, Hive 4.1
+   * and later) could avoid the per-function calls; that is left as a follow-up.
+   */
+  def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
+    val names = listFunctions(db, pattern)
+    if (names.isEmpty) return Seq.empty
+    names.flatMap { name =>
+      getFunctionOption(db, name).map(f => name -> f.className)
+    }
+  }
+
   /** Add a jar into class loader */
   def addJar(path: String): Unit
 
