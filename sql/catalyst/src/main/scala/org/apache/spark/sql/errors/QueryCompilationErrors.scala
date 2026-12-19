@@ -858,6 +858,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       )
   }
 
+  def nestedSortOrderError(sortOrder: SortOrder): Throwable = {
+    new AnalysisException(
+      errorClass = "NESTED_SORT_ORDER",
+      messageParameters = Map("sortOrder" -> toSQLExpr(sortOrder.child)),
+      origin = sortOrder.origin)
+  }
+
   def nonDeterministicGroupingSetExpressionError(expr: Expression): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
