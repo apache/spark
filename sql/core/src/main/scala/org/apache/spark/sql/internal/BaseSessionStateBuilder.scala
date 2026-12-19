@@ -271,7 +271,7 @@ abstract class BaseSessionStateBuilder(
         CheckExternalLookupJoin +:
         CommandCheck +:
         CheckViewReferences +:
-        new MultiInsertReadAfterWriteCheck() +:
+        new MultiInsertReadAfterWriteCheck(session) +:
         ViewSyncSchemaToMetaStore +:
         customCheckRules
   }

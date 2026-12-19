@@ -17,15 +17,18 @@
 
 package org.apache.spark.sql
 
+import org.apache.hadoop.fs.Path
+
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Hex
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
+import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, Identifier, InMemoryPartitionTableCatalog, TableCatalog}
 import org.apache.spark.sql.execution.CommandResultExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.sources.{InsertableFileSource, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, SQLUserDefinedType, UserDefinedType}
 import org.apache.spark.tags.DataSourceV2Test
@@ -623,7 +626,8 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
 
   test("multi-insert rejects a clause that reads an earlier clause's target through a CTE") {
     withMultiInsertTables {
-      // A recursive CTE is not inlined into the clauses, which reference its definition.
+      // The check gets the plan after CheckAnalysis inlined the recursive CTE into each clause, so
+      // the second clause reads t1 in the anchor of the inlined UnionLoop.
       checkMultiInsertReadsEarlierTarget(
         """WITH RECURSIVE r(i) AS (SELECT i FROM t1 UNION ALL SELECT i + 10 FROM r WHERE i < 10)
           |FROM r
@@ -656,6 +660,16 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
         checkAnswer(spark.table("p"), Seq(Row(1, "a"), Row(2, "b")))
         checkAnswer(spark.table("snap"), Nil)
       }
+    }
+  }
+
+  test("multi-insert names the first of the earlier clauses that write the table a clause reads") {
+    withMultiInsertTables {
+      checkMultiInsertReadsEarlierTarget(
+        "FROM t2 INSERT INTO t1 SELECT i INSERT INTO t1 SELECT i + 1 " +
+          "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM t1)",
+        readingClause = 3,
+        writingClause = 1)
     }
   }
 
@@ -863,6 +877,213 @@ class FileSourceSQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSe
     }
   }
 
+  // An INSERT into a relation of a V1 source that is not a file source plans an
+  // InsertIntoDataSourceCommand, and INSERT OVERWRITE DIRECTORY with a data source plans an
+  // InsertIntoDataSourceDirCommand. Both hold their query outside of their children. A DSv2
+  // insert cannot share a multi-insert with them, as its output has other columns.
+  private def withInsertableSink(f: => Unit): Unit = {
+    withTempView("sink") {
+      sql(s"CREATE TEMPORARY VIEW sink (i INT) USING ${classOf[SimpleInsertSource].getName}")
+      f
+    }
+  }
+
+  test("multi-insert rejects an insertable relation clause that reads an earlier clause's target") {
+    withMultiInsertTables {
+      withInsertableSink {
+        checkMultiInsertReadsEarlierTarget(
+          "FROM t1 INSERT INTO t1 SELECT i INSERT INTO sink SELECT i",
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
+  test("multi-insert rejects a directory clause that reads an earlier clause's target") {
+    withMultiInsertTables {
+      withTempPath { dir =>
+        checkMultiInsertReadsEarlierTarget(
+          "FROM t1 INSERT INTO t1 SELECT i " +
+            s"INSERT OVERWRITE DIRECTORY '${dir.toURI}' USING parquet SELECT i",
+          readingClause = 2,
+          writingClause = 1)
+        assert(!dir.exists())
+      }
+    }
+  }
+
+  // CheckAnalysis inlines the recursive CTE into the first clause and drops its definition, while
+  // the second clause, whose query is outside of its children, keeps a reference to it.
+  private def recursiveCteMultiInsert(secondClause: String): String =
+    s"""WITH RECURSIVE r(i) AS (SELECT i FROM t1 UNION ALL SELECT i + 10 FROM r WHERE i < 10)
+       |FROM r
+       |INSERT INTO t1 SELECT i
+       |$secondClause
+       |""".stripMargin
+
+  test("multi-insert rejects an insertable relation clause that reads an earlier clause's target " +
+      "through a recursive CTE") {
+    withMultiInsertTables {
+      withInsertableSink {
+        checkMultiInsertReadsEarlierTarget(
+          recursiveCteMultiInsert("INSERT INTO sink SELECT i"),
+          readingClause = 2,
+          writingClause = 1)
+      }
+    }
+  }
+
+  test("multi-insert rejects a directory clause that reads an earlier clause's target through " +
+      "a recursive CTE") {
+    withMultiInsertTables {
+      withTempPath { dir =>
+        checkMultiInsertReadsEarlierTarget(
+          recursiveCteMultiInsert(
+            s"INSERT OVERWRITE DIRECTORY '${dir.toURI}' USING parquet SELECT i"),
+          readingClause = 2,
+          writingClause = 1)
+        assert(!dir.exists())
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a path that an earlier clause writes through a " +
+      "view without a table") {
+    withMultiInsertTables {
+      withTempPath { dir =>
+        spark.range(5, 6).selectExpr("CAST(id AS INT) AS i").write.parquet(dir.toURI.toString)
+        withTempView("pv") {
+          // An INSERT into the view plans an InsertIntoHadoopFsRelationCommand without a table,
+          // which names its target by the output path.
+          sql(s"CREATE TEMPORARY VIEW pv USING parquet OPTIONS (path '${dir.toURI}')")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("FROM t2 INSERT INTO pv SELECT i " +
+                "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM pv)")
+            },
+            condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+            sqlState = Some("42809"),
+            parameters = Map(
+              "relationId" -> s"`${new Path(dir.toURI.toString)}`",
+              "readingClause" -> "2",
+              "writingClause" -> "1"))
+          checkAnswer(spark.table("pv"), Row(5))
+          checkAnswer(spark.table("t3"), Nil)
+        }
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads a file relation that an earlier clause writes " +
+      "as an insertable relation") {
+    withMultiInsertTables {
+      withTempPath { dir =>
+        spark.range(1, 3).selectExpr("CAST(id AS INT) AS i").write.parquet(dir.toURI.toString)
+        withTempView("v") {
+          // An INSERT into v plans an InsertIntoDataSourceCommand, and a read of v plans a file
+          // source scan of the same relation.
+          sql(s"CREATE TEMPORARY VIEW v USING ${classOf[InsertableFileSource].getName} " +
+            s"OPTIONS (path '${dir.toURI}')")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("FROM v INSERT INTO v SELECT i INSERT INTO t3 SELECT i")
+            },
+            condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+            sqlState = Some("42809"),
+            // A file source relation without a table is named by its root path.
+            parameters = Map(
+              "relationId" -> s"`${new Path(dir.toURI.toString)}`",
+              "readingClause" -> "2",
+              "writingClause" -> "1"))
+          checkAnswer(spark.table("v"), Seq(Row(1), Row(2)))
+          checkAnswer(spark.table("t3"), Nil)
+
+          sql("FROM v INSERT INTO t3 SELECT i INSERT INTO v SELECT i")
+          checkAnswer(spark.table("t3"), Seq(Row(1), Row(2)))
+        }
+      }
+    }
+  }
+
+  test("multi-insert relates a path without a scheme to the same path with a scheme") {
+    withMultiInsertTables {
+      withTempPath { dir =>
+        val path = new Path(dir.getCanonicalPath)
+        val qualifiedPath = new Path(dir.getCanonicalFile.toURI.toString)
+        spark.range(1, 3).selectExpr("CAST(id AS INT) AS i").write.parquet(qualifiedPath.toString)
+        withTempView("v") {
+          withTable("t4") {
+            // The relation of v has the root path without a scheme. A read by path and the table
+            // t4 have the same path with a scheme.
+            sql(s"CREATE TEMPORARY VIEW v USING ${classOf[InsertableFileSource].getName} " +
+              s"OPTIONS (path '$path')")
+            sql(s"CREATE TABLE t4 (i INT) USING parquet LOCATION '$qualifiedPath'")
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql("FROM t2 INSERT INTO v SELECT i INSERT INTO t3 SELECT i " +
+                  s"WHERE i NOT IN (SELECT i FROM parquet.`$qualifiedPath`)")
+              },
+              condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+              sqlState = Some("42809"),
+              parameters = Map(
+                "relationId" -> s"`$path`",
+                "readingClause" -> "2",
+                "writingClause" -> "1"))
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql("FROM t2 INSERT INTO t4 SELECT i " +
+                  "INSERT INTO t3 SELECT i WHERE i NOT IN (SELECT i FROM v)")
+              },
+              condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+              sqlState = Some("42809"),
+              parameters = Map(
+                "relationId" -> "`spark_catalog`.`default`.`t4`",
+                "readingClause" -> "2",
+                "writingClause" -> "1"))
+            checkAnswer(spark.table("v"), Seq(Row(1), Row(2)))
+            checkAnswer(spark.table("t3"), Nil)
+          }
+        }
+      }
+    }
+  }
+
+  test("multi-insert rejects a clause that reads an insertable relation that an earlier clause " +
+      "writes") {
+    withMultiInsertTables {
+      withInsertableSink {
+        // The view has no table, so only the relation relates the write to the read.
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("FROM t2 INSERT INTO sink SELECT i " +
+              "INSERT INTO t3 SELECT i WHERE EXISTS (SELECT 1 FROM sink)")
+          },
+          condition = "UNSUPPORTED_INSERT.MULTI_INSERT_READ_AFTER_WRITE",
+          sqlState = Some("42809"),
+          parameters = Map(
+            "relationId" -> "`SimpleInsert.*`",
+            "readingClause" -> "2",
+            "writingClause" -> "1"),
+          matchPVals = true)
+        checkAnswer(spark.table("t3"), Nil)
+      }
+    }
+  }
+
+  test("multi-insert read-after-write error advises reordering the clauses, not splitting them") {
+    withMultiInsertTables {
+      val message = intercept[AnalysisException] {
+        sql("FROM t1 INSERT INTO t1 SELECT i INSERT INTO t3 SELECT i")
+      }.getMessage
+      assert(message.contains("Reorder the INSERT clauses so that each clause that reads a table " +
+        "comes before every clause that writes it."))
+      assert(message.contains("If no order works, combine the clauses that read and write the " +
+        "same table into one INSERT statement, or read the data from a copy that you make before " +
+        "the statement."))
+      assert(!message.contains("split"))
+    }
+  }
+
 }
 
 @DataSourceV2Test
@@ -927,6 +1148,55 @@ class DSV2SQLInsertTestSuite extends SQLInsertTestSuite with SharedSparkSession 
           |""".stripMargin)
       checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
       checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+    }
+  }
+
+  test("multi-insert allows a clause to read with time travel a table an earlier clause writes") {
+    // The in-memory catalog keeps version v1 of events as a copy named eventsv1.
+    withTable("events", "eventsv1", "events_archive") {
+      sql("CREATE TABLE events (id INT, d STRING) USING foo")
+      sql("CREATE TABLE events_archive (id INT, d STRING) USING foo")
+      sql("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-06-01')")
+      spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[BasicInMemoryTableCatalog]
+        .pinTable(Identifier.of(Array.empty, "events"), "v1")
+      sql("INSERT INTO events VALUES (3, '2026-02-01')")
+
+      // The overwrite does not change version v1, so the archiving clause reads its old rows.
+      sql(
+        """FROM events VERSION AS OF 'v1'
+          |INSERT OVERWRITE events SELECT * WHERE d >= '2026-03-01'
+          |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+          |""".stripMargin)
+      checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
+      checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+    }
+  }
+
+  test("multi-insert relates a DSv2 read to an earlier write by the table name, not the location") {
+    withTempDir { dir =>
+      withTable("events", "eventsv1", "events_archive") {
+        sql(s"CREATE TABLE events (id INT, d STRING) USING foo LOCATION '${dir.toURI}'")
+        sql("CREATE TABLE events_archive (id INT, d STRING) USING foo")
+        sql("INSERT INTO events VALUES (1, '2026-01-01'), (2, '2026-06-01')")
+        // The in-memory catalog keeps version v1 of events as a copy named eventsv1, which has
+        // the location of events.
+        val catalog = spark.sessionState.catalogManager.catalog("testcat")
+          .asInstanceOf[BasicInMemoryTableCatalog]
+        catalog.pinTable(Identifier.of(Array.empty, "events"), "v1")
+        def location(table: String): String = catalog.loadTable(Identifier.of(Array.empty, table))
+          .properties().get(TableCatalog.PROP_LOCATION)
+        assert(location("events") != null)
+        assert(location("eventsv1") == location("events"))
+
+        // The overwrite does not change the copy, so the archiving clause reads its old rows.
+        sql(
+          """FROM eventsv1
+            |INSERT OVERWRITE events SELECT * WHERE d >= '2026-03-01'
+            |INSERT INTO events_archive SELECT * WHERE d < '2026-03-01'
+            |""".stripMargin)
+        checkAnswer(spark.table("events"), Row(2, "2026-06-01"))
+        checkAnswer(spark.table("events_archive"), Row(1, "2026-01-01"))
+      }
     }
   }
 
