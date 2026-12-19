@@ -11222,6 +11222,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_PROCEDURE_CATALOG" : {
+    "message" : [
+      "CREATE and DROP PROCEDURE are only supported in the session catalog; <catalog> is not the session catalog."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_REPLACE_COLUMNS" : {
     "message" : [
       "ALTER TABLE ... REPLACE COLUMNS does not support"
