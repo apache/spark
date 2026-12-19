@@ -34,9 +34,10 @@ vector_to_array.__doc__ = PyMLFunctions.vector_to_array.__doc__
 
 
 def array_to_vector(col: Column) -> Column:
-    from pyspark.sql.connect.functions.builtin import _invoke_function, _to_col
+    from pyspark.ml.linalg import VectorUDT
+    from pyspark.sql.connect.functions.builtin import _invoke_function, _to_col, wrap_udt
 
-    return _invoke_function("array_to_vector", _to_col(col))
+    return wrap_udt(_invoke_function("array_to_vector", _to_col(col)), VectorUDT())
 
 
 array_to_vector.__doc__ = PyMLFunctions.array_to_vector.__doc__
