@@ -27,7 +27,7 @@ import org.mockito.invocation.InvocationOnMock
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, ResolveSetCatalogCommand, SetCatalogHelper, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, CatalogTable, CatalogTableType, InMemoryCatalog, SessionCatalog, TempVariableManager}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, EqualTo, Expression, InSubquery, IntegerLiteral, ListQuery, Literal, StringLiteral}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
@@ -4244,7 +4244,38 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     }
   }
 
+  gridTest("SET CATALOG quotes an unresolved catalog name")(Seq(
+      SetCatalogNameCase("SET CATALOG c", "`c`"),
+      SetCatalogNameCase("SET CATALOG `a b`", "`a b`"),
+      SetCatalogNameCase("SET CATALOG `a``b`", "`a``b`"),
+      SetCatalogNameCase("SET CATALOG a.b", "`a`.`b`"))) { testCase =>
+    val command = parsePlan(testCase.sqlText).asInstanceOf[SetCatalogCommand]
+    val expectedName = Literal(testCase.expectedName)
+    val resolvedName =
+      SetCatalogHelper.resolveCatalogNameExpression(command.catalogNameExpr)
+    assert(resolvedName == expectedName)
+    assert(ResolveSetCatalogCommand(command) == SetCatalogCommand(expectedName))
+  }
+
+  gridTest("SET CATALOG keeps a catalog name expression that is not an unresolved name")(Seq(
+      "SET CATALOG 'c'",
+      "SET CATALOG CONCAT('c', '')",
+      "SET CATALOG CAST('c' AS STRING)")) { sqlText =>
+    val command = parsePlan(sqlText).asInstanceOf[SetCatalogCommand]
+    val catalogName = command.catalogNameExpr
+    assert(!catalogName.isInstanceOf[UnresolvedAttribute])
+    assert(SetCatalogHelper.resolveCatalogNameExpression(catalogName) eq catalogName)
+    assert(ResolveSetCatalogCommand(command) == command)
+  }
+
   // TODO: add tests for more commands.
+}
+
+/**
+ * A `SET CATALOG` statement and the quoted catalog name that its analysis is expected to produce.
+ */
+case class SetCatalogNameCase(sqlText: String, expectedName: String) {
+  override def toString: String = sqlText
 }
 
 object AsDataSourceV2Relation {
