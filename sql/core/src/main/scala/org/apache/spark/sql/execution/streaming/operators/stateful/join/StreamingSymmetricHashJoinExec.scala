@@ -26,9 +26,9 @@ import org.apache.spark.internal.LogKeys.{EXPR, JOIN_SIDE, JOIN_TYPE, KEY}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{CutoffConjuncts, JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
+import org.apache.spark.sql.catalyst.analysis.{JoinEvictionRules, JoinStateEviction, StreamingJoinHelper}
 import org.apache.spark.sql.catalyst.analysis.WidenStatefulOpNullability
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, BoundReference, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, GenericInternalRow, IsNull, JoinedRow, LessThanOrEqual, Literal, Or, Predicate, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
@@ -362,14 +362,15 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   /**
-   * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input with its own watermark,
-   * in the first micro-batch of a run:
+   * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input, in the first micro-batch
+   * of a run. For an input with its own watermark:
    *  - it fails a join that would never emit the unmatched rows of an input, because the
    *    condition bounds that input only through a column or expression that eviction does not
    *    accept, or only through conjuncts whose bound does not rise with the other input's
    *    watermark, which earlier versions took;
    *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
-   *    without limit;
+   *    without limit: the condition bounds it only through a column or expression that eviction
+   *    does not accept, or only through conjuncts whose bound does not rise;
    *  - an input that the condition does not bound at all, which the analysis accepts for one
    *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
@@ -379,21 +380,15 @@ case class StreamingSymmetricHashJoinExec(
    *  - it warns when a restored checkpoint keeps evicting the left input by the shared
    *    watermarked key, where a new checkpoint would evict it by the right input's watermarked
    *    key, as the shared key can miss matches of that input.
+   * For an input without a watermark of its own whose unmatched rows the join emits, it warns
+   * when eviction never removes the input's rows although the other input has a watermark, as
+   * the join then never emits them. The analysis accepts such a join, as earlier versions did.
    */
   private[sql] def checkStateEviction(): Unit = {
     Seq(LeftSide, RightSide).foreach { side =>
       val input = inputsOf(side)._1
       if (input.exists(_.metadata.contains(EventTimeWatermark.delayKey))) {
         stateEviction(side, evictionRules) match {
-          // Earlier versions took every conjunct, so the analysis accepts an input that the
-          // condition bounds only through conjuncts whose cutoff does not rise with the other
-          // input's watermark. With the rules of this run, no conjunct gives it a cutoff, also
-          // over the whole input, so the join never emits its unmatched rows.
-          case JoinStateEviction.NotEvicted
-              if emitsUnmatchedRows(side) && boundedOnlyWithoutRisingCutoff(side) =>
-            throw new AnalysisException(
-              errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.NON_RISING_BOUND",
-              messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
           // Only the cutoff solved over the whole input can evict it, through another column.
           // An input that the condition does not bound at all is not evicted either, which the
           // analysis accepts for one input of a full outer join, so it gets neither case.
@@ -414,20 +409,49 @@ case class StreamingSymmetricHashJoinExec(
               log"TIMESTAMP column of it, by the other input's watermark, for example a column " +
               log"that `timestamp_seconds` computes before the join, or use `try_cast` for a " +
               log"cast that can fail.")
+          // Earlier versions took every conjunct, so the analysis accepts an input that the
+          // condition bounds only through conjuncts whose cutoff does not rise with the other
+          // input's watermark. With the rules of this run, no conjunct gives it a cutoff, also
+          // over the whole input, so the join never emits its unmatched rows, and an input whose
+          // unmatched rows the join does not emit is never evicted. The case above already took
+          // an input that a cutoff that rises evicts through another column. A run that keeps the
+          // any-sign cutoffs, as a restored checkpoint or the legacy mode does, evicts such an
+          // input by those cutoffs, so it gets no warning here although its state grows the same.
+          case JoinStateEviction.NotEvicted
+              if stateEviction(side, evictionRules.copy(
+                wholeInputFallback = true, anySignCutoffs = true)) !=
+                JoinStateEviction.NotEvicted =>
+            if (emitsUnmatchedRows(side)) {
+              throw new AnalysisException(
+                errorClass = "STREAMING_JOIN_OUTER_INPUT_NOT_EVICTED.NON_RISING_BOUND",
+                messageParameters = Map("side" -> side.toString, "joinType" -> joinType.sql))
+            }
+            // The example names the event time of each input by its side, as the columns of the
+            // inputs can share a name.
+            val other = if (side == LeftSide) RightSide else LeftSide
+            val example = s"${side}Time >= ${other}Time - INTERVAL 10 MINUTES"
+            logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+              log"${MDC(JOIN_TYPE, joinType.sql)} join is never evicted, so its state grows " +
+              log"without limit: its join condition bounds it only through conditions whose " +
+              log"cutoff does not rise with the other input's watermark, such as a sum of both " +
+              log"event times compared with a constant. Add a condition that bounds its event " +
+              log"time from below by the other input's event time, such as " +
+              log"${MDC(EXPR, example)}, where `leftTime` and `rightTime` stand for the event " +
+              log"times of the left and right input, and the interval is how far the event " +
+              log"time of a matching row of the other input can be ahead.")
           // A restored checkpoint evicts by the event time with the cutoff solved over the whole
           // input. That cutoff is at or below the event time's own one when the condition bounds
           // the event time, so only an input that a new checkpoint evicts otherwise can miss
           // matches.
           case JoinStateEviction.ByValue(column, false, _) if !evictionRules.legacyMode &&
               newEviction(side) != JoinStateEviction.ByValue(column, true) =>
-            // With a new checkpoint, an input that the condition bounds only through what
-            // eviction can't evaluate is not evicted, so the query needs another bound too.
-            val remedy = if (newEviction(side) == JoinStateEviction.NotEvicted) {
-              log" Its join condition bounds that input only through a column or expression " +
-                log"that state eviction cannot evaluate exactly, so also bound the event time " +
-                log"of that input, or a TIMESTAMP column of it, by the other input's watermark, " +
-                log"for example a column that `timestamp_seconds` computes before the join, or " +
-                log"use `try_cast` for a cast that can fail."
+            // With a new checkpoint, this input is not evicted either, so the query needs another
+            // bound too. The warning names no cause, as the check of a new checkpoint names the
+            // exact one, such as NON_RISING_BOUND or UNEVALUABLE_BOUND.
+            val remedy = if (defaultNewEviction(side) == JoinStateEviction.NotEvicted) {
+              log" A new checkpoint would not evict that input either, so also bound the event " +
+                log"time of that input, or a TIMESTAMP column of it, by the other input's " +
+                log"watermark."
             } else {
               log""
             }
@@ -439,6 +463,28 @@ case class StreamingSymmetricHashJoinExec(
               log"new checkpoint to use the new eviction." + remedy)
           case _ =>
         }
+      } else if (emitsUnmatchedRows(side) && joinKeyOrdinalForWatermark.isEmpty &&
+          inputsOf(side)._2.exists(_.metadata.contains(EventTimeWatermark.delayKey)) &&
+          stateEviction(side, evictionRules) == JoinStateEviction.NotEvicted) {
+        // An input without a watermark of its own whose unmatched rows the join emits, and that
+        // eviction never removes: the join never emits those rows.
+        // A new checkpoint gets the default value of every conf that the offset log restores.
+        val newCheckpointEvicts = !evictionRules.legacyMode &&
+          defaultNewEviction(side) != JoinStateEviction.NotEvicted
+        val remedy = if (evictionRules.legacyMode) {
+          log"The legacy mode never evicts such an input, so add a watermark to that input."
+        } else if (newCheckpointEvicts) {
+          log"The checkpoint keeps the earlier behavior, which never evicts such an input. " +
+            log"Start the query from a new checkpoint to evict it."
+        } else {
+          log"Bound a TIMESTAMP column of that input by the other input's watermark with a " +
+            log"range condition whose bound on that column rises with the watermark, such as " +
+            log"`leftTime > rightTime - INTERVAL 1 HOUR`, or add a watermark to that input."
+        }
+        logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+          log"${MDC(JOIN_TYPE, joinType.sql)} join has no watermark, and state eviction never " +
+          log"removes its rows, so the join never emits its unmatched rows and its state grows " +
+          log"without limit. " + remedy)
       }
     }
     // A restored checkpoint keeps evicting the left input by the shared key, which later right
@@ -459,21 +505,21 @@ case class StreamingSymmetricHashJoinExec(
     }
   }
 
-  // Whether the condition bounds the input only through conjuncts whose cutoff does not rise with
-  // the other input's watermark: some conjunct gives the input a cutoff when every sign counts, as
-  // in earlier versions, but none does with the rules of this run.
-  private def boundedOnlyWithoutRisingCutoff(side: JoinSide): Boolean = {
-    val (input, other) = inputsOf(side)
-    def hasCutoff(conjuncts: CutoffConjuncts): Boolean =
-      StreamingJoinHelper.getStateValueWatermark(AttributeSet(input), AttributeSet(other),
-        condition.full, Some(0L), evictionRules.inexactTermsAsExact,
-        evictionRules.seesThroughUnixTimeFunctions, conjuncts).isDefined
-    !hasCutoff(evictionRules.cutoffConjuncts) && hasCutoff(CutoffConjuncts.AnySign)
-  }
-
-  /** How a new checkpoint would evict the input. */
+  /**
+   * How a new checkpoint would evict the input, with this run's rules for which terms give a
+   * cutoff. Whether a restored eviction can miss matches depends on the cutoffs of this run.
+   */
   private def newEviction(side: JoinSide): JoinStateEviction = stateEviction(side,
     evictionRules.copy(evictByBoundedColumn = true, wholeInputFallback = false))
+
+  /**
+   * How a new checkpoint would evict the input, with every rule that a new checkpoint records by
+   * default. A checkpoint of an earlier version restores earlier rules, such as no cutoff through
+   * unix time functions or a cutoff from conjuncts of any sign, so the remedy for a restored
+   * input follows the defaults, including those of rules added later.
+   */
+  private def defaultNewEviction(side: JoinSide): JoinStateEviction =
+    stateEviction(side, JoinEvictionRules.fromConf(new SQLConf))
 
   private def emitsUnmatchedRows(side: JoinSide): Boolean = (side, joinType) match {
     case (_, FullOuter) | (LeftSide, LeftOuter) | (RightSide, RightOuter) => true
