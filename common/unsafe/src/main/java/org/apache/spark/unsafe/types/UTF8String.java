@@ -22,7 +22,6 @@ import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.function.Function;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
@@ -814,18 +813,6 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
-   * Method for ASCII character conversion using a functional interface for chars.
-   */
-
-  private UTF8String convertAscii(Function<Character, Character> charConverter) {
-    byte[] bytes = new byte[numBytes];
-    for (int i = 0; i < numBytes; i++) {
-        bytes[i] = (byte) charConverter.apply((char) getByte(i)).charValue();
-    }
-    return fromBytes(bytes);
-  }
-
-  /**
    * Returns the upper case of this string
    */
   public UTF8String toUpperCase() {
@@ -836,8 +823,37 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     return isFullAscii() ? toUpperCaseAscii() : toUpperCaseSlow();
   }
 
+  /**
+   * Returns a copy of this string with ASCII lowercase bytes ({@code a-z}) converted to upper
+   * case, leaving all other bytes unchanged. Intended for full-ASCII strings (reached via
+   * {@link #toUpperCase()} after {@link #isFullAscii()} returns true).
+   *
+   * The result array is allocated lazily, only once a byte actually changes case: if no byte
+   * changes, {@code this} is returned with no allocation. The cached {@code isFullAscii} state is
+   * copied from {@code this}, so full-ASCII strings stay tagged while a direct call on a non-ASCII
+   * string cannot mis-tag the result.
+   */
   public UTF8String toUpperCaseAscii() {
-    return convertAscii(Character::toUpperCase);
+    byte[] bytes = null;
+    for (int i = 0; i < numBytes; i++) {
+      byte b = getByte(i);
+      byte upper = (b >= 'a' && b <= 'z') ? (byte) (b - 32) : b;
+      if (upper != b && bytes == null) {
+        // First byte to change case: allocate the result and copy the clean prefix [0, i).
+        bytes = new byte[numBytes];
+        copyMemory(base, offset, bytes, BYTE_ARRAY_OFFSET, i);
+      }
+      if (bytes != null) {
+        bytes[i] = upper;
+      }
+    }
+    if (bytes == null) {
+      // No byte changed case: return this without allocating (preserving its isFullAscii state).
+      return this;
+    }
+    UTF8String result = fromBytes(bytes);
+    result.isFullAscii = this.isFullAscii;
+    return result;
   }
 
   private UTF8String toUpperCaseSlow() {
@@ -875,8 +891,37 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     return fromString(toString().toLowerCase());
   }
 
+  /**
+   * Returns a copy of this string with ASCII uppercase bytes ({@code A-Z}) converted to lower
+   * case, leaving all other bytes unchanged. Intended for full-ASCII strings (reached via
+   * {@link #toLowerCase()} after {@link #isFullAscii()} returns true).
+   *
+   * The result array is allocated lazily, only once a byte actually changes case: if no byte
+   * changes, {@code this} is returned with no allocation. The cached {@code isFullAscii} state is
+   * copied from {@code this}, so full-ASCII strings stay tagged while a direct call on a non-ASCII
+   * string cannot mis-tag the result.
+   */
   public UTF8String toLowerCaseAscii() {
-    return convertAscii(Character::toLowerCase);
+    byte[] bytes = null;
+    for (int i = 0; i < numBytes; i++) {
+      byte b = getByte(i);
+      byte lower = (b >= 'A' && b <= 'Z') ? (byte) (b + 32) : b;
+      if (lower != b && bytes == null) {
+        // First byte to change case: allocate the result and copy the clean prefix [0, i).
+        bytes = new byte[numBytes];
+        copyMemory(base, offset, bytes, BYTE_ARRAY_OFFSET, i);
+      }
+      if (bytes != null) {
+        bytes[i] = lower;
+      }
+    }
+    if (bytes == null) {
+      // No byte changed case: return this without allocating (preserving its isFullAscii state).
+      return this;
+    }
+    UTF8String result = fromBytes(bytes);
+    result.isFullAscii = this.isFullAscii;
+    return result;
   }
 
   /**
