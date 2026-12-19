@@ -168,9 +168,12 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           raw.copyTagsFrom(r)
           raw
         }
+        // Like the padding of other relations, it keeps the type of the column, which for a cache
+        // hit is the type of the cached input rather than the current setting.
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
-            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
+            lazy val firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType)
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, firstClassTypes,
               r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {

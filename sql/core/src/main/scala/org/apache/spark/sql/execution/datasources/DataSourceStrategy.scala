@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, I
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, PushableExpression}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, CharVarcharUtils, PushableExpression}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -54,6 +54,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution
 import org.apache.spark.sql.execution.{RowDataSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.command._
+import org.apache.spark.sql.execution.datasources.jdbc.JDBCRelation
 import org.apache.spark.sql.execution.datasources.v2.{ExtractV2Table, PushedDownOperators}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -241,6 +242,59 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  * data source.
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
+  // Whether `cached` types its CHAR/VARCHAR columns differently from a relation built now from
+  // `table`, the metadata the read received: CHAR/VARCHAR were first-class types
+  // (spark.sql.preserveCharVarcharTypeInfo or spark.sql.charVarchar.standardSemantics.enabled) when
+  // it was built and are not now, or the other way around. A column that the catalog schema keeps
+  // as STRING with CHAR/VARCHAR metadata is STRING in every build, so it never makes a relation
+  // stale. Without a catalog schema, the relation is compared with the current configs.
+  private def hasStaleCharVarcharTypes(cached: LogicalRelation, table: CatalogTable): Boolean = {
+    lazy val firstClassTypes = conf.charVarcharFirstClassTypes
+    cached.output.exists { attr =>
+      CharVarcharUtils.getRawTypeString(attr.metadata).isDefined && {
+        val builtFirstClass = if (table.schema.isEmpty) {
+          Some(firstClassTypes)
+        } else {
+          table.schema.find(f => conf.resolver(f.name, attr.name))
+            .map(f => CharVarcharUtils.hasCharVarchar(f.dataType))
+        }
+        builtFirstClass.exists(_ != CharVarcharUtils.hasCharVarchar(attr.dataType))
+      }
+    }
+  }
+
+  // The relation of a stale `cached` with the CHAR/VARCHAR typing of `table`, derived from it where
+  // a new resolution would only repeat work: a file index that the catalog does not track, whose
+  // listing it keeps, or a JDBC relation, whose partitions it keeps, so that it equals the cached
+  // relation again once the typing returns and still matches a CACHE TABLE entry. None for other
+  // relations, and for a file index that types a CHAR/VARCHAR partition column, which are resolved
+  // again.
+  private def retypedRelation(
+      cached: LogicalRelation,
+      table: CatalogTable): Option[BaseRelation] = {
+    def retype(schema: StructType): StructType = StructType(schema.map { field =>
+      table.schema.find(f => conf.resolver(f.name, field.name)) match {
+        case Some(f) if CharVarcharUtils.getRawTypeString(f.metadata).isDefined =>
+          CharVarcharUtils.charVarcharField(field,
+            firstClassTypes = CharVarcharUtils.hasCharVarchar(f.dataType),
+            restoreDeclaredTypes = true)
+        case _ => field
+      }
+    })
+    if (table.schema.isEmpty) {
+      None
+    } else {
+      cached.relation match {
+        case fs: HadoopFsRelation if fs.location.isInstanceOf[InMemoryFileIndex] &&
+            retype(fs.partitionSchema) == fs.partitionSchema =>
+          Some(fs.copy(dataSchema = retype(fs.dataSchema))(sparkSession))
+        case jdbc: JDBCRelation =>
+          Some(jdbc.copy(schema = retype(jdbc.schema))(jdbc.sparkSession, jdbc.databaseMetadata))
+        case _ => None
+      }
+    }
+  }
+
   private def readDataSourceTable(
       table: CatalogTable, extraOptions: CaseInsensitiveStringMap): LogicalPlan = {
     val qualifiedTableName =
@@ -249,7 +303,25 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     val dsOptions = DataSourceUtils.generateDatasourceOptions(extraOptions, table)
     val readFileSourceTableCacheIgnoreOptions =
       SQLConf.get.getConf(SQLConf.READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS)
-    catalog.getCachedTable(qualifiedTableName) match {
+    val cached = catalog.getCachedTable(qualifiedTableName) match {
+      // The plan above the relation is resolved against its types, so a relation built under
+      // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
+      // matches a CACHE TABLE entry made under the earlier typing, so the table is read from its
+      // source rather than the cached data while the typing configs differ from the values it was
+      // cached with.
+      case stale: LogicalRelation if hasStaleCharVarcharTypes(stale, table) =>
+        retypedRelation(stale, table) match {
+          case Some(relation) =>
+            val plan = LogicalRelation(relation, table)
+            catalog.cacheTable(qualifiedTableName, plan)
+            plan
+          case None =>
+            catalog.invalidateCachedTable(qualifiedTableName)
+            null
+        }
+      case other => other
+    }
+    cached match {
       case null =>
         val dataSource =
           DataSource(

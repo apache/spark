@@ -254,7 +254,7 @@ case class DataSourceV2Relation(
 
   /** Expose the current table columns in this read's analyzed CHAR/VARCHAR representation. */
   private[sql] def outputForRefreshedTable(currentTable: Table): Seq[AttributeReference] =
-    DataSourceV2Relation.outputAttributes(currentTable, readPolicy)
+    DataSourceV2Relation.outputAttributes(currentTable, readPolicy, readPolicy.inScan)
 
   override val nodePatterns: Seq[TreePattern] = Seq(DATA_SOURCE_V2_RELATION)
 
@@ -863,32 +863,37 @@ object DataSourceV2Relation {
       options: CaseInsensitiveStringMap,
       timeTravelSpec: Option[TimeTravelSpec] = None): DataSourceV2Relation = {
     val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
-    val output = outputAttributes(table, policy)
+    val output = outputAttributes(table, policy, restoreDeclaredTypes = policy.inScan)
     DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
   }
 
   /** Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read. */
   private[sql] def newInstanceForRead(r: DataSourceV2Relation): DataSourceV2Relation = {
     val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
-    if (policy.inScan || r.readPolicy.inScan) {
+    val otherTyping = policy.tableFirstClassTypes != r.readPolicy.tableFirstClassTypes
+    if (policy.inScan || r.readPolicy.inScan || otherTyping) {
       // Scan-owned reads may restore bounds and collation from metadata. Start from the table
-      // when entering or leaving that representation.
-      val output = outputAttributes(r.table, policy)
+      // when entering or leaving that representation, and when the cached relation types
+      // CHAR/VARCHAR otherwise than this read. A table may report the STRING columns of the
+      // session that loaded it (e.g. JDBC), so a first-class read restores the declared types.
+      val output = outputAttributes(r.table, policy,
+        restoreDeclaredTypes = policy.inScan || (otherTyping && policy.tableFirstClassTypes))
       DataSourceV2Relation(r.table, output, r.catalog, r.identifier, r.options, r.timeTravelSpec,
         None)(policy)
     } else {
-      // Keep the cached input, but use the current settings for the projection above it.
-      val read = policy.copy(tableFirstClassTypes = r.readPolicy.tableFirstClassTypes)
-      if (read == r.readPolicy) r.newInstance() else {
+      // Keep the cached input, which types CHAR/VARCHAR as this read does. The read projection
+      // above it takes its read mode and nested NOT NULL handling from the current settings.
+      if (policy == r.readPolicy) r.newInstance() else {
         DataSourceV2Relation(r.table, r.output.map(_.newInstance()), r.catalog, r.identifier,
-          r.options, r.timeTravelSpec, None)(read)
+          r.options, r.timeTravelSpec, None)(policy)
       }
     }
   }
 
   private def outputAttributes(
       table: Table,
-      policy: CharVarcharReadPolicy): Seq[AttributeReference] = {
+      policy: CharVarcharReadPolicy,
+      restoreDeclaredTypes: Boolean): Seq[AttributeReference] = {
     import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
     // Annotate CHAR/VARCHAR columns whether represented as first-class types or STRING.
     // Strip internal metadata that may have leaked onto the table columns, so it does
@@ -897,7 +902,7 @@ object DataSourceV2Relation {
     // column-ID feature deliberately surfaces field IDs on the relation's output, so we keep them.
     val schema = removeInternalMetadata(
       CharVarcharUtils.charVarcharSchema(table.columns.asSchema, policy.tableFirstClassTypes,
-        restoreDeclaredTypes = policy.inScan),
+        restoreDeclaredTypes),
       keepFieldIds = true)
     toAttributes(schema)
   }

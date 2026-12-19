@@ -441,6 +441,7 @@ class RelationResolution(
         val finalOptions = u.clearWritePrivileges.options
         rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
         val key = toCacheKey(catalog, ident, finalTimeTravelSpec, finalOptions)
+        val relationKey = typedRelationCacheKey(key)
         // A reference that requires write privileges is never served from the per-query relation
         // cache. The catalog authorizes the write during the uncached `loadTable` below, and a
         // cache hit would skip that call entirely. The hit happens whenever the write target is
@@ -470,7 +471,7 @@ class RelationResolution(
                 createDataSourceV1Scan(ident, typed, finalOptions, isStreaming = false)
               }
             }
-          }.orElse(relationCache.get(key))
+          }.orElse(relationCache.get(relationKey))
         } else {
           None
         }
@@ -480,7 +481,7 @@ class RelationResolution(
             lazy val tableKey =
               toTableCacheKey(catalog, ident, finalTimeTravelSpec, finalOptions)
             val pinnedTable = if (writePrivileges == null && catalog.isInstanceOf[TableCatalog]) {
-              tableCache.get(tableKey)
+              tableCache.get(tableKey).map(withCurrentCharVarcharTyping(catalog, _))
             } else {
               None
             }
@@ -557,7 +558,7 @@ class RelationResolution(
               val nameParts = ident.toQualifiedNameParts(catalog)
               val aliasedRelation = SubqueryAlias(nameParts, updatedRelation)
               tableCache.update(tableKey, cached.table)
-              relationCache.update(key, aliasedRelation)
+              relationCache.update(relationKey, aliasedRelation)
               adaptCachedRelation(aliasedRelation, planId)
             }
 
@@ -576,7 +577,7 @@ class RelationResolution(
               if (pinnedTable.isEmpty) {
                 table.foreach(tableCache.update(tableKey, _))
               }
-              loaded.foreach(relationCache.update(key, _))
+              loaded.foreach(relationCache.update(relationKey, _))
               loaded.map(cloneWithPlanId(_, planId))
             }
           }
@@ -829,7 +830,7 @@ class RelationResolution(
   }
 
   private def getOrLoadRelation(ref: V2TableReference): LogicalPlan = {
-    val key = toCacheKey(ref.catalog, ref.identifier, None, ref.options)
+    val key = typedRelationCacheKey(toCacheKey(ref.catalog, ref.identifier, None, ref.options))
     relationCache.get(key) match {
       case Some(cached) =>
         adaptCachedRelation(cached, ref)
@@ -919,6 +920,30 @@ class RelationResolution(
       options: CaseInsensitiveStringMap): RelationCacheKey = {
     val nameParts = (catalog.name +: ident.namespace :+ ident.name).toImmutableArraySeq
     RelationCacheKey(nameParts, timeTravelSpec, options)
+  }
+
+  private def typedRelationCacheKey(key: RelationCacheKey): RelationCacheKey =
+    key.copy(charVarcharFirstClassTypes = Some(conf.charVarcharFirstClassTypes))
+
+  /**
+   * A session-catalog [[V1Table]] holds metadata whose CHAR/VARCHAR columns are typed by the
+   * configs of the reference that loaded it. A reference under other CHAR/VARCHAR typing, such as
+   * one in a persisted view body, gets metadata typed by its own configs. A STRING column with
+   * CHAR/VARCHAR metadata under first-class typing may also come from a catalog schema that stores
+   * it so, which loading the metadata again tells apart.
+   */
+  private def withCurrentCharVarcharTyping(catalog: CatalogPlugin, table: Table): Table = {
+    table match {
+      case v1: V1Table if CatalogV2Util.isSessionCatalog(catalog) =>
+        val firstClassTypes = conf.charVarcharFirstClassTypes
+        val otherTyping = v1.v1Table.schema.exists { field =>
+          CharVarcharUtils.getRawTypeString(field.metadata).isDefined &&
+            CharVarcharUtils.hasCharVarchar(field.dataType) != firstClassTypes
+        }
+        if (otherTyping) V1Table(v1SessionCatalog.getTableMetadata(v1.v1Table.identifier))
+        else v1
+      case other => other
+    }
   }
 
   private def toTableCacheKey(

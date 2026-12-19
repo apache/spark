@@ -24,7 +24,8 @@ import scala.util.Try
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
@@ -41,15 +42,21 @@ import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
 import org.apache.spark.sql.connector.catalog.{
-  CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog, InMemoryTable
+  CatalogManager, CatalogV2Util, InMemoryPartitionTableCatalog,
+  InMemoryRowLevelOperationTableCatalog, InMemoryTable
 }
-import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.datasources.{
+  ApplyCharTypePadding, FileIndex, HadoopFsRelation, LogicalRelation
+}
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
 }
 import org.apache.spark.sql.functions
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.sources.SimpleInsertSource
+import org.apache.spark.sql.sources.{
+  BaseRelation, InsertableRelation, SchemaRelationProvider, SimpleInsertSource, TableScan
+}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.tags.DataSourceV2Test
@@ -1252,6 +1259,101 @@ trait CharVarcharTestSuite extends QueryTest {
              |if(true, '0'::$typ(5), 1),
              |if(false, '0'::$typ(5), 1)
           """.stripMargin), Row(true, 5, 6, 7, 0, 2.0, 58, 0, 1))
+      }
+    }
+  }
+
+  test("SPARK-62940: read-side CHAR padding keeps the column type when the CHAR/VARCHAR type " +
+    "configs change after the table is resolved") {
+    // The literals compared with c either fill the CHAR length or match no row whether or not they
+    // are padded, and the join compares c with the STRING column s, which a comparison does not
+    // pad, so the results do not depend on whether a comparison pads its shorter side.
+    def checkQueries(): Unit = {
+      checkAnswer(sql("SELECT id FROM t WHERE c = 'abcde'"), Row(2))
+      checkAnswer(sql("SELECT id FROM t WHERE c IN ('abcde', 'xyz')"), Row(2))
+      checkAnswer(sql("SELECT t1.id, t2.id FROM t t1 JOIN t t2 ON t1.c = t2.s"), Row(2, 2))
+      checkAnswer(
+        sql("SELECT c, count(*) FROM t GROUP BY c HAVING c <> 'abcde'"), Row("ab   ", 1))
+      checkAnswer(
+        sql("SELECT CASE WHEN id = 1 THEN c ELSE 'none' END FROM t"),
+        Seq(Row("ab   "), Row("none")))
+      checkAnswer(sql("SELECT concat(c, '|') FROM t"), Seq(Row("ab   |"), Row("abcde|")))
+    }
+    val typesAsString = Seq(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+    val typesAsStringNoPadding = typesAsString :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    val charAsType = Seq(
+      Seq(
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"),
+      Seq(
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"))
+    // The table is resolved with CHAR as STRING and read with CHAR as a type, through a relation
+    // that the session catalog or CACHE TABLE cached and that is rebuilt with the current types.
+    for {
+      resolveConfs <- Seq(typesAsString, typesAsStringNoPadding)
+      readConfs <- charAsType
+      cacheTable <- Seq(false, true)
+    } {
+      withTable("t") {
+        withSQLConf(resolveConfs: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5), s STRING) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab', 'ab'), (2, 'abcde', 'abcde')")
+          checkAnswer(sql("SELECT id FROM t WHERE c = 'abcde'"), Row(2))
+          if (cacheTable) sql("CACHE TABLE t")
+        }
+        withSQLConf(readConfs: _*) {
+          checkQueries()
+        }
+      }
+    }
+  }
+
+  protected val charAsString = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+  protected val preserveCharType = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+  protected val standardSemantics = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true")
+
+  // The schema and rows of a query, or the condition of the error it fails with.
+  protected def readOutcome(query: String): Either[String, (StructType, Set[Row])] = {
+    try {
+      val df = sql(query)
+      Right((df.schema, df.collect().toSet))
+    } catch {
+      case e: Exception with SparkThrowable => Left(e.getCondition)
+    }
+  }
+
+  protected def readsCachedData(query: String): Boolean =
+    sql(query).queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+
+  test("SPARK-62940: a persisted view body reads a table with the CHAR/VARCHAR typing of the " +
+    "view, also after a direct read of the table in the same query") {
+    withTable("t") {
+      withView("spark_catalog.default.v") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab')")
+        }
+        withSQLConf(standardSemantics: _*) {
+          sql("CREATE VIEW spark_catalog.default.v AS SELECT id, c = 'ab' AS eq FROM t")
+        }
+        withSQLConf(charAsString: _*) {
+          // For a DSv2 table, the view fails to read in this session, alone or not.
+          val alone = readOutcome("SELECT eq FROM spark_catalog.default.v")
+          // The direct read comes first, so its relation is in the per-query cache when the view
+          // body is resolved.
+          val joined = readOutcome(
+            "SELECT v.eq FROM t JOIN spark_catalog.default.v v ON t.id = v.id")
+          assert(joined.map(_._2) === alone.map(_._2))
+        }
       }
     }
   }
@@ -4633,6 +4735,208 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, "parquet")
   }
 
+  private def cachedRelation(table: String): LogicalPlan = {
+    spark.sessionState.catalog.getCachedTable(
+      QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", table))
+  }
+
+  test("SPARK-62940: a V1 table's cached relation is rebuilt when the CHAR/VARCHAR typing " +
+    "configs change") {
+    // (configs the relation is cached with, configs it is read with, the type a read of c has)
+    val cases = Seq(
+      (charAsString, preserveCharType, CharType(5)),
+      (charAsString, standardSemantics :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"),
+        CharType(5)),
+      (preserveCharType, charAsString, StringType),
+      (standardSemantics, charAsString, StringType))
+    val queries = Seq(
+      "SELECT c FROM t",
+      "SELECT v, st FROM t",
+      "SELECT id FROM t WHERE c = 'ab'",
+      "SELECT c FROM t UNION ALL SELECT d FROM u")
+    for ((cacheConfs, readConfs, readType) <- cases; query <- queries) {
+      withTable("t", "u") {
+        withSQLConf(cacheConfs: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5), v VARCHAR(5), st STRUCT<c: CHAR(5)>) " +
+            s"USING $format")
+          sql(s"CREATE TABLE u(d CHAR(7)) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab', 'ab', named_struct('c', 'ab')), " +
+            "(2, 'abcde', 'abcde', named_struct('c', 'abcde'))")
+          // The INSERT invalidates the cached relation; this read caches it.
+          sql("SELECT * FROM t").collect()
+          assert(cachedRelation("t") != null)
+        }
+        withSQLConf(readConfs: _*) {
+          val df = sql(query)
+          val (schema, rows) = (df.schema, df.collect().toSeq)
+          if (query == "SELECT c FROM t") {
+            assert(schema.map(_.dataType) === Seq(readType))
+            assert(rows.map(_.getString(0)).toSet === Set("ab   ", "abcde"))
+          }
+          if (query == "SELECT v, st FROM t") {
+            val expected = if (readType == StringType) {
+              Seq(StringType, new StructType().add("c", StringType))
+            } else {
+              Seq(VarcharType(5), new StructType().add("c", CharType(5)))
+            }
+            assert(schema.map(_.dataType) === expected)
+          }
+          // The read gives what a read after REFRESH TABLE gives.
+          sql("REFRESH TABLE t")
+          val fresh = sql(query)
+          assert(schema === fresh.schema, query)
+          checkAnswer(fresh, rows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 union of a CHAR(5) read through a stale cached relation with a " +
+    "CHAR(7) column pads to seven characters") {
+    withTable("t", "u") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+        sql(s"CREATE TABLE u(d CHAR(7)) USING $format")
+        sql("INSERT INTO t VALUES ('ab')")
+        sql("SELECT * FROM t").collect()
+      }
+      withSQLConf(preserveCharType: _*) {
+        val df = sql("SELECT c FROM t UNION ALL SELECT d FROM u")
+        assert(df.schema.map(_.dataType) === Seq(CharType(7)))
+        checkAnswer(df, Row("ab     "))
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table's cached relation is reused while its CHAR/VARCHAR typing " +
+    "matches the configs") {
+    withTable("t", "plain") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+        sql(s"CREATE TABLE plain(s STRING) USING $format")
+        sql("SELECT * FROM t").collect()
+        sql("SELECT * FROM plain").collect()
+        val cached = cachedRelation("t")
+        sql("SELECT * FROM t").collect()
+        assert(cachedRelation("t") eq cached)
+      }
+      val plainCached = cachedRelation("plain")
+      withSQLConf(preserveCharType: _*) {
+        sql("SELECT * FROM t").collect()
+        val rebuilt = cachedRelation("t")
+        assert(rebuilt.output.map(_.dataType) === Seq(CharType(5)))
+        // A rebuilt relation is not rebuilt again on the next read.
+        sql("SELECT * FROM t").collect()
+        assert(cachedRelation("t") eq rebuilt)
+        // A table without CHAR/VARCHAR columns keeps its cached relation.
+        sql("SELECT * FROM plain").collect()
+        assert(cachedRelation("plain") eq plainCached)
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table whose catalog schema keeps CHAR as STRING keeps its cached " +
+    "relation under first-class CHAR/VARCHAR typing") {
+    withTable("src", "t") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE src(c CHAR(5)) USING $format")
+        spark.catalog.createTable("t", format, spark.table("src").schema, Map.empty[String, String])
+        sql("INSERT INTO t VALUES ('ab')")
+      }
+      val field = spark.sessionState.catalog.getTableRawMetadata(TableIdentifier("t")).schema("c")
+      assert(field.dataType === StringType)
+      assert(CharVarcharUtils.getRawType(field.metadata) === Some(CharType(5)))
+      withSQLConf(preserveCharType: _*) {
+        // The read-side padding still applies, in the STRING type of the column.
+        checkAnswer(sql("SELECT * FROM t"), Row("ab   "))
+        val cached = cachedRelation("t")
+        assert(cached.output.map(_.dataType) === Seq(StringType))
+        checkAnswer(sql("SELECT * FROM t"), Row("ab   "))
+        assert(cachedRelation("t") eq cached)
+      }
+    }
+  }
+
+  test("SPARK-62940: reads that alternate between a persisted view of other CHAR/VARCHAR typing " +
+    "and the session's keep the cached relation's file index") {
+    withTable("t") {
+      withView("v") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+          sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
+          sql("CREATE VIEW v AS SELECT * FROM t")
+        }
+        def fileIndex: FileIndex = cachedRelation("t") match {
+          case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) => fs.location
+        }
+        val queries = Seq(
+          "SELECT * FROM v",
+          "SELECT * FROM t",
+          "SELECT a.id, b.c FROM v a JOIN t b ON a.id = b.id")
+        withSQLConf(preserveCharType: _*) {
+          sql("SELECT * FROM v").collect()
+          val index = fileIndex
+          val outcomes = (1 to 2).flatMap(_ => queries.map { q =>
+            val outcome = readOutcome(q)
+            assert(fileIndex eq index, q)
+            q -> outcome
+          })
+          assert(outcomes.forall(_._2.isRight), outcomes)
+          // Every read gives what a read after REFRESH TABLE gives.
+          outcomes.foreach { case (q, outcome) =>
+            sql("REFRESH TABLE t")
+            assert(readOutcome(q) === outcome, q)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table whose partitions the catalog tracks is read with the current " +
+    "CHAR/VARCHAR typing") {
+    withTable("t") {
+      withSQLConf(charAsString: _*) {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5), pc CHAR(3)) USING $format PARTITIONED BY (pc)")
+        sql("INSERT INTO t VALUES (1, 'ab', 'x'), (2, 'abcde', 'yz')")
+        sql("SELECT * FROM t").collect()
+      }
+      withSQLConf(preserveCharType: _*) {
+        val queries = Seq("SELECT * FROM t", "SELECT id FROM t WHERE pc = 'x  '")
+        val outcomes = queries.map(q => q -> readOutcome(q))
+        assert(outcomes.head._2.map(_._1.map(_.dataType)) ===
+          Right(Seq(IntegerType, CharType(5), CharType(3))))
+        outcomes.foreach { case (q, outcome) =>
+          sql("REFRESH TABLE t")
+          assert(readOutcome(q) === outcome, q)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: an INSERT under other CHAR/VARCHAR typing refreshes the CACHE TABLE entry " +
+    "of a non-file V1 table") {
+    val key = "insert-under-other-typing"
+    KeyedInsertRelation.rows.remove(key)
+    withTable("t") {
+      withSQLConf(preserveCharType: _*) {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING ${classOf[KeyedInsertSource].getName} " +
+          s"OPTIONS (key '$key')")
+        sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+      }
+      withSQLConf(charAsString: _*) {
+        sql("CACHE TABLE t")
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(1), Row(2)))
+      }
+      withSQLConf(preserveCharType: _*) {
+        sql("INSERT INTO t VALUES (3, 'x')")
+      }
+      withSQLConf(charAsString: _*) {
+        assert(readsCachedData("SELECT id FROM t"))
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(1), Row(2), Row(3)))
+      }
+    }
+  }
+
   test("create table w/ location and fit length values") {
     withTempPath { dir =>
       withTable("t") {
@@ -5024,6 +5328,43 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     super.sparkConf
       .set("spark.sql.catalog.testcat", classOf[InMemoryPartitionTableCatalog].getName)
       .set(SQLConf.DEFAULT_CATALOG.key, "testcat")
+  }
+
+  test("SPARK-62940: a DSv2 table cached under other CHAR/VARCHAR typing is read with the " +
+    "current types") {
+    val cacheConfs = charAsString :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    withTable("t", "fresh") {
+      withSQLConf(cacheConfs: _*) {
+        Seq("t", "fresh").foreach { name =>
+          sql(s"CREATE TABLE $name(id INT, c CHAR(5)) USING $format")
+          sql(s"INSERT INTO $name VALUES (1, 'ab'), (2, 'abcde')")
+        }
+        sql("CACHE TABLE t")
+        assert(readsCachedData("SELECT * FROM t"))
+      }
+      val queries = Seq(
+        "SELECT c FROM %s",
+        "SELECT id FROM %s WHERE c = 'ab'",
+        "SELECT c FROM %s UNION ALL SELECT CAST('x' AS CHAR(7))")
+      val readConfs = Seq(
+        preserveCharType,
+        standardSemantics,
+        standardSemantics :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"))
+      for (confs <- readConfs; query <- queries) {
+        withSQLConf(confs: _*) {
+          // A copy of the table that was never cached gives the result of a fresh read.
+          assert(readOutcome(query.format("t")) === readOutcome(query.format("fresh")),
+            (confs, query))
+        }
+      }
+      withSQLConf(preserveCharType: _*) {
+        assert(sql("SELECT c FROM t").schema.map(_.dataType) === Seq(CharType(5)))
+      }
+      // Under unchanged configs, the read still uses the cached data.
+      withSQLConf(cacheConfs: _*) {
+        assert(readsCachedData("SELECT * FROM t"))
+      }
+    }
   }
 
   test("SPARK-62573: V2 writes check the declared VARCHAR length of a UNION") {
@@ -5780,5 +6121,37 @@ class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
         assert(refreshed.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(17L))
       }
     }
+  }
+}
+
+/** A V1 source whose relation compares by its schema and key, and keeps its rows by key. */
+class KeyedInsertSource extends SchemaRelationProvider {
+  override def createRelation(
+      sqlContext: SQLContext,
+      parameters: Map[String, String],
+      schema: StructType): BaseRelation = {
+    KeyedInsertRelation(schema, parameters("key"))(sqlContext.sparkSession)
+  }
+}
+
+object KeyedInsertRelation {
+  val rows = new java.util.concurrent.ConcurrentHashMap[String, Seq[Row]]()
+}
+
+case class KeyedInsertRelation(userSpecifiedSchema: StructType, key: String)(
+    @transient val sparkSession: SparkSession)
+  extends BaseRelation with TableScan with InsertableRelation {
+
+  override def sqlContext: SQLContext = sparkSession.sqlContext
+
+  override def schema: StructType = userSpecifiedSchema
+
+  override def buildScan(): RDD[Row] =
+    sparkSession.sparkContext.parallelize(KeyedInsertRelation.rows.getOrDefault(key, Nil))
+
+  override def insert(data: DataFrame, overwrite: Boolean): Unit = {
+    val inserted = data.collect().toSeq
+    KeyedInsertRelation.rows.merge(
+      key, inserted, (old, rows) => if (overwrite) rows else old ++ rows)
   }
 }

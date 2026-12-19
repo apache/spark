@@ -392,6 +392,28 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   }
 
   /**
+   * Like [[recacheByPlan]] for a data source `relation`, and also re-caches the entries that read
+   * a [[LogicalRelation]] of the same catalog table: a relation analyzed with other CHAR/VARCHAR
+   * typing does not match by plan, though it reads the same data.
+   */
+  private[sql] def recacheByDataSourceRelation(
+      spark: SparkSession,
+      relation: LogicalRelation): Unit = {
+    val normalized = QueryExecution.normalize(spark, relation)
+    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+      existsWithSubqueries(entryPlan)(_.sameResult(target))
+    }
+    val readsTable: LogicalPlan => Boolean = relation.catalogTable.map(_.identifier) match {
+      case Some(identifier) => plan => existsWithSubqueries(plan) {
+        case LogicalRelationWithTable(_, Some(table)) => table.identifier == identifier
+        case _ => false
+      }
+      case None => _ => false
+    }
+    recacheByCondition(spark, cd => matches(cd.plan) || readsTable(cd.plan))
+  }
+
+  /**
    * Like [[recacheByPlan]], but only re-caches the entries that refer to the given plan outside
    * subquery expressions.
    */
