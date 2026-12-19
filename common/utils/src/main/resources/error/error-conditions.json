@@ -8623,6 +8623,18 @@
     ],
     "sqlState" : "42K0I"
   },
+  "SQL_PROCEDURE_PARAMETER_NOT_NULL" : {
+    "message" : [
+      "SQL procedure <procedureName> parameter <parameterName> is NOT NULL and cannot be assigned NULL."
+    ],
+    "sqlState" : "23502"
+  },
+  "SQL_PROCEDURE_UNSUPPORTED_PARAMETER_MODE" : {
+    "message" : [
+      "SQL procedure parameter <parameterName> has mode <mode>. Only IN parameters are supported."
+    ],
+    "sqlState" : "0A000"
+  },
   "SQL_SCRIPT_IN_EXECUTE_IMMEDIATE" : {
     "message" : [
       "SQL Scripts in EXECUTE IMMEDIATE commands are not allowed. Please ensure that the SQL query provided (<sqlString>) is not SQL Script. Make sure the sql_string is a well-formed SQL statement and does not contain BEGIN and END."

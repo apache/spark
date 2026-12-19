@@ -893,15 +893,22 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
           "DESCRIBE PROCEDURE spark_catalog.default.nope",
           "DESCRIBE PROCEDURE sqlproc",
           "SHOW CREATE PROCEDURE sqlproc",
-          "DESCRIBE PROCEDURE default.sqlproc").foreach { statement =>
-          val error = intercept[AnalysisException](sql(statement))
-          assert(error.getCondition == "FAILED_TO_LOAD_ROUTINE", statement)
-          // The name reported is the one of the procedure, not of a virtual system schema that
-          // the search of an unqualified name tries first.
-          val routineName = error.getMessageParameters.get("routineName")
-          assert(!routineName.contains("system"), s"$statement: $routineName")
-          assert(routineName.contains("default") || statement.endsWith("nope"),
-            s"$statement: $routineName")
+          "DESCRIBE PROCEDURE default.sqlproc",
+          "CALL spark_catalog.default.sqlproc()",
+          "CALL default.sqlproc()",
+          "CALL sqlproc()").foreach { statement =>
+          Seq("true", "false").foreach { path =>
+            withSQLConf(SQLConf.PATH_ENABLED.key -> path) {
+              val error = intercept[AnalysisException](sql(statement))
+              assert(error.getCondition == "FAILED_TO_LOAD_ROUTINE", s"$statement, path $path")
+              // The name reported is the one of the procedure, not of a virtual system schema
+              // that the search of an unqualified name tries first.
+              val routineName = error.getMessageParameters.get("routineName")
+              assert(!routineName.contains("system"), s"$statement, path $path: $routineName")
+              assert(routineName.contains("default") || statement.endsWith("nope"),
+                s"$statement, path $path: $routineName")
+            }
+          }
         }
       } finally {
         sql("DROP PROCEDURE IF EXISTS default.sqlproc")
@@ -924,8 +931,10 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
         sql("SET PATH = spark_catalog.default, spark_catalog.default2")
         // The connector fails on the first candidate with an analysis error: it is raised, and
         // the SQL procedure of the second candidate does not run instead.
-        val error = intercept[AnalysisException](sql("DESCRIBE PROCEDURE sqlproc"))
-        assert(error.getCondition == "INTERNAL_ERROR")
+        Seq("DESCRIBE PROCEDURE sqlproc", "CALL sqlproc()").foreach { statement =>
+          val error = intercept[AnalysisException](sql(statement))
+          assert(error.getCondition == "INTERNAL_ERROR", statement)
+        }
       } finally {
         sql("SET PATH = DEFAULT_PATH")
         sql("DROP PROCEDURE IF EXISTS default2.sqlproc")
@@ -977,6 +986,7 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
           Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
             Row("Parameters:  ()")))
         sql("CREATE PROCEDURE default.connector_proc() BEGIN SELECT 200; END")
+        checkAnswer(sql("CALL spark_catalog.default.connector_proc()"), Row(100))
         checkAnswer(sql("DESCRIBE PROCEDURE spark_catalog.default.connector_proc"),
           Seq(Row("Procedure:   connector_proc"), Row("Description: session connector"),
             Row("Parameters:  ()")))

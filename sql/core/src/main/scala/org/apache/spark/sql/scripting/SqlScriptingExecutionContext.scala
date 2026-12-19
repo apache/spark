@@ -153,6 +153,17 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
    * resolution to ensure consistency.
    * Cursors declared in handlers shadow cursors with the same name in outer scopes.
    */
+  override def getProcedureDefaultCollation: Option[String] = {
+    // A handler runs in the scope of the frame it was invoked from, which is the one to look at.
+    var frame = frames.lastOption
+    while (frame.exists(f => f.frameType == SqlScriptingFrameType.EXIT_HANDLER ||
+        f.frameType == SqlScriptingFrameType.CONTINUE_HANDLER)) {
+      frame = frame.get.invokedFrom
+    }
+    frame.filter(_.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE)
+      .flatMap(_.procedureCollation)
+  }
+
   override def findCursorByName(normalizedName: String): Option[CursorDefinition] = {
     searchAcrossFrames(
       searchInCurrentFrame = _.findCursorByName(normalizedName),
@@ -321,6 +332,7 @@ class SqlScriptingExecutionFrame(
   private[scripting] var invokerHandlerScopeLabel: Option[String] = None
   private[scripting] var setOutputParameters = true
   private[scripting] var scalarCallerVariables: Map[String, VariableReference] = Map.empty
+  private[scripting] var procedureCollation: Option[String] = None
   private[scripting] var leaveStatementInjected = false
   // Set when an EXIT handler's completion leaves this frame through its outermost label, so that
   // nothing resumes in it.

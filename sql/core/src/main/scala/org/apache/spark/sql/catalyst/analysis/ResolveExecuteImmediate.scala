@@ -31,6 +31,7 @@ import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.execution.command.v2.ParameterBindingUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StringType
 
 /**
@@ -187,7 +188,9 @@ object ResolveExecuteImmediate {
     // parseParameterizedPlan self-activates the session; withActive here also covers analysis.
     // The caller has already hidden local variables and set the EXECUTE IMMEDIATE origin.
     session.withActive {
-      val parsedPlan = session.parseParameterizedPlan(sqlString, values, paramNames)
+      val parsedPlan = withProcedureInlineTables(session) {
+        session.parseParameterizedPlan(sqlString, values, paramNames)
+      }
       // EXECUTE IMMEDIATE does not support SQL scripts.
       if (parsedPlan.isInstanceOf[CompoundBody]) {
         throw QueryCompilationErrors.sqlScriptInExecuteImmediate(sqlString)
@@ -198,6 +201,24 @@ object ResolveExecuteImmediate {
       SuppliedVariableRegistry.withoutLocals {
         analyzer.executeAndCheck(parsedPlan, new QueryPlanningTracker)
       }
+    }
+  }
+
+  /**
+   * In a procedure with a default collation, the rows of an inline table in the dynamic SQL are
+   * not evaluated while parsing, before the statement is analyzed with that collation, as in the
+   * body of the procedure.
+   */
+  private def withProcedureInlineTables[A](session: ClassicSparkSession)(f: => A): A = {
+    val procedureCollation = SqlScriptingContextManager.get()
+      .flatMap(manager => Option(manager.getContext))
+      .flatMap(_.getProcedureDefaultCollation)
+    if (procedureCollation.isDefined) {
+      val conf = session.sessionState.conf.clone()
+      conf.setConf(SQLConf.EAGER_EVAL_OF_UNRESOLVED_INLINE_TABLE_ENABLED, false)
+      SQLConf.withExistingConf(conf)(f)
+    } else {
+      f
     }
   }
 
@@ -213,8 +234,9 @@ object ResolveExecuteImmediate {
     }
     checkAllowed(queryExpr)
 
-    // Ensure the expression resolves to string type
-    if (!queryExpr.dataType.sameType(StringType)) {
+    // Ensure the expression resolves to string type, of any collation: the text of a statement in
+    // a procedure with a default collation has that collation.
+    if (!queryExpr.dataType.isInstanceOf[StringType]) {
       throw QueryCompilationErrors.invalidExecuteImmediateExpressionType(queryExpr.dataType)
     }
 

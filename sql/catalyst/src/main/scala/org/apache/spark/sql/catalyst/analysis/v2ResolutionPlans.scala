@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, I
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.TableChange.ColumnPosition
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
-import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, Procedure}
+import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, Procedure, ProcedureParameter}
 import org.apache.spark.sql.types.{DataType, StructField}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
@@ -243,6 +243,18 @@ case class ResolvedSQLProcedure(
 
   override def simpleString(maxFields: Int): String =
     s"ResolvedSQLProcedure $catalog, $ident"
+}
+
+/** A SQL procedure whose CALL arguments have been bound to its parameters. */
+case class ResolvedBoundSQLProcedure(
+    catalog: CatalogPlugin,
+    ident: Identifier,
+    procedure: StoredProcedure,
+    parameters: Seq[ProcedureParameter]) extends LeafNodeWithoutStats {
+  override def output: Seq[Attribute] = Nil
+
+  override def simpleString(maxFields: Int): String =
+    s"ResolvedBoundSQLProcedure ${catalog.name}.${ident}"
 }
 
 /**
