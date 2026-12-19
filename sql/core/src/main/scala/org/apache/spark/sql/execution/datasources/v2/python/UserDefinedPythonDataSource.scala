@@ -76,14 +76,12 @@ case class UserDefinedPythonDataSource(
   def createDataSourceInPython(
       shortName: String,
       options: CaseInsensitiveStringMap,
-      userSpecifiedSchema: Option[StructType],
-      endsOnInterrupt: Boolean = true): PythonDataSourceCreationResult = {
+      userSpecifiedSchema: Option[StructType]): PythonDataSourceCreationResult = {
     new UserDefinedPythonDataSourceRunner(
       dataSourceCls,
       shortName,
       userSpecifiedSchema,
-      CaseInsensitiveMap(options.asCaseSensitiveMap().asScala.toMap),
-      endsOnInterrupt).runInPython()
+      CaseInsensitiveMap(options.asCaseSensitiveMap().asScala.toMap)).runInPython()
   }
 
   /**
@@ -388,17 +386,12 @@ private class UserDefinedPythonDataSourceRunner(
     dataSourceCls: PythonFunction,
     provider: String,
     userSpecifiedSchema: Option[StructType],
-    options: CaseInsensitiveMap[String],
-    interruptible: Boolean)
+    options: CaseInsensitiveMap[String])
   extends PythonPlannerRunner[PythonDataSourceCreationResult](dataSourceCls) {
 
   override val workerModule = "pyspark.sql.worker.create_data_source"
 
-  // Its call only reads, so an interrupt of the calling thread, as when a query is cancelled,
-  // ends it, unless the caller needs the call to finish: the abort of a streaming sink creates
-  // the data source first, and an ended creation would skip the abort, which the base behavior
-  // runs.
-  override protected def endsOnInterrupt: Boolean = interruptible
+  override protected def endsOnInterrupt: Boolean = true
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
@@ -530,8 +523,6 @@ private class UserDefinedPythonDataSourceFilterPushdownRunner(
   // See the logic in `pyspark.sql.worker.data_source_pushdown_filters.py`.
   override val workerModule = "pyspark.sql.worker.data_source_pushdown_filters"
 
-  // Its call only reads, so an interrupt of the calling thread, as when a query is cancelled,
-  // ends it.
   override protected def endsOnInterrupt: Boolean = true
 
   override protected def runnerConf: Map[String, String] = {
@@ -783,8 +774,6 @@ private[python] class UserDefinedPythonDataSourceLookupPlanRunner(
   // See the logic in `pyspark.sql.worker.plan_data_source_lookup.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_lookup"
 
-  // Its call only reads, so an interrupt of the calling thread, as when a query is cancelled,
-  // ends it.
   override protected def endsOnInterrupt: Boolean = true
 
   /** The inputs of the planning call, which decide its result. */
@@ -1061,8 +1050,6 @@ private class UserDefinedPythonDataSourceReadRunner(
   // See the logic in `pyspark.sql.worker.plan_data_source_read.py`.
   override val workerModule = "pyspark.sql.worker.plan_data_source_read"
 
-  // Its call only reads, so an interrupt of the calling thread, as when a query is cancelled,
-  // ends it.
   override protected def endsOnInterrupt: Boolean = true
 
   override protected def runnerConf: Map[String, String] = {

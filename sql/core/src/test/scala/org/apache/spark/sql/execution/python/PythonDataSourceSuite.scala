@@ -21,6 +21,8 @@ import java.io.{File, FileWriter}
 
 import scala.collection.mutable.ArrayBuffer
 
+import org.scalatest.exceptions.TestFailedException
+
 import org.apache.spark.api.python.PythonException
 import org.apache.spark.api.python.PythonUtils
 import org.apache.spark.sql.{AnalysisException, IntegratedUDFTestUtils, Row}
@@ -1507,6 +1509,27 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase
       .format(dataSourceName).load()
     checkAnswer(df, Row("1", "2", "true"))
     df.write.option("foo", 1).option("bar", 2).format(dataSourceName).mode("append").save()
+  }
+
+  test("SPARK-62898: the interrupt check fails at once for a planning call that ends before " +
+      "it writes its marker") {
+    withTempDir { dir =>
+      val marker = new File(dir, "marker")
+      val start = System.nanoTime()
+      val thrown = intercept[TestFailedException] {
+        checkInterruptEndsPlanning(marker) {
+          throw new IllegalStateException("the call failed for the test")
+        }
+      }
+      assert(thrown.getMessage.contains("failed before it wrote the marker"), thrown)
+      assert(thrown.getCause.getMessage === "the call failed for the test")
+      val returned = intercept[TestFailedException] {
+        checkInterruptEndsPlanning(marker) {}
+      }
+      assert(returned.getMessage.contains("returned before it wrote the marker"), returned)
+      // Both end without the 60-second wait for the marker.
+      assert((System.nanoTime() - start) / 1000000000L < 30)
+    }
   }
 
   Seq("schema", "pushFilters", "partitions").foreach { stage =>

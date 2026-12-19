@@ -44,22 +44,17 @@ class PythonStreamingWrite(
     }
   }
 
-  // The creation call ends when the calling thread is interrupted, as when a query is stopped.
-  // That skips the commit, which a restart redoes. The abort needs the call to finish, as it
-  // does without the interrupt behavior: an ended creation would end the abort before the
-  // abort of the sink starts, and the exception would only be kept as a suppressed exception
-  // of the failure that led to the abort. When an interrupt ends the creation that the first
-  // commit of a run runs, nothing is cached, so the abort creates the data source again from
-  // the start, with the interrupt already cleared, and stop() waits for that creation and for
-  // the abort.
-  private def createDataSourceFunc(endsOnInterrupt: Boolean) =
+  private def createDataSourceFunc =
     ds.source.createPythonFunction(
-      ds.getOrCreateDataSourceInPython(
-        shortName, info.options(), Some(info.schema()), endsOnInterrupt).dataSource
+      ds.getOrCreateDataSourceInPython(shortName, info.options(), Some(info.schema())).dataSource
     )
 
   override def createStreamingWriterFactory(
        physicalInfo: PhysicalWriteInfo): StreamingDataWriterFactory = {
+    // The data source is created here, before any writer exists, so an interrupt that ends the
+    // creation, as when the query is stopped, needs no abort. The commit and the abort then reuse
+    // the created data source, and do not create it again.
+    ds.getOrCreateDataSourceInPython(shortName, info.options(), Some(info.schema()))
     val writeInfo = ds.source.createWriteInfoInPython(
       shortName,
       info.schema(),
@@ -75,7 +70,7 @@ class PythonStreamingWrite(
 
   override def commit(epochId: Long, messages: Array[WriterCommitMessage]): Unit = {
     new PythonStreamingSinkCommitRunner(
-      createDataSourceFunc(endsOnInterrupt = true),
+      createDataSourceFunc,
       info.schema(),
       messages,
       batchId = epochId,
@@ -85,7 +80,7 @@ class PythonStreamingWrite(
 
   override def abort(epochId: Long, messages: Array[WriterCommitMessage]): Unit = {
     new PythonStreamingSinkCommitRunner(
-      createDataSourceFunc(endsOnInterrupt = false),
+      createDataSourceFunc,
       info.schema(),
       messages,
       batchId = epochId,

@@ -51,9 +51,10 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
   /**
    * Whether an interrupt of the calling thread ends the wait for the worker's reply, with an
    * `InterruptedException`. The worker is then destroyed. It is off by default, so that a call
-   * with side effects, such as a commit or abort, is not cut off halfway. A runner opts in only
-   * when its call has no side effects, and its callers let the `InterruptedException` through and
-   * keep no result of a failed call.
+   * with side effects, such as a commit or abort, is not cut off halfway: the call then waits for
+   * the reply without spinning, and the interrupt status is set again when `runInPython` returns.
+   * A runner opts in only when its call has no side effects, and its callers let the
+   * `InterruptedException` through and keep no result of a failed call.
    */
   protected def endsOnInterrupt: Boolean = false
 
@@ -131,6 +132,7 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
     val (worker: PythonWorker, handle: Option[PythonWorkerHandle]) =
       env.createPythonWorker(pythonExec, workerModule, envVars.asScala.toMap, useDaemon)
     var releasedOrClosed = false
+    var workerInput: WorkerInputStream = null
     val bufferStream = new DirectByteBufferOutputStream()
     try {
       val dataOut = new DataOutputStream(new BufferedOutputStream(bufferStream, bufferSize))
@@ -145,11 +147,9 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
       dataOut.writeInt(SpecialLengths.END_OF_STREAM)
       dataOut.flush()
 
-      val dataIn = new DataInputStream(new BufferedInputStream(
-        new WorkerInputStream(
-          worker, bufferStream.toByteBuffer, handle,
-          idleTimeoutSeconds, killOnIdleTimeout),
-        bufferSize))
+      workerInput = new WorkerInputStream(
+        worker, bufferStream.toByteBuffer, handle, idleTimeoutSeconds, killOnIdleTimeout)
+      val dataIn = new DataInputStream(new BufferedInputStream(workerInput, bufferSize))
 
       val res = receiveFromPython(dataIn)
 
@@ -180,9 +180,16 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
       try {
         bufferStream.close()
       } finally {
-        if (!releasedOrClosed) {
-          // An error happened. Force to close the worker.
-          env.destroyPythonWorker(pythonExec, workerModule, envVars.asScala.toMap, worker)
+        try {
+          if (!releasedOrClosed) {
+            // An error happened. Force to close the worker.
+            env.destroyPythonWorker(pythonExec, workerModule, envVars.asScala.toMap, worker)
+          }
+        } finally {
+          // The interrupt that the call waited through is the caller's again.
+          if (workerInput != null && workerInput.interruptDeferred) {
+            Thread.currentThread().interrupt()
+          }
         }
       }
     }
@@ -205,6 +212,9 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
 
     private[this] val temp = new Array[Byte](1)
 
+    /** Whether the read cleared an interrupt of the calling thread to keep waiting. */
+    var interruptDeferred = false
+
     override def read(): Int = {
       val n = read(temp)
       if (n <= 0) {
@@ -224,9 +234,14 @@ abstract class PythonPlannerRunner[T](func: PythonFunction) extends Logging {
       var n = 0
       while (n == 0) {
         // An interrupted thread's select() returns at once, and the interrupt status stays set,
-        // so without this check the loop spins until the worker replies.
-        if (endsOnInterrupt && Thread.interrupted()) {
-          throw new InterruptedException()
+        // so without this check the loop spins until the worker replies. A runner that does not
+        // end on an interrupt clears the status and keeps waiting, and `runInPython` sets it
+        // again when it returns.
+        if (Thread.interrupted()) {
+          if (endsOnInterrupt) {
+            throw new InterruptedException()
+          }
+          interruptDeferred = true
         }
         idleTimeoutHandler.select(buffer.hasRemaining)
         if (worker.selectionKey.isReadable) {

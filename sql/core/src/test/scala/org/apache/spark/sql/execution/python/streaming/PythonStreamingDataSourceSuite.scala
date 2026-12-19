@@ -1312,14 +1312,13 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
        |        return SimpleDataSourceStreamWriter(self.options, overwrite)
        |""".stripMargin
 
-  // Stopping a query interrupts its stream thread. When that lands in the creation of the data
-  // source that the first commit of a run runs, the creation ends on the interrupt, which also
-  // clears it, so the commit is skipped and the abort of the sink still runs. A creation that
-  // an interrupt could not end would leave the interrupt set, and then the Python calls of both
-  // the commit and the abort would fail. The creation blocks for 5 seconds, from the first batch
-  // on, as a slow call to an external system would.
-  test("SPARK-62898: stopping the query during the creation that its sink's commit runs " +
-      "still aborts the sink") {
+  // Stopping a query interrupts its stream thread. The writer factory of the first batch creates
+  // the data source of the sink, before any write. When the interrupt lands in that creation,
+  // the creation ends at once, and neither the commit nor the abort of the sink runs, as there
+  // is nothing to commit or abort. The creation blocks for 60 seconds once the test arms it, as a
+  // slow call to an external system would.
+  test("SPARK-62898: stopping the query during the creation of its sink's data source ends " +
+      "the creation before any write") {
     assume(shouldTestPandasUDFs)
     val script =
       s"""
@@ -1333,10 +1332,7 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
          |        self.options = options
          |
          |    def write(self, iterator):
-         |        for row in iterator:
-         |            pass
-         |        # From now on, the creation of the data source blocks, as the commit runs it.
-         |        open(self.options["flag"], "w").close()
+         |        open(self.options["written"], "w").close()
          |        return WriterCommitMessage()
          |
          |    def commit(self, messages, batchId):
@@ -1348,10 +1344,10 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
          |class $dataSourceName(DataSource):
          |    def __init__(self, options):
          |        super().__init__(options)
-         |        if os.path.exists(options["flag"]) and not os.path.exists(options["started"]):
+         |        if os.path.exists(options["armed"]) and not os.path.exists(options["started"]):
          |            with open(options["started"], "w") as f:
          |                f.write(str(os.getpid()))
-         |            time.sleep(5)
+         |            time.sleep(60)
          |
          |    def schema(self) -> str:
          |        return "id INT"
@@ -1363,27 +1359,99 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
       dataSourceName, createUserDefinedPythonDataSource(dataSourceName, script))
     val inputData = MemoryStream[Int]
     withTempDir { dir =>
+      val armed = new File(dir, "armed")
       val started = new File(dir, "creation-started")
+      val written = new File(dir, "written")
       val committed = new File(dir, "committed")
       val aborted = new File(dir, "aborted")
       val q = inputData.toDF()
         .writeStream
         .format(dataSourceName)
         .option("checkpointLocation", new File(dir, "checkpoint").getAbsolutePath)
-        .option("flag", new File(dir, "flag").getAbsolutePath)
+        .option("armed", armed.getAbsolutePath)
         .option("started", started.getAbsolutePath)
+        .option("written", written.getAbsolutePath)
+        .option("committed", committed.getAbsolutePath)
+        .option("aborted", aborted.getAbsolutePath)
+        .start(new File(dir, "output").getAbsolutePath)
+      try {
+        // The query has started, so only the creation of the first batch is armed.
+        q.processAllAvailable()
+        assert(armed.createNewFile())
+        inputData.addData(1, 2, 3)
+        eventually(timeout(60.seconds)) {
+          assert(started.exists())
+        }
+        val start = System.nanoTime()
+        q.stop()
+        val seconds = (System.nanoTime() - start) / 1000000000L
+        assert(seconds < 30, s"the query took $seconds s to stop")
+        assert(!written.exists() && !committed.exists() && !aborted.exists())
+      } finally {
+        q.stop()
+      }
+    }
+  }
+
+  // The commit of a sink is a call with side effects, so an interrupt of the stream thread, as
+  // when the query is stopped, does not end it: the commit runs to completion and the query
+  // stops after it. The commit blocks for 5 seconds, as a slow call to an external system would.
+  test("SPARK-62898: stopping the query during the commit of its sink lets the commit run " +
+      "to completion") {
+    assume(shouldTestPandasUDFs)
+    val script =
+      s"""
+         |import time
+         |from pyspark.sql.datasource import DataSource, DataSourceStreamWriter
+         |from pyspark.sql.datasource import WriterCommitMessage
+         |
+         |class SlowCommitWriter(DataSourceStreamWriter):
+         |    def __init__(self, options):
+         |        self.options = options
+         |
+         |    def write(self, iterator):
+         |        for row in iterator:
+         |            pass
+         |        return WriterCommitMessage()
+         |
+         |    def commit(self, messages, batchId):
+         |        open(self.options["commitStarted"], "w").close()
+         |        time.sleep(5)
+         |        open(self.options["committed"], "w").close()
+         |
+         |    def abort(self, messages, batchId):
+         |        open(self.options["aborted"], "w").close()
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |
+         |    def streamWriter(self, schema, overwrite):
+         |        return SlowCommitWriter(self.options)
+         |""".stripMargin
+    spark.dataSource.registerPython(
+      dataSourceName, createUserDefinedPythonDataSource(dataSourceName, script))
+    val inputData = MemoryStream[Int]
+    withTempDir { dir =>
+      val commitStarted = new File(dir, "commit-started")
+      val committed = new File(dir, "committed")
+      val aborted = new File(dir, "aborted")
+      val q = inputData.toDF()
+        .writeStream
+        .format(dataSourceName)
+        .option("checkpointLocation", new File(dir, "checkpoint").getAbsolutePath)
+        .option("commitStarted", commitStarted.getAbsolutePath)
         .option("committed", committed.getAbsolutePath)
         .option("aborted", aborted.getAbsolutePath)
         .start(new File(dir, "output").getAbsolutePath)
       try {
         inputData.addData(1, 2, 3)
-        // The commit of the first batch creates the data source, which blocks.
         eventually(timeout(60.seconds)) {
-          assert(started.exists())
+          assert(commitStarted.exists())
         }
         q.stop()
-        assert(!committed.exists())
-        assert(aborted.exists(), "the abort of the sink did not run after the interrupt")
+        assert(committed.exists(), "the commit of the sink did not run to completion")
+        assert(!aborted.exists())
       } finally {
         q.stop()
       }
