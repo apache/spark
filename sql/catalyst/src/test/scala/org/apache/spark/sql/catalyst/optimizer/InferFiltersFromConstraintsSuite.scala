@@ -907,7 +907,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           Or(And(Literal(false), x > 7), x > 5), _ => throw error()).isEmpty)
       }
     }
-    // In a plan, with an internal error in a branch, which the pre-check evaluates and constant
+    // In a plan, with an internal error in a branch, which `canAdd` evaluates and constant
     // folding defers: nothing fails, and only IS NOT NULL is added.
     val relation = LocalRelation($"x".int, $"y".double, $"id".long, $"w".int)
     val Seq(rx, ry, _, rw) = relation.output
@@ -915,7 +915,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val inBranch = relation.where((If(rw > 0, internal() || rx > 5, Literal(false)) ||
       (failable(ry) && rx > 5)) && rx === 0).analyze
     val added = addedConjuncts(inBranch, InferOnce.execute(inBranch))
-    assert(added.forall(_.isInstanceOf[IsNotNull]), added)
+    assert(added.nonEmpty && added.forall(_.isInstanceOf[IsNotNull]), added)
   }
 
   test("SPARK-62902: the pre-check does not evaluate what constant folding does not") {
@@ -939,6 +939,13 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     def failing(): Expression = ThrowsOnEval(() => new IllegalStateException("plain"))
     assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3,
       And(failing(), counted(false))))))
+    assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3, And(failing(),
+      If(counted(true), Coalesce(Seq(counted(true), Literal(true))), Literal(false)))))))
+    assert(count.get == 0)
+    // Nor is a part that `canAdd` has tagged as failing to evaluate, which constant folding keeps.
+    val tagged = counted(false)
+    tagged.setTagValue(ConstantFolding.FAILED_TO_EVALUATE, ())
+    assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(x > 5, And(x > 3, tagged))))
     assert(count.get == 0)
     val id = $"id".long
     val inBranch = Or(id >= 3L, If(x > 0, And(failing(), Literal(false)), Literal(false)))
@@ -947,6 +954,10 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       inBranch, s => !s.exists(_.isInstanceOf[ThrowsOnEval]))
     assert(rescued.exists(_.semanticEquals(Or(id >= 3L, If(x > 0, Literal(false),
       Literal(false))))), rescued)
+    // ... also below the root of the part that fails.
+    val nested = Or(id >= 3L, If(x > 0, Or(And(failing(), Literal(false)), Literal(false)),
+      Literal(false)))
+    assert(InferFiltersFromConstraints.hasFoldableBranchPart(nested))
   }
 
   test("SPARK-62902: the rescue simplifies a copy until it no longer changes, with the rules " +
