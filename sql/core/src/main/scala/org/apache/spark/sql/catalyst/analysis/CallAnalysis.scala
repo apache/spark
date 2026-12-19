@@ -19,8 +19,9 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.util.Try
 
-import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, LogicalPlan, SingleStatement, SubqueryAlias, UnresolvedWith}
-import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, CompoundPlanStatement, LogicalPlan, SimpleCaseStatement, SingleStatement, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePatternBits}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CALL, UNRESOLVED_WITH}
 
 object CallAnalysis {
   private val suppressed: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
@@ -40,26 +41,46 @@ object CallAnalysis {
     try f finally suppressed.set(previous)
   }
 
-  /** Returns a copy of `call` that does not run, and records that a CALL was staged. */
+  /**
+   * Returns a copy of `call` that does not run, with its origin and tags, and records that a CALL
+   * was staged.
+   */
   private[sql] def stage(call: Call): Call = {
     staged.set(true)
-    call.copy(execute = false)
+    val stagedCall = CurrentOrigin.withOrigin(call.origin)(call.copy(execute = false))
+    stagedCall.copyTagsFrom(call)
+    stagedCall
   }
 
   /**
-   * Stages every CALL in `plan`, including those in CTE definitions and in the statements and
-   * exception handlers of a SQL script.
+   * Stages every CALL in `plan`, including those in CTE definitions and in the statements, ELSE
+   * bodies and exception handlers of a SQL script.
    */
-  private[sql] def stageCalls(plan: LogicalPlan): LogicalPlan = plan.transformDown {
+  private[sql] def stageCalls(plan: LogicalPlan): LogicalPlan =
+    plan.transformDownWithPruning(mayHoldCall)(stageNode)
+
+  // A CALL in a CTE definition, in the plan of a script statement, in the ELSE body of a simple
+  // CASE or in an exception handler is not under a child, so its pattern does not reach the
+  // nodes above it: such wrappers are always visited.
+  private def mayHoldCall(plan: TreePatternBits): Boolean =
+    plan.containsAnyPattern(CALL, UNRESOLVED_WITH) || plan.isInstanceOf[CompoundPlanStatement]
+
+  // Stages the CALLs that `plan` holds outside of its children, which the traversal visits.
+  private val stageNode: PartialFunction[LogicalPlan, LogicalPlan] = {
     case c: Call if c.execute => stage(c)
     case w: UnresolvedWith =>
       w.copy(cteRelations = w.cteRelations.map { cte =>
         cte.copy(plan = stageCalls(cte.plan).asInstanceOf[SubqueryAlias])
       })
-    // The children of a statement are those of its plan, so the plan itself is staged here.
-    case s: SingleStatement if s.parsedPlan.exists(_.isInstanceOf[Call]) =>
-      CurrentOrigin.withOrigin(s.origin)(s.copy(parsedPlan = stageCalls(s.parsedPlan)))
-    // The exception handlers of a body are not its children.
+    // The children of a statement are those of its plan, so only the root of the plan is staged
+    // here.
+    case s: SingleStatement if stageNode.isDefinedAt(s.parsedPlan) =>
+      val root = s.parsedPlan
+      val stagedRoot = CurrentOrigin.withOrigin(root.origin)(stageNode(root))
+      stagedRoot.copyTagsFrom(root)
+      CurrentOrigin.withOrigin(s.origin)(s.copy(parsedPlan = stagedRoot))
+    case c: SimpleCaseStatement if c.elseBody.isDefined =>
+      c.copy(elseBody = c.elseBody.map(stageCalls(_).asInstanceOf[CompoundBody]))
     case b: CompoundBody if b.handlers.nonEmpty =>
       b.copy(handlers = b.handlers.map { handler =>
         handler.copy(body = stageCalls(handler.body).asInstanceOf[CompoundBody])

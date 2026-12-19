@@ -1569,6 +1569,31 @@ class SparkConnectServiceSuite
     }
   }
 
+  test(
+    "EXPLAIN of a SQL script keeps its branches and exception handlers when it stages a CALL") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      Seq("false", "true").foreach { legacy =>
+        withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> legacy) {
+          Seq(
+            // The CALL in the ELSE body is staged, and the THEN body must still not run.
+            s"BEGIN IF FALSE THEN SELECT raise_error('wrong branch'); " +
+              s"ELSE $countingCallSql; END IF; END",
+            s"BEGIN CASE WHEN FALSE THEN SELECT raise_error('wrong branch'); " +
+              s"ELSE $countingCallSql; END CASE; END",
+            s"BEGIN CASE 1 WHEN 2 THEN SELECT raise_error('wrong branch'); " +
+              s"ELSE $countingCallSql; END CASE; END",
+            // The CALL in the body is staged, and the handler must still handle the error.
+            "BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SELECT 1; END; " +
+              s"$countingCallSql; SELECT raise_error('handled'); END").foreach { script =>
+            handler.process(explainRequest(sqlRelation(script)), sparkSessionHolder)
+          }
+        }
+      }
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
   test("persist still accepts SQL with references, including dynamic SQL") {
     val handler = new SparkConnectAnalyzeHandler(null)
     val holder = sparkSessionHolder

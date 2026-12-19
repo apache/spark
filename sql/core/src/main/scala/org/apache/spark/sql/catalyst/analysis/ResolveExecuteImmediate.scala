@@ -160,9 +160,11 @@ object ResolveExecuteImmediate {
       }
     }
 
-    if (CallAnalysis.executionSuppressed && analyzed.isInstanceOf[Call]) {
+    analyzed match {
       // CALL can be introduced only after EXPLAIN or parse_sql starts analysis.
-      return CallAnalysis.stageCalls(analyzed)
+      case c: Call if CallAnalysis.executionSuppressed =>
+        return if (c.execute) CallAnalysis.stage(c) else c
+      case _ =>
     }
 
     if (hasIntoClause) {

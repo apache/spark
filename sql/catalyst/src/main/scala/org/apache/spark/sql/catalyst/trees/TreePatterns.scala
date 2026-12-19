@@ -152,6 +152,7 @@ object TreePattern extends Enumeration  {
   val APPEND_COLUMNS: Value = Value
   val AS_OF_JOIN: Value = Value
   val BIN_BY: Value = Value
+  val CALL: Value = Value
   val COLLECT_METRICS: Value = Value
   val COMMAND: Value = Value
   val CTE: Value = Value
