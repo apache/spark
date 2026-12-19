@@ -28,8 +28,20 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{registerTestUDF, shouldTestPythonUDFs, TestPythonUDF}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{ResolvedBoundProcedure, ResolvedProcedure}
-import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.plans.logical.{Call, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.expressions.{Exists, LateralSubquery, Literal}
+import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Call,
+  CommandResult,
+  Filter,
+  LateralJoin,
+  Limit,
+  LocalRelation,
+  LogicalPlan,
+  MergeIntoTable,
+  OneRowRelation,
+  Project
+}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.Dataset
@@ -41,10 +53,13 @@ import org.apache.spark.sql.connector.expressions.{Expression, GeneralScalarExpr
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLType, toSQLValue}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.{CommandExecutionMode, CommandResultExec, HiveResult}
+import org.apache.spark.sql.execution.datasources.v2.CallExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.CASE_SENSITIVE
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, DataTypes, IntegerType, StructField, StructType}
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -140,6 +155,20 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
       condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL",
       parameters = Map("procedureName" -> toSQLId("sum")),
       context = ExpectedContext(fragment = "(SELECT 5)", start = 23, stop = 32))
+  }
+
+  test("CALL argument validation agrees with execution when a subquery is cached") {
+    // A subquery argument is accepted only with the legacy config.
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    val cached = sql("SELECT 5").cache()
+    try {
+      cached.count()
+      withSQLConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS.key -> "true") {
+        checkAnswer(sql("CALL cat.ns.sum((SELECT 5), 1)"), Row(6) :: Nil)
+      }
+    } finally {
+      cached.unpersist()
+    }
   }
 
   test("SPARK-61656: an argument with an IN subquery") {
@@ -346,8 +375,8 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
         parameters = Map("treeNode" -> "(?s)Call cat.ns.sum.*"),
         matchPVals = true,
         queryContext = Array(ExpectedContext(fragment = "IN (SELECT 1)", start = 26, stop = 38)))
-      // `InvokeProcedures` checks the subqueries before invoking the procedure, which
-      // `NonExecutableSum` would fail.
+      // `CheckAnalysis` checks the subqueries before the procedure runs, which `NonExecutableSum`
+      // would fail.
       checkError(
         exception = intercept[AnalysisException] {
           sql("CALL cat.ns.sum((SELECT 1, 2), 3)")
@@ -743,9 +772,17 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
   test("multi-result procedure") {
     catalog.createProcedure(Identifier.of(Array("ns"), "proc"), UnboundMultiResultProcedure)
     val e = intercept[SparkException] {
-      sql("CALL cat.ns.proc()")
+      sql("CALL cat.ns.proc()").collect()
     }
     assert(e.getMessage.contains("Multi-result procedures are temporarily not supported"))
+  }
+
+  test("procedure returning a non-local scan is rejected") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "proc"), UnboundNonLocalProcedure)
+    val e = intercept[SparkException] {
+      sql("CALL cat.ns.proc()").collect()
+    }
+    assert(e.getMessage.contains("Only local scans are temporarily supported as procedure output"))
   }
 
   test("invalid input to struct procedure") {
@@ -774,6 +811,608 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
       val result = sql("CALL cat.ns.sum(1, 2)")
       result.write.saveAsTable("summary")
       checkAnswer(spark.table("summary"), Row(3) :: Nil)
+    }
+  }
+
+  test("procedure is not invoked during analysis") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundNonExecutableSum)
+    // NonExecutableSum.call throws. Analysis (including checkAnalysis) must not invoke it, so
+    // resolving/analyzing the CALL must not throw and must leave a Call node (not a result).
+    val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.sum(5, 5)")
+    val qe = spark.sessionState.executePlan(plan)
+    qe.assertAnalyzed()
+    assert(qe.analyzed.isInstanceOf[Call])
+  }
+
+  test("schema-only analysis does not execute a CALL and reports an empty schema") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    // A QueryExecution in SKIP mode analyzes a CALL without running it, so the procedure is not
+    // invoked and the analyzed schema is empty, because a procedure's columns are known only after
+    // it runs. Spark Connect's SCHEMA and TREE_STRING requests instead run a root CALL to report
+    // its schema, as SparkConnectServiceSuite checks for SCHEMA.
+    val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+    assert(qe.commandExecuted.schema.isEmpty)
+    assert(InvocationCounter.count == 0)
+    // Executing the CALL invokes the procedure and reports its real schema (classic path).
+    assert(sql("CALL cat.ns.counter()").schema.fieldNames === Array("count"))
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("procedure is invoked exactly once at execution") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    assert(InvocationCounter.count == 1)
+    checkAnswer(df, Row(1) :: Nil)
+    checkAnswer(df, Row(1) :: Nil)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("parameterized CALL runs eagerly and reuses its result") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter_arg"),
+      UnboundParameterizedCountingProcedure)
+    Seq("true", "false").foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> legacy) {
+        InvocationCounter.reset()
+        val df = spark.sql("CALL cat.ns.counter_arg(:x)", Map("x" -> 7))
+        assert(InvocationCounter.count == 1)
+        assert(df.schema.fieldNames === Array("count"))
+        checkAnswer(df, Row(1) :: Nil)
+        checkAnswer(df, Row(1) :: Nil)
+        checkAnswer(df.filter("count = 1"), Row(1) :: Nil)
+        df.cache()
+        try {
+          checkAnswer(df, Row(1) :: Nil)
+          assert(InvocationCounter.count == 1)
+        } finally {
+          df.unpersist()
+        }
+      }
+    }
+  }
+
+  test("invalid CALL arguments do not invoke the procedure") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter_arg"),
+      UnboundParameterizedCountingProcedure)
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("CALL cat.ns.counter_arg(CAST(rand() * 10 AS INT))")
+      },
+      condition = "NON_FOLDABLE_ARGUMENT",
+      parameters = Map(
+        "funcName" -> toSQLId("counter_arg"),
+        "paramName" -> toSQLId("x"),
+        "paramType" -> toSQLType("INT")))
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("CALL query execution descriptions do not invoke the procedure") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    Seq("CALL cat.ns.counter()", "EXECUTE IMMEDIATE 'CALL cat.ns.counter()'").foreach { text =>
+      InvocationCounter.reset()
+      val plan = spark.sessionState.sqlParser.parsePlan(text)
+      val qe = spark.sessionState.executePlan(plan)
+      qe.assertAnalyzed()
+      qe.toString
+      qe.simpleString
+      qe.stringWithStats
+      qe.debug.codegenToSeq()
+      assert(InvocationCounter.count == 0)
+      qe.commandExecuted
+      assert(InvocationCounter.count == 1)
+      qe.toString
+      qe.simpleString
+      qe.stringWithStats
+      qe.debug.codegenToSeq()
+      assert(InvocationCounter.count == 1)
+    }
+  }
+
+  test("CALL result is reused by schema, derived plans and semantic comparison") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    assert(InvocationCounter.count == 1)
+    assert(df.schema.fieldNames === Array("count"))
+    val filtered = df.filter("count = 1")
+    checkAnswer(filtered, Row(1) :: Nil)
+    checkAnswer(df.join(df, Seq("count")), Row(1) :: Nil)
+    assert(df.sameSemantics(df))
+    df.semanticHash()
+    checkAnswer(df, Row(1) :: Nil)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("EXPLAIN retains analysis errors for other queries") {
+    val output = sql("EXPLAIN EXTENDED SELECT * FROM no_such_call_test_table")
+      .collect().map(_.getString(0)).mkString("\n")
+    assert(output.contains("== Parsed Logical Plan =="))
+    assert(output.contains("TABLE_OR_VIEW_NOT_FOUND"))
+  }
+
+  test("DataFrame explain does not re-invoke CALL") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    assert(!df.isStreaming)
+    assert(df.storageLevel == StorageLevel.NONE)
+    df.unpersist()
+    df.explain("extended")
+    assert(InvocationCounter.count == 1)
+    checkAnswer(df, Row(1) :: Nil)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("EXPLAIN and parse_sql ANALYZE do not invoke dynamic CALL") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val explainOutput = sql("EXPLAIN EXECUTE IMMEDIATE 'CALL cat.ns.counter()'")
+      .collect().map(_.getString(0)).mkString("\n")
+    assert(explainOutput.contains("cat.ns.counter"))
+    assert(!explainOutput.contains("Error occurred during query planning"))
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      val statements = Seq(
+        "CALL cat.ns.counter()",
+        "EXECUTE IMMEDIATE ''CALL cat.ns.counter()''")
+      statements.foreach { statement =>
+        val parsed = sql(s"SELECT parse_sql('$statement', 'ANALYZE')").head().getString(0)
+        assert(parsed.contains("\"analyze_success\":true"))
+      }
+    }
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("a CALL under another operator fails with NESTED_CALL without running it") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    // A CALL's columns are known only after it runs, so an operator above it cannot be resolved.
+    val call = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.sessionState.executePlan(Limit(Literal(1), call)).assertAnalyzed()
+      },
+      condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+      parameters = Map.empty,
+      context = ExpectedContext(fragment = "CALL cat.ns.counter()", start = 0, stop = 20))
+    assert(InvocationCounter.count == 0)
+    // A staged CALL, as under EXPLAIN, does not run and may be nested.
+    val staged = call.transform { case c: Call => c.copy(execute = false) }
+    spark.sessionState.executePlan(Limit(Literal(1), staged)).assertAnalyzed()
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("a CALL in a subquery fails with NESTED_CALL without running it") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val call = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    Seq(
+      Filter(Exists(call), OneRowRelation()),
+      LateralJoin(OneRowRelation(), LateralSubquery(call), Inner, None)).foreach { plan =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.sessionState.executePlan(plan).assertAnalyzed()
+        },
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        parameters = Map.empty,
+        context = ExpectedContext(fragment = "CALL cat.ns.counter()", start = 0, stop = 20))
+    }
+    assert(InvocationCounter.count == 0)
+    // A staged CALL, as under EXPLAIN, does not run and may be in a subquery.
+    val staged = call.transform { case c: Call => c.copy(execute = false) }
+    spark.sessionState.executePlan(Filter(Exists(staged), OneRowRelation())).assertAnalyzed()
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("EXPLAIN and parse_sql ANALYZE accept a dynamic CALL whose argument does not fold") {
+    InvocationCounter.reset()
+    catalog.createProcedure(
+      Identifier.of(Array("ns"), "counter_arg"), UnboundParameterizedCountingProcedure)
+    val explainOutput = sql("EXPLAIN EXECUTE IMMEDIATE 'CALL cat.ns.counter_arg(rand(0))'")
+      .collect().map(_.getString(0)).mkString("\n")
+    assert(explainOutput.contains("== Physical Plan =="))
+    assert(explainOutput.contains("cat.ns.counter_arg"))
+    assert(!explainOutput.contains("Error occurred during query planning"))
+    withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      Seq(
+        "CALL cat.ns.counter_arg(rand(0))",
+        "EXECUTE IMMEDIATE ''CALL cat.ns.counter_arg(rand(0))''").foreach { statement =>
+        val parsed = sql(s"SELECT parse_sql('$statement', 'ANALYZE')").head().getString(0)
+        assert(parsed.contains("\"analyze_success\":true"), parsed)
+      }
+    }
+    // Running the CALL still rejects the argument before the procedure runs.
+    Seq(
+      "CALL cat.ns.counter_arg(rand(0))",
+      "EXECUTE IMMEDIATE 'CALL cat.ns.counter_arg(rand(0))'").foreach { statement =>
+      checkError(
+        exception = intercept[AnalysisException](sql(statement)),
+        condition = "NON_FOLDABLE_ARGUMENT",
+        parameters = Map(
+          "funcName" -> toSQLId("counter_arg"),
+          "paramName" -> toSQLId("x"),
+          "paramType" -> toSQLType(IntegerType)))
+    }
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("EXPLAIN and parse_sql ANALYZE of EXECUTE IMMEDIATE INTO a CALL do not invoke it") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSessionVariable("call_into_target") {
+      sql("DECLARE VARIABLE call_into_target INT")
+      sql("EXPLAIN EXECUTE IMMEDIATE 'CALL cat.ns.counter()' INTO call_into_target").collect()
+      withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+        val statement = "EXECUTE IMMEDIATE ''CALL cat.ns.counter()'' INTO call_into_target"
+        sql(s"SELECT parse_sql('$statement', 'ANALYZE')").collect()
+      }
+    }
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("debug codegen helpers do not invoke an unexecuted CALL") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    val qe = spark.sessionState.executePlan(plan)
+    qe.debug.codegen()
+    withTempPath { dir =>
+      qe.debug.toFile(dir.getCanonicalPath)
+    }
+    assert(InvocationCounter.count == 0)
+  }
+
+  test("explain strings of a CALL are built once and do not re-invoke it") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    val qe = spark.sessionState.executePlan(plan)
+    val before = Seq.fill(3)(qe.toString)
+    assert(before.distinct.size == 1)
+    assert(InvocationCounter.count == 0)
+    qe.commandExecuted
+    assert(InvocationCounter.count == 1)
+    assert(Seq.fill(3)(qe.toString).distinct == before.distinct)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("legacy: a CALL runs during analysis and its result is reused") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      // The analysis replaces the CALL with its result, even when the plan is not executed.
+      val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+      val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+      assert(qe.analyzed.isInstanceOf[CommandResult])
+      assert(qe.analyzed.schema.fieldNames === Array("count"))
+      assert(InvocationCounter.count == 1)
+
+      InvocationCounter.reset()
+      val df = sql("CALL cat.ns.counter()")
+      assert(InvocationCounter.count == 1)
+      assert(df.queryExecution.analyzed.isInstanceOf[CommandResult])
+      assert(df.schema.fieldNames === Array("count"))
+      checkAnswer(df, Row(1) :: Nil)
+      checkAnswer(df, Row(1) :: Nil)
+      checkAnswer(df.filter("count = 1"), Row(1) :: Nil)
+      assert(df.sameSemantics(df))
+      df.explain("extended")
+      assert(InvocationCounter.count == 1)
+    }
+  }
+
+  test("legacy: EXPLAIN and parse_sql ANALYZE do not invoke a CALL") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(
+        SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true",
+        SQLConf.PARSE_SQL_ENABLED.key -> "true") {
+      InvocationCounter.reset()
+      Seq("CALL cat.ns.counter()", "EXECUTE IMMEDIATE 'CALL cat.ns.counter()'").foreach { text =>
+        val output = sql(s"EXPLAIN EXTENDED $text").collect().map(_.getString(0)).mkString("\n")
+        assert(output.contains("cat.ns.counter"), output)
+        assert(!output.contains("Error occurred during query planning"), output)
+      }
+      Seq("CALL cat.ns.counter()", "EXECUTE IMMEDIATE ''CALL cat.ns.counter()''").foreach {
+        statement =>
+          val parsed = sql(s"SELECT parse_sql('$statement', 'ANALYZE')").head().getString(0)
+          assert(parsed.contains("\"analyze_success\":true"), parsed)
+      }
+      assert(InvocationCounter.count == 0)
+    }
+  }
+
+  test("legacy: invalid CALL arguments do not invoke the procedure") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter_arg"),
+      UnboundParameterizedCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("CALL cat.ns.counter_arg(CAST(rand() * 10 AS INT))")
+        },
+        condition = "NON_FOLDABLE_ARGUMENT",
+        parameters = Map(
+          "funcName" -> toSQLId("counter_arg"),
+          "paramName" -> toSQLId("x"),
+          "paramType" -> toSQLType("INT")))
+      assert(InvocationCounter.count == 0)
+    }
+  }
+
+  test("legacy: a CALL under another operator runs during analysis") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      val call = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+      checkAnswer(Dataset.ofRows(spark, Limit(Literal(1), call)), Row(1) :: Nil)
+      assert(InvocationCounter.count == 1)
+    }
+  }
+
+  test("legacy: EXECUTE IMMEDIATE runs a CALL during analysis") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+      InvocationCounter.reset()
+      val df = sql("EXECUTE IMMEDIATE 'CALL cat.ns.counter()'")
+      assert(InvocationCounter.count == 1)
+      checkAnswer(df, Row(1) :: Nil)
+      assert(InvocationCounter.count == 1)
+      withSessionVariable("legacy_call_into_v") {
+        sql("DECLARE legacy_call_into_v INT")
+        sql("EXECUTE IMMEDIATE 'CALL cat.ns.counter()' INTO legacy_call_into_v")
+        checkAnswer(sql("SELECT legacy_call_into_v"), Row(2) :: Nil)
+      }
+      assert(InvocationCounter.count == 2)
+    }
+  }
+
+  test("jobs that a procedure submits are recorded under the CALL's SQL execution") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "run_job"), UnboundJobProcedure)
+    Seq("true", "false").foreach { wholeStage =>
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        val statusStore = spark.sharedState.statusStore
+        val before = statusStore.executionsList().map(_.executionId).toSet
+        checkAnswer(sql("CALL cat.ns.run_job()"), Row(10L) :: Nil)
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+        val callExecutions = statusStore.executionsList()
+          .filterNot(e => before.contains(e.executionId))
+          .filter(_.physicalPlanDescription.contains("run_job"))
+        assert(callExecutions.nonEmpty, s"no SQL execution for the CALL (wholeStage=$wholeStage)")
+        assert(callExecutions.exists(_.jobs.nonEmpty),
+          s"the procedure's job is not under the CALL's execution (wholeStage=$wholeStage)")
+      }
+    }
+  }
+
+  test("writers and an expression self-join reuse a multi-row CALL result") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "two_rows"), UnboundTwoRowsProcedure)
+    val df = sql("CALL cat.ns.two_rows()")
+    assert(InvocationCounter.count == 1)
+    withTable("cat.ns.two_rows_overwrite") {
+      df.write.mode("overwrite").saveAsTable("cat.ns.two_rows_overwrite")
+      checkAnswer(spark.table("cat.ns.two_rows_overwrite"), Row(1) :: Row(2) :: Nil)
+    }
+    withTable("cat.two_rows_options") {
+      df.write.format(classOf[CatalogSupportingInMemoryTableProvider].getName)
+        .option("catalog", "cat").option("name", "two_rows_options")
+        .save()
+      checkAnswer(spark.table("cat.two_rows_options"), Row(1) :: Row(2) :: Nil)
+    }
+    checkAnswer(df.join(df, df("c") === df("c")), Row(1, 1) :: Row(2, 2) :: Nil)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("executed CALL is planned as CallExec") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    val executedPlan = sql("CALL cat.ns.sum(5, 5)").queryExecution.executedPlan
+    val commandResult = executedPlan.collectFirst { case c: CommandResultExec => c }
+    assert(commandResult.isDefined, s"expected a CommandResultExec, but got:\n$executedPlan")
+    assert(commandResult.get.commandPhysicalPlan.isInstanceOf[CallExec])
+  }
+
+  test("CALL results are used as merge sources") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    val writer = df.mergeInto("cat.ns.target", org.apache.spark.sql.functions.lit(true))
+      .asInstanceOf[org.apache.spark.sql.classic.MergeIntoWriter[Row]]
+    writer.whenNotMatched().insertAll()
+    val merge = writer.mergeCommand().asInstanceOf[MergeIntoTable]
+    assert(merge.sourceTable.output.map(_.name) === Seq("count"))
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("CALL physical plan copies share the QueryExecution result") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    val result = df.queryExecution.executedPlan.collectFirst { case c: CommandResultExec => c }.get
+    val call = result.commandPhysicalPlan.asInstanceOf[CallExec]
+    val copy = call.copy()
+    assert(copy.resultOutput.map(_.name) === Seq("count"))
+    assert(copy.executeCollect().length == 1)
+    checkAnswer(df, Row(1) :: Nil)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("CALL copies made before execution share the same result") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.NON_ROOT)
+    val call = qe.sparkPlan.collectFirst { case c: CallExec => c }.get
+    val copy = call.copy()
+    assert(qe.executedPlan.executeCollect().length == 1)
+    assert(copy.resultOutput.map(_.name) === Seq("count"))
+    assert(call.resultOutput.map(_.name) === Seq("count"))
+    assert(copy.executeCollect().length == 1)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("reading the physical plan of a CALL does not invoke the procedure") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val plan = spark.sessionState.sqlParser.parsePlan("CALL cat.ns.counter()")
+    val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+    val call = qe.sparkPlan.collectFirst { case c: CallExec => c }.get
+    assert(qe.sparkPlan.output.isEmpty)
+    assert(qe.sparkPlan.schema.isEmpty)
+    assert(qe.executedPlan.output.isEmpty)
+    assert(qe.executedPlan.schema.isEmpty)
+    qe.executedPlan.treeString
+    assert(InvocationCounter.count == 0)
+    intercept[SparkException](call.resultOutput)
+    qe.executedPlan.executeCollect()
+    assert(call.resultOutput.map(_.name) === Seq("count"))
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("CALL results are formatted with their columns") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    val executedPlan = sql("CALL cat.ns.sum(5, 5)").queryExecution.executedPlan
+    assert(HiveResult.hiveResultString(executedPlan) === Seq("10"))
+  }
+
+  test("caching a CALL before schema access reuses its result") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    assert(InvocationCounter.count == 1)
+    df.cache()
+    try {
+      checkAnswer(df, Row(1) :: Nil)
+      checkAnswer(df, Row(1) :: Nil)
+      assert(InvocationCounter.count == 1)
+    } finally {
+      df.unpersist()
+    }
+  }
+
+  test("CALL result columns are addressable via the DataFrame API") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    val df = sql("CALL cat.ns.sum(5, 5)")
+    // The result columns are known only after execution, but must be addressable via the
+    // DataFrame API consistently with `df.schema` (they come from the executed plan, not the
+    // empty output of the `Call` logical node).
+    assert(df.schema.fieldNames === Array("out"))
+    checkAnswer(df.select(df("out")), Row(10) :: Nil)
+    checkAnswer(df.select(df.col("out")), Row(10) :: Nil)
+    checkAnswer(df.select(df.col("*")), Row(10) :: Nil)
+    assert(df.drop("out").columns.isEmpty)
+    assert(df.drop("nonexistent").columns === Array("out"))
+  }
+
+  test("CALL result columns support DataFrame numeric aggregation") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    // `groupBy().mean()` enumerates numeric columns via `Dataset.numericColumns`, which resolves
+    // against the executed plan; reading the empty `Call` output previously threw here.
+    checkAnswer(sql("CALL cat.ns.sum(5, 5)").groupBy().mean(), Row(10.0) :: Nil)
+  }
+
+  test("na functions operate on the CALL result columns") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    val df = sql("CALL cat.ns.sum(5, 5)")
+    // `na.fill`/`na.replace` enumerate columns from the executed plan's output; reading the empty
+    // `Call` output previously yielded a 0-column DataFrame with no error.
+    assert(df.na.fill(0L).columns === Array("out"))
+    assert(df.na.fill(Map("out" -> 0)).columns === Array("out"))
+    val replaced = df.na.replace(Seq("out"), Map(10 -> 20))
+    assert(replaced.columns === Array("out"))
+    checkAnswer(replaced, Row(20) :: Nil)
+  }
+
+  test("writing a CALL result to a table uses the executed result") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    assert(InvocationCounter.count == 1)
+    assert(df.schema.fieldNames === Array("count"))
+    assert(InvocationCounter.count == 1)
+    withTable("cat.ns.call_results") {
+      df.write.saveAsTable("cat.ns.call_results")
+      // Writing must reuse the already-executed result (real schema + cached rows), not re-plan the
+      // empty-output `Call` node, which would build a schemaless table and invoke the procedure
+      // a second time.
+      assert(InvocationCounter.count == 1)
+      val written = spark.table("cat.ns.call_results")
+      assert(written.schema.fieldNames === Array("count"))
+      checkAnswer(written, Row(1) :: Nil)
+    }
+  }
+
+  test("caching a CALL DataFrame does not re-invoke the procedure") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("CALL cat.ns.counter()")
+    assert(InvocationCounter.count == 1)
+    assert(df.schema.fieldNames === Array("count"))
+    assert(InvocationCounter.count == 1)
+    // Caching must reuse the already-executed result (a CommandResult holding the rows), not the
+    // empty-output `Call` node, which would invoke the procedure a second time when materialized.
+    df.persist()
+    try {
+      checkAnswer(df, Row(1) :: Nil)
+      assert(InvocationCounter.count == 1)
+    } finally {
+      df.unpersist()
+    }
+  }
+
+  test("EXPLAIN CALL does not invoke the procedure") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundNonExecutableSum)
+    // NonExecutableSum.call throws; EXPLAIN must render the CALL without invoking the procedure.
+    val explain = sql("EXPLAIN CALL cat.ns.sum(5, 5)").head().get(0).toString
+    assert(explain.contains("cat.ns.sum(5, 5)"))
+  }
+
+  test("EXECUTE IMMEDIATE 'CALL' runs the procedure and reports its result schema") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    // Without INTO the CALL is spliced by ResolveExecuteImmediate and run by the outer command
+    // path, so it reports the procedure's real schema and rows -- not the empty `Call` output.
+    val df = sql("EXECUTE IMMEDIATE 'CALL cat.ns.sum(5, 5)'")
+    assert(df.schema.fieldNames === Array("out"))
+    checkAnswer(df, Row(10) :: Nil)
+  }
+
+  test("EXECUTE IMMEDIATE 'CALL' invokes the procedure exactly once") {
+    InvocationCounter.reset()
+    catalog.createProcedure(Identifier.of(Array("ns"), "counter"), UnboundCountingProcedure)
+    val df = sql("EXECUTE IMMEDIATE 'CALL cat.ns.counter()'")
+    assert(InvocationCounter.count == 1)
+    checkAnswer(df.filter("count = 1"), Row(1) :: Nil)
+    checkAnswer(df, Row(1) :: Nil)
+    assert(InvocationCounter.count == 1)
+  }
+
+  test("EXECUTE IMMEDIATE 'CALL' INTO assigns the procedure result to the target variable") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
+    withSessionVariable("call_into_v") {
+      sql("DECLARE call_into_v INT")
+      // With INTO the CALL is executed during analysis so its real output resolves the assignment.
+      sql("EXECUTE IMMEDIATE 'CALL cat.ns.sum(5, 5)' INTO call_into_v")
+      checkAnswer(sql("SELECT call_into_v"), Row(10) :: Nil)
+    }
+  }
+
+  test("a CALL of EXECUTE IMMEDIATE in a SQL script does not see its local variables") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "read_v"), UnboundReadVariableProcedure)
+    withSessionVariable("v") {
+      sql("DECLARE VARIABLE v STRING DEFAULT 'session'")
+      // The procedure reads `v` with SQL on the session, which sees the session variable, as
+      // the dynamic SQL does, and not the local variable of the script that shadows it.
+      ReadVariableProcedure.lastRead.set(null)
+      sql("BEGIN DECLARE v STRING DEFAULT 'local'; " +
+        "EXECUTE IMMEDIATE 'CALL cat.ns.read_v()'; END").collect()
+      assert(ReadVariableProcedure.lastRead.get() == "session")
+      ReadVariableProcedure.lastRead.set(null)
+      checkAnswer(
+        sql("BEGIN DECLARE v STRING DEFAULT 'local'; DECLARE r STRING; " +
+          "EXECUTE IMMEDIATE 'CALL cat.ns.read_v()' INTO r; SELECT r; END"),
+        Row("session") :: Nil)
+      assert(ReadVariableProcedure.lastRead.get() == "session")
     }
   }
 
@@ -1200,6 +1839,137 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
 
     override def call(input: InternalRow): java.util.Iterator[Scan] = {
       throw new UnsupportedOperationException()
+    }
+  }
+
+  object InvocationCounter {
+    private val counter = new AtomicInteger(0)
+    def reset(): Unit = counter.set(0)
+    def count: Int = counter.get()
+    def increment(): Int = counter.incrementAndGet()
+  }
+
+  object UnboundNonLocalProcedure extends UnboundProcedure {
+    override def name: String = "non_local"
+    override def description: String = "returns a non-local scan"
+    override def bind(inputType: StructType): BoundProcedure = NonLocalProcedure
+  }
+
+  object NonLocalProcedure extends BoundProcedure {
+    override def name: String = "non_local"
+    override def description: String = "returns a non-local scan"
+    override def isDeterministic: Boolean = true
+    override def parameters: Array[ProcedureParameter] = Array.empty
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val scan = new Scan {
+        override def readSchema(): StructType = new StructType()
+      }
+      Collections.singleton[Scan](scan).iterator()
+    }
+  }
+
+  object UnboundJobProcedure extends UnboundProcedure {
+    override def name: String = "run_job"
+    override def description: String = "runs a Spark job"
+    override def bind(inputType: StructType): BoundProcedure = JobProcedure
+  }
+
+  object JobProcedure extends BoundProcedure {
+    override def name: String = "run_job"
+    override def description: String = "runs a Spark job"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] = Array.empty
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val count = org.apache.spark.sql.SparkSession.active.sparkContext.parallelize(1 to 10).count()
+      val result = Result(
+        new StructType().add("count", DataTypes.LongType),
+        Array(InternalRow(count)))
+      Collections.singleton[Scan](result).iterator()
+    }
+  }
+
+  object UnboundTwoRowsProcedure extends UnboundProcedure {
+    override def name: String = "two_rows"
+    override def description: String = "returns two rows and counts invocations"
+    override def bind(inputType: StructType): BoundProcedure = TwoRowsProcedure
+  }
+
+  object TwoRowsProcedure extends BoundProcedure {
+    override def name: String = "two_rows"
+    override def description: String = "returns two rows and counts invocations"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] = Array.empty
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      InvocationCounter.increment()
+      val result = Result(
+        new StructType().add("c", DataTypes.IntegerType),
+        Array(InternalRow(1), InternalRow(2)))
+      Collections.singleton[Scan](result).iterator()
+    }
+  }
+
+  object UnboundReadVariableProcedure extends UnboundProcedure {
+    override def name: String = "read_v"
+    override def description: String = "reads the variable v"
+    override def bind(inputType: StructType): BoundProcedure = ReadVariableProcedure
+  }
+
+  object ReadVariableProcedure extends BoundProcedure {
+    // The value that the last call read, as the result of a CALL in a script is not returned.
+    val lastRead = new java.util.concurrent.atomic.AtomicReference[String]()
+    override def name: String = "read_v"
+    override def description: String = "reads the variable v"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] = Array.empty
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val v = org.apache.spark.sql.SparkSession.active.sql("SELECT v").head().getString(0)
+      lastRead.set(v)
+      val result = Result(
+        new StructType().add("v", DataTypes.StringType),
+        Array(InternalRow(UTF8String.fromString(v))))
+      Collections.singleton[Scan](result).iterator()
+    }
+  }
+
+  object UnboundCountingProcedure extends UnboundProcedure {
+    override def name: String = "counter"
+    override def description: String = "counts invocations"
+    override def bind(inputType: StructType): BoundProcedure = CountingProcedure
+  }
+
+  object UnboundParameterizedCountingProcedure extends UnboundProcedure {
+    override def name: String = "counter_arg"
+    override def description: String = "counts invocations with an argument"
+    override def bind(inputType: StructType): BoundProcedure = ParameterizedCountingProcedure
+  }
+
+  object ParameterizedCountingProcedure extends BoundProcedure {
+    override def name: String = "counter_arg"
+    override def description: String = "counts invocations with an argument"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] =
+      Array(ProcedureParameter.in("x", DataTypes.IntegerType).build())
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      require(input.getInt(0) == 7)
+      CountingProcedure.call(input)
+    }
+  }
+
+  object CountingProcedure extends BoundProcedure {
+    override def name: String = "counter"
+
+    override def description: String = "counts invocations"
+
+    override def isDeterministic: Boolean = false
+
+    override def parameters: Array[ProcedureParameter] = Array.empty
+
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val invocations = InvocationCounter.increment()
+      val result = Result(
+        new StructType().add("count", DataTypes.IntegerType),
+        Array(InternalRow(invocations)))
+      Collections.singleton[Scan](result).iterator()
     }
   }
 

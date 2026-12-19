@@ -2620,6 +2620,21 @@ class DatasetSuite extends SharedSparkSession
     assert(df3.semanticHash() === df4.semanticHash())
   }
 
+  test("sameSemantics and semanticHash retain analyzed plans for commands") {
+    val first = spark.sql("SHOW TABLES")
+    val second = spark.sql("SHOW TABLES")
+    assert(first.sameSemantics(second))
+    assert(first.semanticHash() == second.semanticHash())
+    assert(!first.queryExecution.commandExecuted.isInstanceOf[
+      org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation])
+    first.cache()
+    try {
+      assert(first.storageLevel == StorageLevel.NONE)
+    } finally {
+      first.unpersist()
+    }
+  }
+
   test("SPARK-31854: Invoke in MapElementsExec should not propagate null") {
     Seq("true", "false").foreach { wholeStage =>
       withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {

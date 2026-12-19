@@ -22,6 +22,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import javax.annotation.concurrent.GuardedBy
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
@@ -31,10 +32,11 @@ import org.apache.spark.internal.LogKeys.EXTENDED_EXPLAIN_GENERATOR
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, ExtendedExplainGenerator, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
-import org.apache.spark.sql.catalyst.analysis.{Analyzer, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
+import org.apache.spark.sql.catalyst.analysis.{Analyzer, CallAnalysis, LazyExpression, NameParameterizedQuery, ResolveExecuteImmediate, UnsupportedOperationChecker}
 import org.apache.spark.sql.catalyst.expressions.codegen.ByteCodeStats
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Call, CallResult}
 import org.apache.spark.sql.catalyst.rules.{PlanChangeLogger, Rule, RuleExecutor}
 import org.apache.spark.sql.catalyst.transactions.TransactionUtils
 import org.apache.spark.sql.catalyst.trees.TreePattern.CTE_REUSE
@@ -43,10 +45,11 @@ import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.LookupCatalog
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.SQLExecution.EXECUTION_ROOT_ID_KEY
 import org.apache.spark.sql.execution.adaptive.{AdaptiveExecutionContext, AdaptiveSparkPlanExec, InsertAdaptiveSparkPlan, QueryStageExec}
 import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableUnnecessaryBucketedScan}
-import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
+import org.apache.spark.sql.execution.datasources.v2.{CallExec, PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
 import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
@@ -252,6 +255,12 @@ class QueryExecution(
     lazyCommandExecuted.get
   }
 
+  // CALL has no output until execution. Other plans retain their analyzed representation.
+  private[sql] def resultLogicalPlan: LogicalPlan = analyzed match {
+    case _: Call => commandExecuted
+    case plan => plan
+  }
+
   private def commandExecutionName(command: Command): String = command match {
     case _: CreateTableAsSelect => "create"
     case _: ReplaceTableAsSelect => "replace"
@@ -273,11 +282,16 @@ class QueryExecution(
       tracker.setReadyForExecution()
       val (qe, result) = QueryExecution.runCommand(
         sparkSession, p, name, refreshPhaseEnabled, mode, Some(shuffleCleanupMode), Some(analyzer))
-      CommandResult(
-        qe.analyzed.output,
-        qe.commandExecuted,
-        qe.executedPlan,
-        result.toImmutableArraySeq)
+      p match {
+        // The columns of a CALL are known only after its procedure ran, from the result that
+        // the procedure's run materialized together with the rows.
+        case _: Call =>
+          new CallResult(CallExec.resultOutput(qe.executedPlan), qe.commandExecuted,
+            qe.executedPlan, result.toImmutableArraySeq)
+        case _ =>
+          CommandResult(qe.analyzed.output, qe.commandExecuted, qe.executedPlan,
+            result.toImmutableArraySeq)
+      }
     }
     p transformDown {
       // isEagerlyExecutedCommand decides the shapes; this only maps each to a name and mode.
@@ -288,6 +302,28 @@ class QueryExecution(
           case _ => ("multi-commands", CommandExecutionMode.SKIP) // Union / WithCTE(Union)
         }
         eagerlyExecute(node, name, mode)
+      // A runnable CALL runs at execution time like a command, but is handled outside
+      // isEagerlyExecutedCommand on purpose: a Call's output is known only after it runs, so
+      // EXECUTE IMMEDIATE must splice a Call (its ExecuteImmediateCommand payload fixes output at
+      // plan time and cannot carry it) rather than defer it. `execute` separates a runnable CALL
+      // from an EXPLAINed one, which is planned to ExplainOnlySparkPlan. Under
+      // `CallAnalysis.withoutExecution` a CALL is staged instead, wherever the plan comes from:
+      // a SQL script that runs, or a DataFrame that a Spark Connect relation transform builds.
+      // It stands for a result without rows, so that what is built on it does not fail. A CALL
+      // that is already staged, as in a script that EXPLAIN staged, is handled the same way.
+      case c: Call if CallAnalysis.executionSuppressed =>
+        CommandResult(Nil, CallAnalysis.stage(c), LocalTableScanExec(Nil, Nil, None), Nil)
+      case c: Call if c.execute && CallAnalysis.inNestedInput =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
+      case c: Call if c.execute =>
+        // The CALL of EXECUTE IMMEDIATE does not see the local variables of a SQL script.
+        if (c.getTagValue(ResolveExecuteImmediate.HIDE_LOCAL_VARIABLES).isDefined) {
+          ResolveExecuteImmediate.withHiddenLocalVariables {
+            eagerlyExecute(c, "call", CommandExecutionMode.NON_ROOT)
+          }
+        } else {
+          eagerlyExecute(c, "call", CommandExecutionMode.NON_ROOT)
+        }
     }
   }
 
@@ -320,10 +356,17 @@ class QueryExecution(
       // Clone the plan to avoid sharing the plan instance between different stages like
       // analyzing, optimizing and planning.
       val planToRewrite = normalized.clone()
-      val cacheManager = sparkSession.sharedState.cacheManager
-      transactionOpt match {
-        case Some(txn) => cacheManager.useCachedData(planToRewrite, txn)
-        case None => cacheManager.useCachedData(planToRewrite)
+      // The planner requires the optimized arguments of a CALL to fold. Substituting cached data
+      // for a subquery in an argument, which the legacy config accepts, would keep it from
+      // folding.
+      if (planToRewrite.isInstanceOf[Call]) {
+        planToRewrite
+      } else {
+        val cacheManager = sparkSession.sharedState.cacheManager
+        transactionOpt match {
+          case Some(txn) => cacheManager.useCachedData(planToRewrite, txn)
+          case None => cacheManager.useCachedData(planToRewrite)
+        }
       }
     }
   }
@@ -523,7 +566,7 @@ class QueryExecution(
 
   def simpleString: String = {
     val concat = new PlanStringConcat()
-    simpleString(false, SQLConf.get.maxToStringFields, concat.append)
+    callForExplain.simpleString(false, SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -570,7 +613,19 @@ class QueryExecution(
       UUID.randomUUID, UUID.randomUUID, 0, None, OffsetSeqMetadata(0, 0),
       WatermarkPropagator.noop(), false, mode = this.mode)
   } else {
-    this
+    callForExplain
+  }
+
+  // Built once: every explain string and SQL UI description of a runnable CALL renders this
+  // staged copy, which plans the CALL without running it.
+  private lazy val callForExplain: QueryExecution = Try(analyzed).toOption match {
+    case Some(call: Call) if call.execute =>
+      new QueryExecution(
+        sparkSession,
+        call.copy(execute = false),
+        mode = CommandExecutionMode.SKIP,
+        analyzerOpt = Some(analyzer))
+    case _ => this
   }
 
   private def explainString(mode: ExplainMode, maxFields: Int, append: String => Unit): Unit = {
@@ -620,7 +675,7 @@ class QueryExecution(
 
   override def toString: String = withRedaction {
     val concat = new PlanStringConcat()
-    toString(SQLConf.get.maxToStringFields, concat.append)
+    callForExplain.toString(SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -632,7 +687,7 @@ class QueryExecution(
 
   def stringWithStats: String = {
     val concat = new PlanStringConcat()
-    stringWithStats(SQLConf.get.maxToStringFields, concat.append)
+    callForExplain.stringWithStats(SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -740,7 +795,7 @@ class QueryExecution(
      */
     def codegen(): Unit = {
       // scalastyle:off println
-      println(org.apache.spark.sql.execution.debug.codegenString(executedPlan))
+      println(org.apache.spark.sql.execution.debug.codegenString(callForExplain.executedPlan))
       // scalastyle:on println
     }
 
@@ -750,7 +805,7 @@ class QueryExecution(
      * @return Sequence of WholeStageCodegen subtrees and corresponding codegen
      */
     def codegenToSeq(): Seq[(String, String, ByteCodeStats)] = {
-      org.apache.spark.sql.execution.debug.codegenStringSeq(executedPlan)
+      org.apache.spark.sql.execution.debug.codegenStringSeq(callForExplain.executedPlan)
     }
 
     /**
@@ -773,7 +828,8 @@ class QueryExecution(
         explainString(mode, maxFields, writer.write)
         if (mode != CodegenMode) {
           writer.write("\n== Whole Stage Codegen ==\n")
-          org.apache.spark.sql.execution.debug.writeCodegen(writer.write, executedPlan)
+          org.apache.spark.sql.execution.debug.writeCodegen(
+            writer.write, callForExplain.executedPlan)
         }
         log.info(s"Debug information was written at: $filePath")
       } finally {

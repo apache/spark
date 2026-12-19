@@ -33,10 +33,19 @@ import org.apache.spark.sql.execution.LocalTableScanExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.ArrayImplicits._
 
+/**
+ * Invokes a CALL during analysis and replaces it with its result, with the legacy config
+ * `spark.sql.legacy.runCallDuringAnalysis`. Otherwise a CALL runs when the statement executes,
+ * and this rule leaves it. Under `CallAnalysis.withoutExecution`, as for EXPLAIN, it is not run.
+ */
 class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (InvokeProcedures.suppressed.get()) plan else invokeProcedures(plan)
+    if (InvokeProcedures.enabled && !CallAnalysis.executionSuppressed) {
+      invokeProcedures(plan)
+    } else {
+      plan
+    }
   }
 
   private def invokeProcedures(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
@@ -157,16 +166,6 @@ class InvokeProcedures(session: SparkSession) extends Rule[LogicalPlan] {
 }
 
 object InvokeProcedures {
-  private val suppressed: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
-
-  /**
-   * Run `f` with CALL left unexecuted by analysis on this thread, including
-   * CALL inside EXECUTE IMMEDIATE. For callers that analyze statements without
-   * running them.
-   */
-  private[sql] def withoutInvocation[T](f: => T): T = {
-    val previous = suppressed.get()
-    suppressed.set(true)
-    try f finally suppressed.set(previous)
-  }
+  /** Whether a CALL runs during analysis, with the legacy config. */
+  private[sql] def enabled: Boolean = SQLConf.get.getConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS)
 }

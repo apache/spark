@@ -439,6 +439,15 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     // We transform up and order the rules so as to catch the first possible failure instead
     // of the result of cascading resolution failures.
     plan.foreachUp {
+      // A runnable CALL must be the root of its plan: its columns are known only after it runs,
+      // so an operator above it would be resolved against no columns. A staged CALL, as under
+      // EXPLAIN, does not run and may be nested. `checkSubqueryExpression` rejects a runnable
+      // CALL that is the plan of a subquery expression. With the legacy config
+      // `spark.sql.legacy.runCallDuringAnalysis`, the analysis runs a CALL and replaces it with
+      // its result.
+      case c: Call if (c ne plan) && c.execute && !runsCallDuringAnalysis =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
+
       case p if p.analyzed => // Skip already analyzed sub-plans
 
       case leaf: LeafNode
@@ -1177,10 +1186,10 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             }
             // Reject a subquery in an argument: pass the value directly instead. Whether such an
             // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
-            // folding a one-row scalar subquery into a literal. `InvokeProcedures` leaves such a
-            // `Call` for this check, so it fails before the procedure runs and also when it would
-            // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
-            // The legacy config keeps accepting such an argument.
+            // folding a one-row scalar subquery into a literal. A `Call` runs only after the
+            // analysis, so this fails before the procedure runs, and also when it would not run,
+            // as for `EXPLAIN CALL`. The checks of the subquery itself run before it. The legacy
+            // config keeps accepting such an argument, which `CallExec` then requires to fold.
             c.procedure match {
               case ResolvedBoundProcedure(_, _, procedure)
                   if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
@@ -1464,8 +1473,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       plan.failAnalysis("INVALID_SUBQUERY_EXPRESSION.STREAMING_QUERY", Map.empty)
     }
     checkAnalysis0(expr.plan)
+    expr.plan match {
+      case c: Call if c.execute && !runsCallDuringAnalysis =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
+      case _ =>
+    }
     ValidateSubqueryExpression(plan, expr)
   }
+
+  private def runsCallDuringAnalysis: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS)
 
   /**
    * Validate that collected metrics names are unique. The same name cannot be used for metrics

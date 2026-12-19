@@ -25,8 +25,9 @@ import org.apache.spark.connect.proto
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.BYTE_SIZE
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.analysis.{CallAnalysis, InvokeProcedures}
 import org.apache.spark.sql.catalyst.encoders.RowEncoder
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{Call, LogicalPlan}
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, StorageLevelProtoConverter}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
@@ -87,35 +88,53 @@ private[connect] class SparkConnectAnalyzeHandler(
     def transformRelation(rel: proto.Relation) = planner.transformRelation(rel, cachePlan = true)
     def transformRelationPlan(plan: proto.Plan) = transformRelation(plan.getRoot)
 
-    def getDataFrameWithoutExecuting(rel: LogicalPlan): DataFrame = {
+    def getDataFrame(rel: LogicalPlan, mode: CommandExecutionMode.Value): DataFrame = {
+      val qe = session.sessionState.executePlan(rel, mode)
+      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.commandExecuted.schema))
+    }
+
+    def getDataFrameWithoutExecuting(rel: LogicalPlan): DataFrame =
+      getDataFrame(rel, CommandExecutionMode.SKIP)
+
+    def resultSchema(rel: LogicalPlan): StructType = {
       val qe = session.sessionState.executePlan(rel, CommandExecutionMode.SKIP)
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+      qe.analyzed match {
+        case call: Call if call.execute => getDataFrame(call, CommandExecutionMode.ALL).schema
+        case _ =>
+          new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.commandExecuted.schema)).schema
+      }
     }
 
     request.getAnalyzeCase match {
       case proto.AnalyzePlanRequest.AnalyzeCase.SCHEMA =>
         val rel = transformRelationPlan(request.getSchema.getPlan)
-        val schema = getDataFrameWithoutExecuting(rel).schema
+        // A CALL must run to discover its result schema.
+        val schema = resultSchema(rel)
         builder.setSchema(
           proto.AnalyzePlanResponse.Schema
             .newBuilder()
             .setSchema(DataTypeProtoConverter.toConnectProtoType(schema))
             .build())
       case proto.AnalyzePlanRequest.AnalyzeCase.EXPLAIN =>
-        val rel = transformRelationPlan(request.getExplain.getPlan)
-        val queryExecution = getDataFrameWithoutExecuting(rel).queryExecution
-        val explainString = request.getExplain.getExplainMode match {
-          case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_SIMPLE =>
-            queryExecution.explainString(SimpleMode)
-          case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED =>
-            queryExecution.explainString(ExtendedMode)
-          case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_CODEGEN =>
-            queryExecution.explainString(CodegenMode)
-          case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_COST =>
-            queryExecution.explainString(CostMode)
-          case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_FORMATTED =>
-            queryExecution.explainString(FormattedMode)
-          case other => throw new UnsupportedOperationException(s"Unknown Explain Mode $other!")
+        // Stage any CALL so EXPLAIN renders it without invoking the procedure, as
+        // ExplainCommand does: a runnable `Call` is planned to CallExec, which runs it.
+        val explainString = CallAnalysis.withoutExecution {
+          val rel = transformRelationPlan(request.getExplain.getPlan)
+          val queryExecution =
+            getDataFrameWithoutExecuting(CallAnalysis.stageCalls(rel)).queryExecution
+          request.getExplain.getExplainMode match {
+            case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_SIMPLE =>
+              queryExecution.explainString(SimpleMode)
+            case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED =>
+              queryExecution.explainString(ExtendedMode)
+            case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_CODEGEN =>
+              queryExecution.explainString(CodegenMode)
+            case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_COST =>
+              queryExecution.explainString(CostMode)
+            case proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_FORMATTED =>
+              queryExecution.explainString(FormattedMode)
+            case other => throw new UnsupportedOperationException(s"Unknown Explain Mode $other!")
+          }
         }
         builder.setExplain(
           proto.AnalyzePlanResponse.Explain
@@ -125,7 +144,7 @@ private[connect] class SparkConnectAnalyzeHandler(
 
       case proto.AnalyzePlanRequest.AnalyzeCase.TREE_STRING =>
         val rel = transformRelationPlan(request.getTreeString.getPlan)
-        val schema = getDataFrameWithoutExecuting(rel).schema
+        val schema = resultSchema(rel)
         val treeString = if (request.getTreeString.hasLevel) {
           schema.treeString(request.getTreeString.getLevel)
         } else {
@@ -200,8 +219,33 @@ private[connect] class SparkConnectAnalyzeHandler(
             .setResult(semanticHash))
 
       case proto.AnalyzePlanRequest.AnalyzeCase.PERSIST =>
-        val rel = transformRelation(request.getPersist.getRelation)
-        val target = getDataFrameWithoutExecuting(rel)
+        val relation = request.getPersist.getRelation
+        val target = if (InvokeProcedures.enabled) {
+          // With the legacy config, the analysis runs a CALL and caches its result, as for the
+          // result of `spark.sql("CALL ...")`.
+          getDataFrameWithoutExecuting(transformRelation(relation))
+        } else {
+          // A CALL has no output schema until it runs, so its unexecuted plan cannot be cached.
+          // The relation is transformed and analyzed under `CallAnalysis.rejectingCalls`, so no
+          // CALL runs: a relation transform that builds a DataFrame, the SQL of a relation with
+          // references and a SQL script fail where they would stage a CALL, before anything after
+          // it runs, such as a later statement of the script or a command that reads it. A plan
+          // is also rejected if a CALL was staged and the failure did not reach here. The cache
+          // is built from this analyzed plan, so what is checked is what is cached, even if a
+          // session variable that holds the text of an EXECUTE IMMEDIATE changes later.
+          def unexecutedCall =
+            new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
+          val (dataFrame, stagedCall) = CallAnalysis.trackingStagedCalls {
+            CallAnalysis.rejectingCalls(unexecutedCall) {
+              val rel = CallAnalysis.stageCalls(transformRelation(relation))
+              val dataFrame = getDataFrameWithoutExecuting(rel)
+              dataFrame.queryExecution.assertAnalyzed()
+              dataFrame
+            }
+          }
+          if (stagedCall) throw unexecutedCall
+          dataFrame.get
+        }
         if (request.getPersist.hasStorageLevel) {
           target.persist(
             StorageLevelProtoConverter.toStorageLevel(request.getPersist.getStorageLevel))

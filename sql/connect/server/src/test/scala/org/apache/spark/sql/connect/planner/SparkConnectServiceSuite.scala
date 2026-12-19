@@ -17,6 +17,7 @@
 package org.apache.spark.sql.connect.planner
 
 import java.io.SequenceInputStream
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
@@ -41,17 +42,23 @@ import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.CreateDataFrameViewCommand
 import org.apache.spark.internal.Logging
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
+import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.client.SparkConnectClient
-import org.apache.spark.sql.connect.common.DataTypeProtoConverter
+import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput}
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.dsl.MockRemoteSession
 import org.apache.spark.sql.connect.dsl.expressions._
 import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
-import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
+import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog, InMemoryPartitionTableCatalog}
+import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
+import org.apache.spark.sql.connector.read.{LocalScan, Scan}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -927,6 +934,1165 @@ class SparkConnectServiceSuite
       assert(
         spark.catalog.tableExists("ei_analyze"),
         "EXECUTE IMMEDIATE command payload must not run during a Connect analyze request")
+    }
+  }
+
+  // A procedure that counts its invocations, so the tests can check how often a CALL runs.
+  private val countingCatalog = "count_cat"
+
+  private def countingCallSql: String = s"CALL $countingCatalog.ns.count_calls(7)"
+
+  private def countingSchema: StructType =
+    new StructType().add("calls", IntegerType).add("arg", IntegerType)
+
+  private object CountingProcedure extends UnboundProcedure {
+    val invocations = new AtomicInteger(0)
+    override def name: String = "count_calls"
+    override def description: String = "counts its invocations"
+    override def bind(inputType: StructType): BoundProcedure = new CountingBoundProcedure
+  }
+
+  private class CountingBoundProcedure extends BoundProcedure {
+    override def name: String = "count_calls"
+    override def description: String = "counts its invocations"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] = Array(
+      ProcedureParameter.in("arg", DataTypes.IntegerType).build())
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val calls = CountingProcedure.invocations.incrementAndGet()
+      val result = CountingResult(countingSchema, Array(InternalRow(calls, input.getInt(0))))
+      Collections.singleton[Scan](result).iterator()
+    }
+  }
+
+  private case class CountingResult(readSchema: StructType, rows: Array[InternalRow])
+      extends LocalScan
+
+  /** Registers [[CountingProcedure]] in `session` for the duration of `body`. */
+  private def withCountingProcedure(session: SparkSession)(body: => Unit): Unit = {
+    session.withActive {
+      val catalogConf = s"spark.sql.catalog.$countingCatalog"
+      CountingProcedure.invocations.set(0)
+      session.conf.set(catalogConf, classOf[InMemoryCatalog].getName)
+      session.sessionState.catalogManager
+        .catalog(countingCatalog)
+        .asInstanceOf[InMemoryCatalog]
+        .createProcedure(Identifier.of(Array("ns"), "count_calls"), CountingProcedure)
+      try {
+        body
+      } finally {
+        session.sessionState.catalogManager.reset()
+        session.conf.unset(catalogConf)
+      }
+    }
+  }
+
+  private def sqlRelation(query: String): proto.Relation =
+    proto.Relation
+      .newBuilder()
+      .setCommon(proto.RelationCommon.newBuilder().setPlanId(1))
+      .setSql(proto.SQL.newBuilder().setQuery(query).build())
+      .build()
+
+  private def analyzeSchema(relation: proto.Relation): StructType = {
+    val request = proto.AnalyzePlanRequest
+      .newBuilder()
+      .setSchema(
+        proto.AnalyzePlanRequest.Schema
+          .newBuilder()
+          .setPlan(proto.Plan.newBuilder().setRoot(relation).build())
+          .build())
+      .build()
+    val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+    DataTypeProtoConverter
+      .toCatalystType(response.getSchema.getSchema)
+      .asInstanceOf[StructType]
+  }
+
+  private def fieldsOf(schema: StructType): Seq[(String, DataType)] =
+    schema.map(field => field.name -> field.dataType)
+
+  test("SCHEMA analyze of a direct CALL runs the procedure once and returns its schema") {
+    withCountingProcedure(spark) {
+      Seq(countingCallSql, s"EXECUTE IMMEDIATE '$countingCallSql'").foreach { query =>
+        CountingProcedure.invocations.set(0)
+        val schema = analyzeSchema(sqlRelation(query))
+        assert(CountingProcedure.invocations.get() == 1)
+        assert(schema == countingSchema)
+      }
+    }
+  }
+
+  test("EXPLAIN analyze of a direct CALL does not run the procedure") {
+    withCountingProcedure(spark) {
+      Seq(countingCallSql, s"EXECUTE IMMEDIATE '$countingCallSql'").foreach { query =>
+        val request = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setExplain(
+            proto.AnalyzePlanRequest.Explain
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(sqlRelation(query)).build())
+              .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED)
+              .build())
+          .build()
+        val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+        assert(CountingProcedure.invocations.get() == 0)
+        assert(response.getExplain.getExplainString.contains("Call"))
+      }
+    }
+  }
+
+  test("EXPLAIN does not execute CALL in SQL with references") {
+    withCountingProcedure(spark) {
+      def withReference(root: String, input: proto.Relation): proto.Relation = {
+        val reference = proto.Relation
+          .newBuilder()
+          .setSubqueryAlias(proto.SubqueryAlias.newBuilder().setAlias("source").setInput(input))
+        proto.Relation
+          .newBuilder()
+          .setWithRelations(
+            proto.WithRelations.newBuilder().setRoot(sqlRelation(root)).addReferences(reference))
+          .build()
+      }
+      val nestedCall = proto.Relation
+        .newBuilder()
+        .setLimit(proto.Limit.newBuilder().setLimit(1).setInput(sqlRelation(countingCallSql)))
+        .build()
+      Seq(
+        withReference(countingCallSql, sqlRelation("SELECT 1")),
+        withReference(s"EXECUTE IMMEDIATE '$countingCallSql'", sqlRelation("SELECT 1")),
+        withReference("SELECT * FROM source", sqlRelation(countingCallSql)),
+        withReference("SELECT * FROM source", nestedCall)).foreach { relation =>
+        val request = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setExplain(
+            proto.AnalyzePlanRequest.Explain
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(relation))
+              .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
+          .build()
+        new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
+  test("EXPLAIN EXECUTE IMMEDIATE resolves references for a non-CALL query") {
+    withTempView("source") {
+      val relation = withSqlReference(
+        sqlRelation("EXECUTE IMMEDIATE 'SELECT n FROM source'"),
+        sqlRelation("SELECT 42 AS n"))
+      val request = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setExplain(
+          proto.AnalyzePlanRequest.Explain
+            .newBuilder()
+            .setPlan(proto.Plan.newBuilder().setRoot(relation))
+            .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
+        .build()
+      val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+      assert(response.getExplain.getExplainString.contains("== Physical Plan =="))
+      assert(response.getExplain.getExplainString.contains("n#"))
+    }
+  }
+
+  test("EXPLAIN preserves SQL with references execution for non-CALL commands") {
+    withTable("explain_result") {
+      withTempView("source") {
+        val reference = proto.Relation
+          .newBuilder()
+          .setSubqueryAlias(
+            proto.SubqueryAlias
+              .newBuilder()
+              .setAlias("source")
+              .setInput(sqlRelation("SELECT 42 AS n")))
+        val relation = proto.Relation
+          .newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(8217))
+          .setWithRelations(
+            proto.WithRelations
+              .newBuilder()
+              .setRoot(
+                sqlRelation("CREATE TABLE explain_result USING parquet AS SELECT * FROM source"))
+              .addReferences(reference))
+          .build()
+        val request = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setExplain(
+            proto.AnalyzePlanRequest.Explain
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(relation))
+              .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
+          .build()
+        val holder = sparkSessionHolder
+        withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+          new SparkConnectAnalyzeHandler(null).process(request, holder)
+          holder.usePlanCache(relation, cachePlan = false) { _ =>
+            fail("EXPLAIN should retain the non-CALL plan in the session cache")
+          }
+        }
+        assert(spark.table("explain_result").collect().map(_.getInt(0)).toSeq == Seq(42))
+      }
+    }
+  }
+
+  test("EXPLAIN uses the normal SQL path for a non-CALL root with a CALL reference") {
+    withCountingProcedure(spark) {
+      withTempView("explain_call_ref", "source") {
+        val reference = proto.Relation
+          .newBuilder()
+          .setSubqueryAlias(
+            proto.SubqueryAlias
+              .newBuilder()
+              .setAlias("source")
+              .setInput(sqlRelation(countingCallSql)))
+        val relation = proto.Relation
+          .newBuilder()
+          .setWithRelations(
+            proto.WithRelations
+              .newBuilder()
+              .setRoot(
+                sqlRelation("CREATE OR REPLACE TEMP VIEW explain_call_ref AS SELECT 42 AS n"))
+              .addReferences(reference))
+          .build()
+        val request = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setExplain(
+            proto.AnalyzePlanRequest.Explain
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(relation))
+              .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED))
+          .build()
+        new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+        assert(CountingProcedure.invocations.get() == 0)
+        assert(spark.table("explain_call_ref").collect().map(_.getInt(0)).toSeq == Seq(42))
+      }
+    }
+  }
+
+  test("persist rejects unexecuted SQL CALL relations without invoking the procedure") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val holder = sparkSessionHolder
+      val reference = proto.Relation
+        .newBuilder()
+        .setSubqueryAlias(
+          proto.SubqueryAlias.newBuilder().setAlias("source").setInput(sqlRelation("SELECT 1")))
+      val parameterized = proto.Relation
+        .newBuilder()
+        .setSql(
+          proto.SQL
+            .newBuilder()
+            .setQuery("EXECUTE IMMEDIATE :stmt")
+            .putArgs(
+              "stmt",
+              proto.Expression.Literal.newBuilder().setString(countingCallSql).build()))
+        .build()
+      val roots = Seq(
+        sqlRelation(countingCallSql),
+        sqlRelation(s"EXECUTE IMMEDIATE '$countingCallSql'"),
+        parameterized)
+      Seq("true", "false").foreach { cacheEnabled =>
+        withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> cacheEnabled) {
+          roots.foreach { root =>
+            val withRefs = proto.Relation
+              .newBuilder()
+              .setWithRelations(
+                proto.WithRelations.newBuilder().setRoot(root).addReferences(reference))
+              .build()
+            Seq(root, withRefs).foreach { relation =>
+              val request = proto.AnalyzePlanRequest
+                .newBuilder()
+                .setPersist(proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation))
+                .build()
+              val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+              val error = intercept[AnalysisException] { handler.process(request, holder) }
+              checkError(
+                exception = error,
+                condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+                sqlState = "0A000",
+                parameters = Map.empty)
+              assert(
+                error.getMessage.contains(
+                  "Cannot persist an unexecuted CALL. Execute the CALL first, then persist the " +
+                    "returned DataFrame."))
+              assert(CountingProcedure.invocations.get() == 0)
+              assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private def limitOf(input: proto.Relation): proto.Relation =
+    proto.Relation
+      .newBuilder()
+      .setLimit(proto.Limit.newBuilder().setLimit(1).setInput(input))
+      .build()
+
+  /** A SQL-with-references relation: `root` reads `input` through the name `source`. */
+  private def withSqlReference(root: proto.Relation, input: proto.Relation): proto.Relation = {
+    val reference = proto.Relation
+      .newBuilder()
+      .setSubqueryAlias(proto.SubqueryAlias.newBuilder().setAlias("source").setInput(input))
+    proto.Relation
+      .newBuilder()
+      .setWithRelations(proto.WithRelations.newBuilder().setRoot(root).addReferences(reference))
+      .build()
+  }
+
+  private def persistRequest(relation: proto.Relation): proto.AnalyzePlanRequest =
+    proto.AnalyzePlanRequest
+      .newBuilder()
+      .setPersist(proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation))
+      .build()
+
+  private def unpersistRequest(relation: proto.Relation): proto.AnalyzePlanRequest =
+    proto.AnalyzePlanRequest
+      .newBuilder()
+      .setUnpersist(
+        proto.AnalyzePlanRequest.Unpersist.newBuilder().setRelation(relation).setBlocking(true))
+      .build()
+
+  test("persist rejects a nested CALL, including through references, without invoking it") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val holder = sparkSessionHolder
+      val calls = Seq(
+        countingCallSql,
+        s"EXECUTE IMMEDIATE '$countingCallSql'",
+        s"EXECUTE IMMEDIATE 'EXECUTE IMMEDIATE ''$countingCallSql'''",
+        // The statement text is computed, so it is found by analyzing the statement.
+        "EXECUTE IMMEDIATE concat('CALL count_cat.ns.', 'count_calls(7)')")
+      val select = sqlRelation("SELECT * FROM source")
+      val one = sqlRelation("SELECT 1")
+      val relations = calls.flatMap { call =>
+        val callRelation = sqlRelation(call)
+        Seq(
+          // A CALL under another relation.
+          limitOf(callRelation),
+          // A CALL as a reference, which transforming the relation would run.
+          withSqlReference(select, callRelation),
+          withSqlReference(select, limitOf(callRelation)))
+      }
+      Seq("true", "false").foreach { cacheEnabled =>
+        withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> cacheEnabled) {
+          relations.foreach { relation =>
+            val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+            checkError(
+              exception = intercept[AnalysisException] {
+                handler.process(persistRequest(relation), holder)
+              },
+              condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+              sqlState = "0A000",
+              parameters = Map.empty)
+            assert(CountingProcedure.invocations.get() == 0)
+            assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+          }
+        }
+      }
+      // A CALL that reads a reference in a subquery argument fails analysis before it would run.
+      Seq(
+        "EXECUTE IMMEDIATE 'CALL count_cat.ns.count_calls((SELECT n FROM source))'",
+        "EXECUTE IMMEDIATE concat('CALL count_cat.ns.count_calls', '((SELECT n FROM source))')")
+        .foreach { call =>
+          val relation = withSqlReference(sqlRelation(call), sqlRelation("SELECT 7 AS n"))
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          val e = intercept[AnalysisException](handler.process(persistRequest(relation), holder))
+          assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SUBQUERY_IN_CALL")
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        }
+      // A relation with references whose root is not SQL is invalid input, so it fails before
+      // it is analyzed, and the CALL in its reference does not run.
+      calls.foreach { call =>
+        val invalid = proto.Relation
+          .newBuilder()
+          .setWithRelations(
+            proto.WithRelations
+              .newBuilder()
+              .setRoot(limitOf(one))
+              .addReferences(limitOf(sqlRelation(call))))
+          .build()
+        intercept[InvalidPlanInput](handler.process(persistRequest(invalid), holder))
+      }
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("persist fails with the error of invalid dynamic SQL without invoking a CALL") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      Seq(
+        "EXECUTE IMMEDIATE concat('CALL ', missing_sql)",
+        "EXECUTE IMMEDIATE CAST(NULL AS STRING)",
+        "EXECUTE IMMEDIATE concat('SELECT ', CAST(rand() AS STRING))").foreach { query =>
+        val relation = withSqlReference(sqlRelation(query), sqlRelation("SELECT 42 AS n"))
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        val e = intercept[AnalysisException] {
+          handler.process(persistRequest(relation), sparkSessionHolder)
+        }
+        // The statement is analyzed as it would run, so it fails with its own error.
+        assert(e.getCondition != "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", e.getMessage)
+        assert(CountingProcedure.invocations.get() == 0)
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+      }
+    }
+  }
+
+  test("persist classifies mutable EXECUTE IMMEDIATE text by the statement it runs") {
+    withCountingProcedure(spark) {
+      withSessionVariable("persist_stmt") {
+        spark.sql("DECLARE VARIABLE persist_stmt = 'SELECT 1'")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val holder = sparkSessionHolder
+        val reference = sqlRelation("SELECT 42 AS n")
+        Seq("SELECT n FROM source", countingCallSql).foreach { query =>
+          spark.sql(s"SET VAR persist_stmt = '$query'")
+          Seq("persist_stmt", "concat(persist_stmt, ' ')").foreach { text =>
+            val relation = withSqlReference(sqlRelation(s"EXECUTE IMMEDIATE $text"), reference)
+            val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+            if (query == countingCallSql) {
+              checkError(
+                exception = intercept[AnalysisException] {
+                  handler.process(persistRequest(relation), holder)
+                },
+                condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+                sqlState = "0A000",
+                parameters = Map.empty)
+            } else {
+              // The statement that the variable holds when PERSIST runs is a query, so it is
+              // persisted. The plan is analyzed once, so a later change cannot affect what is
+              // cached.
+              try {
+                handler.process(persistRequest(relation), holder)
+                assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+              } finally {
+                handler.process(unpersistRequest(relation), holder)
+              }
+            }
+            assert(CountingProcedure.invocations.get() == 0)
+            assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+          }
+        }
+      }
+    }
+  }
+
+  test("persist still accepts nested SQL and references of SQL and dynamic SQL queries") {
+    val handler = new SparkConnectAnalyzeHandler(null)
+    val holder = sparkSessionHolder
+    val query = sqlRelation("SELECT 42 AS n")
+    val dynamicQuery = sqlRelation("EXECUTE IMMEDIATE 'SELECT 42 AS n'")
+    val select = sqlRelation("SELECT n FROM source")
+    withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+      Seq(
+        limitOf(query),
+        limitOf(dynamicQuery),
+        withSqlReference(sqlRelation("EXECUTE IMMEDIATE 'SELECT n FROM source'"), query),
+        withSqlReference(
+          sqlRelation("EXECUTE IMMEDIATE concat('SELECT n FROM ', 'source')"),
+          query),
+        withSqlReference(select, dynamicQuery),
+        withSqlReference(select, limitOf(query)),
+        withSqlReference(select, limitOf(dynamicQuery))).foreach { relation =>
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        try {
+          handler.process(persistRequest(relation), holder)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          val plan = new SparkConnectPlanner(holder).transformRelation(relation, cachePlan = true)
+          assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(42)))
+        } finally {
+          handler.process(unpersistRequest(relation), holder)
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+      }
+    }
+  }
+
+  test("persist still accepts SQL queries and EXECUTE IMMEDIATE queries") {
+    val handler = new SparkConnectAnalyzeHandler(null)
+    val holder = sparkSessionHolder
+    withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "false") {
+      Seq("SELECT 42 AS n", "EXECUTE IMMEDIATE 'SELECT 42 AS n'").foreach { query =>
+        val relation = sqlRelation(query)
+        val persist = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setPersist(proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation))
+          .build()
+        val unpersist = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setUnpersist(
+            proto.AnalyzePlanRequest.Unpersist
+              .newBuilder()
+              .setRelation(relation)
+              .setBlocking(true))
+          .build()
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        try {
+          handler.process(persist, holder)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          val plan = new SparkConnectPlanner(holder).transformRelation(relation)
+          assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(42)))
+        } finally {
+          handler.process(unpersist, holder)
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+      }
+    }
+  }
+
+  test("persist classifies EXECUTE IMMEDIATE of a session variable by the plan it caches") {
+    withCountingProcedure(spark) {
+      withSessionVariable("persist_query") {
+        spark.sql("DECLARE VARIABLE persist_query = 'SELECT 42 AS n'")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val holder = sparkSessionHolder
+        val relation = sqlRelation("EXECUTE IMMEDIATE persist_query")
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        try {
+          // The variable holds a query, so the analyzed plan that is cached has no CALL.
+          handler.process(persistRequest(relation), holder)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          val plan = new SparkConnectPlanner(holder).transformRelation(relation)
+          assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(42)))
+        } finally {
+          handler.process(unpersistRequest(relation), holder)
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        // With a CALL in the variable, the analyzed plan has a staged CALL, which is rejected.
+        spark.sql(s"SET VAR persist_query = '$countingCallSql'")
+        Seq(relation, limitOf(relation)).foreach { persisted =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              handler.process(persistRequest(persisted), holder)
+            },
+            condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+            sqlState = "0A000",
+            parameters = Map.empty)
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
+  test("persist rejects a CALL under a relation transform that builds a DataFrame") {
+    withCountingProcedure(spark) {
+      withSessionVariable("persist_call") {
+        spark.sql(s"DECLARE VARIABLE persist_call = '$countingCallSql'")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val holder = sparkSessionHolder
+        def drop(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setDrop(proto.Drop.newBuilder().setInput(input).addColumnNames("arg"))
+          .build()
+        def fillNa(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setFillNa(
+            proto.NAFill
+              .newBuilder()
+              .setInput(input)
+              .addValues(proto.Expression.Literal.newBuilder().setLong(0)))
+          .build()
+        def describe(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setDescribe(proto.StatDescribe.newBuilder().setInput(input))
+          .build()
+        for {
+          call <- Seq(countingCallSql, "EXECUTE IMMEDIATE persist_call")
+          wrap <- Seq[proto.Relation => proto.Relation](drop, fillNa, describe)
+        } {
+          val relation = wrap(sqlRelation(call))
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          checkError(
+            exception = intercept[AnalysisException] {
+              handler.process(persistRequest(relation), holder)
+            },
+            condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+            sqlState = "0A000",
+            parameters = Map.empty)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        }
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
+  test("a CALL under a relation transform that builds a DataFrame fails with NESTED_CALL") {
+    withCountingProcedure(spark) {
+      withSessionVariable("nested_call") {
+        spark.sql(s"DECLARE VARIABLE nested_call = '$countingCallSql'")
+        def drop(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setDrop(proto.Drop.newBuilder().setInput(input).addColumnNames("arg"))
+          .build()
+        def fillNa(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setFillNa(
+            proto.NAFill
+              .newBuilder()
+              .setInput(input)
+              .addValues(proto.Expression.Literal.newBuilder().setLong(0)))
+          .build()
+        def describe(input: proto.Relation): proto.Relation = proto.Relation
+          .newBuilder()
+          .setDescribe(proto.StatDescribe.newBuilder().setInput(input))
+          .build()
+        for {
+          call <- Seq(countingCallSql, "EXECUTE IMMEDIATE nested_call")
+          wrap <- Seq[proto.Relation => proto.Relation](drop, fillNa, describe)
+        } {
+          val relation = wrap(sqlRelation(call))
+          // The transform builds a DataFrame of the CALL to compute its plan, for SCHEMA too.
+          Seq(
+            () => analyzeSchema(relation),
+            () => {
+              val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(relation)
+              Dataset.ofRows(spark, plan).collect()
+            }).foreach { run =>
+            val e = intercept[AnalysisException](run())
+            assert(e.getCondition == "UNSUPPORTED_FEATURE.NESTED_CALL", e.getMessage)
+          }
+        }
+        assert(CountingProcedure.invocations.get() == 0)
+      }
+    }
+  }
+
+  test("persist rejects a parameterized dynamic CALL with either parameter binding") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val holder = sparkSessionHolder
+      Seq("true", "false").foreach { constantsOnly =>
+        withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly) {
+          val call = withSqlReference(
+            sqlRelation(s"EXECUTE IMMEDIATE 'CALL $countingCatalog.ns.count_calls(?)' USING 7"),
+            sqlRelation("SELECT 1"))
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          checkError(
+            exception = intercept[AnalysisException] {
+              handler.process(persistRequest(call), holder)
+            },
+            condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+            sqlState = "0A000",
+            parameters = Map.empty)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+          val query = withSqlReference(
+            sqlRelation("EXECUTE IMMEDIATE 'SELECT ? AS n' USING 7"),
+            sqlRelation("SELECT 1"))
+          try {
+            handler.process(persistRequest(query), holder)
+            assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          } finally {
+            handler.process(unpersistRequest(query), holder)
+          }
+        }
+      }
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("EXPLAIN of a SQL script does not run a CALL in it") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      Seq("false", "true").foreach { legacy =>
+        withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> legacy) {
+          Seq(
+            s"BEGIN $countingCallSql; END",
+            s"BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN $countingCallSql; END; " +
+              s"$countingCallSql; END").foreach { script =>
+            handler.process(explainRequest(sqlRelation(script)), sparkSessionHolder)
+          }
+        }
+      }
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test(
+    "EXPLAIN of a SQL script keeps its branches and exception handlers when it stages a CALL") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      Seq("false", "true").foreach { legacy =>
+        withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> legacy) {
+          Seq(
+            // The CALL in the ELSE body is staged, and the THEN body must still not run.
+            s"BEGIN IF FALSE THEN SELECT raise_error('wrong branch'); " +
+              s"ELSE $countingCallSql; END IF; END",
+            s"BEGIN CASE WHEN FALSE THEN SELECT raise_error('wrong branch'); " +
+              s"ELSE $countingCallSql; END CASE; END",
+            s"BEGIN CASE 1 WHEN 2 THEN SELECT raise_error('wrong branch'); " +
+              s"ELSE $countingCallSql; END CASE; END",
+            // The CALL in the body is staged, and the handler must still handle the error.
+            "BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN SELECT 1; END; " +
+              s"$countingCallSql; SELECT raise_error('handled'); END").foreach { script =>
+            handler.process(explainRequest(sqlRelation(script)), sparkSessionHolder)
+          }
+        }
+      }
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("persist still accepts SQL with references, including dynamic SQL") {
+    val handler = new SparkConnectAnalyzeHandler(null)
+    val holder = sparkSessionHolder
+    val reference = proto.Relation
+      .newBuilder()
+      .setSubqueryAlias(
+        proto.SubqueryAlias
+          .newBuilder()
+          .setAlias("source")
+          .setInput(sqlRelation("SELECT 42 AS n")))
+    withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+      Seq("SELECT n FROM source", "EXECUTE IMMEDIATE 'SELECT n FROM source'")
+        .foreach { query =>
+          val relation = proto.Relation
+            .newBuilder()
+            .setWithRelations(
+              proto.WithRelations
+                .newBuilder()
+                .setRoot(sqlRelation(query))
+                .addReferences(reference))
+            .build()
+          val persist = proto.AnalyzePlanRequest
+            .newBuilder()
+            .setPersist(proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation))
+            .build()
+          val unpersist = proto.AnalyzePlanRequest
+            .newBuilder()
+            .setUnpersist(
+              proto.AnalyzePlanRequest.Unpersist
+                .newBuilder()
+                .setRelation(relation)
+                .setBlocking(true))
+            .build()
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          try {
+            handler.process(persist, holder)
+            assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+            val plan =
+              new SparkConnectPlanner(holder).transformRelation(relation, cachePlan = true)
+            assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(42)))
+          } finally {
+            handler.process(unpersist, holder)
+          }
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+        }
+    }
+  }
+
+  test("spark.sql CALL runs the procedure once and returns an executed local relation") {
+    withCountingProcedure(spark) {
+      val sessionHolder = sparkSessionHolder
+      val command = proto.Command
+        .newBuilder()
+        .setSqlCommand(proto.SqlCommand.newBuilder().setSql(countingCallSql).build())
+        .build()
+      val executeHolder = SparkConnectTestUtils.createDummyExecuteHolder(sessionHolder, command)
+      val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+      new SparkConnectPlanner(executeHolder).process(
+        command,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses += v
+          override def onError(t: Throwable): Unit = throw t
+          override def onCompleted(): Unit = {}
+        })
+      assert(CountingProcedure.invocations.get() == 1)
+
+      val sqlResult = responses.find(_.hasSqlCommandResult).get.getSqlCommandResult
+      assert(sqlResult.getIsCommand)
+      assert(sqlResult.getRelation.hasLocalRelation)
+      // The CALL has already run, so analyzing the returned relation must not run it again.
+      val relation = sqlResult.getRelation
+      assert(fieldsOf(analyzeSchema(relation)) == fieldsOf(countingSchema))
+      assert(CountingProcedure.invocations.get() == 1)
+
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val persist = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setPersist(proto.AnalyzePlanRequest.Persist.newBuilder().setRelation(relation))
+        .build()
+      val unpersist = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setUnpersist(
+          proto.AnalyzePlanRequest.Unpersist.newBuilder().setRelation(relation).setBlocking(true))
+        .build()
+      val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+      try {
+        handler.process(persist, sessionHolder)
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+        val plan = new SparkConnectPlanner(sessionHolder).transformRelation(relation)
+        val result = Dataset.ofRows(spark, plan)
+        assert(result.collect().toSeq == Seq(Row(1, 7)))
+        assert(result.collect().toSeq == Seq(Row(1, 7)))
+        assert(CountingProcedure.invocations.get() == 1)
+      } finally {
+        handler.process(unpersist, sessionHolder)
+      }
+      assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+    }
+  }
+
+  test("ExecutePlanRequest of a direct CALL runs the procedure once") {
+    val sessionId = UUID.randomUUID().toString()
+    val session = SparkConnectService.getOrCreateIsolatedSession("c1", sessionId, None).session
+    withCountingProcedure(session) {
+      val request = proto.ExecutePlanRequest
+        .newBuilder()
+        .setPlan(proto.Plan.newBuilder().setRoot(sqlRelation(countingCallSql)).build())
+        .setSessionId(sessionId)
+        .setUserContext(proto.UserContext.newBuilder().setUserId("c1").build())
+        .build()
+      val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+      val errors = mutable.Buffer.empty[Throwable]
+      new SparkConnectService(false).executePlan(
+        request,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses += v
+          override def onError(t: Throwable): Unit = errors += t
+          override def onCompleted(): Unit = {}
+        })
+      assert(errors.isEmpty, s"ExecutePlan failed: ${errors.headOption}")
+      assert(CountingProcedure.invocations.get() == 1)
+      val schema =
+        DataTypeProtoConverter.toCatalystType(responses.find(_.hasSchema).get.getSchema)
+      assert(schema == countingSchema)
+    }
+  }
+
+  private def intArg(value: Int): proto.Expression =
+    proto.Expression
+      .newBuilder()
+      .setLiteral(proto.Expression.Literal.newBuilder().setInteger(value))
+      .build()
+
+  private def stringArg(value: String): proto.Expression =
+    proto.Expression
+      .newBuilder()
+      .setLiteral(proto.Expression.Literal.newBuilder().setString(value))
+      .build()
+
+  private def explainRequest(relation: proto.Relation): proto.AnalyzePlanRequest =
+    proto.AnalyzePlanRequest
+      .newBuilder()
+      .setExplain(
+        proto.AnalyzePlanRequest.Explain
+          .newBuilder()
+          .setPlan(proto.Plan.newBuilder().setRoot(relation).build())
+          .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED)
+          .build())
+      .build()
+
+  test("EXPLAIN, PERSIST and pipeline transforms bind the arguments of a SQL relation") {
+    val handler = new SparkConnectAnalyzeHandler(null)
+    val holder = sparkSessionHolder
+    val named = proto.Relation
+      .newBuilder()
+      .setCommon(proto.RelationCommon.newBuilder().setPlanId(1))
+      .setSql(
+        proto.SQL
+          .newBuilder()
+          .setQuery("SELECT CAST(:value AS DECIMAL(:precision, :scale)) AS d")
+          .putNamedArguments("value", intArg(5))
+          .putNamedArguments("precision", intArg(10))
+          .putNamedArguments("scale", intArg(2)))
+      .build()
+    val positional = proto.Relation
+      .newBuilder()
+      .setCommon(proto.RelationCommon.newBuilder().setPlanId(2))
+      .setSql(
+        proto.SQL
+          .newBuilder()
+          .setQuery("SELECT CAST('hello' AS VARCHAR(?)) AS v")
+          .addPosArguments(intArg(10)))
+      .build()
+    Seq("true", "false").foreach { cacheEnabled =>
+      withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> cacheEnabled) {
+        Seq(named, positional).foreach { relation =>
+          val explain = handler.process(explainRequest(relation), holder)
+          assert(explain.getExplain.getExplainString.contains("== Physical Plan =="))
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          try {
+            handler.process(persistRequest(relation), holder)
+            assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          } finally {
+            handler.process(unpersistRequest(relation), holder)
+          }
+        }
+      }
+    }
+  }
+
+  test("legacy: persist and a nested CALL run the procedure during analysis") {
+    withCountingProcedure(spark) {
+      withSQLConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key -> "true") {
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val holder = sparkSessionHolder
+        val relation = sqlRelation(countingCallSql)
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        try {
+          handler.process(persistRequest(relation), holder)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+          assert(CountingProcedure.invocations.get() == 1)
+        } finally {
+          // As on master, unpersisting analyzes the relation again, which runs the CALL again.
+          handler.process(unpersistRequest(relation), holder)
+        }
+        CountingProcedure.invocations.set(0)
+        assert(analyzeSchema(limitOf(sqlRelation(countingCallSql))) == countingSchema)
+        assert(CountingProcedure.invocations.get() == 1)
+      }
+    }
+  }
+
+  test("persist binds the USING arguments of EXECUTE IMMEDIATE to classify it") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val holder = sparkSessionHolder
+      val query =
+        sqlRelation("EXECUTE IMMEDIATE 'SELECT 5::DECIMAL(:p, :s) AS d' USING 10 AS p, 5 AS s")
+      val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+      try {
+        handler.process(persistRequest(query), holder)
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
+        val plan = new SparkConnectPlanner(holder).transformRelation(query)
+        assert(
+          Dataset.ofRows(spark, plan).collect().toSeq == Seq(
+            Row(new java.math.BigDecimal("5.00000"))))
+      } finally {
+        handler.process(unpersistRequest(query), holder)
+      }
+      val call =
+        sqlRelation(s"EXECUTE IMMEDIATE 'CALL $countingCatalog.ns.count_calls(?)' USING 7")
+      checkError(
+        exception = intercept[AnalysisException] {
+          handler.process(persistRequest(call), holder)
+        },
+        condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+        sqlState = "0A000",
+        parameters = Map.empty)
+      assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("a CALL on the right side of a lateral join fails with NESTED_CALL without running it") {
+    withCountingProcedure(spark) {
+      def sql(query: String): proto.Relation =
+        proto.Relation.newBuilder().setSql(proto.SQL.newBuilder().setQuery(query)).build()
+      val lateral = proto.Relation
+        .newBuilder()
+        .setLateralJoin(
+          proto.LateralJoin
+            .newBuilder()
+            .setLeft(sql("SELECT 1 AS x"))
+            .setRight(sql(countingCallSql))
+            .setJoinType(proto.Join.JoinType.JOIN_TYPE_INNER))
+        .build()
+      val callContext =
+        ExpectedContext(fragment = countingCallSql, start = 0, stop = countingCallSql.length - 1)
+      checkError(
+        exception = intercept[AnalysisException](analyzeSchema(lateral)),
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        sqlState = "0A000",
+        parameters = Map.empty,
+        context = callContext)
+      checkError(
+        exception = intercept[AnalysisException] {
+          val plan = new SparkConnectPlanner(sparkSessionHolder).transformRelation(lateral)
+          Dataset.ofRows(spark, plan).collect()
+        },
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        sqlState = "0A000",
+        parameters = Map.empty,
+        context = callContext)
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("EXPLAIN stages a CALL from the plan cache, also nested and in a lateral join") {
+    withCountingProcedure(spark) {
+      withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+        val holder = sparkSessionHolder
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val call = sqlRelation(countingCallSql)
+        // Builds a DataFrame of `Limit(call)` in its transform, before the plan is staged.
+        val dropped = proto.Relation
+          .newBuilder()
+          .setDrop(proto.Drop.newBuilder().setInput(limitOf(call)).addColumnNames("x"))
+          .build()
+        val lateral = proto.Relation
+          .newBuilder()
+          .setLateralJoin(
+            proto.LateralJoin
+              .newBuilder()
+              .setLeft(sqlRelation("SELECT 1 AS x"))
+              .setRight(call)
+              .setJoinType(proto.Join.JoinType.JOIN_TYPE_INNER))
+          .build()
+        def explainAll(): Unit = Seq(dropped, lateral).foreach { relation =>
+          handler.process(explainRequest(relation), holder)
+        }
+        explainAll()
+        assert(CountingProcedure.invocations.get() == 0)
+        // SCHEMA runs the CALL and caches its unstaged plan; EXPLAIN then reads it from the cache.
+        val schemaRequest = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setSchema(
+            proto.AnalyzePlanRequest.Schema
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(call)))
+          .build()
+        handler.process(schemaRequest, holder)
+        assert(CountingProcedure.invocations.get() == 1)
+        holder.usePlanCache(call, cachePlan = false) { _ =>
+          fail("SCHEMA should cache the plan of the CALL relation")
+        }
+        explainAll()
+        assert(CountingProcedure.invocations.get() == 1)
+      }
+    }
+  }
+
+  test("a CALL nested under another relation fails with NESTED_CALL without running it") {
+    withCountingProcedure(spark) {
+      val holder = sparkSessionHolder
+      val nested = limitOf(sqlRelation(countingCallSql))
+      val callContext =
+        ExpectedContext(fragment = countingCallSql, start = 0, stop = countingCallSql.length - 1)
+      checkError(
+        exception = intercept[AnalysisException](analyzeSchema(nested)),
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        sqlState = "0A000",
+        parameters = Map.empty,
+        context = callContext)
+      checkError(
+        exception = intercept[AnalysisException] {
+          val plan = new SparkConnectPlanner(holder).transformRelation(nested)
+          Dataset.ofRows(spark, plan).collect()
+        },
+        condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+        sqlState = "0A000",
+        parameters = Map.empty,
+        context = callContext)
+      withSessionVariable("nested_stmt") {
+        spark.sql("DECLARE VARIABLE nested_stmt = 'SELECT 1 AS x'")
+        val dynamic = limitOf(sqlRelation("EXECUTE IMMEDIATE nested_stmt"))
+        val plan = new SparkConnectPlanner(holder).transformRelation(dynamic)
+        spark.sql(s"SET VAR nested_stmt = '$countingCallSql'")
+        checkError(
+          exception = intercept[AnalysisException](Dataset.ofRows(spark, plan).collect()),
+          condition = "UNSUPPORTED_FEATURE.NESTED_CALL",
+          sqlState = "0A000",
+          parameters = Map.empty,
+          // The context points into the dynamic text of the EXECUTE IMMEDIATE.
+          context = ExpectedContext(
+            objectType = "EXECUTE IMMEDIATE",
+            objectName = "",
+            startIndex = 0,
+            stopIndex = countingCallSql.length - 1,
+            fragment = countingCallSql))
+      }
+      // A staged CALL under EXPLAIN may be nested.
+      val explain = new SparkConnectAnalyzeHandler(null).process(explainRequest(nested), holder)
+      assert(explain.getExplain.getExplainString.contains("Call"))
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("TREE_STRING of a direct CALL runs it and prints its columns") {
+    withCountingProcedure(spark) {
+      val request = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setTreeString(
+          proto.AnalyzePlanRequest.TreeString
+            .newBuilder()
+            .setPlan(proto.Plan.newBuilder().setRoot(sqlRelation(countingCallSql)).build()))
+        .build()
+      val treeString = new SparkConnectAnalyzeHandler(null)
+        .process(request, sparkSessionHolder)
+        .getTreeString
+        .getTreeString
+      assert(treeString.contains("calls") && treeString.contains("arg"), treeString)
+      assert(CountingProcedure.invocations.get() == 1)
+    }
+  }
+
+  test("EXPLAIN of a CALL does not leave a staged plan in the session plan cache") {
+    withCountingProcedure(spark) {
+      withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+        val holder = sparkSessionHolder
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val relation = sqlRelation(countingCallSql)
+        handler.process(explainRequest(relation), holder)
+        assert(CountingProcedure.invocations.get() == 0)
+        val schemaRequest = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setSchema(
+            proto.AnalyzePlanRequest.Schema
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(relation).build()))
+          .build()
+        val schema = DataTypeProtoConverter
+          .toCatalystType(handler.process(schemaRequest, holder).getSchema.getSchema)
+        assert(schema == countingSchema)
+        assert(CountingProcedure.invocations.get() == 1)
+        val plan = new SparkConnectPlanner(holder).transformRelation(relation, cachePlan = true)
+        assert(Dataset.ofRows(spark, plan).collect().toSeq == Seq(Row(2, 7)))
+        assert(CountingProcedure.invocations.get() == 2)
+      }
+    }
+  }
+
+  test("persist rejects a SQL script with a CALL, also in an exception handler") {
+    withCountingProcedure(spark) {
+      val handler = new SparkConnectAnalyzeHandler(null)
+      val holder = sparkSessionHolder
+      Seq(
+        s"BEGIN $countingCallSql; END",
+        s"BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN $countingCallSql; END; " +
+          "SELECT 1; END").foreach { script =>
+        val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+        checkError(
+          exception = intercept[AnalysisException] {
+            handler.process(persistRequest(sqlRelation(script)), holder)
+          },
+          condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+          sqlState = "0A000",
+          parameters = Map.empty)
+        assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+      }
+      assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("persist rejects a CALL before running a write that follows or reads it") {
+    withCountingProcedure(spark) {
+      withTable("sink") {
+        spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        Seq(
+          // A write after the CALL in a SQL script.
+          sqlRelation(s"BEGIN $countingCallSql; INSERT INTO sink VALUES (1); END"),
+          // A write that reads the result of the CALL through a reference.
+          withSqlReference(
+            sqlRelation("INSERT INTO sink SELECT count(*) FROM source"),
+            sqlRelation(countingCallSql))).foreach { relation =>
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          checkError(
+            exception = intercept[AnalysisException] {
+              handler.process(persistRequest(relation), sparkSessionHolder)
+            },
+            condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+            sqlState = "0A000",
+            parameters = Map.empty)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+          assert(spark.table("sink").count() == 0)
+        }
+        assert(CountingProcedure.invocations.get() == 0)
+      }
     }
   }
 
