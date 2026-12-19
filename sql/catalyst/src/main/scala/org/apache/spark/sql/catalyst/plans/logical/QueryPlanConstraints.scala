@@ -179,11 +179,17 @@ trait ConstraintHelper {
   }
 
   /**
-   * Infer the Attribute-specific IsNotNull constraints from the null intolerant child expressions
-   * of constraints.
+   * Infer the Attribute-specific IsNotNull constraints from null intolerant child expressions
+   * and requirements shared by disjunction branches.
    */
   private def inferIsNotNullConstraints(constraint: Expression): Seq[Expression] =
     constraint match {
+      case Or(left, right) =>
+        // A true disjunction has a true branch, so only the branches' common requirements
+        // necessarily hold. ExpressionSet intersects them using canonicalized expressions.
+        val leftConstraints = ExpressionSet(inferIsNotNullConstraints(left))
+        val rightConstraints = ExpressionSet(inferIsNotNullConstraints(right))
+        leftConstraints.intersect(rightConstraints).toSeq
       // When the root is IsNotNull, we can push IsNotNull through the child null intolerant
       // expressions
       case IsNotNull(expr) => scanNullIntolerantAttribute(expr).map(IsNotNull(_))

@@ -260,10 +260,10 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       metadata, SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION) == "0")
   }
 
-  test("SPARK-60632: regex pattern cost estimate is version 1 for new checkpoints") {
+  test("SPARK-60632: regex pattern cost estimate is version 2 for new checkpoints") {
     val metadata = OffsetSeqMetadata(
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
-    assert(metadata.conf.get(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key).contains("1"))
+    assert(metadata.conf.get(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key).contains("2"))
   }
 
   test("SPARK-60885: avoidDoubleFilterEval defaults to false for checkpoints written " +
