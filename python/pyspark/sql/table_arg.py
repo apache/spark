@@ -17,7 +17,7 @@
 
 # mypy: disable-error-code="empty-body"
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence, Union
 
 from pyspark.sql.tvf_argument import TableValuedFunctionArgument
 from pyspark.sql.utils import dispatch_table_arg_method
@@ -36,7 +36,7 @@ class TableArg(TableValuedFunctionArgument):
     """
 
     @dispatch_table_arg_method
-    def partitionBy(self, *cols: "ColumnOrName") -> "TableArg":
+    def partitionBy(self, *cols: Union["ColumnOrName", Sequence["ColumnOrName"]]) -> "TableArg":
         """
         Partitions the data based on the specified columns.
 
@@ -46,7 +46,7 @@ class TableArg(TableValuedFunctionArgument):
 
         Parameters
         ----------
-        cols : str, :class:`Column`, or list
+        cols : str, :class:`Column`, or sequence
             Column names or :class:`Column` objects to partition by.
 
         Returns
@@ -96,7 +96,7 @@ class TableArg(TableValuedFunctionArgument):
         ...
 
     @dispatch_table_arg_method
-    def orderBy(self, *cols: "ColumnOrName") -> "TableArg":
+    def orderBy(self, *cols: Union["ColumnOrName", Sequence["ColumnOrName"]]) -> "TableArg":
         """
         Orders the data within each partition by the specified columns.
 
@@ -105,7 +105,7 @@ class TableArg(TableValuedFunctionArgument):
 
         Parameters
         ----------
-        cols : str, :class:`Column`, or list
+        cols : str, :class:`Column`, or sequence
             Column names or :class:`Column` objects to order by. Columns can be
             ordered in ascending or descending order using :meth:`Column.asc` or
             :meth:`Column.desc`.

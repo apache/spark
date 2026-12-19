@@ -15,32 +15,18 @@
 # limitations under the License.
 #
 
-from typing import (
-    TYPE_CHECKING,
-    Iterable,
-    List,
-    Sequence,
-    Tuple,
-    Union,
-    cast,
-)
+from typing import TYPE_CHECKING, Sequence, Union, cast
 
 import pyspark.sql.connect.proto as proto
 from pyspark.errors import IllegalArgumentException
-from pyspark.sql.column import Column
 from pyspark.sql.connect.expressions import Expression, SortOrder, SubqueryExpression
 from pyspark.sql.connect.functions import builtin as F
+from pyspark.sql.connect.window import _to_cols
 from pyspark.sql.table_arg import TableArg as ParentTableArg
 
 if TYPE_CHECKING:
     from pyspark.sql._typing import ColumnOrName
     from pyspark.sql.connect.client import SparkConnectClient
-
-
-def _to_cols(cols: Tuple[Union["ColumnOrName", Sequence["ColumnOrName"]], ...]) -> List[Column]:
-    if len(cols) == 1 and isinstance(cols[0], list):
-        cols = cols[0]  # type: ignore[assignment]
-    return [F._to_col(c) for c in cast(Iterable["ColumnOrName"], cols)]
 
 
 class TableArg(ParentTableArg):
@@ -53,7 +39,7 @@ class TableArg(ParentTableArg):
             self._subquery_expr._with_single_partition
         )
 
-    def partitionBy(self, *cols: "ColumnOrName") -> "TableArg":
+    def partitionBy(self, *cols: Union["ColumnOrName", Sequence["ColumnOrName"]]) -> "TableArg":
         if self._is_partitioned():
             raise IllegalArgumentException(
                 "Cannot call partitionBy() after partitionBy() or "
@@ -71,7 +57,7 @@ class TableArg(ParentTableArg):
         )
         return TableArg(new_expr)
 
-    def orderBy(self, *cols: "ColumnOrName") -> "TableArg":
+    def orderBy(self, *cols: Union["ColumnOrName", Sequence["ColumnOrName"]]) -> "TableArg":
         if not self._is_partitioned():
             raise IllegalArgumentException(
                 "Please call partitionBy() or withSinglePartition() before orderBy()."
