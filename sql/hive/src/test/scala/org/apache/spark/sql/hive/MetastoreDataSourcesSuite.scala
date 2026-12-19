@@ -1278,7 +1278,8 @@ class MetastoreDataSourcesSuite extends QueryTest
                |USING hive
              """.stripMargin)
         },
-        condition = "_LEGACY_ERROR_TEMP_1293",
+        condition = "UNSUPPORTED_FEATURE.HIVE_DATA_SOURCE_TEMP_VIEW",
+        sqlState = "0A000",
         parameters = Map.empty
       )
     }

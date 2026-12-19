@@ -557,7 +557,8 @@ case class AlterTableSerDePropertiesCommand(
     val table = catalog.getTableRawMetadata(tableName)
     // For datasource tables, disallow setting serde or specifying partition
     if (partSpec.isDefined && DDLUtils.isDatasourceTable(table)) {
-      throw QueryCompilationErrors.alterTableSetSerdeForSpecificPartitionNotSupportedError()
+      throw QueryCompilationErrors.alterTableSetSerdeForSpecificPartitionNotSupportedError(
+        table.identifier.nameParts)
     }
     if (serdeClassName.isDefined && DDLUtils.isDatasourceTable(table)) {
       throw QueryCompilationErrors.alterTableSetSerdeNotSupportedError(table.qualifiedName)
@@ -1139,14 +1140,15 @@ object DDLUtils extends Logging {
    */
   def verifyPartitionProviderIsHive(
       spark: SparkSession, table: CatalogTable, action: String): Unit = {
-    val tableName = table.identifier.table
+    val tableNameParts = table.identifier.nameParts
     if (!spark.sessionState.conf.manageFilesourcePartitions && isDatasourceTable(table)) {
       throw QueryCompilationErrors
-        .actionNotAllowedOnTableWithFilesourcePartitionManagementDisabledError(action, tableName)
+        .actionNotAllowedOnTableWithFilesourcePartitionManagementDisabledError(
+          action, tableNameParts)
     }
     if (!table.tracksPartitionsInCatalog && isDatasourceTable(table)) {
       throw QueryCompilationErrors.actionNotAllowedOnTableSincePartitionMetadataNotStoredError(
-        action, tableName)
+        action, tableNameParts)
     }
   }
 

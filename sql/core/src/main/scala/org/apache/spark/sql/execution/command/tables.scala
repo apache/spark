@@ -270,7 +270,7 @@ case class AlterTableAddColumnsCommand(
     val catalogTable = catalog.getTempViewOrPermanentTableMetadata(table)
 
     if (catalogTable.isViewLike) {
-      throw QueryCompilationErrors.alterAddColNotSupportViewError(table)
+      throw QueryCompilationErrors.alterAddColNotSupportViewError(catalogTable.identifier)
     }
 
     if (DDLUtils.isDatasourceTable(catalogTable)) {
@@ -284,8 +284,9 @@ case class AlterTableAddColumnsCommand(
         case _: JsonDataSourceV2 | _: CSVDataSourceV2 |
              _: OrcDataSourceV2 | _: ParquetDataSourceV2 =>
         case s if s.getClass.getCanonicalName.endsWith("OrcFileFormat") =>
-        case s =>
-          throw QueryCompilationErrors.alterAddColNotSupportDatasourceTableError(s, table)
+        case _ =>
+          throw QueryCompilationErrors.alterAddColNotSupportDatasourceTableError(
+            catalogTable.provider.get, catalogTable.identifier.nameParts)
       }
     }
     catalogTable
@@ -322,15 +323,19 @@ case class LoadDataCommand(
     }
 
     if (DDLUtils.isDatasourceTable(targetTable)) {
-      throw QueryCompilationErrors.loadDataNotSupportedForDatasourceTablesError(tableIdentWithDB)
+      throw QueryCompilationErrors.loadDataNotSupportedForDatasourceTablesError(
+        targetTable.identifier.nameParts)
     }
     if (targetTable.partitionColumnNames.nonEmpty) {
       if (partition.isEmpty) {
-        throw QueryCompilationErrors.loadDataWithoutPartitionSpecProvidedError(tableIdentWithDB)
+        throw QueryCompilationErrors.loadDataWithoutPartitionSpecProvidedError(
+          targetTable.identifier.nameParts, targetTable.partitionColumnNames)
       }
       if (targetTable.partitionColumnNames.size != partition.get.size) {
         throw QueryCompilationErrors.loadDataPartitionSizeNotMatchNumPartitionColumnsError(
-          tableIdentWithDB, partition.get.size, targetTable.partitionColumnNames.size)
+          targetTable.identifier.nameParts,
+          targetTable.partitionColumnNames.filter(normalizedSpec.get.contains),
+          targetTable.partitionColumnNames)
       }
     } else {
       if (partition.nonEmpty) {
@@ -555,8 +560,8 @@ case class TruncateTableCommand(
           }
         } catch {
           case NonFatal(e) =>
-            throw QueryCompilationErrors.failToTruncateTableWhenRemovingDataError(tableIdentWithDB,
-              path, e)
+            throw QueryCompilationErrors.failToTruncateTableWhenRemovingDataError(
+              table.identifier.nameParts, path, e)
         }
       }
     }
