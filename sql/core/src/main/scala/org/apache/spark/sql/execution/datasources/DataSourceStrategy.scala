@@ -369,7 +369,12 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     unresolvedCatalogRelation match {
       case UnresolvedCatalogRelation(tableMeta, options, false)
           if DDLUtils.isDatasourceTable(tableMeta) =>
-        readDataSourceTable(tableMeta, options)
+        readDataSourceTable(tableMeta, options) match {
+          case r: LogicalRelation
+              if conf.getConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE) =>
+            r.withNullablePartitionColumns
+          case plan => plan
+        }
 
       case UnresolvedCatalogRelation(tableMeta, _, false) =>
         DDLUtils.readHiveTable(tableMeta)

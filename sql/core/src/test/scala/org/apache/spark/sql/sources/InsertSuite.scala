@@ -36,6 +36,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{PartitionOverwriteMode, StoreAssignmentPolicy}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.util.Utils
 
@@ -3384,6 +3385,121 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
             condition = "INVALID_NOT_NULL_PARTITION_VALUE",
             parameters = Map("columnName" -> "`p`"))
         }
+      }
+    }
+  }
+
+  test("SPARK-62920: V1 read returns NULL for a NULL value of a NOT NULL partition column " +
+      "when its partition columns are read as nullable") {
+    Seq(("INT", "1", 1), ("STRING", "'x'", "x")).foreach { case (tpe, literal, value) =>
+      withTable("t") {
+        sql(s"CREATE TABLE t(i INT, p $tpe NOT NULL) USING parquet PARTITIONED BY (p)")
+        withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+          sql(s"INSERT INTO t VALUES (0, NULL), (1, $literal)")
+        }
+        withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "true") {
+          Seq("true", "false").foreach { vectorized =>
+            withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
+              checkAnswer(sql("SELECT i, p FROM t"), Seq(Row(0, null), Row(1, value)))
+            }
+          }
+          withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+            checkError(
+              exception = intercept[SparkRuntimeException] {
+                sql("INSERT INTO t VALUES (2, NULL)")
+              },
+              condition = "NOT_NULL_ASSERT_VIOLATION",
+              parameters = Map("walkedTypePath" -> "\np\n"))
+            withTempView("v") {
+              spark.table("t").createOrReplaceTempView("v")
+              checkError(
+                exception = intercept[SparkRuntimeException] {
+                  sql("INSERT INTO v VALUES (2, NULL)")
+                },
+                condition = "NOT_NULL_ASSERT_VIOLATION",
+                parameters = Map("walkedTypePath" -> "\np\n"))
+            }
+          }
+        }
+        withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "false") {
+          assert(!spark.table("t").schema("p").nullable)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62920: DROP PARTITION, UNCACHE TABLE and RENAME reach a table cached with its " +
+      "partition columns read with the other nullability") {
+    val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    Seq(("true", "false"), ("false", "true")).foreach { case (cacheConf, commandConf) =>
+      withTable("t", "t2") {
+        sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO t VALUES (0, 1), (1, 2)")
+        withSQLConf(key -> cacheConf) {
+          sql("CACHE TABLE t")
+        }
+        withSQLConf(key -> commandConf) {
+          sql("ALTER TABLE t DROP PARTITION (p = 1)")
+        }
+        withSQLConf(key -> cacheConf) {
+          assert(spark.catalog.isCached("t"))
+          checkAnswer(spark.table("t"), Row(1, 2))
+        }
+        withSQLConf(key -> commandConf) {
+          sql("UNCACHE TABLE t")
+        }
+        withSQLConf(key -> cacheConf) {
+          assert(!spark.catalog.isCached("t"))
+          sql("CACHE TABLE t")
+        }
+        withSQLConf(key -> commandConf) {
+          sql("ALTER TABLE t RENAME TO t2")
+        }
+        sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+        withSQLConf(key -> cacheConf) {
+          checkAnswer(spark.table("t"), Seq.empty)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62920: RENAME keeps the storage level of the table cached with the same " +
+      "nullability of its partition columns") {
+    val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    withTable("t", "t2") {
+      sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+      withSQLConf(key -> "false") {
+        sql("CACHE TABLE t OPTIONS ('storageLevel' 'DISK_ONLY')")
+      }
+      withSQLConf(key -> "true") {
+        sql("CACHE TABLE t OPTIONS ('storageLevel' 'MEMORY_ONLY')")
+      }
+      withSQLConf(key -> "false") {
+        sql("ALTER TABLE t RENAME TO t2")
+        assert(spark.table("t2").storageLevel == StorageLevel.DISK_ONLY)
+      }
+    }
+  }
+
+  test("SPARK-62920: INSERT and cache invalidation work for a partitioned table with an empty " +
+      "catalog schema") {
+    withTempPath { path =>
+      Seq((1, 2)).toDF("i", "p").write.partitionBy("p").parquet(path.getCanonicalPath)
+      withTable("t", "u") {
+        spark.sessionState.catalog.createTable(CatalogTable(
+          identifier = TableIdentifier("t"),
+          tableType = CatalogTableType.EXTERNAL,
+          storage = CatalogStorageFormat.empty.copy(locationUri = Some(path.toURI)),
+          schema = new StructType(),
+          provider = Some("parquet"),
+          partitionColumnNames = Seq("p")), ignoreIfExists = false)
+        sql("CREATE TABLE u(i INT) USING parquet")
+        sql("INSERT INTO t VALUES (5, 3)")
+        sql("CACHE TABLE t")
+        sql("CACHE TABLE u")
+        sql("REFRESH TABLE u")
+        sql("REFRESH TABLE t")
+        checkAnswer(spark.table("t"), Seq(Row(1, 2), Row(5, 3)))
       }
     }
   }
