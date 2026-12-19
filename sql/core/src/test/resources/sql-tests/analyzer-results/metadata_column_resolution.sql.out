@@ -515,6 +515,69 @@ Sort [file_name#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT DISTINCT id FROM t1 ORDER BY _metadata.file_name
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_metadata`.`file_name`",
+    "proposal" : "`t1`.`id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 37,
+    "stopIndex" : 55,
+    "fragment" : "_metadata.file_name"
+  } ]
+}
+
+
+-- !query
+SELECT count(*) FROM (SELECT DISTINCT id FROM t1) WHERE _metadata.file_size > 0
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_metadata`.`file_size`",
+    "proposal" : "`id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 57,
+    "stopIndex" : 75,
+    "fragment" : "_metadata.file_size"
+  } ]
+}
+
+
+-- !query
+SELECT DISTINCT id, _metadata.file_name FROM t1 ORDER BY _metadata.file_name
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`_metadata`.`file_name`",
+    "proposal" : "`file_name`, `spark_catalog`.`testdb`.`t1`.`id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 58,
+    "stopIndex" : 76,
+    "fragment" : "_metadata.file_name"
+  } ]
+}
+
+
+-- !query
 DROP TABLE t1
 -- !query analysis
 DropTable false, false

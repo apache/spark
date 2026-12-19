@@ -122,6 +122,11 @@ SELECT _metadata.*, COUNT(*) AS cnt FROM t1 GROUP BY ALL ORDER BY _metadata.file
 SELECT _metadata.*, COUNT(*) AS cnt FROM t2 GROUP BY ALL ORDER BY _metadata.file_name;
 SELECT _metadata.*, COUNT(*) AS cnt FROM t3 GROUP BY ALL ORDER BY _metadata.file_name;
 
+-- Metadata columns cannot be referenced past a DISTINCT
+SELECT DISTINCT id FROM t1 ORDER BY _metadata.file_name;
+SELECT count(*) FROM (SELECT DISTINCT id FROM t1) WHERE _metadata.file_size > 0;
+SELECT DISTINCT id, _metadata.file_name FROM t1 ORDER BY _metadata.file_name;
+
 -- Cleanup
 DROP TABLE t1;
 DROP TABLE t2;
