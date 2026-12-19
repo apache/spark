@@ -18,8 +18,7 @@
 package org.apache.spark.sql.scripting
 
 import org.apache.spark.SparkThrowable
-import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.SqlScriptingContextManager
+import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CompoundBody, ExceptionHandlerType, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -298,7 +297,7 @@ object SqlScriptingExecution {
       args: Map[String, Expression] = Map.empty): LogicalPlan = {
     val sse = new SqlScriptingExecution(script, session, args)
     sse.withContextManager {
-      var result: Option[Seq[Row]] = None
+      var result: Option[Seq[InternalRow]] = None
 
       // We must execute returned df before calling sse.getNextResult again because sse.hasNext
       // advances the script execution and executes all statements until the next result. We must
@@ -309,7 +308,7 @@ object SqlScriptingExecution {
       while (df.isDefined) {
         sse.withErrorHandling {
           // Collect results from the current DataFrame.
-          result = Some(df.get.collect().toSeq)
+          result = Some(df.get.collectInternalRows().toSeq)
           resultSchema = Some(df.get.schema)
         }
         df = sse.getNextResult
@@ -323,7 +322,7 @@ object SqlScriptingExecution {
         assert(resultSchema.isDefined)
 
         val attributes = DataTypeUtils.toAttributes(resultSchema.get)
-        LocalRelation.fromExternalRows(attributes, result.get)
+        LocalRelation(attributes, result.get)
       }
     }
   }
