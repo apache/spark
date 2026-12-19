@@ -574,7 +574,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       Some("l.x".attr === "r.y".attr))
   }
 
-  test("SPARK-XXXXX: a cast between a boolean and a number is inferred in ANSI mode") {
+  test("SPARK-63112: a cast between a boolean and a number is inferred in ANSI mode") {
     val ints = LocalRelation($"x".int, $"y".int)
     val booleans = LocalRelation($"x".boolean, $"y".boolean)
     Seq[(LocalRelation, Expression => Expression)](
@@ -593,7 +593,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       IsNotNull($"x") && IsNotNull($"y") && $"x" === $"y" && condition($"y")).analyze)
   }
 
-  test("SPARK-XXXXX: a cast between a boolean and a number is inferred on the other side of a " +
+  test("SPARK-63112: a cast between a boolean and a number is inferred on the other side of a " +
     "join in ANSI mode") {
     val left = LocalRelation($"x".int)
     val right = LocalRelation($"y".int)

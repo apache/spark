@@ -556,7 +556,7 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-XXXXX: canEvaluateUnconditionally: casts between booleans and numbers") {
+  test("SPARK-63112: canEvaluateUnconditionally: casts between booleans and numbers") {
     val b = AttributeReference("b", BooleanType)()
     def cast(e: Expression, to: DataType, mode: EvalMode.Value): Cast = Cast(e, to, None, mode)
     val numericTypes = Seq[DataType](ByteType, ShortType, IntegerType, LongType, FloatType,
