@@ -566,6 +566,8 @@ class Analyzer(
   private val relationResolution =
     new RelationResolution(catalogManager, sharedRelationCache)
   private val functionResolution = new FunctionResolution(catalogManager, relationResolution)
+  private val procedureResolution =
+    new ProcedureResolution(catalogManager, relationResolution, functionResolution)
 
   override protected def validatePlanChanges(
       previousPlan: LogicalPlan,
@@ -2835,7 +2837,7 @@ class Analyzer(
     def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
       _.containsPattern(UNRESOLVED_PROCEDURE), ruleId) {
       case u: UnresolvedProcedure =>
-        functionResolution.resolveProcedure(u)
+        procedureResolution.resolveProcedure(u)
     }
   }
 

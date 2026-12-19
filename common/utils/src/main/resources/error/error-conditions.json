@@ -11228,6 +11228,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_PROCEDURE_SHOW_CREATE" : {
+    "message" : [
+      "SHOW CREATE PROCEDURE is only supported for user-defined stored procedures."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_REPLACE_COLUMNS" : {
     "message" : [
       "ALTER TABLE ... REPLACE COLUMNS does not support"

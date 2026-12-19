@@ -234,6 +234,12 @@ case class ResolvedProcedure(
     ident: Identifier,
     procedure: Procedure) extends ProcedureReference
 
+/** A resolved session-catalog SQL procedure. */
+case class ResolvedSQLProcedure(catalog: CatalogPlugin, ident: Identifier)
+    extends LeafNodeWithoutStats {
+  override def output: Seq[Attribute] = Nil
+}
+
 /**
  * A procedure that `BindProcedures` has bound to the arguments of a CALL, or accepted as already
  * bound, with the arguments rearranged to match its parameters. It is a separate node from
