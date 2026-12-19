@@ -2,10 +2,18 @@
 SQL string functions
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 regexp_replace:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-regexp_replace('*-*', '(\\d+)', 'num')              493            518          35          2.0         493.2       1.0X
+regexp_replace('*-*', '(\\d+)', 'num')              520            548          34          1.9         519.6       1.0X
+
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 7763 64-Core Processor
+split:                                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split('*-*', '-')                                   362            369           6          2.8         361.6       1.0X
+split('*-*', '[-]')                                 496            505           7          2.0         496.1       0.7X
+split('*-*' COLLATE UTF8_LCASE, '-')                493            503           7          2.0         493.3       0.7X
 
 
