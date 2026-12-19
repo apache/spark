@@ -56,8 +56,16 @@ abstract class PythonMicroBatchStreamBase(
     val function = ds.source.createPythonFunction(
       ds.getOrCreateDataSourceInPython(shortName, options, Some(outputSchema)).dataSource)
     val workerEnvVars = PythonWorkerEnvironment.mergeValidated(function.envVars, conf).asScala.toMap
+    // Preparation runs on the stream thread, which holds the artifact state of the stream's
+    // session, so that the executor-side readers see the files of that session.
+    val jobArtifactUUID =
+      if (conf.getConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED)) {
+        JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
+      } else {
+        None
+      }
     realTimeReaderFactory = Some(new PythonRealTimePartitionReaderFactory(
-      function, outputSchema, maxRecords, batchDelayNs, workerEnvVars))
+      function, outputSchema, maxRecords, batchDelayNs, workerEnvVars, jobArtifactUUID))
   }
 
   protected var restoredRealTimeOffset: Option[Offset] = None

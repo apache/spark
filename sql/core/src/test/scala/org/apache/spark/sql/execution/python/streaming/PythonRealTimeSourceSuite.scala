@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.python.streaming
 
 import java.io.File
+import java.nio.file.{Files, Paths}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
@@ -607,6 +608,89 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
+  /**
+   * Reads a file of a new session with the executor-side reader of a real-time Python source,
+   * and returns the values that the query wrote.
+   */
+  private def readSessionFileWithRealTimeReader(propagateArtifactState: Boolean): Seq[String] = {
+    val fileName = "real_time_reader_session_file.txt"
+    val sessionSourceName = "SessionFileRealTimeSource"
+    val script = s"""
+      |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+      |from pyspark.sql.streaming.datasource import SupportsRealTimeMode
+      |
+      |class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+      |    def initialOffset(self):
+      |        return {"0": 0}
+      |    def read(self, partition):
+      |        raise AssertionError("Use the real-time batch reader")
+      |    def planInputPartitions(self, start):
+      |        return [InputPartition(start["0"])]
+      |    def open(self, partition):
+      |        from pyspark import SparkFiles
+      |        with open(SparkFiles.get("$fileName")) as f:
+      |            self.value = f.read()
+      |        self.polled = False
+      |    def poll(self, timeout):
+      |        if self.polled:
+      |            return iter([]), 1
+      |        self.polled = True
+      |        return iter([(self.value,)]), 1
+      |
+      |class $sessionSourceName(DataSource):
+      |    def schema(self):
+      |        return "value STRING"
+      |    def streamReader(self, schema):
+      |        return Reader()
+      |""".stripMargin
+    // A new session, so that its file is not visible to the other tests.
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "true")
+    session.conf.set(
+      SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, propagateArtifactState.toString)
+    // A new session does not inherit the settings of the suite, so allow the 1 second trigger.
+    session.conf.set(SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key, "1000ms")
+    val seen = spark.sparkContext.collectionAccumulator[String]
+    withTempDir { dir =>
+      val file = new File(dir, fileName)
+      Files.writeString(file.toPath, "session file")
+      session.artifactManager.addArtifact(Paths.get(s"files/$fileName"), file.toPath, None)
+      session.dataSource.registerPython(
+        sessionSourceName, createUserDefinedPythonDataSource(sessionSourceName, script))
+      val query = session.readStream.format(sessionSourceName).load()
+        .writeStream.outputMode("update")
+        .option("checkpointLocation", new File(dir, "checkpoint").getCanonicalPath)
+        .option("mode", "atLeastOnce")
+        .foreach(new ForeachWriter[Row] {
+          override def open(partitionId: Long, epochId: Long): Boolean = true
+          override def process(row: Row): Unit = seen.add(row.getString(0))
+          override def close(errorOrNull: Throwable): Unit = {}
+        }).trigger(RealTimeTrigger("1 second")).start()
+      try {
+        eventually(timeout(30.seconds)) {
+          assert(query.exception.isDefined || !seen.value.isEmpty)
+        }
+        query.exception.foreach(e => throw e)
+      } finally query.stop()
+    }
+    seen.value.asScala.toSeq
+  }
+
+  test("SPARK-61959: Real-time reader reads the files of the session") {
+    assume(shouldTestPandasUDFs)
+    assert(readSessionFileWithRealTimeReader(propagateArtifactState = true).distinct ==
+      Seq("session file"))
+  }
+
+  test("SPARK-61959: Real-time reader misses the files of the session without propagation") {
+    assume(shouldTestPandasUDFs)
+    // The previous behavior: the reader looks in the default files directory.
+    val e = intercept[StreamingQueryException] {
+      readSessionFileWithRealTimeReader(propagateArtifactState = false)
+    }
+    assert(e.getMessage.contains("FileNotFoundError"), e.getMessage)
+  }
+
   test("union reports source partition ordinals independently of task partition ids") {
     registerSource()
     withSQLConf(
@@ -663,7 +747,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         try {
           LowLatencyClock.setClock(clock)
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
+            function, schema, 2, 1000000000L, function.envVars.asScala.toMap, None)
             .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {
@@ -714,7 +798,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         try {
           LowLatencyClock.setClock(clock)
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 2, 1000000000L, function.envVars.asScala.toMap)
+            function, schema, 2, 1000000000L, function.envVars.asScala.toMap, None)
             .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {
@@ -753,7 +837,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
       val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
         val reader = new PythonRealTimePartitionReaderFactory(
-          function, schema, 1, 1000000000L, function.envVars.asScala.toMap)
+          function, schema, 1, 1000000000L, function.envVars.asScala.toMap, None)
           .createReader(PythonRealTimeInputPartition(0, input))
           .asInstanceOf[SupportsRealTimeBatchRead]
         val wrapper = new RealTimeBatchReaderWrap(
@@ -806,7 +890,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
         val result = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, if (mode == "empty") 2 else 1, 0L, function.envVars.asScala.toMap)
+            function, schema, if (mode == "empty") 2 else 1, 0L, function.envVars.asScala.toMap,
+            None)
             .createReader(PythonRealTimeInputPartition(0, input))
             .asInstanceOf[SupportsRealTimeBatchRead]
           def position = reader.completedOffset.map(offset =>
@@ -1485,7 +1570,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
               (1 to 2).map { _ =>
                 LowLatencyClock.getClock.asInstanceOf[ManualClock].setTime(0L)
                 val reader = new PythonRealTimePartitionReaderFactory(
-                  function, schema, 1, 0L, function.envVars.asScala.toMap)
+                  function, schema, 1, 0L, function.envVars.asScala.toMap, None)
                   .createReader(PythonRealTimeInputPartition(0, input))
                   .asInstanceOf[SupportsRealTimeBatchRead]
                 val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
@@ -1560,7 +1645,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           try {
             (1 to 2).foreach { _ =>
               val reader = new PythonRealTimePartitionReaderFactory(
-                function, schema, 1, 0L, function.envVars.asScala.toMap)
+                function, schema, 1, 0L, function.envVars.asScala.toMap, None)
                 .createReader(PythonRealTimeInputPartition(0, input))
                 .asInstanceOf[SupportsRealTimeBatchRead]
               val clock = new ManualClock(1000L) {
@@ -1612,7 +1697,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val rows = spark.sparkContext.parallelize(partitions.zipWithIndex.toSeq, 1)
         .flatMap { case (partition, index) =>
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 1, 0L, function.envVars.asScala.toMap)
+            function, schema, 1, 0L, function.envVars.asScala.toMap, None)
             .createReader(PythonRealTimeInputPartition(index, partition))
             .asInstanceOf[SupportsRealTimeBatchRead]
           val previousClock = LowLatencyClock.getClock
@@ -1873,7 +1958,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
         val positions = spark.sparkContext.parallelize(pairs.toSeq, 1).map { pair =>
           val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 1, 500000L, function.envVars.asScala.toMap)
+            function, schema, 1, 500000L, function.envVars.asScala.toMap, None)
             .createReader(PythonRealTimeInputPartition(0, pair))
             .asInstanceOf[SupportsRealTimeBatchRead]
           try {

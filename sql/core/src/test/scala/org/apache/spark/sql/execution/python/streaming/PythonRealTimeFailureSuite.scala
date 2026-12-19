@@ -106,7 +106,7 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
       val pair = driver.planRealTimePartitions(driver.initialOffset()).head
       val factory = new PythonRealTimePartitionReaderFactory(
         function, schema, if (mode == "block_after_grant") 2 else 1,
-        if (mode == "block_after_grant") 1000000000L else 0L, function.envVars.asScala.toMap)
+        if (mode == "block_after_grant") 1000000000L else 0L, function.envVars.asScala.toMap, None)
       (factory, PythonRealTimeInputPartition(0, pair))
     } finally driver.stop()
   }
