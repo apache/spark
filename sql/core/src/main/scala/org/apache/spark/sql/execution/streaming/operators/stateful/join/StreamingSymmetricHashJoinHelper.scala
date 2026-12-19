@@ -193,13 +193,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     WatermarkSupport.findEventTimeColumn(rightAttributes,
       allowMultipleEventTimeColumns = rules.legacyMode)
 
-    val joinKeyOrdinalForWatermark: Option[Int] = findJoinKeyOrdinalForWatermark(
-      leftKeys, rightKeys)
-
     def getOneSideStateWatermark(
+        forLeftInput: Boolean,
         oneSideInputAttributes: Seq[Attribute],
         otherSideInputAttributes: Seq[Attribute],
         oneSideKeys: Seq[Expression]): Option[Long] = {
+      val joinKeyOrdinalForWatermark = StreamingJoinHelper.stateKeyOrdinalForWatermark(
+        forLeftInput, leftKeys, rightKeys, rightAttributes, rules)
       StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
           joinKeyOrdinalForWatermark, condition, rules) match {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
@@ -217,7 +217,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           val shiftMillis = shiftMicros.map(micros => -Math.floorDiv(-micros, MICROS_PER_MILLIS))
           eventTimeWatermarkForEviction.map(_ - shiftMillis.getOrElse(0L))
         // case 2 in the StreamingSymmetricHashJoinExec docs
-        case eviction @ JoinStateEviction.ByValue(column, _)
+        case eviction @ JoinStateEviction.ByValue(column, _, _)
             if column.metadata.contains(delayKey) =>
           StreamingJoinHelper.stateValueCutoff(eviction, oneSideInputAttributes,
             otherSideInputAttributes, condition, eventTimeWatermarkForEviction, rules)
@@ -225,9 +225,10 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
     }
 
-    val leftStateWatermark = getOneSideStateWatermark(leftAttributes, rightAttributes, leftKeys)
+    val leftStateWatermark =
+      getOneSideStateWatermark(forLeftInput = true, leftAttributes, rightAttributes, leftKeys)
     val rightStateWatermark =
-      getOneSideStateWatermark(rightAttributes, leftAttributes, rightKeys)
+      getOneSideStateWatermark(forLeftInput = false, rightAttributes, leftAttributes, rightKeys)
 
     (leftStateWatermark, rightStateWatermark)
   }
@@ -252,13 +253,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     WatermarkSupport.findEventTimeColumn(rightAttributes,
       allowMultipleEventTimeColumns = rules.legacyMode)
 
-    val joinKeyOrdinalForWatermark: Option[Int] = findJoinKeyOrdinalForWatermark(
-      leftKeys, rightKeys)
-
     def getOneSideStateWatermarkPredicate(
+        forLeftInput: Boolean,
         oneSideInputAttributes: Seq[Attribute],
         oneSideJoinKeys: Seq[Expression],
         otherSideInputAttributes: Seq[Attribute]): Option[JoinStateWatermarkPredicate] = {
+      val joinKeyOrdinalForWatermark = StreamingJoinHelper.stateKeyOrdinalForWatermark(
+        forLeftInput, leftKeys, rightKeys, rightAttributes, rules)
       StreamingJoinHelper.stateEviction(oneSideInputAttributes, otherSideInputAttributes,
           joinKeyOrdinalForWatermark, condition, rules) match {
         // case 1 and 3 in the StreamingSymmetricHashJoinExec docs
@@ -290,7 +291,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               prevStateKeyWatermark)
           }
         // case 2 in the StreamingSymmetricHashJoinExec docs
-        case eviction @ JoinStateEviction.ByValue(column, bounds) =>
+        // A cast of arithmetic over a column, such as CAST(expirySec + 3600 AS TIMESTAMP), and a
+        // cast that can fail outside TRY mode are not picked, so such an input is not evicted.
+        // Only the legacy mode and a restored checkpoint keep evicting it by its event time with
+        // the cutoff solved over the whole input; see StreamingJoinHelper.stateEviction.
+        case eviction @ JoinStateEviction.ByValue(column, bounds, cast) =>
           val eventTime = oneSideInputAttributes.find(_.metadata.contains(delayKey))
           def cutoff(watermark: Option[Long]): Option[Long] = StreamingJoinHelper.stateValueCutoff(
             eviction, oneSideInputAttributes, otherSideInputAttributes, condition, watermark, rules)
@@ -304,12 +309,10 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             // beginning (SPARK-62038), and that watermark is the previous micro-batch's eviction
             // watermark in this run. That micro-batch evicted the event time up to its cutoff at
             // it, so the scan starts there, capped at the late-input watermark.
-            // TODO: An input evicted by a column other than its event time scans its index from
-            //  the beginning in every micro-batch. A start just below the lower of the previous
-            //  cutoff and the smallest value of that column appended since the previous eviction
-            //  needs bookkeeping of that value in each micro-batch.
+            // An input evicted by a column other than its event time, or by a cast, gets no scan
+            // start: state format 4 evicts it by a scan of its whole state in every micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
-              eventTime.exists(_.semanticEquals(column))
+              cast.isEmpty && eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
               // With the whole-input fallback, a row whose event time is NULL is kept and indexed
               // at time 0, so the scan starts at the beginning when the cutoff is above the
@@ -318,7 +321,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
               if (bounds) previousCutoff.map(math.min(_, lateWatermark))
               else previousCutoff.filter(_ <= lateWatermark)
             }
-            watermarkExpression(Some(column), Some(stateValueWatermark)).map { e =>
+            // TODO: For a cast from DATE outside TRY mode, every state format converts every
+            //  stored row's date in each eviction. The start of a day never decreases with the
+            //  date, so `date <= d`, with d the latest date whose start of day in the cast's time
+            //  zone is at or below the cutoff, computed once per micro-batch, evicts the same rows.
+            watermarkExpression(Some(eviction.evicted), Some(stateValueWatermark)).map { e =>
               JoinStateValueWatermarkPredicate(
                 e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
             }
@@ -328,9 +335,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
     }
 
     val leftStateWatermarkPredicate =
-      getOneSideStateWatermarkPredicate(leftAttributes, leftKeys, rightAttributes)
+      getOneSideStateWatermarkPredicate(forLeftInput = true, leftAttributes, leftKeys,
+        rightAttributes)
     val rightStateWatermarkPredicate =
-      getOneSideStateWatermarkPredicate(rightAttributes, rightKeys, leftAttributes)
+      getOneSideStateWatermarkPredicate(forLeftInput = false, rightAttributes, rightKeys,
+        leftAttributes)
     JoinStateWatermarkPredicates(leftStateWatermarkPredicate, rightStateWatermarkPredicate)
   }
 

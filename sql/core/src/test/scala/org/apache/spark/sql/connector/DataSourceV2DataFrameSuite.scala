@@ -252,21 +252,16 @@ class DataSourceV2DataFrameSuite
           Array.empty[Transform], Collections.emptyMap[String, String])
         val df = sql(s"select interval 1 millisecond as i")
         val v2Writer = df.writeTo("testcat.table_name")
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.append()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwrite(df("i"))),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwritePartitions()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
+        Seq(
+          () => v2Writer.append(),
+          () => v2Writer.overwrite(df("i")),
+          () => v2Writer.overwritePartitions()).foreach { write =>
+          checkError(
+            exception = intercept[AnalysisException](write()),
+            condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+            sqlState = "0A000",
+            parameters = Map("columnName" -> "`i`", "columnType" -> "\"INTERVAL\""))
+        }
       }
     }
   }

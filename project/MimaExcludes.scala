@@ -44,18 +44,7 @@ object MimaExcludes {
   lazy val v45excludes: Seq[Problem => Boolean] = v44excludes ++ Seq(
     // [SPARK-60775][SQL][PYTHON] Add SparkSession.getOrCreateDataFrame
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame"),
-    // [SPARK-60177][SQL] Support CREATE OR REPLACE for metric views in the session catalog
-    ProblemFilters.exclude[IncompatibleResultTypeProblem](
-      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.identifier"),
-    ProblemFilters.exclude[IncompatibleMethTypeProblem](
-      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.copy"),
-    ProblemFilters.exclude[IncompatibleResultTypeProblem](
-      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.copy$default$1"),
-    ProblemFilters.exclude[IncompatibleMethTypeProblem](
-      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.this"),
-    ProblemFilters.exclude[IncompatibleMethTypeProblem](
-      "org.apache.spark.sql.metricview.logical.ResolvedMetricView.apply")
+      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame")
   )
 
   // Exclude rules for 4.4.x from 4.3.0 (add 4.4-specific filters below as needed).
@@ -85,7 +74,18 @@ object MimaExcludes {
     ProblemFilters.exclude[ReversedMissingMethodProblem](
       "org.apache.spark.sql.TableValuedFunction.variant_explode"),
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.TableValuedFunction.variant_explode_outer")
+      "org.apache.spark.sql.TableValuedFunction.variant_explode_outer"),
+    // [SPARK-61387][SS] The real-time mode streaming shuffle reader takes its reduce partition.
+    // StreamingShuffleReader is internal: org.apache.spark.shuffle is left out of the API docs.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.this"),
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$3"),
+    ProblemFilters.exclude[IncompatibleResultTypeProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$4"),
+    // [SPARK-62779][SS] The internal iterator factory takes a callback to detect zero writers.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReaderIteratorFactory.create")
   )
 
   // Exclude rules for 4.3.x from 4.2.0 (add 4.3-specific filters below as needed).
@@ -221,6 +221,7 @@ object MimaExcludes {
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.errors.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.classic.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.connect.*"),
+    ProblemFilters.exclude[Problem]("org.apache.spark.sql.metricview.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.sql.scripting.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.types.variant.*"),
     ProblemFilters.exclude[Problem]("org.apache.spark.ui.flamegraph.*"),
