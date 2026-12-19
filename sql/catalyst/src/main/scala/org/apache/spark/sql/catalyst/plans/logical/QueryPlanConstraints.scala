@@ -62,24 +62,21 @@ trait QueryPlanConstraints extends ConstraintHelper { self: LogicalPlan =>
 
 private[catalyst] object ConstraintHelper {
   /**
-   * Marks a constraint that [[ConstraintHelper]] inferred by replacing a value with one that is
-   * only equal to it, so that the constraint may not hold for a row where an operator tells the
-   * two apart: a value of a type with a FLOAT or DOUBLE in it that is not a scalar zero, or an
-   * attribute through an equality of values of such a type, e.g. `a = b` for DOUBLE `a` and `b`,
-   * SPARK-61139. A constraint inferred from a marked one is marked too, as a rewrite of an
-   * expression keeps its tags. The mark is on the constraint itself, and not on what it holds.
-   * A constraint that is added to the plan as a filter, without a rescue, keeps its mark as well.
+   * Marks a constraint that may not hold for a row where an operator tells two equal values
+   * apart, as it was built by replacing a value with one that is only equal to it: a value of a
+   * type with a FLOAT or DOUBLE in it that is not a scalar zero, or an attribute through an
+   * equality of values of such a type, e.g. `a = b` for DOUBLE `a` and `b` (SPARK-61139), or a
+   * part that an alias replaced while only equal to it up to the sign of a zero (see
+   * `UnaryNode.getAllValidConstraints`). A union marks a constraint that it keeps from its
+   * children if it has marks in either of them. A constraint inferred from a marked one is marked
+   * too, as a rewrite of an expression keeps its tags. The mark is on the constraint itself, and
+   * not on what it holds. A constraint that is added to the plan as a filter keeps its mark.
    *
-   * Propagation of the mark is best-effort. A rule that builds a constraint without rewriting a
-   * marked one, e.g. by taking its parts, loses the mark, and the constraint is then treated as
-   * exact. The only effect of that is in the rescue (see `InferFiltersFromConstraints`), where
-   * the equality that marked it is not among the constraints that it is inferred from: it can
-   * simplify a constraint that it should have left alone, e.g. fold
-   * `(10 / y > 1 AND CAST(a AS STRING) = '[-0.0]') OR id >= 3` inferred with `a = array(0.0)`
-   * to `id >= 3`, and add that as a filter, which drops a row that the query keeps (one where
-   * `a` is `array(-0.0)`). A lost mark changes no filter that is added without the rescue. A
-   * rewrite can also copy a mark onto a part that the marked constraint shares with the plan,
-   * e.g. `y > 1.0` that
+   * Only the rescue of `InferFiltersFromConstraints` reads the mark. It simplifies only the
+   * constraints that a condition gives from its own conjuncts and the bindings below it, and
+   * leaves out a marked binding, so a rule that builds a constraint from others without its mark
+   * does not lead it to simplify one that it should leave alone. A rewrite can copy a mark onto a
+   * part that the marked constraint shares with the plan, e.g. `y > 1.0` that
    * [[org.apache.spark.sql.catalyst.optimizer.BooleanSimplification]] gives for
    * `FALSE OR y > 1.0`, which then counts as marked and is not rescued.
    */
@@ -205,6 +202,30 @@ private[catalyst] object ConstraintHelper {
   }
 
   /**
+   * Whether `a`, which is `semanticEquals` to `b`, may differ from it in the sign of a zero, as
+   * `semanticEquals` takes -0.0 and 0.0 as equal: their FLOAT and DOUBLE zeros differ by raw bits
+   * (in any order, as `semanticEquals` reorders operands), or either holds a non-null literal of
+   * a type with a FLOAT or DOUBLE in it that is not a scalar, which this does not look into.
+   */
+  def maySignDiffer(a: Expression, b: Expression): Boolean = {
+    def zeros(e: Expression): Map[(DataType, Long), Int] = e.collect {
+      case l: Literal if ExprUtils.isFloatingZero(l) => (l.dataType, ExprUtils.zeroBits(l))
+    }.groupBy(identity).view.mapValues(_.size).toMap
+    def holdsNonScalar(e: Expression): Boolean = e.exists {
+      case l: Literal => l.value != null && !ExprUtils.isFloatingScalar(l.dataType) &&
+        ExprUtils.holdsFloating(l.dataType)
+      case _ => false
+    }
+    zeros(a) != zeros(b) || holdsNonScalar(a) || holdsNonScalar(b)
+  }
+
+  /** Whether `e` or a part of it carries one of the marks of this object. */
+  def holdsMarks(e: Expression): Boolean = e.exists { p =>
+    hasMark(p, INEXACT_SUBSTITUTION) || hasMark(p, SIGNED_ZERO_BINDINGS) ||
+      hasMark(p, SIGNED_ZERO_LITERAL)
+  }
+
+  /**
    * Whether `a` and `b` are the same expression with the same zeros in the same places: equal as
    * trees, without canonicalization, and with the same FLOAT and DOUBLE zeros, by raw bits, in
    * the same order. Tree equality alone takes -0.0 and 0.0 as equal, and a comparison that
@@ -314,7 +335,8 @@ trait ConstraintHelper {
       expression
     } else {
       expression match {
-        case InferredFilter(child, _) => unwrapInferredFilters(child)
+        // As `transformDown` did, which does not apply the rule to its own result.
+        case InferredFilter(child, _) => child.mapChildren(unwrapInferredFilters)
         case e => e.mapChildren(unwrapInferredFilters)
       }
     }

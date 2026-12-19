@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 import java.util.Locale
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.apache.spark.sql.catalyst.{AliasIdentifier, InternalRow, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, AnsiStringPromotionTypeCoercion, AnsiTypeCoercion, MultiInstanceRelation, Resolver, TypeCoercion, TypeCoercionBase, UnresolvedException, UnresolvedUnaryNode, WidenStatefulOpNullability}
@@ -749,7 +750,26 @@ abstract class UnionBase extends LogicalPlan {
   }
 
   private def merge(a: ExpressionSet, b: ExpressionSet): ExpressionSet = {
-    val common = a.intersect(b)
+    // `intersect` keeps the constraint of `a`. One that has marks in either child (see
+    // `ConstraintHelper.INEXACT_SUBSTITUTION`) gets a copy marked as inexact, as the other child
+    // can hold it for its rows only up to the sign of a zero.
+    val ofB = b.toSeq.map(e => e.canonicalized -> e).toMap
+    val common = ExpressionSet(a.intersect(b).toSeq.flatMap { c =>
+      if (!ConstraintHelper.holdsMarks(c) && !ofB.get(c.canonicalized).exists(
+          ConstraintHelper.holdsMarks)) {
+        Some(c)
+      } else if (ConstraintHelper.hasMark(c, ConstraintHelper.INEXACT_SUBSTITUTION)) {
+        Some(c)
+      } else {
+        try {
+          val copy = c.clone()
+          copy.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
+          Some(copy)
+        } catch {
+          case NonFatal(_) => None
+        }
+      }
+    })
     // The constraint with only one reference could be easily inferred as predicate.
     // Grouping the constraints by it's references so we can combine the constraints with same
     // reference together.

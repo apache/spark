@@ -2542,12 +2542,16 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       lazy val failable = failableOutput(child)
       val existing = child.constraints ++ splitConjunctivePredicates(condition)
       val candidates = (filter.constraints -- existing).toSeq
-      val (inferred, notNull) = withSimplified(candidates, canAdd,
-        rescue = filter.getTagValue(asOfInputFilterTag).isEmpty, filter.constraints)
+      val written = if (filter.getTagValue(asOfInputFilterTag).isEmpty) {
+        Some(splitConjunctivePredicates(condition))
+      } else {
+        None
+      }
+      val (inferred, notNull) = withSimplified(candidates, canAdd, written, child.constraints)
       val newFilters = distinctNew(inferred, existing)
         .filter { case (p, _) => !p.references.exists(failable.contains) }
       // The IS NOT NULL of a simplified constraint follows the condition, as no prefix of the
-      // condition implies it (`withInferredPredicates` puts such a predicate there too).
+      // condition implies it.
       val newNotNull = (ExpressionSet(notNull) -- existing -- newFilters.map(_._1)).toSeq
         .filter(c => !c.references.exists(failable.contains))
       if (newFilters.nonEmpty || newNotNull.nonEmpty) {
@@ -2567,20 +2571,20 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         // inner join, it just drops the right side in the final output.
         case _: InnerLike | LeftSemi =>
           val allConstraints = getAllConstraints(left, right, conditionOpt)
-          val newLeft = inferNewFilter(left, allConstraints)
-          val newRight = inferNewFilter(right, allConstraints)
+          val newLeft = inferNewFilter(left, allConstraints, Some(join))
+          val newRight = inferNewFilter(right, allConstraints, Some(join))
           join.copy(left = newLeft, right = newRight)
 
         // For right outer join, we can only infer additional filters for left side.
         case RightOuter =>
           val allConstraints = getAllConstraints(left, right, conditionOpt)
-          val newLeft = inferNewFilter(left, allConstraints)
+          val newLeft = inferNewFilter(left, allConstraints, Some(join))
           join.copy(left = newLeft)
 
         // For left join, we can only infer additional filters for right side.
         case LeftOuter | LeftAnti =>
           val allConstraints = getAllConstraints(left, right, conditionOpt)
-          val newRight = inferNewFilter(right, allConstraints)
+          val newRight = inferNewFilter(right, allConstraints, Some(join))
           join.copy(right = newRight)
 
         case _ => join
@@ -2686,17 +2690,23 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       .union(inferConstraintsFromLiteralBindings(baseConstraints))
   }
 
+  /**
+   * Adds to `plan` the `constraints` over its output that it does not have and `canAdd` accepts.
+   * For an input of `join`, also simplified ones that its condition gives, see [[withSimplified]].
+   */
   private def inferNewFilter(
       plan: LogicalPlan,
       constraints: ExpressionSet,
-      canAdd: Expression => Boolean = canBeFilter,
-      rescue: Boolean = true): LogicalPlan = {
+      join: Option[Join],
+      canAdd: Expression => Boolean = canBeFilter): LogicalPlan = {
     val candidates = (constraints
       .union(constructIsNotNullConstraints(constraints, plan.output))
       .filter { c =>
         c.references.nonEmpty && c.references.subsetOf(plan.outputSet) && c.deterministic
       } -- plan.constraints).toSeq
-    val (inferred, notNull) = withSimplified(candidates, canAdd, rescue, constraints)
+    val (inferred, notNull) = withSimplified(candidates, canAdd,
+      join.map(_.condition.toSeq.flatMap(splitConjunctivePredicates)),
+      join.map(j => j.left.constraints ++ j.right.constraints).getOrElse(ExpressionSet()))
     val newPredicates = (ExpressionSet(inferred.map(_._1) ++ notNull) -- plan.constraints).toSeq
     if (newPredicates.isEmpty) {
       plan
@@ -2723,54 +2733,82 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     } else {
       canBeAsOfFilter
     }
-    val newPlan = inferNewFilter(plan, constraints, canAdd, rescue = false)
+    val newPlan = inferNewFilter(plan, constraints, None, canAdd)
     if (newPlan ne plan) newPlan.setTagValue(asOfInputFilterTag, ())
     newPlan
   }
 
   /**
-   * The `candidates` that `canAdd` accepts, and, with `rescue`, for each other one, what it
-   * simplifies to (see [[simplifiedForBothSigns]]) if `canAdd` accepts that, e.g.
-   * `(10 / y > 1 AND 0 > 5) OR id >= 3` to `id >= 3`. 4.3.0 added the whole constraint, and
-   * later rules simplified it in the filter, so the part that can fail was gone from the filter.
-   * Each is paired with the candidate that it is for. Also returns, as the second element, the
-   * IS NOT NULL constraints of the simplified ones, which the whole constraint implies, so that
-   * a second run adds nothing. A Filter adds them after its condition.
+   * The `candidates` that `canAdd` accepts, and, for each other one that the conjuncts `written`
+   * of a condition give as written (see [[givenAsWritten]]), what it simplifies to (see
+   * [[simplifiedForBothSigns]]) if `canAdd` accepts that, e.g. `(10 / y > 1 AND 0 > 5) OR id >= 3`
+   * to `id >= 3`. 4.3.0 added the whole constraint, and later rules simplified it in the filter,
+   * so the part that can fail was gone from the filter. Each is paired with the candidate that it
+   * is for. Also returns, as the second element, the IS NOT NULL constraints of the simplified
+   * ones, which the whole constraint implies, so that a second run adds nothing. A Filter adds
+   * them after its condition.
    *
    * A simplified constraint is a constraint of its Filter only after this rule has added it, and
    * a run visits a Join before the Filter below it, so the other side of that join gets no filter
-   * from it in the same run, as in 4.3.0. Only a constraint that is inferred as the condition
-   * writes it is simplified, see [[rescuable]] and [[ConstraintHelper.zeroSignVariants]]. With
-   * the legacy flag, `canAdd` accepts every candidate, so none is simplified. Neither is one for
-   * an input of an as-of join, which had no filters before, nor one with no part that folds into
-   * a constant that drops another operand (see [[hasFoldableBranchPart]]).
+   * from it in the same run, as in 4.3.0. With the legacy flag, `canAdd` accepts every
+   * candidate, so none is simplified: every caller with `written` passes `canBeFilter`. Neither
+   * is one without `written`, which the filters of an as-of join input have, nor one with no
+   * part that folds into a constant that drops another operand (see [[hasFoldableBranchPart]]).
    */
   private def withSimplified(
       candidates: Seq[Expression],
       canAdd: Expression => Boolean,
-      rescue: Boolean,
-      sources: ExpressionSet): (Seq[(Expression, Expression)], Seq[Expression]) = {
+      written: Option[Seq[Expression]],
+      below: => ExpressionSet): (Seq[(Expression, Expression)], Seq[Expression]) = {
     val (accepted, rejected) = candidates.partition(canAdd)
     val acceptedPairs = accepted.map(c => (c, c))
-    if (!rescue || rejected.isEmpty) {
+    if (written.isEmpty || rejected.isEmpty) {
       (acceptedPairs, Nil)
     } else {
-      val simplified = rejected.filter(rescuable(sources))
-        .flatMap(c => simplifiedForBothSigns(c, canAdd).map(s => (s, c)))
+      val (sources, given) = givenAsWritten(written.get, below)
+      val asWritten = given.toSeq.map(c => c.canonicalized -> c).toMap
+      val isRescuable = rescuable(sources)
+      // The copy that the condition gives, with its own marks. `canAdd` rejects it as it does
+      // `c`, and tags the parts that fail to fold as it does, see `simplifyConstraint`.
+      val simplified = rejected.flatMap { c =>
+        asWritten.get(c.canonicalized).filter(o => isRescuable(o) && !canAdd(o))
+          .flatMap(simplifiedForBothSigns(_, canAdd)).map(s => (s, c))
+      }
       val nonNull = constructIsNotNullConstraints(ExpressionSet(simplified.map(_._1)), Nil).toSeq
       (acceptedPairs ++ simplified, nonNull.filter(canAdd))
     }
   }
 
   /**
-   * Which constraints inferred from `sources` may be simplified, so that a constraint whose mark
-   * a rule dropped is not rescued, rather than rescued as if it were exact. The marks come from
-   * equalities of `sources` (see [[ConstraintHelper.INEXACT_SUBSTITUTION]] and
-   * [[ConstraintHelper.SIGNED_ZERO_BINDINGS]]), so this looks at the equalities themselves: none
-   * is simplified if `sources` holds an equality that marks what it infers as inexact, and only
-   * one with zero bindings on its root is if `sources` binds an attribute to a FLOAT or DOUBLE
-   * zero. It does not see an equality that is not in `sources`, e.g. one below a projection that
-   * does not keep its attributes.
+   * The constraints that the conjuncts `written` of a condition give with the bindings of
+   * columns to literals among the constraints `below` it, and, first, those conjuncts and
+   * bindings, which the constraints are inferred from. Only these are simplified: a constraint
+   * that a rule built from other constraints, e.g. one that a projection rewrote through an
+   * alias or that a union kept from one of its children, may hold for the rows only up to the
+   * sign of a zero, without a mark that says so, and a simplification can then drop a row that
+   * the query keeps. A binding marked [[ConstraintHelper.INEXACT_SUBSTITUTION]] is left out.
+   */
+  private def givenAsWritten(
+      written: Seq[Expression],
+      below: ExpressionSet): (ExpressionSet, ExpressionSet) = {
+    // Not `ExpressionSet.filter`, which tests the canonical forms, which have no marks.
+    val bindings = below.toSeq.filter {
+      case b @ (EqualTo(_: Attribute, _: Literal) | EqualTo(_: Literal, _: Attribute)) =>
+        !ConstraintHelper.hasMark(b, ConstraintHelper.INEXACT_SUBSTITUTION)
+      case _ => false
+    }
+    val sources = ExpressionSet(written) ++ bindings
+    (sources, sources ++ inferAdditionalConstraints(sources) ++
+      inferConstraintsFromLiteralBindings(sources))
+  }
+
+  /**
+   * Which constraints inferred from `sources` may be simplified: none if `sources` holds an
+   * equality that marks what it infers as inexact (see
+   * [[ConstraintHelper.INEXACT_SUBSTITUTION]]), and only one with zero bindings on its root
+   * (see [[ConstraintHelper.SIGNED_ZERO_BINDINGS]]) if `sources` binds an attribute to a FLOAT
+   * or DOUBLE zero. This looks at the equalities themselves, so that a constraint whose mark a
+   * rewrite dropped is not simplified as if it were exact.
    */
   private[optimizer] def rescuable(sources: ExpressionSet): Expression => Boolean = {
     def inexactBinding(l: Literal): Boolean =
@@ -2815,8 +2853,9 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * [[ConstraintHelper.zeroSignVariants]]), is not a constant, and `canAdd` accepts it. One
    * that does not differ from it is skipped early, as `canAdd` rejected it already. The result
    * carries no [[ConstraintHelper.SIGNED_ZERO_BINDINGS]], as it holds no substituted zero, while
-   * a rewrite of its root may have copied those of `constraint` onto it. Variants that cannot be
-   * built give None.
+   * a rewrite of its root may have copied those of `constraint` onto it. None also if
+   * [[hasFoldableBranchPart]] rejects `constraint`, or if anything throws, except an internal
+   * error.
    *
    * That the result holds for a row with either sign rests on two things that are not checked
    * here. First, the simplification folds a part with no attribute to a literal, unless it fails
@@ -2855,6 +2894,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         }
       }
     } catch {
+      case e: SparkException if e.getCondition == "INTERNAL_ERROR" => throw e
       case NonFatal(_) => None
     }
     result.foreach(_.unsetTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS))
@@ -2864,7 +2904,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * A copy of `constraint` simplified by rewrites that a literal decides, applied until it no
    * longer changes, at most 10 times, or None if one of the rules it stands for is excluded,
-   * `constraint` cannot be copied, or a rewrite throws. The
+   * `constraint` cannot be copied or its copy shares a node with it, or a rewrite throws. The
    * rewrites are [[ConstantFolding]] and the cases of [[BooleanSimplification]],
    * [[SimplifyConditionals]] and [[NullPropagation]] that a TRUE, FALSE or NULL literal decides
    * (see [[simplifyByLiterals]]). A filter that is added because its simplified copy cannot fail
@@ -2882,8 +2922,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     } else {
       def once(e: Expression): Expression =
         simplifyByLiterals(ConstantFolding.constantFolding(e))
+      // Whether `to`, a clone of `from`, shares no node with it, which an expression that
+      // overrides `clone` can make it do.
+      def fresh(from: Expression, to: Expression): Boolean = !(to eq from) &&
+        from.children.zip(to.children).forall { case (f, t) => fresh(f, t) }
       try {
-        Some(constraint.clone()).map { copy =>
+        Some(constraint.clone()).filter(fresh(constraint, _)).map { copy =>
           var current = once(copy)
           var next = once(current)
           var iterations = 2

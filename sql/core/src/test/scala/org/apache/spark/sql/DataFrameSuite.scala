@@ -3202,6 +3202,38 @@ class DataFrameSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62902: no filter is simplified from a constraint that a union keeps") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES (1.0D, 1.0D, 5), (0.0D, 2.0D, 7) AS a(d, y, w)")
+        .coalesce(1).write.parquet(s"${dir.getCanonicalPath}/a")
+      sql("SELECT * FROM VALUES (0.0D, -0.0D, 1.0D, 0), (0.0D, 0.0D, 2.0D, 3) AS b(d, e, y, w)")
+        .coalesce(1).write.parquet(s"${dir.getCanonicalPath}/b")
+      withTempView("a", "b") {
+        Seq("a", "b").foreach { t =>
+          spark.read.parquet(s"${dir.getCanonicalPath}/$t").createOrReplaceTempView(t)
+        }
+        // The union keeps the constraint of `a`, which `b` infers through `d = e`, so it holds
+        // for the rows of `b` only up to the sign of a zero: for (0.0, -0.0, 1.0, 0) the
+        // condition of `b` holds, as `CAST(e AS STRING)` is '-0.0', while the constraint with
+        // `d` does not. With `d = 0.0D` above the union, both signs simplify the constraint to
+        // `w > 0`, which would drop that row.
+        val signs = "(10 / y > 1 AND CAST(%s AS STRING) = '-0.0' AND CAST(d AS STRING) = " +
+          "'0.0') OR w > 0"
+        val query = "SELECT d, y, w FROM (SELECT d, y, w, rand(1) AS r FROM (" +
+          s"SELECT d, y, w FROM a WHERE ${signs.format("d")} UNION ALL " +
+          s"SELECT d, y, w FROM b WHERE d = e AND (${signs.format("e")}))) " +
+          "WHERE r >= 0 AND d = 0.0D"
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          Seq("true", "false").foreach { codegen =>
+            withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+              checkAnswer(sql(query), Seq(Row(0.0, 2.0, 7), Row(0.0, 1.0, 0), Row(0.0, 2.0, 3)))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60985: a correlated subquery is inferred with its correlation condition") {
     withTempPath { dir =>
       // `r.y` is 0 on one row, which the correlation condition `s.b = 10 / r.y` would divide by.
