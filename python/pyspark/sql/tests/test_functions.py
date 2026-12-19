@@ -2237,6 +2237,31 @@ class FunctionsTestsMixin:
         for r, ex in zip(rs, expected):
             self.assertEqual(tuple(r), ex[: len(r)])
 
+    def test_lag_lead_default_column_and_list(self):
+        df = self.spark.createDataFrame([(1, 10), (2, 20)], "k int, v int")
+        w = Window.orderBy("k")
+
+        for default, expected in [
+            (F.lit(0), [(1, 0, 20), (2, 10, 0)]),
+            (F.col("k"), [(1, 1, 20), (2, 10, 2)]),
+            (F.col("v") * -1, [(1, -10, 20), (2, 10, -20)]),
+            (0, [(1, 0, 20), (2, 10, 0)]),
+            (None, [(1, None, 20), (2, 10, None)]),
+        ]:
+            with self.subTest(default=default):
+                result = df.select(
+                    "k",
+                    F.lag("v", 1, default).over(w),
+                    F.lead("v", 1, default).over(w),
+                ).orderBy("k")
+                self.assertEqual([tuple(r) for r in result.collect()], expected)
+
+        result = df.select(
+            F.lag(F.array("v"), 1, [0]).over(w),
+            F.lead(F.array("v"), 1, [0]).over(w),
+        ).orderBy("k")
+        self.assertEqual([tuple(r) for r in result.collect()], [([0], [20]), ([10], [0])])
+
     def test_window_functions_cumulative_sum(self):
         df = self.spark.createDataFrame([("one", 1), ("two", 2)], ["key", "value"])
 
