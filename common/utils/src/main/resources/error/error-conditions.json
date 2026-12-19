@@ -10968,6 +10968,11 @@
           "TRANSFORM without SERDE does not support the output data type <dataType>."
         ]
       },
+      "TRANSFORM_WITH_STATE_TIME_MODE_ON_STATIC_INPUT" : {
+        "message" : [
+          "transformWithState with the time mode <timeMode> on an input that is not streaming in a streaming query, such as the static side of a stream-static join. Such an input is processed afresh in every micro-batch, so its timers cannot fire across micro-batches. Use TimeMode.None() for it, or set <config> to true to plan it as a streaming stateful operator, as Spark 4.4 and earlier did."
+        ]
+      },
       "TRIM_COLLATION" : {
         "message" : [
           "TRIM specifier in the collation."

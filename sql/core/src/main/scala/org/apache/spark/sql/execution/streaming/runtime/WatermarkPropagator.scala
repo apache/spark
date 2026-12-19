@@ -27,7 +27,7 @@ import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
-import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeWatermarkExec, StateStoreWriter}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeWatermarkExec, StreamingStateStoreWriter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
 
@@ -223,7 +223,7 @@ class PropagateWatermarkSimulator extends WatermarkPropagator with Logging {
 
           nodeToOutputWatermark.put(node.id, Some(originWatermark))
 
-        case node: StateStoreWriter =>
+        case StreamingStateStoreWriter(node) =>
           val stOpId = node.stateInfo.get.operatorId
 
           val inputWatermarks = getInputWatermarks(node, nodeToOutputWatermark)

@@ -812,7 +812,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
     override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
       case FlatMapGroupsWithState(
         func, keyDeser, valueDeser, groupAttr, dataAttr, outputAttr, stateEnc, outputMode, _,
-        timeout, hasInitialState, stateGroupAttr, sda, sDeser, initialState, child) =>
+        timeout, hasInitialState, stateGroupAttr, sda, sDeser, initialState, child)
+          if SparkStrategies.planAsStreamingStatefulOperator(plan, conf) =>
         val stateVersion = conf.getConf(SQLConf.FLATMAPGROUPSWITHSTATE_STATE_FORMAT_VERSION)
         val skipEmittingInitialStateKeys =
           conf.getConf(SQLConf.FLATMAPGROUPSWITHSTATE_SKIP_EMITTING_INITIAL_STATE_KEYS)
@@ -839,7 +840,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         dataAttributes, statefulProcessor, timeMode, outputMode,
         keyEncoder, outputAttr, child, hasInitialState,
         initialStateGroupingAttrs, initialStateDataAttrs,
-        initialStateDeserializer, initialState) =>
+        initialStateDeserializer, initialState)
+          if SparkStrategies.planAsStreamingStatefulOperator(plan, conf) =>
         val execPlan = TransformWithStateExec(
           keyDeserializer,
           valueDeserializer,
@@ -864,6 +866,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           initialStateDeserializer,
           planLater(initialState))
         execPlan :: Nil
+      case t: TransformWithState if t.timeMode != NoTime =>
+        throw QueryCompilationErrors.transformWithStateTimeModeOnStaticInputError(
+          t.timeMode.toString)
       case _ =>
         Nil
     }
@@ -877,7 +882,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
     override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
       case t @ TransformWithStateInPySpark(
         func, _, outputAttrs, outputMode, timeMode, userFacingDataType, child,
-        hasInitialState, initialState, _, initialStateSchema) =>
+        hasInitialState, initialState, _, initialStateSchema)
+          if SparkStrategies.planAsStreamingStatefulOperator(t, conf) =>
         val execPlan = TransformWithStateInPySparkExec(
           func, t.leftAttributes, outputAttrs, outputMode, timeMode,
           stateInfo = None,
@@ -895,6 +901,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         )
 
         execPlan :: Nil
+      case t: TransformWithStateInPySpark if t.timeMode != NoTime =>
+        throw QueryCompilationErrors.transformWithStateTimeModeOnStaticInputError(
+          t.timeMode.toString)
       case _ =>
         Nil
     }
@@ -1284,4 +1293,14 @@ object SparkStrategies {
       case _ => false
     }
   }
+
+  /**
+   * Whether an arbitrary stateful operation in a streaming plan is planned as a streaming
+   * stateful operator. One whose input is not streaming is left to [[BasicOperators]], which
+   * plans it as in a batch plan, unless
+   * [[SQLConf.STATEFUL_OPERATOR_LEGACY_PLAN_STATIC_INPUT_AS_STREAMING]] is true.
+   */
+  private[sql] def planAsStreamingStatefulOperator(plan: LogicalPlan, conf: SQLConf): Boolean =
+    plan.isStateful ||
+      conf.getConf(SQLConf.STATEFUL_OPERATOR_LEGACY_PLAN_STATIC_INPUT_AS_STREAMING)
 }

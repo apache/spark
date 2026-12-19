@@ -39,7 +39,7 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming._
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.util.{CompletionIterator, SerializableConfiguration, Utils}
+import org.apache.spark.util.{CompletionIterator, SerializableConfiguration}
 
 /**
  * Physical operator for executing `TransformWithState`
@@ -56,7 +56,8 @@ import org.apache.spark.util.{CompletionIterator, SerializableConfiguration, Uti
  * @param batchTimestampMs processing timestamp of the current batch.
  * @param eventTimeWatermarkForLateEvents event time watermark for filtering late events
  * @param eventTimeWatermarkForEviction event time watermark for state eviction
- * @param isStreaming defines whether the query is streaming or batch
+ * @param isStreaming whether this operator is planned as a streaming stateful operator, with its
+ *                    state in the checkpoint, rather than as in a batch query
  * @param isRealTimeMode defines whether the query is running in Real-Time Mode
  * @param child the physical plan for the underlying data
  */
@@ -511,7 +512,8 @@ case class TransformWithStateExec(
     validateStateStoreProvider(isStreaming)
 
     if (hasInitialState) {
-      val storeConf = new StateStoreConf(session.sessionState.conf)
+      val storeConf =
+        if (isStreaming) new StateStoreConf(session.sessionState.conf) else batchStateStoreConf()
       val hadoopConfBroadcast =
         SerializableConfiguration.broadcast(sparkContext, session.sessionState.newHadoopConf())
       child.execute().stateStoreAwareZipPartitions(
@@ -541,7 +543,7 @@ case class TransformWithStateExec(
 
             processDataWithInitialState(store, childDataIterator, initStateIterator)
           } else {
-            initNewStateStoreAndProcessData(partitionId, hadoopConfBroadcast) { store =>
+            initNewStateStoreAndProcessData(partitionId, storeConf, hadoopConfBroadcast) { store =>
               processDataWithInitialState(store, childDataIterator, initStateIterator)
             }
           }
@@ -563,11 +565,12 @@ case class TransformWithStateExec(
       } else {
         // If the query is running in batch mode, we need to create a new StateStore and instantiate
         // a temp directory on the executors in mapPartitionsWithIndex.
+        val storeConf = batchStateStoreConf()
         val hadoopConfBroadcast =
           SerializableConfiguration.broadcast(sparkContext, session.sessionState.newHadoopConf())
         child.execute().mapPartitionsWithIndex[InternalRow](
           (i: Int, iter: Iterator[InternalRow]) => {
-            initNewStateStoreAndProcessData(i, hadoopConfBroadcast) { store =>
+            initNewStateStoreAndProcessData(i, storeConf, hadoopConfBroadcast) { store =>
               processData(store, iter)
             }
           }
@@ -582,33 +585,13 @@ case class TransformWithStateExec(
    */
   private def initNewStateStoreAndProcessData(
       partitionId: Int,
+      storeConf: StateStoreConf,
       hadoopConfBroadcast: Broadcast[SerializableConfiguration])
     (f: StateStore => CompletionIterator[InternalRow, Iterator[InternalRow]]):
     CompletionIterator[InternalRow, Iterator[InternalRow]] = {
-
-    val providerId = {
-      val tempDirPath = Utils.createTempDir().getAbsolutePath
-      new StateStoreProviderId(
-        StateStoreId(tempDirPath, 0, partitionId), getStateInfo.queryRunId)
-    }
-
-    val sqlConf = new SQLConf()
-    sqlConf.setConfString(SQLConf.STATE_STORE_PROVIDER_CLASS.key,
-      classOf[RocksDBStateStoreProvider].getName)
-    val storeConf = new StateStoreConf(sqlConf)
-
-    // Create StateStoreProvider for this partition
-    val stateStoreProvider = StateStoreProvider.createAndInit(
-      providerId,
-      stateKeySchema,
-      DUMMY_VALUE_ROW_SCHEMA,
-      NoPrefixKeyStateEncoderSpec(stateKeySchema),
-      useColumnFamilies = true,
-      storeConf = storeConf,
-      hadoopConf = hadoopConfBroadcast.value.value,
-      useMultipleValuesPerKey = true,
-      stateSchemaProvider = stateInfo.get.stateSchemaMetadata)
-
+    val stateStoreProvider = createBatchStateStoreProvider(
+      partitionId, stateKeySchema, DUMMY_VALUE_ROW_SCHEMA, storeConf,
+      hadoopConfBroadcast.value.value)
     val store = stateStoreProvider.getStore(0, None)
     val outputIterator = f(store)
     CompletionIterator[InternalRow, Iterator[InternalRow]](outputIterator.iterator, {

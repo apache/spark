@@ -360,6 +360,20 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   semi join with only such conditions keeps every row in its state. Queries restarted from
   checkpoints written by earlier Spark versions keep their previous behavior.
 
+- Since Spark 4.5, a `mapGroupsWithState`, `flatMapGroupsWithState` or `transformWithState` whose
+  input is not streaming, such as one on the static side of a stream-static join, is planned in a
+  streaming query as in a batch query: it processes its static input afresh in every micro-batch,
+  starting from its initial state, if any. Earlier versions planned it as a streaming stateful
+  operator whose state carried over between micro-batches, so every micro-batch processed the
+  static input again on top of the state of the earlier ones: for example, a running count of
+  each key grew by the static row count in every micro-batch. Such a `transformWithState` with
+  `TimeMode.ProcessingTime()` or `TimeMode.EventTime()` now fails the query, because its timers
+  cannot fire across micro-batches; use `TimeMode.None()` for it. A query restarted from a
+  checkpoint written by an earlier version keeps the previous planning. To restore the previous
+  behavior for a new query, set
+  `spark.sql.streaming.statefulOperator.legacy.planStaticInputAsStreaming` to `true` before it
+  starts. (See [SPARK-XXXXX](https://issues.apache.org/jira/browse/SPARK-XXXXX) for more details.)
+
 ## Upgrading from Structured Streaming 4.3 to 4.4
 
 - Since Spark 4.4, in a new streaming query, a watermark defined on a window column, such as
