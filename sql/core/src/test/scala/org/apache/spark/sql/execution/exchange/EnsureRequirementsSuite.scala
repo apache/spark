@@ -2500,19 +2500,21 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   test("SPARK-58968: a transform position is kept when its reference is a cluster key") {
-    // `positionsCoveringClusterKeys` keeps a position two ways. The other tests all keep plain
+    // `positionsCoveringClusterKeys` keeps a position three ways. The other tests all keep plain
     // attributes, which the expression-level test matches on its own, so this is the one that
-    // turns on the reference-level test: `bucket(4, a)` is not a cluster key, its reference `a` is.
+    // turns on the reference-level test: `bucket(4, exprA + 1)` is not a cluster key, and neither
+    // is its argument `exprA + 1`, but its reference `exprA` is.
     //
-    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch requires
-    // every expression to have a single reference, so a kept expression is a function of one
-    // cluster key, and coalescing on the projected keys cannot separate rows sharing that key.
+    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch keeps
+    // only a position whose expression is a function of the cluster keys (see
+    // `isFunctionOfClusterKeys`), so coalescing on the projected keys cannot separate rows
+    // sharing a key.
     //
     // Two of the three buckets carry the same value, so projecting to position 0 merges them,
     // which is what keeps this out of the needs-no-node case.
     val child = new DummySparkPlanWithBatchScanChild(
       outputPartitioning = KeyedPartitioning(
-        Seq(bucket(4, exprA), exprB),
+        Seq(bucket(4, Add(exprA, Literal(1))), exprB),
         Seq(InternalRow(1, 10), InternalRow(1, 20), InternalRow(2, 30))))
     val parent = parentRequiring(child, ClusteredDistribution(Seq(exprA)))
 
