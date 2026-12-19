@@ -988,10 +988,11 @@ class ConstantPropagationSuite extends PlanTest {
     }
   }
 
-  test("SPARK-63112: An equality is not moved ahead of a cast between a boolean and a number") {
+  test("SPARK-63112: ConstantPropagation treats a cast between a boolean and a number as one " +
+      "that can not fail") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
-      // The cast can not fail, so the equality stays where it is written, as after `y > 0`, which
-      // can not fail either.
+      // The cast can not fail, so an equality is not moved ahead of it and stays where it is
+      // written, as after `y > 0`, which can not fail either.
       val relation = LocalRelation($"x".int, $"y".int, $"f".boolean)
       val toBoolean = Cast($"x", BooleanType, evalMode = EvalMode.ANSI)
       checkOrdered(relation, toBoolean && $"f" && $"x" === 2, toBoolean && $"f" && $"x" === 2)
@@ -1000,22 +1001,31 @@ class ConstantPropagationSuite extends PlanTest {
       // Also after a cast of a boolean to a number, after `x = 2` folds `x > 0` away.
       val toInt = Cast($"f", IntegerType, evalMode = EvalMode.ANSI)
       checkOrdered(relation, $"x" > 0 && toInt > 0 && $"x" === 2, toInt > 0 && $"x" === 2)
-      // A conjunct with such a cast is no longer folded as a whole with the constants in, but its
-      // operands under the cast are rewritten, as for the same conjunct without the cast. Here
-      // `10 / i` fails to fold with `i = 0` in, so where `10 / zero` makes the condition fail to
-      // fold, the conjunct is kept, though with all of the constants in it folds to TRUE, and the
-      // equalities go first.
+      // The operands under such a cast are now rewritten, as for the same conjunct without the
+      // cast: here `y` has no constant, so the whole cast can not fold, but `x > 1` under it
+      // becomes TRUE.
+      checkOrdered(relation, ($"x" > 1 && $"y" > 0).cast(IntegerType) === 1 && $"x" === 2,
+        ($"y" > 0).cast(IntegerType) === 1 && $"x" === 2)
+      // But a cast that a part under it that can fail keeps from being rewritten is folded as a
+      // whole with the constants in, if that does not fail, as one that can fail is: here
+      // `10 / i` fails to fold with `i = 0` in, and keeps `id > 5`, which decides whether it runs,
+      // but the whole cast folds to 1, so the conjunct goes, also where `10 / zero` makes the
+      // condition fail to fold.
       val conjunct = ($"id" > 5L || tenDividedBy($"i") > 1.0).cast(IntegerType) === 1
       val withZero = projected.select($"s", $"id", $"x", $"i", Literal(0.0).as("zero"))
       checkOrdered(withZero,
         $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L && conjunct &&
           $"i" === 0 && $"id" === 7L,
-        $"i" === 0 && $"id" === 7L && $"x".cast(DoubleType) > Literal(10.0) / $"zero" &&
-          $"x" > 0L && conjunct)
-      // Where the condition folds, it is still replaced with what it folds to, without the
-      // conjunct.
+        $"x".cast(DoubleType) > Literal(10.0) / $"zero" && $"x" > 0L && $"i" === 0 &&
+          $"id" === 7L)
+      // And where the condition folds, it is replaced with what it folds to.
       checkOrdered(projected, $"x" > 0L && conjunct && $"i" === 0 && $"id" === 7L,
         $"id" === 7L && $"x" > 0L && $"i" === 0)
+      // Also another operator that can not fail, here a NOT, with a part that can fail under it.
+      val ids = LocalRelation($"id".long, $"i".int)
+      checkOrdered(ids,
+        Not($"id" > 5L || tenDividedBy($"i") > 1.0) === false && $"i" === 0 && $"id" === 7L,
+        $"i" === 0 && $"id" === 7L)
     }
   }
 
