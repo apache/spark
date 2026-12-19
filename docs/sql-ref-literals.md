@@ -22,6 +22,7 @@ A literal (also known as a constant) represents a fixed data value. Spark SQL su
 
  * [String Literal](#string-literal)
  * [Binary Literal](#binary-literal)
+ * [UUID Literal](#uuid-literal)
  * [Null Literal](#null-literal)
  * [Boolean Literal](#boolean-literal)
  * [Numeric Literal](#numeric-literal)
@@ -161,6 +162,31 @@ SELECT X'123456' AS col;
 +----------+
 |[12 34 56]|
 +----------+
+```
+
+### UUID Literal
+
+With the UUID preview enabled (`spark.sql.uuidType.enabled=true`, off by default),
+`UUID 'text'` specifies a non-null 128-bit UUID constant. The `uuid()` function still
+returns a string.
+
+Use exactly 32 hexadecimal digits (`0`-`9`, `a`-`f`, `A`-`F`), either without separators
+or in groups of `8-4-4-4-12` separated by hyphens. All bit patterns are valid, including
+the all-zero UUID. Whitespace, braces, and `urn:uuid:` prefixes are not accepted.
+Malformed literals fail before execution, even when ANSI mode is off.
+
+#### Examples
+
+```sql
+SELECT UUID '00112233445566778899AABBCCDDEEFF' AS id;
++------------------------------------+
+|id                                  |
++------------------------------------+
+|00112233-4455-6677-8899-aabbccddeeff|
++------------------------------------+
+
+SELECT UUID '00112233-4455-6677-8899-aabbccddeeff' = UUID '00112233445566778899AABBCCDDEEFF';
+-- true
 ```
 
 ### Null Literal

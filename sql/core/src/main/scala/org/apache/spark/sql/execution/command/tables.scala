@@ -43,7 +43,7 @@ import org.apache.spark.sql.connector.catalog.{TableCatalog, V1Table, V1View}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.TableIdentifierHelper
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.CommandExecutionMode
-import org.apache.spark.sql.execution.datasources.DataSource
+import org.apache.spark.sql.execution.datasources.{DataSource, DataSourceUtils}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
@@ -251,6 +251,9 @@ case class AlterTableAddColumnsCommand(
       colsToAdd.foreach(col => SchemaUtils.checkNoCollationsInMapKeys(col.dataType))
     }
     DDLUtils.checkTableColumns(catalogTable, StructType(colsToAdd))
+    if (DDLUtils.isDatasourceTable(catalogTable)) {
+      DataSourceUtils.checkNoUuidWrite(catalogTable.provider.get, StructType(colsToAdd))
+    }
 
     val existingDataSchema = CharVarcharUtils.getRawSchema(catalogTable.dataSchema)
     catalog.alterTableSchema(table,

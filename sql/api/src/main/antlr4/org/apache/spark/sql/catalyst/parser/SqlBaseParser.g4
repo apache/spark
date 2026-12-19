@@ -1966,6 +1966,7 @@ literalType
     | TIMESTAMP | TIMESTAMP_LTZ | TIMESTAMP_NTZ
     | INTERVAL
     | BINARY_HEX
+    | UUID
     | unsupportedType=identifier
     ;
 
@@ -2077,6 +2078,7 @@ trivialPrimitiveType
     | BINARY
     | VOID
     | VARIANT
+    | UUID
     ;
 
 withLocalTimeZone
@@ -2893,6 +2895,7 @@ ansiNonReserved
     | UPDATE
     | UPDATES
     | USE
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
@@ -3384,6 +3387,7 @@ nonReserved
     | UPDATES
     | USE
     | USER
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR

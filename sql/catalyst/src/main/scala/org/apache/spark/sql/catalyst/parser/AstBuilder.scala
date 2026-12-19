@@ -45,7 +45,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PARAMETER, UNRESOLVED_IDENTIFIER}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, UuidUtils, WriteDistributionAndOrdering}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{convertSpecialDate, convertSpecialTimestamp, convertSpecialTimestampNTZ, fractionalSecondsDigits, getZoneId, stringToDate, stringToTime, stringToTimestamp, stringToTimestampLTZNanos, stringToTimestampNTZNanos, stringToTimestampWithoutTimeZone}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, ChangelogContext, PathElement, SupportsNamespaces, TableCatalog, TableWritePrivilege, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.ChangelogRange.{TimestampRange, UnboundedRange, VersionRange}
@@ -4957,7 +4957,6 @@ class AstBuilder extends DataTypeAstBuilder
    * {{{
    *   [TYPE] '[VALUE]'
    * }}}
-   * Currently Date, Timestamp, Interval and Binary typed literals are supported.
    */
   override def visitTypeConstructor(ctx: TypeConstructorContext): Literal = withOrigin(ctx) {
     // Type constructor uses a single string literal (no coalescing, no parameter markers)
@@ -5079,6 +5078,11 @@ class AstBuilder extends DataTypeAstBuilder
         } else {
           Literal(interval, CalendarIntervalType)
         }
+      case UUID =>
+        if (!conf.isUuidTypeEnabled) {
+          throw QueryParsingErrors.unsupportedUuidTypeError(ctx)
+        }
+        toLiteral(input => Option(UuidUtils.parse(input)), UuidType)
       case BINARY_HEX =>
         try {
           Literal(Hex.unhex(value), BinaryType)
@@ -5089,10 +5093,11 @@ class AstBuilder extends DataTypeAstBuilder
             throw ex
         }
       case _ =>
+        val supportedTypes =
+          Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME")
         throw QueryParsingErrors.literalValueTypeUnsupportedError(
           unsupportedType = ctx.literalType.getText,
-          supportedTypes =
-            Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME"),
+          supportedTypes = if (conf.isUuidTypeEnabled) supportedTypes :+ "UUID" else supportedTypes,
           ctx)
     }
   }
