@@ -17,17 +17,19 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
+import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, LeftSingle, PlanTest, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Expand, Filter, LocalRelation, LogicalPlan, WithCTE}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructType}
 
 /**
  * Unit tests for constant propagation in expressions.
@@ -42,6 +44,21 @@ class ConstantPropagationSuite extends PlanTest {
           ConstantPropagation,
           ConstantFolding,
           BooleanSimplification) :: Nil
+  }
+
+  /**
+   * [[Optimize]] with [[NullPropagation]], which removes the operands of a COALESCE after one that
+   * is not NULL.
+   */
+  object OptimizeWithNullPropagation extends RuleExecutor[LogicalPlan] {
+    val batches =
+      Batch("AnalysisNodes", Once,
+        EliminateSubqueryAliases) ::
+        Batch("ConstantPropagation", FixedPoint(10),
+          ConstantPropagation,
+          ConstantFolding,
+          BooleanSimplification,
+          NullPropagation) :: Nil
   }
 
   val testRelation = LocalRelation($"a".int, $"b".int, $"c".int, $"d".int.notNull)
@@ -289,6 +306,353 @@ class ConstantPropagationSuite extends PlanTest {
     }
   }
 
+  test("SPARK-61861: Propagate a constant into an operand that it makes end an OR, AND or " +
+      "COALESCE") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // `a > 3` becomes TRUE, so the division does not run and the OR is TRUE, also inside
+      // another OR.
+      Seq(
+        columnA > 3 || tenDividedBy(columnC) > 1.0,
+        (columnB > 0 || columnA > 3) || tenDividedBy(columnC) > 1.0
+      ).foreach { operand =>
+        comparePlans(Optimize.execute(testRelation.where(operand && columnA === 5).analyze),
+          testRelation.where(columnA === 5).analyze)
+      }
+
+      // `a < 3` becomes FALSE, so the AND is FALSE without the division, also after `b > 0`.
+      Seq(
+        columnA < 3 && tenDividedBy(columnC) > 1.0,
+        (columnB > 0 && columnA < 3) && tenDividedBy(columnC) > 1.0
+      ).foreach { operand =>
+        comparePlans(
+          Optimize.execute(testRelation.where((operand || columnB > 1) && columnA === 5).analyze),
+          testRelation.where(columnA === 5 && columnB > 1).analyze)
+      }
+
+      // `a` becomes 5, which is not NULL, so the COALESCE does not compute the division, and the
+      // conjunct, which no longer reads `a`, stays first.
+      checkOrdered(testRelation,
+        Coalesce(Seq(columnA.cast(DoubleType), tenDividedBy(columnC))) > 0.0 && columnA === 5,
+        Coalesce(Seq(Literal(5.0), tenDividedBy(columnC))) > 0.0 && columnA === 5)
+
+      // A comparison over a COALESCE that `a` makes 5, after a NULL and before `c`, also ends the
+      // OR: it is TRUE, although it does not fold. `NullPropagation`, which is not in this batch,
+      // removes the operands after 5, after which `5 > 3` folds and the OR goes.
+      def overCoalesce(e: Expression): Expression =
+        Coalesce(Seq(Literal(null, IntegerType), e, columnC)) > 3 || tenDividedBy(columnC) > 1.0
+      checkOrdered(testRelation, overCoalesce(columnA) && columnA === 5,
+        overCoalesce(Literal(5)) && columnA === 5)
+      // But not one over a COALESCE whose value is not known, as an operand before 5 is not.
+      val unknownFirst =
+        Coalesce(Seq(columnC, columnA)) > 3 || tenDividedBy(columnB) > 1.0
+      checkOrdered(testRelation, unknownFirst && columnA === 5, columnA === 5 && unknownFirst)
+
+      // A COALESCE whose operands are all NULL is NULL, here with `a < 3`, which makes the inner
+      // COALESCE FALSE and the OR NULL, so the IS NULL is TRUE.
+      def allNull(e: Expression): Expression = IsNull(Coalesce(Seq(Literal(null, BooleanType),
+        Coalesce(Seq(Literal(null, BooleanType), e, columnB > 0)) || Literal(null, BooleanType))))
+      checkOrdered(testRelation, (allNull(columnA < 3) || tenDividedBy(columnC) > 1.0) &&
+        columnA === 5, (allNull(Literal(false)) || tenDividedBy(columnC) > 1.0) && columnA === 5)
+
+      // An operand before one that ends the COALESCE is rewritten, as the ones after that do not
+      // run, unless that one can fail.
+      checkOrdered(testRelation,
+        Coalesce(Seq(If(columnA > 3, Literal(null, DoubleType), Literal(1.0)),
+          columnA.cast(DoubleType), tenDividedBy(columnB))) > 0.0 && columnA === 5,
+        Coalesce(Seq(Literal(null, DoubleType), Literal(5.0), tenDividedBy(columnB))) > 0.0 &&
+          columnA === 5)
+      // Also where that one can fail as written, but not as rewritten.
+      checkOrdered(testRelation,
+        Coalesce(Seq(If(columnA > 3, Literal(null, DoubleType), tenDividedBy(columnA)),
+          columnA.cast(DoubleType), tenDividedBy(columnB))) > 0.0 && columnA === 5,
+        Coalesce(Seq(Literal(null, DoubleType), Literal(5.0), tenDividedBy(columnB))) > 0.0 &&
+          columnA === 5)
+      // Here the one that ends it, `10 / b > 1.0 OR a > 3`, can fail as rewritten, so the operand
+      // before it keeps `a`: a row with `a` = 1, where the first operand is TRUE, does not run the
+      // division. It keeps `a` also after `BooleanSimplification` folds that one to TRUE, as an
+      // operand that is a constant as written is not taken as one that ends the COALESCE.
+      def beforeFailing(e: Expression): Expression = EqualNullSafe(Coalesce(Seq(
+        If(columnA > 3, Literal(null, BooleanType), Literal(true)),
+        tenDividedBy(columnB) > 1.0 || e, tenDividedBy(columnC) > 1.0)), Literal(true))
+      checkOrdered(testRelation, beforeFailing(columnA > 3) && columnA === 5,
+        columnA === 5 && EqualNullSafe(Coalesce(Seq(
+          If(columnA > 3, Literal(null, BooleanType), Literal(true)), Literal(true),
+          tenDividedBy(columnC) > 1.0)), Literal(true)))
+
+      // A FALSE operand of an AND also decides it after another one: `10 / b > 1 AND 5 < 3` is
+      // FALSE where the division does not fail, which ends the COALESCE.
+      val andEnds = EqualNullSafe(Coalesce(Seq(tenDividedBy(columnB) > 1.0 && columnA < 3,
+        tenDividedBy(columnC) > 1.0)), Literal(false))
+      checkOrdered(testRelation, andEnds && columnA === 5, EqualNullSafe(
+        Coalesce(Seq(Literal(false), tenDividedBy(columnC) > 1.0)), Literal(false)) &&
+        columnA === 5)
+
+      // An operand that becomes NULL ends none of them, so it keeps `a`, and the equality goes
+      // first. So does an operator with an operand that ends it, inside an operand that does not
+      // end another one.
+      Seq(
+        Add(columnA, Literal(null, IntegerType)) > 0 || tenDividedBy(columnC) > 1.0,
+        (Add(columnA, Literal(null, IntegerType)) > 0 && tenDividedBy(columnC) > 1.0) ||
+          columnB > 0,
+        Coalesce(Seq(If(columnA > 3, Literal(null, DoubleType), Literal(1.0)),
+          tenDividedBy(columnC))) > 0.0,
+        ((columnA > 3 || tenDividedBy(columnC) > 1.0) && tenDividedBy(columnB) > 1.0) ||
+          columnB > 0,
+        // Nothing ends an IN.
+        In(columnB, Seq(columnA, tenDividedBy(columnC).cast(IntegerType)))
+      ).foreach { kept =>
+        checkOrdered(testRelation, kept && columnA === 5, columnA === 5 && kept)
+      }
+
+      // A TRY, which is not total, does not end its operator either: its child, with the division,
+      // can be NULL where `10 / c > 1 OR TRUE` would be TRUE. With one application of the rule.
+      val tried = ((TryEval(tenDividedBy(columnC) > 1.0 || Literal(true)) && columnA > 3) ||
+        tenDividedBy(columnB) > 1.0)
+      comparePlans(ConstantPropagation(testRelation.where(tried && columnA === 5).analyze),
+        testRelation.where(columnA === 5 && tried).analyze)
+
+      // A constant that holds a zero of a DOUBLE or a FLOAT does not go into an expression that
+      // can tell it from the zero of the other sign: with `d = 0.0`, `CAST(d AS STRING) = '0.0'`
+      // would be TRUE, but is FALSE on a row with `d` = -0.0. So such an operand does not end its
+      // operator, also with a negative zero, compared with '-0.0', or a FLOAT.
+      Seq(DoubleType -> Literal(0.0), DoubleType -> Literal(-0.0), FloatType -> Literal(0.0f),
+          FloatType -> Literal(-0.0f)).foreach { case (dt, zero) =>
+        val zeros = LocalRelation(AttributeReference("d", dt)(), $"y".double)
+        val signedZero = $"d".cast(StringType) === zero.value.toString ||
+          tenDividedBy($"y") > 1.0
+        checkOrdered(zeros, signedZero && $"d" === zero, $"d" === zero && signedZero)
+      }
+      // It keeps `d` also where an operand after it, or one inside such an operand, ends its
+      // operator, which removes the operands after that one, e.g. `id < 3` here, and also where
+      // the constant of `d` comes from elsewhere: once `CAST(0 AS DOUBLE)` is folded, or from
+      // `d = 0.0` around the OR that the AND with `id = 7` is in, which is rewritten with `id = 7`
+      // alone.
+      val withX = LocalRelation($"d".double, $"y".double, $"id".long, $"x".long, $"s".string)
+      val dIsZero = $"d".cast(StringType) === "0.0"
+      val ifZero = If(dIsZero, Literal(null, DoubleType), Literal(-1.0))
+      Seq[(Expression, Expression)](
+        (dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)) -> dIsZero,
+        ((dIsZero && ($"id" > 0L || tenDividedBy($"y") > 1.0)) || $"x" > 5L) ->
+          (dIsZero || $"x" > 5L),
+        ($"x" > 5L || (dIsZero && ($"id" > 3L || tenDividedBy($"y") > 1.0))) ->
+          ($"x" > 5L || dIsZero),
+        ((dIsZero && IsNotNull($"id" < 3L && tenDividedBy($"y") > 1.0)) || $"x" > 5L) ->
+          (dIsZero || $"x" > 5L)
+      ).foreach { case (written, expected) =>
+        checkOrdered(withX, written && $"d" === 0.0 && $"id" === 7L,
+          $"d" === 0.0 && $"id" === 7L && expected)
+      }
+      val endsAfter = dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)
+      checkOrdered(withX, endsAfter && $"d" === -0.0 && $"id" === 7L,
+        $"d" === -0.0 && $"id" === 7L && dIsZero)
+      checkOrdered(withX, endsAfter && $"d" === Literal(0).cast(DoubleType) && $"id" === 7L,
+        $"d" === 0.0 && $"id" === 7L && dIsZero)
+      checkOrdered(withX, (($"id" === 7L && endsAfter) || $"x" > 5L) && $"d" === 0.0,
+        $"d" === 0.0 && (($"id" === 7L && dIsZero) || $"x" > 5L))
+      // Also in a COALESCE or an IN, and where the operand is the value of a COALESCE, where an
+      // operand that ends an operator is kept with the ones after it, which can fail, until
+      // `NullPropagation` removes them, so these run with it.
+      Seq[(Expression, Expression)](
+        ((dIsZero && Coalesce(Seq($"id" > 0L, tenDividedBy($"y") > 1.0))) || $"x" > 5L) ->
+          (dIsZero || $"x" > 5L),
+        (In($"s", Seq($"d".cast(StringType), Coalesce(Seq($"id".cast(StringType),
+          tenDividedBy($"y").cast(StringType))))) === true) ->
+          (In($"s", Seq($"d".cast(StringType), Literal("7"))) === true),
+        (Coalesce(Seq(ifZero, Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))))) >
+          0.0) -> (Coalesce(Seq(ifZero, Literal(7.0))) > 0.0),
+        (Coalesce(Seq(ifZero, Coalesce(Seq($"id", tenDividedBy($"y").cast(LongType)))
+          .cast(DoubleType))) > 0.0) -> (Coalesce(Seq(ifZero, Literal(7.0))) > 0.0),
+        (Coalesce(Seq(If(dIsZero, Literal(null, BooleanType), Literal(false)) === true,
+          Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0))) ->
+          Coalesce(Seq(If(dIsZero, Literal(null, BooleanType), Literal(false)) === true,
+            Literal(true)))
+      ).foreach { case (written, expected) =>
+        checkOrdered(withX, written && $"d" === 0.0 && $"id" === 7L,
+          $"d" === 0.0 && $"id" === 7L && expected, OptimizeWithNullPropagation)
+      }
+      // But not an operand that a constant would end a COALESCE with after one that is not taken
+      // as one that can not fail, as `ifZero`, which tells the zeros apart.
+      val endsAfterIfZero = Coalesce(Seq(ifZero, $"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0
+      checkOrdered(withX, endsAfterIfZero && $"d" === 0.0 && $"id" === 7L,
+        $"d" === 0.0 && $"id" === 7L && endsAfterIfZero)
+      // An operand over `y`, which has no constant, does not stop one that ends the OR.
+      Seq(
+        ($"id" > 0L || $"y" > 5.0) || tenDividedBy($"x") > 1.0,
+        ($"y" > 5.0 || $"id" > 0L) || tenDividedBy($"x") > 1.0,
+        $"y" > 5.0 || ($"id" > 0L || tenDividedBy($"x") > 1.0)
+      ).foreach { ending =>
+        checkOrdered(withX, ending && $"id" === 7L, $"id" === 7L)
+      }
+      // Nor does an operand over `d` that can not tell the zeros apart, or one that can, before
+      // `id > 0`, which then ends the OR whatever the operand before it is.
+      Seq(
+        $"d" > 5.0 || $"id" > 0L || tenDividedBy($"x") > 1.0,
+        dIsZero || $"id" > 0L || tenDividedBy($"x") > 1.0
+      ).foreach { ending =>
+        checkOrdered(withX, ending && $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
+      }
+      // Nor does one with an expression that gives the same with either zero, e.g. a cast to an
+      // INT, which goes in.
+      checkOrdered(withX, ($"d".cast(IntegerType) === 0 || tenDividedBy($"x") > 1.0) &&
+        $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
+      // Also a comparison that gives the same with either zero only as a whole, which then folds,
+      // e.g. to TRUE, which ends the OR, or to FALSE.
+      checkOrdered(withX, (Length($"d".cast(StringType)) > 0 || tenDividedBy($"x") > 1.0) &&
+        $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
+      checkOrdered(withX, $"d".cast(StringType) === "abc" && $"d" === 0.0, Literal.FalseLiteral)
+      // Also one inside, e.g. in an operand of a COALESCE.
+      checkOrdered(withX, EqualNullSafe(Coalesce(Seq($"d".cast(StringType) === "abc",
+        $"x" > 1L)), Literal(true)) && $"d" === 0.0,
+        EqualNullSafe(Coalesce(Seq(Literal(false), $"x" > 1L)), Literal(true)) && $"d" === 0.0)
+      // The operands of an OR in an OR are taken as one list, so `id > 0` ends it before an
+      // operand that tells the zeros apart, however the operands are nested.
+      Seq(
+        $"id" > 0L || dIsZero || tenDividedBy($"x") > 1.0,
+        $"id" > 0L || (dIsZero || tenDividedBy($"x") > 1.0)
+      ).foreach { chain =>
+        checkOrdered(withX, chain && $"d" === 0.0 && $"id" === 7L, $"d" === 0.0 && $"id" === 7L)
+      }
+      // Also over two zeros, and over a FLOAT, but not where only some signs fold alike.
+      val twoZeros = LocalRelation($"d".double, $"e".double, $"f".float, $"x".long, $"id".long)
+      Seq(
+        (($"d" + $"e").cast(IntegerType) === 0) -> true,
+        ($"f".cast(IntegerType) === 0) -> true,
+        (($"d" * $"e").cast(StringType) === "0.0") -> false,
+        // Also where it fails to fold with the zero of the other sign, as it does without this
+        // check.
+        (Divide(Literal(10.0), If(($"d" + $"e").cast(StringType) === "0.0", Literal(1.0),
+          Literal(0.0))) > 1.0) -> true
+      ).foreach { case (operand, ends) =>
+        val condition = (operand || tenDividedBy($"x") > 1.0) && $"d" === 0.0 && $"e" === 0.0 &&
+          $"f" === 0.0f && $"id" === 7L
+        val equalities = $"d" === 0.0 && $"e" === 0.0 && $"f" === 0.0f && $"id" === 7L
+        checkOrdered(twoZeros, condition,
+          if (ends) equalities else equalities && (operand || tenDividedBy($"x") > 1.0))
+      }
+      // But not over more than three zeros, which it does not try.
+      val fourZeros = LocalRelation($"d".double, $"e".double, $"g".double, $"h".double, $"x".long)
+      val overFour = ($"d" + $"e" + $"g" + $"h").cast(IntegerType) === 0 || tenDividedBy($"x") > 1.0
+      val fourEqualities = $"d" === 0.0 && $"e" === 0.0 && $"g" === 0.0 && $"h" === 0.0
+      checkOrdered(fourZeros, overFour && fourEqualities, fourEqualities && overFour)
+      // Where the attribute is a column of the projection below that can fail, whose constant
+      // goes into a whole expression that folds, also one that tells the zeros apart, so that
+      // the column is not computed there, such an operand does not end its operator, nor one after
+      // it, also inside another one, also where the column gets its constant elsewhere.
+      val failableZero = stringIds.select($"id", $"x".cast(DoubleType).as("y"),
+        $"s".cast(DoubleType).as("d"))
+      val endsInside = dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)
+      Seq(
+        (dIsZero || tenDividedBy($"y") > 1.0) && $"d" === 0.0,
+        (($"id" === 7L && endsInside) || $"y" > 5.0) && $"d" === 0.0
+      ).foreach(kept => checkOrdered(failableZero, kept, kept))
+      checkOrdered(failableZero, endsInside && $"d" === 0.0 && $"id" === 7L,
+        $"id" === 7L && endsInside && $"d" === 0.0)
+      // Also where `id > 0` would end an OR inside an AND that is an operand of an OR, after an
+      // operand that folds the zero, whose column gets its constant outside of that AND.
+      val insideOr = dIsZero || ($"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(failableZero, insideOr && $"d" === 0.0, insideOr && $"d" === 0.0)
+      val insideOrLater = dIsZero || $"y" > 5.0 ||
+        ($"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(failableZero, insideOrLater && $"d" === 0.0, insideOrLater && $"d" === 0.0)
+      // Also where that AND has an equality over a column that can fail, whose constant goes in
+      // place, and under a NOT.
+      val inPlaceInOr =
+        dIsZero || ($"j" === 1 && $"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(failableZero.select($"id", $"y", $"d", $"d".cast(IntegerType).as("j")),
+        inPlaceInOr && $"d" === 0.0, (dIsZero || ($"id" === 7L && $"j" === 1 &&
+          ($"id" > 0L || tenDividedBy($"y") > 1.0))) && $"d" === 0.0)
+      val nonNullIds = LocalRelation($"s".string, AttributeReference("id", LongType,
+        nullable = false)(), $"x".long).select($"id", $"x".cast(DoubleType).as("y"),
+        $"s".cast(DoubleType).as("d"))
+      val underNot = dIsZero || Not($"id" === 7L && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(nonNullIds, underNot && $"d" === 0.0, (dIsZero ||
+        (Not($"id" === 7L) || ($"id" <= 0L && tenDividedBy($"y") <= 1.0))) && $"d" === 0.0)
+      // Also where an operand of it fails to fold with the constants, as `10 / d` does.
+      val failsToFold = dIsZero || ($"id" < 3L && tenDividedBy($"d") > $"y")
+      checkOrdered(failableZero, failsToFold && $"d" === 0.0 && $"id" === 7L,
+        $"d" === 0.0 && $"id" === 7L && failsToFold)
+      // But a COALESCE runs the operands before the one that a constant ends, so one that can
+      // fail before it keeps the column in it, which keeps the conjunct from being pushed down.
+      val failsFirst =
+        Coalesce(Seq(tenDividedBy($"y"), $"id".cast(DoubleType), tenDividedBy($"d"))) > 0.0
+      checkOrdered(failableZero, failsFirst && $"id" === 7L, $"id" === 7L && failsFirst)
+      // An operand that can not end its operator, here as one before it can fail, is not
+      // rewritten, so the rule does not fold it, which `CountingEval` would count.
+      CountingEval.count.set(0)
+      val afterFailing = Coalesce(Seq(tenDividedBy($"y"), CountingEval($"id".cast(DoubleType)),
+        tenDividedBy($"x"))) > 0.0
+      comparePlans(ConstantPropagation(withX.where(afterFailing && $"id" === 7L).analyze),
+        withX.where(afterFailing && $"id" === 7L).analyze)
+      assert(CountingEval.count.get() == 0)
+      // Nor does an operand after one that folds the zero end a COALESCE, as the one that folds
+      // it stays, e.g. `ifZero`, which would be NULL.
+      val endsAfterFolded = Coalesce(Seq(ifZero, $"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0
+      checkOrdered(failableZero, endsAfterFolded && $"d" === 0.0 && $"id" === 7L,
+        $"id" === 7L && endsAfterFolded && $"d" === 0.0)
+      // But one before it ends an OR, however the operands are nested.
+      Seq(
+        $"id" > 0L || dIsZero || tenDividedBy($"y") > 1.0,
+        $"id" > 0L || (dIsZero || tenDividedBy($"y") > 1.0)
+      ).foreach { chain =>
+        checkOrdered(failableZero, chain && $"d" === 0.0 && $"id" === 7L,
+          $"id" === 7L && $"d" === 0.0)
+      }
+      // Also through an operator that can not fail, in a COALESCE, an IN or a comparison.
+      Seq(
+        (dIsZero && IsNotNull($"id" < 3L && tenDividedBy($"y") > 1.0)) || $"y" > 5.0,
+        In($"y".cast(StringType), Seq($"d".cast(StringType), Coalesce(Seq(
+          $"id".cast(StringType), tenDividedBy($"y").cast(StringType))))) === true,
+        Coalesce(Seq(ifZero, Coalesce(Seq($"id", tenDividedBy($"y").cast(LongType)))
+          .cast(DoubleType))) > 0.0,
+        Coalesce(Seq(If(dIsZero, Literal(null, BooleanType), Literal(false)) === true,
+          Coalesce(Seq($"id".cast(DoubleType), tenDividedBy($"y"))) > 0.0))
+      ).foreach { kept =>
+        checkOrdered(failableZero, kept && $"d" === 0.0 && $"id" === 7L,
+          $"id" === 7L && kept && $"d" === 0.0)
+      }
+      // But an operand over it that is total, or over a column of another type that can fail,
+      // does not stop one inside an operand after it; one that is not total does, e.g. a cast to
+      // an INT, which can fail in ANSI mode, although it gives the same with either zero. An
+      // operand that ends the OR itself ends it whatever the operands before it are.
+      def insideAfter(first: Expression): Expression =
+        first || ($"y" > 0.0 && ($"id" > 0L || tenDividedBy($"y") > 1.0))
+      checkOrdered(failableZero, insideAfter($"d" > 5.0) && $"id" === 7L,
+        $"id" === 7L && ($"d" > 5.0 || $"y" > 0.0))
+      checkOrdered(failableZero, insideAfter($"d".cast(IntegerType) === 5) && $"id" === 7L,
+        $"id" === 7L && insideAfter($"d".cast(IntegerType) === 5))
+      checkOrdered(failableZero, ($"d".cast(IntegerType) === 5 || $"id" > 0L ||
+        tenDividedBy($"y") > 1.0) && $"id" === 7L, $"id" === 7L)
+      val shortOfI = $"i".cast(ShortType) === Literal(1.toShort)
+      checkOrdered(projected,
+        (shortOfI || ($"x" > 0L && ($"id" > 0L || tenDividedBy($"x") > 1.0))) && $"id" === 7L,
+        $"id" === 7L && (shortOfI || $"x" > 0L))
+      checkOrdered(projected,
+        shortOfI || ($"id" === 7L && ($"id" > 0L || tenDividedBy($"x") > 1.0)),
+        shortOfI || $"id" === 7L)
+      // Also where it has no constant at all, as another rule may make one later, e.g.
+      // `OptimizeIn` makes `d IN (0.0)` an equality.
+      val inZero =
+        (dIsZero || ($"id" < 3L && tenDividedBy($"y") > 1.0)) && In($"d", Seq(Literal(0.0)))
+      checkOrdered(failableZero, inZero && $"id" === 7L, $"id" === 7L && inZero)
+      // But the constant of an array, a struct or a user-defined type of doubles that holds no
+      // zero goes into such an expression, and ends the OR.
+      val point = new ExamplePointUDT
+      Seq(
+        Literal.create(Seq(1.0), ArrayType(DoubleType)) -> false,
+        Literal.create(Seq(1.0, 0.0), ArrayType(DoubleType)) -> true,
+        Literal.create(Row(1.0), new StructType().add("f", DoubleType)) -> false,
+        Literal.create(Row(0.0), new StructType().add("f", DoubleType)) -> true,
+        Literal(point.serialize(new ExamplePoint(1.0, 2.0)), point) -> false,
+        Literal(point.serialize(new ExamplePoint(0.0, 2.0)), point) -> true
+      ).foreach { case (constant, kept) =>
+        val values = LocalRelation(AttributeReference("v", constant.dataType)(), $"y".double)
+        val operand = $"v".cast(StringType) =!= "x" || tenDividedBy($"y") > 1.0
+        checkOrdered(values, operand && $"v" === constant,
+          if (kept) $"v" === constant && operand else $"v" === constant)
+      }
+    }
+  }
+
   test("SPARK-60882: Propagate a constant into an expression that can not fail") {
     // An addition with ANSI mode off can not fail, so `b` is replaced in it, although `c` is not.
     val legacy = NumericEvalContext(EvalMode.LEGACY)
@@ -344,9 +708,12 @@ class ConstantPropagationSuite extends PlanTest {
   }
 
   /** Checks the optimized plan also in the order of the conjuncts, which `comparePlans` sorts. */
-  private def checkOrdered(child: LogicalPlan, condition: Expression, expected: Expression)
-    : Unit = {
-    val optimized = Optimize.execute(child.where(condition).analyze)
+  private def checkOrdered(
+      child: LogicalPlan,
+      condition: Expression,
+      expected: Expression,
+      optimizer: RuleExecutor[LogicalPlan] = Optimize): Unit = {
+    val optimized = optimizer.execute(child.where(condition).analyze)
     val expectedPlan = child.where(expected).analyze
     comparePlans(optimized, expectedPlan)
     assert(conjuncts(optimized) == conjuncts(expectedPlan))
@@ -518,6 +885,15 @@ class ConstantPropagationSuite extends PlanTest {
       comparePlans(Optimize.execute(signedStruct), signedStruct)
       checkOrdered(structs, $"t" === oneStruct && Cast($"t", StringType) === "{-0.0}",
         Literal(false))
+      // So is a user-defined type of doubles (SPARK-61861).
+      val point = new ExamplePointUDT
+      def pointOf(x: Double): Literal = Literal(point.serialize(new ExamplePoint(x, 2.0)), point)
+      val points = stringIds.select($"x".cast(DoubleType).as("y"),
+        If(castS > 0, pointOf(1.0), pointOf(3.0)).as("v"))
+      val signedPoint = points.where($"v" === pointOf(1.0) &&
+        Cast(CreateNamedStruct(Seq(Literal("a"), $"v", Literal("b"), $"y")), StringType) ===
+          "{[1.0, 2.0], 1.0}").analyze
+      comparePlans(Optimize.execute(signedPoint), signedPoint)
     }
   }
 
@@ -628,15 +1004,28 @@ class ConstantPropagationSuite extends PlanTest {
           $"i" === 0 && $"id" === 7L,
         $"id" === 7L && $"x" > 0L && $"i" === 0)
 
-      // But a conjunct that fails to fold only as it is rewritten is replaced with what it folds to
-      // with all of the constants in, if that can not fail, and the equalities are handled as
-      // without such a failure: here `id = 7` goes first, as `i = 0` after it can fail.
+      // A conjunct with an operand that `id = 7` makes end an OR or an AND folds as it is
+      // rewritten, and `id = 7` goes first, as `i = 0` after it can fail.
       checkOrdered(projected,
         $"x" > 0L && ($"id" > 0L || tenDividedBy($"i") > 1.0) && $"i" === 0 && $"id" === 7L,
         $"id" === 7L && $"x" > 0L && $"i" === 0)
       checkOrdered(projected,
         (($"id" > 10L && tenDividedBy($"i") > 1.0) || $"x" > 5L) && $"i" === 0 && $"id" === 7L,
         $"id" === 7L && $"x" > 5L && $"i" === 0)
+      // But a conjunct that fails to fold only as it is rewritten, as the constant of
+      // `id = CAST(7 AS BIGINT)` is folded only in a later iteration, is replaced with what it
+      // folds to with all of the constants in, if that can not fail, and the equalities are
+      // handled as without such a failure.
+      checkOrdered(projected,
+        $"x" > 0L && ($"id" > 0L || tenDividedBy($"i") > 1.0) && $"i" === 0 &&
+          $"id" === Literal(7).cast(LongType),
+        $"x" > 0L && $"i" === 0 && $"id" === 7L)
+      // Also with an equality over a column that can not fail, `id = 7`, which then goes first, as
+      // `i = 0`, after the conjunct that is replaced, can fail.
+      checkOrdered(projected,
+        ($"x" > 0L || tenDividedBy($"i") > 1.0) && $"i" === 0 && $"id" === 7L &&
+          $"x" === Literal(7).cast(LongType),
+        $"id" === 7L && $"i" === 0 && $"x" === 7L)
       // Also where that can fail, after which `id = 7` goes first, so that it runs only on the rows
       // where `id` is 7, also where no conjunct after it can fail.
       checkOrdered(projected,
@@ -1039,6 +1428,21 @@ private case class NotCopyable(child: Expression)(val unused: Int = 0)
   override def eval(input: InternalRow): Any = child.eval(input)
   override protected def withNewChildInternal(newChild: Expression): NotCopyable =
     NotCopyable(newChild)(unused)
+}
+
+/** An expression that counts how often it is evaluated, e.g. while a rule folds it. */
+private case class CountingEval(child: Expression) extends UnaryExpression with CodegenFallback {
+  override def dataType: DataType = child.dataType
+  override def eval(input: InternalRow): Any = {
+    CountingEval.count.incrementAndGet()
+    child.eval(input)
+  }
+  override protected def withNewChildInternal(newChild: Expression): CountingEval =
+    copy(child = newChild)
+}
+
+private object CountingEval {
+  val count = new java.util.concurrent.atomic.AtomicInteger()
 }
 
 /** A foldable object that fails to evaluate, which `TreeNode.clone` returns as it is. */
