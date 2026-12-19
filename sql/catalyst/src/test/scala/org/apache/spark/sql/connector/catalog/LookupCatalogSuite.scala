@@ -109,7 +109,8 @@ class LookupCatalogSuite extends SparkFunSuite with LookupCatalog with Inside {
 class LookupCatalogWithDefaultSuite extends SparkFunSuite with LookupCatalog with Inside {
   import CatalystSqlParser._
 
-  private val catalogs = Seq("prod", "test").map(x => x -> DummyCatalogPlugin(x)).toMap
+  private val catalogs =
+    Seq("prod", "test", "spark_catalog").map(x => x -> DummyCatalogPlugin(x)).toMap
 
   override val catalogManager: CatalogManager = {
     val manager = mock(classOf[CatalogManager])
@@ -144,6 +145,13 @@ class LookupCatalogWithDefaultSuite extends SparkFunSuite with LookupCatalog wit
     }
   }
 
+  test("SPARK-62796: an explicit session catalog takes precedence over the current catalog") {
+    inside(parseMultipartIdentifier("spark_catalog.db.tbl")) {
+      case AsTableIdentifier(ident) =>
+        ident shouldEqual TableIdentifier("tbl", Some("db"), Some("spark_catalog"))
+    }
+  }
+
   test("table identifier") {
     Seq(
       "tbl",
@@ -152,6 +160,8 @@ class LookupCatalogWithDefaultSuite extends SparkFunSuite with LookupCatalog wit
       "parquet.`file:/tmp/db.tbl`",
       "`org.apache.spark.sql.json`.`s3://buck/tmp/abc.json`",
       "prod.func",
+      "spark_catalog.tbl",
+      "spark_catalog.ns1.ns2.tbl",
       "prod.db.tbl",
       "ns1.ns2.tbl").foreach { sql =>
       parseMultipartIdentifier(sql) match {

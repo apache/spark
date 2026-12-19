@@ -21,6 +21,7 @@ import org.apache.hadoop.mapreduce.JobContext
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.plans.CodegenInterpretedPlanTest
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -76,6 +77,25 @@ class FileFormatWriterSuite
         spark.range(1).write.saveAsTable(t)
         Seq(100).toDF().write.insertInto(t)
         checkAnswer(spark.table(t), Seq(Row(0), Row(100)))
+      }
+    }
+  }
+
+  test("SPARK-62796: V1 writes honor an explicit spark_catalog when another catalog is current") {
+    withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        "spark.sql.catalog.other" -> classOf[InMemoryTableCatalog].getName) {
+      val table = "spark_catalog.default.t"
+      withTable(table, "other.default.t") {
+        sql(s"CREATE TABLE $table (id BIGINT) USING parquet")
+        sql("CREATE TABLE other.default.t (id BIGINT) USING parquet")
+        withCurrentCatalogAndNamespace {
+          sql("USE other.default")
+          spark.range(1).write.format("parquet").mode("append").saveAsTable(table)
+          spark.range(1, 2).write.format("parquet").insertInto(table)
+          checkAnswer(spark.table(table), Seq(Row(0L), Row(1L)))
+          checkAnswer(spark.table("default.t"), Seq.empty)
+        }
       }
     }
   }
