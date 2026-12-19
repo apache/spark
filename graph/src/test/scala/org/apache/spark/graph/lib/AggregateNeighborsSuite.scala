@@ -361,6 +361,39 @@ class AggregateNeighborsSuite extends QueryTest with GraphFrameTestBase {
     }
   }
 
+  test("setWorkDir takes precedence over spark.graph.workDir") {
+    withTempDir { dir =>
+      // A file cannot contain the run directory, so a run that uses it fails.
+      val file = new File(dir, "file")
+      assert(file.createNewFile())
+      val (valid, invalid) = (dir.getCanonicalPath, file.getCanonicalPath)
+      def walks: AggregateNeighbors =
+        pathsFrom(chain, 1L).setMaxHops(5).setTargetCondition(dstAttr(ID) === 4L)
+      withSQLConf(
+        GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString,
+        GraphConf.WORK_DIR.key -> invalid) {
+        val result = walks.setWorkDir(valid).run()
+        checkAnswer(result, Seq(Row("1->2->3->4", 4L, 3), Row("1->3->4", 4L, 2)))
+        GraphCheckpointer.releaseResult(result)
+        assert(dir.list().toSeq == Seq("file"))
+      }
+      withSQLConf(
+        GraphConf.STATIC_DATA_MODE.key -> GraphConf.StaticDataMode.DISK.toString,
+        GraphConf.WORK_DIR.key -> valid) {
+        intercept[Exception](walks.setWorkDir(invalid).run())
+      }
+    }
+    intercept[IllegalArgumentException](chain.aggregateNeighbors.setWorkDir(""))
+  }
+
+  test("getWorkDir falls back to spark.graph.workDir and the checkpoint directory") {
+    assert(chain.aggregateNeighbors.getWorkDir == spark.sparkContext.getCheckpointDir)
+    withSQLConf(GraphConf.WORK_DIR.key -> "/conf") {
+      assert(chain.aggregateNeighbors.getWorkDir == Some("/conf"))
+      assert(chain.aggregateNeighbors.setWorkDir("/given").getWorkDir == Some("/given"))
+    }
+  }
+
   test("the checkpoint type of the setter is used") {
     val checkpointDir = new File(new Path(spark.sparkContext.getCheckpointDir.get).toUri)
 

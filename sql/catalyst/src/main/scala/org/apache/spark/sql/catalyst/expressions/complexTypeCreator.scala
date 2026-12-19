@@ -488,6 +488,8 @@ case class CreateNamedStruct(children: Seq[Expression]) extends Expression with 
         val metadata = expr match {
           case ne: NamedExpression => ne.metadata
           case gsf: GetStructField => gsf.metadata
+          // A field that is known not to be NULL keeps the metadata of the field it reads.
+          case KnownNotNull(gsf: GetStructField) => gsf.metadata
           case _ => Metadata.empty
         }
         // A null field name is invalid input (checkInputDataTypes flags it as UNEXPECTED_NULL),

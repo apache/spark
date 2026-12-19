@@ -97,6 +97,46 @@ final class BitArray {
     this.bitCount = bitCount;
   }
 
+  /**
+   * This array folded into half its size by ORing each pair of adjacent bits, where bit `i` goes
+   * to bit `i / 2`. It needs an even number of words.
+   */
+  BitArray foldPairs() {
+    checkEvenNumberOfWords();
+    long[] folded = new long[data.length / 2];
+    for (int i = 0; i < folded.length; i++) {
+      folded[i] = orOfPairs(data[2 * i]) | (orOfPairs(data[2 * i + 1]) << 32);
+    }
+    return new BitArray(folded);
+  }
+
+  /** The number of set bits of `foldPairs()`, without building it. */
+  long foldedCardinality() {
+    checkEvenNumberOfWords();
+    long count = 0;
+    for (int i = 0; i < data.length; i += 2) {
+      count += Long.bitCount(orOfPairs(data[i]) | (orOfPairs(data[i + 1]) << 32));
+    }
+    return count;
+  }
+
+  // A fold of an odd number of words would drop the last one, and its items with it.
+  private void checkEvenNumberOfWords() {
+    if (data.length % 2 != 0) {
+      throw new IllegalStateException("The number of words must be even: " + data.length);
+    }
+  }
+
+  // The OR of each pair of adjacent bits of `word`, in its low 32 bits.
+  private static long orOfPairs(long word) {
+    long x = (word | (word >>> 1)) & 0x5555555555555555L;
+    x = (x | (x >>> 1)) & 0x3333333333333333L;
+    x = (x | (x >>> 2)) & 0x0f0f0f0f0f0f0f0fL;
+    x = (x | (x >>> 4)) & 0x00ff00ff00ff00ffL;
+    x = (x | (x >>> 8)) & 0x0000ffff0000ffffL;
+    return (x | (x >>> 16)) & 0x00000000ffffffffL;
+  }
+
   void writeTo(DataOutputStream out) throws IOException {
     out.writeInt(data.length);
     for (long datum : data) {

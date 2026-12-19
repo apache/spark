@@ -213,6 +213,12 @@ Project [id#x]
 
 
 -- !query
+set spark.sql.analyzer.singlePassResolver.enabledTentatively = false
+-- !query analysis
+SetCommand (spark.sql.analyzer.singlePassResolver.enabledTentatively,Some(false))
+
+
+-- !query
 set spark.sql.analyzer.singlePassResolver.dualRunWithLegacy = false
 -- !query analysis
 SetCommand (spark.sql.analyzer.singlePassResolver.dualRunWithLegacy,Some(false))
@@ -407,6 +413,12 @@ DropTableCommand `spark_catalog`.`default`.`unreferenced_cte_view`, false, true,
 reset spark.sql.analyzer.singlePassResolver.dualRunWithLegacy
 -- !query analysis
 ResetCommand spark.sql.analyzer.singlePassResolver.dualRunWithLegacy
+
+
+-- !query
+reset spark.sql.analyzer.singlePassResolver.enabledTentatively
+-- !query analysis
+ResetCommand spark.sql.analyzer.singlePassResolver.enabledTentatively
 
 
 -- !query
