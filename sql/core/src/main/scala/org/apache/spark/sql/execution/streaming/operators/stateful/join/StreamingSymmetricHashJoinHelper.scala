@@ -439,8 +439,12 @@ object StreamingSymmetricHashJoinHelper extends Logging {
    * under a timestamp: the value of the watermarked join key, else of the input's event time,
    * else a random bucket. It indexes the rows by that timestamp to evict them, and a probe of a
    * time-interval join scans a range of them, so a restart must keep the order. The operator
-   * metadata records the order of each run. Two orders are equal when they order the state the
-   * same way: `name`, the SQL text of the key or column, only appears in error messages.
+   * metadata records the order of each run. Two orders are equal when they have the same kind and
+   * position: `name`, the SQL text of the key or column, only appears in error messages. So an
+   * order by a watermarked join key and an order by the event-time column that the key refers to
+   * are not equal, although both store each row under the same value: a restart that only
+   * switches a join key between a reference to the column taken before its `withWatermark` and
+   * one taken after it fails, although it would read the stored rows correctly.
    */
   sealed trait JoinStateOrder {
     def json: JValue

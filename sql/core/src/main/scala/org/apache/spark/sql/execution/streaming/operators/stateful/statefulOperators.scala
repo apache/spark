@@ -580,11 +580,12 @@ trait StateStoreWriter
 
   /**
    * Whether the operator metadata of a run's first micro-batch replaces a record that an earlier
-   * attempt of that batch left. Such an attempt never committed, and records are otherwise
-   * written once. The state format version 4 stream-stream join overrides this, as it compares
-   * each restart with the order that the previous run recorded, so that a run that stopped before
-   * its first commit leaves nothing behind; transformWithState, which also checks a restart
-   * against the metadata of the previous run, keeps the default.
+   * attempt of that batch left. Such an attempt never wrote the batch to the commit log, although
+   * its tasks may have committed the state stores, and records are otherwise written once. The
+   * state format version 4 stream-stream join overrides this, as it compares each restart with
+   * the order that the previous run recorded, so that a run that stopped before its first commit
+   * leaves no record behind; transformWithState, which also checks a restart against the metadata
+   * of the previous run, keeps the default.
    */
   def replacesUncommittedOperatorMetadata: Boolean = false
 

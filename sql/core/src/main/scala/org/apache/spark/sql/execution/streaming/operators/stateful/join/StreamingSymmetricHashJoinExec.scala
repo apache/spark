@@ -571,8 +571,15 @@ case class StreamingSymmetricHashJoinExec(
    *
    * The operator metadata records each run's order, and this compares the query with the
    * previous run's record, which moves with the checkpoint. It runs when a run starts at a batch
-   * other than 0: at batch 0 nothing has committed, so the state is empty, and the record that an
-   * attempt of it left is replaced at any batch (see [[replacesUncommittedOperatorMetadata]]).
+   * other than 0. A re-run of a run's first micro-batch that never committed, at batch 0 or at a
+   * later batch, is not compared with the record that an earlier attempt of the batch left, and
+   * replaces it (see [[replacesUncommittedOperatorMetadata]]). That attempt may still have
+   * committed the join's state, as the state stores commit in the batch's tasks before the batch
+   * is written to the commit log. If the sink then skips the batch, as the file sink skips a batch
+   * that it already wrote, the join does not run the batch again, and the next batch reads the
+   * state that the attempt stored under its own order as if it followed this query's order,
+   * without an error.
+   * SPARK-XXXXX tracks failing such a restart.
    * It runs with the state schema check, spark.sql.streaming.stateStore.stateSchemaCheck. A run
    * with that check off records its own order at its first micro-batch, and the next run is
    * compared with it only once that batch committed: a run that stopped earlier leaves the

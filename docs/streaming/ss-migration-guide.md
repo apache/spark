@@ -553,9 +553,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   both inputs in both runs.
 
   This also holds for a query that reads no stored row by its timestamp, such as an inner join
-  whose condition bounds no event time, although its restart would read the stored rows
-  correctly. To run the query, revert the watermark change or start the changed query from a
-  new checkpoint.
+  whose condition bounds no event time, and for a restart that only switches a join key between
+  a reference to the watermarked column taken before `withWatermark` and one taken after it,
+  which moves the order between that join key and the event time, although both restarts would
+  read the stored rows correctly. To run the query, revert the change or start the changed query
+  from a new checkpoint.
 
   These restarts still run: a change of the watermark delay; a renamed watermarked column;
   any other removal of the watermark from an input; and any watermark change of one input while
@@ -564,7 +566,12 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   range, and the query reads every stored row of a key of either input. A restart with
   `spark.sql.streaming.stateStore.stateSchemaCheck` set to `false` is not checked either. It
   records its order, and once it commits a micro-batch, the next restart is compared with that
-  order, so any row stored under the earlier order is then read by the new order.
+  order, so any row stored under the earlier order is then read by the new order. Nor is a
+  restart that re-runs a first micro-batch that an earlier run never wrote to the commit log:
+  if that earlier attempt already stored the join's state and the sink skips the batch that it
+  already wrote, as the file sink does, the restarted query reads that state by its new order.
+  Keep the watermark unchanged when restarting a query whose last run stopped before it committed
+  its first micro-batch.
 
   A checkpoint written by an earlier version records no order, so the check reads the
   watermarks of the query's first run from its state schema, if it can read the schema where
