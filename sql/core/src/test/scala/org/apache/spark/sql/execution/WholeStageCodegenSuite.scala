@@ -4062,6 +4062,28 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60047: a copy of an OR moves only where it is past the limit, whichever comes " +
+      "first") {
+    // The projection below the join is generated first, into a method of its own, which its OR
+    // of 600 predicates takes past the limit; the join's copy of its OR of 64 predicates next,
+    // into the join's method, under the limit. Only the projection's copy moves into methods.
+    // Moved, its outer ORs are shorter than the threshold, and still take a key: otherwise the
+    // join's copy of each would take the key of the projection's, and move as well.
+    withTempView("t", "r") {
+      spark.range(10000).selectExpr("id AS v", "id % 20 AS k").createOrReplaceTempView("t")
+      spark.range(100).selectExpr("id % 20 AS k", "id % 7 AS w").createOrReplaceTempView("r")
+      // The outer join keeps the condition that reads only `l` out of `l`, as a copy of `a`.
+      def query: DataFrame = sql(s"SELECT /*+ BROADCAST(r) */ l.v, l.a, l.b, r.w FROM " +
+        s"(SELECT v, k, ${orOverV(64, 7000)} AS a, ${orOverV(600, 9000)} AS b FROM t) l " +
+        s"LEFT JOIN r ON l.k = r.k AND ${orOverV(64, 7000, "l.v")} AND l.a AND NOT l.b")
+      val holding = methodsHolding(stageOf(query).doCodeGen()._2, "7001L")
+      assert(holding.exists(_.startsWith("project_Or")), holding)
+      assert(holding.exists(_.startsWith("bhj_")), holding)
+      assert(!holding.exists(_.startsWith("bhj_Or")), holding)
+      checkAnswer(query, withoutWholeStage(query))
+    }
+  }
+
   test("SPARK-60047: an OR reading inputs not evaluated yet stays inline") {
     withSplitAlways {
       // Each `c<i>` is read once, so the projection leaves its reading to where it is used, and
@@ -4117,21 +4139,26 @@ class WholeStageCodegenSuite extends SharedSparkSession
   }
 
   test("SPARK-60047: a large OR in a lambda function moves into methods") {
-    // The OR is evaluated per element in a lambda function, whose variable every generation of
-    // the stage copies afresh, so the generation that moves it matches the recorded OR with the
-    // values of the lambda variables ignored. Unmoved, the method is past the JIT limit and
-    // compiles.
-    withTempView("t") {
-      spark.range(100).selectExpr("array(id, id + 300, id + 600) AS a")
-        .createOrReplaceTempView("t")
-      def df: DataFrame = sql(s"SELECT filter(a, x -> ${orOverV(600, 0, "x")}) AS f FROM t")
-      withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
-        val size = maxStageMethodSize(df)
-        assert(size > CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT && size <= 65535, size)
+    // The OR is evaluated per element in a lambda function. In the stream side's key of a join,
+    // every generation of the stage copies the lambda variables afresh, so the generation that
+    // moves the OR matches the recorded one with their values ignored. Unmoved, the method is
+    // past the JIT limit and compiles.
+    withTempView("l", "r") {
+      spark.range(100).selectExpr("id % 50 AS v", "array(id, id + 300, id + 600) AS a")
+        .createOrReplaceTempView("l")
+      spark.range(100).selectExpr("array(id, id + 300) AS w").createOrReplaceTempView("r")
+      val filtered = s"filter(a, x -> ${orOverV(600, 0, "x")})"
+      Seq(s"SELECT $filtered AS f FROM l",
+          s"SELECT /*+ BROADCAST(r) */ v, w FROM l JOIN r ON $filtered = w").foreach { query =>
+        def df: DataFrame = sql(query)
+        withSQLConf(SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false") {
+          val size = maxStageMethodSize(df)
+          assert(size > CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT && size <= 65535, size)
+        }
+        assert(movesIntoMethod(df), query)
+        assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT, query)
+        checkAnswer(df, withoutWholeStage(df))
       }
-      assert(movesIntoMethod(df))
-      assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
-      checkAnswer(df, withoutWholeStage(df))
     }
   }
 
