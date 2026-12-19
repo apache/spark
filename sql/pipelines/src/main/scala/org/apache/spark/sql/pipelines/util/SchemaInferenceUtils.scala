@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.pipelines.util
 
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.spark.SparkUnsupportedOperationException
@@ -26,10 +27,18 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{
   caseInsensitiveResolution,
   caseSensitiveResolution,
-  Resolver
+  Resolver,
+  UnresolvedFunction
 }
+import org.apache.spark.sql.catalyst.expressions.{Expression, LeafExpression, Literal}
+import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
-import org.apache.spark.sql.connector.catalog.TableChange
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{
+  CURRENT_DEFAULT_COLUMN_METADATA_KEY,
+  EXISTS_DEFAULT_COLUMN_METADATA_KEY
+}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, DefaultValue, TableChange}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.common.DatasetType
 import org.apache.spark.sql.pipelines.graph.{
@@ -215,11 +224,12 @@ object SchemaInferenceUtils extends Logging {
 
   /**
    * Produces the [[TableChange]] sequence needed to transform `currentSchema` into
-   * `targetSchema`: additions, type updates, deletions, nullability, and comment changes.
+   * `targetSchema`: additions, type updates, deletions, nullability, comment, and default value
+   * changes.
    * Recurses into structs, arrays, and maps so changes are emitted at the leaf level.
    * Similar to [[org.apache.spark.sql.catalyst.analysis.ResolveSchemaEvolution]], but
-   * produces a full bidirectional sync (deletes, nullability, and comment changes) rather
-   * than additive-only evolution.
+   * produces a full bidirectional sync (deletes, nullability, comment, and default value changes)
+   * rather than additive-only evolution.
    *
    * Column identity is keyed on the exact field name, not on a case-normalized one. On the
    * incremental streaming-table path, `targetSchema` is the merge of the current and desired
@@ -230,7 +240,12 @@ object SchemaInferenceUtils extends Logging {
    * Exact keying also avoids silently collapsing two genuinely distinct declared columns that
    * differ only in case (`value` and `Value`) into an arbitrary one of the two.
    *
-   * TODO (SPARK-59269): Support changes to field default value in the target schema.
+   * Column default values are diffed on their current default only. An added column carries both
+   * its current default and, if present in `targetSchema`, its existence default (used to back-fill
+   * rows written before the column existed). For an existing column, only the current default is
+   * updated: its existence default reflects data that has already been written and is left as-is.
+   * A default that table creation would reject (one that does not resolve, is not constant, or is
+   * set on a generated or identity column) fails the diff rather than being stored.
    *
    * @param currentSchema The current schema of the table
    * @param targetSchema The target schema that we want the table to have
@@ -266,13 +281,8 @@ object SchemaInferenceUtils extends Logging {
       .filterNot(fieldInTarget =>
         topLevelFieldsInCurrent.contains(fieldInTarget.name)
       )
-      .map { fieldInTarget =>
-        TableChange.addColumn(
-          (pathToStruct :+ fieldInTarget.name).toArray,
-          fieldInTarget.dataType,
-          fieldInTarget.nullable,
-          fieldInTarget.getComment().orNull
-        )
+      .flatMap { fieldInTarget =>
+        addColumnChanges(fieldInTarget, pathToField = pathToStruct :+ fieldInTarget.name)
       }
 
     // Fields present in current but not in target are columns that need to be removed.
@@ -306,10 +316,62 @@ object SchemaInferenceUtils extends Logging {
   }
 
   /**
-   * Diffs the type, nullability, and comment of one field present in both schemas. Other
-   * StructField.metadata entries (generated-column expressions, connector-specific metadata) are
-   * not diffed: pipeline schema synchronization does not support propagating them, and Spark's
-   * own ResolveSchemaEvolution likewise ignores them.
+   * Adds the column described by `field` at `pathToField`, along with its default value if it has
+   * one.
+   *
+   * A field with both a current and an existence default is added with the full
+   * [[org.apache.spark.sql.connector.catalog.ColumnDefaultValue]], built by the same conversion
+   * table creation uses, so the column gets the same default it would have on a new table and the
+   * catalog can back-fill rows written before the column existed with the existence literal.
+   *
+   * A field with a current default but no existence default has no literal to put on the
+   * `AddColumn`, and `ColumnDefaultValue.getValue` promises connectors that every default Spark
+   * passes to `alterTable` carries one. Such a column is therefore added without a default and its
+   * current default is set by a following [[TableChange.UpdateColumnDefaultValue]], built like the
+   * update for an existing column. `alterTable` applies changes in order, so the update finds the
+   * column the `AddColumn` just created.
+   *
+   * Either way the current default is validated, like the update for an existing column.
+   */
+  private def addColumnChanges(field: StructField, pathToField: Seq[String]): Seq[TableChange] = {
+    val hasCurrentDefault = field.getCurrentDefaultValue().isDefined
+    val hasExistenceDefault = field.getExistenceDefaultValue().isDefined
+    val defaultOnAddColumn = if (hasCurrentDefault && hasExistenceDefault) {
+      // The conversion itself rejects a default on a generated or identity column.
+      val defaultValue =
+        CatalogV2Util.structTypeToV2Columns(new StructType(Array(field))).head.defaultValue()
+      analyzeCurrentDefault(field)
+      defaultValue
+    } else {
+      if (hasCurrentDefault) {
+        validateCurrentDefault(field, columnDefinition = field)
+      }
+      null
+    }
+    val addColumn = TableChange.addColumn(
+      pathToField.toArray,
+      field.dataType,
+      field.nullable,
+      field.getComment().orNull,
+      null,
+      defaultOnAddColumn
+    )
+    if (hasCurrentDefault && !hasExistenceDefault) {
+      Seq(
+        addColumn,
+        TableChange.updateColumnDefaultValue(
+          pathToField.toArray,
+          new DefaultValue(field.getCurrentDefaultValue().get)))
+    } else {
+      Seq(addColumn)
+    }
+  }
+
+  /**
+   * Diffs the type, nullability, comment, and current default value of one field present in both
+   * schemas. Other StructField.metadata entries (generated-column expressions, connector-specific
+   * metadata) are not diffed: pipeline schema synchronization does not support propagating them,
+   * and Spark's own ResolveSchemaEvolution likewise ignores them.
    */
   private def diffField(
       currentField: StructField,
@@ -318,15 +380,16 @@ object SchemaInferenceUtils extends Logging {
     warnOnFieldMetadataDrift(currentField, targetField, pathToField)
     diffDataTypes(currentField.dataType, targetField.dataType, pathToField) ++
       diffNullability(currentField.nullable, targetField.nullable, pathToField) ++
-      diffComment(currentField.getComment(), targetField.getComment(), pathToField)
+      diffComment(currentField.getComment(), targetField.getComment(), pathToField) ++
+      diffCurrentDefault(currentField, targetField, pathToField)
   }
 
   /**
    * Logs a warning when two fields' metadata bags differ beyond the keys that are either already
-   * handled (comment) or known-safe to ignore (catalog-assigned field IDs). Pipeline schema
-   * synchronization does not support propagating other metadata entries (defaults,
-   * generated-column expressions, connector-specific metadata), so these differences are left
-   * for the user to reconcile.
+   * handled (comment, current default) or known-safe to ignore (catalog-assigned field IDs, and the
+   * existence default, which is fixed once a column exists). Pipeline schema synchronization does
+   * not support propagating other metadata entries (generated-column expressions,
+   * connector-specific metadata), so these differences are left for the user to reconcile.
    */
   private def warnOnFieldMetadataDrift(
       currentField: StructField,
@@ -346,6 +409,8 @@ object SchemaInferenceUtils extends Logging {
     new MetadataBuilder().withMetadata(m)
       .remove("comment")
       .remove(FIELD_ID_METADATA_KEY) // Catalog-assigned; not present in target schemas
+      .remove(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
+      .remove(EXISTS_DEFAULT_COLUMN_METADATA_KEY)
       .build()
 
   private def diffNullability(
@@ -367,6 +432,95 @@ object SchemaInferenceUtils extends Logging {
       TableChange.updateColumnComment(pathToField.toArray, targetComment.orNull)
     )
   }
+
+  /**
+   * Emits a current default value update when the target's current default differs from the
+   * current one. A null `DefaultValue` drops the default. The target default is validated whenever
+   * its text or the column's type changes, so that a type change cannot keep a default the new type
+   * rejects.
+   *
+   * Defaults with different text are the same default when both are built from literals (see
+   * [[isLiteralOnlyDefault]]) and analyze to the same constant for the target type, so a catalog
+   * that stores a normalized form of the text, such as `CAST(7 AS INT)` for `7`, is not sent the
+   * unchanged default on every run. A stored default that does not analyze is compared by its
+   * text. A new default is sent as its SQL text, as written: the catalog re-evaluates it on each
+   * write, so the analyzed value is not what the column should store.
+   */
+  private def diffCurrentDefault(
+      currentField: StructField,
+      targetField: StructField,
+      pathToField: Seq[String]
+  ): Option[TableChange] = {
+    val currentDefault = currentField.getCurrentDefaultValue()
+    targetField.getCurrentDefaultValue() match {
+      case None =>
+        Option.when(currentDefault.isDefined)(
+          TableChange.updateColumnDefaultValue(pathToField.toArray, null: DefaultValue))
+      case Some(targetSql) =>
+        val textChanged = !currentDefault.contains(targetSql)
+        if (!textChanged && currentField.dataType == targetField.dataType) {
+          None
+        } else {
+          val analyzedTarget = validateCurrentDefault(targetField, columnDefinition = currentField)
+          val sameDefault = currentDefault.exists { currentSql =>
+            isLiteralOnlyDefault(currentSql) && isLiteralOnlyDefault(targetSql) &&
+              Try(analyzeCurrentDefault(targetField.withCurrentDefaultValue(currentSql)))
+                .toOption.exists(sameConstant(_, analyzedTarget))
+          }
+          Option.when(textChanged && !sameDefault)(
+            TableChange.updateColumnDefaultValue(pathToField.toArray, new DefaultValue(targetSql)))
+        }
+    }
+  }
+
+  /**
+   * Whether `defaultSql` uses no function and no keyword such as `CURRENT_DATE`, so that its
+   * analyzed constant does not depend on when it is analyzed. `current_date()` analyzes to the
+   * current date, which equals a date literal on one day only.
+   */
+  private def isLiteralOnlyDefault(defaultSql: String): Boolean =
+    Try(CatalystSqlParser.parseExpression(defaultSql)).toOption.exists { parsed =>
+      !parsed.exists {
+        case _: UnresolvedFunction => true
+        case leaf: LeafExpression => !leaf.isInstanceOf[Literal]
+        case _ => false
+      }
+    }
+
+  /** Whether two analyzed defaults (always constants) are the same constant. */
+  private def sameConstant(left: Expression, right: Expression): Boolean =
+    left.semanticEquals(right) ||
+      (left.dataType == right.dataType && left.eval() == right.eval())
+
+  /**
+   * Validates `targetField`'s current default the way table creation validates a declared default,
+   * so that a definition which would fail to create a table also fails to evolve one instead of
+   * being stored and failing the next write to the table, and returns the analyzed default.
+   * `columnDefinition` is the stored definition of the column (the target field itself for a
+   * column being added), checked with the target default as table creation checks a column: a
+   * default on a generated or identity column is rejected.
+   */
+  private def validateCurrentDefault(
+      targetField: StructField,
+      columnDefinition: StructField): Expression = {
+    CatalogV2Util.checkDefaultColumnConflicts(
+      columnDefinition.withCurrentDefaultValue(targetField.getCurrentDefaultValue().get))
+    analyzeCurrentDefault(targetField)
+  }
+
+  /**
+   * Analyzes `field`'s current default, which must be a constant using built-in functions only,
+   * see [[ResolveDefaultColumns.analyze]].
+   */
+  private def analyzeCurrentDefault(field: StructField): Expression =
+    ResolveDefaultColumns.analyze(field, statementType = DEFAULT_VALUE_STATEMENT_TYPE)
+
+  /**
+   * The statement name in default value errors raised by the schema diff. It is the one
+   * [[CatalogV2Util.structTypeToV2Columns]] uses when table creation analyzes a declared default,
+   * so the same invalid default reports the same error on a new and on an existing table.
+   */
+  private val DEFAULT_VALUE_STATEMENT_TYPE = "Column analysis"
 
   /**
    * Diffs two data types at `path`, descending through matching complex types.
