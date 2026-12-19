@@ -33,6 +33,7 @@ if should_test_connect:
     from pyspark.ml.connect.pipeline import Pipeline
 
 
+@unittest.skip("pyspark.ml.connect is deprecated.")
 class PipelineTestsMixin:
     @staticmethod
     def _check_result(result_dataframe, expected_predictions, expected_probabilities=None):
