@@ -48,6 +48,15 @@ trait UnaryCommand extends Command with UnaryLike[LogicalPlan]
 trait BinaryCommand extends Command with BinaryLike[LogicalPlan]
 
 /**
+ * A command that evaluates its own expressions during execution. By default, analysis permits
+ * nondeterministic expressions, which the evaluator must initialize. The optimizer can leave
+ * memoizing `With` expressions for the command to evaluate in place.
+ */
+trait EvaluatesOwnExpressions extends Command with SupportsNonDeterministicExpression {
+  override def allowNonDeterministicExpression: Boolean = true
+}
+
+/**
  * A logical node that can be used for a command that requires its children to be only analyzed,
  * but not optimized. An example would be "create view": we don't need to optimize the view subtree
  * because we will just store the entire view text as is in the catalog.
