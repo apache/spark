@@ -64,6 +64,6 @@ ARG TEST_PIP_PKGS="coverage unittest-xml-reporting"
 
 RUN curl -sS https://bootstrap.pypa.io/get-pip.py | python3.12
 RUN python3.12 -m pip install $BASIC_PIP_PKGS $TEST_PIP_PKGS && \
-    python3.12 -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
+    python3.12 -m pip install 'torch<2.16' torchvision --index-url https://download.pytorch.org/whl/cpu && \
     python3.12 -m pip install deepspeed torcheval && \
     python3.12 -m pip cache purge
