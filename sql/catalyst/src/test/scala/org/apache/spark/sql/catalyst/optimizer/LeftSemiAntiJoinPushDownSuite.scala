@@ -27,9 +27,16 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, TimestampType}
+import org.apache.spark.sql.types.IntegerType
 
 class LeftSemiAntiJoinPushDownSuite extends PlanTest {
+
+  // A Union of the plan that the user wrote, as a streaming query tags it when it starts.
+  private def userUnion(children: LogicalPlan*): Union = {
+    val union = Union(children)
+    union.setTagValue(PushDownLeftSemiAntiJoin.USER_STREAMING_UNION, true)
+    union
+  }
 
   object Optimize extends RuleExecutor[LogicalPlan] {
     val batches =
@@ -313,7 +320,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     val left2 = LocalRelation(Seq($"x".int), isStreaming = true)
     val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
     // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
-    def query(right: LogicalPlan): LogicalPlan = Union(Seq(left1, left2))
+    def query(right: LogicalPlan): LogicalPlan = userUnion(left1, left2)
       .join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)).analyze
     def pushedDown(right: LogicalPlan): LogicalPlan = Union(Seq(
       left1.join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)),
@@ -327,6 +334,11 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
       comparePlans(Optimize.execute(query(streamingRight)), query(streamingRight))
     }
+    // So does a Union that is not of the user's plan, for example one that a source returns in
+    // the plan of a micro-batch: its number of children can change between micro-batches.
+    val sourceUnion = Union(Seq(left1, left2))
+      .join(streamingRight, joinType = LeftSemi, condition = Some($"a" === $"d")).analyze
+    comparePlans(Optimize.execute(sourceUnion), sourceUnion)
     // A stream-static join is stateless, so it is still pushed down.
     comparePlans(Optimize.execute(query(testRelation1)), pushedDown(testRelation1))
     // So is a join of a batch union with a streaming right side.
@@ -356,7 +368,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       ColumnStat)]))
     val staticLocal = LocalRelation(Seq($"h".int))
     val streamingDoubles = LocalRelation(Seq($"k".int, $"x".double), isStreaming = true)
-    def query(right: LogicalPlan): LogicalPlan = Union(Seq(left1, left2))
+    def query(right: LogicalPlan): LogicalPlan = userUnion(left1, left2)
       .join(right, joinType = LeftSemi, condition = Some($"a" === right.output.head)).analyze
     def staysAboveUnion(plan: LogicalPlan): Boolean = plan.exists {
       case Join(_: Union, _, LeftSemi, _, _) => true
@@ -364,9 +376,6 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
     val sameRows = Seq(
       streamingRight.where($"d" > 0).select(($"d" + 1).as("d1")),
-      // The current time, as a micro-batch reads it, is the same in every copy.
-      streamingRight.select($"d",
-        CurrentBatchTimestamp(0L, TimestampType, Some("UTC")).as("now")),
       streamingRight.union(LocalRelation(Seq($"e".int), isStreaming = true)),
       streamingRight.repartition(2),
       streamingRight.orderBy($"d".asc),
@@ -398,10 +407,10 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       streamingRight.where(Rand(Literal(1L)) > 0.5),
       streamingRight.select($"d", (Rand(Literal(1L)) > 0.5).as("p")))
     sameRows.foreach { right =>
-      assert(PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
+      assert(PushDownLeftSemiAntiJoin.canCopyRightInput(right.analyze), right)
     }
     differentRows.foreach { right =>
-      assert(!PushDownLeftSemiAntiJoin.copiesGiveSameRows(right.analyze), right)
+      assert(!PushDownLeftSemiAntiJoin.canCopyRightInput(right.analyze), right)
     }
     // The optimizer follows only the conf that the query records when it first starts, so that
     // no micro-batch decides differently: false when a right input fails the check.
@@ -412,9 +421,9 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         assert(staysAboveUnion(Optimize.execute(query(right))), right)
       }
     }
-    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
+    assert(PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUncopyableRightInput(
       query(streamingRight.where(Rand(Literal(1L)) > 0.5))))
-    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUnsafeRightCopies(
+    assert(!PushDownLeftSemiAntiJoin.hasStatefulLeftSemiJoinWithUncopyableRightInput(
       query(streamingRight)))
   }
 

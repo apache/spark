@@ -36,7 +36,8 @@ import org.apache.spark.sql.execution.streaming.runtime.{LongOffset, MemoryStrea
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.sql.types.{IntegerType, StructType, TimestampType}
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
 /**
@@ -50,6 +51,7 @@ import org.apache.spark.util.Utils
  * far ahead. Each case compares the rows of the streaming query with the batch answer of the same
  * query, and counts the stateful joins in each micro-batch.
  */
+@StreamingSQLTest
 class StreamingLeftSemiJoinUnionSuite extends StreamTest {
   import testImplicits._
 
@@ -533,6 +535,7 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     val result = newQuery(query, allBatches)
     assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
     assert(result.statefulPerBatch.forall(_ == 4), result.statefulPerBatch)
+    assert(visible(result.rows).contains("[1,150,400]"), result.rows)
     assert(visible(result.rows).toSet.subsetOf(batchAnswer(query, allBatches).toSet))
     // An aggregation of doubles, or first(), which can differ between two copies, is split too,
     // as in Spark 4.3.
@@ -563,114 +566,80 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
-  // A v1 source whose batch plan is `wrap(rows)`, for example with a sample or a non-deterministic
-  // filter in the micro-batches in which it has data.
-  private class WrappedSource(spark: SparkSession, wrap: DataFrame => DataFrame) extends Source {
-    private val data = ArrayBuffer[Int]()
-    override def schema: StructType = new StructType().add("k", IntegerType)
-    def add(ks: Int*): Unit = synchronized { data ++= ks }
+  // A v1 source that returns one DataFrame per part of its data, unioned, as a source does that
+  // reads its data in parts, for example a change feed (a part is a list of keys).
+  private class PartsSource(spark: SparkSession) extends Source {
+    private val parts = ArrayBuffer[Seq[Int]]()
+    override def schema: StructType =
+      new StructType().add("k", IntegerType).add("t", TimestampType)
+    def add(newParts: Seq[Int]*): Unit = synchronized { parts ++= newParts }
     override def getOffset: Option[Offset] = synchronized {
-      if (data.isEmpty) None else Some(LongOffset(data.size.toLong))
+      if (parts.isEmpty) None else Some(LongOffset(parts.size.toLong))
     }
     override def getBatch(start: Option[Offset], end: Offset): DataFrame = synchronized {
       val from = start.map(_.asInstanceOf[LongOffset].offset.toInt).getOrElse(0)
-      val rdd = spark.sparkContext.parallelize(
-        data.slice(from, end.asInstanceOf[LongOffset].offset.toInt).map(i => InternalRow(i)).toSeq,
-        1)
-      wrap(spark.internalCreateDataFrame(rdd, schema, isStreaming = true))
+      val to = end.asInstanceOf[LongOffset].offset.toInt
+      parts.slice(from, to).map { keys =>
+        val rdd = spark.sparkContext.parallelize(keys.map(k => InternalRow(k, k * 1000000L)), 1)
+        spark.internalCreateDataFrame(rdd, schema, isStreaming = true)
+      }.reduce(_ union _)
     }
     override def stop(): Unit = {}
   }
 
-  test("a source whose batch plan differs between micro-batches keeps the union children") {
-    // The union of a deduplicated source with itself and another source, under a dedup. The
-    // source builds its batch plan with a sample or a non-deterministic filter, but has an empty
-    // relation in a micro-batch without data. The query decides to keep the equal children once,
-    // from its analyzed plan, in which the source is a leaf: a decision made in each micro-batch
-    // would keep them only in the micro-batches without data, and change the stateful operators.
-    Seq[(String, DataFrame => DataFrame)](
-      ("sample", _.sample(withReplacement = false, 0.9999, seed = 42L)),
-      ("non-deterministic filter", _.filter(rand() >= 0))).foreach { case (name, wrap) =>
-      // The rows of a run with the rule of Spark 4.3, which removes equal children.
-      val runs = Seq("true", "false").map { keep =>
-        var result: (Seq[Int], Seq[Int], Option[String]) = null
-        withSQLConf(SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key -> keep) {
-          withTempDir { checkpoint =>
-            val source = new WrappedSource(spark, wrap)
-            val other = new WrappedSource(spark, identity)
-            val deduplicated = Dataset.ofRows(spark, StreamingExecutionRelation(source, spark))
-              .dropDuplicates("k")
-            val otherDeduplicated = Dataset.ofRows(spark,
-              StreamingExecutionRelation(other, spark)).dropDuplicates("k")
-            val table = s"flip_${name.hashCode.abs}_$keep"
-            val query = deduplicated.union(deduplicated).union(otherDeduplicated)
-              .dropDuplicates("k").writeStream.format("memory").queryName(table)
-              .option("checkpointLocation", checkpoint.getCanonicalPath).outputMode("append")
-              .start()
-            val operators = ArrayBuffer[Int]()
+  test("a Union that a source returns in a micro-batch does not change the number of joins") {
+    // Each case is a list of micro-batches: the parts that the source returns, and the keys of
+    // the right input. The number of Union branches that the source returns changes between
+    // micro-batches, 1 then 2, and 2 then 1 with the matches for the second micro-batch's keys
+    // arriving there. A join per branch would fail to load its state, or lose rows.
+    val cases = Seq(
+      Seq((Seq(Seq(1)), Seq(1)), (Seq(Seq(2), Seq(3)), Seq(2, 3))),
+      Seq((Seq(Seq(1), Seq(2, 3)), Seq(1)), (Seq(Seq(4)), Seq(2, 3, 4))))
+    // The number of stream-stream left semi joins of each query: one when the source is the left
+    // input, and one per input when the user unions it with another source (here without data),
+    // with the watermark below the union, or on the right input only.
+    Seq("the source", "a union of the source and another source",
+      "a union of the source and another source, without a watermark").zipWithIndex
+      .foreach {
+      case (name, variant) =>
+        cases.zipWithIndex.foreach { case (batches, i) =>
+          val source = new PartsSource(spark)
+          val right = MemoryStream[Int]
+          val other = MemoryStream[Int]
+          def withEventTime(df: DataFrame): DataFrame = df.toDF("k", "t")
+            .withWatermark("t", "0 seconds")
+          val sourceDf: DataFrame = Dataset.ofRows(spark, StreamingExecutionRelation(source, spark))
+          val otherDf = other.toDF().select($"value", timestamp_seconds($"value"))
+          val left = variant match {
+            case 0 | 1 => withEventTime(sourceDf)
+            case _ => sourceDf.union(otherDf.toDF("k", "t"))
+          }
+          val otherSide = withEventTime(otherDf)
+          val rightSide = right.toDF()
+            .select($"value".as("k2"), timestamp_seconds($"value").as("t2"))
+            .withWatermark("t2", "0 seconds")
+          val table = s"parts_source_${variant}_$i"
+          withBaseConfs() {
+            val query = (if (variant == 1) left.union(otherSide) else left)
+              .join(rightSide, expr("k = k2 AND t >= t2 AND t <= t2 + interval 1 seconds"),
+                "left_semi").select($"k")
+              .writeStream.format("memory").queryName(table).outputMode("append").start()
             try {
-              Seq(Seq(1, 2), Nil, Seq(3), Nil, Seq(4)).foreach { keys =>
-                source.add(keys: _*)
-                other.add(100 + operators.size)
+              batches.foreach { case (parts, rightKeys) =>
+                source.add(parts: _*)
+                right.addData(rightKeys: _*)
                 query.processAllAvailable()
-                operators += query.asInstanceOf[StreamingQueryWrapper].streamingQuery
-                  .lastExecution.executedPlan.collect { case s: StateStoreWriter => s }.size
+                assert(query.exception.isEmpty, (name, i, query.exception))
+                val joins = streamingJoins(query.asInstanceOf[StreamingQueryWrapper].streamingQuery)
+                assert(joins === (if (variant == 0) 1 else 2), (name, i))
               }
-              assert(query.exception.isEmpty, query.exception)
             } finally {
               query.stop()
             }
-            result = (spark.table(table).collect().map(_.getInt(0)).sorted.toSeq,
-              operators.toSeq,
-              recorded(checkpoint, SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key))
+            val expected = batches.flatMap(_._1).flatten.sorted
+            assert(spark.table(table).collect().map(_.getInt(0)).sorted.toSeq === expected,
+              (name, i))
           }
-        }
-        result
-      }
-      val Seq((keptRows, keptOperators, _), (removedRows, removedOperators, _)) = runs
-      // The same rows as with the rule of Spark 4.3, and the same stateful operators in every
-      // micro-batch, with the equal children kept (4) or removed (3).
-      assert(keptRows === removedRows, name)
-      assert(keptRows.size >= 8, (name, keptRows))
-      assert(keptOperators.forall(_ == 4), (name, keptOperators))
-      assert(removedOperators.forall(_ == 3), (name, removedOperators))
-    }
-  }
-
-  test("a new query decides the union children once, and keeps the decision across a restart") {
-    val key = SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key
-    // a and b are deduplicated, and equal plans in a micro-batch in which neither has data; c
-    // drives such micro-batches. With the same seed, the non-deterministic filter is in both.
-    def query(randomChildren: Boolean)(in: Inputs): DataFrame = {
-      def child(name: String) = {
-        val source = if (randomChildren) in(name).filter(rand(1L) >= 0) else in(name)
-        source.dropDuplicates("k", "t1")
-      }
-      child("a-").union(child("b-")).union(in("c")).dropDuplicates("k")
-        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-    }
-    val all = Seq(Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)),
-      c = Seq((3, 100L, 100L))))
-    val onlyC = Seq(Batch(c = Seq((4, 110L, 110L))), Batch(c = Seq((5, 120L, 120L))))
-    val noB = Seq(Batch(a = Seq((6, 130L, 130L)), c = Seq((7, 130L, 130L))))
-    // A safe query records true and keeps both children when neither has data, also after a
-    // restart that adds a non-deterministic filter. A query with the filter records false, and
-    // keeps that after a restart without it.
-    Seq((false, true, "true", onlyC), (true, false, "false", noB)).foreach {
-      case (randomFirst, randomSecond, recordedValue, secondBatches) =>
-        withTempDir { dir =>
-          val streams = Streams()
-          val runs = Seq((randomFirst, all), (randomSecond, secondBatches)).map {
-            case (random, batches) =>
-              var result: Run = null
-              withBaseConfs() {
-                result = run(query(random), streams, batches, Some(dir.getCanonicalPath))
-              }
-              assert(recorded(dir, key).contains(recordedValue), (randomFirst, recordedValue))
-              result
-          }
-          assert(runs.flatMap(_.statefulPerBatch).forall(_ == 3),
-            (randomFirst, runs.map(_.statefulPerBatch)))
         }
     }
   }
@@ -709,34 +678,6 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     val streamed = keys(visible(result.rows))
     assert(streamed.distinct.size === streamed.size)
     assert(streamed.sorted === keys(batchAnswer(query, batches)).sorted)
-  }
-
-  test("keeps every stateful Union child when inputs have no data") {
-    // b and c declare no watermark, and have no data in the second and third micro-batches,
-    // so their stateful children of the Union are equal plans there.
-    val batches = Seq(
-      Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L)),
-        r = Seq((1, 100L, 0L), (2, 100L, 0L), (3, 100L, 0L))),
-      Batch(a = Seq((4, 110L, 110L)), r = Seq((4, 110L, 0L))),
-      Batch(a = Seq((5, 120L, 120L)), r = Seq((5, 120L, 0L))),
-      Batch(a = Seq((7, 130L, 130L)), b = Seq((6, 130L, 130L)), c = Seq((6, 130L, 130L)),
-        r = Seq((6, 130L, 0L), (7, 130L, 0L)))) ++ flushWithC
-    // Inner joins of each input with one shared right input, unioned under a dedup.
-    val joins = (in: Inputs) => {
-      val r = in("r")
-      def joined(n: String) = in(n).join(r, expr("k = rk AND t1 = rt"), "inner")
-        .select($"k", $"t1".cast("long"), $"rk", $"rt".cast("long"))
-      joined("a").union(joined("b-")).union(joined("c")).dropDuplicates("k")
-    }
-    checkSplit(joins, batches, joins = 3)
-    // Deduplicated inputs without a join, unioned under a dedup.
-    val dedups = (in: Inputs) => in("a-").dropDuplicates("k", "t1")
-      .union(in("b-").dropDuplicates("k", "t1")).union(in("c")).dropDuplicates("k")
-      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-    val withoutR = batches.map(_.copy(r = Nil))
-    val result = newQuery(dedups, withoutR)
-    assert(result.statefulPerBatch.forall(_ == 3), result.statefulPerBatch)
-    assert(visible(result.rows) === batchAnswer(dedups, withoutR))
   }
 
   test("keeps its joins in a micro-batch in which an input has no data") {
@@ -825,10 +766,11 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
-  // Restarts the query from a checkpoint resource that `version` wrote with 5 shuffle partitions
-  // and the HDFS state store, through the two warm-up micro-batches.
-  private def restartFrom(resourceName: String, inspect: File => Unit = _ => ()): Run = {
-    val resource = getClass.getResource(s"/structured-streaming/$resourceName/").toURI
+  // Restarts the query from a checkpoint resource that Spark 4.3.0 wrote with 5 shuffle
+  // partitions and the HDFS state store, through the two warm-up micro-batches.
+  private def restartFrom43Checkpoint(): Run = {
+    val resource = getClass.getResource(
+      "/structured-streaming/checkpoint-version-4.3.0-left-semi-join-union/").toURI
     var result: Run = null
     withTempDir { checkpoint =>
       Utils.copyDirectory(new File(resource), checkpoint)
@@ -842,38 +784,54 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
         result = run(semi("k = rk AND rt < t2"), streams, Seq(lateByT1) ++ flush,
           Some(checkpoint.getCanonicalPath))
       }
-      inspect(checkpoint)
     }
     result
   }
 
-  private def recorded(checkpoint: File, key: String): Option[String] = {
-    val offsetLog = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
-    offsetLog.getLatest().get._2.metadataOpt.get.conf.get(key)
+  // Removes a conf from every offset log entry of the checkpoint. The checksum files are deleted,
+  // as they no longer match the edited entries.
+  private def removeConfFromOffsetLog(checkpoint: File, key: String): Unit = {
+    new File(checkpoint, "offsets").listFiles().foreach { file =>
+      if (file.getName.endsWith(".crc")) {
+        assert(file.delete())
+      } else {
+        val updated = Files.readString(file.toPath).replace(s""""$key":"false",""", "")
+          .replace(s""","$key":"false"""", "")
+        assert(!updated.contains(key))
+        Files.writeString(file.toPath, updated)
+      }
+    }
   }
 
   test("restarts from a Spark 4.3.0 checkpoint with one join per union input") {
     // Its offset log has neither pin, so it reads canPushStatefulJoinThroughStreamingUnion as true
     // and keeps the two joins, which find b's row by its own watermark.
-    // It has no keepStatefulStreamingUnionChildren either, which it reads as false: it removes
-    // equal stateful children of a union, as Spark 4.3 does.
-    val result = restartFrom("checkpoint-version-4.3.0-left-semi-join-union", checkpoint =>
-      assert(recorded(checkpoint, SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key)
-        .contains("false")))
+    val result = restartFrom43Checkpoint()
     assert(result.joinsPerBatch.forall(_ == 2), result.joinsPerBatch)
     assert(visible(result.rows) === Seq("[1,150,400]"))
   }
 
   test("restarts from a checkpoint with one join over the union") {
-    // A build with SPARK-62478 wrote it: its offset log records
+    // A build with SPARK-62478 wrote such a checkpoint: its offset log records
     // canPushStatefulJoinThroughStreamingUnion as false, and has no
     // canPushStatefulLeftSemiJoinThroughStreamingUnion, which it reads as false. The plan keeps
     // its one join, and that join keeps judging b's rows by a's watermarked column.
-    val result = restartFrom("checkpoint-left-semi-join-union-one-join", checkpoint =>
-      assert(recorded(checkpoint, SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key)
-        .contains("false")))
-    assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
-    assert(visible(result.rows).isEmpty, result.rows)
+    val key = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key
+    withTempDir { checkpoint =>
+      val streams = Streams()
+      withBaseConfs(key -> "false") {
+        val written = run(semi("k = rk AND rt < t2"), streams, warmup,
+          Some(checkpoint.getCanonicalPath))
+        assert(written.joinsPerBatch.forall(_ == 1), written.joinsPerBatch)
+      }
+      removeConfFromOffsetLog(checkpoint, key)
+      withBaseConfs() {
+        val result = run(semi("k = rk AND rt < t2"), streams, Seq(lateByT1) ++ flush,
+          Some(checkpoint.getCanonicalPath))
+        assert(result.joinsPerBatch.forall(_ == 1), result.joinsPerBatch)
+        assert(visible(result.rows).isEmpty, result.rows)
+      }
+    }
   }
 
   test("other joins over the union stay one join, and judge it by the first input's column") {

@@ -135,15 +135,6 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     by a column of the right input without a watermark fails with
     `STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE`. As one join, such a query could drop rows
     of a union input that are on time by that input's own watermark, without an error.
-  - In a new query, a streaming union no longer merges two of its inputs that hold stateful
-    operators, such as joins or deduplications, when they are equal plans in a micro-batch in
-    which their sources have no data. Earlier, the number of stateful operators then changed
-    between micro-batches, and the query could fail, for example with `CANNOT_LOAD_STATE_STORE`.
-    This applies to every streaming union, for example to stream-stream joins of each input with
-    one shared right input, unioned under `dropDuplicates`. The query decides this once, when it
-    first starts, from its analyzed plan. If a streaming union of the query has an input that can
-    give different rows in each copy, for example with `rand()`, sampling or a limit, the query
-    merges equal inputs as before.
   - Queries restarted from existing checkpoints keep the plan rules of the Spark version that
     wrote them, including the cases in which that version fails.
 

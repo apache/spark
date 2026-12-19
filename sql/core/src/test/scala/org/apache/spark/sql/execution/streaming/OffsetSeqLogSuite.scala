@@ -214,21 +214,6 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key).contains("true"))
   }
 
-  test("SPARK-62903: old checkpoints remove equal stateful children of a streaming union") {
-    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
-    val metadata = offsetSeq.metadataOpt.get
-    val entry = SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN
-    assert(!metadata.conf.contains(entry.key))
-    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
-  }
-
-  test("SPARK-62903: new checkpoints keep equal stateful children of a streaming union") {
-    val metadata = OffsetSeqMetadata(
-      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
-    assert(metadata.conf.get(
-      SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key).contains("true"))
-  }
-
   test("SPARK-61988: old checkpoints keep evicting stream-stream join state by the event time") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
