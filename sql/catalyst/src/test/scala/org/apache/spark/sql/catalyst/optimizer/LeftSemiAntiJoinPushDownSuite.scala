@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import java.util.Collections
+
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -25,6 +27,8 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
+import org.apache.spark.sql.connector.catalog.{Column, InMemoryTable}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.IntegerType
 
@@ -108,6 +112,31 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       .analyze
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  gridTest("SPARK-62806: early aggregate pushdown without V2 statistics")(
+    Seq(LeftSemi, LeftAnti)) { joinType =>
+    val table = new InMemoryTable(
+      "dim", Array(Column.create("d", IntegerType)), Array.empty, Collections.emptyMap())
+    val right = DataSourceV2Relation.create(table, None, None)
+    val equality = $"b" === $"d"
+    val (condition, hint) = if (joinType == LeftSemi) {
+      (equality, JoinHint(None, Some(HintInfo(Some(BROADCAST)))))
+    } else {
+      (equality || IsNull(equality), JoinHint.NONE)
+    }
+    val grouped = testRelation.groupBy($"b")($"b")
+    val original = Join(grouped, right, joinType, Some(condition), hint).analyze
+    val expected = Join(testRelation, right, joinType, Some(condition), hint)
+      .groupBy($"b")($"b")
+      .analyze
+
+    withSQLConf(
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.OPTIMIZE_NULL_AWARE_ANTI_JOIN.key -> "true",
+      SQLConf.NULL_AWARE_ANTI_JOIN_BROADCAST_THRESHOLD.key -> "-1") {
+      comparePlans(PushDownLeftSemiAntiJoin(original), expected)
+    }
   }
 
   test("Aggregate: LeftSemi join no pushdown - non-deterministic aggr expressions") {
