@@ -3204,6 +3204,52 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(logBlockIds.contains(logBlockId1) && logBlockIds.contains(logBlockId2))
   }
 
+  test("SPARK-61998: python worker log blocks whose last lines share a millisecond get " +
+      "distinct IDs") {
+    val store = makeBlockManager(8000, "executor1")
+    val sessionId = UUID.randomUUID.toString
+    val workerId = "1234"
+    val logBlockIdGenerator = new PythonWorkerLogBlockIdGenerator(sessionId, workerId)
+    // Two writers of one worker that share its generator, as when a factory stop detaches the
+    // worker's writer and the worker's next line goes into a new one.
+    val writer1 = store.getRollingLogWriter(logBlockIdGenerator)
+    val writer2 = store.getRollingLogWriter(logBlockIdGenerator)
+    val log1 = PythonWorkerLogLine(5L, 0L, "json 1")
+    val log2 = PythonWorkerLogLine(5L, 0L, "json 2")
+    writer1.writeLog(log1)
+    writer2.writeLog(log2)
+    writer1.close()
+    writer2.close()
+
+    val logBlockId1 = PythonWorkerLogBlockId(5L, store.executorId, sessionId, workerId)
+    val logBlockId2 = PythonWorkerLogBlockId(6L, store.executorId, sessionId, workerId)
+    assert(store.getMatchingBlockIds(_.isInstanceOf[PythonWorkerLogBlockId]).toSet ===
+      Set(logBlockId1, logBlockId2))
+    assert(store.get[PythonWorkerLogLine](logBlockId1).get.data.toSeq === Seq(log1))
+    assert(store.get[PythonWorkerLogLine](logBlockId2).get.data.toSeq === Seq(log2))
+  }
+
+  test("SPARK-61998: python worker log blocks keep their last-log times whichever is saved " +
+      "first") {
+    val store = makeBlockManager(8000, "executor1")
+    val sessionId = UUID.randomUUID.toString
+    val workerId = "1234"
+    val logBlockIdGenerator = new PythonWorkerLogBlockIdGenerator(sessionId, workerId)
+    val writer1 = store.getRollingLogWriter(logBlockIdGenerator)
+    val writer2 = store.getRollingLogWriter(logBlockIdGenerator)
+    writer1.writeLog(PythonWorkerLogLine(10L, 0L, "json 1"))
+    writer2.writeLog(PythonWorkerLogLine(20L, 0L, "json 2"))
+    writer2.close()
+    writer1.close()
+
+    val logBlockIds = Set(
+      PythonWorkerLogBlockId(10L, store.executorId, sessionId, workerId),
+      PythonWorkerLogBlockId(20L, store.executorId, sessionId, workerId))
+    assert(store.getMatchingBlockIds(_.isInstanceOf[PythonWorkerLogBlockId]).toSet ===
+      logBlockIds)
+    logBlockIds.foreach(id => assert(BlockId(id.name) === id))
+  }
+
   test("SPARK-53446: Optimize BlockManager remove operations with cached block mappings") {
     val store = makeBlockManager(8000, "executor1")
     val broadcastId = 0
