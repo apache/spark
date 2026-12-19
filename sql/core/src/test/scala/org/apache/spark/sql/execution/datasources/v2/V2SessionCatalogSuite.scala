@@ -27,13 +27,15 @@ import org.apache.hadoop.fs.Path
 import org.scalatest.BeforeAndAfter
 
 import org.apache.spark.{SparkIllegalArgumentException, SparkUnsupportedOperationException}
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{NamespaceAlreadyExistsException, NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
 import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogV2Util, Column, Identifier, NamespaceChange, SupportsNamespaces, TableCatalog, TableChange, TableSummary, V1Table}
 import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DoubleType, IntegerType, LongType, StringType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -93,6 +95,30 @@ class V2SessionCatalogTableSuite extends V2SessionCatalogBaseSuite {
   private val testIdentNew = Identifier.of(testNs, "test_table_new")
   private val testIdentNewQuoted = (testIdentNew.namespace :+ testIdentNew.name)
     .map(part => quoteIdentifier(part)).mkString(".")
+
+  test("SPARK-62435: query and manage a V1 table with legacy catalog-free identifiers") {
+    withTable("legacy_catalog_v1") {
+      withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.LEGACY_NON_IDENTIFIER_OUTPUT_CATALOG_NAME.key -> "true") {
+        sql("CREATE TABLE legacy_catalog_v1 (id INT) USING parquet")
+        val catalog = spark.sessionState.catalog
+        val id = TableIdentifier("legacy_catalog_v1")
+        // A table written by a legacy catalog can have no catalog in the stored identifier.
+        val table = catalog.getTableRawMetadata(id)
+        spark.sharedState.externalCatalog.alterTable(
+          table.copy(identifier = table.identifier.copy(catalog = None)))
+        assert(catalog.getTableMetadata(id).identifier.catalog.isEmpty)
+        sql("INSERT INTO legacy_catalog_v1 VALUES (1)")
+        checkAnswer(sql("SELECT * FROM legacy_catalog_v1"), Row(1))
+        assert(sql("SHOW CREATE TABLE legacy_catalog_v1").head().getString(0).contains("parquet"))
+        assert(sql("DESCRIBE TABLE legacy_catalog_v1").head().getString(0) == "id")
+        sql("REFRESH TABLE legacy_catalog_v1")
+        checkAnswer(sql("SELECT * FROM legacy_catalog_v1"), Row(1))
+        sql("DROP TABLE legacy_catalog_v1")
+      }
+    }
+  }
 
   test("listTables") {
     val catalog = newCatalog()
