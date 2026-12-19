@@ -544,6 +544,10 @@ class ToNumberParser(
       // The input contains more thousands separators than the format string.
       return None
     }
+    if (parsedDigitGroupSizes.length > 1 && parsedDigitGroupSizes.contains(0)) {
+      // A grouping separator must have digits on both sides in the input string.
+      return None
+    }
     for (i <- expectedDigits.indices) {
       val expectedToken: Digits = expectedDigits(i)
       val actualNumDigits: Int =
@@ -556,6 +560,10 @@ class ToNumberParser(
         case ExactlyAsManyDigits(expectedNumDigits)
           if actualNumDigits != expectedNumDigits =>
           // The input contained more or fewer digits than required.
+          return None
+        case AtMostAsManyDigits(expectedMaxDigits)
+          if i < parsedDigitGroupSizes.length - 1 && actualNumDigits != expectedMaxDigits =>
+          // Only the leftmost input group may be shorter than its format sequence.
           return None
         case AtMostAsManyDigits(expectedMaxDigits)
           if actualNumDigits > expectedMaxDigits =>
