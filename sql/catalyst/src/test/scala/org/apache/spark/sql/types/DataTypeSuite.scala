@@ -71,7 +71,10 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(objectType === SqlObjectType(fields.clone()))
     assert(objectType.hashCode === SqlObjectType(fields.clone()).hashCode)
     assert(objectType !== StructType(fields))
+    assert(objectType.toString === "SqlObjectType(StructField(a,IntegerType,false)," +
+      "StructField(b,ArrayType(StringType,true),true))")
     assert(objectType.simpleString === "object<a:int,b:array<string>>")
+    assert(objectType.simpleString(1) === "object<a:int,... 1 more fields>")
     assert(objectType.catalogString === "object<a:int,b:array<string>>")
     assert(objectType.sql === "OBJECT<a: INT NOT NULL, b: ARRAY<STRING>>")
 
@@ -273,6 +276,30 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       case _: StructType => fail("root transformation should stop recursion")
     }
     assert(transformed === StringType)
+
+    // A leaf rewrite recurses through every nested type and keeps names, nullability and
+    // metadata.
+    val leafRewritten = objectType.transformRecursively {
+      case LongType => IntegerType
+    }
+    val expectedLeafRewrite = SqlObjectType(Array(
+      StructField(
+        "nested",
+        StructType(Array(
+          StructField(
+            "items",
+            ArrayType(
+              MapType(
+                StringType,
+                SqlObjectType(Array(
+                  StructField("value", IntegerType, nullable = false, metadata))),
+                valueContainsNull = false),
+              containsNull = false),
+            nullable = false,
+            metadata))),
+        nullable = false,
+        metadata)))
+    assert(leafRewritten === expectedLeafRewrite)
   }
 
   test("SPARK-36224: Backwards compatibility test for NullType.json") {
