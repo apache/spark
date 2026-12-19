@@ -442,6 +442,71 @@ class CogroupedApplyInPandasTestsMixin:
 
         self.assertEqual(row.asDict(), Row(column=2, value=2).asDict())
 
+    def test_keys_equal_but_stored_differently_or_null_on_one_side(self):
+        # SPARK-63078: in the first two cases, the keys are equal but stored differently on the two
+        # sides. In the last two, the right side has a NULL key, and the left side's key is not
+        # nullable.
+        cases = [
+            # 0.0 and -0.0 are equal, but their bits differ. The column v keeps the two sides
+            # apart: their rows would compare equal, so one side could reuse the other's exchange.
+            (
+                "SELECT CAST(k AS DOUBLE) AS k, 'l' AS v FROM VALUES ('0.0'), ('1.0') AS t(k)",
+                "SELECT CAST(k AS DOUBLE) AS k, 'r' AS v FROM VALUES ('-0.0'), ('1.0') AS t(k)",
+                [Row(k="0.0", l=1, r=1), Row(k="1.0", l=1, r=1)],
+            ),
+            # 'A' and 'a' are equal under the collation UTF8_LCASE, but their bytes differ.
+            (
+                "SELECT k COLLATE UTF8_LCASE AS k FROM VALUES ('A'), ('b') AS t(k)",
+                "SELECT k COLLATE UTF8_LCASE AS k FROM VALUES ('a'), ('b') AS t(k)",
+                [Row(k="A", l=1, r=1), Row(k="b", l=1, r=1)],
+            ),
+            # The key of the left side is not nullable, which must not make the NULL key of the
+            # right side equal to 0.
+            (
+                "SELECT id AS k FROM range(3)",
+                "SELECT IF(id = 3, NULL, id) AS k FROM range(4)",
+                [
+                    Row(k=None, l=0, r=1),
+                    Row(k="0", l=1, r=1),
+                    Row(k="1", l=1, r=1),
+                    Row(k="2", l=1, r=1),
+                ],
+            ),
+            # Read as 0, the NULL key of the right side would sort after the negative keys of the
+            # left side, and split their groups in two.
+            (
+                "SELECT id - 2 AS k FROM range(2)",
+                "SELECT IF(id = 2, NULL, id - 2) AS k FROM range(3)",
+                [Row(k=None, l=0, r=1), Row(k="-1", l=1, r=1), Row(k="-2", l=1, r=1)],
+            ),
+        ]
+
+        def count(key, left, right):
+            k = None if pd.isna(key[0]) else str(key[0])
+            return pd.DataFrame({"k": [k], "l": [len(left)], "r": [len(right)]})
+
+        for left, right, expected in cases:
+            for aqe, partitions in [(True, 200), (False, 200), (False, 1)]:
+                with (
+                    self.subTest(left=left, aqe=aqe, partitions=partitions),
+                    self.sql_conf(
+                        {
+                            "spark.sql.adaptive.enabled": aqe,
+                            "spark.sql.shuffle.partitions": partitions,
+                        }
+                    ),
+                ):
+                    result = (
+                        self.spark.sql(left)
+                        .groupby("k")
+                        .cogroup(self.spark.sql(right).groupby("k"))
+                        .applyInPandas(count, "k string, l long, r long")
+                        .collect()
+                    )
+                    self.assertEqual(
+                        sorted(result, key=lambda row: (row.k is not None, row.k)), expected
+                    )
+
     @staticmethod
     def _test_with_key(left, right, isLeft):
         def right_assign_key(key, lft, rgt):

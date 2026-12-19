@@ -33,6 +33,10 @@ trait TaggingExpression extends UnaryExpression {
 case class KnownNullable(child: Expression) extends TaggingExpression {
   override def nullable: Boolean = true
 
+  // The tag does not show in SQL text: errors about the child, e.g. a failed up-cast in a
+  // deserializer, and names generated from it name the child as it is.
+  override def sql: String = child.sql
+
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     child.genCode(ctx)
   }

@@ -415,12 +415,14 @@ case class CoGroupExec(
       val leftGrouped = GroupedIterator(leftData, leftGroup, left.output)
       val rightGrouped = GroupedIterator(rightData, rightGroup, right.output)
 
-      val getKey = ObjectOperator.deserializeRowToObject(keyDeserializer, leftGroup)
+      // The key of a group comes from either side, so read it with the attributes of both.
+      val getKey = ObjectOperator.deserializeRowToObject(
+        keyDeserializer, CoGroupedIterator.keyAttributes(leftGroup, rightGroup))
       val getLeft = ObjectOperator.deserializeRowToObject(leftDeserializer, leftAttr)
       val getRight = ObjectOperator.deserializeRowToObject(rightDeserializer, rightAttr)
       val outputObject = ObjectOperator.wrapObjectToRow(outputObjectType)
 
-      new CoGroupedIterator(leftGrouped, rightGrouped, leftGroup).flatMap {
+      new CoGroupedIterator(leftGrouped, rightGrouped, leftGroup, rightGroup).flatMap {
         case (key, leftResult, rightResult) =>
           val result = func(
             getKey(key),
