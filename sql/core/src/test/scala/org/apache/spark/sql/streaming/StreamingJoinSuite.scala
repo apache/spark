@@ -3838,9 +3838,11 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     }
   }
 
-  test("SPARK-62478: a stream-stream join over a union is one stateful join") {
+  test("SPARK-62478: a checkpoint with one stream-stream join over a union keeps it") {
     val (input1, input2, rightInput, joined) = leftSemiJoinOverUnion()
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    // As a checkpoint written by a build with SPARK-62478 but not SPARK-62903 reads it.
+    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key -> "false") {
       testStream(joined)(
         MultiAddData(input1, (1, 5))(rightInput, (1, 5)),
         CheckNewAnswer((1, 5L)),

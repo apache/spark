@@ -199,6 +199,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key).contains("false"))
   }
 
+  test("SPARK-62903: old checkpoints keep their plan of a left semi join over a union") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
+    assert(!metadata.conf.contains(entry.key))
+    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-62903: new checkpoints split a left semi join over a union") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key).contains("true"))
+  }
+
   test("SPARK-61988: old checkpoints keep evicting stream-stream join state by the event time") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

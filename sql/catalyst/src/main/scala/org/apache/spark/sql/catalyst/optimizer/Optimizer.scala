@@ -2775,11 +2775,20 @@ object CombineUnions extends Rule[LogicalPlan] {
     val topByName = SequentialOrSimpleUnion.byName(union)
     val topAllowMissingCol = SequentialOrSimpleUnion.allowMissingCol(union)
 
+    // A streaming Union of the user's plan is the one that a stream-stream left semi join is split
+    // over, one join per child (SPARK-62903). A streaming Union that a source returns in the plan
+    // of a micro-batch is not merged into it, as its number of children can change between
+    // micro-batches, and so would the number of joins.
+    val topIsUserStreamingUnion =
+      union.getTagValue(PushDownLeftSemiAntiJoin.USER_STREAMING_UNION).contains(true)
+
     // Helper to check if a union can be merged with the top-level union
     def canMerge(u: UnionBase): Boolean = {
       SequentialOrSimpleUnion.isSameType(union, u) &&
         SequentialOrSimpleUnion.byName(u) == topByName &&
-        SequentialOrSimpleUnion.allowMissingCol(u) == topAllowMissingCol
+        SequentialOrSimpleUnion.allowMissingCol(u) == topAllowMissingCol &&
+        !(topIsUserStreamingUnion && u.isStreaming &&
+          !u.getTagValue(PushDownLeftSemiAntiJoin.USER_STREAMING_UNION).contains(true))
     }
 
     val stack = mutable.Stack[LogicalPlan](union)
