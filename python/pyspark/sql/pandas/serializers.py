@@ -19,6 +19,7 @@
 Serializers for PyArrow and pandas conversions. See `pyspark.serializers` for more details.
 """
 
+import io
 import time
 from typing import IO, TYPE_CHECKING, Iterable, Iterator, List, Tuple
 
@@ -75,7 +76,9 @@ class ArrowStreamSerializer(Serializer):
         self._flush_per_batch: bool = flush_per_batch
         self._detailed_timing_enabled = detailed_timing_enabled
 
-    def dump_stream(self, iterator: Iterable["pa.RecordBatch"], stream: IO[bytes]) -> None:
+    def dump_stream(
+        self, iterator: Iterable["pa.RecordBatch"], stream: IO[bytes] | io.RawIOBase
+    ) -> None:
         """Optionally prepend START_ARROW_STREAM, then write batches."""
         iterator = iter(iterator)
         if self._write_start_stream:
@@ -144,7 +147,7 @@ class ArrowStreamSerializer(Serializer):
                 read_timer.add_duration_ns(read_duration_ns)
 
     def _write_stream_start(
-        self, batch_iterator: Iterator["pa.RecordBatch"], stream: IO[bytes]
+        self, batch_iterator: Iterator["pa.RecordBatch"], stream: IO[bytes] | io.RawIOBase
     ) -> Iterator["pa.RecordBatch"]:
         """Write START_ARROW_STREAM before the first batch, then pass batches through."""
         import itertools

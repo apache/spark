@@ -44,6 +44,7 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, RealTimeStreamScanExec, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation, StreamWriterCommitProgress, WriteToDataSourceV2Exec}
+import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStreamWithRealTimeMode
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.{AvailableNowTrigger, Offset, OneTimeTrigger, ProcessingTimeTrigger, RealTimeTrigger, Sink, Source, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CheckpointVersionManager, CommitLog, CommitLogType, CommitMetadataV3, OffsetLogType, OffsetSeqBase, OffsetSeqLog, OffsetSeqMetadata, OffsetSeqMetadataBase, OffsetSeqMetadataV2, SinkMetadataInfo}
@@ -1287,6 +1288,9 @@ class MicroBatchExecution(
             off => stream.deserializeOffset(off.json)
           }
           val startOffset = current.getOrElse(stream.initialOffset)
+          if (stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]) {
+            execCtx.endOffsets ++= Seq(stream -> startOffset)
+          }
           Some(stream -> OffsetHolder(startOffset, None))
 
         case (stream: MicroBatchStream, available)
@@ -1722,6 +1726,9 @@ class MicroBatchExecution(
       val lowLatencyExec = e.asInstanceOf[RealTimeStreamScanExec]
       val accus: Seq[PartitionOffsetWithIndex] =
         lowLatencyExec.endOffsetsAccumulator.value.asScala.toSeq
+      if (e.stream.isInstanceOf[PythonMicroBatchStreamWithRealTimeMode]) {
+        RealTimeStreamScanExec.validateBatchReports(lowLatencyExec.inputPartitions.size, accus)
+      }
       val sortedPartitionOffsets = accus.sortBy(_.index).map(_.partitionOffset).toArray
       val source = e.stream
       val endOffset = source
