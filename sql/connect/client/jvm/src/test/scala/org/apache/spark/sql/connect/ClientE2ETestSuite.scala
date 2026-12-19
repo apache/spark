@@ -47,6 +47,7 @@ import org.apache.spark.sql.connect.test.SparkConnectServerUtils.{createSparkSes
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SqlApiConf
 import org.apache.spark.sql.types._
+import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.{SparkFileUtils, SparkSystemUtils, SparkThreadUtils}
 
 class ClientE2ETestSuite
@@ -1699,6 +1700,46 @@ class ClientE2ETestSuite
       .foreach { row =>
         (0 until 5).foreach(i => assert(row.get(i * 2) === row.get(i * 2 + 1)))
       }
+  }
+
+  test("uuidv7 function") {
+    val session: SparkSession = spark
+    import session.implicits._
+
+    val df = spark.range(0, 20, 1, 1).select(uuidv7())
+    assert(df.columns === Array("uuidv7()"))
+    val rows = df.as[String].collect()
+    assert(rows.length === 20)
+    assert(rows.distinct.length === 20)
+    rows.sliding(2).foreach { case Array(prev, curr) =>
+      assert(curr > prev)
+    }
+    rows.foreach { s =>
+      val parsed = java.util.UUID.fromString(s)
+      assert(s === parsed.toString)
+      assert(parsed.version() === 7)
+      assert(parsed.variant() === 2)
+    }
+
+    // Persisted DataFrame using uuidv7() must hit cache across requests.
+    val cached = spark.range(0, 10, 1, 1).select(uuidv7()).persist()
+    try {
+      val first = cached.as[String].collect()
+      val second = cached.as[String].collect()
+      assert(first === second)
+      assert(cached.storageLevel === StorageLevel.MEMORY_AND_DISK)
+    } finally {
+      cached.unpersist()
+    }
+    assert(cached.storageLevel === StorageLevel.NONE)
+
+    // Reusing one uuidv7() Column object in a query shares the same seed.
+    val u = uuidv7()
+    val pairRow = spark.range(0, 1, 1, 1).select(u.as("u1"), u.as("u2")).head()
+    val u1 = java.util.UUID.fromString(pairRow.getString(0))
+    val u2 = java.util.UUID.fromString(pairRow.getString(1))
+    assert((u1.getMostSignificantBits & 0xfffL) === (u2.getMostSignificantBits & 0xfffL))
+    assert(u1.getLeastSignificantBits === u2.getLeastSignificantBits)
   }
 
   test("Observable metrics") {

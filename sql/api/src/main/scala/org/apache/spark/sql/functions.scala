@@ -6983,6 +6983,24 @@ object functions {
   def uuid(seed: Column): Column = Column.fn("uuid", seed)
 
   /**
+   * Returns a version 7 universally unique identifier (UUID) string. The value is returned as a
+   * canonical UUID 36-character string.
+   *
+   * The function is non-deterministic. Generated UUIDs are time-ordered and monotonically
+   * increasing within each partition, with no global ordering guarantee across partitions.
+   * Because each value embeds the wall-clock timestamp at generation time, re-evaluating the
+   * expression may produce different values; materialize results before reusing them. Call
+   * `uuidv7()` separately for each column or DataFrame that needs independent IDs.
+   *
+   * @group misc_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a string.
+   */
+  def uuidv7(): Column =
+    Column.internalFn("seeded_uuidv7", lit(SparkClassUtils.random.nextLong))
+
+  /**
    * Returns the keyed-hash message authentication code (HMAC) of `message` using `key` and the
    * given hash `algorithm`. The result is returned as raw MAC bytes; wrap it with `hex` or
    * `base64` for a textual value.

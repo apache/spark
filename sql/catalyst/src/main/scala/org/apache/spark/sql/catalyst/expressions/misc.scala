@@ -23,7 +23,12 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.trees.TreePattern.{CURRENT_LIKE, TreePattern}
-import org.apache.spark.sql.catalyst.util.{toPrettySQL, MapData, RandomUUIDGenerator}
+import org.apache.spark.sql.catalyst.util.{
+  toPrettySQL,
+  MapData,
+  RandomUUIDGenerator,
+  RandomUUIDv7Generator
+}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.errors.QueryExecutionErrors.raiseError
 import org.apache.spark.sql.internal.SQLConf
@@ -338,6 +343,70 @@ case class Uuid(randomSeed: Option[Long] = None) extends LeafExpression with Non
       useFreshName = false)
     ctx.addPartitionInitializationStatement(s"$randomGen = " +
       "new org.apache.spark.sql.catalyst.util.RandomUUIDGenerator(" +
+      s"${randomSeed.get}L + partitionIndex);")
+    ev.copy(code = code"final UTF8String ${ev.value} = $randomGen.getNextUUIDUTF8String();",
+      isNull = FalseLiteral)
+  }
+}
+
+@ExpressionDescription(
+  usage = """
+    _FUNC_() - Returns a version 7 universally unique identifier (UUID) string. The value is
+      returned as a canonical UUID 36-character string.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_();
+       019535d9-3df7-72b2-b68a-040d375a4171
+  """,
+  note = """
+    The function is non-deterministic. Generated UUIDs are time-ordered and monotonically
+    increasing within each partition, with no global ordering guarantee across partitions.
+    Because each value embeds the wall-clock timestamp at generation time, re-evaluating the
+    expression may produce different values; materialize results before reusing them.
+  """,
+  since = "4.5.0",
+  group = "misc_funcs")
+case class UuidV7(randomSeed: Option[Long] = None) extends LeafExpression with Nondeterministic
+  with DefaultStringProducingExpression
+  with ExpressionWithRandomSeed {
+
+  def this() = this(None)
+
+  override def seedExpression: Expression = randomSeed.map(Literal.apply).getOrElse(UnresolvedSeed)
+
+  override def withNewSeed(seed: Long): UuidV7 = UuidV7(Some(seed))
+
+  override def withShiftedSeed(shift: Long): UuidV7 = UuidV7(randomSeed.map(_ + shift))
+
+  override lazy val resolved: Boolean = randomSeed.isDefined
+
+  override def nullable: Boolean = false
+
+  override def stateful: Boolean = true
+
+  override def prettyName: String = "uuidv7"
+
+  // Stateful fresh copies use this hook even for leaves. The default leaf hook returns this,
+  // which would share randomGenerator across evaluators; copy preserves the seed without
+  // sharing the initialized generator.
+  override def withNewChildrenInternal(newChildren: IndexedSeq[Expression]): Expression = copy()
+
+  @transient private[this] var randomGenerator: RandomUUIDv7Generator = _
+
+  override protected def initializeInternal(partitionIndex: Int): Unit =
+    randomGenerator = RandomUUIDv7Generator(randomSeed.get + partitionIndex)
+
+  override protected def evalInternal(input: InternalRow): Any =
+    randomGenerator.getNextUUIDUTF8String()
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val randomGen = ctx.freshName("randomGen")
+    ctx.addMutableState("org.apache.spark.sql.catalyst.util.RandomUUIDv7Generator", randomGen,
+      forceInline = true,
+      useFreshName = false)
+    ctx.addPartitionInitializationStatement(s"$randomGen = " +
+      "new org.apache.spark.sql.catalyst.util.RandomUUIDv7Generator(" +
       s"${randomSeed.get}L + partitionIndex);")
     ev.copy(code = code"final UTF8String ${ev.value} = $randomGen.getNextUUIDUTF8String();",
       isNull = FalseLiteral)

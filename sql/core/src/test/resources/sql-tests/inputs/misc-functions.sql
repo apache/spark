@@ -80,3 +80,10 @@ SELECT farm_fingerprint(CAST(NULL AS BINARY));
 -- Non-string and non-binary input is rejected.
 SELECT farm_fingerprint(1);
 SELECT farm_fingerprint(array(1, 2));
+
+-- uuidv7
+SELECT typeof(uuidv7()), length(uuidv7()), uuidv7() <> uuidv7();
+SELECT uuidv7() RLIKE '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
+-- Too many parameters
+SELECT uuidv7(1);
+SELECT uuidv7('shift');

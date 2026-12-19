@@ -560,6 +560,7 @@ __all__ = [  # noqa: F405
     "typeof",
     "user",
     # "uuid": Excluded because of the name conflict with builtin uuid module
+    "uuidv7",
     "version",
     # UDF, UDTF and UDT
     "AnalyzeArgument",
