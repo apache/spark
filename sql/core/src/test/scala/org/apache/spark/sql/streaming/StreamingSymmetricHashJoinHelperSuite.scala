@@ -45,11 +45,12 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
   val right = new LocalTableScanExec(Seq(rightAttributeC, rightAttributeD), Seq(), None)
 
   private val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
-    inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+    evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
     wholeInputFallback = false, anySignCutoffs = false)
   // The rules that a checkpoint of an earlier version restores.
   private val restoredRules =
-    defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true)
+    defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true,
+      evictByOppositeKey = false)
   private def rules(legacyMode: Boolean): JoinEvictionRules =
     if (legacyMode) JoinEvictionRules.legacy else defaultRules
 
@@ -451,5 +452,21 @@ class StreamingSymmetricHashJoinHelperSuite extends StreamTest {
       "watermark") {
     assert(stateWatermarks(leftTime, TimestampAddInterval(rightTime, seconds(1)),
       accountsForKeyShift = false) === ((Some(50000L), Some(50000L))))
+  }
+  // The left input of `la = ra AND la + INTERVAL 10 SECONDS = rb`, with watermarks on la and rb,
+  // is evicted by its key at the second position, so its state watermark accounts for that key's
+  // shift. A checkpoint that keeps the shared key evicts it by la and reports the watermark.
+  test("SPARK-61989: the state watermark of a left input evicted by a forward-shifted key") {
+    val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
+    val la = AttributeReference("la", TimestampType, metadata = watermark)()
+    val ra = AttributeReference("ra", TimestampType)()
+    val rb = AttributeReference("rb", TimestampType, metadata = watermark)()
+    val shifted = TimestampAddInterval(la, Literal(Duration.ofSeconds(10)), Some("UTC"))
+    def stateWatermarks(rules: JoinEvictionRules): (Option[Long], Option[Long]) =
+      StreamingSymmetricHashJoinHelper.getStateWatermark(Seq(la), Seq(ra, rb), Seq(la, shifted),
+        Seq(ra, rb), None, Some(50000L), rules, accountsForKeyShift = true)
+    assert(stateWatermarks(defaultRules) === ((Some(40000L), Some(50000L))))
+    assert(stateWatermarks(defaultRules.copy(evictByOppositeKey = false)) ===
+      ((Some(50000L), Some(50000L))))
   }
 }
