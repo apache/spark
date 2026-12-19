@@ -229,26 +229,28 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
       }
     }
 
-    // The left input is bounded by the right watermark only through its DATE column cast to
-    // TIMESTAMP, which eviction does not evaluate, and otherwise only by a negative-sign conjunct.
+    // The left input is bounded by the right watermark only through its STRING column cast to
+    // TIMESTAMP outside TRY mode, which eviction does not evaluate, as the cast can fail on a
+    // malformed value, and otherwise only by a negative-sign conjunct.
     // So it gets no cutoff: the inner join keeps the left row (1, 60) for the right row (1, 200),
     // and the left outer join fails, since it would never output the unmatched left rows.
     for (joinType <- Seq("inner", "left_outer")) {
-      test(s"an input bounded only through a DATE column cast to TIMESTAMP gets no cutoff, " +
+      test(s"an input bounded only through a STRING column cast to TIMESTAMP gets no cutoff, " +
           s"V$version $joinType") {
         withJoinStateVersion(version) {
-          withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+              SQLConf.ANSI_ENABLED.key -> "true") {
             val leftInput = MemoryStream[(Int, Long, Int)]
             val rightInput = MemoryStream[(Int, Long)]
             val left = leftInput.toDF().toDF("leftKey", "time", "days")
               .select($"leftKey", timestamp_seconds($"time").as("lt"),
-                date_from_unix_date($"days").as("ld"))
+                date_from_unix_date($"days").cast("string").as("ls"))
               .withWatermark("lt", "0 seconds")
             val right = rightInput.toDF().toDF("rightKey", "time")
               .select($"rightKey", timestamp_seconds($"time").as("rt"))
               .withWatermark("rt", "0 seconds")
             val joined = left.join(right, expr("leftKey = rightKey AND " +
-                "CAST(ld AS TIMESTAMP) >= rt AND CAST(lt AS LONG) + CAST(rt AS LONG) > 100"),
+                "CAST(ls AS TIMESTAMP) >= rt AND CAST(lt AS LONG) + CAST(rt AS LONG) > 100"),
                 joinType)
               .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
             val firstBatch = StreamProgressLockedActions(Seq(

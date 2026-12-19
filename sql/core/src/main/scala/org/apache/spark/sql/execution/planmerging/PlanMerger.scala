@@ -28,6 +28,7 @@ import org.apache.spark.sql.connector.catalog.TableCapability
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 
 /**
  * Result of attempting to merge a plan via [[PlanMerger.merge]].
@@ -910,7 +911,8 @@ class PlanMerger(
     // rather than relation columns is dropped. A non-deterministic predicate needs no handling
     // here: SPARK-58207 keeps non-deterministic filters from being pushed to a V2 source, so an
     // offered one is simply not pushed (and dropped when the scan is extracted).
-    val conds = strictFilters ++ bestEffortFilter.filter(_.references.subsetOf(relationOut))
+    val conds = (strictFilters ++ bestEffortFilter.filter(_.references.subsetOf(relationOut)))
+      .map(_.transformUp { case InferredFilter(child, _) => child })
     // Spark reads the merged result through scalar subqueries, even when the original
     // scans came from the main query. Rebuild the scan with the destination's context.
     V2ScanRelationPushDown.rebuildScan(
