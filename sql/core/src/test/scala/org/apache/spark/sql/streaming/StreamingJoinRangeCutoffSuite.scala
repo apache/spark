@@ -130,6 +130,29 @@ class StreamingJoinRangeCutoffSuite extends StreamTest {
       }
     }
 
+    test(s"SPARK-62899: a bare TIMESTAMP literal conjunct does not cap the any-sign cutoff, " +
+        s"V$version") {
+      withJoinStateVersion(version) {
+        withSQLConf(legacyConf -> "true", SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val (leftInput, rightInput, left, right) = inputs()
+          val condition = expr("leftKey = rightKey AND lt > rt - INTERVAL 5 SECONDS AND " +
+            "lt > TIMESTAMP '1970-01-01 00:00:10 UTC'")
+          val joined = left.join(right, condition, "left_outer")
+            .select($"leftKey", $"lt".cast("long"), $"rt".cast("long"))
+          testStream(joined)(
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (1, 20L)), AddData(rightInput, (9, 20L)))),
+            CheckNewAnswer(),
+            StreamProgressLockedActions(Seq(
+              AddData(leftInput, (8, 40L)), AddData(rightInput, (9, 40L)))),
+            CheckNewAnswer(),
+            // The watermark is 39, so no right row can match lt = 20 any more.
+            AddData(rightInput, (9, 41L)),
+            CheckNewAnswer(Row(1, 20L, null)))
+        }
+      }
+    }
+
     // The left input has no cutoff, so the join keeps (1, 5) and emits it with (1, 100) at the
     // watermark of 50 s. The negative-sign conjunct does not hold back the join's output
     // watermark, which would let the deduplication drop that row as late, so the query fails.
