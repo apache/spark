@@ -838,8 +838,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       aa === Literal.create(Seq(1.0), ArrayType(DoubleType))))
     assert(!ConstraintHelper.holdsSubstitutedZero(zeroBound)(
       aa === Literal.create(null, ArrayType(DoubleType))))
-    // A user-defined type stored as an array of DOUBLE holds a DOUBLE, so an equality of two
-    // such values marks what it infers as inexact, and nothing is rescued next to it.
+    // A user-defined type stored as an array of DOUBLE holds a DOUBLE, so with an equality of two
+    // such values nothing is rescued.
     val udt = new TestUDT.MyDenseVectorUDT()
     assert(ExprUtils.holdsFloating(udt))
     val u = AttributeReference("u", udt)()
@@ -881,11 +881,20 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     }
   }
 
-  test("SPARK-62902: the simplification does not hide an internal error") {
-    val error = intercept[SparkException] {
-      InferFiltersFromConstraints.simplifyConstraint(Or(InternalErrorOnEval(), $"x".int > 5))
-    }
-    assert(error.isInternalError, error)
+  test("SPARK-62902: the rescue does not hide an internal error") {
+    val x = $"x".int
+    def internal(): Expression = ThrowsOnEval(() => SparkException.internalError("evaluated"))
+    def isInternal(f: => Any): Boolean = intercept[SparkException](f).isInternalError
+    // The pre-check, the simplification, and the rescue that calls them, with a constraint whose
+    // pre-check finds `FALSE AND x > 7` before it gets to the error.
+    assert(isInternal(InferFiltersFromConstraints.hasFoldableBranchPart(Or(internal(), x > 5))))
+    assert(isInternal(InferFiltersFromConstraints.simplifyConstraint(Or(internal(), x > 5))))
+    assert(isInternal(InferFiltersFromConstraints.simplifiedForBothSigns(
+      Or(And(Literal(false), x > 7), And(internal(), x > 5)), _ => true)))
+    // Another error, also one without an error condition, only stops the rescue.
+    def legacy(): Expression = ThrowsOnEval(() => new SparkException("legacy"))
+    assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(legacy(), x > 5)))
+    assert(InferFiltersFromConstraints.simplifyConstraint(Or(legacy(), x > 5)).isEmpty)
   }
 
   test("SPARK-62902: the rescue simplifies a copy until it no longer changes, with the rules " +
@@ -929,7 +938,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(isRescued(overId, IsNotNull(id)))
   }
 
-  test("SPARK-62902: a constraint is rescued only where no equality can have marked it") {
+  test("SPARK-62902: a constraint is rescued only where no equality can change a value") {
     val relation = LocalRelation($"d".double, $"e".double, $"i".int, $"j".int,
       $"a".array(DoubleType))
     val Seq(d, e, i, j, a) = relation.output
@@ -943,7 +952,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // Exact equalities.
     assert(rescuable(i === 0) == ((true, true)))
     assert(rescuable(i === j, d === 1.0, i === Cast(d, IntegerType)) == ((true, true)))
-    // Equalities that mark what they infer as inexact: nothing is rescued.
+    // Equalities that can carry a value into a column that is only equal to it: nothing is
+    // rescued.
     assert(rescuable(d === e) == ((false, false)))
     assert(rescuable(Cast(i, DoubleType) === d) == ((false, false)))
     assert(rescuable(d === Cast(i, DoubleType)) == ((false, false)))
@@ -1948,12 +1958,10 @@ private case class SelfClone(child: Expression) extends UnaryExpression with Pre
     copy(child = newChild)
 }
 
-/** A constant that raises an internal error when it is evaluated. */
-private case class InternalErrorOnEval() extends LeafExpression with Predicate {
+/** A constant whose evaluation throws `error()`. */
+private case class ThrowsOnEval(error: () => Throwable) extends LeafExpression with Predicate {
   override def foldable: Boolean = true
   override def nullable: Boolean = false
-  override def eval(input: InternalRow): Any =
-    throw SparkException.internalError("evaluated")
-  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
-    throw SparkException.internalError("evaluated")
+  override def eval(input: InternalRow): Any = throw error()
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = throw error()
 }

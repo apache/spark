@@ -206,7 +206,6 @@ trait ConstraintHelper {
     inferredConstraints -- constraints -- constraints.map(unwrapInferredFilters)
   }
 
-
   /**
    * Infers additional constraints by substituting known attribute-to-literal bindings into
    * non-equality predicates. For example, given `a = 5` and `b >= a`, infers `b >= 5`.

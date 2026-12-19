@@ -19,7 +19,6 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
-import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkException, SparkThrowable}
@@ -2832,7 +2831,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * constraint inferred through it may not hold for a row where an operator tells the two apart
    * (SPARK-61139). If `sources` binds an attribute to a FLOAT or DOUBLE zero, only one inferred
    * through such a binding (see [[ConstraintHelper.SIGNED_ZERO_BINDINGS]]), whose signs are
-   * compared, as one that is not could have been inferred through an equality with the column.
+   * compared; this leaves out the others conservatively.
    */
   private[optimizer] def rescuable(sources: ExpressionSet): Expression => Boolean = {
     def inexactBinding(l: Literal): Boolean =
@@ -2874,12 +2873,13 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * What `constraint` simplifies to, if that is the same for both signs of the FLOAT or DOUBLE
    * zero that was replaced into it (see [[ConstraintHelper.zeroSignVariants]]), is not a
-   * constant, and `canAdd` accepts it. One
-   * that does not differ from it is skipped early, as `canAdd` rejected it already. The result
-   * carries no [[ConstraintHelper.SIGNED_ZERO_BINDINGS]], as it holds no substituted zero, while
-   * a rewrite of its root may have copied those of `constraint` onto it. None also if
-   * [[hasFoldableBranchPart]] rejects `constraint` (an operand whose evaluation throws counts as
-   * not constant there), or if anything else throws, except an internal error.
+   * constant, and `canAdd` accepts it. One that does not differ from it is skipped early, as
+   * `canAdd` rejected it already. The result carries no [[ConstraintHelper.SIGNED_ZERO_BINDINGS]],
+   * as it holds no substituted zero, while a rewrite of its root may have copied those of
+   * `constraint` onto it. None also if
+   * [[hasFoldableBranchPart]] rejects `constraint` (an operand whose evaluation throws, but for
+   * an internal error, counts as not constant there), or if anything else throws, except an
+   * internal error.
    *
    * That the result holds for a row with either sign rests on two things that are not checked
    * here. First, the simplification folds a part with no attribute to a literal, unless it fails
@@ -2887,11 +2887,10 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * operands are zeros, e.g. `CAST(-0.0 AS STRING)`. Second, `canAdd` (`cannotFail`) accepts
    * what is left only if every operator in it is [[Expression.isTotal]], which gives equal
    * results for equal operands (-0.0 and 0.0 are equal), so a zero that is left under one
-   * cannot make the signs differ. As
-   * a second barrier, the result is not added if it still holds a zero that the substitution can
-   * have left, see [[ConstraintHelper.holdsSubstitutedZero]], and the signs are compared by raw
-   * bits and position (see [[ConstraintHelper.sameWithSigns]]), as -0.0 and 0.0 are equal as
-   * literals.
+   * cannot make the signs differ. As a second barrier, the result is not added if it still holds
+   * a zero that the substitution can have left, see [[ConstraintHelper.holdsSubstitutedZero]],
+   * and the signs are compared by raw bits and position (see [[ConstraintHelper.sameWithSigns]]),
+   * as -0.0 and 0.0 are equal as literals.
    *
    * The simplification is only by rewrites that a literal decides (see [[simplifyConstraint]]).
    * The other rules of the batch merge or drop parts that are `semanticEquals`, which takes -0.0
@@ -2901,7 +2900,7 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * them, e.g. `y - IF(id = 7, -0.0, 1.0)` and `y - IF(id = 7, 0.0, 2.0)` for `id = 7`, while
    * the condition keeps them apart.
    */
-  private def simplifiedForBothSigns(
+  private[optimizer] def simplifiedForBothSigns(
       constraint: Expression,
       canAdd: Expression => Boolean): Option[Expression] = {
     if (!hasFoldableBranchPart(constraint)) return None
@@ -2929,15 +2928,14 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * A copy of `constraint` simplified by rewrites that a literal decides, applied until it no
    * longer changes, at most 10 times, or None if one of the rules it stands for is excluded,
    * `constraint` cannot be copied or its copy shares a node with it, or a rewrite throws
-   * anything but an internal error. The
-   * rewrites are [[ConstantFolding]] and the cases of [[BooleanSimplification]],
-   * [[SimplifyConditionals]] and [[NullPropagation]] that a TRUE, FALSE or NULL literal decides
-   * (see [[simplifyByLiterals]]). A filter that is added because its simplified copy cannot fail
-   * relies on those rules simplifying the constraint in the plan, so the exclusion of any of
-   * them gives None. No rewrite merges or drops a part because it equals another one, as those
-   * rules decide by `semanticEquals`, which takes -0.0 and 0.0 as equal. It works on a copy, with
-   * the tags of its parts, because [[ConstantFolding]] tags a constant part that fails to fold,
-   * and the parts of `constraint` can be in the plan.
+   * anything but an internal error. The rewrites are [[ConstantFolding]] and the cases of
+   * [[BooleanSimplification]], [[SimplifyConditionals]] and [[NullPropagation]] that a TRUE,
+   * FALSE or NULL literal decides (see [[simplifyByLiterals]]). A filter that is added because
+   * its simplified copy cannot fail relies on those rules simplifying the constraint in the
+   * plan, so the exclusion of any of them gives None. No rewrite merges or drops a part because
+   * it equals another one, as those rules decide by `semanticEquals`, which takes -0.0 and 0.0 as
+   * equal. It works on a copy, with the tags of its parts, because [[ConstantFolding]] tags a
+   * constant part that fails to fold, and the parts of `constraint` can be in the plan.
    */
   private[optimizer] def simplifyConstraint(constraint: Expression): Option[Expression] = {
     val excluded = ConstantPropagation.excludedRules
@@ -3034,8 +3032,17 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * simplify it, e.g. `a OR (a AND failable)`, as the simplification does not compare parts
    * (see [[simplifyConstraint]]).
    */
-  private def hasFoldableBranchPart(e: Expression): Boolean = {
-    def value(c: Expression): Option[Any] = if (c.foldable) Try(c.eval()).toOption else None
+  private[optimizer] def hasFoldableBranchPart(e: Expression): Boolean = {
+    def value(c: Expression): Option[Any] = if (!c.foldable) {
+      None
+    } else {
+      try {
+        Some(c.eval())
+      } catch {
+        case e: Throwable with SparkThrowable if e.isInternalError => throw e
+        case NonFatal(_) => None
+      }
+    }
     e.exists {
       case And(l, r) => value(l).contains(false) || value(r).contains(false)
       case Or(l, r) => value(l).contains(true) || value(r).contains(true)
