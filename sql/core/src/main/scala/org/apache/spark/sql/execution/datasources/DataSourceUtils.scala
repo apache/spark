@@ -32,7 +32,7 @@ import org.apache.spark.{SparkException, SparkUpgradeException}
 import org.apache.spark.sql.{sources, SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_INT96_METADATA_KEY, SPARK_TIMEZONE_METADATA_KEY, SPARK_VERSION_METADATA_KEY}
 import org.apache.spark.sql.catalyst.FileSourceOptions
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogUtils}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Expression, ExpressionSet, PredicateHelper}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Expression, ExpressionSet, ExternalUserDefinedFunction, PredicateHelper, PythonUDF}
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, RebaseDateTime, TypeUtils}
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -401,6 +401,21 @@ object DataSourceUtils extends PredicateHelper {
       dataFilters.flatMap(extractPredicatesWithinOutputSet(_, partitionSet))
     (ExpressionSet(partitionFilters ++ extraPartitionFilter).toSeq, dataFilters)
   }
+
+  /**
+   * Whether `e` contains a Python UDF or an external UDF. Only a worker that the tasks start can
+   * evaluate such a UDF, so neither the driver nor a data source can evaluate a filter with one.
+   * The callers keep such filters out of what they let the driver or a data source evaluate:
+   * partition pruning, the partition listing of metadata-only queries, and partition filter
+   * pushdown. The callers that run in the optimizer, before `ExtractPythonUDFs` and
+   * `PlanExternalUDFs` move the UDFs into operators of their own, can see a filter that still
+   * holds one.
+   *
+   * Unlike `PartitionPruning.needsUDFExtraction`, this matches every kind of `PythonUDF`, as the
+   * checks it replaced did, and not `PythonUDTF`, which a filter cannot hold.
+   */
+  private[sql] def containsWorkerUDF(e: Expression): Boolean =
+    e.exists(x => x.isInstanceOf[PythonUDF] || x.isInstanceOf[ExternalUserDefinedFunction])
 
   def containsFiltersWithCollation(filter: sources.Filter): Boolean = {
     filter match {

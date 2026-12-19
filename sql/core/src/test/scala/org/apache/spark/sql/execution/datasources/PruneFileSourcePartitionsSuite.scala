@@ -19,20 +19,22 @@ package org.apache.spark.sql.execution.datasources
 
 import org.scalatest.matchers.should.Matchers._
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, FileScan}
+import org.apache.spark.sql.execution.externalUDF.EchoExternalUDFWorker
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.functions.broadcast
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{LongType, StructType}
 
 class PruneFileSourcePartitionsSuite extends PrunePartitionSuiteBase with SharedSparkSession {
 
@@ -158,6 +160,59 @@ class PruneFileSourcePartitionsSuite extends PrunePartitionSuiteBase with Shared
           assertPrunedPartitions("SELECT * FROM tmp WHERE p = 0 AND rand() > 0.5",
             1,
             "(tmp.p = 0)")
+        }
+      }
+    }
+  }
+
+  test("SPARK-63104: don't push down filters with an external UDF for V2 file sources") {
+    // Force datasource v2 for parquet
+    withSQLConf((SQLConf.USE_V1_SOURCE_LIST.key, "")) {
+      withTempPath { dir =>
+        spark.range(10).coalesce(1).selectExpr("id", "id % 3 as p")
+          .write.partitionBy("p").parquet(dir.getCanonicalPath)
+        withExternalUDF("ext") {
+          withTempView("tmp") {
+            spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+            Seq("ext(p) = 1", "p = 0 AND ext(p) = 1").foreach { cond =>
+              assertFiltersByExternalUDF(
+                sql(s"SELECT * FROM tmp WHERE $cond").queryExecution.optimizedPlan)
+            }
+            assertPrunedPartitions("SELECT * FROM tmp WHERE ext(p) = 1", 3, "")
+            assertPrunedPartitions("SELECT * FROM tmp WHERE p = 0 AND ext(p) = 1",
+              1,
+              "(tmp.p = 0)")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63104: a metadata-only query by path with an external UDF filter") {
+    withTempPath { dir =>
+      spark.range(10).coalesce(1).selectExpr("id", "id % 3 as p")
+        .write.partitionBy("p").parquet(dir.getCanonicalPath)
+      withExternalUDF("ext") {
+        withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+          val plan = spark.read.parquet(dir.getCanonicalPath).where("ext(p) = 1")
+            .selectExpr("max(p)").queryExecution.optimizedPlan
+          assert(plan.exists(_.isInstanceOf[LocalRelation]), plan)
+          assertFiltersByExternalUDF(plan)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63104: rows of queries with an external UDF filter on a partition column") {
+    assume(EchoExternalUDFWorker.available, EchoExternalUDFWorker.unavailableMessage)
+    withExternalUDF("echo", EchoExternalUDFWorker.spec, LongType) {
+      withTable("t") {
+        spark.range(6).selectExpr("id AS i", "id % 3 AS p").write.partitionBy("p").saveAsTable("t")
+        checkAnswer(sql("SELECT i FROM t WHERE echo(p) = 1"), Seq(Row(1), Row(4)))
+        checkAnswer(sql("SELECT i FROM t WHERE (p = 1 AND echo(i) = 1) OR p = 2"),
+          Seq(Row(1), Row(2), Row(5)))
+        withSQLConf(SQLConf.OPTIMIZER_METADATA_ONLY.key -> "true") {
+          checkAnswer(sql("SELECT max(p) FROM t WHERE echo(p) = 1"), Row(1))
         }
       }
     }
