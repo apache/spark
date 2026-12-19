@@ -21,7 +21,7 @@ import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 import scala.util.control.NonFatal
 
-import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.SparkException
 import org.apache.spark.internal.{LogKeys}
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis._
@@ -2740,13 +2740,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * The `candidates` that `canAdd` accepts, and, for each other one that the conjuncts `written`
    * of a condition give as written with the plans `below` it (see [[givenAsWritten]]), what it
-   * simplifies to (see
-   * [[simplifiedForBothSigns]]) if `canAdd` accepts that, e.g. `(10 / y > 1 AND 0 > 5) OR id >= 3`
-   * to `id >= 3`. 4.3.0 added the whole constraint, and later rules simplified it in the filter,
-   * so the part that can fail was gone from the filter. Each is paired with the candidate that it
-   * is for. Also returns, as the second element, the IS NOT NULL constraints of the simplified
-   * ones, which the whole constraint implies, so that a second run adds nothing. A Filter adds
-   * them after its condition.
+   * simplifies to (see [[simplifiedForBothSigns]]) if `canAdd` accepts that, e.g.
+   * `(10 / y > 1 AND 0 > 5) OR id >= 3` to `id >= 3`. 4.3.0 added the whole constraint, and
+   * later rules simplified it in the filter, so the part that can fail was gone from the filter.
+   * Each is paired with the candidate that it is for. Also returns, as the second element, the
+   * IS NOT NULL constraints of the simplified ones, which the whole constraint implies, so that
+   * a second run adds nothing. A Filter adds them after its condition.
    *
    * A simplified constraint is a constraint of its Filter only after this rule has added it, and
    * a run visits a Join before the Filter below it, so the other side of that join gets no filter
@@ -2791,7 +2790,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   private def givenAsWritten(
       written: Seq[Expression],
       below: Seq[LogicalPlan]): (ExpressionSet, ExpressionSet) = {
-    val sources = ExpressionSet(written ++ below.flatMap(writtenBindings))
+    // Only the bindings of columns that a plan outputs: a condition above cannot refer to another
+    // one, whose binding, e.g. to a FLOAT or DOUBLE zero or to a literal of a type with a DOUBLE
+    // in it, would only stop the rescue of other constraints (see [[rescuable]]).
+    val bindings =
+      below.flatMap(p => writtenBindings(p).filter(_.references.subsetOf(p.outputSet)))
+    val sources = ExpressionSet(written ++ bindings)
     (sources, sources ++ inferAdditionalConstraints(sources) ++
       inferConstraintsFromLiteralBindings(sources))
   }
@@ -2799,33 +2803,29 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * The conjuncts `a = literal` of the conditions of the Filters in `plan` that hold for its
    * output rows: those below operators that pass the column through with its values, e.g. a
-   * sort, a limit, an aggregate that groups by it, or a join side that is not null-extended, and
-   * only those of columns that `plan` outputs: a condition above cannot refer to another one,
-   * whose binding to a FLOAT or DOUBLE zero would only stop the rescue of other constraints (see
-   * [[rescuable]]). Under any other operator, e.g. a union or an expand, there are none. The join
-   * types mirror `Join.validConstraints`, which already leaves the constraints of a
-   * null-extended side out of the candidates.
+   * sort, a limit, an aggregate that groups by it, or a join side that is not null-extended.
+   * Some are of columns that a projection or an aggregate above them does not output. Under any
+   * other operator, e.g. a union or an expand, there are none. The join types mirror
+   * `Join.validConstraints`, which already leaves the constraints of a null-extended side out of
+   * the candidates.
    */
-  private def writtenBindings(plan: LogicalPlan): Seq[Expression] = {
-    val bindings = plan match {
-      case Filter(condition, child) =>
-        splitConjunctivePredicates(condition).filter {
-          case EqualTo(_: Attribute, _: Literal) | EqualTo(_: Literal, _: Attribute) => true
-          case _ => false
-        } ++ writtenBindings(child)
-      case Join(left, right, joinType, _, _) => joinType match {
-        case _: InnerLike => writtenBindings(left) ++ writtenBindings(right)
-        case LeftSemi | LeftAnti | LeftOuter | _: ExistenceJoin => writtenBindings(left)
-        case RightOuter => writtenBindings(right)
-        case _ => Nil
-      }
-      case _: Project | _: Aggregate | _: Window | _: Sort | _: GlobalLimit | _: LocalLimit |
-          _: Sample | _: Repartition | _: RepartitionByExpression | _: SubqueryAlias |
-          _: Generate | _: Deduplicate =>
-        plan.children.flatMap(writtenBindings)
+  private def writtenBindings(plan: LogicalPlan): Seq[Expression] = plan match {
+    case Filter(condition, child) =>
+      splitConjunctivePredicates(condition).filter {
+        case EqualTo(_: Attribute, _: Literal) | EqualTo(_: Literal, _: Attribute) => true
+        case _ => false
+      } ++ writtenBindings(child)
+    case Join(left, right, joinType, _, _) => joinType match {
+      case _: InnerLike => writtenBindings(left) ++ writtenBindings(right)
+      case LeftSemi | LeftAnti | LeftOuter | _: ExistenceJoin => writtenBindings(left)
+      case RightOuter => writtenBindings(right)
       case _ => Nil
     }
-    bindings.filter(_.references.subsetOf(plan.outputSet))
+    case _: Project | _: Aggregate | _: Window | _: Sort | _: GlobalLimit | _: LocalLimit |
+        _: Sample | _: Repartition | _: RepartitionByExpression | _: SubqueryAlias |
+        _: Generate | _: Deduplicate =>
+      plan.children.flatMap(writtenBindings)
+    case _ => Nil
   }
 
   /**
@@ -2880,10 +2880,9 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * constant, and `canAdd` accepts it. One that does not differ from it is skipped early, as
    * `canAdd` rejected it already. The result carries no [[ConstraintHelper.SIGNED_ZERO_BINDINGS]],
    * as it holds no substituted zero, while a rewrite of its root may have copied those of
-   * `constraint` onto it. None also if
-   * [[hasFoldableBranchPart]] rejects `constraint` (an operand whose evaluation throws, but for
-   * an internal error, counts as not constant there), or if anything else throws, except an
-   * internal error.
+   * `constraint` onto it. None also if [[hasFoldableBranchPart]] rejects `constraint`, or if
+   * anything throws a non-fatal error, also an internal one: like `canAdd` (`cannotFail`),
+   * which folds every part as one in a conditional branch, the rescue does not fail the query.
    *
    * That the result holds for a row with either sign rests on two things that are not checked
    * here. First, the simplification folds a part with no attribute to a literal, unless it fails
@@ -2921,7 +2920,6 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         }
       }
     } catch {
-      case e: Throwable with SparkThrowable if e.isInternalError => throw e
       case NonFatal(_) => None
     }
     result.foreach(_.unsetTagValue(ConstraintHelper.SIGNED_ZERO_BINDINGS))
@@ -2931,8 +2929,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * A copy of `constraint` simplified by rewrites that a literal decides, applied until it no
    * longer changes, at most 10 times, or None if one of the rules it stands for is excluded,
-   * `constraint` cannot be copied or its copy shares a node with it, or a rewrite throws
-   * anything but an internal error. The rewrites are [[ConstantFolding]] and the cases of
+   * `constraint` cannot be copied or its copy shares a node with it, or a rewrite throws a
+   * non-fatal error. The rewrites are [[ConstantFolding]] and the cases of
    * [[BooleanSimplification]], [[SimplifyConditionals]] and [[NullPropagation]] that a TRUE,
    * FALSE or NULL literal decides (see [[simplifyByLiterals]]). A filter that is added because
    * its simplified copy cannot fail relies on those rules simplifying the constraint in the
@@ -2966,7 +2964,6 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
           next
         }
       } catch {
-        case e: Throwable with SparkThrowable if e.isInternalError => throw e
         case NonFatal(_) => None
       }
     }
@@ -3034,16 +3031,16 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
    * can fail, e.g. `10 / y + NULL > 1 OR id >= 0`, or if the folded operand only drops a
    * constant, e.g. `failable AND (a OR 0 > 5)`, or if only a rule that compares its parts would
    * simplify it, e.g. `a OR (a AND failable)`, as the simplification does not compare parts
-   * (see [[simplifyConstraint]]).
+   * (see [[simplifyConstraint]]). An operand whose evaluation throws a non-fatal error counts as
+   * not constant.
    */
   private[optimizer] def hasFoldableBranchPart(e: Expression): Boolean = {
     def value(c: Expression): Option[Any] = if (!c.foldable) {
       None
     } else {
       try {
-        Some(c.eval())
+        Some(c.freshCopyIfContainsStatefulExpression().eval())
       } catch {
-        case e: Throwable with SparkThrowable if e.isInternalError => throw e
         case NonFatal(_) => None
       }
     }

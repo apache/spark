@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCo
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
@@ -881,20 +882,32 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     }
   }
 
-  test("SPARK-62902: the rescue does not hide an internal error") {
+  test("SPARK-62902: an error in the rescue only stops it") {
+    // As `cannotFail`, which folds every part as one in a conditional branch, does not fail the
+    // query, neither does the rescue, also for an internal error: the pre-check, the
+    // simplification, and the rescue that calls them, with a constraint whose pre-check finds
+    // `FALSE AND x > 7` before it gets to the error.
     val x = $"x".int
+    val errors: Seq[() => Throwable] = Seq(
+      () => SparkException.internalError("evaluated"),
+      () => new SparkException("legacy"),
+      () => QueryExecutionErrors.divideByZeroError(null),
+      () => new IllegalStateException("plain"))
+    errors.foreach { error =>
+      def throwing(): Expression = ThrowsOnEval(error)
+      assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(throwing(), x > 5)))
+      assert(InferFiltersFromConstraints.simplifyConstraint(Or(throwing(), x > 5)).isEmpty)
+      assert(InferFiltersFromConstraints.simplifiedForBothSigns(
+        Or(And(Literal(false), x > 7), And(throwing(), x > 5)), _ => true).isEmpty)
+    }
+    // In a plan, with an internal error in a branch, which the pre-check evaluates and constant
+    // folding defers: nothing is rescued and nothing fails.
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long, $"w".int)
+    val Seq(rx, ry, _, rw) = relation.output
     def internal(): Expression = ThrowsOnEval(() => SparkException.internalError("evaluated"))
-    def isInternal(f: => Any): Boolean = intercept[SparkException](f).isInternalError
-    // The pre-check, the simplification, and the rescue that calls them, with a constraint whose
-    // pre-check finds `FALSE AND x > 7` before it gets to the error.
-    assert(isInternal(InferFiltersFromConstraints.hasFoldableBranchPart(Or(internal(), x > 5))))
-    assert(isInternal(InferFiltersFromConstraints.simplifyConstraint(Or(internal(), x > 5))))
-    assert(isInternal(InferFiltersFromConstraints.simplifiedForBothSigns(
-      Or(And(Literal(false), x > 7), And(internal(), x > 5)), _ => true)))
-    // Another error, also one without an error condition, only stops the rescue.
-    def legacy(): Expression = ThrowsOnEval(() => new SparkException("legacy"))
-    assert(!InferFiltersFromConstraints.hasFoldableBranchPart(Or(legacy(), x > 5)))
-    assert(InferFiltersFromConstraints.simplifyConstraint(Or(legacy(), x > 5)).isEmpty)
+    val inBranch = relation.where((If(rw > 0, internal() || rx > 5, Literal(false)) ||
+      (failable(ry) && rx > 5)) && rx === 0).analyze
+    assert(!isRescued(inBranch, rw > 0))
   }
 
   test("SPARK-62902: the rescue simplifies a copy until it no longer changes, with the rules " +
@@ -961,8 +974,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     // A binding of a zero: only constraints marked with zero bindings.
     assert(rescuable(d === 0.0) == ((false, true)))
     assert(rescuable(Literal(-0.0) === d, i === 0) == ((false, true)))
-    // In a plan: `id >= 3` from `x = 0` is not rescued next to `d = 0.0`, as a mark lost on a
-    // constraint inferred through `d` would look the same.
+    // In a plan: `id >= 3` from `x = 0` is not rescued next to `d = 0.0`, as the gate leaves out
+    // conservatively the constraints that are not inferred through a zero binding.
     val plan = LocalRelation($"d".double, $"x".int, $"y".double, $"id".long)
     val Seq(pd, px, py, pid) = plan.output
     val alone = plan.where(((failable(py) && px > 5) || pid >= 3L) && px === 0).analyze
@@ -1118,10 +1131,18 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         wrapped)
     }
     // A binding of a column that a projection drops is not used: it cannot be in the condition,
-    // and a zero one, `d = 0.0` here, would stop the rescue of the others.
-    val pruned = rel.where(d === 0.0 && w === 0).select(y, w, Rand(1).as("r")).analyze
-    val Seq(y9, w9, _) = pruned.output
+    // and a zero one, `d = 0.0` here, or one of an array of DOUBLE would stop the rescue of the
+    // others.
+    val pruned = rel.where(d === 0.0 && w === 0).select(y, w).analyze
+    val Seq(y9, w9) = pruned.output
     assert(isRescued(pruned.where((failable(y9) && w9 > 5) || y9 > 1.0).analyze, y9 > 1.0))
+    val withArray = LocalRelation($"ar".array(DoubleType), $"y".double, $"w".int)
+    val Seq(ar10, y10, w10) = withArray.output
+    val prunedArray = withArray.where(ar10 === Literal.create(Seq(-0.0), ArrayType(DoubleType)) &&
+      w10 === 0).select(y10, w10).analyze
+    val Seq(y11, w11) = prunedArray.output
+    assert(isRescued(prunedArray.where((failable(y11) && w11 > 5) || y11 > 1.0).analyze,
+      y11 > 1.0))
     // A binding of the null-extended side of an outer join does not hold for its rows: with
     // `k = 5` on the right of a left outer join, `(failable AND coalesce(k, 0) < 3) OR id >= 3`
     // holds for a left row without a match and with id < 3 where `failable` does, while `id >= 3`
