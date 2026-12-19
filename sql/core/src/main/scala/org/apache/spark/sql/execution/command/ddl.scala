@@ -1077,14 +1077,15 @@ private[sql] case class SaveAsV1TableCommand(
       case (true, SaveMode.Overwrite) =>
         // Get all input data source or hive relations of the query.
         val srcRelations = query.collect {
-          case l: LogicalRelation => l.relation
+          case l: LogicalRelation => l.withNullablePartitionColumns.relation
           case relation: HiveTableRelation => relation.tableMeta.identifier
         }
 
         val tableRelation = sparkSession.table(qualifiedIdent).queryExecution.analyzed
         EliminateSubqueryAliases(tableRelation) match {
           // check if the table is a data source table (the relation is a BaseRelation).
-          case l: LogicalRelation if srcRelations.contains(l.relation) =>
+          case l: LogicalRelation
+              if srcRelations.contains(l.withNullablePartitionColumns.relation) =>
             throw QueryCompilationErrors.cannotOverwriteTableThatIsBeingReadFromError(
               qualifiedIdent)
           // check hive table relation when overwrite mode
@@ -1154,13 +1155,17 @@ object DDLUtils extends Logging {
 
   /**
    * Throws an error if a NULL partition value is given to a partition column that the table
-   * reads as NOT NULL, unless the store assignment policy is LEGACY.
+   * reads as NOT NULL without spark.sql.fileSource.read.partitionColumnsAsNullable, unless the
+   * store assignment policy is LEGACY.
    */
   def verifyNotNullPartitionColumns(
       spark: SparkSession, table: CatalogTable, nullValueColumns: Set[String]): Unit = {
-    if (spark.sessionState.conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY &&
+    val conf = spark.sessionState.conf
+    if (conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY &&
         table.partitionSchema.exists(f => !f.nullable && nullValueColumns.contains(f.name))) {
-      spark.table(table.identifier.quotedString).schema
+      val readConf = conf.clone()
+      readConf.setConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE, false)
+      SQLConf.withExistingConf(readConf)(spark.table(table.identifier.quotedString).schema)
         .find(f => !f.nullable && nullValueColumns.contains(f.name))
         .foreach(f => throw notNullAssertViolation(s"\n${f.name}\n"))
     }

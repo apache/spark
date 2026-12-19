@@ -29,7 +29,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
   RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
-import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
 import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -557,7 +557,9 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   /**
    * `plan` with each relation that records a CHAR/VARCHAR read mode replaced by the padding
    * projection of that mode and the partition columns of each file source relation read as
-   * nullable.
+   * nullable. Each attribute reference above takes the nullability and the data type of the
+   * child output that it refers to, so a type derived from a partition column, such as that of
+   * `array(p)`, follows it.
    */
   private def withoutReadModes(plan: LogicalPlan): LogicalPlan =
     plan.transformUpWithSubqueries {
@@ -567,6 +569,15 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
         ApplyCharTypePadding.withReadModeAsProjection(r)
       case r: DataSourceV2Relation if r.charVarcharReadMode.isDefined =>
         r.withReadModeAsProjection
+      case p if p.children.nonEmpty =>
+        val childOutput = AttributeMap(p.children.flatMap(_.output).map(a => a -> a))
+        p.transformExpressions {
+          case a: AttributeReference => childOutput.get(a) match {
+            case Some(c) if c.nullable != a.nullable || c.dataType != a.dataType =>
+              a.withNullability(c.nullable).withDataType(c.dataType)
+            case _ => a
+          }
+        }
     }
 
   /**

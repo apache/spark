@@ -3504,6 +3504,92 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62920: saveAsTable rejects overwriting a table that the query reads with the " +
+      "other nullability of its partition columns") {
+    val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    Seq(("true", "false"), ("false", "true")).foreach { case (readConf, writeConf) =>
+      withTable("t") {
+        sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO t VALUES (0, 1)")
+        val df = withSQLConf(key -> readConf)(spark.table("t"))
+        withSQLConf(key -> writeConf) {
+          checkError(
+            exception = intercept[AnalysisException] {
+              df.write.mode(SaveMode.Overwrite).saveAsTable("t")
+            },
+            condition = "UNSUPPORTED_OVERWRITE.TABLE",
+            parameters = Map("table" -> "`spark_catalog`.`default`.`t`"))
+        }
+        checkAnswer(spark.table("t"), Row(0, 1))
+      }
+    }
+  }
+
+  test("SPARK-62920: ADD PARTITION rejects a NULL value of a NOT NULL partition column when " +
+      "its partition columns are read as nullable") {
+    withTable("t") {
+      sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+      withSQLConf(
+          SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "true",
+          SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("ALTER TABLE t ADD PARTITION (p = NULL)")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+    }
+  }
+
+  test("SPARK-62920: a query reads a table both directly and through a view that reads its " +
+      "partition columns as nullable") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+        withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+          sql("INSERT INTO t VALUES (0, NULL), (1, 1)")
+        }
+        withSQLConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key -> "true") {
+          sql("CREATE VIEW v AS SELECT i, p FROM t")
+        }
+        val tentative = SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key
+        Seq(
+          Seq(tentative -> "true"),
+          Seq(tentative -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true")
+        ).foreach { confs =>
+          withSQLConf(confs: _*) {
+            checkAnswer(
+              sql("SELECT i, p FROM v WHERE p IS NULL UNION ALL SELECT i, p FROM t WHERE p = 1"),
+              Seq(Row(0, null), Row(1, 1)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62920: UNCACHE TABLE reaches a view cached with the other nullability of the " +
+      "partition column that it puts in an array") {
+    val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO t VALUES (0, 1)")
+        withSQLConf(key -> "true") {
+          sql("CREATE VIEW v AS SELECT i, array(p) AS a FROM t")
+          sql("CACHE TABLE v")
+        }
+        withSQLConf(key -> "false") {
+          sql("UNCACHE TABLE v")
+        }
+        withSQLConf(key -> "true") {
+          assert(!spark.catalog.isCached("v"))
+        }
+      }
+    }
+  }
+
   test("UNSUPPORTED_OVERWRITE.PATH: Can't overwrite a path that is also being read from") {
     val tableName = "t1"
     withTable(tableName) {

@@ -416,7 +416,10 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       // it to be later reused by the single-pass [[Resolver]] to avoid resolving the
       // relation metadata twice.
       AnalysisContext.get.getSinglePassResolverBridgeState.map { bridgeState =>
-        bridgeState.catalogRelationsWithResolvedMetadata.put(unresolvedCatalogRelation, result)
+        bridgeState.catalogRelationsWithResolvedMetadata.put(
+          (unresolvedCatalogRelation,
+            conf.getConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE)),
+          result)
       }
       result
 
