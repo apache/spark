@@ -1374,7 +1374,51 @@ case class TempResolvedColumn(
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
   final override val nodePatterns: Seq[TreePattern] = Seq(TEMP_RESOLVED_COLUMN)
+
+  /**
+   * This column as it was created, before type coercion, and the expression hosting it then. Type
+   * coercion casts the expressions around the column for its type, but if
+   * `ResolveAggregateFunctions` marks it as tried, `ResolveReferences` can re-resolve the name to
+   * an expression of another type, e.g. a SELECT alias in HAVING, an outer reference or a session
+   * variable. `ResolveAggregateFunctions` then goes back to that expression, with the same columns
+   * marked as tried, so that type coercion runs again after they are re-resolved. Copies of the
+   * column, e.g. when type coercion changes its child, keep it. It is not a tree node tag, as tags
+   * are also copied to the expression that replaces the column.
+   *
+   * The record is taken when `ResolveReferences` creates the column, so going back undoes every
+   * rewrite of the expression made after that, not only type coercion. Each rule that can run
+   * between the record and the decision must run again, cheaply, on the expression the analyzer
+   * goes back to, or be handled or named here:
+   *  - A subquery that `ResolveSubquery` resolves after the record is carried into it at the start
+   *    of `ResolveAggregateFunctions`, so that it is not analyzed again.
+   *  - `BindParameters` binds parameter markers only once, so nothing is recorded while the
+   *    expression holds one, which happens whenever the analyzer rather than the parser binds
+   *    them, e.g. under `spark.sql.legacy.parameterSubstitution.constantsOnly` or for the
+   *    deferred `OPEN ... USING` arguments of `parse_sql`'s cursor analysis.
+   *  - The record keeps the expression IDs of when it was taken. `DeduplicateRelations` can renew
+   *    them in between, e.g. for a subtree on both sides of a join, so going back takes the
+   *    current IDs from the copies of the columns and from the current expression.
+   *  - The 'Resolve Optional References' batch replaces an optional reference to a missing column,
+   *    such as `x?`, with a NULL and runs the Resolution batch again. Going back brings the
+   *    reference back, so that batch replaces it again and runs the Resolution batch once more.
+   */
+  @transient private[analysis] var beforeTypeCoercion:
+    Option[TempResolvedColumnBeforeTypeCoercion] = None
+
+  override def copyTagsFrom(other: Expression): Unit = {
+    super.copyTagsFrom(other)
+    other match {
+      case t: TempResolvedColumn if beforeTypeCoercion.isEmpty =>
+        beforeTypeCoercion = t.beforeTypeCoercion
+      case _ =>
+    }
+  }
 }
+
+/** See `TempResolvedColumn.beforeTypeCoercion`. `column` is a node of `host`. */
+private[analysis] case class TempResolvedColumnBeforeTypeCoercion(
+    host: Expression,
+    column: TempResolvedColumn)
 
 /**
  * A place holder expression used in inverse distribution functions,

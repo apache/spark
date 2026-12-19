@@ -1834,6 +1834,80 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     )
   }
 
+  test("SPARK-62941: HAVING coerces a name re-resolved to a SELECT alias for the alias type") {
+    def havingCondition(query: String): Expression = {
+      getAnalyzer.execute(parsePlan(query)).collectFirst {
+        case Filter(condition, _: Aggregate) => condition
+      }.get
+    }
+
+    // The condition compares the alias of type `aliasType`, and nothing but string literals is cast
+    // for the INT column the name also refers to.
+    def assertComparesAlias(
+        query: String,
+        aliasName: String = "v",
+        aliasType: DataType = DoubleType): Unit = {
+      val condition = havingCondition(query)
+      assert(condition.references.exists(a => a.name == aliasName && a.dataType == aliasType),
+        condition)
+      assert(!condition.exists {
+        case Cast(Literal(_, _: StringType), _, _, _) => false
+        case c: Cast =>
+          c.dataType.isInstanceOf[IntegralType] || c.dataType.isInstanceOf[DecimalType]
+        case _ => false
+      }, condition)
+    }
+    val input = "FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)"
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5")
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING abs(v + '0') >= 2.5")
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k, v > 0 HAVING v >= 2.5")
+    assertComparesAlias(
+      s"SELECT k, avg(v) AS v $input GROUP BY k HAVING ifnull(v >= 2.5, false)")
+    assertComparesAlias(
+      """
+        |SELECT k, map(1, avg(v)) AS m
+        |FROM VALUES (1, 2, map(1, 0)), (1, 3, map(1, 0)), (2, 4, map(1, 0)) AS t(k, v, m)
+        |GROUP BY k HAVING m.`1` >= 2.5""".stripMargin,
+      aliasName = "m",
+      aliasType = MapType(IntegerType, DoubleType))
+
+    havingCondition(
+      """
+        |SELECT k, max(ts) AS d
+        |FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00') AS t(k, d, ts)
+        |GROUP BY k
+        |HAVING d > '2024-01-01 09:00:00'""".stripMargin) match {
+      case GreaterThan(d: AttributeReference, Cast(_: Literal, TimestampType, _, _)) =>
+        assert(d.name == "d" && d.dataType == TimestampType)
+      case other => fail(s"Unexpected HAVING condition: $other")
+    }
+
+    withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+      val condition = havingCondition(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5")
+      assert(condition.exists {
+        case c @ Cast(v: AttributeReference, _, _, _) =>
+          v.name == "v" && v.dataType == DoubleType &&
+            (c.dataType.isInstanceOf[IntegralType] || c.dataType.isInstanceOf[DecimalType])
+        case _ => false
+      }, condition)
+    }
+  }
+
+  test("SPARK-62941: going back to HAVING before type coercion doesn't analyze a subquery again") {
+    Seq("k AS v", "CAST(k AS DOUBLE) AS v").foreach { alias =>
+      val tracker = new QueryPlanningTracker
+      val analyzer = getAnalyzer
+      val analyzed = analyzer.executeAndTrack(parsePlan(
+        s"""
+          |SELECT k, $alias FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+          |GROUP BY k HAVING v > (SELECT max(a) FROM VALUES (1), (2) AS s(a))""".stripMargin),
+        tracker)
+      val condition = analyzed.collectFirst { case Filter(condition, _: Aggregate) => condition }
+      assert(condition.exists(_.references.exists(_.name == "v")), analyzed)
+      assert(tracker.rules(analyzer.ResolveSubquery.ruleName).numEffectiveInvocations == 1, alias)
+    }
+  }
+
   test("SPARK-39354: should be [TABLE_OR_VIEW_NOT_FOUND]") {
     assertAnalysisErrorCondition(parsePlan(
       s"""

@@ -3428,6 +3428,7 @@ class Analyzer(
    */
   object ResolveAggregateFunctions extends Rule[LogicalPlan] {
     def apply(plan: LogicalPlan): LogicalPlan = {
+      refreshResolvedSubqueries(plan)
       val collatedPlan =
         if (conf.getConf(SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT)) {
           CollationRulesRunner(plan)
@@ -3486,12 +3487,24 @@ class Analyzer(
     def resolveExprsWithAggregate(
         exprs: Seq[Expression],
         agg: Aggregate): (Seq[NamedExpression], Seq[Expression]) = {
+      resolveExprsWithAggregate(exprs, agg, newColumnIdentitySet())
+    }
+
+    private def newColumnIdentitySet(): util.Set[TempResolvedColumn] =
+      util.Collections.newSetFromMap(
+        new util.IdentityHashMap[TempResolvedColumn, java.lang.Boolean])
+
+    // Adds the `TempResolvedColumn`s of `exprs` that are marked as tried to `triedColumns`.
+    private def resolveExprsWithAggregate(
+        exprs: Seq[Expression],
+        agg: Aggregate,
+        triedColumns: util.Set[TempResolvedColumn]): (Seq[NamedExpression], Seq[Expression]) = {
       val extraAggExprs = new LinkedHashMap[Expression, NamedExpression]
       val transformed = exprs.map { e =>
         if (!e.resolved) {
           e
         } else {
-          buildAggExprList(e, agg, extraAggExprs)
+          buildAggExprList(e, agg, extraAggExprs, triedColumns)
         }
       }
       (extraAggExprs.values().asScala.toSeq, transformed)
@@ -3500,7 +3513,8 @@ class Analyzer(
     private def buildAggExprList(
         expr: Expression,
         agg: Aggregate,
-        aggExprMap: LinkedHashMap[Expression, NamedExpression]): Expression = {
+        aggExprMap: LinkedHashMap[Expression, NamedExpression],
+        triedColumns: util.Set[TempResolvedColumn]): Expression = {
       // Avoid adding an extra aggregate expression if it's already present in
       // `agg.aggregateExpressions`. Trim inner aliases from aggregate expressions because of
       // expressions like `spark_grouping_id` that can have inner aliases.
@@ -3538,6 +3552,7 @@ class Analyzer(
               // This column is neither inside aggregate functions nor a grouping column. It
               // shouldn't be resolved with `agg.child.output`. Mark it as "hasTried", so that it
               // can be re-resolved later or go back to `UnresolvedAttribute` at the end.
+              triedColumns.add(t)
               withOrigin(t.origin)(markTried(t))
             } else {
               // This is a nested column, we still have a chance to match grouping expressions with
@@ -3546,15 +3561,17 @@ class Analyzer(
               val childWithTempCol = t.child.transformUp {
                 case a: Attribute => TempResolvedColumn(a, Seq(a.name))
               }
-              val newChild = buildAggExprList(childWithTempCol, agg, aggExprMap)
+              val newChild = buildAggExprList(childWithTempCol, agg, aggExprMap, triedColumns)
               if (newChild.containsPattern(TEMP_RESOLVED_COLUMN)) {
+                triedColumns.add(t)
                 withOrigin(t.origin)(markTried(t))
               } else {
                 newChild
               }
             }
           case other =>
-            other.withNewChildren(other.children.map(buildAggExprList(_, agg, aggExprMap)))
+            other.withNewChildren(
+              other.children.map(buildAggExprList(_, agg, aggExprMap, triedColumns)))
         }
       }
     }
@@ -3573,13 +3590,201 @@ class Analyzer(
         exprs: Seq[Expression],
         agg: Aggregate,
         buildOperator: (Seq[Expression], Aggregate) => LogicalPlan): LogicalPlan = {
-      val (extraAggExprs, resolvedExprs) = resolveExprsWithAggregate(exprs, agg)
-      if (extraAggExprs.isEmpty) {
+      val triedColumns = newColumnIdentitySet()
+      val (extraAggExprs, resolvedExprs) = resolveExprsWithAggregate(exprs, agg, triedColumns)
+      val exprsBeforeTypeCoercion =
+        if (triedColumns.isEmpty || keepInputColumnCoercionOnReResolution) {
+          None
+        } else {
+          markTriedBeforeTypeCoercion(exprs, triedColumns, agg)
+        }
+      if (exprsBeforeTypeCoercion.isDefined) {
+        buildOperator(exprsBeforeTypeCoercion.get, agg)
+      } else if (extraAggExprs.isEmpty) {
         buildOperator(resolvedExprs, agg)
       } else {
         Project(agg.output, buildOperator(resolvedExprs, agg.copy(
           aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)))
       }
+    }
+
+    /**
+     * Returns `exprs` as they were before type coercion, see
+     * `TempResolvedColumn.beforeTypeCoercion`, with the columns of `triedColumns` marked as tried,
+     * so that type coercion runs again after `ResolveReferences` re-resolves them. Returns None if
+     * none of the tried columns can be re-resolved, so the analysis fails on them as before, or if
+     * an expression doesn't have all of them before type coercion, e.g. as some were created later
+     * or while a parameter marker in the expression was not bound yet. The record keeps the
+     * expression IDs of when it was taken, and `DeduplicateRelations` can renew them in between,
+     * e.g. for a subtree on both sides of a join, so going back takes the current IDs from the
+     * copies of the columns and from the current expression.
+     */
+    private def markTriedBeforeTypeCoercion(
+        exprs: Seq[Expression],
+        triedColumns: util.Set[TempResolvedColumn],
+        agg: Aggregate): Option[Seq[Expression]] = {
+      val triedPerExpr = exprs.map(_.collect {
+        case t: TempResolvedColumn if triedColumns.contains(t) => t
+      })
+      // This also goes back when the name is re-resolved to an expression of the column's own data
+      // type. That costs one more analyzer iteration when type coercion has already changed the
+      // expression, even though the plan does not change, but type coercion is redone rather than
+      // predicted from data types, so a coercion rule that depends on more than the data type of
+      // the re-resolved expression cannot keep casts made for the column.
+      if (!triedPerExpr.flatten.exists(canReResolve(_, agg))) {
+        None
+      } else {
+        val marked = exprs.zip(triedPerExpr).map {
+          case (e, Nil) => Some(e)
+          case (e, tried) => markTriedBeforeTypeCoercion(e, tried, agg)
+        }
+        if (marked.forall(_.isDefined)) Some(marked.map(_.get)) else None
+      }
+    }
+
+    private def markTriedBeforeTypeCoercion(
+        expr: Expression,
+        tried: Seq[TempResolvedColumn],
+        agg: Aggregate): Option[Expression] = {
+      val befores = tried.flatMap(_.beforeTypeCoercion)
+      if (befores.length < tried.length || befores.exists(b => !(b.host eq befores.head.host))) {
+        None
+      } else {
+        val host = befores.head.host
+        val originals = newColumnIdentitySet()
+        befores.foreach(b => originals.add(b.column))
+        withCurrentExprIds(host, expr, originals, agg).map { current =>
+          val markedHost = current.transformWithPruning(_.containsPattern(TEMP_RESOLVED_COLUMN)) {
+            case t: TempResolvedColumn if originals.contains(t) =>
+              withOrigin(t.origin)(markTried(t))
+          }
+          markedHost.foreach {
+            case t: TempResolvedColumn =>
+              t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(markedHost, t))
+            case _ =>
+          }
+          markedHost
+        }
+      }
+    }
+
+    /**
+     * Returns the recorded `host` of the current expression `expr` with the current expression
+     * IDs, which `DeduplicateRelations` can have renewed since the record. A column of `host` that
+     * is not in `tried` is replaced by its copy in `expr`, which differs from it only by rewrites
+     * of the column's child, such as renewed IDs. An attribute `host` references outside the
+     * columns, and that is not current, is replaced by the only attribute of `expr` with the same
+     * name, qualifier and data type that `host` does not reference. The columns of `tried` are
+     * re-resolved by name, so their IDs do not matter. Returns None if some attribute is still not
+     * current.
+     */
+    private def withCurrentExprIds(
+        host: Expression,
+        expr: Expression,
+        tried: util.Set[TempResolvedColumn],
+        agg: Aggregate): Option[Expression] = {
+      val copies = new util.IdentityHashMap[TempResolvedColumn, TempResolvedColumn]
+      expr.foreach {
+        case t: TempResolvedColumn =>
+          t.beforeTypeCoercion.foreach { b =>
+            if ((b.host eq host) && !tried.contains(b.column)) copies.put(b.column, t)
+          }
+        case _ =>
+      }
+      def withCopies(e: Expression): Expression = e match {
+        case t: TempResolvedColumn => Option(copies.get(t)).getOrElse(t)
+        case other => other.mapChildren(withCopies)
+      }
+      val withCurrentColumns = withCopies(host)
+
+      // Names that were not resolved when the record was taken are resolved again.
+      def resolvedReferences(e: Expression): Seq[AttributeReference] =
+        e.references.toSeq.collect { case a: AttributeReference => a }
+      val current = agg.outputSet ++ agg.child.outputSet ++ expr.references
+      val stale = resolvedReferences(withCurrentColumns).filterNot(current.contains)
+      val candidates = expr.references -- withCurrentColumns.references
+      val replacements = stale.map { a =>
+        a -> candidates.toSeq.filter { c =>
+          c.name == a.name && c.qualifier == a.qualifier && c.dataType == a.dataType
+        }
+      }
+      if (replacements.exists(_._2.length != 1) ||
+          replacements.map(_._2.head.exprId).distinct.length < replacements.length) {
+        None
+      } else {
+        val attrMap = AttributeMap(replacements.map { case (a, c) => a -> c.head })
+        // `TempResolvedColumn.references` is empty, so the attributes in columns are not replaced.
+        def withCurrentAttrs(e: Expression): Expression = e match {
+          case t: TempResolvedColumn => t
+          case a: AttributeReference => attrMap.getOrElse(a, a)
+          case other => other.mapChildren(withCurrentAttrs)
+        }
+        val result =
+          if (attrMap.isEmpty) withCurrentColumns else withCurrentAttrs(withCurrentColumns)
+        val columnsCurrent = result.collect {
+          case t: TempResolvedColumn if !tried.contains(t) => t
+        }.forall(_.child.references.subsetOf(agg.child.outputSet))
+        if (columnsCurrent && resolvedReferences(result).forall(current.contains)) {
+          Some(result)
+        } else {
+          None
+        }
+      }
+    }
+
+    /**
+     * The expression recorded when `ResolveReferences` creates a `TempResolvedColumn`, see
+     * `TempResolvedColumn.beforeTypeCoercion`, can hold a subquery that `ResolveSubquery` resolves
+     * later in the same iteration. Carries the resolved subquery into the record, keeping each
+     * column of the record the same instance, so that going back to the record doesn't analyze the
+     * subquery again. This relies on `ResolveSubquery` running before this rule with no type
+     * coercion rule in between, as type coercion can rewrite a subquery for the column's type,
+     * e.g. the plan of an IN subquery.
+     */
+    private def refreshResolvedSubqueries(plan: LogicalPlan): Unit = {
+      // A node's pattern bits are the union of its expressions' and children's bits, so only the
+      // subtrees whose bits hold both patterns can hold a record to refresh.
+      def visit(operator: LogicalPlan): Unit = {
+        if (operator.containsAllPatterns(TEMP_RESOLVED_COLUMN, PLAN_EXPRESSION)) {
+          val exprs = operator.expressions.filter(_.containsPattern(TEMP_RESOLVED_COLUMN))
+          if (exprs.exists(_.containsPattern(PLAN_EXPRESSION))) refreshResolvedSubqueries(exprs)
+          operator.children.foreach(visit)
+        }
+      }
+      if (!keepInputColumnCoercionOnReResolution) visit(plan)
+    }
+
+    private def refreshResolvedSubqueries(exprs: Seq[Expression]): Unit = {
+      val resolvedSubqueries = exprs.flatMap(_.collect {
+        case s: SubqueryExpression if s.plan.resolved => s.exprId -> s
+      }).toMap
+      if (resolvedSubqueries.nonEmpty) {
+        val refreshed = new util.IdentityHashMap[Expression, Expression]
+        def refresh(host: Expression): Expression =
+          host.transformWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+            case s: SubqueryExpression
+                if !s.plan.resolved && resolvedSubqueries.contains(s.exprId) =>
+              resolvedSubqueries(s.exprId)
+          }
+        exprs.foreach(_.foreach {
+          case t: TempResolvedColumn =>
+            t.beforeTypeCoercion.foreach { b =>
+              val newHost = refreshed.computeIfAbsent(b.host, (h: Expression) => refresh(h))
+              if (!(newHost eq b.host)) {
+                t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(newHost, b.column))
+              }
+            }
+          case _ =>
+        })
+      }
+    }
+
+    // Whether `ResolveReferences` can re-resolve the tried column `t`, e.g. to a SELECT alias, an
+    // outer reference or a session variable, also to an expression of `t`'s own data type, see
+    // `markTriedBeforeTypeCoercion`.
+    private def canReResolve(t: TempResolvedColumn, agg: Aggregate): Boolean = {
+      !resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
+        .containsPattern(TEMP_RESOLVED_COLUMN)
     }
   }
 
