@@ -17,7 +17,10 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.io.ByteArrayOutputStream
 import java.lang.{StringBuilder => JStringBuilder}
+import java.nio.{ByteBuffer, CharBuffer}
+import java.nio.charset.{CharsetDecoder, StandardCharsets}
 import java.util.Locale
 import java.util.regex.{Matcher, Pattern, PatternSyntaxException}
 
@@ -27,6 +30,7 @@ import scala.util.control.NonFatal
 
 import org.apache.commons.text.StringEscapeUtils
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
@@ -971,7 +975,7 @@ case class RegExpReplace(subject: Expression, regexp: Expression, rep: Expressio
       lastReplacementInUTF8 = r.asInstanceOf[UTF8String].clone()
       lastReplacement = lastReplacementInUTF8.toString
     }
-    RegExpUtils.replace(pattern, s.toString, lastReplacement, i.asInstanceOf[Int])
+    RegExpUtils.replace(pattern, s.asInstanceOf[UTF8String], lastReplacement, i.asInstanceOf[Int])
   }
 
   override def dataType: DataType =
@@ -1004,7 +1008,7 @@ case class RegExpReplace(subject: Expression, regexp: Expression, rep: Expressio
           $termLastReplacement = $termLastReplacementInUTF8.toString();
         }
         ${ev.value} = $regExpUtils.replace(
-          $termPattern, $subject.toString(), $termLastReplacement, $pos);
+          $termPattern, $subject, $termLastReplacement, $pos);
         $setEvNotNull
       """
     })
@@ -1477,36 +1481,228 @@ object RegExpUtils {
   /**
    * Runs the regexp_replace loop shared by RegExpReplace's eval and codegen, so the generated
    * Java is a single call rather than an inline matcher build + match/replace loop + error
-   * construction. The matcher is built here from `pattern`. `source` is returned (as a new
-   * UTF8String) when the start position is out of range; `pos` and `pattern.pattern()` (the
+   * construction. The matcher is built here from `pattern`. `source` is returned unchanged when
+   * the start position is out of range or nothing matches; `pos` and `pattern.pattern()` (the
    * original regex string) are only used to build the error message on a failed replacement.
+   *
+   * Matching runs on `source` decoded as UTF-8, where each ill-formed subsequence of bytes is
+   * one U+FFFD. If `source` is not valid UTF-8, the result is built from the bytes of `source`
+   * rather than by re-encoding the decoded string, so that the text outside the matches and the
+   * text of the groups referenced in the replacement keep their original bytes, like `replace`.
    */
   def replace(
       pattern: Pattern,
-      source: String,
+      source: UTF8String,
       replacement: String,
       pos: Int): UTF8String = {
+    val sourceString = source.toString
     val position = pos - 1
-    if (position == 0 || position < source.codePointCount(0, source.length)) {
-      val matcher = pattern.matcher(source)
-      matcher.region(source.offsetByCodePoints(0, position), source.length)
-      val result = new JStringBuilder
-      while (matcher.find()) {
-        try {
-          matcher.appendReplacement(result, replacement)
-        } catch {
-          case NonFatal(e) =>
-            // pattern.pattern() is the original regexp string: the pattern is compiled from the
-            // raw regexp without escaping (see ExpressionImplUtils.compileRegexPattern), so it
-            // round-trips exactly into the error message.
-            throw QueryExecutionErrors.invalidRegexpReplaceError(
-              source, pattern.pattern(), replacement, pos, e)
-        }
+    if (position == 0 || position < sourceString.codePointCount(0, sourceString.length)) {
+      val matcher = pattern.matcher(sourceString)
+      matcher.region(sourceString.offsetByCodePoints(0, position), sourceString.length)
+      if (!matcher.find()) {
+        source
+      } else if (source.isValid) {
+        val result = new JStringBuilder
+        do {
+          appendReplacement(matcher, result, sourceString, replacement, pos)
+        } while (matcher.find())
+        matcher.appendTail(result)
+        UTF8String.fromString(result.toString)
+      } else {
+        replaceKeepingSourceBytes(matcher, source, sourceString, replacement, pos)
       }
-      matcher.appendTail(result)
-      UTF8String.fromString(result.toString)
     } else {
-      UTF8String.fromString(source)
+      source
     }
+  }
+
+  private def appendReplacement(
+      matcher: Matcher,
+      result: JStringBuilder,
+      sourceString: String,
+      replacement: String,
+      pos: Int): Unit = {
+    try {
+      matcher.appendReplacement(result, replacement)
+    } catch {
+      case NonFatal(e) =>
+        // pattern.pattern() is the original regexp string: the pattern is compiled from the
+        // raw regexp without escaping (see ExpressionImplUtils.compileRegexPattern), so it
+        // round-trips exactly into the error message.
+        throw QueryExecutionErrors.invalidRegexpReplaceError(
+          sourceString, matcher.pattern().pattern(), replacement, pos, e)
+    }
+  }
+
+  /**
+   * The replace loop for a `source` that is not valid UTF-8, once `matcher` has found the first
+   * match: copies the unmatched spans and the referenced groups as bytes of `source`.
+   */
+  private def replaceKeepingSourceBytes(
+      matcher: Matcher,
+      source: UTF8String,
+      sourceString: String,
+      replacement: String,
+      pos: Int): UTF8String = {
+    val bytes = source.getBytes
+    val byteOffsets = charToByteOffsets(sourceString, bytes)
+    val result = new ByteArrayOutputStream(bytes.length)
+    // The text that is not copied as bytes of `source`: the replacement text, and each char of a
+    // surrogate pair that a match boundary splits (the matcher moves on by char, not by code
+    // point, e.g. after an empty match). As in the valid UTF-8 path, this text is encoded as a
+    // whole, so a lone surrogate becomes '?'.
+    val text = new JStringBuilder
+    def flushText(): Unit = {
+      result.writeBytes(text.toString.getBytes(StandardCharsets.UTF_8))
+      text.setLength(0)
+    }
+    def isInsideSurrogatePair(index: Int): Boolean = {
+      index > 0 && index < sourceString.length &&
+        Character.isHighSurrogate(sourceString.charAt(index - 1)) &&
+        Character.isLowSurrogate(sourceString.charAt(index))
+    }
+    def appendSource(startChar: Int, endChar: Int): Unit = {
+      var start = startChar
+      var end = endChar
+      if (start < end && isInsideSurrogatePair(start)) {
+        text.append(sourceString.charAt(start))
+        start += 1
+      }
+      val endsInsideSurrogatePair = start < end && isInsideSurrogatePair(end)
+      if (endsInsideSurrogatePair) {
+        end -= 1
+      }
+      if (start < end) {
+        flushText()
+        result.write(bytes, byteOffsets(start), byteOffsets(end) - byteOffsets(start))
+      }
+      if (endsInsideSurrogatePair) {
+        text.append(sourceString.charAt(end))
+      }
+    }
+    // Matcher.appendReplacement still runs for every match so that an invalid replacement fails
+    // with the same error; the text it builds is not used.
+    val unused = new JStringBuilder
+    var appendPosition = 0
+    do {
+      unused.setLength(0)
+      appendReplacement(matcher, unused, sourceString, replacement, pos)
+      appendSource(appendPosition, matcher.start())
+      appendExpandedReplacement(matcher, replacement, text, appendSource)
+      appendPosition = matcher.end()
+    } while (matcher.find())
+    appendSource(appendPosition, sourceString.length)
+    flushText()
+    UTF8String.fromBytes(result.toByteArray)
+  }
+
+  /**
+   * Writes the replacement for the current match of `matcher`, with the syntax of
+   * `Matcher.appendReplacement`: `$n` and `${name}` reference a group, and a backslash escapes
+   * the next character. The literal text goes to `literal`, and each group is written by
+   * `appendGroup`, given its char range. `Matcher.appendReplacement` must already have accepted
+   * `replacement` for this match.
+   */
+  private def appendExpandedReplacement(
+      matcher: Matcher,
+      replacement: String,
+      literal: JStringBuilder,
+      appendGroup: (Int, Int) => Unit): Unit = {
+    def isDigit(c: Char): Boolean = c >= '0' && c <= '9'
+    var cursor = 0
+    while (cursor < replacement.length) {
+      val c = replacement.charAt(cursor)
+      if (c == '\\') {
+        literal.append(replacement.charAt(cursor + 1))
+        cursor += 2
+      } else if (c == '$') {
+        val (groupStart, groupEnd) = if (replacement.charAt(cursor + 1) == '{') {
+          val nameEnd = replacement.indexOf('}', cursor)
+          val name = replacement.substring(cursor + 2, nameEnd)
+          cursor = nameEnd + 1
+          (matcher.start(name), matcher.end(name))
+        } else {
+          // The first digit is always part of the group number, and each next digit is too as
+          // long as the number stays a valid group.
+          var group = replacement.charAt(cursor + 1) - '0'
+          cursor += 2
+          while (cursor < replacement.length && isDigit(replacement.charAt(cursor)) &&
+              group * 10 + (replacement.charAt(cursor) - '0') <= matcher.groupCount()) {
+            group = group * 10 + (replacement.charAt(cursor) - '0')
+            cursor += 1
+          }
+          (matcher.start(group), matcher.end(group))
+        }
+        if (groupStart != -1) {
+          appendGroup(groupStart, groupEnd)
+        }
+      } else {
+        literal.append(c)
+        cursor += 1
+      }
+    }
+  }
+
+  /**
+   * Maps each char index of `decoded`, which is `new String(bytes, UTF_8)`, and its length to
+   * the offset in `bytes` where that char's encoding starts. The decoder replaces each
+   * ill-formed subsequence of 1 to 3 bytes with one U+FFFD, so a U+FFFD that is not encoded as
+   * EF BF BD in `bytes` is measured with the decoder itself.
+   */
+  private def charToByteOffsets(decoded: String, bytes: Array[Byte]): Array[Int] = {
+    lazy val decoder = StandardCharsets.UTF_8.newDecoder()
+    val offsets = new Array[Int](decoded.length + 1)
+    var charIndex = 0
+    var byteIndex = 0
+    while (charIndex < decoded.length) {
+      offsets(charIndex) = byteIndex
+      val c = decoded.charAt(charIndex)
+      if (Character.isHighSurrogate(c)) {
+        // A surrogate pair, decoded from a 4-byte sequence.
+        offsets(charIndex + 1) = byteIndex
+        charIndex += 2
+        byteIndex += 4
+      } else {
+        byteIndex += (if (c < 0x80) {
+          1
+        } else if (c < 0x800) {
+          2
+        } else if (c != 0xFFFD || isEncodedReplacementCharacter(bytes, byteIndex)) {
+          3
+        } else {
+          malformedInputLength(decoder, bytes, byteIndex)
+        })
+        charIndex += 1
+      }
+    }
+    offsets(decoded.length) = byteIndex
+    offsets
+  }
+
+  private def isEncodedReplacementCharacter(bytes: Array[Byte], offset: Int): Boolean = {
+    offset + 2 < bytes.length && bytes(offset) == 0xEF.toByte &&
+      bytes(offset + 1) == 0xBF.toByte && bytes(offset + 2) == 0xBD.toByte
+  }
+
+  /**
+   * The length of the malformed input at `offset` in `bytes`, which the UTF-8 decoder replaces
+   * with one U+FFFD. `new String(bytes, UTF_8)` replaces exactly the malformed input that the
+   * charset's decoder reports, which is not always the maximal subpart of Table 3-7 of the
+   * Unicode Standard (e.g. ED A0 at the end of the input is one malformed input), so this asks
+   * the decoder instead of following the table. The decoder decides within 4 bytes.
+   */
+  private def malformedInputLength(
+      decoder: CharsetDecoder,
+      bytes: Array[Byte],
+      offset: Int): Int = {
+    decoder.reset()
+    val input = ByteBuffer.wrap(bytes, offset, math.min(4, bytes.length - offset))
+    val result = decoder.decode(input, CharBuffer.allocate(2), true)
+    if (!result.isMalformed) {
+      throw SparkException.internalError(
+        s"Expected malformed UTF-8 input at offset $offset, but the decoder returned $result.")
+    }
+    result.length
   }
 }
