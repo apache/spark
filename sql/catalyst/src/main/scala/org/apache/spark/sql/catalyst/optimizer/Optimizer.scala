@@ -2798,31 +2798,29 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * The conjuncts `a = literal` of the conditions of the Filters in `plan` that reach its output
-   * as they are: through operators that output rows of their child, or of a join side, with the
-   * column itself, which a projection or an aggregate keeps by its attribute. Under any other
-   * operator, e.g. a union or an expand, there are none.
+   * The conjuncts `a = literal` of the conditions of the Filters in `plan` that hold for its
+   * output rows: those below operators that output rows of their child, or of a join side that
+   * is not null-extended. A projection or an aggregate that does not keep `a` as it is outputs
+   * another attribute, which a condition above cannot refer to as `a`. Under any other operator,
+   * e.g. a union or an expand, there are none.
    */
-  private def writtenBindings(plan: LogicalPlan): Seq[Expression] = {
-    val bindings = plan match {
-      case Filter(condition, child) =>
-        splitConjunctivePredicates(condition).filter {
-          case EqualTo(_: Attribute, _: Literal) | EqualTo(_: Literal, _: Attribute) => true
-          case _ => false
-        } ++ writtenBindings(child)
-      case Join(left, right, joinType, _, _) => joinType match {
-        case _: InnerLike => writtenBindings(left) ++ writtenBindings(right)
-        case LeftSemi | LeftAnti | LeftOuter | _: ExistenceJoin => writtenBindings(left)
-        case RightOuter => writtenBindings(right)
-        case _ => Nil
-      }
-      case _: Project | _: Aggregate | _: Window | _: Sort | _: GlobalLimit | _: LocalLimit |
-          _: Sample | _: Repartition | _: RepartitionByExpression | _: SubqueryAlias |
-          _: Generate | _: Deduplicate =>
-        plan.children.flatMap(writtenBindings)
+  private def writtenBindings(plan: LogicalPlan): Seq[Expression] = plan match {
+    case Filter(condition, child) =>
+      splitConjunctivePredicates(condition).filter {
+        case EqualTo(_: Attribute, _: Literal) | EqualTo(_: Literal, _: Attribute) => true
+        case _ => false
+      } ++ writtenBindings(child)
+    case Join(left, right, joinType, _, _) => joinType match {
+      case _: InnerLike => writtenBindings(left) ++ writtenBindings(right)
+      case LeftSemi | LeftAnti | LeftOuter | _: ExistenceJoin => writtenBindings(left)
+      case RightOuter => writtenBindings(right)
       case _ => Nil
     }
-    bindings.filter(_.references.subsetOf(plan.outputSet))
+    case _: Project | _: Aggregate | _: Window | _: Sort | _: GlobalLimit | _: LocalLimit |
+        _: Sample | _: Repartition | _: RepartitionByExpression | _: SubqueryAlias |
+        _: Generate | _: Deduplicate =>
+      plan.children.flatMap(writtenBindings)
+    case _ => Nil
   }
 
   /**

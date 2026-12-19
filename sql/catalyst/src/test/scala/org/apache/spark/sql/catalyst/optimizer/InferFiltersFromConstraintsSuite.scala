@@ -1125,6 +1125,19 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val boundKey = rel.where(d === 1.0).groupBy(d)(d, max(y).as("y"), max(w).as("w")).analyze
     val Seq(d6, y6, w6) = boundKey.output
     assert(isRescued(boundKey.where((failable(y6) && d6 > 5.0) || w6 > 0).analyze, w6 > 0))
+    // A binding of the null-extended side of an outer join does not hold for its rows: with
+    // `k = 5` on the right of a left outer join, `(failable AND coalesce(k, 0) < 3) OR id >= 3`
+    // holds for a left row without a match and with id < 3 where `failable` does, while `id >= 3`
+    // would drop it. With an inner join, it is used.
+    val lj = LocalRelation($"y".double, $"id".long, $"lk".long)
+    val rj = LocalRelation($"rk".long, $"k".long)
+    val Seq(ly, lid, lk) = lj.output
+    val Seq(rk, k) = rj.output
+    def overJoin(joinType: JoinType): LogicalPlan = lj.join(rj.where(k === 5L), joinType,
+      Some(lk === rk)).where((failable(ly) && Coalesce(Seq(k, Literal(0L))) < 3L) || lid >= 3L)
+      .analyze
+    assert(!isRescued(overJoin(LeftOuter), lid >= 3L))
+    assert(isRescued(overJoin(Inner), lid >= 3L))
     // A constraint of the child that is not a binding is not simplified, while the same one
     // written in the condition is.
     val below = rel.where((failable(y) && d > 5.0) || w > 0).select(d, y, w, Rand(1).as("r"))
