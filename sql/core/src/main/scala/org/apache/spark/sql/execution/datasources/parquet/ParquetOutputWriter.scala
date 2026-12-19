@@ -20,12 +20,14 @@ package org.apache.spark.sql.execution.datasources.parquet
 import java.lang.reflect.Field
 
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.mapreduce._
 import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetOutputFormat, ParquetRecordWriter}
 import org.apache.parquet.io.PositionOutputStream
 
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.OutputWriter
 import org.apache.spark.util.Utils
@@ -49,7 +51,7 @@ class ParquetOutputWriter(val path: String, context: TaskAttemptContext)
   }
 }
 
-private object ParquetOutputWriter {
+private object ParquetOutputWriter extends Logging {
   private def accessible(field: Field): Field = {
     field.setAccessible(true)
     field
@@ -72,7 +74,12 @@ private object ParquetOutputWriter {
     fields.foreach { case (internalWriterField, fileWriterField, abortedField, outField) =>
       val fileWriter = fileWriterField.get(internalWriterField.get(recordWriter))
       if (abortedField.getBoolean(fileWriter)) {
-        outField.get(fileWriter).asInstanceOf[PositionOutputStream].close()
+        try {
+          outField.get(fileWriter).asInstanceOf[PositionOutputStream].close()
+        } catch {
+          case NonFatal(e) =>
+            logWarning(log"Failed to close the output stream of an aborted Parquet writer", e)
+        }
       }
     }
   }

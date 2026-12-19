@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import java.io.ByteArrayInputStream
+import java.io.{ByteArrayInputStream, IOException}
 import java.math.{BigDecimal => JBigDecimal}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
@@ -2886,6 +2886,32 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62917: Close all concurrent writers when an aborted stream fails to close") {
+    Seq(0, 1).foreach { failing =>
+      withSQLConf(
+        "fs.file.impl" -> classOf[CloseFailingFileSystem].getName,
+        "fs.file.impl.disable.cache" -> "true",
+        CloseFailingFileSystem.FAILING_PATH_KEY -> s"/p=$failing/",
+        SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "2",
+        SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+        withTempPath { dir =>
+          val df = Seq(
+            (0, java.sql.Date.valueOf("2020-01-01")),
+            (1, java.sql.Date.valueOf("2020-01-01")),
+            (failing, java.sql.Date.valueOf("1001-01-01"))).toDF("p", "dt").coalesce(1)
+          val e = intercept[SparkException] {
+            df.write.partitionBy("p").parquet(dir.getCanonicalPath)
+          }
+          assert(e.getCause.isInstanceOf[SparkUpgradeException])
+          val streams = OutputStreamTrackingFileSystem.closedByPath.asScala
+            .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+          assert(streams.size == 2)
+          assert(streams.filterNot(_._2).isEmpty)
+        }
+      }
+    }
+  }
+
   private def binaryCaptureSchema: StructType = new StructType()
     .add("value", BinaryType)
     .add("elements", ArrayType(BinaryType))
@@ -3027,6 +3053,34 @@ class OutputStreamTrackingFileSystem extends LocalFileSystem {
 
 object OutputStreamTrackingFileSystem {
   val closedByPath = new ConcurrentHashMap[Path, Boolean]()
+}
+
+/** A tracking file system whose streams fail after closing when their path has the given part. */
+class CloseFailingFileSystem extends OutputStreamTrackingFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    if (f.toString.contains(getConf.get(CloseFailingFileSystem.FAILING_PATH_KEY))) {
+      new FSDataOutputStream(out, null) {
+        override def close(): Unit = {
+          super.close()
+          throw new IOException(s"Failed to close $f")
+        }
+      }
+    } else {
+      out
+    }
+  }
+}
+
+object CloseFailingFileSystem {
+  val FAILING_PATH_KEY = "test.closeFailingFileSystem.failingPath"
 }
 
 case class VerifyNoAdditionalScanOutputExec(override val child: SparkPlan) extends UnaryExecNode {
