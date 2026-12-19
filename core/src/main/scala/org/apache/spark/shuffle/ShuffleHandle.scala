@@ -40,7 +40,8 @@ abstract class ShuffleHandle(val shuffleId: Int) extends Serializable {
    * The driver reads it once, when it registers the shuffle and before any map output is
    * written. Later loss handling and task-set checks use that recorded value.
    *
-   * TODO(SPARK-59806, SPARK-59807): executor retirement (`SparkContext.executorHoldSupported`,
+   * Dynamic allocation's shuffle tracking also uses this value.
+   * TODO(SPARK-59807): executor retirement (`SparkContext.executorHoldSupported`,
    * `ExecutorAllocationManager`) still reads only the global flag.
    */
   def reliablyStored: Optional[java.lang.Boolean] = Optional.empty()
