@@ -70,6 +70,7 @@ from pyspark.testing.sqlutils import (
     ReusedSQLTestCase,
 )
 from pyspark.testing.utils import (
+    PySparkErrorTestUtils,
     eventually,
     have_pyarrow,
     pyarrow_requirement_message,
@@ -175,7 +176,7 @@ class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
 
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
-class PythonDataSourceLookupPlanningTests(unittest.TestCase):
+class PythonDataSourceLookupPlanningTests(PySparkErrorTestUtils, unittest.TestCase):
     """
     Tests of the driver-side lookup planning, run without a Spark session: the lookup support of a
     class, which registration reads with `_lookup_support`, and the lookup planning of
@@ -523,10 +524,10 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
                 [self._candidate("=", "id")],
                 filter_pushdown=False,
             )
-        self.assertEqual(pe.exception.getCondition(), "DATA_SOURCE_PUSHDOWN_DISABLED")
-        self.assertEqual(
-            pe.exception.getMessageParameters(),
-            {
+        self.check_error(
+            exception=pe.exception,
+            errorClass="DATA_SOURCE_PUSHDOWN_DISABLED",
+            messageParameters={
                 "type": "FilteringReader",
                 "method": "pushFilters",
                 "conf": "spark.sql.python.filterPushdown.enabled",
@@ -634,7 +635,15 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
                     check_pushdown_not_disabled(
                         LimitingReader(), enable_filter_pushdown=True, enable_limit_pushdown=False
                     )
-                self.assertEqual(pe.exception.getMessageParameters()["method"], "pushLimit")
+                self.check_error(
+                    exception=pe.exception,
+                    errorClass="DATA_SOURCE_PUSHDOWN_DISABLED",
+                    messageParameters={
+                        "type": "LimitingReader",
+                        "method": "pushLimit",
+                        "conf": "spark.sql.python.limitPushdown.enabled",
+                    },
+                )
                 check_pushdown_not_disabled(LimitingReader(), enable_filter_pushdown=False)
 
     def test_plan_lookup_reports_the_request_size(self):
@@ -671,7 +680,7 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
                 {
                     "method": "DataSource.lookupReader()",
                     "type": "object",
-                    "expected": "a DataSourceLookupReader",
+                    "expected": "DataSourceLookupReader",
                 },
             ),
         )
@@ -687,17 +696,27 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
             ({0}, "set"),
             (0, "int"),
             # A string is a sequence, of strings.
-            ("0", "str holding str"),
+            ("0", ("str", "str")),
             # A bool is an int in Python, but not a position.
-            ([True], "list holding bool"),
-            ([0, None], "list holding NoneType"),
-            ((0.0,), "tuple holding float"),
-            ([EqualTo(("id",), 1)], "list holding EqualTo"),
+            ([True], ("list", "bool")),
+            ([0, None], ("list", "NoneType")),
+            ((0.0,), ("tuple", "float")),
+            ([EqualTo(("id",), 1)], ("list", "EqualTo")),
         ]:
             if isinstance(expected, str):
                 expected = (
                     "INVALID_RESULT_TYPE",
-                    {"method": method, "type": expected, "expected": "a sequence of ints"},
+                    {"method": method, "type": expected, "expected": "Sequence[int]"},
+                )
+            elif not isinstance(expected[1], dict):
+                expected = (
+                    "INVALID_RESULT_ELEMENT_TYPE",
+                    {
+                        "method": method,
+                        "type": expected[0],
+                        "elementType": expected[1],
+                        "expected": "Sequence[int]",
+                    },
                 )
             with self.subTest(selection=selection):
                 self.assertEqual(
@@ -722,7 +741,7 @@ class PythonDataSourceLookupPlanningTests(unittest.TestCase):
                     self._contract_violation(SizedReader(value), candidates),
                     (
                         "INVALID_RESULT_TYPE",
-                        {"method": method, "type": type(value).__name__, "expected": "an int"},
+                        {"method": method, "type": type(value).__name__, "expected": "int"},
                     ),
                 )
         self.assertEqual(
