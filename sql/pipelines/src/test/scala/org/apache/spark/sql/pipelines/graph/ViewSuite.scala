@@ -18,6 +18,7 @@ package org.apache.spark.sql.pipelines.graph
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryRelationCatalog, InMemoryTableCatalog, ViewCatalog}
 import org.apache.spark.sql.pipelines.common.FlowStatus
 import org.apache.spark.sql.pipelines.logging.EventLevel
 import org.apache.spark.sql.pipelines.utils.ExecutionTest
@@ -25,6 +26,9 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 class ViewSuite extends ExecutionTest with SharedSparkSession {
   private val externalTable1Ident = fullyQualifiedIdentifier("external_t1")
+
+  private val viewCatalogName = "view_cat"
+  private val salesSchema = "sales"
 
   override def beforeEach(): Unit = {
     super.beforeEach()
@@ -352,6 +356,108 @@ class ViewSuite extends ExecutionTest with SharedSparkSession {
       Seq(1L, 2L, 3L).toDF()
     )
 
+  }
+
+  namedGridTest("SPARK-62739: persisted view is created in the catalog")(Map(
+    "named in the view identifier" ->
+      s"CREATE VIEW $viewCatalogName.$salesSchema.daily_totals AS SELECT * FROM range(1, 4);",
+    "set by SET CATALOG" ->
+      s"""SET CATALOG $viewCatalogName;
+         |USE DATABASE $salesSchema;
+         |CREATE VIEW daily_totals AS SELECT * FROM range(1, 4);""".stripMargin
+  )) { sqlText =>
+    val session = spark
+    import session.implicits._
+
+    withTestCatalog(viewCatalogName, classOf[InMemoryRelationCatalog]) {
+      runPipeline(sqlText)
+
+      val catalog = spark.sessionState.catalogManager.catalog(viewCatalogName)
+        .asInstanceOf[ViewCatalog]
+      assert(catalog.viewExists(Identifier.of(Array(salesSchema), "daily_totals")))
+      assert(!spark.sessionState.catalog.databaseExists(salesSchema))
+      checkAnswer(
+        spark.sql(s"SELECT * FROM $viewCatalogName.$salesSchema.daily_totals"),
+        Seq(1L, 2L, 3L).toDF()
+      )
+    }
+  }
+
+  test("SPARK-62739: persisted view in a catalog without view support fails") {
+    val tableOnlyCatalogName = "table_only_cat"
+    withTestCatalog(tableOnlyCatalogName, classOf[InMemoryTableCatalog]) {
+      val updateContext = runPipeline(
+        s"CREATE VIEW $tableOnlyCatalogName.$salesSchema.daily_totals AS SELECT * FROM range(1, 4);"
+      )
+      assertFlowProgressEvent(
+        updateContext.eventBuffer,
+        TableIdentifier("daily_totals", Option(salesSchema), Option(tableOnlyCatalogName)),
+        expectedFlowStatus = FlowStatus.FAILED,
+        expectedEventLevel = EventLevel.ERROR,
+        errorChecker = {
+          case e: AnalysisException => e.getCondition == "MISSING_CATALOG_ABILITY.VIEWS"
+          case _ => false
+        }
+      )
+    }
+  }
+
+  namedGridTest("SPARK-62739: a rerun leaves an existing persisted view unchanged")(Map(
+    "spark_catalog" -> None,
+    viewCatalogName -> Some(viewCatalogName)
+  )) { viewCatalog =>
+    val session = spark
+    import session.implicits._
+
+    // Known limitation: the view is created only if it does not exist yet, so a changed
+    // definition is not applied on a later run.
+    val viewName = viewCatalog.fold(fullyQualifiedIdentifier("daily_totals").quotedString)(
+      c => s"$c.$salesSchema.daily_totals")
+    def storedViewText(): String = viewCatalog match {
+      case None =>
+        spark.sessionState.catalog.getTableMetadata(fullyQualifiedIdentifier("daily_totals"))
+          .viewText.get
+      case Some(c) =>
+        spark.sessionState.catalogManager.catalog(c).asInstanceOf[ViewCatalog]
+          .loadView(Identifier.of(Array(salesSchema), "daily_totals")).queryText()
+    }
+    def runTwice(): Unit = {
+      runPipeline(s"CREATE VIEW $viewName AS SELECT * FROM range(1, 4);")
+      val firstText = storedViewText()
+      assert(firstText.contains("range(1, 4)"))
+      runPipeline(s"CREATE VIEW $viewName AS SELECT * FROM range(1, 9);")
+      assert(storedViewText() == firstText)
+      checkAnswer(spark.sql(s"SELECT * FROM $viewName"), Seq(1L, 2L, 3L).toDF())
+    }
+
+    viewCatalog match {
+      case Some(c) => withTestCatalog(c, classOf[InMemoryRelationCatalog])(runTwice())
+      case None => runTwice()
+    }
+  }
+
+  /** Runs a pipeline defined by `sqlText` to completion. */
+  private def runPipeline(sqlText: String): TestPipelineUpdateContext = {
+    val updateContext =
+      TestPipelineUpdateContext(spark, unresolvedDataflowGraphFromSql(sqlText), storageRoot)
+    updateContext.pipelineExecution.startPipeline()
+    updateContext.pipelineExecution.awaitCompletion()
+    updateContext
+  }
+
+  /**
+   * Registers `catalogClass` as catalog `catalogName` with a `sales` schema, runs `body`, then
+   * removes the catalog.
+   */
+  private def withTestCatalog(catalogName: String, catalogClass: Class[_])(body: => Unit): Unit = {
+    spark.conf.set(s"spark.sql.catalog.$catalogName", catalogClass.getName)
+    try {
+      spark.sql(s"CREATE NAMESPACE $catalogName.$salesSchema")
+      body
+    } finally {
+      spark.sessionState.catalogManager.reset()
+      spark.conf.unset(s"spark.sql.catalog.$catalogName")
+    }
   }
 
   private def verifyPersistedViewMetadata(
