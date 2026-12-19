@@ -5435,6 +5435,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val ENABLE_GAP_FILL_CODEGEN =
+    buildConf("spark.sql.codegen.gapFill.enabled")
+      .internal()
+      .doc("When true, the rows that GAP FILL adds can be made in whole-stage code generation " +
+        s"(${WHOLESTAGE_CODEGEN_ENABLED.key} must also be true). When false, they are always " +
+        "made interpreted. Both make the rows of one input row one at a time.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val MAX_NESTED_VIEW_DEPTH =
     buildConf("spark.sql.view.maxNestedViewDepth")
       .internal()
@@ -7495,10 +7506,8 @@ object SQLConf {
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
       .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
-        "GAP FILL queries are rejected during analysis. When true, they are analyzed, and " +
-        "until GapFillRows and GapFillNeighbors can execute, a query that passes analysis is " +
-        "rejected when it is planned, unless the optimizer removes the GAP FILL, as it does " +
-        "under LIMIT 0.")
+        "GAP FILL queries are rejected during analysis. When true, a GAP FILL with a BFILL or " +
+        "LINEAR column is still rejected when it is planned.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)

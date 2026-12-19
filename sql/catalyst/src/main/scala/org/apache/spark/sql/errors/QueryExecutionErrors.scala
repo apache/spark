@@ -4071,6 +4071,24 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = "")
   }
 
+  def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "DATETIME_OVERFLOW",
+      messageParameters = Map("operation" -> "compute GAP FILL bin starts"),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def gapFillTooManyRowsError(numRows: Long, context: QueryContext): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "GAP_FILL_TOO_MANY_ROWS",
+      messageParameters = Map(
+        "numRows" -> numRows.toString,
+        "limit" -> ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toString),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
   def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
