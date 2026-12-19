@@ -1159,11 +1159,13 @@ class SparkSqlAstBuilder extends AstBuilder {
     withOrigin(ctx.body) {
       visitBeginEndCompoundBlockImpl(ctx.body, new SqlScriptingParsingContext)
     }
-    withIdentClause(ctx.identifierReference(), nameParts => {
-      CreateProcedure(
-        UnresolvedIdentifier(nameParts), paramText, paramSchema, Some(source(ctx.body)),
-        comment, collation, deterministic, language, ctx.EXISTS != null, ctx.REPLACE != null)
-    })
+    // Resolve an IDENTIFIER() name in the child, as DROP PROCEDURE does, so that the statement
+    // stays a CreateProcedure.
+    CreateProcedure(
+      withIdentClause(ctx.identifierReference(),
+        createUnresolvedIdentifier(ctx.identifierReference(), _)),
+      paramText, paramSchema, Some(source(ctx.body)),
+      comment, collation, deterministic, language, ctx.EXISTS != null, ctx.REPLACE != null)
   }
 
   /**

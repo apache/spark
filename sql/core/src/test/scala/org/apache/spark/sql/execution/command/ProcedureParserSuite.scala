@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.command
 
-import org.apache.spark.sql.catalyst.analysis.{AnalysisTest, UnresolvedIdentifier}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisTest, PlanWithUnresolvedIdentifier, UnresolvedIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{LanguageSQL, StoredProcedureArg}
 import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.parser.{NamedParameterContext, ParseException, PositionalParameterContext}
@@ -336,6 +336,15 @@ class ProcedureParserSuite extends AnalysisTest {
         PositionalParameterContext(Seq(Literal(7)))).asInstanceOf[CreateProcedure]
       assert(!positional.codeLiteral.get.contains("?") && positional.codeLiteral.get.contains("7"))
     }
+  }
+
+  test("CREATE PROCEDURE with an IDENTIFIER() name stays a CreateProcedure") {
+    val plan = parseProcedure(
+      "CREATE PROCEDURE IDENTIFIER('p' || '1')() BEGIN SELECT 1; END")
+    assert(plan.child.isInstanceOf[PlanWithUnresolvedIdentifier])
+    // A literal name is resolved by the parser.
+    assert(parseProcedure("CREATE PROCEDURE IDENTIFIER('s.p')() BEGIN SELECT 1; END").child ==
+      UnresolvedIdentifier(Seq("s", "p")))
   }
 
   test("parameter data types use the catalyst type parser") {
