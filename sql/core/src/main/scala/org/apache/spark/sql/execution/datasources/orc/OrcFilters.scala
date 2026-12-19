@@ -263,7 +263,8 @@ private[sql] object OrcFilters extends OrcFiltersBase {
     def getType(attribute: String): PredicateLeaf.Type =
       getPredicateLeafType(dataTypeMap(attribute).fieldType)
 
-    // IsNull and IsNotNull have no value, so they don't depend on `acceptsValue`.
+    // IsNull, IsNotNull and `<=> NULL` don't depend on `acceptsValue`: the first two have no
+    // value, and `<=> NULL` is exact at every precision.
     def canPushValue(attribute: String): Boolean =
       dataTypeMap.contains(attribute) && acceptsValue(attribute)
 
@@ -289,13 +290,36 @@ private[sql] object OrcFilters extends OrcFiltersBase {
     // call is mandatory. ORC `SearchArgument` builder requires that all leaf predicates must be
     // wrapped by a "parent" predicate (`And`, `Or`, or `Not`).
     expression match {
+      // A runtime scalar subquery can give a null value (SPARK-43402). A comparison with it is
+      // never TRUE, so it is not pushed. `<=> NULL` can be TRUE, so it is pushed as IS NULL.
+      case EqualTo(_, null) | LessThan(_, null) | LessThanOrEqual(_, null) |
+           GreaterThan(_, null) | GreaterThanOrEqual(_, null) => None
+
+      case EqualNullSafe(name, null) if dataTypeMap.contains(name) =>
+        Some(builder.startAnd()
+          .isNull(dataTypeMap(name).fieldName, getType(name)).end())
+
+      // SPARK-59605: NULLs in an IN list are inert (`x IN (.., NULL)` matches the same rows as IN
+      // on the non-null values). A null literal fails castLiteralValue for some types and ORC's
+      // predicate evaluation for others, so the NULLs are dropped. (Parquet instead keeps the NULL
+      // as a set or equality member.) An empty or all-NULL list leaves nothing to push.
+      // Under Not(In), NOT(IN(non-nulls)) is over-inclusive but safe because ORC pushdown is
+      // advisory and Spark re-applies the full predicate after the scan.
+      case In(name, values) if values.isEmpty || values.contains(null) =>
+        val nonNullValues = values.filter(_ != null)
+        if (nonNullValues.isEmpty) {
+          None
+        } else {
+          buildLeafSearchArgument(dataTypeMap, In(name, nonNullValues), builder, acceptsValue)
+        }
+
       case EqualTo(name, value) if isTimestamp(name) =>
         val (lower, upper) = timestampRange(value)
         Some(builder.startAnd()
           .between(dataTypeMap(name).fieldName, getType(name), lower, upper).end())
 
       // Unlike BETWEEN, `<=>` is never null, so `NOT (ts <=> v)` holds for the null values. A null
-      // `v` stays with the case below, which ORC does not use to skip anything.
+      // `v` is pushed as IS NULL above.
       case EqualNullSafe(name, value) if isTimestamp(name) && value != null =>
         val (lower, upper) = timestampRange(value)
         Some(builder.startAnd()

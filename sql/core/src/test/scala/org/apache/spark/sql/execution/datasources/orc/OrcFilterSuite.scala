@@ -605,7 +605,8 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
             LessThanOrEqual(name, value),
             GreaterThan(name, value),
             GreaterThanOrEqual(name, value),
-            In(name, Array[Any](value))
+            In(name, Array[Any](value)),
+            In(name, Array[Any](value, null))
           ).foreach { filter =>
             assert(createFilter(filter).isDefined === (readPrecision >= filePrecision),
               s"$filter, $clue")
@@ -883,6 +884,46 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
         )
       )
     ).toImmutableArraySeq).isEmpty)
+  }
+
+  test("SPARK-59605: null literals in pushed filters do not fail SearchArgument creation") {
+    import org.apache.spark.sql.sources._
+    val schema = StructType(Array(
+      StructField("a", IntegerType, nullable = true),
+      StructField("s", StringType, nullable = true),
+      StructField("ts", TimestampType, nullable = true)))
+
+    def sarg(filter: Filter): Option[String] =
+      OrcFilters.createFilter(schema, Array(filter).toImmutableArraySeq)
+        .map(_.asInstanceOf[SearchArgumentImpl].toOldString)
+
+    // NULLs in an IN list are dropped and the non-null values are pushed.
+    assert(sarg(In("a", Array[Any](1, 3, null))) === Some("leaf-0 = (IN a 1 3), expr = leaf-0"))
+    assert(sarg(Not(In("a", Array[Any](1, 3, null)))) ===
+      Some("leaf-0 = (IN a 1 3), expr = (not leaf-0)"))
+    assert(sarg(In("s", Array[Any]("a", null))) === Some("leaf-0 = (IN s a), expr = leaf-0"))
+    // A TimestampType IN is pushed as BETWEEN ranges and drops NULLs the same way.
+    val ts = Timestamp.valueOf("2020-05-25 10:11:12")
+    assert(sarg(In("ts", Array[Any](ts, null))) === sarg(In("ts", Array[Any](ts))))
+    assert(sarg(In("ts", Array[Any](ts))).exists(_.contains("BETWEEN ts")))
+
+    Seq("a", "ts").foreach { name =>
+      // An all-NULL or empty IN list has nothing to push.
+      assert(sarg(In(name, Array[Any](null))).isEmpty)
+      assert(sarg(Not(In(name, Array[Any](null)))).isEmpty)
+      assert(sarg(In(name, Array.empty[Any])).isEmpty)
+
+      // A null comparison value is not pushed; `<=> null` is pushed as IS NULL.
+      Seq(
+        EqualTo(name, null), LessThan(name, null), LessThanOrEqual(name, null),
+        GreaterThan(name, null), GreaterThanOrEqual(name, null)).foreach { filter =>
+        assert(sarg(filter).isEmpty, s"$filter should not be pushed")
+      }
+      assert(sarg(EqualNullSafe(name, null)) === sarg(IsNull(name)))
+      assert(sarg(EqualNullSafe(name, null)).isDefined)
+    }
+    // A `<=> NULL` on a column outside the ORC schema is not pushed.
+    assert(sarg(EqualNullSafe("missing", null)).isEmpty)
   }
 
   test("SPARK-27160: Fix casting of the DecimalType literal") {
