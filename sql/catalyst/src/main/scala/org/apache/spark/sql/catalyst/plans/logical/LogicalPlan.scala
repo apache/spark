@@ -342,20 +342,10 @@ trait UnaryNode extends LogicalPlan with UnaryLike[LogicalPlan] {
         allConstraints += EqualNullSafe(a.toAttribute, l)
       case a @ Alias(e, _) if e.deterministic =>
         // For every alias in `projectList`, replace the reference in constraints by its attribute.
-        // A part that is only equal to `e` up to the sign of a zero can give another value, so
-        // the result is marked as inexact.
-        allConstraints ++= allConstraints.map { c =>
-          var inexact = false
-          val rewritten = c transform {
-            case expr: Expression if expr.semanticEquals(e) =>
-              inexact ||= ConstraintHelper.maySignDiffer(expr, e)
-              a.toAttribute
-          }
-          if (inexact && !rewritten.isInstanceOf[Attribute]) {
-            rewritten.setTagValue(ConstraintHelper.INEXACT_SUBSTITUTION, ())
-          }
-          rewritten
-        }
+        allConstraints ++= allConstraints.map(_ transform {
+          case expr: Expression if expr.semanticEquals(e) =>
+            a.toAttribute
+        })
         allConstraints += EqualNullSafe(e, a.toAttribute)
       case _ => // Don't change.
     }

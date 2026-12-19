@@ -62,21 +62,18 @@ trait QueryPlanConstraints extends ConstraintHelper { self: LogicalPlan =>
 
 private[catalyst] object ConstraintHelper {
   /**
-   * Marks a constraint that may not hold for a row where an operator tells two equal values
-   * apart, as it was built by replacing a value with one that is only equal to it: a value of a
-   * type with a FLOAT or DOUBLE in it that is not a scalar zero, or an attribute through an
-   * equality of values of such a type, e.g. `a = b` for DOUBLE `a` and `b` (SPARK-61139), or a
-   * part that an alias replaced while only equal to it up to the sign of a zero (see
-   * `UnaryNode.getAllValidConstraints`). A union marks a constraint that it keeps from its
-   * children if it has marks in either of them. A constraint inferred from a marked one is marked
-   * too, as a rewrite of an expression keeps its tags. The mark is on the constraint itself, and
-   * not on what it holds. A constraint that is added to the plan as a filter keeps its mark.
+   * Marks a constraint that [[ConstraintHelper]] inferred by replacing a value with one that is
+   * only equal to it, so that the constraint may not hold for a row where an operator tells the
+   * two apart: a value of a type with a FLOAT or DOUBLE in it that is not a scalar zero, or an
+   * attribute through an equality of values of such a type, e.g. `a = b` for DOUBLE `a` and `b`
+   * (SPARK-61139). A constraint inferred from a marked one is marked too, as a rewrite of an
+   * expression keeps its tags. The mark is on the constraint itself, and not on what it holds.
    *
    * Only the rescue of `InferFiltersFromConstraints` reads the mark. It simplifies only the
-   * constraints that a condition gives from its own conjuncts and the bindings below it, and
-   * leaves out a marked binding, so a rule that builds a constraint from others without its mark
-   * does not lead it to simplify one that it should leave alone. A rewrite can copy a mark onto a
-   * part that the marked constraint shares with the plan, e.g. `y > 1.0` that
+   * constraints that a condition gives from its own conjuncts and the bindings written below it,
+   * so a rule that builds a constraint from others without the mark does not lead it to simplify
+   * one that it should leave alone. A rewrite can copy a mark onto a part that the marked
+   * constraint shares with the plan, e.g. `y > 1.0` that
    * [[org.apache.spark.sql.catalyst.optimizer.BooleanSimplification]] gives for
    * `FALSE OR y > 1.0`, which then counts as marked and is not rescued.
    */
@@ -199,30 +196,6 @@ private[catalyst] object ConstraintHelper {
         case _ => false
       }
     }
-  }
-
-  /**
-   * Whether `a`, which is `semanticEquals` to `b`, may differ from it in the sign of a zero, as
-   * `semanticEquals` takes -0.0 and 0.0 as equal: their FLOAT and DOUBLE zeros differ by raw bits
-   * (in any order, as `semanticEquals` reorders operands), or either holds a non-null literal of
-   * a type with a FLOAT or DOUBLE in it that is not a scalar, which this does not look into.
-   */
-  def maySignDiffer(a: Expression, b: Expression): Boolean = {
-    def zeros(e: Expression): Map[(DataType, Long), Int] = e.collect {
-      case l: Literal if ExprUtils.isFloatingZero(l) => (l.dataType, ExprUtils.zeroBits(l))
-    }.groupBy(identity).view.mapValues(_.size).toMap
-    def holdsNonScalar(e: Expression): Boolean = e.exists {
-      case l: Literal => l.value != null && !ExprUtils.isFloatingScalar(l.dataType) &&
-        ExprUtils.holdsFloating(l.dataType)
-      case _ => false
-    }
-    zeros(a) != zeros(b) || holdsNonScalar(a) || holdsNonScalar(b)
-  }
-
-  /** Whether `e` or a part of it carries one of the marks of this object. */
-  def holdsMarks(e: Expression): Boolean = e.exists { p =>
-    hasMark(p, INEXACT_SUBSTITUTION) || hasMark(p, SIGNED_ZERO_BINDINGS) ||
-      hasMark(p, SIGNED_ZERO_LITERAL)
   }
 
   /**

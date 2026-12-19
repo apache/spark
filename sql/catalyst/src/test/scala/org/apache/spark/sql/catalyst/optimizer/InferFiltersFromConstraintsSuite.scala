@@ -644,9 +644,9 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       If(Cast(d, StringType) === "0.0", Coalesce(Seq(e, Literal(-0.0))) > 1.0,
         Coalesce(Seq(e, d)) > 1.0)) && d === 0.0)
     assert(!isRescued(keeps, Coalesce(Seq(e, Literal(-0.0))) > 1.0))
-    // The signs of at most three zeros are tried. A constraint that a condition gives with its
-    // bindings has one substituted zero, but a conjunct of the condition can hold the zeros of
-    // an earlier substitution, so the constraint is built here with its marks.
+    // The signs of at most three zeros are tried. A constraint that a condition gives with the
+    // bindings below it holds one substituted zero, so one with more is built here with its
+    // marks.
     val relation4 = LocalRelation($"y".double, $"id".long)
     val Seq(y4, id4) = relation4.output
     def withZeros(n: Int): Expression = {
@@ -689,8 +689,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val onArray = arr.where(((failable(y2) && Cast(ar, StringType) === "[0.0]") || id2 >= 3L) &&
       ar === Literal.create(Seq(-0.0), ArrayType(DoubleType))).analyze
     assert(!isRescued(onArray, id2 >= 3L))
-    // ... also where a Project drops the array, and the binding of `z` infers the constraint
-    // anew above it.
+    // ... also where a Project drops the array: the constraint is one of the Filter below,
+    // which only a rule that builds constraints from others brings up.
     val arr3 = LocalRelation($"a".array(DoubleType), $"y".double, $"id".long, $"z".double)
     val Seq(ar3, y3, id3, z3) = arr3.output
     val droppedArray = arr3.where(ar3 === Literal.create(Seq(-0.0), ArrayType(DoubleType)))
@@ -1014,11 +1014,12 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
   }
 
   test("SPARK-62902: a constraint inferred through an equality that can change the sign of a " +
-    "zero is not simplified") {
+    "zero drops no row") {
     // The constraint inferred through `CAST(i AS DOUBLE) = y` is a constraint of the filter
-    // below the one that infers from it with the binding `i = 0`, which folds it to FALSE.
-    // `y = -0.0` equals `CAST(0 AS DOUBLE)`, but `CAST(-0.0 AS STRING) = '-0.0'` does not hold
-    // for the folded 0.0.
+    // below the one with the binding `i = 0`, which would fold it to FALSE. `y = -0.0` equals
+    // `CAST(0 AS DOUBLE)`, but `CAST(-0.0 AS STRING) = '-0.0'` does not hold for the folded
+    // 0.0. Such a constraint is not one that the condition gives as written, so none of these
+    // is simplified, and no added filter drops the row that the written conditions keep.
     val rel2 = LocalRelation($"i".int, $"y".double, $"z".double, $"w".int)
     val Seq(i, y, z2, w2) = rel2.output
     val stacked = rel2
@@ -1043,7 +1044,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       .where($"z1" > 0.0).analyze
     assertAddedKeepRow(stackedRenamed, Seq[Any](0, -0.0, 1.0, 0))
     // ... where a Project drops `y`, so that the equality is gone from the constraints of the
-    // Filter that binds `i`, and only the mark keeps the constraint from being rescued.
+    // Filter that binds `i`.
     Seq(Cast(i, DoubleType) === y, y === Cast(i, DoubleType)).foreach { eq =>
       val dropped = rel2
         .where(eq)
@@ -1053,8 +1054,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       assertAddedKeepRow(dropped, Seq[Any](0, -0.0, 1.0, 0))
     }
     // ... and through an equality of two DOUBLE columns, which a Project drops too. `d = e`
-    // holds for d = 0.0 and e = -0.0, so the constraint with `e` replaced by `d` is marked, and
-    // with `d = 0.0` either sign would simplify it to `w > 0`, which drops that row.
+    // holds for d = 0.0 and e = -0.0, and with `d = 0.0` either sign would simplify the
+    // constraint with `e` replaced by `d` to `w > 0`, which drops that row.
     val rel3 = LocalRelation($"d".double, $"e".double, $"z".double, $"w".int)
     val Seq(d, e, z3, w3) = rel3.output
     val floatEq = rel3
@@ -1081,10 +1082,11 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val Seq(ud, _, uw) = union.output
     val aboveUnion = union.where(ud === 0.0).analyze
     assert(!isRescued(aboveUnion, uw > 0))
-    // A projection rewrites `CAST(d - -0.0 AS STRING) = '0.0'` through the alias
-    // `CAST(d - 0.0 AS STRING) AS s` into `s = '0.0'`, which does not hold for a row with
-    // d = -0.0, where `s` is '-0.0'. The binding is marked and left out, so
-    // `(failable AND s = '-0.0') OR w > 0` is not simplified to `w > 0`, which drops that row.
+    // Bindings that rules build from other constraints are not used, as they may not hold
+    // exactly for the rows. A projection rewrites `CAST(d - -0.0 AS STRING) = '0.0'` through the
+    // alias `CAST(d - 0.0 AS STRING) AS s` into `s = '0.0'`, which does not hold for a row with
+    // d = -0.0, where `s` is '-0.0', so `(failable AND s = '-0.0') OR w > 0` is not simplified
+    // to `w > 0`, which drops that row.
     val aliased = rel.where(Cast(Subtract(d, Literal(-0.0)), StringType) === "0.0")
       .select(Cast(Subtract(d, Literal(0.0)), StringType).as("s"), y, w).analyze
     val Seq(s1, y1, w1) = aliased.output
@@ -1096,14 +1098,41 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     val Seq(s2, y2, w2) = unionOfBindings.output
     val aboveBindings = unionOfBindings.where((failable(y2) && s2 === "-0.0") || w2 > 0).analyze
     assert(!isRescued(aboveBindings, w2 > 0))
-    // A constraint of the child that is not a binding is not simplified either, while the same
-    // one written in the condition is.
+    // ... an alias `x + y + z` that a part only `semanticEquals` to: DOUBLE addition is not
+    // associative, so `s` is 0.6000000000000001 where `x + (y + z) = 0.6` holds for
+    // (0.1, 0.2, 0.3), and `s > 0.6` holds.
+    val sums = LocalRelation($"x".double, $"y".double, $"z".double, $"w".double, $"id".long)
+    val Seq(sx, sy, sz, sw, sid) = sums.output
+    val summed = sums.where(sx + (sy + sz) === 0.6)
+      .select((sx + sy + sz).as("s"), sw, sid, Rand(1).as("r")).analyze
+    val Seq(s3, w3, id3, _) = summed.output
+    val aboveSum = summed.where((failable(w3) && s3 > 0.6) || id3 >= 3L).analyze
+    assert(!isRescued(aboveSum, id3 >= 3L))
+    // ... and an alias over a grouping key, which the aggregate gives as 0.0 for a group of
+    // -0.0: `CAST(d AS STRING) = '-0.0'` holds below it, but `s` is '0.0' above it.
+    val keys = LocalRelation($"d".double, $"y".double, $"id".long)
+    val Seq(kd, ky, kid) = keys.output
+    val grouped = keys.where(Cast(kd, StringType) === "-0.0")
+      .groupBy(kd)(Cast(kd, StringType).as("s"), max(ky).as("y"), max(kid).as("id")).analyze
+    val Seq(s4, y4, id4) = grouped.output
+    val aboveKey = grouped.where((failable(y4) && s4 === "0.0") || id4 >= 3L).analyze
+    assert(!isRescued(aboveKey, id4 >= 3L))
+    // A binding written below is used, also through a projection and an aggregate that keep
+    // its column.
+    val bound = rel.where(d === 1.0).select(d, y, w, Rand(1).as("r")).analyze
+    val Seq(d5, y5, w5, _) = bound.output
+    assert(isRescued(bound.where((failable(y5) && d5 > 5.0) || w5 > 0).analyze, w5 > 0))
+    val boundKey = rel.where(d === 1.0).groupBy(d)(d, max(y).as("y"), max(w).as("w")).analyze
+    val Seq(d6, y6, w6) = boundKey.output
+    assert(isRescued(boundKey.where((failable(y6) && d6 > 5.0) || w6 > 0).analyze, w6 > 0))
+    // A constraint of the child that is not a binding is not simplified, while the same one
+    // written in the condition is.
     val below = rel.where((failable(y) && d > 5.0) || w > 0).select(d, y, w, Rand(1).as("r"))
       .where($"r" >= 0.0).analyze
     assert(!isRescued(below.where(d === 1.0).analyze, w > 0))
-    val Seq(d3, y3, w3, _) = below.output
-    assert(isRescued(below.where(((failable(y3) && d3 > 5.0) || w3 > 0) && d3 === 1.0).analyze,
-      w3 > 0))
+    val Seq(d7, y7, w7, _) = below.output
+    assert(isRescued(below.where(((failable(y7) && d7 > 5.0) || w7 > 0) && d7 === 1.0).analyze,
+      w7 > 0))
   }
 
   test("SPARK-62902: a rescued filter is placed where the constraint it comes from is implied") {
@@ -1146,6 +1175,22 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(conjunctsOfFilters(right2).exists(_.semanticEquals(IsNotNull(rid3))), fromCondition)
     assert(!conjunctsOfFilters(right2).exists(_.exists(_.isInstanceOf[Divide])), fromCondition)
     assert(right2.collect { case f: Filter => f }.size == 1, right2)
+    // A binding of a side that a projection builds through an alias, `x2 = 0` from `x + 1 = 1`
+    // and `x + 1 AS x2`, is not used, as only one written below is.
+    val aliasedX = left.where(x + 1 === 1).select((x + 1).as("x2"), y, id).analyze
+    val Seq(x2, _, id2) = aliasedX.output
+    val viaAlias = aliasedX.join(right3, Inner, Some(id2 === k3 &&
+      ((failable(Cast(v3, DoubleType)) && x2 > 5) || rid3 >= 3L))).analyze
+    assert(aliasedX.constraints.exists(_.semanticEquals(x2 === 1)), aliasedX.constraints)
+    val rightViaAlias = InferOnce.execute(viaAlias).collectFirst { case j: Join => j.right }.get
+    assert(!conjunctsOfFilters(rightViaAlias).exists(_.semanticEquals(rid3 >= 3L)), rightViaAlias)
+    val writtenX = left.select((x + 1).as("x2"), y, id).where($"x2" === 1).analyze
+    val Seq(x3, _, id3) = writtenX.output
+    val viaWritten = writtenX.join(right3, Inner, Some(id3 === k3 &&
+      ((failable(Cast(v3, DoubleType)) && x3 > 5) || rid3 >= 3L))).analyze
+    val rightViaWritten = InferOnce.execute(viaWritten).collectFirst { case j: Join => j.right }.get
+    assert(conjunctsOfFilters(rightViaWritten).exists(_.semanticEquals(rid3 >= 3L)),
+      rightViaWritten)
     // With the legacy flag, the constraint is inferred as it is, and not simplified.
     withSQLConf(SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
       val legacy = InferFiltersFromConstraints(inCondition)
