@@ -27,7 +27,7 @@ import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 import org.apache.avro.mapred.{AvroOutputFormat, FsInput}
 import org.apache.avro.mapreduce.AvroJob
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.mapreduce.Job
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
@@ -36,7 +36,7 @@ import org.apache.spark.internal.LogKeys.{CODEC_LEVEL, CODEC_NAME, CONFIG, PATH}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.avro.AvroCompressionCodec._
 import org.apache.spark.sql.avro.AvroOptions.IGNORE_EXTENSION
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, OutputWriterFactory, SupportsArchiveFormat}
 import org.apache.spark.sql.internal.SQLConf
@@ -238,11 +238,11 @@ private[sql] object AvroUtils extends Logging {
 
   /**
    * Infers an Avro schema from archives by reading the writer schema from the Avro header of an
-   * archive's first entry via a forward-only [[DataFileStream]] -- the archive is streamed, never
-   * unpacked to disk, and records are never scanned. Mirrors [[inferAvroSchemaFromFiles]]: schema
-   * evolution is not supported, so the first schema found (across the archives, then any loose
-   * files) is used for the whole dataset, and archives past the one that yields it are never
-   * opened.
+   * archive's first entry via a forward-only [[DataFileStream]] -- the archive is streamed (a
+   * nested .zip or .7z archive is copied to a temp file in Spark's local directory while it is
+   * read), and records are never scanned. Mirrors [[inferAvroSchemaFromFiles]]: schema evolution is
+   * not supported, so the first schema found (across the archives, then any loose files) is used
+   * for the whole dataset, and archives past the one that yields it are never opened.
    */
   private def inferAvroSchemaFromArchives(
       archives: Seq[FileStatus],
@@ -251,7 +251,7 @@ private[sql] object AvroUtils extends Logging {
       ignoreExtension: Boolean,
       ignoreCorruptFiles: Boolean,
       ignoreMissingFiles: Boolean,
-      archivePathFilter: Option[GlobPattern]): Schema = {
+      archivePathFilter: Option[ArchivePathFilter]): Schema = {
     archives.iterator
       .flatMap { f =>
         firstArchiveEntrySchema(
@@ -276,7 +276,7 @@ private[sql] object AvroUtils extends Logging {
       conf: Configuration,
       ignoreCorruptFiles: Boolean,
       ignoreMissingFiles: Boolean,
-      archivePathFilter: Option[GlobPattern]): Option[Schema] = {
+      archivePathFilter: Option[ArchivePathFilter]): Option[Schema] = {
     try {
       // The iterator is closed below to release the archive without draining the other entries.
       val entries = SupportsArchiveFormat.readArchiveEntries(
@@ -300,7 +300,8 @@ private[sql] object AvroUtils extends Logging {
       case _: FileNotFoundException if ignoreMissingFiles =>
         logWarning(log"Skipped missing archive: ${MDC(PATH, path)}")
         None
-      case e @ (_: RuntimeException | _: IOException) if ignoreCorruptFiles =>
+      case e @ (_: RuntimeException | _: IOException) if ignoreCorruptFiles &&
+          DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
         logWarning(log"Skipped the corrupted archive: ${MDC(PATH, path)}", e)
         None
     }

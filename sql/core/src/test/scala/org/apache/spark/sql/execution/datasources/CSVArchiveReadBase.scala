@@ -22,6 +22,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
+import org.apache.commons.compress.archivers.tar.TarConstants
 import org.apache.hadoop.fs.{FSDataInputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.security.AccessControlException
 
@@ -235,6 +236,24 @@ class CSVHeaderTarArchiveReadSuite
               condition = "FAILED_READ_FILE.NO_HINT",
               parameters = Map("path" -> s".*${archive.getName}"))
           }
+        }
+      }
+    }
+  }
+
+  Seq(true, false).foreach { ignoreCorrupt =>
+    test("a symbolic link entry named like an archive reads as an empty entry " +
+        s"(ignoreCorruptFiles=$ignoreCorrupt)") {
+      withArchiveFile() { archive =>
+        writeTarWithLinks(archive, Seq(
+            entryName(0) -> csvBytes("id,name\n1,Alice\n"),
+            "latest.tar.gz" -> Array.emptyByteArray,
+            entryName(1) -> csvBytes("id,name\n2,Bob\n")),
+          links = Map("latest.tar.gz" -> TarConstants.LF_SYMLINK))
+        withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> ignoreCorrupt.toString) {
+          checkAnswer(
+            read(archive.getCanonicalPath).select("id", "name"),
+            Seq(Row(1, "Alice"), Row(2, "Bob")))
         }
       }
     }

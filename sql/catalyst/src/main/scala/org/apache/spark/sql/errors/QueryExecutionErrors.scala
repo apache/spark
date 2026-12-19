@@ -1146,10 +1146,26 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("entry" -> entry, "path" -> path))
   }
 
+  def cannotReadNestedTarArchive(entry: String, path: String, size: Long): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "CANNOT_READ_NESTED_TAR_ARCHIVE",
+      messageParameters = Map("entry" -> entry, "path" -> path, "size" -> size.toString))
+  }
+
   def archiveEntrySizeMismatchError(status: FileStatus): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "ARCHIVE_ENTRY_SIZE_MISMATCH",
       messageParameters = Map("path" -> status.getPath.toString, "size" -> status.getLen.toString))
+  }
+
+  def maxArchiveDepthExceeded(entry: String, path: String, maxDepth: Int): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "MAX_ARCHIVE_DEPTH_EXCEEDED",
+      messageParameters = Map(
+        "entry" -> entry,
+        "path" -> path,
+        "maxDepth" -> maxDepth.toString,
+        "config" -> toSQLConf(SQLConf.ARCHIVE_READER_MAX_NESTING_DEPTH.key)))
   }
 
   def cannotCreateColumnarReaderError(): Throwable = {

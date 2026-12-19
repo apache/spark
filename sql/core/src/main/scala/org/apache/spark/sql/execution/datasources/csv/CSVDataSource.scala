@@ -25,7 +25,7 @@ import scala.util.control.NonFatal
 
 import com.univocity.parsers.csv.CsvParser
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
@@ -38,7 +38,7 @@ import org.apache.spark.internal.LogKeys.PATH
 import org.apache.spark.paths.SparkPath
 import org.apache.spark.rdd.{BinaryFileRDD, RDD}
 import org.apache.spark.sql.{Dataset, Encoders, SparkSession}
-import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
+import org.apache.spark.sql.catalyst.{ArchivePathFilter, FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.csv.{CSVHeaderChecker, CSVInferSchema, CSVOptions, UnivocityParser}
 import org.apache.spark.sql.catalyst.util.CompressionCodecs
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
@@ -106,11 +106,12 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       options: CSVOptions): Iterator[Array[String]]
 
   /**
-   * Streams an archive entry by entry through the CSV parser without unpacking it to disk. The
-   * whole archive is a single split (see `CSVFileFormat.isSplitable`); a fresh header checker and
-   * parser are built per entry so each entry is parsed exactly like a standalone CSV file -- its
-   * header, if any, validated and dropped independently. The mode-specific implementation turns one
-   * entry into rows via `parseStream` / `parseIterator`.
+   * Streams an archive entry by entry through the CSV parser without unpacking it to disk, except
+   * that a nested .zip or .7z archive is copied to a temp file in Spark's local directory while it
+   * is read. The whole archive is a single split (see `CSVFileFormat.isSplitable`); a fresh header
+   * checker and parser are built per entry so each entry is parsed exactly like a standalone CSV
+   * file -- its header, if any, validated and dropped independently. The mode-specific
+   * implementation turns one entry into rows via `parseStream` / `parseIterator`.
    *
    * @param getParser builds a fresh [[UnivocityParser]].
    * @param getHeaderChecker builds a fresh [[CSVHeaderChecker]] for `(isStartOfFile, source)`.
@@ -125,7 +126,7 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow]
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow]
 
   /**
    * Shared driver used by the [[readArchive]] implementations: streams each non-skipped entry's
@@ -139,7 +140,7 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       getParser: () => UnivocityParser,
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern])(
+      archivePathFilter: Option[ArchivePathFilter])(
       parseEntry: (UnivocityParser, CSVHeaderChecker, InputStream) => Iterator[InternalRow])
     : Iterator[InternalRow] = {
     SupportsArchiveFormat.readArchiveEntries(
@@ -154,12 +155,13 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
   }
 
   /**
-   * Infers a CSV schema when at least one input is an archive. Every archive entry is streamed
-   * (never unpacked to disk) and every loose file is read, each tokenized the same way this mode's
-   * scan reads it (see [[tokenizeForInference]]), and all of them feed a single [[CSVInferSchema]]
-   * pass keyed on the first input's header. The column count is fixed by the first header and
-   * `NullType` columns survive to the final `toStructFields`, so the inferred schema matches what
-   * the scan returns for the same inputs. A corrupt/missing input is skipped when
+   * Infers a CSV schema when at least one input is an archive. Every archive entry is streamed (a
+   * nested .zip or .7z archive is copied to a temp file in Spark's local directory while it is
+   * read) and every loose file is read, each tokenized the same way this mode's scan reads it (see
+   * [[tokenizeForInference]]), and all of them feed a single [[CSVInferSchema]] pass keyed on the
+   * first input's header. The column count is fixed by the first header and `NullType` columns
+   * survive to the final `toStructFields`, so the inferred schema matches what the scan returns for
+   * the same inputs. A corrupt/missing input is skipped when
    * `ignoreCorruptFiles`/`ignoreMissingFiles` are set (see [[skipInputOnError]]). Both the header
    * and sampling passes honor those flags, so archive inference is strictly more forgiving here
    * than [[MultiLineCSVDataSource.infer]], whose sampling pass has no such guard.
@@ -242,7 +244,8 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
           case e @ (_: AccessControlException | _: BlockMissingException) =>
             throw QueryExecutionErrors.cannotReadFilesError(
               e, SparkPath.fromPathString(inputPath).urlEncoded)
-          case e @ (_: RuntimeException | _: IOException) if options.ignoreCorruptFiles =>
+          case e @ (_: RuntimeException | _: IOException) if options.ignoreCorruptFiles &&
+              DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true) =>
             logWarning(log"Skipped the corrupted input: ${MDC(PATH, inputPath)}", e)
             finished = true
             null
@@ -357,7 +360,7 @@ object TextInputCSVDataSource extends CSVDataSource {
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow] =
     streamArchiveEntries(
         conf, file, getParser, getHeaderChecker, ignoredPathSegmentRegex, archivePathFilter) {
       (parser, headerChecker, in) =>
@@ -485,7 +488,7 @@ object MultiLineCSVDataSource extends CSVDataSource {
       getHeaderChecker: (Boolean, String) => CSVHeaderChecker,
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
-      archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
+      archivePathFilter: Option[ArchivePathFilter]): Iterator[InternalRow] =
     streamArchiveEntries(
         conf, file, getParser, getHeaderChecker, ignoredPathSegmentRegex, archivePathFilter) {
       (parser, headerChecker, in) =>

@@ -28,7 +28,7 @@ import org.apache.parquet.io.ParquetDecodingException
 import org.json4s.{Formats, NoTypeHints}
 import org.json4s.jackson.Serialization
 
-import org.apache.spark.{SparkException, SparkUpgradeException}
+import org.apache.spark.{SparkException, SparkThrowable, SparkUpgradeException}
 import org.apache.spark.sql.{sources, SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_INT96_METADATA_KEY, SPARK_TIMEZONE_METADATA_KEY, SPARK_VERSION_METADATA_KEY}
 import org.apache.spark.sql.catalyst.FileSourceOptions
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogUtils}
@@ -274,10 +274,14 @@ object DataSourceUtils extends PredicateHelper {
    * Whether `ignoreCorruptFiles` may skip the rest of a file whose read raised `e`.
    *
    * @param skipUpgradeErrors whether a `SparkUpgradeException` also counts as file corruption,
-   *                          from `FileSourceOptions.ignoreCorruptFilesSkipsUpgradeErrors`.
+   *                          from `FileSourceOptions.ignoreCorruptFilesSkipsUpgradeErrors` for a
+   *                          scan. Schema inference passes true and skips the input.
    */
   def shouldIgnoreCorruptFileException(e: Throwable, skipUpgradeErrors: Boolean): Boolean =
     e match {
+      // A resource-safety limit is not a corrupt file: skipping the input would return partial
+      // data with no signal that the limit stopped the read.
+      case st: SparkThrowable if st.getCondition == "MAX_ARCHIVE_DEPTH_EXCEEDED" => false
       // An upgrade error (e.g. an ancient datetime under an EXCEPTION rebase mode, or a datetime
       // only the legacy parser accepts under the EXCEPTION time parser policy) is not file
       // corruption, so by default it is raised rather than skipped along with the rest of the file.
