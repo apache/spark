@@ -20,13 +20,15 @@ package org.apache.spark.sql.hive.orc
 import java.io.File
 
 import org.apache.hadoop.fs.Path
+import org.apache.logging.log4j.Level
 import org.apache.orc.OrcConf
 
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
-import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.{DataSource, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.orc.OrcQueryTest
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.hive.{HiveSessionCatalog, HiveUtils}
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
@@ -169,6 +171,169 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
             assert(fileFormat == Some(format))
           }
         }
+    }
+  }
+
+  test("SPARK-44677: Log the deprecation of the Hive ORC data source names") {
+    val deprecation = "together with the Hive ORC implementation that it selects"
+    val loggerName = DataSource.getClass.getName.stripSuffix("$")
+    def warnings(f: => Unit): Seq[String] = {
+      DataSource.hiveOrcDataSourceDeprecationLogged.set(false)
+      val logAppender = new LogAppender("Hive ORC data source deprecation")
+      logAppender.setThreshold(Level.WARN)
+      withLogAppender(logAppender, loggerNames = Seq(loggerName)) {
+        f
+      }
+      logAppender.loggingEvents.map(_.getMessage.getFormattedMessage).toSeq
+    }
+
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      spark.range(1).write.orc(path)
+      Seq(
+        "org.apache.spark.sql.hive.orc",
+        "org.apache.spark.sql.hive.orc.DefaultSource",
+        "org.apache.spark.sql.hive.orc.OrcFileFormat").foreach { provider =>
+        val logged = warnings {
+          checkAnswer(spark.read.format(provider).load(path), Row(0L))
+        }
+        assert(logged.count(_.contains(deprecation)) == 1)
+        assert(logged.exists(_.contains(s"The data source $provider is deprecated")))
+      }
+      // An invalid name in the same package does not consume the once-per-JVM warning.
+      val logged = warnings {
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.read.format("org.apache.spark.sql.hive.orc.Typo").load(path)
+          },
+          condition = "ORC_DATA_SOURCE_REQUIRES_HIVE_SUPPORT")
+      }
+      assert(!logged.exists(_.contains(deprecation)))
+      assert(!DataSource.hiveOrcDataSourceDeprecationLogged.get())
+      // `spark.sql.orc.impl` logs its own deprecation when it is set.
+      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+        val logged = warnings {
+          checkAnswer(spark.read.format("orc").load(path), Row(0L))
+        }
+        assert(!logged.exists(_.contains(deprecation)))
+      }
+    }
+  }
+
+  test("SPARK-44677: saveAsTable appends with orc to a table of a Hive ORC data source name") {
+    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
+        spark.range(2).write.format("orc").mode("append").saveAsTable("t")
+        checkAnswer(spark.table("t"), Seq(Row(0L), Row(1L)))
+        val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
+        assert(table.provider.contains("org.apache.spark.sql.hive.orc"))
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.range(2).write.format("parquet").mode("append").saveAsTable("t")
+          },
+          condition = "TABLE_FORMAT_MISMATCH",
+          sqlState = "42KD7",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t`",
+            "specifiedFormat" -> "'parquet'",
+            "existingFormat" -> "'org.apache.spark.sql.hive.orc'"))
+      }
+      // The other way around is still rejected.
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING orc")
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.range(2).write.format("org.apache.spark.sql.hive.orc").mode("append")
+              .saveAsTable("t")
+          },
+          condition = "TABLE_FORMAT_MISMATCH",
+          sqlState = "42KD7",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t`",
+            "specifiedFormat" -> "'org.apache.spark.sql.hive.orc'",
+            "existingFormat" -> "'orc'"))
+      }
+    }
+    // A table created with `orc` under `spark.sql.orc.impl=hive` has the Hive ORC format, but only
+    // a table created with a Hive ORC data source name accepts native ORC appends.
+    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+      val nativeOrc = "org.apache.spark.sql.execution.datasources.orc"
+      Seq(
+        nativeOrc,
+        s"$nativeOrc.DefaultSource",
+        s"$nativeOrc.OrcFileFormat",
+        "org.apache.spark.sql.execution.datasources.v2.orc.OrcDataSourceV2").foreach { provider =>
+        withTable("t") {
+          sql("CREATE TABLE t (id BIGINT) USING orc")
+          checkError(
+            exception = intercept[AnalysisException] {
+              spark.range(2).write.format(provider).mode("append").saveAsTable("t")
+            },
+            condition = "TABLE_FORMAT_MISMATCH",
+            sqlState = "42KD7",
+            parameters = Map(
+              "tableName" -> "`spark_catalog`.`default`.`t`",
+              "specifiedFormat" -> s"'$provider'",
+              "existingFormat" -> "'orc'"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-44677: writeStream appends to a Hive ORC table with native ORC providers") {
+    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
+      def writeAndCheck(provider: String, tables: String*): Unit = {
+        withTempDir { checkpointDir =>
+          val input = MemoryStream[Long](spark)
+          input.addData(0L, 1L)
+          val writer = input.toDF().writeStream.format(provider)
+          tables.foreach { table =>
+            val query = writer
+              .option("checkpointLocation", new File(checkpointDir, table).getCanonicalPath)
+              .toTable(table)
+            try {
+              query.processAllAvailable()
+            } finally {
+              query.stop()
+            }
+            checkAnswer(spark.table(table), Seq(Row(0L), Row(1L)))
+          }
+        }
+      }
+
+      withTable("t1", "t2") {
+        sql("CREATE TABLE t1 (value BIGINT) USING org.apache.spark.sql.hive.orc")
+        sql("CREATE TABLE t2 (value BIGINT) USING orc")
+        // The writer can be reused for a table of the native ORC format.
+        writeAndCheck("orc", "t1", "t2")
+      }
+      val nativeOrc = "org.apache.spark.sql.execution.datasources.orc"
+      Seq(
+        nativeOrc,
+        s"$nativeOrc.DefaultSource",
+        s"$nativeOrc.OrcFileFormat",
+        "org.apache.spark.sql.execution.datasources.v2.orc.OrcDataSourceV2").foreach { provider =>
+        withTable("t") {
+          sql("CREATE TABLE t (value BIGINT) USING org.apache.spark.sql.hive.orc")
+          writeAndCheck(provider, "t")
+        }
+      }
+      // The other way around is still rejected.
+      withTable("t") {
+        sql("CREATE TABLE t (value BIGINT) USING orc")
+        checkError(
+          exception = intercept[AnalysisException] {
+            MemoryStream[Long](spark).toDF().writeStream
+              .format("org.apache.spark.sql.hive.orc").toTable("t")
+          },
+          condition = "TABLE_FORMAT_MISMATCH",
+          sqlState = "42KD7",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t`",
+            "specifiedFormat" -> "'org.apache.spark.sql.hive.orc'",
+            "existingFormat" -> "'orc'"))
+      }
     }
   }
 

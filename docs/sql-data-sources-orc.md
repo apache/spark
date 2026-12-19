@@ -32,9 +32,11 @@ Two implementations share most functionalities with different design goals.
 
 For example, historically, `native` implementation handles `CHAR/VARCHAR` with Spark's native `String` while `hive` implementation handles it via Hive `CHAR/VARCHAR`. The query results are different. Since Spark 3.1.0, [SPARK-33480](https://issues.apache.org/jira/browse/SPARK-33480) removes this difference by supporting `CHAR/VARCHAR` from Spark-side.
 
+Since Spark 4.5, `spark.sql.orc.impl` and the `hive` implementation are deprecated and may be removed in a future release. Use the default `native` implementation instead.
+
 ### Vectorized Reader
 
-`native` implementation supports a vectorized ORC reader and has been the default ORC implementation since Spark 2.3.
+`native` implementation supports a vectorized ORC reader and has been the default ORC implementation since Spark 2.4.
 The vectorized reader is used for the native ORC tables (e.g., the ones created using the clause `USING ORC`) when `spark.sql.orc.impl` is set to `native` and `spark.sql.orc.enableVectorizedReader` is set to `true`.
 
 For the Hive ORC serde tables (e.g., the ones created using the clause `USING HIVE OPTIONS (fileFormat 'ORC')`),
@@ -136,7 +138,7 @@ When reading from Hive metastore ORC tables and inserting to Hive metastore ORC 
     <td>
       The name of ORC implementation. It can be one of <code>native</code> and <code>hive</code>.
       <code>native</code> means the native ORC support. <code>hive</code> means the ORC library
-      in Hive.
+      in Hive. Deprecated since Spark 4.5, together with the <code>hive</code> implementation.
     </td>
     <td>2.3.0</td>
   </tr>
