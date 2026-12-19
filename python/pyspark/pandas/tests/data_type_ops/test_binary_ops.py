@@ -15,6 +15,9 @@
 # limitations under the License.
 #
 
+import os
+import unittest
+
 import pandas as pd
 from pandas.api.types import CategoricalDtype
 
@@ -159,6 +162,10 @@ class BinaryOpsTestsMixin:
     def test_isnull(self):
         self.assert_eq(self.pser.isnull(), self.psser.isnull())
 
+    @unittest.skipIf(
+        os.environ.get("SPARK_SKIP_CONNECT_COMPAT_TESTS") == "1",
+        "SPARK-62848: A master server makes a cast from BINARY to STRING nullable with ANSI off",
+    )
     def test_astype(self):
         pser = self.pser
         psser = self.psser
