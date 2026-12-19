@@ -22,6 +22,7 @@ import java.time.{ZoneId, ZoneOffset}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
+import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.types.ops.{TypeApiOps, TypeOps}
 import org.apache.spark.sql.catalyst.util.{ArrayData, CharVarcharCodegenUtils, DateFormatter, FractionTimeFormatter, IntervalStringStyles, IntervalUtils, MapData, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
@@ -46,6 +47,10 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
   private lazy val timeFormatter = new FractionTimeFormatter()
   private lazy val timestampFormatter = TimestampFormatter.getFractionFormatter(zoneId)
   private lazy val timestampNTZFormatter = TimestampFormatter.getFractionFormatter(ZoneOffset.UTC)
+  // Whether variants are written with the incremental JSON writer, as `VariantGet.cast` writes them
+  // (`spark.sql.variant.incrementalJsonWriter.enabled`).
+  private lazy val incrementalVariantJson =
+    SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
 
   // The brackets that are used in casting structs and maps to strings
   protected def leftBracket: String
@@ -111,7 +116,7 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
     case TimestampNTZType =>
       acceptAny[Long](t => UTF8String.fromString(timestampNTZFormatter.format(t)))
     case VariantType =>
-      acceptAny[VariantVal](v => UTF8String.fromString(v.toJson(zoneId)))
+      acceptAny[VariantVal](v => VariantGet.toJsonUTF8String(v, zoneId, incrementalVariantJson))
     case ArrayType(et, _) =>
       acceptAny[ArrayData](array => {
         val builder = new UTF8StringBuilder
@@ -292,7 +297,9 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
         val zid = JavaCode.global(
           ctx.addReferenceObj("zoneId", zoneId, classOf[ZoneId].getName),
           classOf[ZoneId])
-        (c, evPrim) => code"$evPrim = UTF8String.fromString($c.toJson($zid));"
+        val variantGet = classOf[VariantGet].getName
+        (c, evPrim) =>
+          code"$evPrim = $variantGet.toJsonUTF8String($c, $zid, $incrementalVariantJson);"
       case _: AnyTimestampNanoType =>
         // Route nanosecond timestamp cast-to-string through the Types Framework: emit a runtime
         // call into the ops reference object. The cast's session zone is threaded into the lookup

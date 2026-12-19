@@ -1849,6 +1849,9 @@ class Dataset[T] private[sql](
     val rowSchema = exprEnc.schema
     val sessionLocalTimeZone = sparkSession.sessionState.conf.sessionLocalTimeZone
     mapPartitions { iter =>
+      // TODO: unlike to_json, this still fails with an OutOfMemoryError rather than
+      // JSON_TEXT_SIZE_LIMIT_EXCEEDED when a row's text passes the JVM's array size limit, and
+      // keeps a buffer as large as its largest row. Bounding it is left for a follow-up.
       val writer = new CharArrayWriter()
       // create the Generator without separator inserted between 2 records
       val gen = new JacksonGenerator(rowSchema, writer,
