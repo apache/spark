@@ -442,17 +442,22 @@ class DynamicPartitionDataConcurrentWriter(
    */
   override protected def releaseResources(): Unit = {
     currentWriter = null
+    var failure: Throwable = null
     concurrentWriters.values.foreach(status => {
       if (status.outputWriter != null) {
         try {
           status.outputWriter.close()
           statsTrackers.foreach(_.closeFile(status.outputWriter.path()))
+        } catch {
+          case t: Throwable =>
+            if (failure == null) failure = t else failure.addSuppressed(t)
         } finally {
           status.outputWriter = null
         }
       }
     })
     concurrentWriters.clear()
+    if (failure != null) throw failure
   }
 
   override def write(record: InternalRow): Unit = {

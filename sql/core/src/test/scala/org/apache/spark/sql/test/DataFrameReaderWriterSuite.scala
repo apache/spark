@@ -17,14 +17,16 @@
 
 package org.apache.spark.sql.test
 
-import java.io.File
+import java.io.{File, IOException}
 import java.util.{Locale, Random}
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FSDataOutputStream, LocalFileSystem, Path}
+import org.apache.hadoop.fs.permission.FsPermission
+import org.apache.hadoop.util.Progressable
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.schema.PrimitiveType
@@ -1675,6 +1677,26 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
       exception = intercept[SparkIllegalArgumentException](dataFrameWriter.save()),
       condition = "_LEGACY_ERROR_TEMP_2047")
   }
+
+  test("SPARK-63111: Close all concurrent writers when closing a writer fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[CloseFailingLocalFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.MAX_CONCURRENT_OUTPUT_FILE_WRITERS.key -> "10") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq((0, "a"), (1, "b"), (2, "c")).toDF("p", "v").coalesce(1)
+            .write.partitionBy("p").text(dir.getCanonicalPath)
+        }
+        val streams = CloseFailingLocalFileSystem.closedByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.size == 3)
+        assert(streams.filterNot(_._2).isEmpty)
+        assert(e.getCause.isInstanceOf[IOException])
+        assert(e.getCause.getSuppressed.length == 2)
+      }
+    }
+  }
 }
 
 class WriteOnlyDataSourceForTest extends CreatableRelationProvider {
@@ -1683,4 +1705,30 @@ class WriteOnlyDataSourceForTest extends CreatableRelationProvider {
       mode: SaveMode,
       parameters: Map[String, String],
       data: DataFrame): BaseRelation = null
+}
+
+/** A local file system whose output streams fail after they are closed. */
+class CloseFailingLocalFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    CloseFailingLocalFileSystem.closedByPath.put(f, false)
+    new FSDataOutputStream(out, null) {
+      override def close(): Unit = {
+        super.close()
+        CloseFailingLocalFileSystem.closedByPath.put(f, true)
+        throw new IOException(s"Failed to close $f")
+      }
+    }
+  }
+}
+
+object CloseFailingLocalFileSystem {
+  val closedByPath = new ConcurrentHashMap[Path, Boolean]()
 }
