@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.CTE
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.ResolvedMetricView
 import org.apache.spark.util.Utils
 
 object ValidateSubqueryExpression
@@ -542,6 +543,12 @@ object ValidateSubqueryExpression
         case p: Project =>
           failOnInvalidOuterReference(p)
           checkPlan(p.child, aggregated, canContainOuter)
+
+        // ResolveMetricView puts stored dimensions in this Project; they must stay local.
+        case m @ ResolvedMetricView(_, projection: Project) =>
+          failOnInvalidOuterReference(m)
+          failOnOuterReferenceInPlan(projection)
+          checkPlan(projection, aggregated, canContainOuter)
 
         case s: Sort =>
           failOnInvalidOuterReference(s)

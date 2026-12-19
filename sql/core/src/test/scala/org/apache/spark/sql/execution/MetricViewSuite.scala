@@ -238,6 +238,24 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-63011: valid correlated metric-view query") {
+    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      withTable("mv_correlation_source") {
+        sql("CREATE TABLE mv_correlation_source USING parquet AS " +
+          "SELECT * FROM VALUES (1, 10), (1, 20), (2, 40) AS t(id, v)")
+        val metricView = MetricView("0.1", AssetSource("mv_correlation_source"), None, Seq(
+          Column("id", DimensionExpression("id"), 0),
+          Column("total", MeasureExpression("sum(v)"), 1)))
+        withMetricView("mv_correlation_metrics", metricView) {
+          checkAnswer(
+            sql("SELECT o.id, (SELECT MEASURE(total) FROM mv_correlation_metrics metrics " +
+              "WHERE metrics.id = o.id) FROM VALUES (1), (2) AS o(id)"),
+            Seq(Row(1, 30L), Row(2, 40L)))
+        }
+      }
+    }
+  }
+
   test("metric view source cannot reference a temporary function") {
     withUserDefinedFunction("norm" -> true) {
       spark.udf.register("norm", (s: String) => s.toLowerCase(Locale.ROOT))
