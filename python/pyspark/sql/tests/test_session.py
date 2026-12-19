@@ -495,6 +495,34 @@ class SparkSessionBuilderTests(unittest.TestCase, PySparkErrorTestUtils):
             messageParameters={},
         )
 
+    @unittest.skipIf(not should_test_connect, connect_requirement_message)
+    def test_connect_api_mode_with_connect_master(self):
+        with self.assertRaises(PySparkRuntimeError) as pe:
+            SparkSession.builder.config("spark.api.mode", "connect").master(
+                "sc://localhost"
+            ).getOrCreate()
+
+        self.check_error(
+            exception=pe.exception,
+            errorClass="MASTER_URL_INVALID",
+            messageParameters={},
+        )
+
+    @unittest.skipIf(not should_test_connect, connect_requirement_message)
+    def test_remote_with_existing_spark_context(self):
+        sc = SparkContext("local[1]", "SessionBuilderTests")
+        try:
+            with self.assertRaises(PySparkRuntimeError) as pe:
+                SparkSession.builder.remote("sc://localhost").getOrCreate()
+
+            self.check_error(
+                exception=pe.exception,
+                errorClass="SESSION_ALREADY_EXIST",
+                messageParameters={},
+            )
+        finally:
+            sc.stop()
+
 
 class SparkSessionBuilderCreateTests(unittest.TestCase, PySparkErrorTestUtils):
     """
