@@ -750,6 +750,48 @@ Project [try_negative((2147483647 + 1)) AS try_negative((2147483647 + 1))#x]
 
 
 -- !query
+SELECT abs(-128Y)
+-- !query analysis
+Project [abs(-128) AS abs(-128)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT abs(-32768S)
+-- !query analysis
+Project [abs(-32768) AS abs(-32768)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT abs(-2147483648)
+-- !query analysis
+Project [abs(-2147483648) AS abs(-2147483648)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT abs(-9223372036854775808L)
+-- !query analysis
+Project [abs(-9223372036854775808) AS abs(-9223372036854775808)#xL]
++- OneRowRelation
+
+
+-- !query
+SELECT negative(-2147483648)
+-- !query analysis
+Project [--2147483648 AS negative(-2147483648)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT -(-9223372036854775808L)
+-- !query analysis
+Project [--9223372036854775808 AS (- -9223372036854775808)#xL]
++- OneRowRelation
+
+
+-- !query
 SELECT try_abs(interval -2 year), try_negative(interval 2 second)
 -- !query analysis
 Project [try_abs(INTERVAL '-2' YEAR) AS try_abs(INTERVAL '-2' YEAR)#x, try_negative(INTERVAL '02' SECOND) AS try_negative(INTERVAL '02' SECOND)#x]
