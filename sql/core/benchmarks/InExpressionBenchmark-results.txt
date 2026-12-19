@@ -3,738 +3,738 @@ In Expression Benchmark
 ================================================================================================
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 bytes:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        44             62          11        229.8           4.4       1.0X
-InSet expression                                     72             90          15        138.8           7.2       0.6X
+In expression                                        34             46           7        297.4           3.4       1.0X
+InSet expression                                     68             71           2        147.1           6.8       0.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 bytes:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        40             47           7        252.0           4.0       1.0X
-InSet expression                                     67             73           5        149.8           6.7       0.6X
+In expression                                        31             38           5        318.7           3.1       1.0X
+InSet expression                                     81             83           2        124.1           8.1       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 bytes:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        67             72           4        149.2           6.7       1.0X
-InSet expression                                     89             92           3        111.8           8.9       0.7X
+In expression                                        58             61           2        171.7           5.8       1.0X
+InSet expression                                     96             98           2        103.9           9.6       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 bytes:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       117            120           4         85.7          11.7       1.0X
-InSet expression                                    103            105           3         97.5          10.3       1.1X
+In expression                                        95             96           1        105.5           9.5       1.0X
+InSet expression                                    113            114           1         88.7          11.3       0.8X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 bytes:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       196            198           3         51.1          19.6       1.0X
-InSet expression                                    128            138          16         78.2          12.8       1.5X
+In expression                                       163            166           5         61.2          16.3       1.0X
+InSet expression                                    129            130           1         77.5          12.9       1.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 bytes:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       397            402           5         25.2          39.7       1.0X
-InSet expression                                    229            239          25         43.7          22.9       1.7X
+In expression                                       337            340           3         29.6          33.7       1.0X
+InSet expression                                    170            171           1         58.7          17.0       2.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 shorts:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        32             38           6        308.5           3.2       1.0X
-InSet expression                                     98            103           8        102.1           9.8       0.3X
+In expression                                        27             31           4        373.6           2.7       1.0X
+InSet expression                                     66             67           2        151.7           6.6       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 shorts:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        41             46           6        244.8           4.1       1.0X
-InSet expression                                    111            114           2         90.1          11.1       0.4X
+In expression                                        33             37           5        300.7           3.3       1.0X
+InSet expression                                     82             84           3        121.4           8.2       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 shorts:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        69             72           4        145.9           6.9       1.0X
-InSet expression                                    111            114           3         90.4          11.1       0.6X
+In expression                                        60             64           9        165.9           6.0       1.0X
+InSet expression                                     97             98           1        103.0           9.7       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 shorts:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       120            124           4         83.3          12.0       1.0X
-InSet expression                                    156            159           4         64.3          15.6       0.8X
+In expression                                       106            109           6         94.7          10.6       1.0X
+InSet expression                                    115            116           1         86.7          11.5       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 shorts:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       310            312           2         32.3          31.0       1.0X
-InSet expression                                    158            165           8         63.5          15.8       2.0X
+In expression                                       172            173           1         58.1          17.2       1.0X
+InSet expression                                    131            135           4         76.1          13.1       1.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 shorts:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       368            380          11         27.2          36.8       1.0X
-InSet expression                                    170            178          12         58.8          17.0       2.2X
+In expression                                       321            321           0         31.2          32.1       1.0X
+InSet expression                                    147            148           1         68.1          14.7       2.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 300 shorts:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       553            558           5         18.1          55.3       1.0X
-InSet expression                                    183            188           7         54.7          18.3       3.0X
+In expression                                       486            490           9         20.6          48.6       1.0X
+InSet expression                                    168            168           0         59.6          16.8       2.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 400 shorts:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       735            743          10         13.6          73.5       1.0X
-InSet expression                                    198            205           9         50.5          19.8       3.7X
+In expression                                       650            651           2         15.4          65.0       1.0X
+InSet expression                                    169            170           1         59.3          16.9       3.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 500 shorts:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       935            951          21         10.7          93.5       1.0X
-InSet expression                                    209            212           3         47.8          20.9       4.5X
+In expression                                       832            836           6         12.0          83.2       1.0X
+InSet expression                                    170            172           2         58.7          17.0       4.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 shorts (non-compact):                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        30             33           4        329.6           3.0       1.0X
-InSet expression                                     96             98           2        104.5           9.6       0.3X
+In expression                                        24             26           2        419.8           2.4       1.0X
+InSet expression                                     60             62           4        166.9           6.0       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 shorts (non-compact):                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        38             42           5        264.0           3.8       1.0X
-InSet expression                                    110            112           2         91.0          11.0       0.3X
+In expression                                        31             34           5        320.5           3.1       1.0X
+InSet expression                                     77             79           3        130.0           7.7       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 shorts (non-compact):                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        67             70           5        148.6           6.7       1.0X
-InSet expression                                    139            144           5         71.7          13.9       0.5X
+In expression                                        59             62           5        170.1           5.9       1.0X
+InSet expression                                     93             95           3        108.0           9.3       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 shorts (non-compact):                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       119            121           3         84.1          11.9       1.0X
-InSet expression                                    158            161           2         63.1          15.8       0.8X
+In expression                                       104            105           1         96.3          10.4       1.0X
+InSet expression                                    109            110           2         92.0          10.9       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 shorts (non-compact):                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       199            203           4         50.2          19.9       1.0X
-InSet expression                                    158            160           1         63.2          15.8       1.3X
+In expression                                       174            177           4         57.5          17.4       1.0X
+InSet expression                                    125            127           4         79.9          12.5       1.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 shorts (non-compact):                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       358            361           3         27.9          35.8       1.0X
-InSet expression                                    167            175           9         59.8          16.7       2.1X
+In expression                                       314            315           1         31.9          31.4       1.0X
+InSet expression                                    142            145           3         70.2          14.2       2.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 300 shorts (non-compact):                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       508            514           4         19.7          50.8       1.0X
-InSet expression                                    181            189          10         55.2          18.1       2.8X
+In expression                                       452            453           2         22.1          45.2       1.0X
+InSet expression                                    153            154           2         65.3          15.3       3.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 400 shorts (non-compact):                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       677            679           4         14.8          67.7       1.0X
-InSet expression                                    195            197           2         51.4          19.5       3.5X
+In expression                                       592            593           1         16.9          59.2       1.0X
+InSet expression                                    164            165           1         60.8          16.4       3.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 500 shorts (non-compact):                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       871            882           7         11.5          87.1       1.0X
-InSet expression                                    206            215          15         48.6          20.6       4.2X
+In expression                                       739            743           9         13.5          73.9       1.0X
+InSet expression                                    181            182           0         55.1          18.1       4.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 ints:                                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        29             34           4        339.7           2.9       1.0X
-InSet expression                                     85             88           2        117.0           8.5       0.3X
+In expression                                        22             24           4        444.7           2.2       1.0X
+InSet expression                                     63             64           1        158.4           6.3       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 ints:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        36             40           4        274.2           3.6       1.0X
-InSet expression                                    103            106           2         97.0          10.3       0.4X
+In expression                                        30             32           3        329.7           3.0       1.0X
+InSet expression                                     80             80           1        125.3           8.0       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 ints:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        67             68           2        150.2           6.7       1.0X
-InSet expression                                    104            107           2         95.8          10.4       0.6X
+In expression                                        58             61           5        173.1           5.8       1.0X
+InSet expression                                     95             96           1        105.1           9.5       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 ints:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       118            125          11         84.6          11.8       1.0X
-InSet expression                                    157            161           6         63.6          15.7       0.8X
+In expression                                       103            108           4         96.9          10.3       1.0X
+InSet expression                                    113            118           4         88.4          11.3       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 ints:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       197            202           4         50.7          19.7       1.0X
-InSet expression                                    147            150           4         68.2          14.7       1.3X
+In expression                                       170            175           4         58.9          17.0       1.0X
+InSet expression                                    129            132           4         77.7          12.9       1.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 ints:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       357            357           0         28.0          35.7       1.0X
-InSet expression                                    154            156           1         65.1          15.4       2.3X
+In expression                                       309            316          11         32.4          30.9       1.0X
+InSet expression                                    144            151           5         69.3          14.4       2.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 300 ints:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       515            523           6         19.4          51.5       1.0X
-InSet expression                                    165            174          14         60.6          16.5       3.1X
+In expression                                       480            490           8         20.8          48.0       1.0X
+InSet expression                                    164            165           1         60.9          16.4       2.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 400 ints:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       673            677           4         14.9          67.3       1.0X
-InSet expression                                    177            181           4         56.6          17.7       3.8X
+In expression                                       634            684          34         15.8          63.4       1.0X
+InSet expression                                    165            171           5         60.5          16.5       3.8X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 500 ints:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       846            852           4         11.8          84.6       1.0X
-InSet expression                                    189            196          14         52.8          18.9       4.5X
+In expression                                       783            824          23         12.8          78.3       1.0X
+InSet expression                                    166            167           2         60.2          16.6       4.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 ints (non-compact):                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        21             24           3        468.5           2.1       1.0X
-InSet expression                                     82             87           6        121.7           8.2       0.3X
+In expression                                        18             19           3        569.8           1.8       1.0X
+InSet expression                                     45             47           3        221.5           4.5       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 ints (non-compact):                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        30             35           7        338.4           3.0       1.0X
-InSet expression                                    101            103           2         99.4          10.1       0.3X
+In expression                                        24             28           4        409.0           2.4       1.0X
+InSet expression                                     79             79           1        127.3           7.9       0.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 ints (non-compact):                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        60             64           4        166.1           6.0       1.0X
-InSet expression                                    117            119           3         85.8          11.7       0.5X
+In expression                                        52             56           4        190.5           5.2       1.0X
+InSet expression                                     78             79           1        127.8           7.8       0.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 ints (non-compact):                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       102            108           4         98.4          10.2       1.0X
-InSet expression                                    154            156           2         65.0          15.4       0.7X
+In expression                                        89             93           4        112.4           8.9       1.0X
+InSet expression                                    110            114           4         90.9          11.0       0.8X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 ints (non-compact):                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       181            185           4         55.4          18.1       1.0X
-InSet expression                                    148            153           4         67.5          14.8       1.2X
+In expression                                       159            163           3         63.0          15.9       1.0X
+InSet expression                                    127            129           4         78.4          12.7       1.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 ints (non-compact):                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       339            342           5         29.5          33.9       1.0X
-InSet expression                                    156            163          13         64.1          15.6       2.2X
+In expression                                       298            307           8         33.6          29.8       1.0X
+InSet expression                                    144            150           8         69.4          14.4       2.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 300 ints (non-compact):                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       514            515           1         19.5          51.4       1.0X
-InSet expression                                    165            168           3         60.7          16.5       3.1X
+In expression                                       437            446           5         22.9          43.7       1.0X
+InSet expression                                    148            152           6         67.7          14.8       3.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 400 ints (non-compact):                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       681            702          21         14.7          68.1       1.0X
-InSet expression                                    176            184          13         56.9          17.6       3.9X
+In expression                                       588            595           6         17.0          58.8       1.0X
+InSet expression                                    162            167           4         61.5          16.2       3.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 500 ints (non-compact):                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       834            871          74         12.0          83.4       1.0X
-InSet expression                                    188            191           3         53.1          18.8       4.4X
+In expression                                       729            735           9         13.7          72.9       1.0X
+InSet expression                                    164            168           4         61.1          16.4       4.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 longs:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        23             25           3        433.5           2.3       1.0X
-InSet expression                                     89             92           2        112.7           8.9       0.3X
+In expression                                        20             22           3        504.4           2.0       1.0X
+InSet expression                                     43             45           2        232.2           4.3       0.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 longs:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        31             35           6        322.4           3.1       1.0X
-InSet expression                                    104            107           7         96.4          10.4       0.3X
+In expression                                        27             30           4        375.8           2.7       1.0X
+InSet expression                                     51             54           7        197.2           5.1       0.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 longs:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        55             56           1        181.3           5.5       1.0X
-InSet expression                                    106            108           2         94.7          10.6       0.5X
+In expression                                        48             50           5        210.2           4.8       1.0X
+InSet expression                                     57             58           1        174.2           5.7       0.8X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 longs:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        97             98           1        103.5           9.7       1.0X
-InSet expression                                    154            156           1         65.1          15.4       0.6X
+In expression                                        82             87           3        121.4           8.2       1.0X
+InSet expression                                     64             70           4        155.7           6.4       1.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 longs:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       175            176           0         57.0          17.5       1.0X
-InSet expression                                    149            155          13         66.9          14.9       1.2X
+In expression                                       151            154           3         66.0          15.1       1.0X
+InSet expression                                     72             75           5        138.6           7.2       2.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 longs:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       333            339           6         30.0          33.3       1.0X
-InSet expression                                    158            167          15         63.1          15.8       2.1X
+In expression                                       290            305           9         34.4          29.0       1.0X
+InSet expression                                     83             89           9        120.8           8.3       3.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 floats:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        46             48           3        216.6           4.6       1.0X
-InSet expression                                     80             83           3        125.3           8.0       0.6X
+In expression                                        35             39           4        282.9           3.5       1.0X
+InSet expression                                     69             75           5        145.3           6.9       0.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 floats:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        65             66           1        153.9           6.5       1.0X
-InSet expression                                    102            105           8         98.4          10.2       0.6X
+In expression                                        55             60           5        182.6           5.5       1.0X
+InSet expression                                     90             98           9        111.4           9.0       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 floats:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       150            152           2         66.5          15.0       1.0X
-InSet expression                                    104            107           2         96.0          10.4       1.4X
+In expression                                       113            119           8         88.7          11.3       1.0X
+InSet expression                                     90             91           1        111.6           9.0       1.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 floats:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       226            231           4         44.2          22.6       1.0X
-InSet expression                                    160            165           9         62.5          16.0       1.4X
+In expression                                       198            199           1         50.6          19.8       1.0X
+InSet expression                                    130            132           1         76.7          13.0       1.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 floats:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       390            393           3         25.6          39.0       1.0X
-InSet expression                                    141            144           4         71.0          14.1       2.8X
+In expression                                       336            340           4         29.8          33.6       1.0X
+InSet expression                                    103            104           1         97.0          10.3       3.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 floats:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                      1918           1951          61          5.2         191.8       1.0X
-InSet expression                                    144            148           4         69.3          14.4      13.3X
+In expression                                      1455           1459           4          6.9         145.5       1.0X
+InSet expression                                    106            108           1         94.3          10.6      13.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 doubles:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        42             45           3        238.7           4.2       1.0X
-InSet expression                                     76             78           3        132.4           7.6       0.6X
+In expression                                        31             33           3        321.7           3.1       1.0X
+InSet expression                                     68             70           1        146.7           6.8       0.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 doubles:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        67             70           3        149.1           6.7       1.0X
-InSet expression                                     99            101           2        100.7           9.9       0.7X
+In expression                                        54             55           2        184.8           5.4       1.0X
+InSet expression                                     89             90           1        112.9           8.9       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 doubles:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       152            154           1         65.7          15.2       1.0X
-InSet expression                                    101            104           3         98.7          10.1       1.5X
+In expression                                       112            113           2         89.0          11.2       1.0X
+InSet expression                                     88             91           3        113.4           8.8       1.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 doubles:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       228            230           1         43.8          22.8       1.0X
-InSet expression                                    160            162           3         62.6          16.0       1.4X
+In expression                                       197            199           3         50.8          19.7       1.0X
+InSet expression                                    131            136          11         76.5          13.1       1.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 doubles:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       388            394           6         25.8          38.8       1.0X
-InSet expression                                    141            143           2         71.1          14.1       2.8X
+In expression                                       335            335           1         29.9          33.5       1.0X
+InSet expression                                    104            107           5         96.5          10.4       3.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 doubles:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                      2238           2291          91          4.5         223.8       1.0X
-InSet expression                                    144            147           2         69.4          14.4      15.5X
+In expression                                      1718           1739          35          5.8         171.8       1.0X
+InSet expression                                    106            108           1         94.4          10.6      16.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 small decimals:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        22             23           2         45.7          21.9       1.0X
-InSet expression                                     56             59           3         17.8          56.2       0.4X
+In expression                                        21             22           1         48.4          20.7       1.0X
+InSet expression                                     43             45           1         23.2          43.0       0.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 small decimals:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        27             31           5         36.5          27.4       1.0X
-InSet expression                                     58             61           3         17.2          58.3       0.5X
+In expression                                        25             27           2         40.3          24.8       1.0X
+InSet expression                                     45             46           1         22.3          44.9       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 small decimals:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        43             47           4         23.4          42.8       1.0X
-InSet expression                                     59             62           6         16.9          59.3       0.7X
+In expression                                        39             43           4         25.8          38.8       1.0X
+InSet expression                                     45             47           1         22.1          45.3       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 small decimals:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        79             85           5         12.6          79.5       1.0X
-InSet expression                                     65             67           2         15.4          64.9       1.2X
+In expression                                        71             75           4         14.2          70.5       1.0X
+InSet expression                                     49             51           1         20.3          49.3       1.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 small decimals:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       246            251           6          4.1         245.7       1.0X
-InSet expression                                     64             66           2         15.7          63.8       3.9X
+In expression                                       197            203           8          5.1         196.8       1.0X
+InSet expression                                     48             50           3         20.8          48.1       4.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 small decimals:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       574            575           1          1.7         574.0       1.0X
-InSet expression                                     65             68           3         15.3          65.4       8.8X
+In expression                                       452            458           6          2.2         452.1       1.0X
+InSet expression                                     49             52           7         20.3          49.3       9.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 large decimals:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                         6              8           3        179.6           5.6       1.0X
-InSet expression                                      5              6           2        192.2           5.2       1.1X
+In expression                                         4              5           2        270.6           3.7       1.0X
+InSet expression                                      4              5           2        283.0           3.5       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 large decimals:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                         5              7           3        193.1           5.2       1.0X
-InSet expression                                      5              6           2        207.2           4.8       1.1X
+In expression                                         4              5           2        282.7           3.5       1.0X
+InSet expression                                      3              4           2        290.8           3.4       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 large decimals:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                         5              6           2        187.8           5.3       1.0X
-InSet expression                                      5              6           2        190.3           5.3       1.0X
+In expression                                         4              5           2        265.5           3.8       1.0X
+InSet expression                                      4              4           2        266.0           3.8       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 large decimals:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                         6              7           2        166.8           6.0       1.0X
-InSet expression                                      6              7           2        166.9           6.0       1.0X
+In expression                                         4              5           2        228.4           4.4       1.0X
+InSet expression                                      4              5           2        233.5           4.3       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 large decimals:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                         8              9           2        128.9           7.8       1.0X
-InSet expression                                      8             10           3        128.9           7.8       1.0X
+In expression                                         6              6           2        180.9           5.5       1.0X
+InSet expression                                      6              7           2        179.9           5.6       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 large decimals:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        11             13           3         89.7          11.1       1.0X
-InSet expression                                     11             13           2         89.8          11.1       1.0X
+In expression                                         8              9           2        122.0           8.2       1.0X
+InSet expression                                      8              9           1        121.8           8.2       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 strings:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        31             32           1         32.7          30.6       1.0X
-InSet expression                                     44             46           2         22.5          44.4       0.7X
+In expression                                        24             25           1         42.1          23.7       1.0X
+InSet expression                                     40             42           6         25.0          40.0       0.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 strings:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        35             36           1         28.4          35.2       1.0X
-InSet expression                                     47             49           1         21.3          47.0       0.7X
+In expression                                        28             30           4         35.9          27.8       1.0X
+InSet expression                                     43             44           1         23.5          42.6       0.7X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 strings:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        45             48           7         22.3          44.8       1.0X
-InSet expression                                     52             55           2         19.1          52.3       0.9X
+In expression                                        35             39           3         28.2          35.5       1.0X
+InSet expression                                     47             48           1         21.4          46.6       0.8X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 strings:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        61             64           4         16.5          60.5       1.0X
-InSet expression                                     56             61           7         17.7          56.4       1.1X
+In expression                                        47             51           3         21.2          47.2       1.0X
+InSet expression                                     49             51           1         20.2          49.4       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 strings:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        90             99          13         11.1          90.4       1.0X
-InSet expression                                     52             54           1         19.1          52.4       1.7X
+In expression                                        72             72           1         14.0          71.6       1.0X
+InSet expression                                     47             48           1         21.2          47.1       1.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 strings:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       417            419           1          2.4         417.3       1.0X
-InSet expression                                     54             55           1         18.7          53.5       7.8X
+In expression                                       301            314          17          3.3         301.3       1.0X
+InSet expression                                     48             50           2         20.9          47.9       6.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 timestamps:                             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        17             19           2        597.2           1.7       1.0X
-InSet expression                                     88             90           3        113.2           8.8       0.2X
+In expression                                        14             15           2        722.2           1.4       1.0X
+InSet expression                                     33             35           3        304.3           3.3       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 timestamps:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        24             26           3        425.5           2.4       1.0X
-InSet expression                                    102            105           2         97.7          10.2       0.2X
+In expression                                        19             21           2        513.1           1.9       1.0X
+InSet expression                                     39             40           2        258.7           3.9       0.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 timestamps:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        48             53           3        210.4           4.8       1.0X
-InSet expression                                    141            143           1         70.8          14.1       0.3X
+In expression                                        41             43           3        244.0           4.1       1.0X
+InSet expression                                     44             46           3        225.7           4.4       0.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 timestamps:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        84             88           5        119.3           8.4       1.0X
-InSet expression                                    180            181           1         55.7          18.0       0.5X
+In expression                                        76             78           3        131.4           7.6       1.0X
+InSet expression                                     51             52           2        195.8           5.1       1.5X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 timestamps:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       158            163           4         63.5          15.8       1.0X
-InSet expression                                    169            172           2         59.1          16.9       0.9X
+In expression                                       137            138           1         72.9          13.7       1.0X
+InSet expression                                     58             60           3        171.2           5.8       2.3X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 timestamps:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       299            303           3         33.4          29.9       1.0X
-InSet expression                                    168            171           2         59.4          16.8       1.8X
+In expression                                       262            262           0         38.2          26.2       1.0X
+InSet expression                                     65             72          10        153.2           6.5       4.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 dates:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       399            406           7         25.0          39.9       1.0X
-InSet expression                                    404            406           2         24.7          40.4       1.0X
+In expression                                       272            274           2         36.8          27.2       1.0X
+InSet expression                                    266            268           3         37.6          26.6       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 dates:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       402            406           4         24.8          40.2       1.0X
-InSet expression                                    400            404           4         25.0          40.0       1.0X
+In expression                                       276            278           1         36.2          27.6       1.0X
+InSet expression                                    267            268           1         37.4          26.7       1.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 dates:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       429            430           1         23.3          42.9       1.0X
-InSet expression                                    400            403           3         25.0          40.0       1.1X
+In expression                                       313            319          12         32.0          31.3       1.0X
+InSet expression                                    265            268           2         37.7          26.5       1.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 dates:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       495            501           4         20.2          49.5       1.0X
-InSet expression                                    397            399           2         25.2          39.7       1.2X
+In expression                                       362            379          38         27.6          36.2       1.0X
+InSet expression                                    266            269           3         37.6          26.6       1.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 dates:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       569            572           2         17.6          56.9       1.0X
-InSet expression                                    396            399           3         25.3          39.6       1.4X
+In expression                                       438            440           2         22.8          43.8       1.0X
+InSet expression                                    266            274          15         37.5          26.6       1.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 dates:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       741            748           5         13.5          74.1       1.0X
-InSet expression                                    397            402           3         25.2          39.7       1.9X
+In expression                                       575            577           1         17.4          57.5       1.0X
+InSet expression                                    269            272           2         37.1          26.9       2.1X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 300 dates:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       904            909           4         11.1          90.4       1.0X
-InSet expression                                    406            408           1         24.6          40.6       2.2X
+In expression                                       709            711           1         14.1          70.9       1.0X
+InSet expression                                    270            273           4         37.0          27.0       2.6X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 400 dates:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                      1064           1071           5          9.4         106.4       1.0X
-InSet expression                                    404            409           7         24.8          40.4       2.6X
+In expression                                       853            856           2         11.7          85.3       1.0X
+InSet expression                                    270            272           1         37.0          27.0       3.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 500 dates:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                      1237           1245           6          8.1         123.7       1.0X
-InSet expression                                    495            499           6         20.2          49.5       2.5X
+In expression                                       988            994           8         10.1          98.8       1.0X
+InSet expression                                    343            344           1         29.2          34.3       2.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 arrays:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        27             30           5         37.0          27.0       1.0X
-InSet expression                                     65             68           3         15.3          65.4       0.4X
+In expression                                        22             23           1         45.6          21.9       1.0X
+InSet expression                                     51             52           1         19.4          51.5       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 arrays:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        43             48           6         23.4          42.8       1.0X
-InSet expression                                     98            100           2         10.2          97.9       0.4X
+In expression                                        34             38           5         29.5          33.9       1.0X
+InSet expression                                     77             79           1         13.0          77.0       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 arrays:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       163            168           4          6.1         163.5       1.0X
-InSet expression                                    114            116           2          8.8         114.0       1.4X
+In expression                                       108            115           7          9.3         108.1       1.0X
+InSet expression                                     90             93           6         11.2          89.6       1.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 arrays:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       389            391           1          2.6         389.3       1.0X
-InSet expression                                    147            151           3          6.8         146.9       2.6X
+In expression                                       256            258           1          3.9         256.2       1.0X
+InSet expression                                    116            118           2          8.6         115.7       2.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 arrays:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       828            833           5          1.2         827.7       1.0X
-InSet expression                                    164            168           3          6.1         164.1       5.0X
+In expression                                       642            644           2          1.6         642.2       1.0X
+InSet expression                                    129            133           8          7.8         129.0       5.0X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 arrays:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                      1732           1925         388          0.6        1731.9       1.0X
-InSet expression                                    185            187           2          5.4         184.5       9.4X
+In expression                                      1438           1591         241          0.7        1438.5       1.0X
+InSet expression                                    145            149           5          6.9         145.4       9.9X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 5 structs:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        17             19           2         57.4          17.4       1.0X
-InSet expression                                     88             90           2         11.4          88.1       0.2X
+In expression                                        14             15           2         73.9          13.5       1.0X
+InSet expression                                     76             78           1         13.1          76.3       0.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 10 structs:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        24             26           3         42.2          23.7       1.0X
-InSet expression                                    134            136           2          7.5         134.1       0.2X
+In expression                                        19             21           2         52.6          19.0       1.0X
+InSet expression                                    116            118           1          8.6         116.3       0.2X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 25 structs:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                        73             78           3         13.8          72.7       1.0X
-InSet expression                                    157            161           4          6.4         157.1       0.5X
+In expression                                        56             60           3         17.8          56.2       1.0X
+InSet expression                                    136            139           3          7.3         136.4       0.4X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 50 structs:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       202            206           8          5.0         201.9       1.0X
-InSet expression                                    204            208           4          4.9         204.0       1.0X
+In expression                                       139            146           8          7.2         139.1       1.0X
+InSet expression                                    177            179           2          5.7         176.7       0.8X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 100 structs:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                       569            574           4          1.8         569.4       1.0X
-InSet expression                                    229            231           1          4.4         229.1       2.5X
+In expression                                       358            360           2          2.8         357.7       1.0X
+InSet expression                                    197            204           9          5.1         197.4       1.8X
 
 OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
-AMD EPYC 7763 64-Core Processor
+AMD EPYC 9V74 80-Core Processor
 200 structs:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-In expression                                      1438           1559         262          0.7        1437.7       1.0X
-InSet expression                                    275            276           1          3.6         274.5       5.2X
+In expression                                      1129           1185          32          0.9        1128.9       1.0X
+InSet expression                                    222            230          15          4.5         222.4       5.1X
 
 
