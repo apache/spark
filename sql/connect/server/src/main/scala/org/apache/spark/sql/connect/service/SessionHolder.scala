@@ -449,8 +449,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   /**
-   * Execute a block of code with this session as the active SparkConnect session. The session user
-   * is also set as a SparkContext local property while the block runs, and the previous
+   * Execute a block of code with this session as the active SparkConnect session. The session
+   * user is also set as a SparkContext local property while the block runs, and the previous
    * value is restored later.
    * @param f
    * @tparam T
