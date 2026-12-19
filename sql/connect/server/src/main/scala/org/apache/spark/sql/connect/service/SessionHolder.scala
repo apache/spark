@@ -449,15 +449,27 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   /**
-   * Execute a block of code with this session as the active SparkConnect session.
+   * Execute a block of code with this session as the active SparkConnect session. The session
+   * user is also set as a SparkContext local property while the block runs, and the previous
+   * value is restored later.
    * @param f
    * @tparam T
    */
   def withSession[T](f: SparkSession => T): T = {
-    artifactManager.withResources {
-      session.withActive {
-        f(session)
+    val sc = session.sparkContext
+    val userKey = SparkConnectService.SPARK_CONNECT_SESSION_USER_KEY
+    val prev = sc.getLocalProperty(userKey)
+    if (userId.nonEmpty) {
+      sc.setLocalProperty(userKey, userId)
+    }
+    try {
+      artifactManager.withResources {
+        session.withActive {
+          f(session)
+        }
       }
+    } finally {
+      sc.setLocalProperty(userKey, prev)
     }
   }
 

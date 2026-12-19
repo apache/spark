@@ -137,6 +137,34 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     }
   }
 
+  test("User Key: sets the local property and restores later") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val sc = sessionHolder.session.sparkContext
+    val userKey = SparkConnectService.SPARK_CONNECT_SESSION_USER_KEY
+
+    assert(sc.getLocalProperty(userKey) == null)
+    sessionHolder.withSession { s =>
+      assert(s.sparkContext.getLocalProperty(userKey) == "testUser")
+    }
+    assert(sc.getLocalProperty(userKey) == null)
+  }
+
+  test("User Key: restores the old value when it throws an exception") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val sc = sessionHolder.session.sparkContext
+    val userKey = SparkConnectService.SPARK_CONNECT_SESSION_USER_KEY
+
+    sc.setLocalProperty(userKey, "oldUser")
+    try {
+      intercept[RuntimeException] {
+        sessionHolder.withSession { _ => throw new RuntimeException("runTimeException") }
+      }
+      assert(sc.getLocalProperty(userKey) == "oldUser")
+    } finally {
+      sc.setLocalProperty(userKey, null)
+    }
+  }
+
   private def streamingForeachBatchFunction(pysparkPythonPath: String): Array[Byte] = {
     var binaryFunc: Array[Byte] = null
     withTempPath { path =>
