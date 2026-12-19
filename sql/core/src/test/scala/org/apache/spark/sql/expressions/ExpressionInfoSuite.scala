@@ -325,7 +325,11 @@ class ExpressionInfoSuite extends SharedSparkSession {
     // Do not check these expressions, because these expressions override the eval method
     val ignoreSet = Set(
       // Throws an exception, even if input is null
-      classOf[RaiseError]
+      classOf[RaiseError],
+      // Skip evaluating the child when the scale is null, and return null for any null input
+      classOf[Round],
+      classOf[BRound],
+      classOf[Truncate]
     )
 
     val candidateExprsToCheck = spark.sessionState.functionRegistry.listFunction()
