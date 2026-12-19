@@ -611,10 +611,10 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.LEGACY)), t)
     }
     // But not from or to a decimal of a negative scale
-    // (`spark.sql.legacy.allowNegativeScaleOfDecimal`) outside TRY mode, as before: a boolean
-    // rounds to zero of that scale, but a boolean to such a decimal raises if the configuration is
-    // off when it runs, with and without code generation. The types, and so the casts, can only be
-    // built with it on.
+    // (`spark.sql.legacy.allowNegativeScaleOfDecimal`) outside TRY mode, as before. A boolean
+    // rounds to zero of that scale, and only a boolean to such a decimal raises, if the
+    // configuration is off when it runs, with and without code generation. The types, and so the
+    // casts, can only be built with it on.
     val (toNegativeScale, projection) = withSQLConf(
         SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
       for (t <- Seq(DecimalType(3, -2), DecimalType(1, -36))) {

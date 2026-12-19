@@ -781,8 +781,10 @@ object Cast extends QueryErrorsBase {
     // `spark.sql.legacy.allowNegativeScaleOfDecimal` is on. So does a decimal to a FLOAT or a
     // DOUBLE. The other ones do not: `Decimal.toLong` raises for a decimal of a negative scale. A
     // cast between such a decimal and a boolean is left out too, so that it stays accepted only in
-    // TRY mode, as before SPARK-63112, although only a boolean to one raises, and only if the
-    // configuration is off when it runs, as a numeric up-cast to one does.
+    // TRY mode, as before SPARK-63112, and the casts accepted since then are the ones in ANSI mode,
+    // which `ConstantPropagation` tells apart by the eval mode alone. Only a boolean to such a
+    // decimal can raise, as the numeric up-cast to one accepted above can: if the configuration is
+    // off when it runs.
     isNumericUpCast(from, to) || isDecimalToFloatOrDouble(from, to) ||
       (!negativeScale && (isBetweenBooleanAndNumber(from, to) || isTimestampToDate(from, to) ||
         isToPlainString(from, to)))
@@ -822,7 +824,8 @@ object Cast extends QueryErrorsBase {
   // A number is FALSE when it is zero, as -0.0 and 0.0 both are, and TRUE otherwise, also NaN. A
   // BOOLEAN becomes 1 or 0. Every numeric type holds that but a decimal without an integral digit,
   // e.g. DECIMAL(1, 1), to which the cast overflows in ANSI mode, so this rejects it, and a
-  // decimal of a negative scale, to which 1 rounds to 0, which `cannotFailInAnyMode` leaves out.
+  // decimal of a negative scale, to which 1 rounds to 0 without failing. This accepts the latter;
+  // `cannotFailInAnyMode` leaves out every cast from or to such a decimal.
   private[catalyst] def isBetweenBooleanAndNumber(from: DataType, to: DataType): Boolean =
     (from, to) match {
       case (_: NumericType, BooleanType) => true

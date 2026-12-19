@@ -437,9 +437,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
 
   /**
    * What `after`, the conjunct `before` with constants in, folds to with the foldable columns of
-   * the filter's child in, if either of them changed it. One that
-   * [[cannotFail]] accepts is not folded, as it can not fail, and the
-   * constants make it FALSE once they are in the condition, in this or a later iteration.
+   * the filter's child in, if either of them changed it. One that [[cannotFail]] accepts is not
+   * folded, as it can not fail, and the constants make it FALSE once they are in the condition, in
+   * this or a later iteration.
    */
   private def foldChanged(
       before: Expression,
@@ -519,10 +519,10 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
 
   /**
    * Whether `e` gives equal results for equal children, if it does not fail, so that a child can
-   * be replaced with a value equal to it: an operator that [[isTotalOperator]] accepts,
-   * or binary arithmetic, which can fail in ANSI mode, but whose results, or failures, are
-   * equal for -0.0 and 0.0, e.g. a division by either zero fails, although they may differ in the
-   * sign of a zero, which only an operator above it that this rejects can tell apart.
+   * be replaced with a value equal to it: an operator that [[isTotalOperator]] accepts, or binary
+   * arithmetic, which can fail in ANSI mode, but whose results, or failures, are equal for -0.0
+   * and 0.0, e.g. a division by either zero fails, although they may differ in the sign of a zero,
+   * which only an operator above it that this rejects can tell apart.
    */
   private def keepsEqualValues(e: Expression): Boolean =
     isTotalOperator(e) || e.isInstanceOf[BinaryArithmetic]
@@ -797,11 +797,11 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * The columns of `plan` that can fail, i.e. those that a projection at its top, or below the
    * filters, samples, limits, offsets, sorts, joins, lateral joins, unions, CTEs that are not
    * inlined and projections there, or, for a reference to a CTE there, in its definition, computes
-   * with a deterministic expression that [[cannotFail]] rejects or that
-   * reads such a column, or passes such a column through, the result columns of an aggregation
-   * with grouping keys there whose expression, with each aggregate function taken as its value, is
-   * deterministic and rejected by it, and those that a serializer from objects there computes with
-   * such an expression.
+   * with a deterministic expression that [[cannotFail]] rejects or that reads such a column, or
+   * passes such a column through, the result columns of an aggregation with grouping keys there
+   * whose expression, with each aggregate function taken as its value, is deterministic and
+   * rejected by it, and those that a serializer from objects there computes with such an
+   * expression.
    * Under whole-stage codegen, the projection computes a deterministic column for a row only when
    * a conjunct of the filter above first reads it, unless its subexpression elimination computes
    * it up front, and `PushPredicateThroughNonJoin` pushes a conjunct below the projection with the
@@ -900,8 +900,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`, where `id = 7` is moved first only while
    * the constant does not go into `id > 5` under the cast. So this rule keeps counting the cast as
    * before. The rules that [[simplify]] runs use the check of `ExprUtils` itself, which can make
-   * them return an equivalent condition that evaluates other operands, e.g. `b AND c` for
-   * `(a OR b) AND c` where `b` can not fail.
+   * them return an equivalent condition that evaluates other operands, e.g. `b AND c` instead of
+   * `NOT a AND b` for `(a OR b) AND c`, where `a` is `NOT c`, `c` is not nullable and `b` can not
+   * fail.
    */
   private def isTotalOperator(e: Expression): Boolean =
     ExprUtils.isTotalOperator(e) && !isAnsiCastBetweenBooleanAndNumber(e)
@@ -924,12 +925,12 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     private lazy val foldable: AttributeMap[Alias] = foldableColumns
 
     /**
-     * [[cannotFail]] of `e`, which must also not read a column that can
-     * fail. This gives the result of checking `e` with the expressions of the deterministic
-     * columns substituted, and the non-deterministic ones kept as attributes, as the check
-     * accepts an expression only if it accepts each of its children, by their types, which a
-     * column shares with its expression. It does not build that expression, which doubles with
-     * every projection that reads a column twice.
+     * [[cannotFail]] of `e`, which must also not read a column that can fail. This gives the
+     * result of checking `e` with the expressions of the deterministic columns substituted, and
+     * the non-deterministic ones kept as attributes, as the check accepts an expression only if it
+     * accepts each of its children, by their types, which a column shares with its expression. It
+     * does not build that expression, which doubles with every projection that reads a column
+     * twice.
      */
     def canEvaluateUnconditionally(e: Expression): Boolean =
       cannotFail(e) && !reads(e)
