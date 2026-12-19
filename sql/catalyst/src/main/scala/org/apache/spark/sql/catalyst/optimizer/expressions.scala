@@ -898,16 +898,17 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * that fail queries that succeeded before, e.g. `10 / b > 0 AND CAST(a AS BOOLEAN) AND a = 2`,
    * where `a = 2` is moved first only while the cast counts as one that can fail, or
    * `CAST(10 / x > 1 AND id > 5 AS INT) = y AND id = 7`, where `id = 7` is moved first only while
-   * the constant does not go into `id > 5` under the cast. The rules that [[simplify]] runs use the
-   * check of `ExprUtils` itself, which changes only how they write what they return.
-   * TODO(SPARK-XXXXX): Count such a cast as one that can not fail here too, once where the
-   * constants go and whether the equalities are moved first do not depend on it in such ways.
+   * the constant does not go into `id > 5` under the cast. So this rule keeps counting the cast as
+   * before. The rules that [[simplify]] runs use the check of `ExprUtils` itself, which can make
+   * them return an equivalent condition that evaluates other operands, e.g. `b AND c` for
+   * `(a OR b) AND c` where `b` can not fail.
    */
   private def isTotalOperator(e: Expression): Boolean =
     ExprUtils.isTotalOperator(e) && !isAnsiCastBetweenBooleanAndNumber(e)
 
   private def cannotFail(e: Expression): Boolean =
-    ExprUtils.canEvaluateUnconditionally(e) && !e.exists(isAnsiCastBetweenBooleanAndNumber)
+    ExprUtils.canEvaluateUnconditionally(e) &&
+      !(e.containsPattern(CAST) && e.exists(isAnsiCastBetweenBooleanAndNumber))
 
   private def isAnsiCastBetweenBooleanAndNumber(e: Expression): Boolean = e match {
     case c: Cast =>

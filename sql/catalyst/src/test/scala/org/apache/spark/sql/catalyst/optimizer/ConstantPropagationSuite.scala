@@ -1002,6 +1002,14 @@ class ConstantPropagationSuite extends PlanTest {
       // `i` has no constant here, so the cast is kept as a whole, also `id > 5` under it.
       val partly = (tenDividedBy($"i") > 1.0 && $"id" > 5L).cast(IntegerType) === $"y"
       checkOrdered(ids, partly && $"id" === 7L, $"id" === 7L && partly)
+      // A conjunct of such a cast that the foldable columns make constant is folded, so that the
+      // condition folds to FALSE even where another conjunct fails to fold with the constants.
+      val withZero = LocalRelation($"s".string, $"y".int)
+        .select(Literal(0).as("z"), $"s".cast(IntegerType).as("i"), $"y")
+      comparePlans(
+        Optimize.execute(withZero.where(Cast($"z", BooleanType, evalMode = EvalMode.ANSI) &&
+          tenDividedBy($"i") > 1.0 && $"i" === 0).analyze),
+        withZero.where(Literal(false)).analyze)
       // Nor into a comparison under such a cast that is a conjunct.
       val nested = Cast(Cast($"i" > 1, IntegerType, evalMode = EvalMode.ANSI), BooleanType,
         evalMode = EvalMode.ANSI)
@@ -1021,17 +1029,19 @@ class ConstantPropagationSuite extends PlanTest {
         boolIds.select($"id", $"x", toBoolean.as("c")),
         boolIds.groupBy($"id", $"x")($"id", $"x", toBoolean.as("c"))
       ).foreach(checkOrdered(_, written, inPlace))
-      // The serializer computes the cast of a literal, which `ConstantFolding` folds below the
-      // filter, so the expected plan is optimized too.
+      // The serializer computes the cast of a literal, which `ConstantFolding` would fold below the
+      // filter, so this runs the rule alone, once.
       val serialized = SerializeFromObject(Seq(
         Alias(Cast(Literal(1), BooleanType, evalMode = EvalMode.ANSI), "c")(),
         Alias(Literal(7L), "id")()), objects)
-      val optimized = Optimize.execute(serialized.where(written).analyze)
-      val expectedPlan = Optimize.execute(serialized.where(inPlace).analyze)
-      comparePlans(optimized, expectedPlan)
-      assert(conjuncts(optimized) == conjuncts(expectedPlan))
-      // And the zero of a column that can fail is kept under such a cast, which can tell -0.0
-      // from 0.0 in its operand as the check sees it.
+      val once = ConstantPropagation(serialized.where(written).analyze)
+      val expectedOnce = serialized.where($"id" > 5L &&
+        Cast(Literal(true), LongType, evalMode = EvalMode.TRY) * $"id" > 0L && $"c" === true)
+        .analyze
+      comparePlans(once, expectedOnce, checkAnalysis = false)
+      assert(conjuncts(once) == conjuncts(expectedOnce))
+      // And the zero of a column that can fail is kept under such a cast, which this rule counts
+      // as an operator that can tell -0.0 from 0.0 as before, although it gives FALSE for both.
       val doubles = LocalRelation($"s".string, $"z".double, $"g".boolean)
         .select($"s".cast(DoubleType).as("d"), $"z", $"g")
       val signed = Cast($"d" * $"z", BooleanType, evalMode = EvalMode.ANSI) === $"g"

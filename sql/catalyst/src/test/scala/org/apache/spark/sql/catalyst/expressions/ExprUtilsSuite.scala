@@ -611,10 +611,11 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.LEGACY)), t)
     }
     // But not from or to a decimal of a negative scale
-    // (`spark.sql.legacy.allowNegativeScaleOfDecimal`) outside TRY mode: a boolean rounds to zero
-    // of that scale, but the cast to it raises if the configuration is off when it runs, and the
-    // cast from it is left out with it. The types, and so the casts, can only be built with it on.
-    val toNegativeScale = withSQLConf(
+    // (`spark.sql.legacy.allowNegativeScaleOfDecimal`) outside TRY mode, as before: a boolean
+    // rounds to zero of that scale, but a boolean to such a decimal raises if the configuration is
+    // off when it runs, with and without code generation. The types, and so the casts, can only be
+    // built with it on.
+    val (toNegativeScale, projection) = withSQLConf(
         SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
       for (t <- Seq(DecimalType(3, -2), DecimalType(1, -36))) {
         val n = AttributeReference("n", t)()
@@ -629,13 +630,15 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
         EvalMode.ANSI)
       val d = e.eval(InternalRow(true)).asInstanceOf[Decimal].toJavaBigDecimal
       assert(d.signum == 0 && d.scale == -2, d)
-      e
+      (e, GenerateUnsafeProjection.generate(Seq(e)))
     }
-    checkError(
-      exception = intercept[AnalysisException](toNegativeScale.eval(InternalRow(true))),
-      condition = "NEGATIVE_SCALE_DISALLOWED",
-      parameters = Map("scale" -> "-2",
-        "sqlConf" -> "\"spark.sql.legacy.allowNegativeScaleOfDecimal\""))
+    Seq[InternalRow => Any](toNegativeScale.eval, projection.apply).foreach { run =>
+      checkError(
+        exception = intercept[AnalysisException](run(InternalRow(true))),
+        condition = "NEGATIVE_SCALE_DISALLOWED",
+        parameters = Map("scale" -> "-2",
+          "sqlConf" -> "\"spark.sql.legacy.allowNegativeScaleOfDecimal\""))
+    }
   }
 
   test("SPARK-60882: canEvaluateUnconditionally: substring and date and time fields") {
