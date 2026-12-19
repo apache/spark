@@ -1807,6 +1807,7 @@ object StateStore extends Logging {
       providers: Iterator[(StateStoreProviderId, StateStoreProvider)]): Unit = {
     var error: Throwable = null
     providers.foreach { case (id, provider) =>
+      provider.maintenanceLock.writeLock().lock()
       try {
         closeProvider(id, provider)
       } catch {
@@ -1814,6 +1815,8 @@ object StateStore extends Logging {
         // provider skipped here would never be closed.
         case t: Throwable =>
           if (error == null) error = t else if (t ne error) error.addSuppressed(t)
+      } finally {
+        provider.maintenanceLock.writeLock().unlock()
       }
     }
     if (error != null) throw error

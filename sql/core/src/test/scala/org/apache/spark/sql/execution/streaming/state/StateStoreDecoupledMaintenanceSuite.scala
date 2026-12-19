@@ -435,6 +435,27 @@ abstract class StateStoreDecoupledMaintenanceSuiteBase[
     assert(providers.forall(_._2.unloaded))
   }
 
+  test("SPARK-62909: StateStore.unloadAll waits for maintenance before closing a provider") {
+    val id = StateStoreProviderId(StateStoreId("unloadTest", 0, 0), UUID.randomUUID)
+    val provider = new FakeStateStoreProviderTracksCloseThread
+    val loaded = getLoadedProviders()
+    loaded.synchronized { loaded += id -> provider }
+
+    provider.maintenanceLock.readLock().lock()
+    val unloadThread = new Thread(() => StateStore.unloadAll())
+    try {
+      unloadThread.start()
+      eventually(timeout(5.seconds)) {
+        assert(provider.maintenanceLock.hasQueuedThreads)
+      }
+      assert(!provider.unloaded)
+    } finally {
+      provider.maintenanceLock.readLock().unlock()
+    }
+    unloadThread.join(10000)
+    assert(provider.unloaded)
+  }
+
   test("concurrent snapshot and cleanup on same provider " +
       "both succeed") {
     withSparkContext { sc =>
