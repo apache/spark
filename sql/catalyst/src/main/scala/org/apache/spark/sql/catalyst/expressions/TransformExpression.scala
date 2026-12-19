@@ -19,7 +19,8 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.concurrent.ConcurrentHashMap
 
-import org.apache.spark.internal.Logging
+import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.LogKeys.{LEFT_EXPR, RIGHT_EXPR}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
@@ -216,13 +217,13 @@ object TransformExpression extends Logging {
     if (log.isInfoEnabled) {
       val key = s"onedirection:${transformText(reducing)}:${transformText(other)}"
       if (loggedOneDirection.add(key)) {
-        logInfo(s"A storage-partitioned join does not use the reducer of the partition transform " +
-          s"${transformText(reducing)} onto the partition transform ${transformText(other)}: " +
-          "the second implements no reducer back, so Spark cannot tell whether the reducer is " +
-          "one-sided. If the second function has a reducer onto the first for this pair, as when " +
-          "both reduce onto a common key space, returning it restores the reduce. If it has " +
-          "none, returning null instead of leaving it unimplemented says that the first one's " +
-          "reducer is one-sided.")
+        logInfo(log"A storage-partitioned join does not use the reducer of the partition " +
+          log"transform ${MDC(LEFT_EXPR, transformText(reducing))} onto the partition transform " +
+          log"${MDC(RIGHT_EXPR, transformText(other))}: the second implements no reducer back, " +
+          log"so Spark cannot tell whether the reducer is one-sided. If the second function has " +
+          log"a reducer onto the first for this pair, as when both reduce onto a common key " +
+          log"space, returning it restores the reduce. If it has none, returning null instead of " +
+          log"leaving it unimplemented says that the first one's reducer is one-sided.")
       }
     }
   }
