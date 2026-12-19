@@ -783,8 +783,9 @@ object Cast extends QueryErrorsBase {
     // cast between such a decimal and a boolean is left out too, so that it stays accepted only in
     // TRY mode, as before SPARK-63112, and the casts that SPARK-63112 accepts newly are exactly the
     // ones in ANSI mode, which the own checks of `ConstantPropagation` tell apart by the eval mode
-    // and the types, without the scale. Only a boolean to such a decimal can raise, and only if the
-    // configuration is off when it runs, as the numeric up-cast to one accepted above can.
+    // and the types, without checking for a negative scale. Only a boolean to such a decimal can
+    // raise, outside TRY mode and only if the configuration is off when it runs; the numeric
+    // up-cast to one accepted above can raise then too.
     isNumericUpCast(from, to) || isDecimalToFloatOrDouble(from, to) ||
       (!negativeScale && (isBetweenBooleanAndNumber(from, to) || isTimestampToDate(from, to) ||
         isToPlainString(from, to)))
@@ -825,7 +826,7 @@ object Cast extends QueryErrorsBase {
   // BOOLEAN becomes 1 or 0. Every numeric type holds that but a decimal without an integral digit,
   // e.g. DECIMAL(1, 1), to which the cast overflows in ANSI mode, so this rejects it, and a
   // decimal of a negative scale, to which 1 rounds to 0 without overflowing, although the cast
-  // raises if the configuration is off when it runs. This accepts the latter;
+  // raises outside TRY mode if the configuration is off when it runs. This accepts the latter;
   // `cannotFailInAnyMode` leaves out every cast between such a decimal and a boolean.
   private[catalyst] def isBetweenBooleanAndNumber(from: DataType, to: DataType): Boolean =
     (from, to) match {
