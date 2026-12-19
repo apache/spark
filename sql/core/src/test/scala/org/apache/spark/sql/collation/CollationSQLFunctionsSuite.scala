@@ -17,12 +17,37 @@
 
 package org.apache.spark.sql.collation
 
-import org.apache.spark.sql.{Column, Dataset}
+import org.apache.spark.sql.{Column, Dataset, Row}
 import org.apache.spark.sql.functions.{from_json, from_xml}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
 class CollationSQLFunctionsSuite extends SharedSparkSession {
+
+  test("SPARK-62441: string literals adopt the collation of function inputs") {
+    withTempView("collated_inputs") {
+      sql("""
+        |CREATE TEMPORARY VIEW collated_inputs AS SELECT
+        |  CAST('Ab' AS STRING COLLATE UTF8_LCASE) AS s,
+        |  array(CAST('Ab' AS STRING COLLATE UTF8_LCASE)) AS arr,
+        |  map(CAST('k' AS STRING COLLATE UTF8_LCASE),
+        |      CAST('v' AS STRING COLLATE UTF8_LCASE)) AS m
+        |""".stripMargin)
+      checkAnswer(sql("SELECT listagg(s, ','), string_agg(s, ',') FROM collated_inputs"),
+        Row("Ab", "Ab"))
+      checkAnswer(sql("""
+        |SELECT listagg(CAST(s AS STRING COLLATE UTF8_LCASE), ',')
+        |  WITHIN GROUP (ORDER BY k COLLATE UTF8_BINARY)
+        |FROM VALUES ('Ab', 'a'), ('aB', 'B') AS t(s, k)
+        |""".stripMargin), Row("aB,Ab"))
+      checkAnswer(sql("SELECT array_insert(arr, 1, 'x'), array_prepend(arr, 'x') " +
+        "FROM collated_inputs"), Row(Seq("x", "Ab"), Seq("x", "Ab")))
+      checkAnswer(sql("SELECT map_concat(m, map('k2', 'v2')) FROM collated_inputs"),
+        Row(Map("k" -> "v", "k2" -> "v2")))
+      checkAnswer(sql("SELECT map_contains_key(m, 'K'), element_at(m, 'K'), " +
+        "try_element_at(m, 'K') FROM collated_inputs"), Row(true, "v", "v"))
+    }
+  }
 
   test("SPARK-50214: from_json and from_xml work correctly with session collation") {
     import testImplicits._
