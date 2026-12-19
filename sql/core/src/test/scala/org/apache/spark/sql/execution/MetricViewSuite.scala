@@ -420,6 +420,31 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62275: apply a measure filter to the underlying aggregates") {
+    val columns = testMetricViewColumns :+ Column(
+      "filtered_count",
+      MeasureExpression("sum(count) FILTER (WHERE product = 'product_1') + count(price)"),
+      testMetricViewColumns.size)
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, columns)
+    withMetricView(testMetricViewName, metricView) {
+      checkAnswer(
+        sql("SELECT measure(count_sum), " +
+          "measure(filtered_count) FILTER (WHERE region = 'region_1') FROM test_metric_view"),
+        sql("SELECT sum(count), " +
+          "sum(count) FILTER (WHERE product = 'product_1' AND region = 'region_1') + " +
+          "count(price) FILTER (WHERE region = 'region_1') FROM test_table"))
+
+      checkAnswer(
+        sql(s"""
+           |SELECT measure(count_sum) FILTER (WHERE region = 'region_1'),
+           |       measure(count_sum) FILTER (WHERE region = 'region_2'),
+           |       measure(count_sum)
+           |FROM $testMetricViewName
+           |""".stripMargin),
+        Row(150L, 70L, 360L))
+    }
+  }
+
   test("test where clause") {
     val metricView = MetricView(
       "0.1", AssetSource(testTableName),
