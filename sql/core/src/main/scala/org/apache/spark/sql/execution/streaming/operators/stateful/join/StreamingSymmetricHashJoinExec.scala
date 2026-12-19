@@ -362,14 +362,16 @@ case class StreamingSymmetricHashJoinExec(
   }
 
   /**
-   * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input with its own watermark,
-   * in the first micro-batch of a run:
+   * Checks how [[StreamingJoinHelper.stateEviction]] evicts each input, in the first micro-batch
+   * of a run. For an input with its own watermark:
    *  - it fails a join that would never emit the unmatched rows of an input, because the
    *    condition bounds that input only through a column or expression that eviction does not
    *    accept, or only through conjuncts whose bound does not rise with the other input's
    *    watermark, which earlier versions took;
-   *  - it warns when such an input's unmatched rows are not emitted, as its state then grows
-   *    without limit;
+   *  - it warns when such an input's unmatched rows are not emitted and the condition bounds it
+   *    only through a column or expression that eviction does not accept, as its state then grows
+   *    without limit; an input bounded only by conjuncts whose bound does not rise keeps its
+   *    state without a warning, as in earlier versions;
    *  - an input that the condition does not bound at all, which the analysis accepts for one
    *    input of a full outer join, is not evicted and gets neither, as in earlier versions;
    *  - it warns when a restored checkpoint keeps the earlier eviction of an input by its event
@@ -379,6 +381,9 @@ case class StreamingSymmetricHashJoinExec(
    *  - it warns when a restored checkpoint keeps evicting the left input by the shared
    *    watermarked key, where a new checkpoint would evict it by the right input's watermarked
    *    key, as the shared key can miss matches of that input.
+   * For an input without a watermark of its own whose unmatched rows the join emits, it warns
+   * when eviction never removes the input's rows although the other input has a watermark, as
+   * the join then never emits them. The analysis accepts such a join, as earlier versions did.
    */
   private[sql] def checkStateEviction(): Unit = {
     Seq(LeftSide, RightSide).foreach { side =>
@@ -439,6 +444,29 @@ case class StreamingSymmetricHashJoinExec(
               log"new checkpoint to use the new eviction." + remedy)
           case _ =>
         }
+      } else if (emitsUnmatchedRows(side) && joinKeyOrdinalForWatermark.isEmpty &&
+          inputsOf(side)._2.exists(_.metadata.contains(EventTimeWatermark.delayKey)) &&
+          stateEviction(side, evictionRules) == JoinStateEviction.NotEvicted) {
+        // An input without a watermark of its own whose unmatched rows the join emits, and that
+        // eviction never removes: the join never emits those rows.
+        // A new checkpoint gets the default value of every conf that the offset log restores.
+        val newCheckpointEvicts = !evictionRules.legacyMode &&
+          stateEviction(side, JoinEvictionRules.fromConf(new SQLConf)) !=
+            JoinStateEviction.NotEvicted
+        val remedy = if (evictionRules.legacyMode) {
+          log"The legacy mode never evicts such an input, so add a watermark to that input."
+        } else if (newCheckpointEvicts) {
+          log"The checkpoint keeps the earlier behavior, which never evicts such an input. " +
+            log"Start the query from a new checkpoint to evict it."
+        } else {
+          log"Bound a TIMESTAMP column of that input by the other input's watermark with a " +
+            log"range condition whose bound on that column rises with the watermark, such as " +
+            log"`leftTime > rightTime - INTERVAL 1 HOUR`, or add a watermark to that input."
+        }
+        logWarning(log"The ${MDC(JOIN_SIDE, side.toString)} input of a stream-stream " +
+          log"${MDC(JOIN_TYPE, joinType.sql)} join has no watermark, and state eviction never " +
+          log"removes its rows, so the join never emits its unmatched rows and its state grows " +
+          log"without limit. " + remedy)
       }
     }
     // A restored checkpoint keeps evicting the left input by the shared key, which later right
