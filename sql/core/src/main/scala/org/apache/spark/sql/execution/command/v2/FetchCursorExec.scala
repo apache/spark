@@ -23,7 +23,6 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.analysis.{FakeLocalCatalog, FakeSystemCatalog}
-import org.apache.spark.sql.catalyst.catalog.VariableDefinition
 import org.apache.spark.sql.catalyst.expressions.{Attribute, CursorReference, Expression, Literal}
 import org.apache.spark.sql.catalyst.expressions.VariableReference
 import org.apache.spark.sql.errors.DataTypeErrorsBase
@@ -202,11 +201,8 @@ case class FetchCursorExec(
       case c => throw SparkException.internalError("Unexpected catalog in FetchCursorExec: " + c)
     }
 
-    val varDef = VariableDefinition(
-      varRef.identifier,
-      varRef.varDef.defaultValueSQL,
-      Literal(value, varRef.dataType)
-    )
+    val varDef = varRef.varDef.withNewValue(
+      varRef.identifier, Literal(value, varRef.dataType))
 
     variableManager.set(namePartsCaseAdjusted, varDef, varRef.origin)
   }

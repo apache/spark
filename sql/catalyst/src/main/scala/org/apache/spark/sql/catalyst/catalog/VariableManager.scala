@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.connector.catalog.{CatalogManager, Identifier}
 import org.apache.spark.sql.connector.catalog.CatalogManager.{SESSION_NAMESPACE, SYSTEM_CATALOG_NAME}
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
 
@@ -43,7 +44,10 @@ trait VariableManager {
    * @param overrideIfExists If true, the new variable will replace an existing one
    *                         with the same identifier, if it exists.
    */
-  def create(nameParts: Seq[String], varDef: VariableDefinition, overrideIfExists: Boolean): Unit
+  def create(
+      nameParts: Seq[String],
+      varDef: VariableDefinitionBase,
+      overrideIfExists: Boolean): Unit
 
   /**
    * Set an existing variable to a new value.
@@ -54,14 +58,14 @@ trait VariableManager {
    *               [[org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError]]
    *               if the variable is unexpectedly absent at execution time.
    */
-  def set(nameParts: Seq[String], varDef: VariableDefinition, origin: Origin): Unit
+  def set(nameParts: Seq[String], varDef: VariableDefinitionBase, origin: Origin): Unit
 
 /**
  * Get an existing variable.
  *
  * @param nameParts Name parts of the variable.
  */
-  def get(nameParts: Seq[String]): Option[VariableDefinition]
+  def get(nameParts: Seq[String]): Option[VariableDefinitionBase]
 
   /**
    * Delete an existing variable.
@@ -106,10 +110,34 @@ trait VariableManager {
  * @param defaultValueSQL SQL text of the variable's DEFAULT expression.
  * @param currentValue Current value of the variable.
  */
+abstract class VariableDefinitionBase(
+    val identifier: Identifier,
+    val defaultValueSQL: String,
+    val currentValue: Literal) {
+  def withNewValue(identifier: Identifier, value: Literal): VariableDefinitionBase
+}
+
 case class VariableDefinition(
-    identifier: Identifier,
-    defaultValueSQL: String,
-    currentValue: Literal)
+    override val identifier: Identifier,
+    override val defaultValueSQL: String,
+    override val currentValue: Literal)
+  extends VariableDefinitionBase(identifier, defaultValueSQL, currentValue) {
+  override def withNewValue(identifier: Identifier, value: Literal): VariableDefinition =
+    copy(identifier = identifier, currentValue = value)
+}
+
+/** A procedure parameter retains its mode when assigned a new value. */
+case class SQLStoredProcedureVariableDefinition(
+    override val identifier: Identifier,
+    override val defaultValueSQL: String,
+    override val currentValue: Literal,
+    paramType: Mode)
+  extends VariableDefinitionBase(identifier, defaultValueSQL, currentValue) {
+  override def withNewValue(
+      identifier: Identifier,
+      value: Literal): SQLStoredProcedureVariableDefinition =
+    copy(identifier = identifier, currentValue = value)
+}
 
 /**
  * A thread-safe manager for temporary SQL variables (that live in the schema `SYSTEM.SESSION`),
@@ -121,14 +149,14 @@ case class VariableDefinition(
 class TempVariableManager extends VariableManager with DataTypeErrorsBase {
 
   @GuardedBy("this")
-  private val variables = new mutable.HashMap[String, VariableDefinition]
+  private val variables = new mutable.HashMap[String, VariableDefinitionBase]
 
   override def getVariableNameForError(variableName: String): String =
     toSQLId(Seq(SYSTEM_CATALOG_NAME, SESSION_NAMESPACE, variableName))
 
   override def create(
       nameParts: Seq[String],
-      varDef: VariableDefinition,
+      varDef: VariableDefinitionBase,
       overrideIfExists: Boolean): Unit = synchronized {
     val name = nameParts.last
     if (!overrideIfExists && variables.contains(name)) {
@@ -142,7 +170,7 @@ class TempVariableManager extends VariableManager with DataTypeErrorsBase {
 
   override def set(
       nameParts: Seq[String],
-      varDef: VariableDefinition,
+      varDef: VariableDefinitionBase,
       origin: Origin): Unit = synchronized {
     val name = nameParts.last
     // Sanity check as this is already checked in ResolveSetVariable.
@@ -152,7 +180,7 @@ class TempVariableManager extends VariableManager with DataTypeErrorsBase {
     variables.put(name, varDef)
   }
 
-  override def get(nameParts: Seq[String]): Option[VariableDefinition] = synchronized {
+  override def get(nameParts: Seq[String]): Option[VariableDefinitionBase] = synchronized {
     variables.get(nameParts.last)
   }
 
