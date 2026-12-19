@@ -11241,7 +11241,9 @@ object SQLConf {
       .doc("When true, a multi-insert statement (FROM ... INSERT ... INSERT ...) may contain an " +
         "INSERT clause that reads a table an earlier INSERT clause of the statement writes, as " +
         "in Spark 4.5 and earlier. The clauses run one after another, so such a clause can read " +
-        "the data that the earlier clause wrote. When false, such a statement fails analysis.")
+        "the data that the earlier clause wrote. When false, such a statement fails analysis if " +
+        "Spark can relate the read to the earlier write by the table name, the location of the " +
+        "table data or the data source relation.")
       .version("5.0.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

@@ -166,7 +166,7 @@ class HiveSessionStateBuilder(
         CheckExternalLookupJoin +:
         CommandCheck +:
         CheckViewReferences +:
-        new MultiInsertReadAfterWriteCheck({ case i: InsertIntoHiveTable => i.table.identifier }) +:
+        new MultiInsertReadAfterWriteCheck(session, { case i: InsertIntoHiveTable => i.table }) +:
         ViewSyncSchemaToMetaStore +:
         customCheckRules
   }
