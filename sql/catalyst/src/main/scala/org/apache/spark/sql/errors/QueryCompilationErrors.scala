@@ -3240,6 +3240,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       cause = Some(cause))
   }
 
+  def invalidMeasureFunctionUsageError(expression: Expression): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_MEASURE_FUNCTION_USAGE",
+      messageParameters = Map("sqlExpr" -> toSQLExpr(expression)))
+  }
+
   def noSuchStructFieldInGivenFieldsError(
       fieldName: String, fields: Array[StructField]): Throwable = {
     new AnalysisException(
