@@ -22,9 +22,10 @@ import java.lang.reflect.Field
 import scala.util.Try
 import scala.util.control.NonFatal
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FSDataOutputStream, Path, StreamCapabilities}
 import org.apache.hadoop.mapreduce._
 import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetOutputFormat, ParquetRecordWriter}
+import org.apache.parquet.hadoop.util.HadoopPositionOutputStream
 import org.apache.parquet.io.PositionOutputStream
 
 import org.apache.spark.internal.Logging
@@ -57,30 +58,39 @@ private object ParquetOutputWriter extends Logging {
     field
   }
 
-  private lazy val fields: Option[(Field, Field, Field, Field)] = Try {
+  private lazy val fields: Option[(Field, Field, Field, Field, Field)] = Try {
     val internalWriter =
       accessible(classOf[ParquetRecordWriter[_]].getDeclaredField("internalWriter"))
     (internalWriter,
       accessible(internalWriter.getType.getDeclaredField("parquetFileWriter")),
       accessible(classOf[ParquetFileWriter].getDeclaredField("aborted")),
-      accessible(classOf[ParquetFileWriter].getDeclaredField("out")))
+      accessible(classOf[ParquetFileWriter].getDeclaredField("out")),
+      accessible(classOf[HadoopPositionOutputStream].getDeclaredField("wrapped")))
   }.toOption
 
   /**
    * Since parquet-java 1.17.0, `ParquetFileWriter.close()` leaves its output stream open once the
-   * writer is aborted, e.g. after a write fails. Close the stream here instead.
+   * writer is aborted, e.g. after a write fails. Abort the stream here instead, or close it if it
+   * cannot be aborted.
    */
   def closeAbortedOutputStream(recordWriter: RecordWriter[Void, InternalRow]): Unit = {
-    fields.foreach { case (internalWriterField, fileWriterField, abortedField, outField) =>
-      val fileWriter = fileWriterField.get(internalWriterField.get(recordWriter))
-      if (abortedField.getBoolean(fileWriter)) {
-        try {
-          outField.get(fileWriter).asInstanceOf[PositionOutputStream].close()
-        } catch {
-          case NonFatal(e) =>
-            logWarning(log"Failed to close the output stream of an aborted Parquet writer", e)
+    fields.foreach {
+      case (internalWriterField, fileWriterField, abortedField, outField, wrappedField) =>
+        val fileWriter = fileWriterField.get(internalWriterField.get(recordWriter))
+        if (abortedField.getBoolean(fileWriter)) {
+          try {
+            val out = outField.get(fileWriter).asInstanceOf[PositionOutputStream]
+            val wrapped = wrappedField.get(out).asInstanceOf[FSDataOutputStream]
+            if (wrapped.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+              wrapped.abort()
+            } else {
+              out.close()
+            }
+          } catch {
+            case NonFatal(e) =>
+              logWarning(log"Failed to close the output stream of an aborted Parquet writer", e)
+          }
         }
-      }
     }
   }
 }

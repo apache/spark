@@ -33,7 +33,7 @@ import scala.reflect.runtime.universe.TypeTag
 import com.google.common.primitives.UnsignedLong
 import org.apache.commons.lang3.exception.ExceptionUtils
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileSystem, FSDataOutputStream, LocalFileSystem, Path}
+import org.apache.hadoop.fs.{Abortable, FileSystem, FSDataOutputStream, LocalFileSystem, Path, StreamCapabilities}
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.mapreduce.{JobContext, TaskAttemptContext}
 import org.apache.hadoop.util.Progressable
@@ -2912,6 +2912,24 @@ class ParquetIOSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62917: Abort an abortable output stream when a Parquet write task fails") {
+    withSQLConf(
+      "fs.file.impl" -> classOf[AbortableFileSystem].getName,
+      "fs.file.impl.disable.cache" -> "true",
+      SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      withTempPath { dir =>
+        val e = intercept[SparkException] {
+          Seq(java.sql.Date.valueOf("1001-01-01")).toDF("dt").write.parquet(dir.getCanonicalPath)
+        }
+        assert(e.getCause.isInstanceOf[SparkUpgradeException])
+        val streams = AbortableFileSystem.endByPath.asScala
+          .filter(_._1.toUri.getPath.startsWith(dir.getCanonicalPath))
+        assert(streams.nonEmpty)
+        assert(streams.values.forall(_ == "abort"))
+      }
+    }
+  }
+
   private def binaryCaptureSchema: StructType = new StructType()
     .add("value", BinaryType)
     .add("elements", ArrayType(BinaryType))
@@ -3081,6 +3099,39 @@ class CloseFailingFileSystem extends OutputStreamTrackingFileSystem {
 
 object CloseFailingFileSystem {
   val FAILING_PATH_KEY = "test.closeFailingFileSystem.failingPath"
+}
+
+/** A local file system whose streams can be aborted, like S3A's, and record how they end. */
+class AbortableFileSystem extends LocalFileSystem {
+  override def create(
+      f: Path,
+      permission: FsPermission,
+      overwrite: Boolean,
+      bufferSize: Int,
+      replication: Short,
+      blockSize: Long,
+      progress: Progressable): FSDataOutputStream = {
+    val out = super.create(f, permission, overwrite, bufferSize, replication, blockSize, progress)
+    new FSDataOutputStream(out, null) {
+      override def hasCapability(capability: String): Boolean =
+        capability == StreamCapabilities.ABORTABLE_STREAM || super.hasCapability(capability)
+
+      override def close(): Unit = {
+        super.close()
+        AbortableFileSystem.endByPath.put(f, "close")
+      }
+
+      override def abort(): Abortable.AbortableResult = {
+        getWrappedStream.close()
+        AbortableFileSystem.endByPath.put(f, "abort")
+        null
+      }
+    }
+  }
+}
+
+object AbortableFileSystem {
+  val endByPath = new ConcurrentHashMap[Path, String]()
 }
 
 case class VerifyNoAdditionalScanOutputExec(override val child: SparkPlan) extends UnaryExecNode {
