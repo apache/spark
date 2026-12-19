@@ -175,7 +175,7 @@ case class AdaptiveSparkPlanExec(
       // exchanges above it were planned against.
       new StampUnionDecisions(unionConf),
       // This rule must be run after `EnsureRequirements`.
-      InsertSortForLimitAndOffset,
+      PreserveOrderingForLimitAndOffset,
       AdjustShuffleExchangePosition,
       ValidateSparkPlan,
       // Must run before `ReplaceHashWithSortAgg`: converting a sort merge join to a shuffled hash

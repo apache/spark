@@ -10198,10 +10198,11 @@ object SQLConf {
 
   val ORDERING_AWARE_LIMIT_OFFSET = buildConf("spark.sql.orderingAwareLimitOffset")
     .internal()
-    .doc("When set to true, a local sort will be inserted between GlobalLimitExec and " +
-      "single-partition ShuffleExchangeExec, if the underlying plan produces sorted data. " +
-      "This is because shuffle reader in Spark fetches shuffle blocks in a random order and " +
-      "can not preserve the data ordering, while LIMIT/OFFSET must preserve ordering.")
+    .doc("When set to true, the single-partition shuffle below a non-root LIMIT/OFFSET keeps " +
+      "the order of the sorted data below it: each map partition is written to its own reducer " +
+      "and the reducers are read as one partition in index order. Otherwise the shuffle reader " +
+      "fetches shuffle blocks in a random order and can not preserve the data ordering, while " +
+      "LIMIT/OFFSET must preserve ordering.")
     .version("4.0.0")
     .booleanConf
     .createWithDefault(true)
@@ -10209,9 +10210,9 @@ object SQLConf {
   val LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE =
     buildConf("spark.sql.legacy.orderingAwareLimitOffset.ignoreGenerate")
       .internal()
-      .doc("When true, the local sort for a non-root LIMIT/OFFSET is not inserted when a " +
-        "generator or a Python UDTF sits between the sort and the limit, so the limit may keep " +
-        "arbitrary rows.")
+      .doc("When true, the order of the sorted data below a non-root LIMIT/OFFSET is not kept " +
+        "when a generator or a Python UDTF sits between the sort and the limit, so the limit " +
+        "may keep arbitrary rows.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
