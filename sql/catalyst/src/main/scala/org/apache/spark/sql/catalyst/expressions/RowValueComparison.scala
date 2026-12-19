@@ -125,6 +125,9 @@ object RowValueComparison {
       case _ => false
     }
     def integral(e: Expression): Boolean = e.dataType.isInstanceOf[IntegralType]
+    // The two pairs whose scalar `=` is coerced differently from the orderings: an integral field
+    // and a decimal literal with a fractional part (here), and, with ANSI off and
+    // `castDatetimeToString`, a string and a TIMESTAMP_LTZ (below).
     if ((integral(l) && hasFraction(r)) || (integral(r) && hasFraction(l))) {
       val field = if (integral(l)) l else r
       If(IsNull(field), Literal.create(null, BooleanType), Literal.FalseLiteral)
