@@ -369,4 +369,39 @@ class InlineTableParsingImprovementsSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-63098: ANSI inline table widens FLOAT and BIGINT to DOUBLE") {
+    val values = Seq(1.5, 16777217d, 99999999d, 123456789012d)
+    // Literals only, so that the parser can evaluate this VALUES list eagerly.
+    val scalarValues = "VALUES (CAST(1.5 AS FLOAT)), (16777217), (99999999L), " +
+      "(123456789012L), (CAST(NULL AS INT))"
+    val nestedValues = "VALUES (array(CAST(1.5 AS FLOAT))), (array(16777217)), " +
+      "(array(99999999L)), (array(123456789012L)), (array(CAST(NULL AS INT)))"
+    for ((ansi, legacy) <- Seq((true, false), (true, true), (false, false));
+        eagerEval <- Seq(true, false)) {
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi.toString,
+          SQLConf.LEGACY_INLINE_TABLE_NON_ANSI_TYPE_WIDENING.key -> legacy.toString,
+          SQLConf.EAGER_EVAL_OF_UNRESOLVED_INLINE_TABLE_ENABLED.key -> eagerEval.toString) {
+        val widened = ansi && !legacy
+        val tpe = if (widened) "double" else "float"
+        val expected = values.map(v => if (widened) v else v.toFloat.toDouble)
+        val scalarQuery = s"SELECT typeof(x), CAST(x AS DOUBLE) FROM $scalarValues AS t(x)"
+        val node = if (eagerEval) classOf[LocalRelation] else classOf[UnresolvedInlineTable]
+        assert(traversePlanAndCheckForNodeType(parser.parsePlan(scalarQuery), node))
+        val nestedQuery = s"SELECT typeof(a[0]), CAST(a[0] AS DOUBLE) FROM $nestedValues AS t(a)"
+        Seq(scalarQuery, nestedQuery).foreach { query =>
+          checkAnswer(sql(query), expected.map(Row(tpe, _)) :+ Row(tpe, null))
+        }
+        withTable("t") {
+          sql("CREATE TABLE t (x DOUBLE) USING parquet")
+          sql(s"INSERT INTO t $scalarValues")
+          checkAnswer(sql("SELECT x FROM t"), expected.map(Row(_)) :+ Row(null))
+        }
+        // Integral types alone widen the same way under both rules.
+        checkAnswer(sql("SELECT typeof(x), x FROM VALUES (1), (2L) AS t(x)"),
+          Seq(Row("bigint", 1L), Row("bigint", 2L)))
+      }
+    }
+  }
 }
