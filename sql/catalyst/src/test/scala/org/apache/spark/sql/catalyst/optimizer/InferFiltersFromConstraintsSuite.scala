@@ -986,12 +986,19 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
   }
 
   test("SPARK-62902: a constraint with no part that folds into a branch is not simplified") {
-    // `id >= x OR (id >= x AND failable(y))` with x = 0 has nothing to fold. The simplification
-    // would drop the part that can fail by absorption, but it is not run, as it costs a clone
-    // and a few rules for each constraint that `canAdd` rejects.
+    // `10 / y + NULL > 1.0 OR id >= x` with x = 0 has no operand that folds to a constant that
+    // decides a branch. Its NULL would make `10 / y + NULL > 1.0` NULL and leave
+    // `NULL OR id >= 0`, which cannot fail, but the simplification is not run, as it costs a
+    // clone and a few rewrites for each constraint that `canAdd` rejects.
     val relation = LocalRelation($"x".int, $"y".double, $"id".long)
     val Seq(x, y, id) = relation.output
     val atX = id >= Cast(x, LongType)
+    val withNull = relation.where(
+      ((Divide(Literal(10.0), y, EvalMode.ANSI) + Literal(null, DoubleType) > 1.0) || atX) &&
+        x === 0).analyze
+    assert(!addedConjuncts(withNull, InferOnce.execute(withNull)).exists(_.references.contains(id)))
+    // Nor would it drop the part that can fail of `id >= x OR (id >= x AND failable(y))`, which
+    // only absorption removes, a rule that compares parts.
     val query = relation.where((atX || (atX && failable(y))) && x === 0).analyze
     assert(!isRescued(query, id >= 0L))
   }

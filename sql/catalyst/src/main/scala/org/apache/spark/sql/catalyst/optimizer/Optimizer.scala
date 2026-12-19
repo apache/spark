@@ -2979,12 +2979,14 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   /**
    * Whether `e` has an operand of an AND, OR, IF, CASE WHEN or COALESCE that folds to a constant
    * that makes the operator drop another operand: FALSE for an AND, TRUE for an OR, a condition
-   * for an IF or a CASE WHEN, a value that is not NULL for a COALESCE. Only then can the
-   * simplification drop a part that can fail, with a constant, e.g. `10 / y > 1 AND 0 > 5`. A
-   * cheap check, as the simplification clones the expression and runs a few rules over it, for
-   * each constraint that `canAdd` rejects. A constraint that fails it is not simplified, so a
-   * constraint that a rule simplifies without a constant, e.g. `a OR (a AND failable)`, or that
-   * only drops a constant, e.g. `failable AND (a OR 0 > 5)`, is not rescued.
+   * for an IF or a CASE WHEN, a value that is not NULL for a COALESCE, e.g. `0 > 5` in
+   * `10 / y > 1 AND 0 > 5`. A cheap check, as the simplification clones the expression and
+   * rewrites it, for each constraint that `canAdd` rejects. A constraint that fails it is not
+   * simplified, so one whose part that can fail only a NULL operand of an operator that is NULL
+   * for a NULL operand drops, e.g. `10 / y + NULL > 1 OR id >= 0`, or that only drops a constant,
+   * e.g. `failable AND (a OR 0 > 5)`, is not rescued. Neither is one that only a rule that
+   * compares its parts would simplify, e.g. `a OR (a AND failable)`, as the simplification does
+   * not compare parts (see [[simplifyConstraint]]).
    */
   private def hasFoldableBranchPart(e: Expression): Boolean = {
     def value(c: Expression): Option[Any] = if (c.foldable) Try(c.eval()).toOption else None
