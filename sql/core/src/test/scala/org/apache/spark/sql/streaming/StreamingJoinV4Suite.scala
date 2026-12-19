@@ -93,6 +93,53 @@ class StreamingInnerJoinV4Suite
     }
   }
 
+  test("SPARK-63077: V4 in foreachBatch that runs a batch in a job of another session keeps " +
+      "the readWindowEnd value of the query") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    // The end comes first, so the old read takes the start as the event time.
+    val endFirst = struct(
+      (timestamp_seconds($"t") + expr("INTERVAL 10 SECONDS")).as("end"),
+      timestamp_seconds($"t").as("start"))
+    val left = leftInput.toDF().toDF("lk", "t")
+      .select($"lk", endFirst.as("lw"))
+      .withWatermark("lw", "15 seconds")
+    val right = rightInput.toDF().toDF("rk", "t")
+      .select($"rk", endFirst.as("rw"))
+      .withWatermark("rw", "15 seconds")
+    val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+    val output = new java.util.concurrent.ConcurrentLinkedQueue[(Int, Int)]()
+    withTempDir { checkpoint =>
+      // A new query records true in its checkpoint.
+      val query = withSQLConf(key -> "true") {
+        joined.writeStream
+          .option("checkpointLocation", checkpoint.getCanonicalPath)
+          .foreachBatch { (batch: DataFrame, _: Long) =>
+            // The tasks of the batch run in a job of `spark`, which has the other value.
+            spark.createDataFrame(batch.rdd, batch.schema).collect().foreach { row =>
+              output.add((row.getInt(0), row.getInt(1)))
+            }
+          }
+          .start()
+      }
+      try {
+        withSQLConf(key -> "false") {
+          Seq(leftInput -> (1, 100001), rightInput -> (9, 100012), leftInput -> (8, 100012),
+              rightInput -> (1, 100001)).foreach { case (input, row) =>
+            input.addData(row)
+            query.processAllAvailable()
+          }
+        }
+      } finally {
+        query.stop()
+      }
+    }
+    // The watermark is 100007, before the end of window [100001, 100011), so the left row is
+    // kept and the right row is not late.
+    assert(output.toArray.toSeq === Seq((1, 1)))
+  }
+
   test("SPARK-62479: V4 retains a join key with a null window end") {
     withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
       val leftInput = MemoryStream[(Int, Int)]

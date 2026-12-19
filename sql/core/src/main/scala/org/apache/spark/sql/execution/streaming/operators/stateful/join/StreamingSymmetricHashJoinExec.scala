@@ -245,6 +245,9 @@ case class StreamingSymmetricHashJoinExec(
    * that the checkpoint restores. They travel with the plan, so executors do not read them.
    */
   private[sql] val evictionRules: JoinEvictionRules = JoinEvictionRules.fromConf(conf)
+  /** The value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]], read as the eviction rules. */
+  private[sql] val watermarkReadsWindowEnd: Boolean =
+    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
   private val accountsForKeyShiftInStateWatermark =
     !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK)
 
@@ -873,7 +876,8 @@ case class StreamingSymmetricHashJoinExec(
       stateFormatVersion = stateFormatVersion,
       skippedNullValueCount = skippedNullValueCount,
       joinStoreGenerator = joinStateManagerStoreGenerator,
-      joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark)
+      joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark,
+      readWindowEnd = watermarkReadsWindowEnd)
 
     private[this] val keyGenerator = UnsafeProjection.create(joinKeys, inputAttributes)
 
@@ -930,7 +934,8 @@ case class StreamingSymmetricHashJoinExec(
       if (joinType == LeftSemi && joinSide == RightSide) {
         val (keyCutoff, valueCutoff) = getLeftSemiExactRightCutoffs(left.output, right.output,
           leftKeys, rightKeys, condition.full, eventTimeWatermarkForLateEvents,
-          useFirstEventTimeColumn = !allowMultipleStatefulOperators)
+          useFirstEventTimeColumn = !allowMultipleStatefulOperators,
+          readWindowEnd = watermarkReadsWindowEnd)
         val keyFunc = keyCutoff.map(Predicate.create(_, Seq.empty).eval _)
         val valueFunc = valueCutoff.map(Predicate.create(_, inputAttributes).eval _)
         (key, row) => keyFunc.exists(_(key)) || valueFunc.exists(_(row))
@@ -987,7 +992,7 @@ case class StreamingSymmetricHashJoinExec(
         allowMultipleEventTimeColumns = !allowMultipleStatefulOperators)
       val nonLateRows =
         WatermarkSupport.watermarkExpression(
-          watermarkAttribute, eventTimeWatermarkForLateEvents) match {
+          watermarkAttribute, eventTimeWatermarkForLateEvents, watermarkReadsWindowEnd) match {
           case Some(watermarkExpr) =>
             val predicate = Predicate.create(watermarkExpr, inputAttributes)
             applyRemovingRowsOlderThanWatermark(inputIter, predicate)

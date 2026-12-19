@@ -261,7 +261,8 @@ class SymmetricHashJoinStateManagerV4(
     snapshotOptions: Option[SnapshotOptions] = None,
     joinStoreGenerator: JoinStateManagerStoreGenerator,
     joinKeyOrdinalForWatermark: Option[Int] = None,
-    readOnly: Boolean = false)
+    readOnly: Boolean = false,
+    readWindowEnd: Boolean)
   extends SymmetricHashJoinStateManager with SupportsEvictByTimestamp
   with SupportsEvictByValueScan with Logging {
 
@@ -295,7 +296,7 @@ class SymmetricHashJoinStateManagerV4(
   // The field count and ordinal used to read a window struct event time.
   private def windowEnd(dataType: DataType): Option[WatermarkSupport.WindowEventTimeRead] =
     dataType match {
-      case window: StructType => Some(WatermarkSupport.windowEndField(window))
+      case window: StructType => Some(WatermarkSupport.windowEndField(window, readWindowEnd))
       case _ => None
     }
   private val eventTimeColWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
@@ -2252,7 +2253,11 @@ object SymmetricHashJoinStateManager {
   val legacyVersion = 1
 
   // scalastyle:off argcount
-  /** Factory method to determines which version of the join state manager should be created */
+  /**
+   * Factory method to determines which version of the join state manager should be created.
+   * `readWindowEnd` is the value of the window end setting for the query, as in
+   * [[WatermarkSupport.windowEndOrdinal]]. Only version 4 reads it.
+   */
   def apply(
       joinSide: JoinSide,
       inputValueAttributes: Seq[Attribute],
@@ -2269,13 +2274,14 @@ object SymmetricHashJoinStateManager {
       snapshotOptions: Option[SnapshotOptions] = None,
       joinStoreGenerator: JoinStateManagerStoreGenerator,
       joinKeyOrdinalForWatermark: Option[Int] = None,
-      readOnly: Boolean = false): SymmetricHashJoinStateManager = {
+      readOnly: Boolean = false,
+      readWindowEnd: Boolean): SymmetricHashJoinStateManager = {
     if (stateFormatVersion == 4) {
       new SymmetricHashJoinStateManagerV4(
         joinSide, inputValueAttributes, joinKeys, stateInfo, storeConf, hadoopConf,
         partitionId, keyToNumValuesStateStoreCkptId, keyWithIndexToValueStateStoreCkptId,
         stateFormatVersion, skippedNullValueCount, useStateStoreCoordinator, snapshotOptions,
-        joinStoreGenerator, joinKeyOrdinalForWatermark, readOnly
+        joinStoreGenerator, joinKeyOrdinalForWatermark, readOnly, readWindowEnd
       )
     } else if (stateFormatVersion == 3) {
       new SymmetricHashJoinStateManagerV2(
