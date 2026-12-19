@@ -309,6 +309,9 @@ case class TableCacheQueryStageExec(
 
   override protected def doMaterialize(): Future[Any] = future
 
+  // Use the underlying scan so distinct stage IDs do not prevent exchange reuse.
+  override def doCanonicalize(): SparkPlan = inMemoryTableScan.canonicalized
+
   override def getRuntimeStatistics: Statistics = inMemoryTableScan.runtimeStatistics
 }
 

@@ -67,3 +67,8 @@ case class KnownFloatingPointNormalized(child: Expression) extends TaggingExpres
   override protected def withNewChildInternal(newChild: Expression): KnownFloatingPointNormalized =
     copy(child = newChild)
 }
+
+case class KnownVariantCanonicalized(child: Expression) extends TaggingExpression {
+  override protected def withNewChildInternal(newChild: Expression): KnownVariantCanonicalized =
+    copy(child = newChild)
+}

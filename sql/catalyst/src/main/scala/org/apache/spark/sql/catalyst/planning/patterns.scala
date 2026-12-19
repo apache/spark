@@ -23,6 +23,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.JoinSelectionHelper
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -83,8 +84,14 @@ trait OperationHelper extends AliasHelper with PredicateHelper {
         val usesPythonUDF = condition.references.exists { attr =>
           aliases.get(attr).exists(_.child.exists(_.isInstanceOf[PythonUDF]))
         }
+        //   4) this filter does not use the result of a read of a file of the collected
+        //      projects, which would read the file a second time, see LoadFileContent.
+        val usesFileRead = condition.references.exists { attr =>
+          aliases.get(attr).exists(a => LoadFileContent.readsFile(a.child))
+        }
         val canPushFilterThroughProject = fields.forall(_.forall(_.deterministic)) &&
-          canCollapseExpressions(Seq(condition), aliases, alwaysInline) && !usesPythonUDF
+          canCollapseExpressions(Seq(condition), aliases, alwaysInline) && !usesPythonUDF &&
+          !usesFileRead
         if (canPushFilterThroughProject) {
           // Ideally we can't combine non-deterministic filters, but if `collectAllFilters` is true,
           // we relax this restriction and assume the caller will take care of it.
@@ -720,7 +727,7 @@ object GroupBasedRowLevelOperation extends RowLevelOperationExtractor {
   type ReturnType = (ReplaceData, Expression, Option[Expression], LogicalPlan)
 
   def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
-    case rd @ ReplaceData(ExtractV2Table(table), cond, query, _, _, groupFilterCond, _) =>
+    case rd @ ReplaceData(ExtractV2Table(table), cond, query, _, _, _, groupFilterCond, _) =>
       // group-based UPDATEs that are rewritten as UNION read the table twice
       val allowMultipleReads = rd.operation.command == UPDATE
       val readRelation = findReadRelation(table, query, allowMultipleReads)
@@ -746,7 +753,7 @@ object DeltaBasedRowLevelOperation extends RowLevelOperationExtractor {
   type ReturnType = (WriteDelta, Expression, Option[Expression], LogicalPlan)
 
   def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
-    case wd @ WriteDelta(ExtractV2Table(table), cond, query, _, _, groupFilterCond, _) =>
+    case wd @ WriteDelta(ExtractV2Table(table), cond, query, _, _, _, groupFilterCond, _) =>
       val readRelation = findReadRelation(table, query, allowMultipleReads = false)
       readRelation.map((wd, cond, groupFilterCond, _))
 

@@ -661,6 +661,7 @@ public enum LogKeys implements LogKey {
   RDD_DEBUG_STRING,
   RDD_DESCRIPTION,
   RDD_ID,
+  RDD_SCOPE_ID,
   READ_LIMIT,
   REASON,
   REATTACHABLE,
