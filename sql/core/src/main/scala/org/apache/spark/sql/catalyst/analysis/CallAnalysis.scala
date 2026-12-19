@@ -21,11 +21,13 @@ import scala.util.Try
 
 import org.apache.spark.sql.catalyst.plans.logical.{Call, CompoundBody, CompoundPlanStatement, LogicalPlan, SimpleCaseStatement, SingleStatement, SubqueryAlias, UnresolvedWith}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePatternBits}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{CALL, UNRESOLVED_WITH}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CALL, PLAN_EXPRESSION, UNRESOLVED_WITH}
 
 object CallAnalysis {
   private val suppressed: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
   private val staged: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)
+  private val rejection: ThreadLocal[Option[() => Throwable]] =
+    ThreadLocal.withInitial(() => None)
 
   private[sql] def executionSuppressed: Boolean = suppressed.get()
 
@@ -42,28 +44,42 @@ object CallAnalysis {
   }
 
   /**
+   * Run `f` as [[withoutExecution]] does, but fail with `error` where a CALL would be staged. So
+   * nothing that would run after the CALL or read its result does: the statements that follow it
+   * in a SQL script, or the command of SQL with references that reads it. For callers that reject
+   * a plan with a CALL, such as Spark Connect PERSIST.
+   */
+  private[sql] def rejectingCalls[T](error: => Throwable)(f: => T): T = withoutExecution {
+    val previous = rejection.get()
+    rejection.set(Some(() => error))
+    try f finally rejection.set(previous)
+  }
+
+  /**
    * Returns a copy of `call` that does not run, with its origin and tags, and records that a CALL
-   * was staged.
+   * was staged. Under [[rejectingCalls]], fails instead.
    */
   private[sql] def stage(call: Call): Call = {
     staged.set(true)
+    rejection.get().foreach(error => throw error())
     val stagedCall = CurrentOrigin.withOrigin(call.origin)(call.copy(execute = false))
     stagedCall.copyTagsFrom(call)
     stagedCall
   }
 
   /**
-   * Stages every CALL in `plan`, including those in CTE definitions and in the statements, ELSE
-   * bodies and exception handlers of a SQL script.
+   * Stages every CALL in `plan`, including those in subqueries, in CTE definitions and in the
+   * statements, ELSE bodies and exception handlers of a SQL script.
    */
   private[sql] def stageCalls(plan: LogicalPlan): LogicalPlan =
-    plan.transformDownWithPruning(mayHoldCall)(stageNode)
+    plan.transformDownWithSubqueriesAndPruning(mayHoldCall)(stageNode)
 
-  // A CALL in a CTE definition, in the plan of a script statement, in the ELSE body of a simple
-  // CASE or in an exception handler is not under a child, so its pattern does not reach the
-  // nodes above it: such wrappers are always visited.
+  // A CALL in a subquery, in a CTE definition, in the plan of a script statement, in the ELSE
+  // body of a simple CASE or in an exception handler is not under a child, so its pattern does
+  // not reach the nodes above it: such wrappers are always visited.
   private def mayHoldCall(plan: TreePatternBits): Boolean =
-    plan.containsAnyPattern(CALL, UNRESOLVED_WITH) || plan.isInstanceOf[CompoundPlanStatement]
+    plan.containsAnyPattern(CALL, UNRESOLVED_WITH, PLAN_EXPRESSION) ||
+      plan.isInstanceOf[CompoundPlanStatement]
 
   // Stages the CALLs that `plan` holds outside of its children, which the traversal visits.
   private val stageNode: PartialFunction[LogicalPlan, LogicalPlan] = {

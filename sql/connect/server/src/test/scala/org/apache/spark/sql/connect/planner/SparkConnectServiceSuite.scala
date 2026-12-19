@@ -1871,6 +1871,50 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("EXPLAIN stages a CALL from the plan cache, also nested and in a lateral join") {
+    withCountingProcedure(spark) {
+      withSQLConf(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED.key -> "true") {
+        val holder = sparkSessionHolder
+        val handler = new SparkConnectAnalyzeHandler(null)
+        val call = sqlRelation(countingCallSql)
+        // Builds a DataFrame of `Limit(call)` in its transform, before the plan is staged.
+        val dropped = proto.Relation
+          .newBuilder()
+          .setDrop(proto.Drop.newBuilder().setInput(limitOf(call)).addColumnNames("x"))
+          .build()
+        val lateral = proto.Relation
+          .newBuilder()
+          .setLateralJoin(
+            proto.LateralJoin
+              .newBuilder()
+              .setLeft(sqlRelation("SELECT 1 AS x"))
+              .setRight(call)
+              .setJoinType(proto.Join.JoinType.JOIN_TYPE_INNER))
+          .build()
+        def explainAll(): Unit = Seq(dropped, lateral).foreach { relation =>
+          handler.process(explainRequest(relation), holder)
+        }
+        explainAll()
+        assert(CountingProcedure.invocations.get() == 0)
+        // SCHEMA runs the CALL and caches its unstaged plan; EXPLAIN then reads it from the cache.
+        val schemaRequest = proto.AnalyzePlanRequest
+          .newBuilder()
+          .setSchema(
+            proto.AnalyzePlanRequest.Schema
+              .newBuilder()
+              .setPlan(proto.Plan.newBuilder().setRoot(call)))
+          .build()
+        handler.process(schemaRequest, holder)
+        assert(CountingProcedure.invocations.get() == 1)
+        holder.usePlanCache(call, cachePlan = false) { _ =>
+          fail("SCHEMA should cache the plan of the CALL relation")
+        }
+        explainAll()
+        assert(CountingProcedure.invocations.get() == 1)
+      }
+    }
+  }
+
   test("a CALL nested under another relation fails with NESTED_CALL without running it") {
     withCountingProcedure(spark) {
       val holder = sparkSessionHolder
@@ -1980,6 +2024,34 @@ class SparkConnectServiceSuite
         assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
       }
       assert(CountingProcedure.invocations.get() == 0)
+    }
+  }
+
+  test("persist rejects a CALL before running a write that follows or reads it") {
+    withCountingProcedure(spark) {
+      withTable("sink") {
+        spark.sql("CREATE TABLE sink (n BIGINT) USING parquet")
+        val handler = new SparkConnectAnalyzeHandler(null)
+        Seq(
+          // A write after the CALL in a SQL script.
+          sqlRelation(s"BEGIN $countingCallSql; INSERT INTO sink VALUES (1); END"),
+          // A write that reads the result of the CALL through a reference.
+          withSqlReference(
+            sqlRelation("INSERT INTO sink SELECT count(*) FROM source"),
+            sqlRelation(countingCallSql))).foreach { relation =>
+          val cacheSize = spark.sharedState.cacheManager.numCachedEntries
+          checkError(
+            exception = intercept[AnalysisException] {
+              handler.process(persistRequest(relation), sparkSessionHolder)
+            },
+            condition = "UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL",
+            sqlState = "0A000",
+            parameters = Map.empty)
+          assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize)
+          assert(spark.table("sink").count() == 0)
+        }
+        assert(CountingProcedure.invocations.get() == 0)
+      }
     }
   }
 

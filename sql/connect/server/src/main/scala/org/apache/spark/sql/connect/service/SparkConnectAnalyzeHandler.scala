@@ -226,23 +226,24 @@ private[connect] class SparkConnectAnalyzeHandler(
           getDataFrameWithoutExecuting(transformRelation(relation))
         } else {
           // A CALL has no output schema until it runs, so its unexecuted plan cannot be cached.
-          // The relation is transformed and analyzed with CALLs staged, so none runs: a relation
-          // transform that builds a DataFrame, the SQL of a relation with references and a SQL
-          // script run under `CallAnalysis.withoutExecution`, which stages a CALL instead. The
-          // plan is rejected if a CALL was staged, even one that the transform dropped or failed
-          // on. The cache is built from this analyzed plan, so what is checked is what is cached,
-          // even if a session variable that holds the text of an EXECUTE IMMEDIATE changes later.
+          // The relation is transformed and analyzed under `CallAnalysis.rejectingCalls`, so no
+          // CALL runs: a relation transform that builds a DataFrame, the SQL of a relation with
+          // references and a SQL script fail where they would stage a CALL, before anything after
+          // it runs, such as a later statement of the script or a command that reads it. A plan
+          // is also rejected if a CALL was staged and the failure did not reach here. The cache
+          // is built from this analyzed plan, so what is checked is what is cached, even if a
+          // session variable that holds the text of an EXECUTE IMMEDIATE changes later.
+          def unexecutedCall =
+            new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
           val (dataFrame, stagedCall) = CallAnalysis.trackingStagedCalls {
-            CallAnalysis.withoutExecution {
+            CallAnalysis.rejectingCalls(unexecutedCall) {
               val rel = CallAnalysis.stageCalls(transformRelation(relation))
               val dataFrame = getDataFrameWithoutExecuting(rel)
               dataFrame.queryExecution.assertAnalyzed()
               dataFrame
             }
           }
-          if (stagedCall) {
-            throw new AnalysisException("UNSUPPORTED_FEATURE.PERSIST_UNEXECUTED_CALL", Map.empty)
-          }
+          if (stagedCall) throw unexecutedCall
           dataFrame.get
         }
         if (request.getPersist.hasStorageLevel) {

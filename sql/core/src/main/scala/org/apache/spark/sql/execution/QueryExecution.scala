@@ -32,7 +32,7 @@ import org.apache.spark.internal.LogKeys.EXTENDED_EXPLAIN_GENERATOR
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, ExtendedExplainGenerator, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
-import org.apache.spark.sql.catalyst.analysis.{Analyzer, CallAnalysis, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
+import org.apache.spark.sql.catalyst.analysis.{Analyzer, CallAnalysis, LazyExpression, NameParameterizedQuery, ResolveExecuteImmediate, UnsupportedOperationChecker}
 import org.apache.spark.sql.catalyst.expressions.codegen.ByteCodeStats
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, Command, CommandResult, CompoundBody, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect, ReturnAnswer, Union, UnresolvedInsert, UnresolvedWith, WithCTE}
@@ -313,7 +313,14 @@ class QueryExecution(
       case c: Call if CallAnalysis.executionSuppressed =>
         CommandResult(Nil, CallAnalysis.stage(c), LocalTableScanExec(Nil, Nil, None), Nil)
       case c: Call if c.execute =>
-        eagerlyExecute(c, "call", CommandExecutionMode.NON_ROOT)
+        // The CALL of EXECUTE IMMEDIATE does not see the local variables of a SQL script.
+        if (c.getTagValue(ResolveExecuteImmediate.HIDE_LOCAL_VARIABLES).isDefined) {
+          ResolveExecuteImmediate.withHiddenLocalVariables {
+            eagerlyExecute(c, "call", CommandExecutionMode.NON_ROOT)
+          }
+        } else {
+          eagerlyExecute(c, "call", CommandExecutionMode.NON_ROOT)
+        }
     }
   }
 

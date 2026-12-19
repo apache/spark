@@ -1397,6 +1397,25 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     }
   }
 
+  test("a CALL of EXECUTE IMMEDIATE in a SQL script does not see its local variables") {
+    catalog.createProcedure(Identifier.of(Array("ns"), "read_v"), UnboundReadVariableProcedure)
+    withSessionVariable("v") {
+      sql("DECLARE VARIABLE v STRING DEFAULT 'session'")
+      // The procedure reads `v` with SQL on the session, which sees the session variable, as
+      // the dynamic SQL does, and not the local variable of the script that shadows it.
+      ReadVariableProcedure.lastRead.set(null)
+      sql("BEGIN DECLARE v STRING DEFAULT 'local'; " +
+        "EXECUTE IMMEDIATE 'CALL cat.ns.read_v()'; END").collect()
+      assert(ReadVariableProcedure.lastRead.get() == "session")
+      ReadVariableProcedure.lastRead.set(null)
+      checkAnswer(
+        sql("BEGIN DECLARE v STRING DEFAULT 'local'; DECLARE r STRING; " +
+          "EXECUTE IMMEDIATE 'CALL cat.ns.read_v()' INTO r; SELECT r; END"),
+        Row("session") :: Nil)
+      assert(ReadVariableProcedure.lastRead.get() == "session")
+    }
+  }
+
   test("SPARK-51350: Implement SHOW procedures") {
     catalog.createProcedure(Identifier.of(Array("ns"), "foo"), UnboundSum)
     catalog.createProcedure(Identifier.of(Array("ns"), "abc"), UnboundLongSum)
@@ -1885,6 +1904,29 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
       val result = Result(
         new StructType().add("c", DataTypes.IntegerType),
         Array(InternalRow(1), InternalRow(2)))
+      Collections.singleton[Scan](result).iterator()
+    }
+  }
+
+  object UnboundReadVariableProcedure extends UnboundProcedure {
+    override def name: String = "read_v"
+    override def description: String = "reads the variable v"
+    override def bind(inputType: StructType): BoundProcedure = ReadVariableProcedure
+  }
+
+  object ReadVariableProcedure extends BoundProcedure {
+    // The value that the last call read, as the result of a CALL in a script is not returned.
+    val lastRead = new java.util.concurrent.atomic.AtomicReference[String]()
+    override def name: String = "read_v"
+    override def description: String = "reads the variable v"
+    override def isDeterministic: Boolean = false
+    override def parameters: Array[ProcedureParameter] = Array.empty
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val v = org.apache.spark.sql.SparkSession.active.sql("SELECT v").head().getString(0)
+      lastRead.set(v)
+      val result = Result(
+        new StructType().add("v", DataTypes.StringType),
+        Array(InternalRow(UTF8String.fromString(v))))
       Collections.singleton[Scan](result).iterator()
     }
   }

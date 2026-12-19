@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   SetVariable
 }
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.TreePattern.EXECUTE_IMMEDIATE
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -76,6 +76,13 @@ case class ResolveExecuteImmediate(sparkSession: SparkSession, catalogManager: C
  * Companion object containing shared resolution logic for `EXECUTE IMMEDIATE` statements.
  */
 object ResolveExecuteImmediate {
+
+  /**
+   * Marks a CALL of dynamic SQL, which runs after the analysis of EXECUTE IMMEDIATE: it runs
+   * with the local variables of the SQL script hidden, as the dynamic SQL is analyzed, so that
+   * SQL that the procedure issues on the session does not see them either.
+   */
+  private[sql] val HIDE_LOCAL_VARIABLES = TreeNodeTag[Unit]("hideLocalVariables")
 
   /**
    * Resolves an [[UnresolvedExecuteImmediate]] node into the plan for its dynamic SQL.
@@ -180,7 +187,7 @@ object ResolveExecuteImmediate {
         // resulting CommandResult, which carries the procedure's real output and rows.
         case c: Call if c.execute =>
           val classicSession = sparkSession.asInstanceOf[ClassicSparkSession]
-          classicSession.sessionState.executePlan(c).commandExecuted
+          withHiddenLocalVariables(classicSession.sessionState.executePlan(c).commandExecuted)
         case other => other
       }
     } else if (QueryExecution.isEagerlyExecutedCommand(analyzed)) {
@@ -192,7 +199,11 @@ object ResolveExecuteImmediate {
     } else {
       // Splice the analyzed plan in as-is: a query executes lazily like any other query, and a
       // CALL is run eagerly by the outer command path, which reads its result schema from the
-      // executed plan.
+      // executed plan, with the local variables hidden.
+      analyzed match {
+        case c: Call if c.execute => c.setTagValue(HIDE_LOCAL_VARIABLES, ())
+        case _ =>
+      }
       analyzed
     }
   }
@@ -277,7 +288,7 @@ object ResolveExecuteImmediate {
    *   END
    * }}}
    */
-  private def withHiddenLocalVariables[A](f: => A): A = {
+  private[sql] def withHiddenLocalVariables[A](f: => A): A = {
     val newContextManager = SqlScriptingContextManager.get() match {
       case Some(contextManager) =>
         // SqlScriptingContextManagerTrait is catalog.SqlScriptingContextManager, renamed on import

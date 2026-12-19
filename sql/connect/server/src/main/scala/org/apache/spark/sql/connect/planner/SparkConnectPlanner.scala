@@ -296,20 +296,24 @@ class SparkConnectPlanner private (
    * Under `CallAnalysis.withoutExecution`, as for a Spark Connect EXPLAIN or PERSIST request,
    * transforming a relation stages a CALL instead of running it. A plan for which a CALL was
    * staged is not cached, so a later execution of the relation runs the CALL. Other plans are
-   * cached as usual, so the SQL of a relation with references is not executed again.
+   * cached as usual, so the SQL of a relation with references is not executed again. A plan from
+   * the cache may have been transformed without staging, so its CALLs are staged in a copy.
    */
   private def usePlanCacheUnlessCallsStaged(rel: proto.Relation, cachePlan: Boolean)(
       transform: proto.Relation => LogicalPlan): LogicalPlan = {
     if (!CallAnalysis.executionSuppressed) {
       sessionHolder.usePlanCache(rel, cachePlan)(transform)
     } else {
+      var transformed = false
       var stagedCall = false
       val plan = sessionHolder.usePlanCache(rel, cachePlan = false) { rel =>
         val (plan, staged) = CallAnalysis.trackingStagedCalls(transform(rel))
+        transformed = true
         stagedCall = staged
         plan.get
       }
-      if (cachePlan && !stagedCall) sessionHolder.usePlanCache(rel, cachePlan)(_ => plan)
+      if (!transformed) CallAnalysis.stageCalls(plan)
+      else if (cachePlan && !stagedCall) sessionHolder.usePlanCache(rel, cachePlan)(_ => plan)
       else plan
     }
   }
