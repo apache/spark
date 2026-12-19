@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AnyValue
 import org.apache.spark.sql.catalyst.plans.JoinType
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InputParameter, Join, LogicalPlan, SerdeInfo, Window}
 import org.apache.spark.sql.catalyst.trees.{Origin, TreeNode}
-import org.apache.spark.sql.catalyst.util.{quoteIdentifier, FileTypeColumnUsage, ParseMode}
+import org.apache.spark.sql.catalyst.util.{quoteIdentifier, truncatedString, FileTypeColumnUsage, ParseMode}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, SortedBucketTransform, Transform}
@@ -2543,12 +2543,21 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def createTableColumnTypesOptionColumnNotFoundInSchemaError(
       col: String, schema: StructType): Throwable = {
+    dataSourceOptionColumnNotFoundError("createTableColumnTypes", col, schema)
+  }
+
+  private def dataSourceOptionColumnNotFoundError(
+      option: String, columnName: String, schema: StructType): Throwable = {
     new AnalysisException(
       errorClass = "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND",
       messageParameters = Map(
-        "option" -> toDSOption("createTableColumnTypes"),
-        "columnName" -> toSQLId(Seq(col)),
-        "schema" -> toSQLType(schema)))
+        "option" -> toDSOption(option),
+        "columnName" -> toSQLId(Seq(columnName)),
+        // A table can have thousands of columns, so show at most `maxToStringFields` of them, as
+        // plan strings do.
+        "schema" -> quoteByDefault(truncatedString(
+          schema.fields.map(_.sql).toImmutableArraySeq, "STRUCT<", ", ", ">",
+          SQLConf.get.maxToStringFields))))
   }
 
   def invalidVariantMissingFieldError(field: String): Throwable = {
@@ -3937,22 +3946,17 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def userDefinedPartitionNotFoundInJDBCRelationError(
-      columnName: String, schema: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1286",
-      messageParameters = Map(
-        "columnName" -> columnName,
-        "schema" -> schema))
+      columnName: String, schema: StructType): Throwable = {
+    dataSourceOptionColumnNotFoundError("partitionColumn", columnName, schema)
   }
 
   def invalidPartitionColumnTypeError(column: StructField): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1287",
+      errorClass = "INVALID_JDBC_PARTITION_COLUMN_TYPE",
       messageParameters = Map(
-        "numericType" -> NumericType.simpleString,
-        "dateType" -> DateType.catalogString,
-        "timestampType" -> TimestampType.catalogString,
-        "dataType" -> column.dataType.catalogString))
+        "option" -> toDSOption("partitionColumn"),
+        "columnName" -> toSQLId(Seq(column.name)),
+        "dataType" -> toSQLType(column.dataType)))
   }
 
   def invalidJdbcPartitionBoundError(
@@ -3997,8 +4001,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def textDataSourceWithMultiColumnsError(schema: StructType): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1290",
-      messageParameters = Map("schemaSize" -> schema.size.toString))
+      errorClass = "TEXT_DATA_SOURCE_NOT_SINGLE_COLUMN",
+      messageParameters = Map("numColumns" -> schema.size.toString))
   }
 
   def cannotFindPartitionColumnInPartitionSchemaError(
@@ -4024,50 +4028,56 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def invalidTimestampProvidedForStrategyError(
       strategy: String, timeString: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1294",
-      messageParameters = Map(
-        "strategy" -> strategy,
-        "timeString" -> timeString))
+    invalidDataSourceOptionValueError("TIMESTAMP", strategy, timeString)
   }
 
   def hostOptionNotSetError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1295",
-      messageParameters = Map.empty)
+    socketSourceOptionMissingError("host")
   }
 
   def portOptionNotSetError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1296",
-      messageParameters = Map.empty)
+    socketSourceOptionMissingError("port")
   }
 
-  def invalidIncludeTimestampValueError(): Throwable = {
+  private def socketSourceOptionMissingError(option: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1297",
-      messageParameters = Map.empty)
+      errorClass = "DATA_SOURCE_OPTION_MISSING",
+      messageParameters = Map(
+        "dataSource" -> "socket",
+        "option" -> toDSOption(option)))
+  }
+
+  def invalidIncludeTimestampValueError(value: String): Throwable = {
+    invalidDataSourceOptionValueError("BOOLEAN", "includeTimestamp", value)
+  }
+
+  private def invalidDataSourceOptionValueError(
+      subClass: String, option: String, value: String): Throwable = {
+    new AnalysisException(
+      errorClass = s"INVALID_DATA_SOURCE_OPTION_VALUE.$subClass",
+      messageParameters = Map(
+        "option" -> toDSOption(option),
+        "value" -> toSQLConfVal(value)))
   }
 
   def checkpointLocationNotSpecifiedError(): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1298",
+      errorClass = "STREAMING_CHECKPOINT_LOCATION_NOT_SPECIFIED",
       messageParameters = Map("config" -> SQLConf.CHECKPOINT_LOCATION.key))
   }
 
   def recoverQueryFromCheckpointUnsupportedError(checkpointPath: Path): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1299",
+      errorClass = "STREAMING_CHECKPOINT_RECOVERY_NOT_SUPPORTED",
       messageParameters = Map("checkpointPath" -> checkpointPath.toString))
   }
 
   def cannotFindColumnInRelationOutputError(
       colName: String, relation: LogicalPlan): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1300",
-      messageParameters = Map(
-        "colName" -> colName,
-        "actualColumns" -> relation.output.map(_.name).mkString(", ")))
+    // The partition columns of a file source or Hive table relation are always in its output.
+    SparkException.internalError(
+      s"Cannot find the partition column $colName in the output of the relation, " +
+        s"[${relation.output.map(_.name).mkString(", ")}].")
   }
 
   def tableOrViewNotFound(ident: Seq[String]): Throwable = {
@@ -4119,16 +4129,9 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def pathOptionNotSetCorrectlyWhenReadingError(): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1306",
+      errorClass = "CONFLICTING_LOAD_PATHS",
       messageParameters = Map(
-        "config" -> SQLConf.LEGACY_PATH_OPTION_BEHAVIOR.key))
-  }
-
-  def pathOptionNotSetCorrectlyWhenWritingError(): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1307",
-      messageParameters = Map(
-        "config" -> SQLConf.LEGACY_PATH_OPTION_BEHAVIOR.key))
+        "config" -> toSQLConf(SQLConf.LEGACY_PATH_OPTION_BEHAVIOR.key)))
   }
 
   def invalidSingleVariantColumn(schema: DataType): Throwable = {
@@ -4199,8 +4202,8 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def invalidPartitionTransformationError(expr: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1316",
-      messageParameters = Map("expr" -> expr.sql))
+      errorClass = "INVALID_PARTITIONED_BY_EXPRESSION",
+      messageParameters = Map("expression" -> toSQLExpr(expr)))
   }
 
   def unresolvedColumnError(colName: String, fields: Array[String]): AnalysisException = {
@@ -4248,20 +4251,25 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def cannotPassTypedColumnInUntypedSelectError(typedCol: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1320",
-      messageParameters = Map("typedCol" -> typedCol))
+      errorClass = "TYPED_COLUMN_IN_UNTYPED_SELECT",
+      messageParameters = Map("typedCol" -> quoteByDefault(typedCol)))
   }
 
   def invalidViewNameError(viewName: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1321",
-      messageParameters = Map("viewName" -> viewName))
+      errorClass = "INVALID_TEMP_VIEW_NAME",
+      messageParameters = Map("viewName" -> quoteByDefault(viewName)))
   }
 
-  def invalidBucketsNumberError(numBuckets: String, e: String): Throwable = {
+  def invalidBucketsNumberError(numBuckets: Expression): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1322",
-      messageParameters = Map("numBuckets" -> numBuckets, "e" -> e))
+      errorClass = "INVALID_PARAMETER_VALUE.INTEGER",
+      messageParameters = Map(
+        "functionName" -> toSQLId("bucket"),
+        "parameter" -> toSQLId("numBuckets"),
+        // Unlike `toSQLExpr`, `sql` keeps the type suffix of a literal such as `4L`, which shows
+        // why the value is not an integer.
+        "invalidValue" -> quoteByDefault(numBuckets.sql)))
   }
 
   def aggregationFunctionAppliedOnNonNumericColumnError(colName: String): Throwable = {
@@ -4270,14 +4278,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("colName" -> colName))
   }
 
-  def aggregationFunctionAppliedOnNonNumericColumnError(
-      pivotColumn: String, maxValues: Int): Throwable = {
+  def pivotValuesLimitExceededError(pivotColumn: Expression, maxValues: Int): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1324",
+      errorClass = "PIVOT_VALUES_LIMIT_EXCEEDED",
       messageParameters = Map(
-        "pivotColumn" -> pivotColumn,
+        "pivotColumn" -> toSQLExpr(pivotColumn),
         "maxValues" -> maxValues.toString,
-        "config" -> SQLConf.DATAFRAME_PIVOT_MAX_VALUES.key))
+        "config" -> toSQLConf(SQLConf.DATAFRAME_PIVOT_MAX_VALUES.key)))
   }
 
   def commandExecutionInRunnerUnsupportedError(runner: String): Throwable = {
@@ -4341,12 +4348,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "INVALID_XML_SCHEMA_MAP_TYPE",
       messageParameters = Map("xmlSchema" -> toSQLType(schema)))
-  }
-
-  def tableIndexNotSupportedError(errorMessage: String): Throwable = {
-    new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1332",
-      messageParameters = Map("errorMessage" -> errorMessage))
   }
 
   def invalidTimeTravelSpecError(): Throwable = {
@@ -4453,7 +4454,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
 
   def writeDistributionAndOrderingNotSupportedInContinuousExecution(): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1338",
+      errorClass = "UNSUPPORTED_FEATURE.CONTINUOUS_WRITE_DISTRIBUTION_AND_ORDERING",
       messageParameters = Map.empty)
   }
 

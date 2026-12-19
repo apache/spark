@@ -475,11 +475,7 @@ abstract class DataFrameWriter[T] {
 
   protected def assertNotBucketed(operation: String): Unit = {
     if (isBucketed()) {
-      if (sortColumnNames.isEmpty) {
-        throw CompilationErrors.bucketByUnsupportedByOperationError(operation)
-      } else {
-        throw CompilationErrors.bucketByAndSortByUnsupportedByOperationError(operation)
-      }
+      throw CompilationErrors.bucketByUnsupportedByOperationError(operation)
     }
   }
 

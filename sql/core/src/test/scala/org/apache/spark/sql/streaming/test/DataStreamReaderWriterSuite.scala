@@ -634,16 +634,34 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
     Utils.createDirectory(checkpointDir)
     assert(checkpointDir.exists())
 
-    val e = intercept[AnalysisException] {
-      df.writeStream
-        .format("memory")
-        .queryName("test")
-        .option("checkpointLocation", checkpointLoc)
-        .outputMode("append")
-        .start()
-    }
-    assert(e.getMessage.contains("does not support recovering"))
-    assert(e.getMessage.contains("checkpoint location"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.writeStream
+          .format("memory")
+          .queryName("test")
+          .option("checkpointLocation", checkpointLoc)
+          .outputMode("append")
+          .start()
+      },
+      condition = "STREAMING_CHECKPOINT_RECOVERY_NOT_SUPPORTED",
+      sqlState = "55019",
+      parameters = Map("checkpointPath" -> new Path(checkpointLoc, "offsets").toString))
+  }
+
+  test("a sink without a temporary checkpoint location requires a checkpoint location") {
+    assert(spark.conf.getOption(SQLConf.CHECKPOINT_LOCATION.key).isEmpty)
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.readStream
+          .format("org.apache.spark.sql.streaming.test")
+          .load()
+          .writeStream
+          .format("org.apache.spark.sql.streaming.test")
+          .start()
+      },
+      condition = "STREAMING_CHECKPOINT_LOCATION_NOT_SPECIFIED",
+      sqlState = "42K0I",
+      parameters = Map("config" -> SQLConf.CHECKPOINT_LOCATION.key))
   }
 
   test("SPARK-18510: use user specified types for partition columns in file sources") {

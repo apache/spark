@@ -568,6 +568,12 @@
     ],
     "sqlState" : "42P10"
   },
+  "BUCKETING_NOT_SUPPORTED" : {
+    "message" : [
+      "'<operation>' does not support bucketing."
+    ],
+    "sqlState" : "42000"
+  },
   "BUCKET_COLUMN_IN_PARTITION_COLUMNS" : {
     "message" : [
       "Bucketing column <bucketColumn> should not be part of partition columns <partitionColumns>."
@@ -1440,6 +1446,12 @@
       "Failed to resolve the data source for the table <table> because its serde property has the duplicated key <key> with an extra option specified for this scan. To fix this, set <config> to `false` to ignore the extra options, or resolve the conflicting values of the same key."
     ],
     "sqlState" : "42710"
+  },
+  "CONFLICTING_LOAD_PATHS" : {
+    "message" : [
+      "The 'path' or 'paths' option is set, and load() is called with paths. Either remove the option if it holds the same paths, or pass all the paths to load(). To skip this check, set <config> to \"true\"."
+    ],
+    "sqlState" : "42613"
   },
   "CONFLICTING_PARTITION_COLUMN_NAMES" : {
     "message" : [
@@ -2631,6 +2643,12 @@
       "The column <columnName> in the data source option <option> does not exist in the schema <schema>."
     ],
     "sqlState" : "42703"
+  },
+  "DATA_SOURCE_OPTION_MISSING" : {
+    "message" : [
+      "The <dataSource> data source requires the option <option>. Set it with option(<option>, ...)."
+    ],
+    "sqlState" : "42616"
   },
   "DATA_SOURCE_ROW_ID_SCHEMA_NOT_IMPLEMENTED" : {
     "message" : [
@@ -4686,6 +4704,24 @@
     ],
     "sqlState" : "42601"
   },
+  "INVALID_DATA_SOURCE_OPTION_VALUE" : {
+    "message" : [
+      "The value <value> of the data source option <option> is invalid:"
+    ],
+    "subClass" : {
+      "BOOLEAN" : {
+        "message" : [
+          "expected \"true\" or \"false\"."
+        ]
+      },
+      "TIMESTAMP" : {
+        "message" : [
+          "expected a timestamp in the format 'YYYY-MM-DDTHH:mm:ss'."
+        ]
+      }
+    },
+    "sqlState" : "42616"
+  },
   "INVALID_DATETIME_PATTERN" : {
     "message" : [
       "Unrecognized datetime pattern: <pattern>."
@@ -5343,6 +5379,12 @@
     ],
     "sqlState" : "42616"
   },
+  "INVALID_JDBC_PARTITION_COLUMN_TYPE" : {
+    "message" : [
+      "The column <columnName> in the JDBC data source option <option> has the type <dataType>, but it must have a numeric, DATE, TIMESTAMP or TIMESTAMP_NTZ type."
+    ],
+    "sqlState" : "42K09"
+  },
   "INVALID_JOIN_TYPE_FOR_JOINWITH" : {
     "message" : [
       "Invalid join type in joinWith: <joinType>."
@@ -5844,6 +5886,12 @@
       }
     },
     "sqlState" : "22023"
+  },
+  "INVALID_PARTITIONED_BY_EXPRESSION" : {
+    "message" : [
+      "The expression <expression> is not supported in 'partitionedBy'. Use a column, or a partition transform function such as `years`, `months`, `days`, `hours` or `bucket` applied to a column."
+    ],
+    "sqlState" : "42K0E"
   },
   "INVALID_PARTITION_COLUMN_DATA_TYPE" : {
     "message" : [
@@ -6364,6 +6412,12 @@
       "Cannot create the persistent object <objName> of the type <obj> because it references to the temporary object <tempObjName> of the type <tempObj>. Please make the temporary object <tempObjName> persistent, or make the persistent object <objName> temporary."
     ],
     "sqlState" : "42K0F"
+  },
+  "INVALID_TEMP_VIEW_NAME" : {
+    "message" : [
+      "<viewName> is not a valid temporary view name. Back-quote each name part that is a reserved keyword, a number or contains special characters, and double each back-quote inside a back-quoted name part."
+    ],
+    "sqlState" : "42602"
   },
   "INVALID_TIMESTAMP_LITERAL_PRECISION" : {
     "message" : [
@@ -8019,6 +8073,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "PIVOT_VALUES_LIMIT_EXCEEDED" : {
+    "message" : [
+      "The pivot column <pivotColumn> has more than <maxValues> distinct values, which could indicate an error. Pass the pivot values explicitly, or, if this was intended, set <config> to at least the number of distinct values of the pivot column."
+    ],
+    "sqlState" : "54000"
+  },
   "PIVOT_VALUE_DATA_TYPE_MISMATCH" : {
     "message" : [
       "Invalid pivot value '<value>': value data type <valueType> does not match pivot column data type <pivotType>."
@@ -9083,6 +9143,12 @@
     ],
     "sqlState" : "XXKST"
   },
+  "STREAMING_CHECKPOINT_LOCATION_NOT_SPECIFIED" : {
+    "message" : [
+      "checkpointLocation must be specified either through option(\"checkpointLocation\", ...) or SparkSession.conf.set(\"<config>\", ...)."
+    ],
+    "sqlState" : "42K0I"
+  },
   "STREAMING_CHECKPOINT_LOG_WRITE_FAILURE" : {
     "message" : [
       "Failed to write a streaming query checkpoint log entry."
@@ -9106,6 +9172,12 @@
       "Checkpoint location <checkpointLocation> is in an inconsistent state: the metadata file is missing but offset and/or commit logs contain data. Please restore the metadata file or create a new checkpoint directory."
     ],
     "sqlState" : "42K03"
+  },
+  "STREAMING_CHECKPOINT_RECOVERY_NOT_SUPPORTED" : {
+    "message" : [
+      "This query does not support recovering from the checkpoint location. Delete <checkpointPath> to start over."
+    ],
+    "sqlState" : "55019"
   },
   "STREAMING_FILE_SINK_PARTITIONING_MISMATCH" : {
     "message" : [
@@ -9614,6 +9686,12 @@
     ],
     "sqlState" : "428EK"
   },
+  "TEXT_DATA_SOURCE_NOT_SINGLE_COLUMN" : {
+    "message" : [
+      "The text data source supports only a single column, but the schema has <numColumns> columns."
+    ],
+    "sqlState" : "42K09"
+  },
   "THETA_INVALID_INPUT_SKETCH_BUFFER" : {
     "message" : [
       "Invalid call to <function>; only valid Theta sketch buffers are supported as inputs (such as those produced by the `theta_sketch_agg` function)."
@@ -9717,6 +9795,12 @@
       "Due to Scala's limited support of tuple, tuples with more than 22 elements are not supported."
     ],
     "sqlState" : "54011"
+  },
+  "TYPED_COLUMN_IN_UNTYPED_SELECT" : {
+    "message" : [
+      "The typed column <typedCol> needs the input type and schema of the Dataset, so it cannot be passed to the untyped `select` API. Use the typed `Dataset.select` API instead."
+    ],
+    "sqlState" : "42K0E"
   },
   "UDF_LIMITS" : {
     "message" : [
@@ -10447,6 +10531,11 @@
       "CONTINUOUS_TRIGGER_FOR_SINK" : {
         "message" : [
           "The '<sink>' sink with a continuous trigger."
+        ]
+      },
+      "CONTINUOUS_WRITE_DISTRIBUTION_AND_ORDERING" : {
+        "message" : [
+          "Sinks that request a write distribution or ordering in continuous execution mode."
         ]
       },
       "CREATE_FLOW_QUERY_EXECUTION" : {
@@ -12042,24 +12131,9 @@
       "It is not allowed to create a persisted view from the Dataset API."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1286" : {
-    "message" : [
-      "User-defined partition column <columnName> not found in the JDBC relation: <schema>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1287" : {
-    "message" : [
-      "Partition column type should be <numericType>, <dateType>, or <timestampType>, but <dataType> found."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1288" : {
     "message" : [
       "Table or view '<name>' already exists. SaveMode: ErrorIfExists."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1290" : {
-    "message" : [
-      "Text data source supports only a single column, and you have <schemaSize> columns."
     ]
   },
   "_LEGACY_ERROR_TEMP_1291" : {
@@ -12077,94 +12151,14 @@
       "Hive data source can only be used with tables, you can't use it with CREATE TEMP VIEW USING."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1294" : {
-    "message" : [
-      "The timestamp provided for the '<strategy>' option is invalid. The expected format is 'YYYY-MM-DDTHH:mm:ss', but the provided timestamp: <timeString>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1295" : {
-    "message" : [
-      "Set a host to read from with option(\"host\", ...)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1296" : {
-    "message" : [
-      "Set a port to read from with option(\"port\", ...)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1297" : {
-    "message" : [
-      "IncludeTimestamp must be set to either \"true\" or \"false\"."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1298" : {
-    "message" : [
-      "checkpointLocation must be specified either through option(\"checkpointLocation\", ...) or SparkSession.conf.set(\"<config>\", ...)."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1299" : {
-    "message" : [
-      "This query does not support recovering from checkpoint location. Delete <checkpointPath> to start over."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1300" : {
-    "message" : [
-      "Unable to find the column `<colName>` given [<actualColumns>]."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1306" : {
-    "message" : [
-      "There is a 'path' or 'paths' option set and load() is called with path parameters. Either remove the path option if it's the same as the path parameter, or add it to the load() parameter if you do want to read multiple paths. To ignore this check, set '<config>' to 'true'."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1307" : {
-    "message" : [
-      "There is a 'path' option set and save() is called with a path parameter. Either remove the path option, or call save() without the parameter. To ignore this check, set '<config>' to 'true'."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1310" : {
     "message" : [
       "Couldn't find a catalog to handle the identifier <quote>."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1312" : {
-    "message" : [
-      "'<operation>' does not support bucketBy right now."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1313" : {
-    "message" : [
-      "'<operation>' does not support bucketBy and sortBy right now."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1316" : {
-    "message" : [
-      "Invalid partition transformation: <expr>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1320" : {
-    "message" : [
-      "Typed column <typedCol> that needs input type and schema cannot be passed in untyped `select` API. Use the typed `Dataset.select` API instead."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1321" : {
-    "message" : [
-      "Invalid view name: <viewName>."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1322" : {
-    "message" : [
-      "Invalid number of buckets: bucket(<numBuckets>, <e>)."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1323" : {
     "message" : [
       "\"<colName>\" is not a numeric column. Aggregation function can only be applied on a numeric column."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1324" : {
-    "message" : [
-      "The pivot column <pivotColumn> has more than <maxValues> distinct values, this could indicate an error. If this was intended, set <config> to at least the number of distinct values of the pivot column."
     ]
   },
   "_LEGACY_ERROR_TEMP_1327" : {
@@ -12185,16 +12179,6 @@
   "_LEGACY_ERROR_TEMP_1330" : {
     "message" : [
       "Class <className> doesn't implement interface UserDefinedAggregateFunction."
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1332" : {
-    "message" : [
-      "<errorMessage>"
-    ]
-  },
-  "_LEGACY_ERROR_TEMP_1338" : {
-    "message" : [
-      "Sinks cannot request distribution and ordering in continuous execution mode."
     ]
   },
   "_LEGACY_ERROR_TEMP_2026" : {
