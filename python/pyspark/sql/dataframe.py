@@ -23,10 +23,13 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Concatenate,
     Dict,
     Iterator,
     List,
     Optional,
+    ParamSpec,
+    Self,
     Sequence,
     Tuple,
     Union,
@@ -49,7 +52,6 @@ from pyspark.util import is_remote_only
 if TYPE_CHECKING:
     import pyarrow as pa
     from py4j.java_gateway import JavaObject
-
     from pyspark._typing import PrimitiveType
     from pyspark.core.context import SparkContext
     from pyspark.core.rdd import RDD
@@ -76,6 +78,8 @@ if TYPE_CHECKING:
 
 
 __all__ = ["DataFrame", "DataFrameNaFunctions", "DataFrameStatFunctions"]
+
+_P = ParamSpec("_P")
 
 
 def _validate_approx_quantile_probabilities(probabilities: Any) -> List[float]:
@@ -6372,7 +6376,12 @@ class DataFrame:
         ...
 
     @dispatch_df_method
-    def transform(self, func: Callable[..., "DataFrame"], *args: Any, **kwargs: Any) -> "DataFrame":
+    def transform(
+        self,
+        func: Callable[Concatenate[Self, _P], "DataFrame"],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> "DataFrame":
         """Returns a new :class:`DataFrame`. Concise syntax for chaining custom transformations.
 
         .. versionadded:: 3.0.0
