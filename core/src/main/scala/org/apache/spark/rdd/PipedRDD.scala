@@ -136,7 +136,7 @@ private[spark] class PipedRDD[T: ClassTag](
 
     // Start a thread to feed the process input from our parent's iterator
     val stdinWriterThread = new Thread(s"${PipedRDD.STDIN_WRITER_THREAD_PREFIX} $command") {
-      override def run(): Unit = {
+      override def run(): Unit = Utils.tryWithSafeFinally {
         TaskContext.setTaskContext(context)
         val out = new PrintWriter(new BufferedWriter(
           new OutputStreamWriter(proc.getOutputStream, encoding), bufferSize))
@@ -159,13 +159,10 @@ private[spark] class PipedRDD[T: ClassTag](
         } finally {
           out.close()
         }
+      } {
+        TaskInputThreads.finished(context)
       }
     }
-    // The task does not wait for the thread, which may still read the parent's iterator once the
-    // task completes: the readers that free what they returned when they are closed must know.
-    TaskInputThreads.registerUnawaited(context)
-    stdinWriterThread.start()
-
     // interrupts stdin writer and stderr reader threads when the corresponding task is finished.
     // Otherwise, these threads could outlive the task's lifetime. For example:
     //   val pipeRDD = sc.range(1, 100).pipe(Seq("cat"))
@@ -185,6 +182,8 @@ private[spark] class PipedRDD[T: ClassTag](
         stderrReaderThread.interrupt()
       }
     }
+    // Register before starting: output readers defer cleanup until this thread stops using them.
+    TaskInputThreads.start(context, stdinWriterThread)
 
     // Return an iterator that read lines from the process's stdout
     val lines = Source.fromInputStream(proc.getInputStream)(encoding).getLines()
