@@ -115,6 +115,14 @@ public class VariantVal implements Serializable {
   }
 
   /**
+   * Two variants can compare as equal even if their binary representations differ.
+   */
+  public int compare(VariantVal other) {
+    return Variant.compare(
+        new Variant(value, metadata), new Variant(other.value, other.metadata));
+  }
+
+  /**
    * Compare two variants in bytes. The variant equality is more complex than it, and we haven't
    * supported it in the user surface yet. This method is only intended for tests.
    */
