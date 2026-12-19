@@ -58,7 +58,6 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
       EliminateSubqueryAliases(aliasedTable) match {
         case r: DataSourceV2Relation =>
-          checkNoGeneratedColumns(r, MERGE)
           validateMergeIntoConditions(m)
 
           val dataNotMatchedActions = removeMetadataAssignments(notMatchedActions)
@@ -80,7 +79,6 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
         notMatchedBySourceActions, _, _) if m.resolved && m.rewritable && m.aligned =>
       EliminateSubqueryAliases(aliasedTable) match {
         case r @ ExtractV2Table(tbl: SupportsRowLevelOperations) =>
-          checkNoGeneratedColumns(r, MERGE)
           validateMergeIntoConditions(m)
           val dataMatchedActions = removeMetadataAssignments(matchedActions)
           val dataNotMatchedActions = removeMetadataAssignments(notMatchedActions)
@@ -142,7 +140,13 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     }
     val checkedValues = insertAction.assignments.map { assignment =>
       if (probeEnabled) {
-        tryFoldInsertOnlyMergeExpression(assignment.value, isCondition = false).map(_.expression)
+        // Probe the assigned expressions while keeping sharing markers in the planned values.
+        val probeValue = assignment.value.transformDown {
+          case shared: GeneratedColumnSharedAssignmentValue => trimAliases(shared.child)
+        }
+        tryFoldInsertOnlyMergeExpression(probeValue, isCondition = false).map { folded =>
+          if (probeValue.fastEquals(assignment.value)) folded.expression else assignment.value
+        }
       } else {
         Some(assignment.value)
       }
@@ -170,15 +174,34 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
     val retainedCondition = if (preserveSourceFilter) None else remainingCondition
     if (retainedCondition.isEmpty && checkedValues.forall(_.isDefined)) {
-      val projectList = assignments.map(_.value).zip(relation.output).map { case (expr, attr) =>
-        Alias(expr, attr.name)()
+      val (projectedPlan, projectedAssignments) = projectAssignmentValues(joinPlan, assignments)
+      val projectList = projectedAssignments.map(_.value).zip(relation.output).map {
+        case (expr, attr) => Alias(expr, attr.name)()
       }
-      Project(projectList, joinPlan)
+      Project(projectList, projectedPlan)
     } else {
+      val (projectedPlan, projectedAssignments) = projectAssignmentValues(joinPlan, assignments)
+      // Shared values must also defer failed folds until a row selects the INSERT action.
+      val (input, actionCondition) = projectedPlan match {
+        case project: Project =>
+          val sharedValues = MergeRows(
+            isSourceRowPresent = TrueLiteral,
+            isTargetRowPresent = FalseLiteral,
+            matchedInstructions = Nil,
+            notMatchedInstructions = Seq(Keep(Insert,
+              retainedCondition.getOrElse(TrueLiteral), project.projectList)),
+            notMatchedBySourceInstructions = Nil,
+            checkCardinality = false,
+            output = project.output,
+            child = project.child)
+          (sharedValues, None)
+        case _ =>
+          (joinPlan, retainedCondition)
+      }
       val action = insertAction.copy(
-        condition = retainedCondition,
-        assignments = assignments)
-      buildInsertOnlyMergeRows(relation, joinPlan, Seq(action))
+        condition = actionCondition,
+        assignments = projectedAssignments)
+      buildInsertOnlyMergeRows(relation, input, Seq(action))
     }
   }
 
