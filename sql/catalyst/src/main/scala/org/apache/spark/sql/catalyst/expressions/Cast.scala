@@ -819,8 +819,10 @@ object Cast extends QueryErrorsBase {
   }
 
   // A number is FALSE when it is zero, as -0.0 and 0.0 both are, and TRUE otherwise, also NaN. A
-  // BOOLEAN becomes 1 or 0, which every numeric type holds but a decimal without an integral
-  // digit, e.g. DECIMAL(1, 1), for which the cast overflows in ANSI mode.
+  // BOOLEAN becomes 1 or 0. Every numeric type holds that but a decimal without an integral digit,
+  // e.g. DECIMAL(1, 1), to which the cast overflows in ANSI mode. A decimal of a negative scale
+  // rounds 1 to 0, e.g. to 0E+2 for DECIMAL(3, -2), without overflowing. Unlike
+  // `canNullSafeCastToDecimal`, which asks whether the value is kept, this accepts such a scale.
   private def isBetweenBooleanAndNumber(from: DataType, to: DataType): Boolean =
     (from, to) match {
       case (_: NumericType, BooleanType) => true

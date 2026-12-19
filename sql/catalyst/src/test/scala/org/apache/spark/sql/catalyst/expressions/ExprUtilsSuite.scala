@@ -579,13 +579,24 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       evalEach(t, values)(cast(_, BooleanType, EvalMode.ANSI))
     }
     numericTypes.foreach(t => evalEach(BooleanType, Seq(true, false))(cast(_, t, EvalMode.ANSI)))
-    // Equal numbers give equal booleans, also -0.0 and 0.0.
-    assert(cast(Literal(-0.0), BooleanType, EvalMode.ANSI).eval() == false)
-    assert(cast(Literal(-0.0f), BooleanType, EvalMode.ANSI).eval() == false)
+    // Equal numbers give equal booleans, also -0.0 and 0.0, and NaN is TRUE, with and without
+    // code generation.
+    for ((t, values) <- Seq[(DataType, Seq[(Any, Boolean)])](
+        (DoubleType, Seq((-0.0, false), (0.0, false), (Double.NaN, true))),
+        (FloatType, Seq((-0.0f, false), (0.0f, false), (Float.NaN, true))));
+        (value, expected) <- values) {
+      val e = cast(BoundReference(0, t, nullable = false), BooleanType, EvalMode.ANSI)
+      val row = InternalRow(value)
+      assert(e.eval(row) == expected, (t, value))
+      assert(GenerateUnsafeProjection.generate(Seq(e))(row).getBoolean(0) == expected, (t, value))
+    }
     // Not to a decimal without an integral digit in ANSI mode, where 1 overflows.
     Seq(DecimalType(1, 1), DecimalType(38, 38)).foreach { t =>
       assert(!ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.ANSI)), t)
-      intercept[ArithmeticException](cast(Literal(true), t, EvalMode.ANSI).eval())
+      val overflow = cast(BoundReference(0, BooleanType, nullable = false), t, EvalMode.ANSI)
+      intercept[ArithmeticException](overflow.eval(InternalRow(true)))
+      intercept[ArithmeticException](
+        GenerateUnsafeProjection.generate(Seq(overflow))(InternalRow(true)))
       assert(cast(Literal(true), t, EvalMode.LEGACY).eval() == null)
       assert(ExprUtils.canEvaluateUnconditionally(cast(b, t, EvalMode.LEGACY)), t)
     }
@@ -749,6 +760,14 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(1, 0)) === all)
     assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(1, 1)) ===
       Set(legacyMode, tryCast))
+    // Also from and to a decimal of a negative scale, in LEGACY mode too, while such a decimal to
+    // a BIGINT is still accepted in TRY mode only.
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      val n = AttributeReference("n", DecimalType(3, -2))()
+      assert(castModes(n, BooleanType) === all)
+      assert(castModes(AttributeReference("b", BooleanType)(), DecimalType(3, -2)) === all)
+      assert(castModes(n, LongType) === Set(tryCast))
+    }
     assert(castModes(s, LongType) === Set(legacyMode, tryCast))
     assert(castModes(s, DateType) === Set(legacyMode, tryCast))
     assert(castModes(date, TimestampType) === Set(tryCast))
