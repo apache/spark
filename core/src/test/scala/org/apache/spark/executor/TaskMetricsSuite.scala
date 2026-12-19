@@ -17,6 +17,8 @@
 
 package org.apache.spark.executor
 
+import java.util.concurrent.{CyclicBarrier, Executors, TimeUnit}
+
 import org.scalatest.Assertions
 
 import org.apache.spark._
@@ -36,6 +38,7 @@ class TaskMetricsSuite extends SparkFunSuite {
     assert(tm.resultSerializationTime == 0L)
     assert(tm.memoryBytesSpilled == 0L)
     assert(tm.diskBytesSpilled == 0L)
+    assert(tm.diskSpillWriteTime == 0L)
     assert(tm.peakExecutionMemory == 0L)
     assert(tm.updatedBlockStatuses.isEmpty)
     // set or increment values
@@ -53,6 +56,8 @@ class TaskMetricsSuite extends SparkFunSuite {
     tm.incMemoryBytesSpilled(6L) // add
     tm.incDiskBytesSpilled(700L)
     tm.incDiskBytesSpilled(7L)
+    tm.incDiskSpillWriteTime(900L)
+    tm.incDiskSpillWriteTime(9L)
     tm.incPeakExecutionMemory(800L)
     tm.incPeakExecutionMemory(8L)
     val block1 = (TestBlockId("a"), BlockStatus(MEMORY_ONLY, 1L, 2L))
@@ -67,8 +72,50 @@ class TaskMetricsSuite extends SparkFunSuite {
     assert(tm.resultSerializationTime == 5L)
     assert(tm.memoryBytesSpilled == 606L)
     assert(tm.diskBytesSpilled == 707L)
+    assert(tm.diskSpillWriteTime == 909L)
     assert(tm.peakExecutionMemory == 808L)
     assert(tm.updatedBlockStatuses == Seq(block1, block2))
+  }
+
+  test("concurrent spill increments are not lost") {
+    // Spills can be reported from more than one thread of a task, for example from the input
+    // threads of piped RDDs, so every increment must be counted even under contention.
+    val tm = new TaskMetrics
+    val numThreads = 4
+    val incrementsPerThread = 10000
+    val barrier = new CyclicBarrier(numThreads)
+    val pool = Executors.newFixedThreadPool(numThreads)
+    try {
+      val futures = (0 until numThreads).map { _ =>
+        pool.submit(new Runnable {
+          override def run(): Unit = {
+            barrier.await()
+            var i = 0
+            while (i < incrementsPerThread) {
+              tm.incMemoryBytesSpilled(1L)
+              tm.incDiskBytesSpilled(1L)
+              tm.incDiskSpillWriteTime(1L)
+              i += 1
+            }
+          }
+        })
+      }
+      futures.foreach(_.get(1, TimeUnit.MINUTES))
+    } finally {
+      pool.shutdown()
+    }
+    assert(tm.memoryBytesSpilled === numThreads.toLong * incrementsPerThread)
+    assert(tm.diskBytesSpilled === numThreads.toLong * incrementsPerThread)
+    assert(tm.diskSpillWriteTime === numThreads.toLong * incrementsPerThread)
+  }
+
+  test("disk spill write time survives accumulator transport") {
+    val metrics = TaskMetrics.empty
+    metrics.incDiskSpillWriteTime(123456789L)
+    val updates = metrics.nonZeroInternalAccums()
+    assert(TaskMetrics.fromAccumulators(updates).diskSpillWriteTime == 123456789L)
+    val infos = updates.map(a => a.toInfo(update = Some(a.value), value = None))
+    assert(TaskMetrics.fromAccumulatorInfos(infos).diskSpillWriteTime == 123456789L)
   }
 
   test("mutating shuffle read metrics values") {

@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, IntegerType, MapType,
-  StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, FileType, IntegerType,
+  MapType, StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -311,39 +311,117 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     }
   }
 
-  test("A FILE read through an array lookup of an exploded struct keeps the generator input") {
+  test("A FILE read through an array lookup of an exploded struct pushes the field that " +
+    "holds the FILE") {
     val element = StructType(Seq(
       StructField("files", ArrayType(FileType.external)),
       StructField("payload", BinaryType)))
     val docs = AttributeReference("docs", ArrayType(element))()
-    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
-    val cases = Seq[(String, Expression => Expression)](
-      ("d.files[0].uri", d => get(UnresolvedExtractValue(get(d, "files"), Literal(0)), "uri")),
+    val idx = AttributeReference("idx", IntegerType)()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs, idx)
+    val cases = Seq[(String, Expression => Seq[Expression], Boolean)](
+      // The read keeps only the pushed field above the generator, which now holds the array
+      // of FILEs, so a literal index becomes an index into that array.
+      ("d.files[0].uri",
+        d => Seq(get(UnresolvedExtractValue(get(d, "files"), Literal(0)), "uri")), false),
       ("element_at(d.files, 1).uri",
-        d => get(ElementAt(get(d, "files"), Literal(1)), "uri")))
-    cases.foreach { case (label, read) =>
-      Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d"))).foreach {
+        d => Seq(get(ElementAt(get(d, "files"), Literal(1)), "uri")), false),
+      ("element_at(d.files, p + 1).uri",
+        d => Seq(get(ElementAt(get(d, "files"), $"pos" + 1), "uri")), true),
+      // A literal index and an outside index in one query share the one pushed field.
+      ("d.files[0].size with element_at(d.files, idx).uri", d =>
+        Seq(get(UnresolvedExtractValue(get(d, "files"), Literal(0)), "size"),
+          get(ElementAt(get(d, "files"), idx), "uri")), false))
+    cases.foreach { case (label, reads, posOnly) =>
+      val generatorAndNames = if (posOnly) Seq((PosExplode(docs), Seq("pos", "d")))
+        else Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d")))
+      generatorAndNames.foreach {
         case (generator, names) =>
-          val reads = read($"d")
-          val projections = if (names.contains("pos")) Seq($"pos", reads) else Seq(reads)
+          val readExprs = reads($"d")
+          val projections = if (names.contains("pos")) $"pos" +: readExprs else readExprs
           val query = relation.generate(generator, outputNames = names)
             .select(projections: _*).analyze
           val optimized = Optimize.execute(query)
           withClue(s"$label, ${generator.prettyName}: ") {
             assert(optimized.resolved)
+            // The field that holds the FILE is pushed into the generator.
             val generators = optimized.collect { case g: Generate => g }
             assert(generators.size == 1)
-            assert(generators.head.generator.children.head.semanticEquals(docs))
+            val aliases = optimized.flatMap(_.expressions.flatMap(_.collect {
+              case a @ Alias(g: GetArrayStructFields, _) if g.field.name == "files" => a
+            }))
+            assert(aliases.size == 1, optimized)
+            assert(generators.head.generator.children.head.semanticEquals(aliases.head.toAttribute))
             assertReferencesMatchChildren(optimized)
-            // Every extractor reads a child of the type it accepts.
-            optimized.expressions.foreach(_.foreach {
-              case e: GetArrayItem => assert(e.child.dataType.isInstanceOf[ArrayType])
-              case e: ElementAt => assert(e.left.dataType.isInstanceOf[ArrayType])
-              case e: GetStructField => assert(e.child.dataType.isInstanceOf[StructType] ||
-                e.child.dataType.isInstanceOf[FileType])
-              case _ =>
-            })
+            // Every extractor reads a child of the type it accepts, on every operator: the
+            // pushed extractor sits in the Project below the Generate.
+            optimized.foreach { op =>
+              op.expressions.foreach(_.foreach {
+                case e: GetArrayItem => assert(e.child.dataType.isInstanceOf[ArrayType])
+                case e: ElementAt => assert(e.left.dataType.isInstanceOf[ArrayType])
+                case e: GetStructField => assert(e.child.dataType.isInstanceOf[StructType] ||
+                  e.child.dataType.isInstanceOf[FileType])
+                case _ =>
+              })
+            }
           }
+      }
+    }
+  }
+
+  test("A FILE read with an outside reference pushes a field into the generator") {
+    val element = StructType(Seq(
+      StructField("files", ArrayType(FileType.external)),
+      StructField("f", FileType.external),
+      StructField("payload", BinaryType)))
+    val docs = AttributeReference("docs", ArrayType(element))()
+    val idx = AttributeReference("idx", IntegerType)()
+    val fallback = AttributeReference("fallback", FileType.external)()
+    val condition = AttributeReference("condition", BooleanType)()
+    val relation = LocalRelation(docs, idx, fallback, condition)
+    val cases = Seq[(String, Expression => Expression, String)](
+      ("element_at(d.files, idx).uri", d => get(ElementAt(get(d, "files"), idx), "uri"),
+        "files"),
+      ("coalesce(d.f, fallback).uri", d => get(Coalesce(Seq(get(d, "f"), fallback)), "uri"),
+        "f"),
+      ("if(condition, d.f, fallback).uri", d => get(If(condition, get(d, "f"), fallback), "uri"),
+        "f"))
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "true") {
+      cases.foreach { case (label, read, field) =>
+        Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d"))).foreach {
+          case (generator, names) =>
+            val projections = if (names.contains("pos")) Seq($"pos", read($"d"))
+              else Seq(read($"d"))
+            val query = relation.generate(generator, outputNames = names)
+              .select(projections: _*).analyze
+            val optimized = Optimize.execute(query)
+            withClue(s"$label, ${generator.prettyName}: $optimized") {
+              assert(optimized.resolved)
+              val generators = optimized.collect { case g: Generate => g }
+              assert(generators.size == 1)
+              val aliases = optimized.flatMap(_.expressions.flatMap(_.collect {
+                case a @ Alias(g: GetArrayStructFields, _) if g.field.name == field => a
+              }))
+              assert(aliases.size == 1)
+              assert(generators.head.generator.children.head
+                .semanticEquals(aliases.head.toAttribute))
+              assertReferencesMatchChildren(optimized)
+              // Every extractor reads a child of the type it accepts, on every operator: the
+              // pushed extractor sits in the Project below the Generate.
+              optimized.foreach { op =>
+                op.expressions.foreach(_.foreach {
+                  case e: GetArrayItem => assert(e.child.dataType.isInstanceOf[ArrayType])
+                  case e: ElementAt => assert(e.left.dataType.isInstanceOf[ArrayType])
+                  case e: GetStructField => assert(e.child.dataType.isInstanceOf[StructType] ||
+                    e.child.dataType.isInstanceOf[FileType])
+                  case _ =>
+                })
+              }
+            }
+        }
       }
     }
   }

@@ -288,6 +288,29 @@ abstract class DataSourceV2SQLSuite
     }
   }
 
+  test("a pruned nested struct inside an array or a map is read by its position in the read " +
+    "schema") {
+    val t = "testcat.ns1.ns2.tbl"
+    withTable(t) {
+      // `s` is the second field of the element. With nested schema pruning on, the `explode(arr)`
+      // and subscript queries read `s` alone, so it comes first in the element they read. Nested
+      // pruning does not push through an explode of a map, so the `explode(m)` query reads the
+      // whole value.
+      sql(s"CREATE TABLE $t (arr ARRAY<STRUCT<a: INT, s: STRUCT<x: INT, y: INT>>>, " +
+        "m MAP<STRING, STRUCT<a: INT, s: STRUCT<x: INT, y: INT>>>)")
+      sql(s"INSERT INTO $t SELECT " +
+        "array(named_struct('a', 1, 's', named_struct('x', 2, 'y', 3))), " +
+        "map('k', named_struct('a', 4, 's', named_struct('x', 5, 'y', 6)))")
+      Seq("true", "false").foreach { pruning =>
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning) {
+          checkAnswer(sql(s"SELECT d.s.x FROM $t LATERAL VIEW explode(arr) e AS d"), Row(2))
+          checkAnswer(sql(s"SELECT v.s.y FROM $t LATERAL VIEW explode(m) e AS k, v"), Row(6))
+          checkAnswer(sql(s"SELECT arr[0].s.x, m['k'].s.y FROM $t"), Row(2, 6))
+        }
+      }
+    }
+  }
+
   private def checkExplain(query: String, relationPattern: Regex): Unit = {
     val explain = spark.sql(s"EXPLAIN EXTENDED $query").head().getString(0)
     val relations = explain.split("\n").filter(_.contains("RelationV2"))
@@ -398,10 +421,9 @@ class DataSourceV2SQLSuiteV1Filter
       sql(s"CREATE TABLE $t (d struct<a: INT, b: INT>) USING foo")
       checkError(
         exception = analysisException(s"describe $t d.a"),
-        condition = "_LEGACY_ERROR_TEMP_1060",
-        parameters = Map(
-          "command" -> "DESC TABLE COLUMN",
-          "column" -> "d.a"))
+        condition = "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`d`.`a`"))
     }
   }
 
@@ -551,14 +573,32 @@ class DataSourceV2SQLSuiteV1Filter
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id int, value interval) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`value`", "columnType" -> "\"INTERVAL\""))
 
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id array<interval>) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`id`", "columnType" -> "\"ARRAY<INTERVAL>\""))
+    }
+  }
+
+  test("CreateTable/ReplaceTable: PARTITIONED BY, CLUSTERED BY and CLUSTER BY need a schema") {
+    Seq(
+      "PARTITIONED BY (id)" -> "SPECIFY_PARTITION_IS_NOT_ALLOWED",
+      "CLUSTERED BY (id) INTO 4 BUCKETS" -> "SPECIFY_BUCKETING_IS_NOT_ALLOWED",
+      "CLUSTER BY (id)" -> "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED"
+    ).foreach { case (clause, condition) =>
+      Seq("CREATE", "REPLACE").foreach { action =>
+        checkError(
+          exception = analysisException(s"$action TABLE table_name USING $v2Format $clause"),
+          condition = condition,
+          sqlState = "42601",
+          parameters = Map.empty[String, String])
+      }
     }
   }
 
@@ -568,14 +608,20 @@ class DataSourceV2SQLSuiteV1Filter
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select interval 1 day"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`INTERVAL '1 days'`",
+            "columnType" -> "\"INTERVAL\""))
 
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select array(interval 1 day)"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`array(INTERVAL '1 days')`",
+            "columnType" -> "\"ARRAY<INTERVAL>\""))
       }
     }
   }
@@ -3135,8 +3181,11 @@ class DataSourceV2SQLSuiteV1Filter
       checkAnswer(sql("SHOW TABLES FROM testcat.ns1.ns2"), Seq(Row("ns1.ns2", "old", false)))
       checkError(
         exception = analysisException("ALTER VIEW testcat.ns1.ns2.old RENAME TO ns1.new"),
-        condition = "_LEGACY_ERROR_TEMP_1123",
-        parameters = Map.empty)
+        condition = "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE",
+        parameters = Map(
+          "operation" -> "ALTER VIEW",
+          "tableName" -> "`testcat`.`ns1`.`ns2`.`old`"),
+        sqlState = "42809")
     }
   }
 
@@ -4576,6 +4625,25 @@ class DataSourceV2SQLSuiteV1Filter
         },
         condition = "INVALID_TIME_TRAVEL_SPEC")
 
+      // A timestamp that reads a file is rejected, as the analyzer reads no file, and the file
+      // is not looked up or opened.
+      withSQLConf(FileTypeDriverAccessFileSystem.conf) {
+        FileTypeDriverAccessFileSystem.clear()
+        val missing = FileTypeDriverAccessFileSystem.uriOf(new java.io.File("/no/such/dir/ts.txt"))
+        val file = s"CAST(named_struct('uri', '$missing', 'offset', CAST(NULL AS BIGINT), " +
+          "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+          "'checksum', CAST(NULL AS STRING)) AS FILE)"
+        val query = s"SELECT * FROM t TIMESTAMP AS OF CAST($file AS STRING)"
+        val e = analysisException(query)
+        assert(e.getCondition === "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE")
+        // EXPLAIN reports a planning error in its output instead of throwing it.
+        val explain = sql(s"EXPLAIN $query").collect().map(_.getString(0)).mkString("\n")
+        assert(explain.contains("Error occurred during query planning"))
+        assert(explain.contains("INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE"))
+        assert(FileTypeDriverAccessFileSystem.driverAccesses.isEmpty)
+        FileTypeDriverAccessFileSystem.clear()
+      }
+
       checkError(
         exception = analysisException("SELECT * FROM t TIMESTAMP AS OF current_user()"),
         condition = "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE",
@@ -5534,6 +5602,65 @@ class DataSourceV2SQLSuiteV1Filter
       "spark.sql.catalog.testcat3" -> classOf[V2CatalogSupportBuiltinDataSource].getName) {
       withTempPath { path =>
         checkCTAS(table2.toString, path.getAbsolutePath)
+      }
+    }
+  }
+
+  test("DELETE FROM a v2 table that supports truncation but not deletes") {
+    withSQLConf(
+      "spark.sql.catalog.truncate_only" -> classOf[InMemoryTruncatableOnlyTableCatalog].getName) {
+      withTable("truncate_only.ns.t") {
+        sql("CREATE TABLE truncate_only.ns.t (id INT) USING foo")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("DELETE FROM truncate_only.ns.t WHERE id = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          sqlState = "0A000",
+          parameters = Map("tableName" -> "`truncate_only`.`ns`.`t`", "operation" -> "deletes"))
+      }
+    }
+  }
+
+  test("TRUNCATE TABLE on a v2 table that does not support truncation") {
+    withSQLConf(
+      "spark.sql.catalog.testcat3" -> classOf[V2CatalogSupportBuiltinDataSource].getName) {
+      withTempPath { path =>
+        withTable("testcat3.default.t") {
+          sql(s"CREATE TABLE testcat3.default.t (id INT) USING PARQUET LOCATION '$path'")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("TRUNCATE TABLE testcat3.default.t")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            sqlState = "0A000",
+            parameters = Map(
+              "tableName" -> "`default`.`t`",
+              "operation" -> "truncates"))
+        }
+      }
+    }
+  }
+
+  test("DELETE FROM a file source table whose name is not an identifier") {
+    withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      withTempDir { dir =>
+        // The name of a file source table holds its paths, which need not parse as an identifier.
+        val path = dir.getCanonicalPath + "/data..parquet"
+        spark.range(3).write.parquet(path)
+        withTempView("v") {
+          spark.read.parquet(path).createOrReplaceTempView("v")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("DELETE FROM v WHERE id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            sqlState = Some("0A000"),
+            parameters = Map(
+              "tableName" -> "`parquet .*/data\\.\\.parquet`",
+              "operation" -> "deletes"),
+            matchPVals = true)
+        }
       }
     }
   }
