@@ -68,9 +68,50 @@ object TakeOrderedAndProjectBenchmark extends SqlBasedBenchmark {
     benchmark.run()
   }
 
+  private def takeOrderedAndProjectUnsorted(): Unit = {
+    val row = 5 * 1000 * 1000
+
+    val benchmark = new Benchmark("TakeOrderedAndProject unsorted", row, output = output)
+
+    benchmark.addCase("unsorted random for doExecute", 3) { _ =>
+      spark.range(row)
+        .selectExpr("id", "hash(id) as k")
+        .orderBy(col("k"))
+        .limit(100)
+        .noop()
+    }
+
+    benchmark.addCase("unsorted random for executeCollect", 3) { _ =>
+      spark.range(row)
+        .selectExpr("id", "hash(id) as k")
+        .orderBy(col("k"))
+        .limit(100)
+        .collect()
+    }
+
+    benchmark.addCase("unsorted reverse-sorted for doExecute", 3) { _ =>
+      spark.range(row)
+        .selectExpr("id", "id as k")
+        .orderBy(desc("k"))
+        .limit(100)
+        .noop()
+    }
+
+    benchmark.addCase("unsorted wide row for doExecute", 3) { _ =>
+      spark.range(row)
+        .selectExpr("id", "hash(id) as k", "repeat('a', 100) as pad")
+        .orderBy(col("k"))
+        .limit(100)
+        .noop()
+    }
+
+    benchmark.run()
+  }
+
   override def runBenchmarkSuite(mainArgs: Array[String]): Unit = {
     runBenchmark("TakeOrderedAndProject") {
       takeOrderedAndProjectWithSMJ()
+      takeOrderedAndProjectUnsorted()
     }
   }
 }
