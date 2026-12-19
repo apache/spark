@@ -22,9 +22,9 @@ import java.util.Locale
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.analysis.{FakeLocalCatalog, FakeSystemCatalog}
-import org.apache.spark.sql.catalyst.catalog.VariableDefinition
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal, VariableReference}
 import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.errors.DataTypeErrors.{toSQLId, toSQLType}
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.datasources.v2.V2CommandExec
@@ -37,28 +37,26 @@ case class SetVariableExec(variables: Seq[VariableReference], query: SparkPlan)
 
   override protected def run(): Seq[InternalRow] = {
     val values = query.executeCollect()
-    if (values.length == 0) {
-      variables.foreach { v =>
-        setVariable(v, null)
-      }
-    } else if (values.length > 1) {
+    if (values.length > 1) {
       throw new SparkException(
         errorClass = "ROW_SUBQUERY_TOO_MANY_ROWS",
         messageParameters = Map.empty,
         cause = null)
-    } else {
-      val row = values(0)
-      variables.zipWithIndex.foreach { case (v, index) =>
-        val value = row.get(index, v.dataType)
-        setVariable(v, value)
-      }
+    }
+    val tempVariables = session.sessionState.catalogManager.tempVariableManager
+    tempVariables.synchronized {
+      // Resolve every target against its live declaration, which may have been replaced since the
+      // plan was analyzed, and build every new definition before changing any variable.
+      val assignments = variables.iterator.zipWithIndex.map { case (variable, index) =>
+        val value = if (values.isEmpty) null else values(0).get(index, variable.dataType)
+        prepareVariable(variable, value)
+      }.toVector
+      assignments.foreach(_.apply())
     }
     Seq.empty
   }
 
-  private def setVariable(
-      variable: VariableReference,
-      value: Any): Unit = {
+  private def prepareVariable(variable: VariableReference, value: Any): () => Unit = {
     val namePartsCaseAdjusted = if (session.sessionState.conf.caseSensitiveAnalysis) {
       variable.originalNameParts
     } else {
@@ -88,10 +86,19 @@ case class SetVariableExec(variables: Seq[VariableReference], query: SparkPlan)
       case c => throw SparkException.internalError("Unexpected catalog in SetVariableExec: " + c)
     }
 
-    val varDef = VariableDefinition(
-      variable.identifier, variable.varDef.defaultValueSQL, Literal(value, variable.dataType))
-
-    variableManager.set(namePartsCaseAdjusted, varDef, variable.origin)
+    // A variable replaced with the same type keeps being assigned through its current definition.
+    val current = variableManager.get(namePartsCaseAdjusted).get
+    if (current.currentValue.dataType != variable.dataType) {
+      throw new SparkException(
+        errorClass = "VARIABLE_TYPE_CHANGED",
+        messageParameters = Map(
+          "variableName" -> toSQLId(namePartsCaseAdjusted),
+          "resolvedType" -> toSQLType(variable.dataType),
+          "currentType" -> toSQLType(current.currentValue.dataType)),
+        cause = null)
+    }
+    val varDef = current.withNewValue(variable.identifier, Literal(value, variable.dataType))
+    () => variableManager.set(namePartsCaseAdjusted, varDef, variable.origin)
   }
 
   override def output: Seq[Attribute] = Seq.empty

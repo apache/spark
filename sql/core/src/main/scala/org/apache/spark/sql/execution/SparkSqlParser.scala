@@ -23,14 +23,14 @@ import java.util.{Locale, TimeZone}
 import scala.jdk.CollectionConverters._
 
 import org.antlr.v4.runtime.ParserRuleContext
-import org.antlr.v4.runtime.tree.TerminalNode
+import org.antlr.v4.runtime.tree.{ParseTree, TerminalNode}
 
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{CurrentNamespace,
   GlobalTempView, LocalTempView, PersistedView,
   SchemaEvolution, SchemaTypeEvolution, UnresolvedAttribute,
-  UnresolvedIdentifier, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedProcedure,
-  UnresolvedTableOrViewSearchPathMode}
+  UnresolvedIdentifier, UnresolvedNamespace, UnresolvedPartitionSpec,
+  UnresolvedProcedure, UnresolvedTableOrViewSearchPathMode}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal}
 import org.apache.spark.sql.catalyst.parser._
@@ -40,13 +40,13 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.{DateTimeConstants, WriteDistributionAndOrdering}
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryParsingErrors}
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryParsingErrors, SqlScriptingErrors}
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf, VariableSubstitution}
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
 import org.apache.spark.sql.metricview.logical.CreateMetricView
-import org.apache.spark.sql.types.{DataType, StringType}
+import org.apache.spark.sql.types.{DataType, MetadataBuilder, StringType, StructField, StructType}
 import org.apache.spark.util.Utils.getUriBuilder
 
 /**
@@ -1105,6 +1105,154 @@ class SparkSqlAstBuilder extends AstBuilder {
       })
     }
 
+  override def visitProcedureParamList(ctx: ProcedureParamListContext): Seq[StructField] =
+    withOrigin(ctx) {
+      ctx.procedureParam().asScala.map(visitProcedureParam).toSeq
+    }
+
+  override def visitProcedureParam(ctx: ProcedureParamContext): StructField = withOrigin(ctx) {
+    val name = getIdentifierText(ctx.paramName)
+    val mode = Option(ctx.procedureParamMode())
+    if (mode.exists(m => m.OUT() != null || m.INOUT() != null) &&
+        ctx.defaultExpression() != null) {
+      throw new ParseException(
+        errorClass = "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT",
+        messageParameters = Map("parameterName" -> name, "parameterMode" -> mode.get.getText),
+        ctx)
+    }
+    val default = Option(ctx.defaultExpression()).map(visitDefaultExpression)
+    if (ctx.NULL() != null && default.exists(_.child match {
+        case Literal(null, _) => true
+        case _ => false
+      })) {
+      throw new ParseException(
+        errorClass = "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT",
+        messageParameters = Map("parameterName" -> name),
+        ctx)
+    }
+    val metadata = new MetadataBuilder
+    Option(ctx.commentSpec()).map(visitCommentSpec).foreach {
+      metadata.putString(StoredProcedureArg.COMMENT, _)
+    }
+    default.map(_.originalSQL).foreach {
+      metadata.putString(StoredProcedureArg.DEFAULT, _)
+    }
+    mode.map(_.getText).foreach(metadata.putString(StoredProcedureArg.MODE, _))
+    blockBang(ctx.errorCapturingNot())
+    StructField(name, typedVisit[DataType](ctx.dataType()), ctx.NULL() == null, metadata.build())
+  }
+
+  /** Create a logical plan for a SQL stored procedure. */
+  override def visitCreateProcedure(ctx: CreateProcedureContext): LogicalPlan = withOrigin(ctx) {
+    checkSqlStoredProcedureEnabled()
+    if (!conf.getConf(SQLConf.SQL_SCRIPTING_ENABLED)) {
+      throw SqlScriptingErrors.sqlScriptingNotEnabled(CurrentOrigin.get)
+    }
+    if (ctx.EXISTS != null && ctx.REPLACE != null) {
+      throw QueryParsingErrors.createFuncWithBothIfNotExistsAndReplaceError(ctx)
+    }
+    blockBang(ctx.errorCapturingNot())
+    val (deterministic, comment, collation, language) =
+      visitProcedureRoutineCharacteristics(ctx.routineCharacteristics())
+    val paramText = Option(ctx.parameters).map(source)
+    val paramSchema = Option(ctx.parameters).map(p => StructType(visitProcedureParamList(p)))
+    checkParameterMarkersInProcedureBody(ctx.body)
+    withOrigin(ctx.body) {
+      visitBeginEndCompoundBlockImpl(ctx.body, new SqlScriptingParsingContext)
+    }
+    // Resolve an IDENTIFIER() name in the child, as DROP PROCEDURE does, so that the statement
+    // stays a CreateProcedure.
+    CreateProcedure(
+      withIdentClause(ctx.identifierReference(),
+        createUnresolvedIdentifier(ctx.identifierReference(), _)),
+      paramText, paramSchema, Some(source(ctx.body)),
+      comment, collation, deterministic, language, ctx.EXISTS != null, ctx.REPLACE != null)
+  }
+
+  /**
+   * The body is stored as text before parameter substitution and a CALL cannot bind its markers.
+   * With the legacy constants-only substitution the markers are parsed instead of substituted, so
+   * reject them here, as CREATE VIEW does. A cursor query binds its own markers at OPEN ... USING.
+   */
+  private def checkParameterMarkersInProcedureBody(tree: ParseTree): Unit = {
+    if (conf.legacyParameterSubstitutionConstantsOnly) {
+      tree match {
+        case _: DeclareCursorStatementContext =>
+        case c @ (_: PosParameterLiteralContext | _: NamedParameterLiteralContext) =>
+          val origin = withOrigin(c.asInstanceOf[ParserRuleContext]) { CurrentOrigin.get }
+          throw QueryParsingErrors.parameterMarkerNotAllowed(
+            "the body of CREATE PROCEDURE", origin)
+        case _ =>
+          (0 until tree.getChildCount).foreach { i =>
+            checkParameterMarkersInProcedureBody(tree.getChild(i))
+          }
+      }
+    }
+  }
+
+  /** SQL stored procedures are an opt-in feature: reject their statements while it is off. */
+  private def checkSqlStoredProcedureEnabled(): Unit = {
+    if (!conf.getConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED)) {
+      throw SqlScriptingErrors.sqlStoredProcedureNotEnabled(CurrentOrigin.get)
+    }
+  }
+
+  /** Create a logical plan for DROP PROCEDURE. */
+  override def visitDropProcedure(ctx: DropProcedureContext): LogicalPlan = withOrigin(ctx) {
+    checkSqlStoredProcedureEnabled()
+    DropProcedure(
+      withIdentClause(ctx.identifierReference(),
+        createUnresolvedIdentifier(ctx.identifierReference(), _)),
+      ctx.EXISTS != null)
+  }
+
+  private def visitProcedureRoutineCharacteristics(ctx: RoutineCharacteristicsContext)
+      : (Option[Boolean], Option[String], Option[String], RoutineLanguage) = withOrigin(ctx) {
+    checkDuplicateClauses(ctx.routineLanguage(), "LANGUAGE", ctx)
+    checkDuplicateClauses(ctx.specificName(), "SPECIFIC", ctx)
+    checkDuplicateClauses(ctx.sqlDataAccess(), "SQL DATA ACCESS", ctx)
+    checkDuplicateClauses(ctx.nullCall(), "NULL CALL", ctx)
+    checkDuplicateClauses(ctx.deterministic(), "DETERMINISTIC", ctx)
+    checkDuplicateClauses(ctx.commentSpec(), "COMMENT", ctx)
+    checkDuplicateClauses(ctx.rightsClause(), "SECURITY RIGHTS", ctx)
+    checkDuplicateClauses(ctx.collationSpec(), "DEFAULT COLLATION", ctx)
+
+    val language = ctx.routineLanguage().asScala.headOption.map { languageCtx =>
+      if (languageCtx.SQL() == null) {
+        invalidStatement(s"CREATE PROCEDURE ... LANGUAGE ${languageCtx.IDENTIFIER().getText}",
+          languageCtx)
+      }
+      LanguageSQL
+    }.getOrElse(LanguageSQL)
+    ctx.specificName().asScala.headOption.foreach { c =>
+      invalidStatement("CREATE PROCEDURE ... SPECIFIC", c)
+    }
+    ctx.nullCall().asScala.headOption.foreach { c =>
+      val clause = if (c.RETURNS() != null) "RETURNS NULL ON NULL INPUT" else "CALLED ON NULL INPUT"
+      invalidStatement(s"CREATE PROCEDURE ... $clause", c)
+    }
+    ctx.sqlDataAccess().asScala.headOption.foreach { c =>
+      if (c.NO() != null) invalidStatement("CREATE PROCEDURE ... LANGUAGE SQL ... NO SQL", c)
+      if (c.CONTAINS() != null) invalidStatement("CREATE PROCEDURE ... CONTAINS SQL", c)
+      if (c.READS() != null) invalidStatement("CREATE PROCEDURE ... READS SQL DATA", c)
+    }
+    ctx.rightsClause().asScala.headOption.foreach { c =>
+      if (c.DEFINER() != null) {
+        operationNotAllowed(
+          "SQL stored procedure with SQL SECURITY DEFINER is not supported; " +
+            "only SQL SECURITY INVOKER is supported", c)
+      }
+    }
+    val deterministic = ctx.deterministic().asScala.headOption.map { c =>
+      val value = visitDeterminism(c)
+      if (value) invalidStatement("CREATE PROCEDURE ... LANGUAGE SQL ... DETERMINISTIC", c)
+      value
+    }
+    val comment = visitCommentSpecList(ctx.commentSpec())
+    val collation = ctx.collationSpec().asScala.headOption.map(visitCollationSpec)
+    (deterministic, comment, collation, language)
+  }
+
   /**
    * SQL function routine characteristics.
    * Currently only deterministic clause and comment clause are used.
@@ -1614,8 +1762,18 @@ class SparkSqlAstBuilder extends AstBuilder {
 
   override def visitDescribeProcedure(
       ctx: DescribeProcedureContext): LogicalPlan = withOrigin(ctx) {
+    // The EXTENDED form describes SQL stored procedures.
+    if (ctx.EXTENDED != null) checkSqlStoredProcedureEnabled()
     withIdentClause(ctx.identifierReference(), procIdentifier =>
-      DescribeProcedureCommand(UnresolvedProcedure(procIdentifier)))
+      DescribeProcedureCommand(
+        UnresolvedProcedure(procIdentifier), ctx.EXTENDED != null))
+  }
+
+  override def visitShowCreateProcedure(
+      ctx: ShowCreateProcedureContext): LogicalPlan = withOrigin(ctx) {
+    checkSqlStoredProcedureEnabled()
+    withIdentClause(ctx.identifierReference(), procIdentifier =>
+      ShowCreateProcedureCommand(UnresolvedProcedure(procIdentifier)))
   }
 
   override def visitCreatePipelineInsertIntoFlow(

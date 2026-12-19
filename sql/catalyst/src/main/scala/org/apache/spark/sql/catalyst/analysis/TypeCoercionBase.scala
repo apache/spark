@@ -85,6 +85,11 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
           case (arg, expectedType) => implicitCast(arg, expectedType).getOrElse(arg)
         }
         c.copy(args = coercedArgs)
+      case c @ Call(procedure: ResolvedBoundSQLProcedure, args, _) if c.resolved =>
+        val coercedArgs = args.zip(procedure.parameters).map { case (arg, param) =>
+          implicitCast(arg, param.dataType()).getOrElse(arg)
+        }
+        c.copy(args = coercedArgs)
     }
   }
 

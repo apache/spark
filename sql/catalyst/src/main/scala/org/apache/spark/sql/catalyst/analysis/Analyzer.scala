@@ -566,6 +566,8 @@ class Analyzer(
   private val relationResolution =
     new RelationResolution(catalogManager, sharedRelationCache)
   private val functionResolution = new FunctionResolution(catalogManager, relationResolution)
+  private val procedureResolution =
+    new ProcedureResolution(catalogManager, relationResolution, functionResolution)
 
   override protected def validatePlanChanges(
       previousPlan: LogicalPlan,
@@ -2835,7 +2837,7 @@ class Analyzer(
     def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
       _.containsPattern(UNRESOLVED_PROCEDURE), ruleId) {
       case u: UnresolvedProcedure =>
-        functionResolution.resolveProcedure(u)
+        procedureResolution.resolveProcedure(u)
     }
   }
 
@@ -2858,6 +2860,15 @@ class Analyzer(
           NamedParametersSupport.defaultRearrange(boundProcedure, args, SQLConf.get.resolver)
         c.copy(
           procedure = ResolvedBoundProcedure(catalog, ident, boundProcedure),
+          args = rearrangedArgs)
+      case c @ Call(ResolvedSQLProcedure(catalog, ident), args, _)
+          if args.forall(_.resolved) =>
+        val procedure = v1SessionCatalog.getProcedure(ident.asFunctionIdentifier)
+        val parameters = procedure.inputParameters
+        val rearrangedArgs = NamedParametersSupport.rearrangeProcedureParameters(
+          procedure.ident, parameters, args, SQLConf.get.resolver)
+        c.copy(
+          procedure = ResolvedBoundSQLProcedure(catalog, ident, procedure, parameters),
           args = rearrangedArgs)
     }
 

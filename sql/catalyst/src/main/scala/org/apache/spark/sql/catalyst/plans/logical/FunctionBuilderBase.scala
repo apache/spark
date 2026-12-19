@@ -16,9 +16,12 @@
  */
 package org.apache.spark.sql.catalyst.plans.logical
 
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Expression, NamedArgumentExpression}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
+import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.util.ArrayImplicits._
@@ -144,6 +147,27 @@ object NamedParametersSupport {
       procedure.parameters.map(toInputParameter).toSeq,
       args,
       resolver)
+  }
+
+  def rearrangeProcedureParameters(
+      name: FunctionIdentifier,
+      parameters: Seq[ProcedureParameter],
+      args: Seq[Expression],
+      resolver: Resolver): Seq[Expression] = {
+    try {
+      defaultRearrange(name.funcName, parameters.map(toInputParameter), args, resolver)
+    } catch {
+      case e: AnalysisException if e.messageParameters.contains("routineName") ||
+          e.messageParameters.contains("functionName") =>
+        val qualified = QueryCompilationErrors.toSQLId(
+          name.copy(catalog = Some(name.catalog.getOrElse(CatalogManager.SESSION_CATALOG_NAME)))
+            .nameParts)
+        val params = e.messageParameters.map {
+          case (key @ ("routineName" | "functionName"), _) => key -> qualified
+          case entry => entry
+        }
+        throw new AnalysisException(e.getCondition, params, e.context, Some(e))
+    }
   }
 
   private def toInputParameter(param: ProcedureParameter): InputParameter = {

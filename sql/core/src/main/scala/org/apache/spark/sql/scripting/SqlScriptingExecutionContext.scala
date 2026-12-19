@@ -23,8 +23,9 @@ import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.catalog.{SqlScriptingExecutionContextExtension, VariableDefinition}
-import org.apache.spark.sql.catalyst.expressions.CursorDefinition
+import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.catalyst.catalog.{SqlScriptingExecutionContextExtension, VariableDefinitionBase}
+import org.apache.spark.sql.catalyst.expressions.{CursorDefinition, VariableReference}
 import org.apache.spark.sql.scripting.SqlScriptingFrameType.SqlScriptingFrameType
 
 /**
@@ -33,7 +34,6 @@ import org.apache.spark.sql.scripting.SqlScriptingFrameType.SqlScriptingFrameTyp
 class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension {
   // List of frames that are currently active.
   private[scripting] val frames: ListBuffer[SqlScriptingExecutionFrame] = ListBuffer.empty
-  private[scripting] var firstHandlerScopeLabel: Option[String] = None
 
   def enterScope(
       label: String,
@@ -82,30 +82,10 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
       return resCurrentFrame
     }
 
-    // When searching in previous frames, for each frame we check only scopes before
-    // and including the scope where the previously checked frame (handler) was defined.
-    // This ensures handlers can only access declarations from scopes visible where
-    // the handler was defined, maintaining lexical scoping rules.
-    var previousFrameDefinitionLabel = currentFrame.scopeLabel
-
-    // dropRight(1) removes the current frame, which we already checked above
-    frames.dropRight(1).reverseIterator.foreach { frame =>
-      // Get scopes from this frame up to and including where the previous handler
-      // frame was defined. If it was not defined in this scope, candidateScopes
-      // will be empty.
-      val candidateScopes = frame.scopes.reverse.dropWhile(
-        scope => !previousFrameDefinitionLabel.contains(scope.label)).toSeq
-
+    visibleParentScopes.foreach { case (_, candidateScopes) =>
       val result = searchInScopes(candidateScopes)
       if (result.isDefined) {
         return result
-      }
-
-      // If candidateScopes is nonEmpty, we found the previous frame definition
-      // in this frame. If we still haven't found the object, we now have to find
-      // the definition of this frame, so we reassign the frame definition label.
-      if (candidateScopes.nonEmpty) {
-        previousFrameDefinitionLabel = frame.scopeLabel
       }
     }
 
@@ -136,24 +116,29 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
       return true
     }
 
-    // Search through previous frames respecting scope boundaries
-    var previousFrameDefinitionLabel = currentFrame.scopeLabel
-
-    frames.dropRight(1).reverseIterator.foreach { frame =>
-      val candidateScopes = frame.scopes.reverse.dropWhile(
-        scope => !previousFrameDefinitionLabel.contains(scope.label)).toSeq
-
+    visibleParentScopes.foreach { case (frame, candidateScopes) =>
       if (searchInScopes(candidateScopes)) {
         actionInFrame(frame)
         return true
       }
-
-      if (candidateScopes.nonEmpty) {
-        previousFrameDefinitionLabel = frame.scopeLabel
-      }
     }
 
     false
+  }
+
+  // A handler sees the lexical scopes of the frame that declared it, even if other
+  // procedure frames remain on the stack. Procedure and script frames have no parent.
+  private def visibleParentScopes:
+      Seq[(SqlScriptingExecutionFrame, Seq[SqlScriptingExecutionScope])] = {
+    val result = ListBuffer.empty[(SqlScriptingExecutionFrame, Seq[SqlScriptingExecutionScope])]
+    var child = currentFrame
+    while (child.invokedFrom.isDefined) {
+      val parent = child.invokedFrom.get
+      val scopes = parent.scopes.reverse.dropWhile(scope => !child.scopeLabel.contains(scope.label))
+      result += ((parent, scopes.toSeq))
+      child = parent
+    }
+    result.toSeq
   }
 
   /**
@@ -251,38 +236,60 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
     }
   }
 
-  def findHandler(condition: String, sqlState: String): Option[ExceptionHandlerExec] = {
-    if (frames.isEmpty) {
-      throw SparkException.internalError(s"Cannot find handler: no frames.")
-    }
-
-    // If the last frame is a handler, try to find a handler in its body first.
-    if (frames.last.frameType == SqlScriptingFrameType.EXIT_HANDLER
-        || frames.last.frameType == SqlScriptingFrameType.CONTINUE_HANDLER) {
-      val handler = frames.last.findHandler(condition, sqlState, firstHandlerScopeLabel)
-      if (handler.isDefined) {
-        return handler
+  def findHandler(
+      condition: String,
+      sqlState: String): Option[(ExceptionHandlerExec, SqlScriptingExecutionFrame)] = {
+    val completion = sqlState != null && sqlState.startsWith("02")
+    var index = frames.size - 1
+    while (index >= 0) {
+      val frame = frames(index)
+      frame.findHandler(condition, sqlState) match {
+        case Some(handler) =>
+          // An unhandled completion condition resumes in place, so the frames it crosses are kept
+          // until a handler is found. Once a caller's handler matches, the procedures it crosses
+          // are over and none of their handlers must see what the handler raises.
+          if (completion) unwindProcedureFramesAbove(index)
+          return Some((handler, frame))
+        case None =>
       }
+      if (!completion && (frame.frameType == SqlScriptingFrameType.SQL_SCRIPT ||
+          frame.frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE)) {
+        removeFramesFrom(index)
+      }
+      // The body of a handler is looked up from the frame its handler was invoked from. The
+      // handlers of the frames suspended in between do not enclose it. A procedure or script
+      // frame continues in the frame below it, which called it.
+      val invoker = frame.frameType match {
+        case SqlScriptingFrameType.EXIT_HANDLER | SqlScriptingFrameType.CONTINUE_HANDLER =>
+          frame.invokedFrom.map(from => frames.indexWhere(_ eq from))
+            .filter(i => i >= 0 && i < index)
+        case _ => None
+      }
+      index = invoker.getOrElse(index - 1)
     }
-
-    // First frame is always script frame. Skip all handler frames and try to find handler in it.
-    // TODO: After introducing stored procedures, we need to handle the case with multiple
-    //       script/stored procedure frames on call stack. We will have to iterate over all
-    //       frames and skip frames representing error handlers.
-    val scriptFrame = frames.head
-    val handler = scriptFrame.findHandler(condition, sqlState, firstHandlerScopeLabel)
-    if (handler.isDefined) {
-      firstHandlerScopeLabel = handler.get.scopeLabel
-      return handler
-    }
-
     None
+  }
+
+  /** Removes the frames from `index` up, without writing back any output parameter. */
+  private def removeFramesFrom(index: Int): Unit = {
+    while (frames.size > index) {
+      val removed = frames.remove(frames.size - 1)
+      removed.setOutputParameters = false
+      removed.scopes.foreach(_.cleanup())
+    }
+  }
+
+  /** Unwinds the lowest procedure frame above `index` and everything above it. */
+  private def unwindProcedureFramesAbove(index: Int): Unit = {
+    ((index + 1) until frames.size)
+      .find(frames(_).frameType == SqlScriptingFrameType.SQL_STORED_PROCEDURE)
+      .foreach(removeFramesFrom)
   }
 }
 
 object SqlScriptingFrameType extends Enumeration {
   type SqlScriptingFrameType = Value
-  val SQL_SCRIPT, EXIT_HANDLER, CONTINUE_HANDLER = Value
+  val SQL_SCRIPT, EXIT_HANDLER, CONTINUE_HANDLER, SQL_STORED_PROCEDURE = Value
 }
 
 /**
@@ -298,10 +305,17 @@ object SqlScriptingFrameType extends Enumeration {
 class SqlScriptingExecutionFrame(
     val executionPlan: CompoundBodyExec,
     val frameType: SqlScriptingFrameType,
-    val scopeLabel: Option[String] = None) extends Iterator[CompoundStatementExec] {
+    val scopeLabel: Option[String] = None,
+    val procedureIdentifier: Option[FunctionIdentifier] = None)
+  extends Iterator[CompoundStatementExec] {
 
   // List of scopes that are currently active.
   private[scripting] val scopes: ListBuffer[SqlScriptingExecutionScope] = ListBuffer.empty
+  private[scripting] var firstHandlerScopeLabel: Option[String] = None
+  private[scripting] var invokedFrom: Option[SqlScriptingExecutionFrame] = None
+  private[scripting] var setOutputParameters = true
+  private[scripting] var scalarCallerVariables: Map[String, VariableReference] = Map.empty
+  private[scripting] var leaveStatementInjected = false
 
   /**
    * Find a cursor by its normalized name in the current scope and parent scopes.
@@ -416,34 +430,19 @@ class SqlScriptingExecutionFrame(
 
   // TODO: Introduce a separate class for different frame types (Script, Stored Procedure,
   //       Error Handler) implementing SqlScriptingExecutionFrame interface.
-  def findHandler(
-      condition: String,
-      sqlState: String,
-      firstHandlerScopeLabel: Option[String]): Option[ExceptionHandlerExec] = {
-
-    val searchScopes =
-      if (frameType == SqlScriptingFrameType.EXIT_HANDLER
-          || frameType == SqlScriptingFrameType.CONTINUE_HANDLER) {
-      // If the frame is a handler, search for the handler in its body. Don't skip any scopes.
-      scopes.reverseIterator
-    } else if (firstHandlerScopeLabel.isEmpty) {
-      // If no handler is active, search for the handler from the current scope.
-      // Don't skip any scopes.
+  def findHandler(condition: String, sqlState: String): Option[ExceptionHandlerExec] = {
+    val searchScopes = if (firstHandlerScopeLabel.isEmpty) {
       scopes.reverseIterator
     } else {
-      // Drop all scopes until the first most outer scope where an active handler is defined.
-      // Drop one more scope to start searching from the surrounding scope.
       scopes.reverseIterator.dropWhile(_.label != firstHandlerScopeLabel.get).drop(1)
     }
-
-    // In the remaining scopes, try to find the most appropriate handler.
     searchScopes.foreach { scope =>
       val handler = scope.findHandler(condition, sqlState)
       if (handler.isDefined) {
+        firstHandlerScopeLabel = handler.get.scopeLabel
         return handler
       }
     }
-
     None
   }
 }
@@ -459,7 +458,7 @@ class SqlScriptingExecutionFrame(
 class SqlScriptingExecutionScope(
     val label: String,
     val triggerToExceptionHandlerMap: TriggerToExceptionHandlerMap) {
-  val variables = new mutable.HashMap[String, VariableDefinition]
+  val variables = new mutable.HashMap[String, VariableDefinitionBase]
   val cursors = new mutable.HashMap[String, CursorDefinition]
   val cursorStates = new mutable.HashMap[String, CursorState]
 

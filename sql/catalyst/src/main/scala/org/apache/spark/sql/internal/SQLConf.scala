@@ -7168,6 +7168,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT =
+    buildConf("spark.sql.sqlStoredProcedure.nestedCallsLimit")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("Maximum nested SQL procedure calls. Non-positive values disable the configured " +
+        "limit, but a hard limit of 64 calls still applies.")
+      .version("4.5.0")
+      .intConf
+      .createWithDefault(64)
+
   val SQL_SCRIPTING_CONTINUE_HANDLER_ENABLED =
     buildConf("spark.sql.scripting.continueHandlerEnabled")
       .internal()
@@ -7183,6 +7193,17 @@ object SQLConf {
       .doc("SQL Scripting CURSOR feature enables declarative cursors with " +
         "DECLARE CURSOR, OPEN, FETCH, and CLOSE statements.")
       .version("4.2.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SQL_STORED_PROCEDURE_ENABLED =
+    buildConf("spark.sql.sqlStoredProcedure.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("When true, SQL stored procedures can be created, dropped and called with " +
+        "CREATE PROCEDURE, DROP PROCEDURE and CALL, and their definitions can be shown with " +
+        "SHOW CREATE PROCEDURE and DESCRIBE PROCEDURE EXTENDED.")
+      .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
 
