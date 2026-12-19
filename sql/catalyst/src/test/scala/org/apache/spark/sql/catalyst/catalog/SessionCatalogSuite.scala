@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces.PROP_OWNER
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.Utils
@@ -42,6 +43,46 @@ class InMemorySessionCatalogSuite extends SessionCatalogSuite {
     override val tableOutputFormat: String = "com.fruit.eyephone.CameraOutputFormat"
     override val defaultProvider: String = "parquet"
     override def newEmptyCatalog(): ExternalCatalog = new InMemoryCatalog
+  }
+
+  test("cached functions avoid catalog lookups and routine listings use class markers") {
+    // Count calls to the real in-memory catalog to verify the session catalog's access pattern.
+    class CountingCatalog extends InMemoryCatalog {
+      var gets = 0
+      var batches = 0
+      override def getFunction(db: String, name: String): CatalogFunction = {
+        gets += 1
+        super.getFunction(db, name)
+      }
+      override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
+        batches += 1
+        super.listFunctionsWithClass(db, pattern)
+      }
+    }
+    val external = new CountingCatalog
+    val catalog = new SessionCatalog(external)
+    catalog.createDatabase(utils.newDb("default"), ignoreIfExists = true)
+    val ident = FunctionIdentifier("cached", Some("default"))
+    val function = utils.newFunc("cached", Some("default"))
+    catalog.createFunction(function, ignoreIfExists = false)
+    catalog.registerFunction(function, overrideIfExists = false, Some(_ => Literal(1)))
+    val procedure = StoredProcedureDefinition(FunctionIdentifier("proc", Some("default")), None,
+      "BEGIN END", None, None, Map.empty, None, 1L)
+    catalog.createProcedure(procedure, ignoreIfExists = false)
+    external.gets = 0
+    external.batches = 0
+    assert(catalog.functionExists(ident))
+    assert(catalog.lookupFunction(ident, Nil) == Literal(1))
+    assert(catalog.lookupFunctionInfo(ident).getName == "cached")
+    assert(external.gets == 0)
+    assert(catalog.listFunctions("default", "*").exists(_._1.funcName == "cached"))
+    assert(catalog.listProcedureNames("default", "*").map(_.funcName) == Seq("proc"))
+    assert(external.gets == 0)
+    assert(catalog.listProcedures("default", "*").map(_.ident.funcName) == Seq("proc"))
+    // Listing full definitions requires reading each procedure.
+    assert(external.gets == 1)
+    assert(external.batches == 3)
+    catalog.reset()
   }
 }
 
@@ -1695,6 +1736,163 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
   // --------------------------------------------------------------------------
   // Functions
   // --------------------------------------------------------------------------
+
+  test("procedure argument modes and metadata") {
+    val metadata = new MetadataBuilder().putString(StoredProcedureArg.MODE, "inout")
+      .putString(StoredProcedureArg.DEFAULT, "42")
+      .putString(StoredProcedureArg.COMMENT, "parameter comment").build()
+    val field = StructField("p", IntegerType, nullable = false, metadata = metadata)
+    val StoredProcedureArg(name, dataType, nullable, mode, default, comment) = field
+    assert(name == "p" && dataType == IntegerType && !nullable)
+    assert(mode.contains(Mode.INOUT))
+    assert(default.contains("42") && comment.contains("parameter comment"))
+    assert(ArgMode.extract(field) == InOutMode)
+    assert(ArgMode.extract(StructField("q", IntegerType)) == InMode)
+    assert(ArgMode.parse("out") == OutMode)
+    intercept[org.apache.spark.SparkException] { ArgMode.parse("invalid") }
+  }
+
+  test("reserved procedure class cannot be used for functions") {
+    withEmptyCatalog { catalog =>
+      val function = newFunc("reserved", Some("default"))
+      val reserved = function.copy(className = StoredProcedure.CLASS_NAME)
+      val createError = intercept[AnalysisException] {
+        catalog.createFunction(reserved, ignoreIfExists = false)
+      }
+      assert(createError.getCondition == "RESERVED_ROUTINE_CLASS")
+      catalog.createFunction(function, ignoreIfExists = false)
+      val alterError = intercept[AnalysisException] { catalog.alterFunction(reserved) }
+      assert(alterError.getCondition == "RESERVED_ROUTINE_CLASS")
+    }
+  }
+
+  test("persist procedures separately from functions") {
+    withEmptyCatalog { catalog =>
+      val ident = FunctionIdentifier("proc", Some("default"))
+      val metadata = new MetadataBuilder().putString(StoredProcedureArg.MODE, "INOUT")
+        .putString(StoredProcedureArg.DEFAULT, "2")
+        .putString(StoredProcedureArg.COMMENT, "comment").build()
+      val procedure = StoredProcedureDefinition(
+        ident,
+        Some(StructType(Seq(StructField("p", IntegerType, nullable = false, metadata = metadata)))),
+        "BEGIN " + ("SELECT 1; " * 500) + "END",
+        Some("procedure comment"), Some(true), Map("setting" -> "value"), Some("owner"),
+        123456L)
+      catalog.createProcedure(procedure, ignoreIfExists = false)
+      val raw = catalog.externalCatalog.getFunction("default", "proc")
+      assert(raw.className == StoredProcedure.CLASS_NAME)
+      assert(raw.resources.size > 1)
+      assert(raw.resources.forall(_.uri.length <= 4000))
+      checkError(
+        exception = intercept[AnalysisException] {
+          StoredProcedure.fromCatalogFunction(raw.copy(resources = raw.resources.drop(1)))
+        },
+        condition = "CORRUPTED_CATALOG_PROCEDURE",
+        parameters = Map("identifier" -> raw.identifier.toString))
+      val oversized = procedure.copy(codeLiteral = "x" * 3997000)
+      checkError(
+        exception = intercept[AnalysisException] { oversized.toCatalogFunction },
+        condition = "USER_DEFINED_FUNCTIONS.ROUTINE_PROPERTY_TOO_LARGE",
+        parameters = Map("name" -> "`proc`"))
+      val otherSession = new SessionCatalog(catalog.externalCatalog)
+      val loaded = otherSession.getProcedure(ident = ident)
+      assert(!loaded.inputParam.get.head.nullable)
+      assert(loaded == procedure.copy(ident = loaded.ident))
+      assert(catalog.procedureExists(ident = ident))
+      assert(!catalog.functionExists(ident))
+      assert(!catalog.isPersistentFunction(ident))
+      assert(!catalog.listFunctions("default", "proc").exists(_._1.funcName == "proc"))
+      assert(catalog.listProcedures("default", "pr*").map(_.ident.funcName) == Seq("proc"))
+      intercept[NoSuchPermanentFunctionException] { catalog.getFunctionMetadata(ident) }
+      intercept[AnalysisException] { catalog.lookupFunction(ident, Nil) }
+      intercept[NoSuchPermanentFunctionException] {
+        catalog.dropFunction(ident, ignoreIfNotExists = false)
+      }
+      val functionConflict = intercept[AnalysisException] {
+        catalog.createFunction(newFunc("proc", Some("default")), ignoreIfExists = true)
+      }
+      assert(functionConflict.getCondition == "ROUTINE_KIND_CONFLICT")
+      assert(!functionConflict.getMessage.contains("IF NOT EXISTS"))
+      catalog.createProcedure(procedure, ignoreIfExists = true)
+      val duplicate = intercept[FunctionAlreadyExistsException] {
+        catalog.createProcedure(procedure, ignoreIfExists = false)
+      }
+      assert(duplicate.getCondition == "ROUTINE_ALREADY_EXISTS")
+      assert(duplicate.getMessage.contains("IF NOT EXISTS"))
+      catalog.dropProcedure(ident = ident, ignoreIfNotExists = false)
+      catalog.createFunction(newFunc("proc", Some("default")), ignoreIfExists = false)
+      val procedureConflict = intercept[AnalysisException] {
+        catalog.createProcedure(procedure, ignoreIfExists = true)
+      }
+      assert(procedureConflict.getCondition == "ROUTINE_KIND_CONFLICT")
+      val missing = intercept[AnalysisException] { catalog.getProcedure(ident) }
+      assert(missing.getCondition == "ROUTINE_NOT_FOUND")
+      assert(missing.getMessageParameters.get("routineName") == "`spark_catalog`.`default`.`proc`")
+      catalog.dropProcedure(ident, ignoreIfNotExists = true)
+      assert(catalog.functionExists(ident))
+      catalog.dropFunction(ident, ignoreIfNotExists = false)
+      catalog.createProcedure(procedure.copy(codeLiteral = "BEGIN END"), ignoreIfExists = false)
+      assert(catalog.getProcedure(ident).codeLiteral == "BEGIN END")
+      // withEmptyCatalog calls reset, which must also remove procedures.
+    }
+  }
+
+  test("persisted procedures ignore keys that this version does not know") {
+    val procedure = StoredProcedureDefinition(FunctionIdentifier("proc", Some("default")),
+      Some(StructType(Seq(StructField("p", IntegerType)))), "BEGIN END", None, None, Map.empty,
+      None, 1L)
+    val raw = procedure.toCatalogFunction
+    val blob = raw.resources.map(_.uri.drop(UserDefinedFunction.INDEX_LENGTH)).mkString
+    val props = UserDefinedFunction.mapper.readValue(blob, classOf[Map[String, String]])
+    val withOptionalKey = raw.copy(resources = UserDefinedFunction.propertiesToFunctionResources(
+      props + ("optionalKey" -> "value"), raw.identifier))
+    assert(StoredProcedure.fromCatalogFunction(withOptionalKey) == procedure)
+  }
+
+  test("DROP FUNCTION clears stale cached functions without dropping procedures") {
+    withEmptyCatalog { catalog =>
+      val ident = FunctionIdentifier("stale", Some("default"))
+      val function = newFunc("stale", Some("default"))
+      val procedure = StoredProcedureDefinition(ident, None, "BEGIN END", None, None, Map.empty,
+        None, 1L)
+
+      catalog.createFunction(function, ignoreIfExists = false)
+      catalog.registerFunction(function, overrideIfExists = false, Some(_ => Literal(1)))
+      // Bypass the session catalog to model a different session dropping the metastore record.
+      catalog.externalCatalog.dropFunction("default", "stale")
+      assert(catalog.isRegisteredFunction(ident))
+      catalog.dropFunction(ident, ignoreIfNotExists = true)
+      assert(!catalog.isRegisteredFunction(ident))
+
+      catalog.createFunction(function, ignoreIfExists = false)
+      catalog.registerFunction(function, overrideIfExists = false, Some(_ => Literal(1)))
+      catalog.externalCatalog.dropFunction("default", "stale")
+      intercept[NoSuchPermanentFunctionException] {
+        catalog.dropFunction(ident, ignoreIfNotExists = false)
+      }
+      assert(!catalog.isRegisteredFunction(ident))
+
+      catalog.createFunction(function, ignoreIfExists = false)
+      catalog.registerFunction(function, overrideIfExists = false, Some(_ => Literal(1)))
+      catalog.externalCatalog.dropFunction("default", "stale")
+      catalog.createProcedure(procedure, ignoreIfExists = false)
+      catalog.dropFunction(ident, ignoreIfNotExists = true)
+      assert(!catalog.isRegisteredFunction(ident))
+      assert(catalog.procedureExists(ident))
+      catalog.dropProcedure(ident, ignoreIfNotExists = false)
+
+      val tableFunction = SQLFunction(ident, None,
+        scala.util.Right(new StructType().add("x", IntegerType)),
+        None, Some("SELECT 1"), None, None, Some(true), Some(true), isTableFunc = true, Map.empty)
+      catalog.createUserDefinedFunction(tableFunction, ignoreIfExists = false)
+      catalog.registerSQLTableFunction(tableFunction, overrideIfExists = false)
+      catalog.externalCatalog.dropFunction("default", "stale")
+      catalog.createProcedure(procedure, ignoreIfExists = false)
+      catalog.dropFunction(ident, ignoreIfNotExists = true)
+      assert(!catalog.isRegisteredFunction(ident))
+      assert(catalog.procedureExists(ident))
+    }
+  }
 
   test("basic create and list functions") {
     withEmptyCatalog { catalog =>
