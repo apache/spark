@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.datasources.jdbc
 import java.sql.{Connection, JDBCType, PreparedStatement, ResultSet, ResultSetMetaData, SQLException}
 import java.time.{Instant, LocalDate, ZoneId}
 import java.util
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.tailrec
 import scala.collection.mutable.ArrayBuffer
@@ -47,8 +48,8 @@ import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.jdbc.{JdbcDialect, JdbcDialects, JdbcType, NoopDialect}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils
-import org.apache.spark.util.{NextIterator, TaskInterruptListener}
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.NextIterator
 
 /**
  * Util functions for JDBC tables.
@@ -692,8 +693,8 @@ object JdbcUtils extends Logging with SQLConfHelper {
 
     def classifyWriteException(e: SQLException): Nothing = {
       linkNextException(e)
-      // Closing the connection on task cancellation can cause a SQLException. Do not
-      // report that cancellation side effect as a JDBC write failure.
+      // Cancelling the statement or closing the connection on task cancellation can cause a
+      // SQLException. Do not report that cancellation side effect as a JDBC write failure.
       if (TaskContext.get().isInterrupted() || e.isInstanceOf[SparkThrowable]) {
         throw e
       }
@@ -722,23 +723,38 @@ object JdbcUtils extends Logging with SQLConfHelper {
 
     val conn = withWriteException { dialect.createConnectionFactory(options)(-1) }
 
-    // Close JDBC connection so blocked native reads (e.g. executeBatch) fail instead of
-    // ignoring Thread.interrupt(). Listener registered after opening the connection; we don't need
-    // to synchronize or use atomic references.
-    // Interrupt during connection setup can miss the listener; finally still closes the
-    // connection. After registration, closing connection makes later JDBC calls throw
-    // SQLException and the task unwinds.
-    Option(TaskContext.get()).foreach { tc =>
-      tc.addTaskInterruptListener(new TaskInterruptListener {
-        override def onTaskInterrupted(context: TaskContext, reason: String): Unit = {
-          try {
-            conn.close()
-          } catch {
-            case NonFatal(e) =>
-              logWarning("Exception closing JDBC connection on task interrupt", e)
-          }
+    // Cancel the statement and close the JDBC connection so blocked native reads (e.g.
+    // executeBatch) fail instead of ignoring Thread.interrupt(). A cleanup thread does this, off
+    // the kill path. Listener registered after opening the connection.
+    // A kill during connection setup is not missed: the listener runs as soon as it is
+    // registered, and the task thread then closes conn too and stops before writing (see below).
+    // After registration, closing conn makes later JDBC calls throw SQLException and the task
+    // unwinds.
+    // Unlike conn, the statement is created after the listener is registered and is read on the
+    // killing thread, so it is published through an AtomicReference. The kill does not wait for
+    // the cleanup to close conn, so the task checks for a kill itself before each batch and before
+    // it commits. A kill observed before commit() starts skips the commit, and the finally block
+    // rolls back on a best-effort basis: if the cleanup has already closed conn, the rollback is
+    // skipped and the driver's close() decides what happens to the open transaction. A kill that
+    // lands while commit() is in flight does not stop it, so the commit may finish. Once the
+    // finally block has closed conn, a kill while the task goes on has nothing to clean up, so
+    // the listener skips the cleanup. A stale read of connClosed only costs one extra cleanup.
+    val stmtForInterrupt = new AtomicReference[PreparedStatement]()
+    var connClosed = false
+    val taskContext = Option(TaskContext.get())
+    taskContext.foreach { tc =>
+      JdbcInterruptCleanup.register(tc, conn, () => stmtForInterrupt.get(), () => connClosed)
+      if (tc.isInterrupted()) {
+        // The finally block below is not reached, so close conn on this thread too, not only in
+        // the cleanup. Closing it twice is a no-op.
+        try {
+          conn.close()
+        } catch {
+          case NonFatal(e) =>
+            logWarning("Exception closing JDBC connection on task interrupt", e)
         }
-      })
+        tc.killTaskIfInterrupted()
+      }
     }
 
     var committed = false
@@ -800,6 +816,7 @@ object JdbcUtils extends Logging with SQLConfHelper {
         }
       }
       val stmt = withWriteException { conn.prepareStatement(insertStmt) }
+      stmtForInterrupt.set(stmt)
       val setters = withWriteException {
         rddSchema.fields.map(f => makeSetter(conn, dialect, f.dataType, options))
       }
@@ -807,6 +824,13 @@ object JdbcUtils extends Logging with SQLConfHelper {
         rddSchema.fields.map(f => getJdbcType(f.dataType, dialect).jdbcNullType)
       }
       val numFields = rddSchema.fields.length
+
+      // The kill does not wait for the cleanup to close conn, so check for a kill before sending
+      // each batch.
+      def executeBatch(): Unit = {
+        taskContext.foreach(_.killTaskIfInterrupted())
+        withWriteException { stmt.executeBatch() }
+      }
 
       try {
         var rowCount = 0
@@ -832,16 +856,17 @@ object JdbcUtils extends Logging with SQLConfHelper {
           rowCount += 1
           totalRowCount += 1
           if (rowCount % batchSize == 0) {
-            // Hot spot for native blocking reads; TaskInterruptListener (registered after
-            // opening the connection in this method) closes conn to unblock. JDBC 4.0 section 9.6:
-            // methods on a closed Connection throw SQLException (expected for major drivers).
+            // Hot spot for native blocking reads; the TaskInterruptListener (registered after
+            // opening the connection in this method) cancels stmt and closes conn to unblock.
+            // JDBC 4.0 section 9.6: methods on a closed Connection throw SQLException (expected
+            // for major drivers).
             // Mid-batch kill may drop the in-flight batch; still better than hanging forever.
-            withWriteException { stmt.executeBatch() }
+            executeBatch()
             rowCount = 0
           }
         }
         if (rowCount > 0) {
-          withWriteException { stmt.executeBatch() }
+          executeBatch()
         }
       } finally {
         // Cleanup must not replace a binding/batch failure or abort a pending commit.
@@ -852,6 +877,7 @@ object JdbcUtils extends Logging with SQLConfHelper {
         }
       }
       if (supportsTransactions) {
+        taskContext.foreach(_.killTaskIfInterrupted())
         withWriteException { conn.commit() }
       }
       committed = true
@@ -887,6 +913,7 @@ object JdbcUtils extends Logging with SQLConfHelper {
           case e: Exception => logWarning("Transaction succeeded, but closing failed", e)
         }
       }
+      connClosed = true
     }
   }
 

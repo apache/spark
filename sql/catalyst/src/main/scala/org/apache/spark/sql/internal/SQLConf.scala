@@ -8781,6 +8781,34 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val JDBC_INTERRUPT_CLEANUP_CANCEL_WAIT_MS =
+    buildConf("spark.sql.jdbc.interruptCleanup.cancelWaitMs")
+      .internal()
+      .doc("When a JDBC read or write task is killed, a background thread cancels its " +
+        "statement and then closes its connection. This is how long it waits for the " +
+        "statement cancel to return before it closes the connection. 0 closes the connection " +
+        "without waiting.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ >= 0, "The cancel wait time must be nonnegative.")
+      .createWithDefaultString("5s")
+
+  val JDBC_INTERRUPT_CLEANUP_MAX_RUNNING_CANCELS =
+    buildConf("spark.sql.jdbc.interruptCleanup.maxRunningCancels")
+      .internal()
+      .doc("When a JDBC read or write task is killed, a background thread cancels its " +
+        "statement and then closes its connection. This is how many statement cancels may run " +
+        "at once on an executor. Past this, the cleanup only closes the connection. 0 never " +
+        "cancels. The running count is shared by every session on the executor, but each kill " +
+        "compares it with the value in its own session, so this is a per-executor limit only " +
+        "when every session uses the same value.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ >= 0, "The maximum number of running cancels must be nonnegative.")
+      .createWithDefault(16)
+
   val PYTHON_FILTER_PUSHDOWN_ENABLED = buildConf("spark.sql.python.filterPushdown.enabled")
     .internal()
     .doc("When true, enable filter pushdown to Python datasource, at the cost of running " +
