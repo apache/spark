@@ -1505,7 +1505,7 @@ backward by constants; or the join has no such equality, and no time range condi
 input's event-time column by the other input's watermark, as
 `leftTime >= rightTime - INTERVAL 1 HOUR` does. A full outer join needs this for both inputs, so it
 needs watermarks on both. Other forms of the equality are not checked yet (see SPARK-62794), nor
-are the cases that SPARK-62002, SPARK-61989 and SPARK-61990 track.
+are the cases that SPARK-62002, SPARK-62883 and SPARK-61990 track.
 
 <div class="codetabs">
 
@@ -2067,10 +2067,19 @@ Some of them are as follows.
     event-time column plus one constant that moves it forward, the join's output watermark
     accounts for the shift, and other keys, including a key column that the input computes from
     its event time, are not checked yet (see
-    [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). A query restarted from a
-    checkpoint written before Spark 4.5 keeps the earlier output watermark for such a key, so Spark
-    logs a warning for it that names the input and the key; starting the query from a new checkpoint
-    location fixes it. Nor is an input whose event time reaches the later operator only through an
+    [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). The exception is a left
+    input that the join evicts by the right input's watermarked key at another position than the
+    left input's watermarked key. It passes when its side of that key is a watermarked column of
+    it, such as its event time or window, or its event time shifted by one day-time interval,
+    calendar interval without months or `timestampadd` in a unit up to `HOUR` that never moves it
+    forward, or that moves it forward, as the join's output watermark accounts for such a shift.
+    Any other side of that key, such as a shift by months or by `timestampadd` in `DAY` or a longer
+    unit, or an expression that can take another column, such as `coalesce(lc, lt)`, fails; move
+    the right input's watermark to its side of the equality on which the left input's watermark is
+    set. A query restarted from a checkpoint written before Spark 4.5 keeps the earlier output
+    watermark for a key that is the input's event-time column plus one constant that moves it
+    forward, so Spark logs a warning for it that names the input and the key; starting the query
+    from a new checkpoint location fixes it. Nor is an input whose event time reaches the later operator only through an
     operator that computes it, such as a typed map or mapInPandas, through a value computed from
     columns of both inputs of the join, such as `least(leftTime, rightTime)` or a struct of both
     inputs' columns, or through a stateful operator that does not drop late rows by it, such as
