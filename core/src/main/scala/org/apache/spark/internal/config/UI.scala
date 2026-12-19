@@ -76,7 +76,12 @@ private[spark] object UI {
     .doc("This is the URL where your proxy is running. This URL is for proxy which is running " +
       "in front of Spark Master. This is useful when running proxy for authentication e.g. " +
       "OAuth proxy. Make sure this is a complete URL including scheme (http/https) and port to " +
-      "reach your proxy.")
+      "reach your proxy. When spark.ui.reverseProxy.rewriteRedirect.enabled is true and " +
+      "spark.ui.proxyRedirectUri is not set, the Spark Master points redirects from proxied " +
+      "worker and application UIs to this URL, so front-end redirect rewriting should only " +
+      "handle redirects that point at the Spark Master itself. When " +
+      "spark.ui.reverseProxy.rewriteRedirect.enabled is false, proxied redirect Location " +
+      "headers keep their host-rooted form and the front-end proxy must rewrite them.")
     .version("2.1.0")
     .stringConf
     .checkValue ({ s =>
@@ -85,6 +90,19 @@ private[spark] object UI {
       "Cannot use the keyword 'proxy' or 'history' in reverse proxy URL. Spark UI relies on both " +
         "keywords for getting REST API endpoints from URIs.")
     .createOptional
+
+  val UI_REVERSE_PROXY_REWRITE_REDIRECT_ENABLED =
+    ConfigBuilder("spark.ui.reverseProxy.rewriteRedirect.enabled")
+      .doc("Whether the Spark Master re-roots redirect Location headers from proxied worker " +
+        "and application UIs under /proxy/ onto spark.ui.reverseProxyUrl when " +
+        "spark.ui.reverseProxyUrl is set and spark.ui.proxyRedirectUri is not. When true, " +
+        "front-end redirect rewriting should only handle redirects that point at the Spark " +
+        "Master itself. When false, proxied redirect Location headers keep their host-rooted " +
+        "form so that a front-end proxy that rewrites all redirects pointing at its public " +
+        "host applies the prefix once.")
+      .version("4.4.0")
+      .booleanConf
+      .createWithDefault(true)
 
   val UI_KILL_ENABLED = ConfigBuilder("spark.ui.killEnabled")
     .doc("Allows jobs and stages to be killed from the web UI.")
