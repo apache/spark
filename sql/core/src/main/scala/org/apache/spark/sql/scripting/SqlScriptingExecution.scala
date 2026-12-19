@@ -36,7 +36,8 @@ case class SqlStoredProcedureFrameSpec(
     identifier: FunctionIdentifier,
     scopeLabel: String,
     variables: Map[String, VariableDefinitionBase],
-    scalarCallerVariables: Map[String, VariableReference] = Map.empty)
+    scalarCallerVariables: Map[String, VariableReference] = Map.empty,
+    collation: Option[String] = None)
 
 /**
  * SQL scripting executor - executes script and returns result statements.
@@ -385,6 +386,7 @@ object SqlScriptingExecution {
       SqlScriptingFrameType.SQL_STORED_PROCEDURE,
       Some(procedure.scopeLabel))
     frame.scalarCallerVariables = procedure.scalarCallerVariables
+    frame.procedureCollation = procedure.collation
     context.frames.append(frame)
     frame.enterScope(procedure.scopeLabel, TriggerToExceptionHandlerMap.createEmptyMap())
     frame.currentScope.variables ++= procedure.variables

@@ -16,18 +16,23 @@
 --SET spark.sql.scripting.enabled=true
 --SET spark.sql.sqlStoredProcedure.enabled=true
 --SET spark.sql.caseSensitive=false
---SET spark.sql.ansi.enabled=true
 --SET spark.sql.path.enabled=false
 --SET spark.sql.legacy.v1IdentifierNoCatalog=false
 
 --QUERY-DELIMITER-START
 CREATE PROCEDURE p(IN a INT NOT NULL, IN b INT DEFAULT 2)
-COMMENT 'test procedure' BEGIN SELECT a + b; END
+COMMENT 'test procedure' BEGIN SELECT a + b AS result; END
 --QUERY-DELIMITER-END
 SHOW PROCEDURES;
 SHOW PROCEDURES IN default;
 DESCRIBE PROCEDURE p;
 SHOW CREATE PROCEDURE p;
+CALL p(3);
+CALL p(b => 4, a => 2);
+CALL p();
+--QUERY-DELIMITER-START
+BEGIN CALL p(3); END
+--QUERY-DELIMITER-END
 --QUERY-DELIMITER-START
 CREATE PROCEDURE p() BEGIN END
 --QUERY-DELIMITER-END
