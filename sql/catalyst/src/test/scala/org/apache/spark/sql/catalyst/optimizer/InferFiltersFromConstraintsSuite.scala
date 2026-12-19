@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
@@ -839,6 +840,17 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     assert(one.semanticEquals(other))
     assert(!ConstraintHelper.sameWithSigns(one, other))
     assert(ConstraintHelper.sameWithSigns(one, one.clone()))
+    // Nor after reordering the operands of a commutative operator by their hash, as
+    // `semanticEquals` does: then `a(-0.0) + b(0.0)` and `b(-0.0) + a(0.0)` can be equal and have
+    // their zeros in the same order. The hash depends on the ids of the attributes.
+    def orZero(a: Attribute, z: Double): Expression = Coalesce(Seq(a, Literal(z)))
+    val reordered = Iterator.continually {
+      val p = AttributeReference("p", DoubleType)()
+      val q = AttributeReference("q", DoubleType)()
+      (orZero(p, -0.0) + orZero(q, 0.0), orZero(q, -0.0) + orZero(p, 0.0))
+    }.take(100).find { case (l, r) => l.semanticEquals(r) }
+    assert(reordered.isDefined)
+    reordered.foreach { case (l, r) => assert(!ConstraintHelper.sameWithSigns(l, r)) }
     // A literal that is not a scalar can hold a zero that the substitution left in it, e.g.
     // `array(-0.0)` from `array(d)`, which equals `array(0.0)`.
     val arrays = LocalRelation($"d".double, $"a".array(DoubleType), $"y".double, $"x".int)
@@ -897,6 +909,47 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     } finally {
       clear()
     }
+  }
+
+  test("SPARK-62902: the rescue simplifies a copy until it no longer changes, with the rules " +
+    "that it stands for") {
+    val relation = LocalRelation($"x".int, $"y".double, $"id".long, $"w".int)
+    val Seq(x, y, id, w) = relation.output
+    // Three rounds of folding and of the rewrites that a literal decides: `failable AND 0 > 5`
+    // becomes FALSE, then `NOT FALSE OR w > 0` TRUE, and `NOT TRUE OR id >= 3` `id >= 3`.
+    val deep = relation.where(
+      (!(!(failable(y) && x > 5) || w > 0) || id >= 3L) && x === 0).analyze
+    assert(isRescued(deep, id >= 3L))
+    // Nothing is rescued while a rule that the simplification stands for is excluded.
+    val plain = relation.where(((failable(y) && x > 5) || id >= 3L) && x === 0).analyze
+    assert(isRescued(plain, id >= 3L))
+    Seq(ConstantFolding, BooleanSimplification, SimplifyConditionals, NullPropagation).foreach {
+      rule =>
+        withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> rule.ruleName) {
+          assert(!isRescued(plain, id >= 3L), rule.ruleName)
+        }
+    }
+    // A copy that shares a node with the constraint is not simplified, as the folding can tag
+    // the nodes it works on, which would then be the plan's.
+    assert(InferFiltersFromConstraints.simplifyConstraint(SelfClone(x > 5) || false).isEmpty)
+    assert(InferFiltersFromConstraints.simplifyConstraint((x > 5) || false)
+      .exists(_.semanticEquals(x > 5)))
+  }
+
+  test("SPARK-62902: no rescued filter, nor the IS NOT NULL of one, is over a column that can " +
+    "fail") {
+    // `i` can fail as the cast does, so `i > 3`, which `x = 0` rescues, is not inferred, nor is
+    // `i IS NOT NULL`, while `id >= 3` and its IS NOT NULL are.
+    val projected = LocalRelation($"s".string, $"x".int, $"y".double, $"id".long)
+      .select($"x", $"y", $"id", Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("i"))
+      .analyze
+    val Seq(x, y, id, i) = projected.output
+    val overI = projected.where(((failable(y) && x > 5) || i > 3) && x === 0).analyze
+    val added = addedConjuncts(overI, InferOnce.execute(overI))
+    assert(!added.exists(_.references.contains(i)), added)
+    val overId = projected.where(((failable(y) && x > 5) || id >= 3L) && x === 0).analyze
+    assert(isRescued(overId, id >= 3L))
+    assert(isRescued(overId, IsNotNull(id)))
   }
 
   test("SPARK-62902: a constraint is rescued only where no equality can have marked it") {
@@ -1769,4 +1822,14 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         asOfRight.where(IsNotNull(rightKey) && rightKey === 1).orderBy(rightKey.asc),
         LeftOuter).analyze)
   }
+}
+
+/** An expression whose copy is itself, which `clone` of a parent then shares. */
+private case class SelfClone(child: Expression) extends UnaryExpression with Predicate {
+  override def clone(): Expression = this
+  override def eval(input: InternalRow): Any = child.eval(input)
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    child.genCode(ctx)
+  override protected def withNewChildInternal(newChild: Expression): SelfClone =
+    copy(child = newChild)
 }
