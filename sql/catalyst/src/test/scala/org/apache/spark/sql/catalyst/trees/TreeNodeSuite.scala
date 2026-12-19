@@ -137,7 +137,7 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
     val cacheFields = classOf[TreeNode[_]].getDeclaredFields
       .filter(_.getName.endsWith("CacheValue"))
 
-    assert(cacheFields.length === 5)
+    assert(cacheFields.length === 4)
     cacheFields.foreach { field =>
       field.setAccessible(true)
       assert(field.get(literal) === null, s"${field.getName} was eagerly initialized")
@@ -203,7 +203,12 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
     assert(hashCodeCache == Integer.valueOf(hashCode))
     assert(node.hashCode() === hashCode)
     assert(cacheField("hashCodeCacheValue").get(node) eq hashCodeCache)
+  }
 
+  test("allChildren is built on each call and not kept on the node") {
+    val left = Literal(1)
+    val right = Literal(2)
+    val node = Add(left, right)
     val allChildrenMethod = classOf[TreeNode[_]].getDeclaredMethod("allChildren")
     allChildrenMethod.setAccessible(true)
     val allChildren = allChildrenMethod.invoke(node)
@@ -211,10 +216,9 @@ class TreeNodeSuite extends SparkFunSuite with SQLHelper {
     assert(allChildren.size() === 2)
     assert(allChildren.containsKey(left))
     assert(allChildren.containsKey(right))
-    val allChildrenCache = cacheField("allChildrenCacheValue").get(node)
-    assert(allChildrenCache eq allChildren)
     val secondAllChildren = allChildrenMethod.invoke(node)
-    assert(secondAllChildren eq allChildren)
+    assert(!(secondAllChildren eq allChildren))
+    assert(secondAllChildren == allChildren)
   }
 
   test("top node changed") {
