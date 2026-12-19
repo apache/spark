@@ -88,7 +88,7 @@ public class GcmTransportCipher implements TransportCipher {
     }
 
     @VisibleForTesting
-    class EncryptionHandler extends ChannelOutboundHandlerAdapter {
+    class EncryptionHandler extends TransportEncryptionHandler {
         private final AesGcmHkdfStreaming aesGcmHkdfStreaming;
 
         EncryptionHandler() throws InvalidAlgorithmParameterException {

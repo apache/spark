@@ -18,7 +18,14 @@
 package org.apache.spark.shuffle.streaming
 
 import java.util.Properties
-import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, TimeoutException, TimeUnit}
+import java.util.concurrent.{
+  CompletableFuture,
+  CountDownLatch,
+  LinkedBlockingQueue,
+  Semaphore,
+  TimeoutException,
+  TimeUnit
+}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -335,8 +342,8 @@ class StreamingShuffleReaderSuite
       }
     }
     // The reader takes only its conf, security manager and tracker from SparkEnv, so a mock with
-    // those three stands in for an executor's SparkEnv. The shuffle dependency is a mock because
-    // the reader does not use it until it reads.
+    // those three stands in for an executor's SparkEnv. Only the dependency's map count is
+    // needed to size the client pool while the reader waits for the tracker.
     val env = mock[SparkEnv]
     when(env.conf).thenReturn(conf)
     when(env.securityManager).thenReturn(new SecurityManager(conf))
@@ -444,6 +451,75 @@ class StreamingShuffleReaderSuite
         ThreadUtils.awaitResult(records, 10.seconds) shouldBe empty
       } finally {
         context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("reader surfaces error and task failure recorded while waiting on term-ack semaphore") {
+    val boom = new SparkException("term-ack failure")
+    val triggers: Seq[
+        (String, (StreamingShuffleReader[Int, Int], TaskContextImpl) => Unit)] = Seq(
+      ("errorNotifier", (reader, _) => reader.errorNotifier.markError(boom)),
+      ("taskFailure", (_, ctx) => ctx.markTaskFailed(boom)))
+
+    for ((label, trigger) <- triggers) {
+      withClue(s"trigger=$label: ") {
+        withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+          val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
+            .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+          tracker.registerShuffle(shuffleId = 0, numMaps = 1, numReduces = 1, jobId = 0)
+          tracker.registerShuffleWriterTask(
+            shuffleId = 0,
+            mapId = 0L,
+            location = StreamingShuffleTaskLocation("exec-1", "localhost", 1))
+          val dep =
+            new ShuffleDependency[Int, Int, Int](sc.emptyRDD[(Int, Int)], new HashPartitioner(1))
+          val context = createTaskContext(sc.conf, 0)
+          try {
+            // Stub createClient with an inert TransportClient mock so task discovery records one
+            // connected writer without opening a socket, leaving allTermAcksSentNotice at zero
+            // permits when the final TerminationControlMessage is dequeued.
+            val reader = new StreamingShuffleReader[Int, Int](
+                new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0) {
+              override protected def createClient(
+                  mapId: Int,
+                  remoteHost: String,
+                  remotePort: Int): TransportClient = mock[TransportClient]
+            }
+            eventually(timeout(10.seconds), interval(10.milliseconds)) {
+              assert(reader.taskDiscoveryExecutor.getCompletedTaskCount == 1)
+            }
+
+            reader.messageQueue.put(new TerminationControlMessage(0, 0))
+            val readError = new CompletableFuture[Throwable]()
+            val readerThread = new Thread(() => {
+              try {
+                reader.read().hasNext
+                readError.complete(null)
+              } catch {
+                case t: Throwable => readError.complete(t)
+              }
+            })
+            readerThread.setDaemon(true)
+            readerThread.start()
+
+            eventually(timeout(10.seconds), interval(10.milliseconds)) {
+              assert(readerThread.getStackTrace.exists(frame =>
+                frame.getClassName == classOf[Semaphore].getName &&
+                  frame.getMethodName == "tryAcquire"))
+            }
+            assert(!readError.isDone)
+
+            // Both listeners release allTermAcksSentNotice; checkTaskFailure() after tryAcquire
+            // must throw boom instead of letting handleTerminationMessage return true.
+            trigger(reader, context)
+            val caught = readError.get(5, TimeUnit.SECONDS)
+            caught should be theSameInstanceAs boom
+            readerThread.join(5000L)
+          } finally {
+            context.markTaskCompleted(None)
+          }
+        }
       }
     }
   }

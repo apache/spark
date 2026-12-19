@@ -25,6 +25,7 @@ import java.nio.ByteBuffer;
 import io.netty.channel.Channel;
 import org.junit.jupiter.api.Test;
 
+import org.apache.spark.network.buffer.ManagedBuffer;
 import org.apache.spark.network.client.RpcResponseCallback;
 import org.apache.spark.network.client.TransportClient;
 
@@ -94,5 +95,23 @@ public class AbstractAuthRpcHandlerSuite {
     TransportClient client = mock(TransportClient.class);
     sm.checkAuthorization(client, 1L);
     verify(delegateManager).checkAuthorization(client, 1L);
+  }
+
+  @Test
+  public void testReceiveOneWayFailsClosedBeforeAuthAndDelegatesAfterAuth() throws Exception {
+    RpcHandler delegate = mock(RpcHandler.class);
+    AbstractAuthRpcHandler handler = new TestAuthRpcHandler(delegate);
+    TransportClient client = mock(TransportClient.class);
+    ManagedBuffer message = mock(ManagedBuffer.class);
+
+    assertThrows(SecurityException.class, () -> handler.receiveOneWay(client, message));
+    verify(delegate, never()).receiveOneWay(any(), any());
+    verify(message, never()).nioByteBuffer();
+
+    handler.receive(client, ByteBuffer.allocate(0), mock(RpcResponseCallback.class));
+    assertTrue(handler.isAuthenticated());
+
+    handler.receiveOneWay(client, message);
+    verify(delegate).receiveOneWay(client, message);
   }
 }
