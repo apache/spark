@@ -669,6 +669,9 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
           i += numBytesForFirstByte(getByte(i));
           c += 1;
         }
+        // A last lead byte that claims more bytes than remain moves `i` past the end of the
+        // value; stop the copy at the end so it does not read the bytes that follow.
+        i = Math.min(i, numBytes);
       }
     }
 
@@ -682,6 +685,14 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   public UTF8String substringSQL(int pos, int length) {
+    // A length of `Integer.MAX_VALUE` means "to the end of the input"; `substring(str, pos)`
+    // passes it when no length is given. From `Integer.MIN_VALUE` the end offset
+    // `start + length` below falls one character short of the end, while from every other
+    // position it reaches the end. Start from `Integer.MIN_VALUE + 1` instead, which denotes the
+    // same tail, the whole input.
+    if (pos == Integer.MIN_VALUE && length == Integer.MAX_VALUE) {
+      pos = Integer.MIN_VALUE + 1;
+    }
     // Information regarding the pos calculation:
     // Hive and SQL use one-based indexing for SUBSTR arguments but also accept zero and
     // negative indices for start positions. If a start index i is greater than 0, it
