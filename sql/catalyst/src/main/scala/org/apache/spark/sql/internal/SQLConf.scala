@@ -9263,6 +9263,7 @@ object SQLConf {
         "before Spark 5.0.0. When false, it splits on the string literally, as the input " +
         "writer joins the fields with it.")
       .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
 
