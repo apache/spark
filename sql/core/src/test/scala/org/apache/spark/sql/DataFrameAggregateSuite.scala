@@ -6661,14 +6661,48 @@ class DataFrameAggregateSuite extends SharedSparkSession
       }
       val df = sql(query)
       val condition = havingCondition(df)
-      val outerRefs = condition.collect { case s: SubqueryExpression => s.plan }
-        .flatMap(_.collectWithSubqueries { case p => p.expressions }).flatten
-        .flatMap(_.collect { case OuterReference(a) => a.name })
-      assert(outerRefs.distinct == Seq("b"), condition)
+      assert(subqueryOuterReferenceNames(condition) == Seq("b"), condition)
       checkAnswer(df, Row(3, 1.5))
       assert(!hasCast(condition)(castToLong), df.queryExecution.analyzed)
     }
   }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a subquery correlated to an enclosing " +
+      "subquery on both sides of a self-join") {
+    // `DeduplicateRelations` renews the alias that the nested subquery correlates on, on one side,
+    // after the enclosing subquery is resolved, while the recorded subquery keeps its own alias.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (3, 3) AS t(k, v)
+          |  GROUP BY k
+          |  HAVING v >= 1.2 AND EXISTS (
+          |    SELECT 1 FROM (SELECT b + 0 AS b2 FROM VALUES (2), (3) AS x(b)) x2
+          |    WHERE EXISTS (SELECT 1 FROM VALUES (3) AS y(c) WHERE y.c = x2.b2)))
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      val conditions = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, df.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(subqueryOuterReferenceNames(condition) == Seq("b2"), condition)
+      }
+      checkAnswer(df, Row(3, 1.5))
+      conditions.foreach { condition =>
+        assert(!hasCast(condition)(_ == LongType), condition)
+      }
+    }
+  }
+
+  // The distinct names of the outer references in the plans of the subqueries of `e`, at every
+  // nesting level.
+  private def subqueryOuterReferenceNames(e: Expression): Seq[String] =
+    e.collect { case s: SubqueryExpression => s.plan }
+      .flatMap(_.collectWithSubqueries { case p => p.expressions }).flatten
+      .flatMap(_.collect { case OuterReference(a) => a.name }).distinct
 
   private def havingCondition(df: DataFrame): Expression = {
     val conditions = df.queryExecution.analyzed.collect {

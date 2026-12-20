@@ -3671,8 +3671,9 @@ class Analyzer(
      * e.g. for a subtree on both sides of a join, so going back takes the current IDs from the
      * copies of the columns and from the current expression, also for the outer references inside
      * the plans of its subqueries. Returns None too if an expression then still has an attribute
-     * that is not current, or a subquery whose outer references don't match those of the current
-     * expression's subquery, so the type coercion for the columns is kept.
+     * that is not current, or a subquery whose outer references to attributes outside of it don't
+     * match those of the current expression's subquery, so the type coercion for the columns is
+     * kept.
      */
     private def markTriedBeforeTypeCoercion(
         exprs: Seq[Expression],
@@ -3744,9 +3745,9 @@ class Analyzer(
      * name, qualifier and data type that `host` does not reference, also where an outer reference
      * inside the plan of a subquery of `host` names it. The columns of `tried` are re-resolved by
      * name, so their IDs do not matter. Returns None if some attribute is still not current, or if
-     * the outer references inside the plan of a subquery, at every nesting level, don't name the
-     * attributes they name inside the subquery of `expr` with the same ID, or `expr` has no such
-     * subquery.
+     * the attributes outside the plan of a subquery that the outer references inside it name, at
+     * every nesting level, are not those that the subquery of `expr` with the same ID names, or
+     * `expr` has no such subquery.
      */
     private def withCurrentExprIds(
         host: Expression,
@@ -3813,8 +3814,8 @@ class Analyzer(
         val columnsCurrent = result.collect {
           case t: TempResolvedColumn if !tried.contains(t) => t
         }.forall(_.child.references.subsetOf(agg.child.outputSet))
-        // The outer references of each subquery must match those of the current expression's
-        // subquery with the same ID.
+        // The outer references of each subquery to attributes outside of it must match those of
+        // the current expression's subquery with the same ID.
         val currentSubqueries = expr.collect { case s: SubqueryExpression => s }.groupBy(_.exprId)
         val subqueriesCurrent = result.collect { case s: SubqueryExpression => s }.forall { s =>
           val outerRefs = outerReferences(s.plan)
@@ -3830,11 +3831,21 @@ class Analyzer(
       }
     }
 
-    // The attributes that the outer references in `plan` name, at every nesting level.
-    private def outerReferences(plan: LogicalPlan): AttributeSet =
-      AttributeSet(plan.collectWithSubqueries {
-        case operator => operator.expressions.flatMap(_.collect { case o: OuterReference => o.e })
-      }.flatten)
+    // The attributes outside of `plan` that the outer references in it name, at every nesting
+    // level: all those in `plan` itself, and those in the plan of a nested subquery unless an
+    // operator of an enclosing plan within `plan` outputs them.
+    private def outerReferences(plan: LogicalPlan): AttributeSet = {
+      def outerRefs(p: LogicalPlan): Seq[Attribute] =
+        p.flatMap(_.expressions.flatMap(_.collect { case o: OuterReference => o.e.toAttribute }))
+      def nestedOuterRefs(p: LogicalPlan, enclosing: AttributeSet): Seq[Attribute] = {
+        val outputs = p.collect { case op if op.resolved => op.output }.flatten
+        val inner = enclosing ++ AttributeSet(outputs)
+        p.flatMap(_.subqueries).flatMap { nested =>
+          outerRefs(nested).filterNot(inner.contains) ++ nestedOuterRefs(nested, inner)
+        }
+      }
+      AttributeSet(outerRefs(plan) ++ nestedOuterRefs(plan, AttributeSet.empty))
+    }
 
     // Whether `ResolveReferences` can re-resolve the tried column `t`, e.g. to a SELECT alias, an
     // outer reference or a session variable, also to an expression of `t`'s own data type, see

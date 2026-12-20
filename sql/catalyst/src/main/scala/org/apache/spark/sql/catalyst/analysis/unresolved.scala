@@ -1404,8 +1404,9 @@ case class TempResolvedColumn(
    *    them in between, e.g. for a subtree on both sides of a join, so going back takes the
    *    current IDs from the copies of the columns and from the current expression, also for the
    *    outer references inside the plans of its subqueries. When an attribute is still not
-   *    current, or the outer references inside a subquery's plan don't match those of the current
-   *    expression's subquery, the analyzer keeps the expression after type coercion instead.
+   *    current, or the outer references inside a subquery's plan to attributes outside of it
+   *    don't match those of the current expression's subquery, the analyzer keeps the expression
+   *    after type coercion instead.
    *  - The 'Resolve Optional References' batch replaces an optional reference to a missing column,
    *    such as `x?`, with a NULL and runs the Resolution batch again. Going back brings the
    *    reference back, so that batch replaces it again and runs the Resolution batch once more.
