@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, ExactDecimalBound, Expression, GenericRow, GreaterThan, Hex, IsNotNull, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, EqualNullSafe, ExactDecimalBound, ExactDecimalComparison, Expression, GenericRow, GreaterThan, Hex, IsNotNull, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -3379,16 +3379,24 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         val dataRows = rows.zipWithIndex.map { case ((a, b, z, _, _), i) =>
           (i, decimal(a), decimal(b), decimal(z))
         }
+        val inForms = sql("SELECT id, a IN (b, NULL), b IN (1.0010, 0.6505, NULL), " +
+          "b IN (0.6505), b NOT IN (1.2700, 1.0005), b IN (a, z), " +
+          "a IN (CAST(1.001 AS DECIMAL(38, 3)), CAST(2 AS DECIMAL(38, 3)), NULL) FROM t")
+        // The last IN rounds only the value, so it compares the floor and ceiling of the value.
+        assert(inForms.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+          case EqualNullSafe(_: ExactDecimalBound, _: ExactDecimalBound) => true
+          case _ => false
+        })), inForms.queryExecution.analyzed)
         checkAnswer(
-          sql("SELECT id, a IN (b, NULL), b IN (1.0010, 0.6505, NULL), b IN (0.6505), " +
-            "b NOT IN (1.2700, 1.0005), b IN (a, z) FROM t"),
+          inForms,
           (dataRows ++ nullRows).map { case (i, a, b, z) =>
             val notIn = in(b, Seq(decimal("1.27"), decimal("1.0005"))) match {
               case x: Boolean => !x
               case _ => null
             }
             Row(i, in(a, Seq(b, None)), in(b, Seq(decimal("1.001"), decimal("0.6505"), None)),
-              in(b, Seq(decimal("0.6505"))), notIn, in(b, Seq(a, z)))
+              in(b, Seq(decimal("0.6505"))), notIn, in(b, Seq(a, z)),
+              in(a, Seq(decimal("1.001"), decimal("2"), None)))
           })
         // BIGINT vs DECIMAL(38, 20), whose common type DECIMAL(38, 18) rounds d.
         val columns = Seq("a", "b", "z", "q", "d")
@@ -3622,11 +3630,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         val expected = Seq(Row(0, false), Row(1, true), Row(2, true), Row(3, null))
         val lookup = sql("SELECT id, map_contains_key(m, b) FROM t")
         lookup.queryExecution.analyzed
+        // A key of 10^32 overflows the legacy common type DECIMAL(38, 6), so a lookup chosen
+        // again under the legacy setting would not return false.
+        val largeKey = sql("SELECT map_contains_key(map(CAST(id AS DECIMAL(38, 6)), 1), " +
+          "CAST(1E32 AS DECIMAL(38, 3))) FROM range(1)")
+        assert(largeKey.queryExecution.analyzed.exists(_.expressions.exists(_.exists(
+          _.isInstanceOf[ExactDecimalComparison]))), largeKey.queryExecution.analyzed)
         withView("v") {
           sql("CREATE VIEW v AS SELECT id, map_contains_key(m, b) AS found FROM t")
           withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "true") {
             checkAnswer(lookup, expected)
             checkAnswer(sql("SELECT * FROM v"), expected)
+            checkAnswer(largeKey, Row(false))
           }
         }
         checkAnswer(lookup, expected)

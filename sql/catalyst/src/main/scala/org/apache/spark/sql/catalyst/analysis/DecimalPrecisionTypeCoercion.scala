@@ -172,8 +172,11 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    * `<` relaxed to `<=` and `>` to `>=`. Whenever the exact comparison holds, so does the cast one,
    * as `a` rounds to a neighboring value with `s` fraction digits, so the result does not change.
    * It keeps the plans of the rounding comparison: one equi-join key for an equality, the
-   * constraints inferred across it, and the predicates pushed down to data sources. An inequality
-   * puts its exact bound first, so that a broadcast range join takes the bound as its range key.
+   * constraints inferred across it, and the predicates pushed down to data source scans. A DELETE
+   * on a table that deletes only by filter, or an overwrite by a condition, must translate every
+   * conjunct for the source, so it fails when the rounded operand is not a constant, as the
+   * bounds have no V2 form. An inequality puts its exact bound first, so that a broadcast range
+   * join takes the bound as its range key.
    * These forms do not keep the cast comparison:
    *  - an equality with an outer reference compares both bounds with its own operator, such as
    *    `floor(a, s) = b AND ceil(a, s) = b`, so that a correlated subquery can pull it up over an
@@ -250,12 +253,13 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
    *    at most `s` fraction digits, which are the only ones that `v` can equal. The IN is ORed
    *    with a no-match term for each literal it drops, which keeps the NULL semantics if
    *    analysis later replaces that literal with a nullable column.
-   *  - Otherwise: `v = e1 OR v = e2 OR ...`, with each equality compared exactly by its bound
-   *    checks, without the cast equality.
+   *  - Otherwise: `v = e1 OR v = e2 OR ...` of exact equalities: an item whose common type with
+   *    `v` rounds one of them is compared by its bound checks, without the cast equality, and any
+   *    other item by an exact equality, cast to that common type where needed.
    * The first two keep the IN, which the optimizer can turn into a hash set lookup. The last is
    * ANDed with the rounding `CAST(v AS DECIMAL(p, s)) IN (...)` too, which holds whenever `v`
    * equals an item and is NULL or true when the exact IN is NULL, so the result does not change.
-   * The cast IN keeps the predicate that data sources can evaluate.
+   * The cast IN keeps the predicate that data source scans can evaluate.
    */
   object ExactIn {
     def unapply(expression: Expression): Option[Expression] = expression match {
@@ -291,8 +295,10 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             // TODO: The OR chain runs on every row that the rounding IN matches. An IN of the
             // items that need no exact equality, ORed with exact equalities for the other items,
             // would compare fewer.
-            // Each equality is compared by its bound checks alone, as the cast IN in front carries
-            // the cast equality, which in a one-item list would be another equi-join key.
+            // An item whose pair type rounds an operand is compared by its bound checks alone, as
+            // the cast IN in front carries the cast equality, which in a one-item list would be
+            // another equi-join key; any other item compares by an exact equality, cast to its
+            // pair type where needed.
             val equalities = list.map { item =>
               val equality = EqualTo(value, item)
               (value.dataType, item.dataType) match {
