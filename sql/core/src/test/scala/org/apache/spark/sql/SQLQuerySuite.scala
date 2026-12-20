@@ -5918,17 +5918,28 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
 
   test("SPARK-62678: a type mismatch error names a nondeterministic input read through a With") {
     // The ordering reads its nondeterministic leading field, and BETWEEN its input, through a
-    // reference of a `With`; the error shows the expression the reference stands for.
-    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+    // reference of a `With`; the error shows the expression the reference stands for, also when
+    // the fixed-point Analyzer resolves it in HAVING, where its columns are resolved through
+    // `TempResolvedColumn`.
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val having = "SELECT max(id) FROM range(3) GROUP BY id HAVING"
       Seq(
-        ("SELECT (rand(), 1) < (DATE'2024-01-01', 2)", "(rand() < DATE '2024-01-01')"),
+        ("SELECT (rand(), 1) < (DATE'2024-01-01', 2)", "(rand() < DATE '2024-01-01')", "DOUBLE"),
         ("SELECT rand() BETWEEN DATE'2024-01-01' AND DATE'2024-02-01'",
-          "(rand() >= DATE '2024-01-01')")
-      ).foreach { case (query, sqlExpr) =>
+          "(rand() >= DATE '2024-01-01')", "DOUBLE"),
+        (s"$having (max(id) + rand(), 1) < (DATE'2024-01-01', 2)",
+          "((max(id) + rand()) < DATE '2024-01-01')", "DOUBLE"),
+        (s"$having max(id) BETWEEN DATE'2024-01-01' AND DATE'2024-02-01'",
+          "(max(id) >= DATE '2024-01-01')", "BIGINT")
+      ).foreach { case (query, sqlExpr, leftType) =>
         val e = intercept[AnalysisException](sql(query))
         assert(e.getCondition == "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", query)
         assert(e.messageParameters == Map(
-          "sqlExpr" -> s""""$sqlExpr"""", "left" -> "\"DOUBLE\"", "right" -> "\"DATE\""), query)
+          "sqlExpr" -> s""""$sqlExpr"""", "left" -> s""""$leftType"""", "right" -> "\"DATE\""),
+          query)
       }
     }
   }
