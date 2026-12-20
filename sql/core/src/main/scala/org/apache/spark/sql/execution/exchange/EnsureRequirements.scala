@@ -105,8 +105,10 @@ case class EnsureRequirements(
 
     // Now that we've performed any necessary shuffles, add sorts to guarantee output orderings:
     distributed.zip(requiredChildOrderings).map { case (child, requiredOrdering) =>
-      // If child.outputOrdering already satisfies the requiredOrdering, we do not need to sort.
-      if (SortOrder.orderingSatisfies(child.outputOrdering, requiredOrdering)) {
+      // If child.outputOrdering already satisfies the requiredOrdering (directly or via explicit
+      // trusted functional dependencies), we do not need to sort.
+      if (SortOrder.orderingSatisfies(child.outputOrdering, requiredOrdering) ||
+          FunctionalDependencyHelper.satisfiesOrdering(child, requiredOrdering)) {
         child
       } else {
         // Before adding a SortExec, check whether a GroupPartitionsExec anywhere in the child
@@ -132,8 +134,9 @@ case class EnsureRequirements(
     val (otherSatisfies, keyed) =
       splitKeyedPartitionings(child.outputPartitioning, distribution)
 
-    // If a non-KeyedPartitioning already satisfies, no changes needed
-    if (otherSatisfies) {
+    // If a non-KeyedPartitioning already satisfies (directly or via explicit trusted functional
+    // dependencies), no changes needed
+    if (otherSatisfies || FunctionalDependencyHelper.satisfiesDistribution(child, distribution)) {
       child
     } else {
       keyed match {
@@ -1506,9 +1509,17 @@ case class EnsureRequirements(
             PartitioningOrigin.record(child, upper, shuffleOrigin)
           }
           child
+        } else if (FunctionalDependencyHelper.satisfiesRepartition(child, upper, shuffleOrigin)) {
+          child
         } else {
           operator
         }
+
+      case operator @ ShuffleExchangeExec(upper: RangePartitioning, child, shuffleOrigin, _, _)
+          if optimizeOutRepartition &&
+            (shuffleOrigin == REPARTITION_BY_COL || shuffleOrigin == REPARTITION_BY_NUM) &&
+            FunctionalDependencyHelper.satisfiesRepartition(child, upper, shuffleOrigin) =>
+        child
 
       case operator: SparkPlan =>
         val reordered = reorderJoinPredicates(operator)

@@ -173,4 +173,54 @@ class ConstraintSuite extends SparkFunSuite {
       "fk.1", columns, Identifier.of(Array("ns"), "t"), columns).build()
     assert(fk.toDDL == "CONSTRAINT `fk.1` FOREIGN KEY (a) REFERENCES ns.t (a) ENFORCED NORELY")
   }
+
+  test("FUNCTIONAL DEPENDENCY constraint toDDL and validation") {
+    import org.apache.spark.sql.connector.expressions.SortDirection
+
+    val fd1 = Constraint.functionalDependency(
+        "fd_post_author",
+        FieldReference(Seq("post_id")),
+        FieldReference(Seq("user_id")))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    assert(fd1.source() == FieldReference(Seq("post_id")))
+    assert(fd1.target() == FieldReference(Seq("user_id")))
+    assert(fd1.direction() == null)
+    assert(!fd1.enforced())
+    assert(fd1.rely())
+    assert(fd1.validationStatus() == ValidationStatus.UNVALIDATED)
+    assert(fd1.toDDL ==
+      "CONSTRAINT fd_post_author FUNCTIONAL DEPENDENCY (post_id -> user_id) NOT ENFORCED RELY")
+
+    val fd2 = Constraint.functionalDependency(
+        "fd_ts_date",
+        FieldReference(Seq("ts")),
+        FieldReference(Seq("dt")))
+      .direction(SortDirection.ASCENDING)
+      .validationStatus(ValidationStatus.VALID)
+      .rely(false)
+      .build()
+    assert(fd2.direction() == SortDirection.ASCENDING)
+    assert(fd2.toDDL ==
+      "CONSTRAINT fd_ts_date FUNCTIONAL DEPENDENCY (ts -> dt ASC) NOT ENFORCED NORELY")
+
+    val fd3 = Constraint.functionalDependency(
+        "fd_ts_rev",
+        FieldReference(Seq("ts")),
+        FieldReference(Seq("rev_ts")))
+      .direction(SortDirection.DESCENDING)
+      .build()
+    assert(fd3.direction() == SortDirection.DESCENDING)
+    assert(fd3.toDDL ==
+      "CONSTRAINT fd_ts_rev FUNCTIONAL DEPENDENCY (ts -> rev_ts DESC) NOT ENFORCED NORELY")
+
+    checkError(
+      exception = intercept[SparkIllegalArgumentException](
+        Constraint.functionalDependency(
+          "fd_same", FieldReference(Seq("a")), FieldReference(Seq("a"))).build()),
+      condition = "INTERNAL_ERROR",
+      parameters = Map(
+        "message" -> "Source and target columns must not be equal in FUNCTIONAL DEPENDENCY"))
+  }
 }

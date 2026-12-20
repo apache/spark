@@ -462,4 +462,86 @@ class ValidateRequirementsSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-62827: ValidateRequirements accepts explicit trusted functional dependencies") {
+    import java.util.Collections
+    import org.apache.spark.sql.catalyst.expressions.{Descending, NullsFirst, NullsLast}
+    import org.apache.spark.sql.catalyst.plans.physical.{OrderedDistribution, RangePartitioning}
+    import org.apache.spark.sql.connector.catalog.{Column, InMemoryTable}
+    import org.apache.spark.sql.connector.catalog.constraints.Constraint
+    import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
+    import org.apache.spark.sql.connector.expressions.{FieldReference, SortDirection => V2SortDir}
+    import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+
+    val postId = AttributeReference("post_id", IntegerType)()
+    val userId = AttributeReference("user_id", IntegerType)()
+    val ts = AttributeReference("ts", IntegerType)()
+    val dt = AttributeReference("dt", IntegerType)()
+
+    val fdCluster = Constraint.functionalDependency(
+        "fd_post_user", FieldReference(Seq("post_id")), FieldReference(Seq("user_id")))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    val fdOrderDesc = Constraint.functionalDependency(
+        "fd_ts_dt_desc", FieldReference(Seq("ts")), FieldReference(Seq("dt")))
+      .direction(V2SortDir.DESCENDING)
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+
+    val table = new InMemoryTable(
+      name = "fd_test",
+      columns = Array(
+        Column.create("post_id", IntegerType),
+        Column.create("user_id", IntegerType),
+        Column.create("ts", IntegerType),
+        Column.create("dt", IntegerType)),
+      partitioning = Array.empty,
+      properties = Collections.emptyMap(),
+      constraints = Array(fdCluster, fdOrderDesc))
+
+    val scan = BatchScanExec(
+      output = Seq(postId, userId, ts, dt),
+      scan = null,
+      runtimeFilters = Seq.empty,
+      table = table)
+
+    val hashByUser = ShuffleExchangeExec(HashPartitioning(Seq(userId), 5), scan)
+    val rangeByTsAsc = ShuffleExchangeExec(
+      RangePartitioning(Seq(SortOrder(ts, Ascending, NullsFirst, Seq.empty)), 5), scan)
+    val sortByTsAsc = SortExec(
+      Seq(SortOrder(ts, Ascending, NullsFirst, Seq.empty)), global = false, child = rangeByTsAsc)
+
+    val reqClusterPost = DummySparkPlan(
+      children = Seq(hashByUser),
+      requiredChildDistribution = Seq(ClusteredDistribution(Seq(postId))))
+    val reqClusterUser = DummySparkPlan(
+      children = Seq(ShuffleExchangeExec(HashPartitioning(Seq(postId), 5), scan)),
+      requiredChildDistribution = Seq(ClusteredDistribution(Seq(userId))))
+    val reqOrderDtDesc = DummySparkPlan(
+      children = Seq(sortByTsAsc),
+      requiredChildDistribution =
+        Seq(OrderedDistribution(Seq(SortOrder(dt, Descending, NullsLast, Seq.empty)))),
+      requiredChildOrdering =
+        Seq(Seq(SortOrder(dt, Descending, NullsLast, Seq.empty))))
+    val reqOrderDtAsc = DummySparkPlan(
+      children = Seq(sortByTsAsc),
+      requiredChildDistribution =
+        Seq(OrderedDistribution(Seq(SortOrder(dt, Ascending, NullsFirst, Seq.empty)))),
+      requiredChildOrdering =
+        Seq(Seq(SortOrder(dt, Ascending, NullsFirst, Seq.empty))))
+
+    withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
+      assert(ValidateRequirements.validate(reqClusterPost))
+      assert(!ValidateRequirements.validate(reqClusterUser))
+      assert(ValidateRequirements.validate(reqOrderDtDesc))
+      assert(!ValidateRequirements.validate(reqOrderDtAsc))
+    }
+
+    withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "false") {
+      assert(!ValidateRequirements.validate(reqClusterPost))
+      assert(!ValidateRequirements.validate(reqOrderDtDesc))
+    }
+  }
 }

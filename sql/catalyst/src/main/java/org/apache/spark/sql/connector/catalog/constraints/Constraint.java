@@ -114,6 +114,22 @@ public interface Constraint {
   }
 
   /**
+   * Instantiates a builder for a FUNCTIONAL DEPENDENCY constraint.
+   *
+   * @param name the constraint name
+   * @param source the determining column
+   * @param target the determined column
+   * @return a FUNCTIONAL DEPENDENCY constraint builder
+   * @since 4.5.0
+   */
+  static FunctionalDependency.Builder functionalDependency(
+      String name,
+      NamedReference source,
+      NamedReference target) {
+    return new FunctionalDependency.Builder(name, source, target);
+  }
+
+  /**
    * An indicator of the validity of the constraint.
    * <p>
    * A constraint may be validated independently of enforcement, meaning it can be validated

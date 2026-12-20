@@ -2227,6 +2227,15 @@ object SQLConf {
     .booleanConf
     .createWithDefault(true)
 
+  val FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED =
+    buildConf("spark.sql.optimizer.functionalDependency.enabled")
+      .doc("When true, Spark uses trusted explicit functional dependency constraints " +
+        "(validated or unvalidated with RELY) from data source tables to eliminate " +
+        "unnecessary shuffles and sorts during physical planning.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS =
     buildConf("spark.sql.legacy.inferFailableFiltersFromConstraints")
       .internal()
@@ -11595,6 +11604,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   override def caseSensitiveAnalysis: Boolean = getConf(SQLConf.CASE_SENSITIVE)
 
   def constraintPropagationEnabled: Boolean = getConf(CONSTRAINT_PROPAGATION_ENABLED)
+
+  def functionalDependencyOptimizationEnabled: Boolean =
+    getConf(FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED)
 
   def legacyInferFailableFiltersFromConstraints: Boolean =
     getConf(LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS)
