@@ -901,6 +901,16 @@ object SQLConf {
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
 
+  val VECTOR_TYPE_ENABLED =
+    buildConf("spark.sql.vectorType.enabled")
+      .internal()
+      .doc("Enables VECTOR in SQL type declarations, casts, type conversions, and data source " +
+        "and table schemas. This setting does not affect reading a valid schema from JSON.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val FILE_TYPE_ENABLED =
     buildConf("spark.sql.fileType.enabled")
       .internal()
@@ -11147,6 +11157,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def geospatialEnabled: Boolean = getConf(GEOSPATIAL_ENABLED)
 
   def timestampNanosTypesEnabled: Boolean = getConf(TIMESTAMP_NANOS_TYPES_ENABLED)
+
+  override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
 
