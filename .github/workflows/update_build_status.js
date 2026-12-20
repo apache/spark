@@ -137,8 +137,7 @@ function selectForkRun(runs, branch) {
 
 function parseCheckText(check) {
   try {
-    const parsed = JSON.parse(check.text)
-    return parsed && typeof parsed == 'object' ? parsed : undefined
+    return JSON.parse(check.text)
   } catch {
     return undefined
   }
@@ -500,7 +499,7 @@ async function main({github, context, core, env = process.env, log = console}) {
     for await (const nodes of listOpenPRs(github, context, updatedSince)) {
       for (const node of nodes) {
         count.prs++
-        const ref = prUrl + node.number + ' ' + String(node.headRefOid ?? '').slice(0, 7)
+        const ref = prUrl + node.number + ' ' + node.headRefOid.slice(0, 7)
         if (headInFlux(node) || seenShas.has(node.headRefOid)) {
           count.skipped++
           continue

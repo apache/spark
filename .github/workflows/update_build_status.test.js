@@ -380,13 +380,22 @@ checkCase('a skipped run becomes guidance immediately even within grace', [[
 })
 
 checkCase('other-branch and other-workflow runs are ignored', [[
-  prNode({runs: [
-    forkRun({id: 9, branch: 'master', conclusion: 'SKIPPED'}),
-    forkRun({id: 10}),
-    forkRun({id: 11, workflow: '.github/workflows/other.yml'})
-  ]})
+  prNode({
+    number: 1,
+    runs: [
+      forkRun({id: 10}),
+      forkRun({id: 11, workflow: '.github/workflows/other.yml'}),
+      forkRun({id: 12, branch: 'other'})
+    ]
+  }),
+  prNode({
+    number: 2,
+    updatedAt: new Date(Date.now() - 60 * 1000).toISOString(),
+    runs: [forkRun({id: 9, branch: 'master', conclusion: 'SKIPPED'})]
+  })
 ]], (out) => {
   assert.equal(out.creates.length, 1)
+  assert.equal(out.creates[0].head_sha, SHA)
   assert.equal(runIdOf(out.creates[0]), 10)
 })
 
@@ -402,10 +411,13 @@ checkCase('a linked check whose run later skipped gets a new guidance check', [[
   assert.equal(out.creates[0].details_url, undefined)
 })
 
-checkCase('no run yet during the grace window writes nothing', [[
-  prNode({updatedAt: new Date().toISOString()})
+checkCase('grace window skips for 5 minutes after the last update, then writes guidance', [[
+  prNode({number: 1, updatedAt: new Date(Date.now() - 4 * 60 * 1000).toISOString()}),
+  prNode({number: 2, updatedAt: new Date(Date.now() - 6 * 60 * 1000).toISOString()})
 ]], (out) => {
-  assert.equal(out.creates.length, 0)
+  assert.equal(out.creates.length, 1)
+  assert.equal(out.creates[0].head_sha, '2'.padStart(40, '0'))
+  assert.equal(isGuidance(out.creates[0]), true)
   assert.equal(out.updates.length, 0)
   assert.equal(out.failed.length, 0)
 })
@@ -428,10 +440,14 @@ checkCase('a truncated fork page uses REST workflow runs and paginates queued jo
 ]], (out) => {
   assert.equal(out.failed.length, 0)
   assert.equal(out.listWorkflowRunsCalls.length, 1)
+  assert.equal(out.listWorkflowRunsCalls[0].owner, 'f')
+  assert.equal(out.listWorkflowRunsCalls[0].repo, 'spark')
   assert.equal(out.listWorkflowRunsCalls[0].workflow_id, 'build_main.yml')
   assert.equal(out.listWorkflowRunsCalls[0].head_sha, SHA)
   assert.equal(out.listWorkflowRunsCalls[0].branch, 'feature')
   assert.equal(out.jobsCalls.length, 2)
+  assert.equal(out.jobsCalls[0].owner, 'f')
+  assert.equal(out.jobsCalls[0].repo, 'spark')
   assert.equal(out.jobsCalls[0].filter, 'latest')
   assert.equal(out.jobsCalls[0].page, 1)
   assert.equal(out.jobsCalls[1].page, 2)
@@ -481,6 +497,8 @@ checkCase('a truncated Build-check page uses REST check-runs before deciding', [
 ]], (out) => {
   assert.equal(out.failed.length, 0)
   assert.equal(out.listForRefCalls.length, 1)
+  assert.equal(out.listForRefCalls[0].owner, 'apache')
+  assert.equal(out.listForRefCalls[0].repo, 'spark')
   assert.equal(out.listForRefCalls[0].check_name, 'Build')
   assert.equal(out.listForRefCalls[0].filter, 'latest')
   assert.equal(out.listForRefCalls[0].app_id, 15368)
