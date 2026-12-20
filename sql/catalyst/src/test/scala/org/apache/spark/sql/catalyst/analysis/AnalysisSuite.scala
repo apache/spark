@@ -1863,6 +1863,11 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k, v > 0 HAVING v >= 2.5")
     assertComparesAlias(
       s"SELECT k, avg(v) AS v $input GROUP BY k HAVING ifnull(v >= 2.5, false)")
+    // The name twice in one condition, also with a subquery that is resolved after the condition
+    // is recorded.
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5 AND v < 10")
+    assertComparesAlias(s"SELECT k, CAST(k AS DOUBLE) / 2 AS v $input GROUP BY k " +
+      "HAVING v >= 0.5 AND v < (SELECT max(a) FROM VALUES (10) AS s(a))")
     assertComparesAlias(
       """
         |SELECT k, map(1, avg(v)) AS m
@@ -1905,6 +1910,44 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       val condition = analyzed.collectFirst { case Filter(condition, _: Aggregate) => condition }
       assert(condition.exists(_.references.exists(_.name == "v")), analyzed)
       assert(tracker.rules(analyzer.ResolveSubquery.ruleName).numEffectiveInvocations == 1, alias)
+    }
+  }
+
+  test("SPARK-62941: HAVING over grouping sets extracts from a re-resolved name for its type") {
+    // Runs the fixed-point analyzer, which `executeAndCheck` may leave to the single-pass one.
+    def havingCondition(query: String): Expression = {
+      val analyzer = getAnalyzer
+      val analyzed = analyzer.execute(parsePlan(query))
+      analyzer.checkAnalysis(analyzed)
+      analyzed.collectFirst { case Filter(condition, _: Aggregate) => condition }.get
+    }
+    // The name of the field that `s['a']` reads. The fields of the alias come in another order
+    // than those of the column.
+    val struct = "SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM VALUES " +
+      "(1, 10, named_struct('a', 1, 'b', 2)), (2, 30, named_struct('a', 1, 'b', 2)) AS t(k, x, s)"
+    def fieldRead(condition: String, groupBy: String = "ROLLUP(k)"): String = {
+      val analyzed = havingCondition(s"$struct GROUP BY $groupBy HAVING $condition")
+      analyzed.collectFirst {
+        case g: GetStructField => g.childSchema(g.ordinal).name
+      }.getOrElse(fail(s"No field extraction in $analyzed"))
+    }
+    // An array column shadowed by a map alias.
+    val map = "SELECT k, map(0, avg(v)) AS m FROM VALUES (1, 2, array(5)), (2, 4, array(5)) " +
+      "AS t(k, v, m) GROUP BY ROLLUP(k) HAVING m[0] = 4"
+    val legacyKey = SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key
+
+    withSQLConf(legacyKey -> "false") {
+      Seq("ROLLUP(k)", "CUBE(k)", "GROUPING SETS ((k), ())").foreach { groupBy =>
+        assert(fieldRead("s['a'] = 30", groupBy) == "a", groupBy)
+      }
+      assert(fieldRead("s['a'] = (SELECT max(c) FROM VALUES (30) AS y(c))") == "a")
+      val condition = havingCondition(map)
+      assert(condition.exists(_.isInstanceOf[GetMapValue]), condition)
+    }
+    withSQLConf(legacyKey -> "true") {
+      assert(fieldRead("s['a'] = 30") == "b")
+      val e = intercept[AnalysisException](havingCondition(map))
+      assert(e.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", e)
     }
   }
 

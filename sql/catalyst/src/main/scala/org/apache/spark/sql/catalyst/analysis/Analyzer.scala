@@ -1231,8 +1231,26 @@ class Analyzer(
       if (!cond.resolved) return colResolved
 
       // Try resolving the condition of the filter as though it is in the aggregate clause
-      val (extraAggExprs, Seq(resolvedHavingCond)) =
-        ResolveAggregateFunctions.resolveExprsWithAggregate(Seq(cond), aggForResolving)
+      val triedColumns = ResolveAggregateFunctions.newColumnIdentitySet()
+      val (extraAggExprs, Seq(resolvedHavingCond)) = ResolveAggregateFunctions
+        .resolveExprsWithAggregate(Seq(cond), aggForResolving, triedColumns)
+      // If a column that the condition marks as tried can be re-resolved, e.g. to a SELECT alias,
+      // the type coercion and the extractions done for the input column's type must be redone.
+      // Leave such a condition to `ResolveAggregateFunctions`, which goes back to it before type
+      // coercion as for any other HAVING, see `TempResolvedColumn.beforeTypeCoercion`, as for a
+      // condition that is not resolved yet.
+      // TODO: Also go back for a condition that names a grouping column or grouping expression.
+      //   `ResolveAggregateFunctions` resolves such a condition over the expanded aggregate, whose
+      //   grouping expressions are the attributes that the Expand outputs, so it would mark a
+      //   grouping column that the condition wraps as tried and re-resolve it by name against the
+      //   SELECT list, and it resolves a subquery's correlation on a grouping column only after
+      //   the expansion. A `TempResolvedColumn` compares as the column it wraps, and a correlated
+      //   subquery has the outer attributes it references as children.
+      if (!keepInputColumnCoercionOnReResolution &&
+          triedColumns.asScala.exists(ResolveAggregateFunctions.canReResolve(_, aggForResolving)) &&
+          !cond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
+        return colResolved
+      }
 
       // Push the aggregate expressions into the aggregate (if any).
       val newChild = constructAggregate(h, selectedGroupByExprs, groupByExprs,
@@ -3529,24 +3547,18 @@ class Analyzer(
         })
     }
 
+    def newColumnIdentitySet(): util.Set[TempResolvedColumn] =
+      util.Collections.newSetFromMap(
+        new util.IdentityHashMap[TempResolvedColumn, java.lang.Boolean])
+
     /**
      * Resolves the given expressions as if they are in the given Aggregate operator, which means
      * the column can be resolved using `agg.child` and aggregate functions/grouping columns are
      * allowed. It returns a list of named expressions that need to be appended to
-     * `agg.aggregateExpressions`, and the list of resolved expressions.
+     * `agg.aggregateExpressions`, and the list of resolved expressions. It adds the
+     * `TempResolvedColumn`s of `exprs` that it marks as tried to `triedColumns`.
      */
     def resolveExprsWithAggregate(
-        exprs: Seq[Expression],
-        agg: Aggregate): (Seq[NamedExpression], Seq[Expression]) = {
-      resolveExprsWithAggregate(exprs, agg, newColumnIdentitySet())
-    }
-
-    private def newColumnIdentitySet(): util.Set[TempResolvedColumn] =
-      util.Collections.newSetFromMap(
-        new util.IdentityHashMap[TempResolvedColumn, java.lang.Boolean])
-
-    // Adds the `TempResolvedColumn`s of `exprs` that are marked as tried to `triedColumns`.
-    private def resolveExprsWithAggregate(
         exprs: Seq[Expression],
         agg: Aggregate,
         triedColumns: util.Set[TempResolvedColumn]): (Seq[NamedExpression], Seq[Expression]) = {
@@ -3850,7 +3862,7 @@ class Analyzer(
     // Whether `ResolveReferences` can re-resolve the tried column `t`, e.g. to a SELECT alias, an
     // outer reference or a session variable, also to an expression of `t`'s own data type, see
     // `markTriedBeforeTypeCoercion`.
-    private def canReResolve(t: TempResolvedColumn, agg: Aggregate): Boolean = {
+    def canReResolve(t: TempResolvedColumn, agg: Aggregate): Boolean = {
       !resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
         .containsPattern(TEMP_RESOLVED_COLUMN)
     }

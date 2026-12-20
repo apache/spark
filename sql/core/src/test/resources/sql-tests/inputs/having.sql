@@ -146,6 +146,25 @@ SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING max(v) >= 3 AND v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY ROLLUP(k) HAVING v >= 2.5;
+-- Over grouping sets also when the condition needs no type coercion: the field, element or key
+-- is extracted from the alias, whose type differs from the column's
+CREATE TEMPORARY VIEW hav_struct AS SELECT * FROM VALUES
+  (1, 10, named_struct('a', 1, 'b', 2)),
+  (1, 30, named_struct('a', 1, 'b', 2)),
+  (2, 20, named_struct('a', 1, 'b', 2))
+  AS hav_struct(k, x, s);
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY ROLLUP(k) HAVING s['a'] = 30;
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY GROUPING SETS ((k), ()) HAVING s['a'] = 30;
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY ROLLUP(k) HAVING s['a'] = (SELECT max(c) FROM VALUES (30) AS y(c));
+SELECT k, map(0, avg(v)) AS m FROM VALUES (1, 2, array(5)), (1, 3, array(5)), (2, 4, array(5)) AS t(k, v, m)
+GROUP BY ROLLUP(k) HAVING m[0] = 4;
+-- A grouping column in such a condition is still the grouping column, also when the SELECT list
+-- shadows or leaves it out
+SELECT k + 10 AS k, max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k = 1 AND x = 30;
+SELECT max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k > 0 AND x = 30;
 SELECT k, max(ts) AS d
 FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00'),
             (2, DATE'2024-01-01', TIMESTAMP'2024-01-01 08:00:00') AS t(k, d, ts)
@@ -168,6 +187,10 @@ SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, 
 GROUP BY k HAVING v >= (SELECT max(a) FROM VALUES (0.5), (0.75) AS s(a));
 SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k HAVING v IN (SELECT a FROM VALUES (0.5), (1.5) AS s(a));
+-- The name twice in one condition
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5 AND v < 10;
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v >= 0.5 AND v < (SELECT max(a) FROM VALUES (10) AS s(a));
 -- Fails as when the alias is named directly: `&` has no common type for DOUBLE and BIGINT
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
 
@@ -188,5 +211,10 @@ DROP TEMPORARY VARIABLE hav_thr;
 SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY ROLLUP(k) HAVING s['a'] = 30;
+SELECT k, map(0, avg(v)) AS m FROM VALUES (1, 2, array(5)), (1, 3, array(5)), (2, 4, array(5)) AS t(k, v, m)
+GROUP BY ROLLUP(k) HAVING m[0] = 4;
 SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=false;
+DROP VIEW hav_struct;
 RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
