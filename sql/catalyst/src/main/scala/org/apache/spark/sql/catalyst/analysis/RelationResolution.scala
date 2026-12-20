@@ -70,6 +70,7 @@ class RelationResolution(
   private def relationCache = AnalysisContext.get.relationCache
   private def tableCache = AnalysisContext.get.tableCache
   private def tableTypingCache = AnalysisContext.get.tableTypingCache
+  private def legacyStringTypedTables = AnalysisContext.get.legacyStringTypedTables
   private def v2ViewCache = AnalysisContext.get.v2ViewCache
   private def changelogCache = AnalysisContext.get.changelogCache
 
@@ -943,11 +944,17 @@ class RelationResolution(
 
   /**
    * Pins `table`, loaded under the configs of the current reference, for the references of this
-   * query.
+   * query. A table loaded while spark.sql.legacy.charVarcharAsString typed CHAR/VARCHAR as STRING
+   * may report them as plain STRING, as JDBC does, so the pin records that it was.
    */
   private def pinTable(tableKey: TableCacheKey, table: Table): Unit = {
     tableCache.update(tableKey, table)
     recordTableTyping(tableKey, table)
+    if (conf.charVarcharAsString && !conf.charVarcharFirstClassTypes) {
+      legacyStringTypedTables += tableKey
+    } else {
+      legacyStringTypedTables -= tableKey
+    }
   }
 
   /** Records `table` as a load of the pinned table under the current CHAR/VARCHAR typing. */
@@ -955,16 +962,20 @@ class RelationResolution(
     tableTypingCache.update((tableKey, conf.charVarcharFirstClassTypes), table)
 
   /**
-   * The load of the table of `r`, a relation of the per-query relation cache, that this query
-   * recorded for the current CHAR/VARCHAR typing, if any. The cached relation may read a table
-   * pinned under other CHAR/VARCHAR typing, whose column types it then takes from that load.
+   * The load of the table of `r`, a relation of the per-query relation cache, under the current
+   * CHAR/VARCHAR typing: the one this query recorded, or else, when the table is pinned, as by a
+   * temp view's table reference that records no typing, the one `typedPinnedTable` gives. The
+   * cached relation may read a table pinned under other CHAR/VARCHAR typing, whose column types it
+   * then takes from that load.
    */
   private def recordedColumnTypes(
       catalog: CatalogPlugin,
       ident: Identifier,
       tableKey: => TableCacheKey)(r: DataSourceV2Relation): Option[Table] = {
     if (r.catalog.contains(catalog) && r.identifier.contains(ident)) {
-      tableTypingCache.get((tableKey, conf.charVarcharFirstClassTypes))
+      tableTypingCache.get((tableKey, conf.charVarcharFirstClassTypes)).orElse {
+        tableCache.get(tableKey).flatMap(typedPinnedTable(catalog, tableKey, _).columnTypes)
+      }
     } else {
       None
     }
@@ -988,7 +999,9 @@ class RelationResolution(
    * CHAR/VARCHAR, so it is typed as STRING without a load. Under first-class typing, a STRING
    * column with CHAR/VARCHAR metadata of a table pinned under STRING typing may be either a
    * CHAR/VARCHAR column typed by the session or a column that the catalog schema stores so, which
-   * only a load under that typing tells apart.
+   * only a load under that typing tells apart, and a table pinned while
+   * spark.sql.legacy.charVarcharAsString was on may report a CHAR/VARCHAR column as plain STRING,
+   * so it is loaded again too.
    */
   private def typedPinnedTable(
       catalog: CatalogPlugin,
@@ -1007,7 +1020,7 @@ class RelationResolution(
           // A DSv2 relation types CHAR/VARCHAR columns as STRING under STRING typing.
           case other => other
         }
-      } else if (table.columns.asSchema.exists { f =>
+      } else if (legacyStringTypedTables.contains(tableKey) || table.columns.asSchema.exists { f =>
           CharVarcharUtils.getRawTypeString(f.metadata).isDefined &&
             !CharVarcharUtils.hasCharVarchar(f.dataType)
         }) {

@@ -263,6 +263,47 @@ class HiveCharVarcharTestSuite extends CharVarcharTestSuite with TestHiveSinglet
       }
     }
   }
+
+  test("SPARK-62940: a partitioned converted Hive table read directly and through a persisted " +
+    "view of other CHAR/VARCHAR typing keeps its cached file index") {
+    val convert = HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true"
+    def fileIndex: FileIndex = spark.sessionState.catalog.getCachedTable(
+        QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", "t")) match {
+      case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) =>
+        assert(fs.partitionSchema.fieldNames.toSeq === Seq("p"))
+        fs.location
+    }
+    for ((viewTyping, readTyping) <- Seq(
+        (charAsString, preserveCharType), (standardSemantics, charAsString));
+        caseSensitive <- Seq(false, true)) {
+      val clue = s"view with ${viewTyping.mkString(", ")}, read with ${readTyping.mkString(", ")}" +
+        s", caseSensitive=$caseSensitive"
+      val sensitivity = SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString
+      withTable("t") {
+        withView("v") {
+          withSQLConf((charAsString :+ convert :+ sensitivity): _*) {
+            sql("CREATE TABLE t(id INT, c CHAR(5)) PARTITIONED BY (p INT) STORED AS PARQUET")
+            sql("INSERT INTO t PARTITION (p = 1) VALUES (1, 'ab')")
+            sql("INSERT INTO t PARTITION (p = 2) VALUES (2, 'abcde')")
+          }
+          withSQLConf((viewTyping :+ convert :+ sensitivity): _*) {
+            sql("CREATE VIEW v AS SELECT * FROM t")
+          }
+          withSQLConf((readTyping :+ convert :+ sensitivity): _*) {
+            val query = "SELECT a.id, a.c, a.p, b.c FROM v a JOIN t b ON a.id = b.id"
+            val outcome = readOutcome(query)
+            assert(outcome.isRight, clue)
+            val index = fileIndex
+            assert(readOutcome(query) === outcome, clue)
+            assert(fileIndex eq index, clue)
+            // The read gives what a read after REFRESH TABLE gives.
+            sql("REFRESH TABLE t")
+            assert(readOutcome(query) === outcome, clue)
+          }
+        }
+      }
+    }
+  }
 }
 
 class HiveCharVarcharDDLTestSuite extends CharVarcharDDLTestBase with TestHiveSingleton {

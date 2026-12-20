@@ -242,47 +242,29 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  * data source.
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
-  // Finds for a column name the field that `table.schema.find(f => conf.resolver(f.name, name))`
-  // finds, without a scan of the whole schema per name: the first lookup groups the fields by a key
-  // that two names share whenever the resolver matches them, and the resolver then picks the first
-  // match in the group of the name.
-  private class CatalogFieldLookup(table: CatalogTable) {
-    private lazy val resolver = conf.resolver
-    private lazy val fieldsByKey = table.schema.fields.toSeq.groupBy(f => key(f.name))
-
-    // String.equalsIgnoreCase, the resolver of case-insensitive analysis, matches two names
-    // without surrogates only when Character.toLowerCase(Character.toUpperCase(_)) maps their
-    // characters to the same characters, and never matches a name with a surrogate with one
-    // without, so the names with surrogates share one key, which no other name maps to.
-    private def key(name: String): String = {
-      if (name.exists(Character.isSurrogate)) {
-        Character.MIN_SURROGATE.toString
-      } else {
-        name.map(c => Character.toLowerCase(Character.toUpperCase(c)))
-      }
-    }
-
-    def find(name: String): Option[StructField] =
-      fieldsByKey.getOrElse(key(name), Nil).find(f => resolver(f.name, name))
-  }
+  import FindDataSourceTable.FieldLookup
 
   // Whether `cached` types its CHAR/VARCHAR columns differently from a relation built now from
   // `table`, the metadata the read received: CHAR/VARCHAR were first-class types
   // (spark.sql.preserveCharVarcharTypeInfo or spark.sql.charVarchar.standardSemantics.enabled) when
-  // it was built and are not now, or the other way around. A column that the catalog schema keeps
-  // as STRING with CHAR/VARCHAR metadata is STRING in every build, so it never makes a relation
-  // stale. Without a catalog schema, the relation is compared with the current configs.
+  // it was built and are not now, or the other way around. As `LogicalRelation.apply` types a
+  // build, a build types a column as CHAR/VARCHAR only when `table` does and the current configs
+  // make CHAR/VARCHAR first-class types: the metadata of a `DelegatingTable` keeps the declared
+  // CHAR/VARCHAR types under every typing. A column that the catalog schema keeps as STRING with
+  // CHAR/VARCHAR metadata is STRING in every build, so it never makes a relation stale. Without a
+  // catalog schema, the relation is compared with the current configs.
   private def hasStaleCharVarcharTypes(
       cached: LogicalRelation,
       table: CatalogTable,
-      fields: CatalogFieldLookup): Boolean = {
+      fields: FieldLookup): Boolean = {
     lazy val firstClassTypes = conf.charVarcharFirstClassTypes
     cached.output.exists { attr =>
       CharVarcharUtils.getRawTypeString(attr.metadata).isDefined && {
         val builtFirstClass = if (table.schema.isEmpty) {
           Some(firstClassTypes)
         } else {
-          fields.find(attr.name).map(f => CharVarcharUtils.hasCharVarchar(f.dataType))
+          fields.find(attr.name).map(f => CharVarcharUtils.hasCharVarchar(f.dataType) &&
+            firstClassTypes)
         }
         builtFirstClass.exists(_ != CharVarcharUtils.hasCharVarchar(attr.dataType))
       }
@@ -299,7 +281,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
   private def retypedRelation(
       cached: LogicalRelation,
       table: CatalogTable,
-      fields: CatalogFieldLookup): Option[BaseRelation] = {
+      fields: FieldLookup): Option[BaseRelation] = {
     def retype(schema: StructType): StructType = StructType(schema.map { field =>
       fields.find(field.name) match {
         case Some(f) if CharVarcharUtils.getRawTypeString(f.metadata).isDefined =>
@@ -334,7 +316,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     val dsOptions = DataSourceUtils.generateDatasourceOptions(extraOptions, table)
     val readFileSourceTableCacheIgnoreOptions =
       SQLConf.get.getConf(SQLConf.READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS)
-    val fields = new CatalogFieldLookup(table)
+    val fields = new FieldLookup(table.schema, conf.resolver)
     val cached = catalog.getCachedTable(qualifiedTableName) match {
       // The plan above the relation is resolved against its types, so a relation built under
       // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
@@ -486,6 +468,34 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       case UnresolvedCatalogRelation(tableMeta, extraOptions, true) =>
         getStreamingRelation(tableMeta, extraOptions, Unassigned)
     }
+  }
+}
+
+private[sql] object FindDataSourceTable {
+  /**
+   * Finds for a column name the field that `schema.find(f => resolver(f.name, name))` finds, for
+   * the resolver of case-sensitive or case-insensitive analysis, without a scan of the whole schema
+   * per name: the first lookup groups the fields by a key that two names share whenever the
+   * resolver matches them, and the resolver then picks the first match in the group of the name.
+   */
+  class FieldLookup(schema: StructType, resolver: Resolver) {
+    private lazy val fieldsByKey = schema.fields.toSeq.groupBy(f => key(f.name))
+
+    // String.equalsIgnoreCase, the resolver of case-insensitive analysis, matches two names
+    // without surrogates only when Character.toLowerCase(Character.toUpperCase(_)) maps their
+    // characters to the same characters, and never matches a name with a surrogate with one
+    // without, so the names with surrogates share one key, which no other name maps to. The
+    // resolver of case-sensitive analysis matches only equal names, which share a key too.
+    private def key(name: String): String = {
+      if (name.exists(Character.isSurrogate)) {
+        Character.MIN_SURROGATE.toString
+      } else {
+        name.map(c => Character.toLowerCase(Character.toUpperCase(c)))
+      }
+    }
+
+    def find(name: String): Option[StructField] =
+      fieldsByKey.getOrElse(key(name), Nil).find(f => resolver(f.name, name))
   }
 }
 

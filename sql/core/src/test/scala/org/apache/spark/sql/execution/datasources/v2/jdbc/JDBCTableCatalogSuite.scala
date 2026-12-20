@@ -973,6 +973,95 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62940: a direct read of a JDBC table after a persisted view and a temp view of " +
+    "other CHAR/VARCHAR typing has the column types of a fresh read") {
+    val table = "h2.test.temp_view_char"
+    val charAsString = Seq(
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+      SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false")
+    val preserveCharType = Seq(
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+      SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false")
+    withTable(table) {
+      withView("spark_catalog.default.pv") {
+        withTempView("tv") {
+          withSQLConf(charAsString: _*) {
+            sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+            sql(s"INSERT INTO $table VALUES (1, 'ab')")
+            sql(s"CREATE VIEW spark_catalog.default.pv AS SELECT id, c FROM $table")
+            // A temp view of a DataFrame keeps its analyzed plan, which references the table.
+            spark.table(table).createOrReplaceTempView("tv")
+          }
+          withSQLConf(preserveCharType: _*) {
+            assert(sql(s"SELECT c FROM $table").schema.map(_.dataType) === Seq(CharType(5)))
+            // The view body pins the table loaded under STRING typing, the temp view's reference
+            // stores a relation of it under the typing of this read, and the direct read then
+            // finds that relation.
+            val df = sql("SELECT x.c FROM spark_catalog.default.pv p JOIN tv ON p.id = tv.id " +
+              s"JOIN $table x ON tv.id = x.id")
+            val types = df.queryExecution.analyzed.collect {
+              case r: DataSourceV2Relation => r.output.find(_.name == "c").get.dataType
+            }
+            // The view and the temp view read c with the typing they were made with.
+            assert(types.size == 3 && types.take(2) === Seq(StringType, StringType), types)
+            assert(df.schema.map(_.dataType) === Seq(CharType(5)))
+            checkAnswer(df, Row("ab   "))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a persisted view body of first-class CHAR/VARCHAR typing reads a JDBC table " +
+    "pinned under spark.sql.legacy.charVarcharAsString as a read of the view alone does") {
+    import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+    val table = "h2.test.legacy_view_char"
+    def typing(standardSemantics: Boolean, legacy: Boolean): Seq[(String, String)] = Seq(
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standardSemantics.toString,
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> legacy.toString,
+      SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false")
+    // The rows of a query, or the condition of the error it fails with.
+    def outcome(query: String): Either[String, Set[Row]] = {
+      try Right(sql(query).collect().toSet) catch {
+        case e: Exception with SparkThrowable => Left(e.getCondition)
+      }
+    }
+    withTable(table) {
+      withView("spark_catalog.default.v") {
+        withSQLConf(typing(standardSemantics = false, legacy = false): _*) {
+          sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+          sql(s"INSERT INTO $table VALUES (1, 'ab')")
+        }
+        withSQLConf(typing(standardSemantics = true, legacy = false): _*) {
+          sql(s"CREATE VIEW spark_catalog.default.v AS SELECT id, typeof(c) AS tc FROM $table")
+        }
+        // The direct read comes first and pins the table, which the view body then reads.
+        val joined = s"SELECT v.tc FROM $table x JOIN spark_catalog.default.v v ON x.id = v.id"
+        for (validation <- Seq(true, false)) {
+          withSQLConf((typing(standardSemantics = false, legacy = true) :+
+              (SQLConf.PLAN_CHANGE_VALIDATION.key -> validation.toString)): _*) {
+            // Under the legacy flag, the table reports c as plain STRING, without the CHAR/VARCHAR
+            // metadata of a load under STRING typing.
+            val c = sql(s"SELECT c FROM $table").queryExecution.analyzed.collectFirst {
+              case r: DataSourceV2Relation => r.table.columns.asSchema("c")
+            }.get
+            assert(c.dataType === StringType, s"planChangeValidation=$validation")
+            assert(CharVarcharUtils.getRawTypeString(c.metadata).isEmpty,
+              s"planChangeValidation=$validation")
+            // The query has the outcome of a read of the view alone, rows or an error.
+            assert(outcome(joined) === outcome("SELECT tc FROM spark_catalog.default.v"),
+              s"planChangeValidation=$validation")
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-45449: Cache Invalidation Issue with JDBC Table") {
     withTable("h2.test.cache_t") {
       withConnection { conn =>

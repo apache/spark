@@ -40,7 +40,7 @@ import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperatio
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
-import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{DataType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -921,7 +921,8 @@ object DataSourceV2Relation {
     val columns = table.columns.asSchema
     // The columns of `table`, with the type of each CHAR/VARCHAR column taken from the same column
     // of `columnTypes`. The two are loads of one table state, so they differ at most in the
-    // CHAR/VARCHAR typing of the session that loaded them.
+    // CHAR/VARCHAR typing of the session that loaded them, which under
+    // spark.sql.legacy.charVarcharAsString may report a CHAR/VARCHAR column as plain STRING.
     val typedColumns = columnTypes.filterNot(_ eq table).fold(columns) { typedTable =>
       def isCharVarchar(f: StructField): Boolean =
         CharVarcharUtils.hasCharVarchar(f.dataType) ||
@@ -929,7 +930,7 @@ object DataSourceV2Relation {
       val typed = typedTable.columns.asSchema.filter(isCharVarchar).map(f => f.name -> f).toMap
       StructType(columns.map { field =>
         typed.get(field.name) match {
-          case Some(t) if isCharVarchar(field) =>
+          case Some(t) if isCharVarchar(field) || field.dataType.isInstanceOf[StringType] =>
             field.copy(dataType = t.dataType, metadata = t.metadata)
           case _ => field
         }

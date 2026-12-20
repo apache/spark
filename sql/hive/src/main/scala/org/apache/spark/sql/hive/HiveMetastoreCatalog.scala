@@ -151,9 +151,9 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
       schemaInMetastore: StructType,
       expectedSchema: StructType,
       partitionSchema: Option[StructType]): Option[LogicalRelation] = {
-    val resolver = sessionState.conf.resolver
+    val fields = new FindDataSourceTable.FieldLookup(schemaInMetastore, sessionState.conf.resolver)
     def retype(schema: StructType): StructType = StructType(schema.map { field =>
-      schemaInMetastore.find(f => resolver(f.name, field.name)) match {
+      fields.find(field.name) match {
         case Some(f) if CharVarcharUtils.getRawTypeString(f.metadata).isDefined =>
           CharVarcharUtils.charVarcharField(field,
             firstClassTypes = CharVarcharUtils.hasCharVarchar(f.dataType),

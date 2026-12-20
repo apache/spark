@@ -145,6 +145,10 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  *                         the pinned table, or one derived from the pinned table when that already
  *                         shows the types of that setting. The table is loaded at most once per
  *                         setting and query.
+ * @param legacyStringTypedTables The `tableCache` keys of the tables pinned while
+ *                                spark.sql.legacy.charVarcharAsString typed CHAR/VARCHAR as STRING,
+ *                                which may report CHAR/VARCHAR columns as plain STRING. A
+ *                                reference under first-class typing loads such a table again.
  * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
  *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
  *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
@@ -174,6 +178,7 @@ case class AnalysisContext(
     relationCache: mutable.Map[RelationCacheKey, LogicalPlan] = mutable.Map.empty,
     tableCache: mutable.Map[TableCacheKey, Table] = mutable.Map.empty,
     tableTypingCache: mutable.Map[(TableCacheKey, Boolean), Table] = mutable.Map.empty,
+    legacyStringTypedTables: mutable.Set[TableCacheKey] = mutable.Set.empty,
     v2ViewCache: mutable.Map[RelationCacheKey, CachedV2View] = mutable.Map.empty,
     changelogCache: mutable.Map[ChangelogCacheKey, ChangelogTable] = mutable.Map.empty,
     referredTempViewNames: Seq[Seq[String]] = Seq.empty,
@@ -333,6 +338,7 @@ object AnalysisContext {
       relationCache = originContext.relationCache,
       tableCache = originContext.tableCache,
       tableTypingCache = originContext.tableTypingCache,
+      legacyStringTypedTables = originContext.legacyStringTypedTables,
       v2ViewCache = originContext.v2ViewCache,
       changelogCache = originContext.changelogCache,
       referredTempViewNames = viewDesc.viewReferredTempViewNames,

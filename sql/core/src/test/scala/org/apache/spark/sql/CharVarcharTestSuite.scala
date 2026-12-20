@@ -5279,6 +5279,47 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
+  test("SPARK-62940: a V1 file table's CACHE TABLE entry is used again once the CHAR/VARCHAR " +
+    "typing returns") {
+    val padding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"
+    for (partitioned <- Seq(false, true)) {
+      val clue = s"partitioned=$partitioned"
+      withTable("t") {
+        withSQLConf((charAsString :+ padding): _*) {
+          if (partitioned) {
+            sql(s"CREATE TABLE t(id INT, c CHAR(5), p INT) USING $format PARTITIONED BY (p)")
+            sql("INSERT INTO t VALUES (1, 'ab', 1), (2, 'abcde', 2)")
+          } else {
+            sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+            sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
+          }
+          // The INSERT invalidates the cached relation; this read caches it.
+          sql("SELECT * FROM t").collect()
+          // A partitioned table's partitions are tracked by the catalog.
+          cachedRelation("t") match {
+            case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) =>
+              assert(fs.location.isInstanceOf[CatalogFileIndex] === partitioned, clue)
+              assert(fs.location.isInstanceOf[InMemoryFileIndex] === !partitioned, clue)
+            case other => fail(s"$clue: not a file relation: $other")
+          }
+          sql("CACHE TABLE t")
+          assert(readsCachedData("SELECT * FROM t"), clue)
+        }
+        withSQLConf((preserveCharType :+ padding): _*) {
+          // The read re-types the session catalog's cached relation.
+          val df = sql("SELECT id, c FROM t")
+          assert(df.schema.map(_.dataType) === Seq(IntegerType, CharType(5)), clue)
+          df.collect()
+        }
+        // Back to the typing the entry was cached with, with no command in between.
+        withSQLConf((charAsString :+ padding): _*) {
+          assert(readsCachedData("SELECT * FROM t"), clue)
+          checkAnswer(sql("SELECT id, c FROM t"), Seq(Row(1, "ab   "), Row(2, "abcde")))
+        }
+      }
+    }
+  }
+
   test("create table w/ location and fit length values") {
     withTempPath { dir =>
       withTable("t") {
