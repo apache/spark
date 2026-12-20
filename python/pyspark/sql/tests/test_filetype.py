@@ -656,6 +656,43 @@ class FileTypeArrowTypeTests(PySparkErrorTestUtils, unittest.TestCase):
             else:
                 self.assertEqual(s.tolist(), [{"x": ref}, None])
 
+    def test_cached_input_converters_keyed_on_struct_type(self):
+        import pyarrow as pa
+
+        from pyspark.sql.conversion import RowFileRefConversion
+        from pyspark.sql.pandas.types import to_arrow_type
+
+        file_type = to_arrow_type(FileType())
+        data_type = pa.struct([("id", pa.int64()), ("f", file_type)])
+        ref = {"uri": "s3://b/a", "offset": None, "size": None}
+        ref.update({"content_type": None, "checksum": None, "inline": None})
+        column = pa.array([{"id": 1, "f": ref}, {"id": 2, "f": None}], type=data_type)
+        sink = pa.BufferOutputStream()
+        schema = pa.schema([("data", data_type)])
+        with pa.ipc.new_stream(sink, schema) as writer:
+            for _ in range(3):
+                writer.write_batch(pa.record_batch([column], schema=schema))
+        batches = list(pa.ipc.open_stream(sink.getvalue()))
+
+        converters_for = RowFileRefConversion.cached_input_converters()
+        first = converters_for(batches[0].column(0).type)
+        self.assertIsNotNone(first)
+        for batch in batches[1:]:
+            self.assertIs(converters_for(batch.column(0).type), first)
+        # Keyed on a struct type, they convert as the converters built from the column types.
+        by_schema = RowFileRefConversion.input_converters(pa.schema(list(data_type)).types)
+        for value in column.to_pylist():
+            values = [value["id"], value["f"]]
+            self.assertEqual(
+                RowFileRefConversion.convert_row(first, values),
+                RowFileRefConversion.convert_row(by_schema, values),
+            )
+        self.assertEqual(RowFileRefConversion.convert_row(first, [1, ref])[1], FileRef("s3://b/a"))
+        # A different struct type builds new converters.
+        other = converters_for(pa.struct([("id", pa.int64())]))
+        self.assertIsNone(other)
+        self.assertIsNot(converters_for(batches[0].column(0).type), other)
+
 
 class FileTypeValueTestsMixin:
     """FILE values through the DataFrame APIs. Runs on classic and Spark Connect."""

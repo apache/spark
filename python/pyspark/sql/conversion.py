@@ -1677,9 +1677,9 @@ class RowFileRefConversion:
 
     The handlers read input with ``as_py``, which gives a FILE as a dict of its fields, and write
     output from ``Row.asDict``, which leaves a :class:`FileRef` as it is. A processor would then
-    get a dict where every other Python UDF gets a FileRef, could not keep that dict in state, and
-    could not return a FileRef, such as one read back from state, which the Arrow conversion of
-    the output rejects. Only FILE is converted. The converters of
+    get a dict where a ``udf`` or a ``pandas_udf`` gets a FileRef, could not keep that dict in
+    state, and could not return a FileRef, such as one read back from state, which the Arrow
+    conversion of the output rejects. Only FILE is converted. The converters of
     :class:`ArrowTableToRowsConversion` would also turn nested structs into Rows and maps into
     dicts, which changes the values that every existing Row processor gets.
     """
@@ -1743,18 +1743,23 @@ class RowFileRefConversion:
 
     @staticmethod
     def cached_input_converters() -> Callable[
-        ["pa.Schema"], Optional[List[Optional[Callable[[Any], Any]]]]
+        [Union["pa.Schema", "pa.StructType"]], Optional[List[Optional[Callable[[Any], Any]]]]
     ]:
-        """A function that gives the ``input_converters`` of the columns of a schema, built once
-        for each schema: the batches of a stream share one schema, so its types are not walked
-        again for every batch."""
+        """A function that gives the ``input_converters`` of the columns of a schema, or of the
+        fields of a struct type, built once for each key: the batches of a stream share one
+        schema, so its types are not walked again for every batch. Pass a key that the batches
+        share, such as a record batch's schema or a struct column's type, rather than one built
+        anew for each batch, so the check against the cached key stays cheap."""
+        import pyarrow as pa
+
         cache: List[Any] = []
 
         def converters_for(
-            schema: "pa.Schema",
+            key: Union["pa.Schema", "pa.StructType"],
         ) -> Optional[List[Optional[Callable[[Any], Any]]]]:
-            if not cache or not cache[0].equals(schema):
-                cache[:] = [schema, RowFileRefConversion.input_converters(schema.types)]
+            if not cache or not cache[0].equals(key):
+                types = key.types if isinstance(key, pa.Schema) else [f.type for f in key]
+                cache[:] = [key, RowFileRefConversion.input_converters(types)]
             return cache[1]
 
         return converters_for

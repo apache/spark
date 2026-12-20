@@ -35,7 +35,7 @@ import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
 import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.streaming.{OutputMode, StatefulProcessor, TimeMode, TimerValues, TTLConfig}
+import org.apache.spark.sql.streaming.{GroupState, GroupStateTimeout, OutputMode, StatefulProcessor, TimeMode, TimerValues, TTLConfig}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, DataType, FileRef, FileType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 
@@ -325,6 +325,28 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         .transformWithState(new FileKeyProcessor, TimeMode.None(), OutputMode.Update())
     }
     assert(e.getCondition === "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE")
+  }
+
+  test("mapGroupsWithState and flatMapGroupsWithState cannot group by a FILE") {
+    // Like transformWithState, they keep state per key, and a FILE has no defined equality.
+    val toKey = (i: Int) => new FileRef(s"s3://bucket/$i", null, null, null, null)
+    val countPerKey = (_: FileRef, values: Iterator[Int], state: GroupState[Int]) => {
+      state.update(state.getOption.getOrElse(0) + values.size)
+      state.get
+    }
+    val streaming = MemoryStream[Int].toDS().groupByKey(toKey)(Encoders.FILE)
+    val batch = Seq(1, 2).toDS().groupByKey(toKey)(Encoders.FILE)
+    Seq(
+      () => streaming.mapGroupsWithState(countPerKey),
+      () => streaming.flatMapGroupsWithState(OutputMode.Update(), GroupStateTimeout.NoTimeout()) {
+        (k: FileRef, values: Iterator[Int], state: GroupState[Int]) =>
+          Iterator(countPerKey(k, values, state))
+      },
+      () => batch.mapGroupsWithState(countPerKey)
+    ).foreach { build =>
+      val e = intercept[AnalysisException](build())
+      assert(e.getCondition === "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE")
+    }
   }
 
   test("a Scala transformWithState cannot key a map state by a FILE") {

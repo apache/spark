@@ -974,7 +974,8 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
             if table.num_rows == 0:
                 return None
 
-            file_converters = input_converters[col_name](table.schema)
+            # The struct column type is shared by every batch; `table` is built anew for each.
+            file_converters = input_converters[col_name](data_column.type)
 
             def row_iterator() -> Iterator[tuple[Any, Any]]:
                 for row_idx in range(table.num_rows):
