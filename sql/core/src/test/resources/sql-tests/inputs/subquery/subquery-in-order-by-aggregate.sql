@@ -149,4 +149,9 @@ SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
 GROUP BY o.store, o.qty
 HAVING sum((SELECT max(w) FROM fx WHERE w > qty)) > 0;
 
+-- With grouping sets, a HAVING subquery can still resolve an ambiguous name to a variable.
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY ROLLUP(o.store, o.qty)
+HAVING (SELECT max(w) FROM fx WHERE w > qty) > 0;
+
 DROP TEMPORARY VARIABLE qty;

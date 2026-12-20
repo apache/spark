@@ -434,6 +434,16 @@ struct<store:int,qty:int>
 
 
 -- !query
+SELECT o.store, o.qty FROM orders o CROSS JOIN (SELECT 0 AS qty) p
+GROUP BY ROLLUP(o.store, o.qty)
+HAVING (SELECT max(w) FROM fx WHERE w > qty) > 0
+-- !query schema
+struct<store:int,qty:int>
+-- !query output
+
+
+
+-- !query
 DROP TEMPORARY VARIABLE qty
 -- !query schema
 struct<>

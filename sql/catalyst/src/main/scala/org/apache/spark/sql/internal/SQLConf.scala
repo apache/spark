@@ -9768,7 +9768,10 @@ object SQLConf {
         "a name that is ambiguous among the columns of the FROM clause, so either can resolve " +
         "such a name to a session or SQL script variable. When false (the default), both " +
         "resolve a name against the columns of the FROM clause first and then against the " +
-        "SELECT list.")
+        "SELECT list, but with ROLLUP, CUBE, or GROUPING SETS a subquery in HAVING can still " +
+        "resolve a name that does not resolve against the FROM clause to a session or SQL " +
+        "script variable of that name before the SELECT list, for example when the HAVING " +
+        "condition calls no function.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
