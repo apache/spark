@@ -858,14 +858,14 @@ object DataSourceV2Relation {
   /** Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read. */
   private[sql] def newInstanceForRead(r: DataSourceV2Relation): DataSourceV2Relation = {
     val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
-    val otherTyping = policy.tableFirstClassTypes != r.readPolicy.tableFirstClassTypes
+    val otherTyping = policy.firstClassTypes != r.readPolicy.firstClassTypes
     if (policy.inScan || r.readPolicy.inScan || otherTyping) {
       // Scan-owned reads may restore bounds and collation from metadata. Start from the table
       // when entering or leaving that representation, and when the cached relation types
       // CHAR/VARCHAR otherwise than this read. A table may report the STRING columns of the
       // session that loaded it (e.g. JDBC), so a first-class read restores the declared types.
       val output = outputAttributes(r.table, policy,
-        restoreDeclaredTypes = policy.inScan || (otherTyping && policy.tableFirstClassTypes))
+        restoreDeclaredTypes = policy.inScan || (otherTyping && policy.firstClassTypes))
       DataSourceV2Relation(r.table, output, r.catalog, r.identifier, r.options, r.timeTravelSpec,
         None)(policy)
     } else {
@@ -889,7 +889,7 @@ object DataSourceV2Relation {
     // although the key is listed in INTERNAL_METADATA_KEYS so that other paths drop it, the
     // column-ID feature deliberately surfaces field IDs on the relation's output, so we keep them.
     val schema = removeInternalMetadata(
-      CharVarcharUtils.charVarcharSchema(table.columns.asSchema, policy.tableFirstClassTypes,
+      CharVarcharUtils.charVarcharSchema(table.columns.asSchema, policy.firstClassTypes,
         restoreDeclaredTypes),
       keepFieldIds = true)
     toAttributes(schema)

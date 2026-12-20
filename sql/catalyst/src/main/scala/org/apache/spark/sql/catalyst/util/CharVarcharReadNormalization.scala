@@ -63,11 +63,9 @@ private[sql] object CharVarcharReadMode {
 
 /**
  * How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet.
- * `tableFirstClassTypes` records whether the relation's input types CHAR/VARCHAR as first-class
- * types, and `firstClassTypes` the setting of the analysis. A relation cache hit under other
- * CHAR/VARCHAR typing is built again from the table, so both agree for an analyzed read; the read
- * projection keeps the input types, which the plan above it is resolved against.
- * `trustNestedNotNull` records
+ * `firstClassTypes` records whether the analysis, and so the relation's input, types CHAR/VARCHAR
+ * as first-class types: a relation cache hit under other CHAR/VARCHAR typing is built again from
+ * the table. `trustNestedNotNull` records
  * [[CharVarcharUtils.trustsNestedNotNull]] at analysis, which decides whether the read keeps the
  * nested NOT NULL of a column and so whether a scan can own the read.
  */
@@ -75,17 +73,14 @@ private[sql] case class CharVarcharReadPolicy(
     mode: Option[CharVarcharReadMode],
     inScan: Boolean,
     firstClassTypes: Boolean,
-    tableFirstClassTypes: Boolean,
     trustNestedNotNull: Boolean)
 
 private[sql] object CharVarcharReadPolicy {
   def fromConf(conf: SQLConf): CharVarcharReadPolicy = {
-    val firstClassTypes = conf.charVarcharFirstClassTypes
     CharVarcharReadPolicy(
       CharVarcharReadMode.fromConf(conf),
       conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED),
-      firstClassTypes,
-      tableFirstClassTypes = firstClassTypes,
+      conf.charVarcharFirstClassTypes,
       trustNestedNotNull = CharVarcharUtils.trustsNestedNotNull(conf))
   }
 }
