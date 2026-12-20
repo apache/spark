@@ -1002,7 +1002,9 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     // TIMESTAMP or the TIMESTAMP_NTZ family never fails, so a non-null child stays non-null; a
     // lossy narrowing is not an up-cast, so the try-cast is conservatively nullable. DATE -> ts and
     // the up-casts between the two families can overflow (a date far from the epoch, a time zone
-    // shift near an end of the range), so they are nullable too.
+    // shift near an end of the range), so they are nullable too. In a nested type, such an
+    // overflow in an element, value or field declared NOT NULL, or in a map key, makes the
+    // enclosing value NULL, so the try-cast is nullable when that value is NOT NULL up to the top.
     def tryCast(from: DataType, to: DataType): Cast =
       Cast(AttributeReference("c", from, nullable = false)(), to, evalMode = EvalMode.TRY)
     foreachNanosPrecision { p =>
@@ -1044,6 +1046,88 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       val cast = Cast(farDate, to, evalMode = EvalMode.TRY)
       assert(cast.nullable, to)
       checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast that fails in a NOT NULL nested slot gives NULL for the nearest " +
+      "enclosing value that can be NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val nearDate = Literal.create(19000, DateType)
+    val nearMicros = 19000L * MICROS_PER_DAY
+    def tryCast(child: Expression, to: DataType): Cast = Cast(child, to, UTC_OPT, EvalMode.TRY)
+    def struct(value: Expression): Expression = CreateNamedStruct(Seq(Literal("a"), value))
+    val notNullField = StructType(Seq(StructField("a", TimestampType, nullable = false)))
+
+    // A NOT NULL struct field: the struct becomes NULL, and so does the field taken from it.
+    val farStruct = tryCast(struct(farDate), notNullField)
+    assert(farStruct.nullable)
+    checkEvaluation(farStruct, null)
+    checkEvaluation(GetStructField(farStruct, 0), null)
+    checkEvaluation(GetStructField(tryCast(struct(nearDate), notNullField), 0), nearMicros)
+    // Any map key.
+    val farKey = tryCast(CreateMap(Seq(farDate, Literal(1))),
+      MapType(TimestampType, IntegerType, valueContainsNull = true))
+    assert(farKey.nullable)
+    checkEvaluation(farKey, null)
+    checkEvaluation(MapKeys(farKey), null)
+    // A NOT NULL array element or map value.
+    Seq(
+      tryCast(CreateArray(Seq(nearDate, farDate)), ArrayType(TimestampType, containsNull = false)),
+      tryCast(CreateMap(Seq(Literal(1), farDate)),
+        MapType(IntegerType, TimestampType, valueContainsNull = false))
+    ).foreach { cast =>
+      assert(cast.nullable, cast.dataType)
+      checkEvaluation(cast, null)
+    }
+    // Between the TIMESTAMP and TIMESTAMP_NTZ families, as in the top-level test above.
+    val ntzStruct = Cast(struct(Literal.create(Long.MaxValue, TimestampType)),
+      StructType(Seq(StructField("a", TimestampNTZType, nullable = false))), Some("Asia/Tokyo"),
+      EvalMode.TRY)
+    assert(ntzStruct.nullable)
+    checkEvaluation(ntzStruct, null)
+    // The failure reaches the nearest enclosing value that can be NULL, through every NOT NULL one.
+    checkEvaluation(
+      tryCast(struct(struct(farDate)),
+        StructType(Seq(StructField("a", notNullField, nullable = true)))),
+      Row(null))
+    val notNullInner = tryCast(struct(struct(farDate)),
+      StructType(Seq(StructField("a", notNullField, nullable = false))))
+    assert(notNullInner.nullable)
+    checkEvaluation(notNullInner, null)
+    val structs = tryCast(CreateArray(Seq(struct(farDate), struct(nearDate))),
+      ArrayType(notNullField, containsNull = true))
+    assert(!structs.nullable)
+    checkEvaluation(structs, Seq(null, Row(nearMicros)))
+    // Other conversions that fail into a NOT NULL slot, such as an INT that overflows a TINYINT.
+    val ints = CreateArray(Seq(Literal(1000), Literal(1)))
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = false)), null)
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = true)), Seq(null, 1.toByte))
+    checkEvaluation(
+      tryCast(struct(Literal(1000)), StructType(Seq(StructField("a", ByteType, nullable = false)))),
+      null)
+
+    // A slot that can be NULL keeps the NULL, and the cast of a non-nullable child stays
+    // non-nullable.
+    val nullableElements =
+      tryCast(CreateArray(Seq(farDate, nearDate)), ArrayType(TimestampType, containsNull = true))
+    assert(!nullableElements.nullable)
+    checkEvaluation(nullableElements, Seq(null, nearMicros))
+    // A widening within the TIMESTAMP_NTZ family never fails, also in a NOT NULL slot.
+    val ntzToNanos = Cast(
+      AttributeReference("s", StructType(Seq(StructField("a", TimestampNTZType, nullable = false))),
+        nullable = false)(),
+      StructType(Seq(StructField("a", TimestampNTZNanosType(9), nullable = false))),
+      evalMode = EvalMode.TRY)
+    assert(!ntzToNanos.nullable)
+    // Outside TRY, the same casts keep their nullability and results.
+    Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+      val nearStruct = Cast(struct(nearDate), notNullField, UTC_OPT, mode)
+      assert(!nearStruct.nullable, mode)
+      checkEvaluation(nearStruct, Row(nearMicros))
+      val nearKey = Cast(CreateMap(Seq(nearDate, Literal(1))),
+        MapType(TimestampType, IntegerType, valueContainsNull = true), UTC_OPT, mode)
+      assert(!nearKey.nullable, mode)
+      checkEvaluation(MapKeys(nearKey), Seq(nearMicros))
     }
   }
 
