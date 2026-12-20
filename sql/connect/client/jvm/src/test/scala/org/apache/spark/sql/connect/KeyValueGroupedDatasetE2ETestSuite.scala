@@ -21,6 +21,7 @@ import java.util.Arrays
 
 import scala.jdk.CollectionConverters._
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{AnalysisException, Encoder, Encoders, Row}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.Append
@@ -865,6 +866,88 @@ class KeyValueGroupedDatasetE2ETestSuite extends QueryTest with RemoteSparkSessi
     val kvgds = session.range(10).groupByKey(_ % 2)
     val bytes = SparkSerDeUtils.serialize(kvgds)
     assert(SparkSerDeUtils.deserialize[KeyValueGroupedDataset[Long, Long]](bytes) == null)
+  }
+
+  // The key of the left side is not nullable, while that of the right side is NULL for one group.
+  private def nonNullKeys = spark.range(3).select(col("id").as("k"))
+  private def nullKeys = spark.sql("SELECT IF(id = 3, NULL, id) AS k FROM range(4)")
+
+  test("SPARK-63078: cogroup with a NULL key only on the right side") {
+    Seq(("true", "200"), ("false", "200"), ("false", "1")).foreach { case (aqe, partitions) =>
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> aqe,
+        "spark.sql.shuffle.partitions" -> partitions) {
+        val boxed = nonNullKeys
+          .groupBy(col("k"))
+          .as[java.lang.Long, java.lang.Long]
+          .cogroup(nullKeys.groupBy(col("k")).as[java.lang.Long, java.lang.Long]) {
+            (key, left, right) => Iterator((String.valueOf(key), left.size, right.size))
+          }
+        checkDatasetUnorderly(boxed, ("null", 0, 1), ("0", 1, 1), ("1", 1, 1), ("2", 1, 1))
+
+        // A key of a primitive type cannot hold the NULL key, whichever side it comes from.
+        val primitive = nonNullKeys
+          .groupBy(col("k"))
+          .as[Long, java.lang.Long]
+          .cogroup(nullKeys.groupBy(col("k")).as[Long, java.lang.Long]) { (key, left, right) =>
+            Iterator((key, left.size, right.size))
+          }
+        checkError(
+          intercept[SparkRuntimeException](primitive.collect()),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          sqlState = Some("42000"),
+          parameters = Map("walkedTypePath" -> "\n- root class: \"long\"\n"))
+      }
+    }
+  }
+
+  test("SPARK-63078: flatMapGroupsWithState with a NULL key only in the initial state") {
+    def initialState[K: Encoder]: KeyValueGroupedDataset[K, (java.lang.Long, Long)] = spark
+      .sql("SELECT IF(id = 3, NULL, id) AS k, id * 10 AS s FROM range(4)")
+      .groupBy(col("k"))
+      .as[K, (java.lang.Long, Long)]
+    Seq(("true", "200"), ("false", "200"), ("false", "1")).foreach { case (aqe, partitions) =>
+      withSQLConf(
+        "spark.sql.adaptive.enabled" -> aqe,
+        "spark.sql.shuffle.partitions" -> partitions) {
+        val result = nonNullKeys
+          .groupBy(col("k"))
+          .as[java.lang.Long, java.lang.Long]
+          .flatMapGroupsWithState(
+            Append,
+            GroupStateTimeout.NoTimeout,
+            initialState[java.lang.Long]) {
+            (
+                key: java.lang.Long,
+                values: Iterator[java.lang.Long],
+                state: GroupState[(java.lang.Long, Long)]) =>
+              Iterator((String.valueOf(key), values.size, state.get._2))
+          }
+        checkDatasetUnorderly(
+          result,
+          ("null", 0, 30L),
+          ("0", 1, 0L),
+          ("1", 1, 10L),
+          ("2", 1, 20L))
+
+        // A key of a primitive type cannot hold the NULL key of the initial state.
+        val primitive = nonNullKeys
+          .groupBy(col("k"))
+          .as[Long, java.lang.Long]
+          .flatMapGroupsWithState(Append, GroupStateTimeout.NoTimeout, initialState[Long]) {
+            (
+                key: Long,
+                values: Iterator[java.lang.Long],
+                state: GroupState[(java.lang.Long, Long)]) =>
+              Iterator((key.toString, values.size, state.get._2))
+          }
+        checkError(
+          intercept[SparkRuntimeException](primitive.collect()),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          sqlState = Some("42000"),
+          parameters = Map("walkedTypePath" -> "\n- root class: \"long\"\n"))
+      }
+    }
   }
 }
 

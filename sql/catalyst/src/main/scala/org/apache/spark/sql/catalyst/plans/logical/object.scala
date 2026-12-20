@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.api.java.function.FilterFunction
 import org.apache.spark.sql.{catalyst, Encoder}
-import org.apache.spark.sql.catalyst.analysis.{OptionalReferences, Resolver, UnresolvedDeserializer, WidenStatefulOpNullability}
+import org.apache.spark.sql.catalyst.analysis.{GetColumnByOrdinal, OptionalReferences, Resolver, UnresolvedAttribute, UnresolvedDeserializer, WidenStatefulOpNullability}
 import org.apache.spark.sql.catalyst.encoders._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.Invoke
@@ -416,7 +416,8 @@ object FlatMapGroupsWithState {
 
     val mapped = new FlatMapGroupsWithState(
       func,
-      UnresolvedDeserializer(encoderFor[K].deserializer, groupingAttributes),
+      // The key of a group may come from the initial state, as in a cogroup.
+      CoGroup.keyDeserializer(encoderFor[K].deserializer, groupingAttributes),
       UnresolvedDeserializer(encoderFor[V].deserializer, dataAttributes),
       groupingAttributes,
       dataAttributes,
@@ -605,9 +606,7 @@ object CoGroup {
 
     val cogrouped = CoGroup(
       func.asInstanceOf[(Any, Iterator[Any], Iterator[Any]) => IterableOnce[Any]],
-      // The `leftGroup` and `rightGroup` are guaranteed te be of same schema, so it's safe to
-      // resolve the `keyDeserializer` based on either of them, here we pick the left one.
-      UnresolvedDeserializer(encoderFor[K].deserializer, leftGroup),
+      keyDeserializer(encoderFor[K].deserializer, leftGroup),
       UnresolvedDeserializer(encoderFor[L].deserializer, leftAttr),
       UnresolvedDeserializer(encoderFor[R].deserializer, rightAttr),
       leftGroup,
@@ -620,6 +619,24 @@ object CoGroup {
       left,
       right)
     CatalystSerde.serialize[OUT](cogrouped)
+  }
+
+  /**
+   * Returns the deserializer of the grouping key of a cogroup, to resolve against the left side's
+   * grouping attributes `leftGroup`. It also reads the key of a group that only the right side
+   * has, which may be NULL, or have a NULL field, where the left side's key may not. So it reads
+   * each grouping attribute through [[KnownNullable]], whether it reads the attribute by ordinal
+   * or, as for the fields of a case class, by name. That keeps the optimizer from dropping its
+   * null checks once it finds the left side's key never NULL, e.g. the `AssertNotNull` for a key,
+   * or a field of a key, of a primitive type.
+   */
+  def keyDeserializer(deserializer: Expression, leftGroup: Seq[Attribute]): Expression = {
+    UnresolvedDeserializer(
+      deserializer.transformUp {
+        case g: GetColumnByOrdinal => KnownNullable(g)
+        case a: UnresolvedAttribute => KnownNullable(a)
+      },
+      leftGroup)
   }
 }
 

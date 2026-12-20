@@ -1059,6 +1059,126 @@ class DatasetSuite extends SharedSparkSession
     checkAnswer(joined, Row(0L, 123L, 0L) :: Nil)
   }
 
+  test("SPARK-63078: cogroup keys that are equal although their bytes differ") {
+    Seq(("true", "200"), ("false", "200"), ("false", "1")).foreach { case (aqe, partitions) =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.SHUFFLE_PARTITIONS.key -> partitions) {
+        // 0.0 and -0.0 are equal, but their bits differ.
+        def doubles(keys: Double*): KeyValueGroupedDataset[Double, (Double, String)] =
+          keys.map((_, "v")).toDF("k", "v").groupBy("k").as[Double, (Double, String)]
+        checkDatasetUnorderly(
+          doubles(0.0, 1.0).cogroup(doubles(-0.0, 1.0)) { (key, left, right) =>
+            Iterator((key.toString, left.size, right.size))
+          },
+          ("0.0", 1, 1), ("1.0", 1, 1))
+
+        // Two NaN values are equal, also where their bits differ.
+        def nans(nan: UserDefinedFunction): KeyValueGroupedDataset[Double, (Double, String)] =
+          spark.range(1).select(nan($"id").as("k"), lit("v").as("v"))
+            .groupBy("k").as[Double, (Double, String)]
+        val payloadNaN =
+          udf((x: Long) => java.lang.Double.longBitsToDouble(0x7ff8000000000001L + x))
+        val plainNaN = udf((x: Long) => Double.NaN + x)
+        checkDatasetUnorderly(
+          nans(payloadNaN).cogroup(nans(plainNaN)) { (key, left, right) =>
+            Iterator((key.toString, left.size, right.size))
+          },
+          ("NaN", 1, 1))
+
+        // 'A' and 'a' are equal under the collation UTF8_LCASE, but their bytes differ.
+        def strings(keys: String*): KeyValueGroupedDataset[String, String] = keys.toDF("k")
+          .select(collate($"k", "UTF8_LCASE").as("k"))
+          .groupBy("k").as[String, String]
+        checkDatasetUnorderly(
+          strings("A", "b").cogroup(strings("a", "b")) { (key, left, right) =>
+            Iterator((key, left.size, right.size))
+          },
+          ("A", 1, 1), ("b", 1, 1))
+      }
+    }
+  }
+
+  test("SPARK-63078: analysis errors of a cogroup's key deserializer name the key column") {
+    val df = spark.range(3).select($"id".as("k"), lit("v").as("v"))
+    val e = intercept[AnalysisException] {
+      df.groupBy("k").as[Int, (Long, String)]
+        .cogroup(df.groupBy("k").as[Int, (Long, String)]) { (k, _, _) => Iterator(k) }
+    }
+    assert(e.getCondition == "CANNOT_UP_CAST_DATATYPE")
+    assert(e.getMessageParameters.get("expression") == "k")
+  }
+
+  test("SPARK-63078: cogroup with a NULL key that the optimizer finds the left side never has") {
+    // The key of the left side is nullable once analyzed, so the typed cogroup accepts the two
+    // sides as having the same key schema. Once optimized, it is not nullable, as
+    // IF(1 = 2, NULL, id) folds to id.
+    val left = spark.sql("SELECT IF(1 = 2, NULL, id) AS k, 'l' AS v FROM range(3)")
+    val right = spark.sql("SELECT IF(id = 3, NULL, id) AS k, 'r' AS v FROM range(4)")
+    assert(left.schema("k").nullable)
+    assert(!left.queryExecution.optimizedPlan.output.head.nullable)
+    // The same through an ordinary query: a filter on the joined side of a left outer join lets
+    // the optimizer make it an inner join, so the joined side's key is nullable once analyzed,
+    // but not once optimized.
+    val x = spark.range(3).select($"id".as("x"))
+    val y = spark.sql("SELECT id - 2 AS y FROM range(2)")
+    val joined = x.join(y, x("x") === y("y") + 2, "left_outer").where(y("y") > -100)
+      .select(y("y").as("k"), lit("l").as("v"))
+    assert(joined.schema("k").nullable)
+    assert(!joined.queryExecution.optimizedPlan.output.head.nullable)
+
+    Seq(("true", "200"), ("false", "200"), ("false", "1")).foreach { case (aqe, partitions) =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.SHUFFLE_PARTITIONS.key -> partitions) {
+        val boxed = left.groupBy("k").as[java.lang.Long, (java.lang.Long, String)]
+          .cogroup(right.groupBy("k").as[java.lang.Long, (java.lang.Long, String)]) {
+            (key, left, right) => Iterator((String.valueOf(key), left.size, right.size))
+          }
+        checkDatasetUnorderly(boxed, ("null", 0, 1), ("0", 1, 1), ("1", 1, 1), ("2", 1, 1))
+
+        // Read as 0, the NULL key would sort after the negative keys of the left side, and
+        // split their groups in two.
+        val negative = spark.sql("SELECT IF(1 = 2, NULL, id - 2) AS k, 'l' AS v FROM range(2)")
+          .groupBy("k").as[java.lang.Long, (java.lang.Long, String)]
+          .cogroup(spark.sql("SELECT IF(id = 2, NULL, id - 2) AS k, 'r' AS v FROM range(3)")
+            .groupBy("k").as[java.lang.Long, (java.lang.Long, String)]) {
+            (key, left, right) => Iterator((String.valueOf(key), left.size, right.size))
+          }
+        checkDatasetUnorderly(negative, ("null", 0, 1), ("-2", 1, 1), ("-1", 1, 1))
+        val outerJoin = joined.groupBy("k").as[java.lang.Long, (java.lang.Long, String)]
+          .cogroup(spark.sql("SELECT IF(id = 2, NULL, id - 2) AS k, 'r' AS v FROM range(3)")
+            .groupBy("k").as[java.lang.Long, (java.lang.Long, String)]) {
+            (key, left, right) => Iterator((String.valueOf(key), left.size, right.size))
+          }
+        checkDatasetUnorderly(outerJoin, ("null", 0, 1), ("-2", 1, 1), ("-1", 1, 1))
+
+        // A key of a primitive type cannot hold the NULL key, whichever side it comes from.
+        val primitive = left.groupBy("k").as[Long, (java.lang.Long, String)]
+          .cogroup(right.groupBy("k").as[Long, (java.lang.Long, String)]) {
+            (key, left, right) => Iterator((key, left.size, right.size))
+          }
+        checkError(
+          exception = intercept[SparkRuntimeException](primitive.collect()),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          sqlState = "42000",
+          parameters = Map("walkedTypePath" -> "\n- root class: \"long\"\n"))
+
+        // Neither can a field of a primitive type, which a case class reads by name.
+        val primitiveField = left.groupBy("k").as[CoGroupLongKey, (java.lang.Long, String)]
+          .cogroup(right.groupBy("k").as[CoGroupLongKey, (java.lang.Long, String)]) {
+            (key, left, right) => Iterator((key.k, left.size, right.size))
+          }
+        checkError(
+          exception = intercept[SparkRuntimeException](primitiveField.collect()),
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          sqlState = "42000",
+          parameters = Map("walkedTypePath" -> ("\n- field (class: \"long\", name: \"k\")\n" +
+            s"- root class: \"${classOf[CoGroupLongKey].getName}\"\n")))
+      }
+    }
+  }
+
   test("SPARK-34806: observation on datasets") {
     val namedObservation = Observation("named")
     val unnamedObservation = Observation()
@@ -3260,6 +3380,8 @@ case class ValueClass(i: Int) extends AnyVal
 case class ValueClassContainer(v: ValueClass)
 
 case class Bar(a: Int)
+
+case class CoGroupLongKey(k: Long)
 
 object AssertExecutionId {
   def apply(id: Long): Long = {

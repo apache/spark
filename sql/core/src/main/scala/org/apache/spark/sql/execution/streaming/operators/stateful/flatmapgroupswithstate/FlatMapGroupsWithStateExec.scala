@@ -326,8 +326,8 @@ trait FlatMapGroupsWithStateExecBase
 
       // Create a CoGroupedIterator that will group the two iterators together for every
       // key group.
-      new CoGroupedIterator(
-          groupedChildDataIter, groupedInitialStateIter, groupingAttributes).flatMap {
+      new CoGroupedIterator(groupedChildDataIter, groupedInitialStateIter, groupingAttributes,
+          initialStateGroupAttrs).flatMap {
         case (keyRow, valueRowIter, initialStateRowIter) =>
           val keyUnsafeRow = keyRow.asInstanceOf[UnsafeRow]
           var foundInitialStateForKey = false
@@ -453,9 +453,15 @@ case class FlatMapGroupsWithStateExec(
 
   override def createInputProcessor(
       store: StateStore): InputProcessor = new InputProcessor(store) {
-    // Converters for translating input keys, values, output data between rows and Java objects
-    private val getKeyObj =
-      ObjectOperator.deserializeRowToObject(keyDeserializer, groupingAttributes)
+    // Converters for translating input keys, values, output data between rows and Java objects.
+    // A key may come from the initial state, so read it with the attributes of both. That holds
+    // in later batches too, where `hasInitialState` is false but the state store still holds the
+    // initial state's keys. Without an initial state, `initialStateGroupAttrs` are the grouping
+    // attributes, also for a query restarted without the initial state whose store still holds
+    // its keys; then nothing is merged, and a key is read with the grouping attributes as they
+    // are.
+    private val getKeyObj = ObjectOperator.deserializeRowToObject(keyDeserializer,
+      CoGroupedIterator.keyAttributes(groupingAttributes, initialStateGroupAttrs))
     private val getValueObj =
       ObjectOperator.deserializeRowToObject(valueDeserializer, dataAttributes)
     private val getOutputRow = ObjectOperator.wrapObjectToRow(outputObjectType)
