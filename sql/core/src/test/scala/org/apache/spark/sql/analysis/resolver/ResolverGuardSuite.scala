@@ -394,6 +394,20 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
     }
   }
 
+  test("Row value comparisons") {
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t (a INT, b INT) USING parquet")
+        checkResolverGuard("SELECT * FROM t WHERE (a, b) = (1, 2)")
+        checkResolverGuard("SELECT * FROM t WHERE (a, b) < (1, 2)")
+      }
+    }
+    // A call that the parser did not emit for a row value is a non-builtin function.
+    checkResolverGuard(
+      "SELECT row_value_lt(1, 2, 3, 4)",
+      unsupportedReason = Some("non-builtin function"))
+  }
+
   test("UDF in a database with the same name as a built-in function") {
     withDatabase("upper") {
       sql("CREATE DATABASE IF NOT EXISTS upper")

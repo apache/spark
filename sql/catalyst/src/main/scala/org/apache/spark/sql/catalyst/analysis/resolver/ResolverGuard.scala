@@ -706,7 +706,8 @@ class ResolverGuard(
    *     qualifications but not yet supported by the single-pass resolver.
    *   - Subset of built-in functions defined in:
    *     - [[ResolverGuard.UNSUPPORTED_FUNCTION_NAMES]]
-   *   - Non-builtin functions, see [[isBuiltinFunction]].
+   *   - Non-builtin functions, see [[isBuiltinFunction]], except the internal functions the parser
+   *     compares row values with (see [[RowValueComparison]]).
    */
   private def checkUnresolvedFunction(unresolvedFunction: UnresolvedFunction) = {
     val nameParts = unresolvedFunction.nameParts
@@ -715,6 +716,9 @@ class ResolverGuard(
       // Unqualified: reject if unsupported, else non-builtin or check children (same as master)
       if (isUnsupportedFunction(funcName)) {
         Some(s"unsupported function ${funcName}")
+      } else if (unresolvedFunction.isInternal &&
+          RowValueComparison.functionNames.contains(funcName)) {
+        unresolvedFunction.children.collectFirst { case CheckExpression(reason) => reason }
       } else if (!isBuiltinFunction(funcName)) {
         Some("non-builtin function")
       } else {

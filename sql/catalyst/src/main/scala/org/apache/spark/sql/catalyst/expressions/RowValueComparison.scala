@@ -18,8 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.catalyst.optimizer.MemoizeSimpleCaseOperand
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType, StringType, TimestampLTZNanosType, TimestampType}
@@ -41,10 +40,11 @@ import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType, StringTy
  * `10 / x` in `x = 0 OR (10 / x, b) < (5, 1)`.
  *
  * The IF form reads every field but the last more than once, and two reads of a nondeterministic
- * field can disagree. So when such a field is nondeterministic, `comparison` reads the fields
- * through a [[With]], and [[RowValueComparisonOnce]] evaluates it in place, reading each field at
- * most once. Left in the plan, the `With` would be computed by `RewriteWithExpression` in a project
- * below the operator: out of any lambda or short-circuiting parent.
+ * field can disagree. So when such a field is nondeterministic, `comparison` reads the
+ * nondeterministic fields of the pairs before the last through a [[With]], and the replacement is
+ * that `With` marked with `MemoizeSimpleCaseOperand.READ_IN_PLACE`, which `RewriteWithExpression`
+ * leaves where it is. It is evaluated in place, so each of those fields is read at most once, and
+ * only when the comparison reaches it, also under a lambda or a short-circuiting parent.
  *
  * The parser builds this expression through the internal function registry, so that it is created
  * over resolved fields, after any star field is expanded.
@@ -64,7 +64,10 @@ case class RowValueComparison private (
   override def foldable: Boolean = comparison.foldable
 
   override lazy val replacement: Expression = comparison match {
-    case fieldsReadOnce: With => RowValueComparisonOnce(fieldsReadOnce)
+    case fieldsReadOnce: With =>
+      val inPlace = fieldsReadOnce.copy()
+      inPlace.setTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE, ())
+      inPlace
     case other => other
   }
 
@@ -101,6 +104,10 @@ object RowValueComparison {
   val fieldEqualityFunctionName = "row_value_field_eq"
 
   val symbols: Set[String] = Set("=", "<>") ++ orderingFunctionNames.keySet
+
+  /** Every internal function name above. */
+  val functionNames: Set[String] = orderingFunctionNames.values.toSet ++ Set(
+    compareRowsFunctionName, isNullFunctionName, isNotNullFunctionName, fieldEqualityFunctionName)
 
   /**
    * `l = r` for a pair of row value fields, coerced as an ordering of the pair is, so that every
@@ -167,19 +174,21 @@ object RowValueComparison {
         val leadingNondeterministic = left.init.exists(!_.deterministic) ||
           right.init.exists(!_.deterministic)
         if (leadingNondeterministic) {
-          // A literal field is left in place: reading it again is harmless, and type coercion
-          // compares an integral field with a decimal literal exactly only when it sees the
-          // literal (see `DecimalPrecisionTypeCoercion`). Any other field, even a foldable one
-          // such as current_timestamp(), stays a child, which the optimizer may rewrite.
+          // Only the nondeterministic fields of the pairs before the last, which the IF form reads
+          // more than once, are read through the `With`. Every other field is left in place,
+          // where reading it again is harmless and the rules that need to see the field do: the
+          // padding of a CHAR column, the exact comparison of an integral field with a decimal
+          // literal (see `DecimalPrecisionTypeCoercion`), and the rewrite of a special datetime
+          // string such as 'today'.
           val fields = left ++ right
-          With(fields.filterNot(_.isInstanceOf[Literal]): _*) { refs =>
-            val readOnce = refs.iterator
-            val (leftFields, rightFields) = fields
-              .map {
-                case literal: Literal => literal
-                case _ => readOnce.next()
-              }
-              .splitAt(left.length)
+          val degree = left.length
+          val readOnce = fields.indices.filter { i =>
+            i % degree != degree - 1 && !fields(i).deterministic
+          }
+          With(readOnce.map(fields): _*) { refs =>
+            val refOf = readOnce.zip(refs).toMap
+            val (leftFields, rightFields) =
+              fields.indices.map(i => refOf.getOrElse(i, fields(i))).splitAt(degree)
             lexicographic(symbol, leftFields, rightFields)
           }
         } else {
@@ -189,9 +198,8 @@ object RowValueComparison {
     new RowValueComparison(symbol, left, right, comparison)
   }
 
-  // TODO: a deterministic leading field is evaluated again when its pair is not less; comparing
-  // every row with RowValueComparisonOnce would remove that cost, but would give up code
-  // generation and subexpression elimination for the common case.
+  // TODO: a deterministic leading field is evaluated again when its pair is not less, while a
+  // nondeterministic one is read once through the `With` that `apply` builds.
   private def lexicographic(
       symbol: String,
       left: Seq[Expression],
@@ -285,66 +293,5 @@ object RowValueComparison {
   private[expressions] def format(
       symbol: String, left: Seq[String], right: Seq[String]): String = {
     s"(${left.mkString("(", ", ", ")")} $symbol ${right.mkString("(", ", ", ")")})"
-  }
-}
-
-/**
- * Evaluates the analyzed comparison of a [[RowValueComparison]] whose fields are read through a
- * [[With]], with each field evaluated at most once and only when the comparison reads it, as the
- * `With` would evaluate it in place. The fields are the children, so they are bound and
- * initialized like any input; `comparison` reads them from a row of lazily evaluated fields and
- * holds no other input. It is not a child, so no rule moves the fields out of it.
- */
-case class RowValueComparisonOnce private (
-    fields: Seq[Expression],
-    comparison: Expression,
-    override val nullable: Boolean)
-  extends Expression with CodegenFallback {
-
-  override def children: Seq[Expression] = fields
-  override def dataType: DataType = BooleanType
-
-  override def eval(input: InternalRow): Any =
-    comparison.eval(new RowValueComparisonOnce.LazyFields(fields, input))
-
-  override def toString: String = s"row_value_comparison(${fields.mkString(", ")}, $comparison)"
-
-  override protected def withNewChildrenInternal(
-      newChildren: IndexedSeq[Expression]): RowValueComparisonOnce = copy(fields = newChildren)
-}
-
-object RowValueComparisonOnce {
-  def apply(fieldsReadOnce: With): RowValueComparisonOnce = {
-    val ordinals = fieldsReadOnce.defs.map(_.id).zipWithIndex.toMap
-    val comparison = fieldsReadOnce.child.transformDown {
-      case ref: CommonExpressionRef if ordinals.contains(ref.id) =>
-        BoundReference(ordinals(ref.id), ref.dataType, nullable = true)
-      // `comparison` is not a child, so the optimizer will not replace these in it.
-      case replaceable: RuntimeReplaceable => replaceable.replacement
-    }
-    new RowValueComparisonOnce(
-      fieldsReadOnce.defs.map(_.child), comparison, fieldsReadOnce.child.nullable)
-  }
-
-  /** The fields of one row, each evaluated the first time it is read. */
-  private class LazyFields(fields: Seq[Expression], input: InternalRow)
-    extends BaseGenericInternalRow {
-    private val values = new Array[Any](fields.length)
-    private val evaluated = new Array[Boolean](fields.length)
-
-    override protected def genericGet(ordinal: Int): Any = {
-      if (!evaluated(ordinal)) {
-        values(ordinal) = fields(ordinal).eval(input)
-        evaluated(ordinal) = true
-      }
-      values(ordinal)
-    }
-
-    override def numFields: Int = fields.length
-    override def setNullAt(i: Int): Unit = throw SparkException.internalError("read-only row")
-    override def update(i: Int, value: Any): Unit =
-      throw SparkException.internalError("read-only row")
-    override def copy(): GenericInternalRow =
-      new GenericInternalRow(Array.tabulate(numFields)(genericGet))
   }
 }

@@ -25,7 +25,7 @@ import java.nio.file.{Files, Paths}
 import java.sql.{Date, Timestamp}
 import java.time.{Duration, Period}
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import scala.collection.mutable
 
@@ -33,7 +33,7 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CodegenObjectFactoryMode, GenericRow, Hex, Rand}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CodegenObjectFactoryMode, GenericRow, Hex, Rand, ScalaUDF}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
@@ -42,7 +42,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LogicalPlan, Pro
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, SortExec, UnionExec}
+import org.apache.spark.sql.execution.{CommandResultExec, FilterExec, OneRowRelationExec, SortExec, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -5789,16 +5789,42 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       }
     }
 
-    // A nondeterministic leading field is read once, also in a lambda, so the comparison holds
-    // for every element: (v, 0) < (true, 1) is true for any boolean v.
+    // A nondeterministic leading field is read once per row, also in a lambda. next_call()
+    // returns how many times the task called it before, so one read per row gives each row its
+    // id and each element its value, and the comparison holds for all of them; a second read
+    // would return a larger value and make it false.
     assert(sql("SELECT (rand(), id) < (0.5D, 3L) FROM range(1)").queryExecution.optimizedPlan
       .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length == 1)
-    checkAnswer(
-      sql("SELECT size(filter(sequence(1, 1000), x -> (rand() + x * 0 > 0.5, 0) < (true, 1)))"),
-      Row(1000))
+    withUserDefinedFunction("next_call" -> true) {
+      val calls = new AtomicLong()
+      spark.udf.register("next_call", udf(() => calls.getAndIncrement()).asNondeterministic())
+      Seq(
+        "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (next_call(), 0) < (id, 1)",
+        "SELECT size(filter(sequence(0L, 999L), x -> (next_call(), 0) < (x, 1))) " +
+          "FROM range(0, 1, 1, 1)").foreach { query =>
+        val df = sql(query)
+        // The plan holds one next_call(), so the comparison reads it through one definition.
+        assert(df.queryExecution.optimizedPlan.flatMap(
+          _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
+        checkAnswer(df, Row(1000))
+      }
+    }
+    // A nondeterministic last field: (0, v) <= (0, true) holds for any boolean v.
     checkAnswer(
       sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
       Row(1000))
+    // The comparison is generated with its operator, so the filter stays in whole-stage codegen.
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      val plan = sql("SELECT id FROM range(10) WHERE (rand(0), id) < (0.5D, 3L)")
+        .queryExecution.executedPlan
+      assert(plan.exists(_.isInstanceOf[FilterExec]), plan)
+      assert(plan.exists {
+        case stage: WholeStageCodegenExec => stage.child.exists(_.isInstanceOf[FilterExec])
+        case _ => false
+      }, plan)
+    }
     // It is still compared field by field: the equal first fields leave a NULL field to decide.
     checkAnswer(
       sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
@@ -5841,8 +5867,6 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             "(1, CAST(NULL AS INT)) < (100000000000000000000, 0)"),
           Row(null, null, true) :: Nil,
           checkToRDD = false)
-        // `=` would compare these as timestamps and `<` compares them as strings; a leading pair
-        // is equal only when it is under the ordering, so '2024-01-02' is less.
         // An integral field and a fractional decimal literal are never equal, as the orderings
         // find, and a nondeterministic leading field keeps the literal visible to coercion.
         QueryTest.checkAnswer(
@@ -5851,7 +5875,8 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             "FROM range(1)"),
           Row(false, true, null, true) :: Nil,
           checkToRDD = false)
-        // A foldable field read once still takes the query's start time.
+        // A foldable field beside a nondeterministic leading field still takes the query's start
+        // time.
         QueryTest.checkAnswer(
           sql("SELECT (rand(0) * 0, current_timestamp()) > (0D, start_ts), " +
             "(rand(0) * 0, current_timestamp()) <= (0D, start_ts) " +
@@ -5861,6 +5886,8 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         withSQLConf(
             SQLConf.ANSI_ENABLED.key -> "false",
             SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+          // `=` would compare these as timestamps and `<` compares them as strings; a leading
+          // pair is equal only when it is under the ordering, so '2024-01-02' is less.
           QueryTest.checkAnswer(
             sql("SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
               "('2024-01-02', 1) >= (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
@@ -5875,6 +5902,46 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             Row(false, true, true) :: Nil,
             checkToRDD = false)
         }
+      }
+    }
+  }
+
+  /**
+   * `query`, after checking that each of its `comparisons` row value comparisons reads its rand()
+   * through one definition, so that it takes the read-once path.
+   */
+  private def rowValuesReadOnce(query: String, comparisons: Int): DataFrame = {
+    val df = sql(query)
+    val plan = df.queryExecution.optimizedPlan
+    assert(plan.flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length ==
+      comparisons, plan)
+    df
+  }
+
+  test("SPARK-62678: a CHAR field beside a nondeterministic leading field is padded") {
+    // 'a  ' equals 'a', as in a scalar comparison, so the NULL field after it decides.
+    withSQLConf(
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false") {
+      withTable("row_value_char") {
+        sql("CREATE TABLE row_value_char (c CHAR(3), b INT) USING parquet")
+        sql("INSERT INTO row_value_char VALUES ('a', NULL)")
+        checkAnswer(
+          rowValuesReadOnce("SELECT c > 'a', (rand() * 0, c) > (0, 'a'), " +
+            "(rand() * 0, c, b) < (0, 'a', 5) FROM row_value_char", comparisons = 2),
+          Row(false, false, null))
+      }
+    }
+  }
+
+  test("SPARK-62678: a special datetime string beside a nondeterministic leading field") {
+    // 'today' means the current date, as in a scalar comparison, with ANSI off and on.
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        checkAnswer(
+          rowValuesReadOnce("SELECT (rand(0) * 0, current_date()) <= (0D, 'today'), " +
+            "(rand(0) * 0, current_date()) > (0D, 'today')", comparisons = 2),
+          Row(true, false))
       }
     }
   }

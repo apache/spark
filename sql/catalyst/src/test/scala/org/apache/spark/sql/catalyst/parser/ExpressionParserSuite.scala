@@ -624,7 +624,7 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("((a, b), c) = ((x, y), z)",
       eq(CreateStruct(Seq($"a", $"b")), CreateStruct(Seq($"x", $"y"))) && eq($"c", $"z"))
 
-    // Null-safe equality, different degrees, star fields and STRUCT-typed values compare structs.
+    // Null-safe equality, different degrees and STRUCT-typed values compare structs.
     assertEqual("(a, b) <=> (x, y)",
       CreateStruct(Seq($"a", $"b")) <=> CreateStruct(Seq($"x", $"y")))
     assertEqual("(a, b) = (x, y, z)",
@@ -638,6 +638,8 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("(x, y) <> (t.*, c)", compareRows("<>", CreateStruct(Seq($"x", $"y")), starRow))
     assertEqual("(t.*, c) < (x, y, z)",
       compareRows("<", starRow, CreateStruct(Seq($"x", $"y", $"z"))))
+    assertEqual("(t.*, c) <= (x, y)", compareRows("<=", starRow, CreateStruct(Seq($"x", $"y"))))
+    assertEqual("(t.*, c) > (x, y)", compareRows(">", starRow, CreateStruct(Seq($"x", $"y"))))
     assertEqual("(t.*, c) <=> (x, y)", starRow <=> CreateStruct(Seq($"x", $"y")))
     assertEqual("s = (x, y)", $"s" === CreateStruct(Seq($"x", $"y")))
     assertEqual("struct(a, b) < struct(x, y)",

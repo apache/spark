@@ -69,6 +69,7 @@ SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER 
 SELECT id, (r.*, 0) = (2, 1, 2, 0), (r.*, 0) <> (2, 1, 2, 0), (r.*, 0) < (2, 1, 3, 0),
   (r.*, 0) >= (1, 1, 5, 0)
 FROM row_values r ORDER BY id;
+SELECT id, (r.*, 0) <= (2, 1, 2, 0), (r.*, 0) > (2, 1, 2, 0) FROM row_values r ORDER BY id;
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2);
 SELECT id FROM row_values r WHERE (r.*, 0) < (1, 2);
 
@@ -85,6 +86,9 @@ SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) IS NULL, (t.* EXCEPT (a), t.* EXCEPT 
   (t.* EXCEPT (a), t.* EXCEPT (a)) = (t.* EXCEPT (a), t.* EXCEPT (a)),
   (t.* EXCEPT (a), t.* EXCEPT (a)) < (t.* EXCEPT (a), t.* EXCEPT (a))
 FROM row_value_one t ORDER BY a;
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) <= (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) > (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a;
 
 -- A NULL field stays unknown when coercion folds its comparison, here an INT against a decimal
 -- beyond the BIGINT range, in a leading and in the final position.
@@ -93,6 +97,8 @@ SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
   (0, CAST(NULL AS INT)) < (0, 100000000000000000000),
   (0, CAST(NULL AS INT)) > (0, -100000000000000000000),
   (1, 0) < (100000000000000000000, 0), (0, 1) > (0, -100000000000000000000);
+SELECT (100000000000000000000, 0) > (CAST(NULL AS INT), 0),
+  (-100000000000000000000, 0) < (CAST(NULL AS INT), 0);
 SELECT id, (w, b) < (100000000000000000000, 0), (w, b) <= (1, 100000000000000000000),
   (w, b) > (-100000000000000000000, 0)
 FROM row_values ORDER BY id;
@@ -107,11 +113,13 @@ SELECT id, (id, 0) = (1E-30BD, 0), (id, 0) <> (1E-30BD, 0), (id, 0) < (1E-30BD, 
   (0, id) = (0, -1E-30BD), (id, 0) = (1.000000000000000000000000000000BD, 0), id = 1E-30BD
 FROM range(2) ORDER BY id;
 SELECT (CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (CAST(NULL AS BIGINT), 1) = (1E-30BD, 0);
+SELECT id, (1E-30BD, 0) = (id, 0) FROM range(2) ORDER BY id;
+SELECT (1E-30BD, 0) = (CAST(NULL AS BIGINT), 0);
 SELECT (0D, id) < (0D, 1E-30BD), (rand(0) * 0, id) < (0D, 1E-30BD),
   (rand(0) * 0, id) >= (0D, 1E-30BD), (rand(0) * 0, id, 0) <= (0D, 0, -1E-30BD)
 FROM range(1);
--- A foldable field read once still takes the query's start time, as current_timestamp() does
--- everywhere else in the query.
+-- A foldable field beside a nondeterministic leading field still takes the query's start time,
+-- as current_timestamp() does everywhere else in the query.
 SELECT (rand(0) * 0, current_timestamp()) > (0D, start_ts),
   (rand(0) * 0, current_timestamp()) <= (0D, start_ts),
   (rand(0) * 0, current_timestamp(), 1) < (0D, start_ts, 2)
@@ -135,7 +143,7 @@ RESET spark.sql.legacy.typeCoercion.datetimeToString.enabled;
 RESET spark.sql.ansi.enabled;
 
 -- The legacy configuration compares row values as structs.
-SET spark.sql.legacy.rowValueComparison.asStruct=true;
+SET spark.sql.legacy.compareRowValuesAsStructs=true;
 SELECT id FROM row_values WHERE (w, b) < (1, 3) ORDER BY id;
 SELECT id FROM row_values WHERE (w, b) <> (1, 2) ORDER BY id;
 SELECT id, (w, b) = (1, 2) FROM row_values ORDER BY id;
@@ -149,7 +157,7 @@ SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
   s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
   s = named_struct('w', 1, 'b', CAST(NULL AS INT)), s IS NULL, s IS NOT NULL
 FROM row_structs ORDER BY id;
-SET spark.sql.legacy.rowValueComparison.asStruct=false;
+SET spark.sql.legacy.compareRowValuesAsStructs=false;
 
 DROP TABLE row_value_one;
 DROP TABLE row_structs;

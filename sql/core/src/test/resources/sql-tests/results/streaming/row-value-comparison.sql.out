@@ -178,11 +178,11 @@ struct<l_id:int,r_id:int>
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=true
+SET spark.sql.legacy.compareRowValuesAsStructs=true
 -- !query schema
 struct<key:string,value:string>
 -- !query output
-spark.sql.legacy.rowValueComparison.asStruct	true
+spark.sql.legacy.compareRowValuesAsStructs	true
 
 
 -- !query
@@ -267,11 +267,11 @@ struct<l_id:int,r_id:int>
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=false
+SET spark.sql.legacy.compareRowValuesAsStructs=false
 -- !query schema
 struct<key:string,value:string>
 -- !query output
-spark.sql.legacy.rowValueComparison.asStruct	false
+spark.sql.legacy.compareRowValuesAsStructs	false
 
 
 -- !query

@@ -52,7 +52,7 @@ REFRESH FLOW streaming_sql_golden_row_value_join_flow;
 SELECT * FROM streaming_sql_golden_row_value_join_sink ORDER BY l_id, r_id;
 
 -- The legacy configuration compares row values as structs.
-SET spark.sql.legacy.rowValueComparison.asStruct=true;
+SET spark.sql.legacy.compareRowValuesAsStructs=true;
 
 CREATE TABLE streaming_sql_golden_row_value_legacy_sink (
   id INT, eq BOOLEAN, lt BOOLEAN, is_null BOOLEAN, not_null BOOLEAN) USING parquet;
@@ -79,7 +79,7 @@ REFRESH FLOW streaming_sql_golden_row_value_legacy_join_flow;
 
 SELECT * FROM streaming_sql_golden_row_value_legacy_join_sink ORDER BY l_id, r_id;
 
-SET spark.sql.legacy.rowValueComparison.asStruct=false;
+SET spark.sql.legacy.compareRowValuesAsStructs=false;
 
 DROP TABLE streaming_sql_golden_row_value_source;
 DROP TABLE streaming_sql_golden_row_value_sink;

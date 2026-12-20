@@ -3911,8 +3911,9 @@ class AstBuilder extends DataTypeAstBuilder
 
   /**
    * Whether `ctx` is in the MATCH_CONDITION of an ASOF JOIN, which orders its operands as structs,
-   * so row values anywhere in it keep the struct comparison and null test. A subquery in it is a
-   * query of its own, and its ON clause compares row values field by field.
+   * so row values anywhere in it keep the struct comparison and null test. The ASOF JOIN's ON
+   * clause, and a subquery in the match condition, which is a query of its own, compare row values
+   * field by field.
    */
   private def isInAsOfMatchCondition(ctx: ParserRuleContext): Boolean = {
     var child: ParserRuleContext = ctx

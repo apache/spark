@@ -162,9 +162,9 @@ Sort [l_id#x ASC NULLS FIRST, r_id#x ASC NULLS FIRST], true
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=true
+SET spark.sql.legacy.compareRowValuesAsStructs=true
 -- !query analysis
-SetCommand (spark.sql.legacy.rowValueComparison.asStruct,Some(true))
+SetCommand (spark.sql.legacy.compareRowValuesAsStructs,Some(true))
 
 
 -- !query
@@ -240,9 +240,9 @@ Sort [l_id#x ASC NULLS FIRST, r_id#x ASC NULLS FIRST], true
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=false
+SET spark.sql.legacy.compareRowValuesAsStructs=false
 -- !query analysis
-SetCommand (spark.sql.legacy.rowValueComparison.asStruct,Some(false))
+SetCommand (spark.sql.legacy.compareRowValuesAsStructs,Some(false))
 
 
 -- !query

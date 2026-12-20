@@ -9334,7 +9334,7 @@ object SQLConf {
       .createWithDefault(false)
 
   val LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT =
-    buildConf("spark.sql.legacy.rowValueComparison.asStruct")
+    buildConf("spark.sql.legacy.compareRowValuesAsStructs")
       .internal()
       .doc("When true, comparisons between row value constructors such as (a, b) < (1, 2), " +
         "and (a, b) IS [NOT] NULL, treat the row as a struct, so a NULL field compares as a " +

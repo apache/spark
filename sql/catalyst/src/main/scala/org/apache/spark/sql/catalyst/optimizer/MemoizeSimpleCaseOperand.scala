@@ -49,7 +49,10 @@ import org.apache.spark.sql.internal.SQLConf
  * other's.
  */
 object MemoizeSimpleCaseOperand extends Rule[LogicalPlan] {
-  /** Marks each `With` this rule builds. */
+  /**
+   * Marks each `With` this rule builds, and the `With` that replaces a row value ordering whose
+   * leading field is nondeterministic (see `RowValueComparison`).
+   */
   val READ_IN_PLACE = TreeNodeTag[Unit]("read_in_place")
 
   override def apply(plan: LogicalPlan): LogicalPlan = {

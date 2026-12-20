@@ -346,6 +346,17 @@ struct<id:int,((id, w, b, 0) = (2, 1, 2, 0)):boolean,((id, w, b, 0) <> (2, 1, 2,
 
 
 -- !query
+SELECT id, (r.*, 0) <= (2, 1, 2, 0), (r.*, 0) > (2, 1, 2, 0) FROM row_values r ORDER BY id
+-- !query schema
+struct<id:int,((id, w, b, 0) <= (2, 1, 2, 0)):boolean,((id, w, b, 0) > (2, 1, 2, 0)):boolean>
+-- !query output
+1	true	false
+2	true	false
+3	false	true
+4	false	true
+
+
+-- !query
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2)
 -- !query schema
 struct<>
@@ -442,6 +453,17 @@ NULL	false	true	true	false
 
 
 -- !query
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) <= (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) > (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a
+-- !query schema
+struct<a:int,(named_struct() <= named_struct()):boolean,(named_struct() > named_struct()):boolean>
+-- !query output
+NULL	true	false
+1	true	false
+
+
+-- !query
 SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
   (CAST(NULL AS INT), 0) >= (-100000000000000000000, 0),
   (0, CAST(NULL AS INT)) < (0, 100000000000000000000),
@@ -451,6 +473,15 @@ SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
 struct<((CAST(NULL AS INT), 0) < (100000000000000000000, 0)):boolean,((CAST(NULL AS INT), 0) >= (-100000000000000000000, 0)):boolean,((0, CAST(NULL AS INT)) < (0, 100000000000000000000)):boolean,((0, CAST(NULL AS INT)) > (0, -100000000000000000000)):boolean,((1, 0) < (100000000000000000000, 0)):boolean,((0, 1) > (0, -100000000000000000000)):boolean>
 -- !query output
 NULL	NULL	NULL	NULL	true	true
+
+
+-- !query
+SELECT (100000000000000000000, 0) > (CAST(NULL AS INT), 0),
+  (-100000000000000000000, 0) < (CAST(NULL AS INT), 0)
+-- !query schema
+struct<((100000000000000000000, 0) > (CAST(NULL AS INT), 0)):boolean,((-100000000000000000000, 0) < (CAST(NULL AS INT), 0)):boolean>
+-- !query output
+NULL	NULL
 
 
 -- !query
@@ -493,6 +524,23 @@ SELECT (CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (CAST(NULL AS BIGINT), 1) = (1E
 struct<((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (0 = 0)):boolean,((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (1 = 0)):boolean>
 -- !query output
 NULL	false
+
+
+-- !query
+SELECT id, (1E-30BD, 0) = (id, 0) FROM range(2) ORDER BY id
+-- !query schema
+struct<id:bigint,((IF((id IS NULL), NULL, false)) AND (0 = 0)):boolean>
+-- !query output
+0	false
+1	false
+
+
+-- !query
+SELECT (1E-30BD, 0) = (CAST(NULL AS BIGINT), 0)
+-- !query schema
+struct<((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (0 = 0)):boolean>
+-- !query output
+NULL
 
 
 -- !query
@@ -573,11 +621,11 @@ struct<>
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=true
+SET spark.sql.legacy.compareRowValuesAsStructs=true
 -- !query schema
 struct<key:string,value:string>
 -- !query output
-spark.sql.legacy.rowValueComparison.asStruct	true
+spark.sql.legacy.compareRowValuesAsStructs	true
 
 
 -- !query
@@ -681,11 +729,11 @@ struct<id:int,(s = named_struct(w, 1, b, 2)):boolean,(NOT (s = named_struct(w, 1
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=false
+SET spark.sql.legacy.compareRowValuesAsStructs=false
 -- !query schema
 struct<key:string,value:string>
 -- !query output
-spark.sql.legacy.rowValueComparison.asStruct	false
+spark.sql.legacy.compareRowValuesAsStructs	false
 
 
 -- !query

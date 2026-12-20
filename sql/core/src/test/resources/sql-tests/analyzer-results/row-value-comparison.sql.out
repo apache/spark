@@ -357,6 +357,16 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT id, (r.*, 0) <= (2, 1, 2, 0), (r.*, 0) > (2, 1, 2, 0) FROM row_values r ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, ((id#x, w#x, b#x, 0) <= (2, 1, 2, 0)) AS ((id, w, b, 0) <= (2, 1, 2, 0))#x, ((id#x, w#x, b#x, 0) > (2, 1, 2, 0)) AS ((id, w, b, 0) > (2, 1, 2, 0))#x]
+   +- SubqueryAlias r
+      +- SubqueryAlias spark_catalog.default.row_values
+         +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
+
+
+-- !query
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
@@ -452,6 +462,18 @@ Sort [a#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) <= (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) > (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Project [a#x, (named_struct() <= named_struct()) AS (named_struct() <= named_struct())#x, (named_struct() > named_struct()) AS (named_struct() > named_struct())#x]
+   +- SubqueryAlias t
+      +- SubqueryAlias spark_catalog.default.row_value_one
+         +- Relation spark_catalog.default.row_value_one[a#x] parquet
+
+
+-- !query
 SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
   (CAST(NULL AS INT), 0) >= (-100000000000000000000, 0),
   (0, CAST(NULL AS INT)) < (0, 100000000000000000000),
@@ -459,6 +481,14 @@ SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
   (1, 0) < (100000000000000000000, 0), (0, 1) > (0, -100000000000000000000)
 -- !query analysis
 Project [((cast(null as int), 0) < (100000000000000000000, 0)) AS ((CAST(NULL AS INT), 0) < (100000000000000000000, 0))#x, ((cast(null as int), 0) >= (-100000000000000000000, 0)) AS ((CAST(NULL AS INT), 0) >= (-100000000000000000000, 0))#x, ((0, cast(null as int)) < (0, 100000000000000000000)) AS ((0, CAST(NULL AS INT)) < (0, 100000000000000000000))#x, ((0, cast(null as int)) > (0, -100000000000000000000)) AS ((0, CAST(NULL AS INT)) > (0, -100000000000000000000))#x, ((1, 0) < (100000000000000000000, 0)) AS ((1, 0) < (100000000000000000000, 0))#x, ((0, 1) > (0, -100000000000000000000)) AS ((0, 1) > (0, -100000000000000000000))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT (100000000000000000000, 0) > (CAST(NULL AS INT), 0),
+  (-100000000000000000000, 0) < (CAST(NULL AS INT), 0)
+-- !query analysis
+Project [((100000000000000000000, 0) > (cast(null as int), 0)) AS ((100000000000000000000, 0) > (CAST(NULL AS INT), 0))#x, ((-100000000000000000000, 0) < (cast(null as int), 0)) AS ((-100000000000000000000, 0) < (CAST(NULL AS INT), 0))#x]
 +- OneRowRelation
 
 
@@ -498,6 +528,21 @@ Sort [id#xL ASC NULLS FIRST], true
 SELECT (CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (CAST(NULL AS BIGINT), 1) = (1E-30BD, 0)
 -- !query analysis
 Project [(if (isnull(cast(null as bigint))) null else false AND (0 = 0)) AS ((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (0 = 0))#x, (if (isnull(cast(null as bigint))) null else false AND (1 = 0)) AS ((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (1 = 0))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT id, (1E-30BD, 0) = (id, 0) FROM range(2) ORDER BY id
+-- !query analysis
+Sort [id#xL ASC NULLS FIRST], true
++- Project [id#xL, (if (isnull(id#xL)) null else false AND (0 = 0)) AS ((IF((id IS NULL), NULL, false)) AND (0 = 0))#x]
+   +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT (1E-30BD, 0) = (CAST(NULL AS BIGINT), 0)
+-- !query analysis
+Project [(if (isnull(cast(null as bigint))) null else false AND (0 = 0)) AS ((IF((CAST(NULL AS BIGINT) IS NULL), NULL, false)) AND (0 = 0))#x]
 +- OneRowRelation
 
 
@@ -565,9 +610,9 @@ ResetCommand spark.sql.ansi.enabled
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=true
+SET spark.sql.legacy.compareRowValuesAsStructs=true
 -- !query analysis
-SetCommand (spark.sql.legacy.rowValueComparison.asStruct,Some(true))
+SetCommand (spark.sql.legacy.compareRowValuesAsStructs,Some(true))
 
 
 -- !query
@@ -671,9 +716,9 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
-SET spark.sql.legacy.rowValueComparison.asStruct=false
+SET spark.sql.legacy.compareRowValuesAsStructs=false
 -- !query analysis
-SetCommand (spark.sql.legacy.rowValueComparison.asStruct,Some(false))
+SetCommand (spark.sql.legacy.compareRowValuesAsStructs,Some(false))
 
 
 -- !query
