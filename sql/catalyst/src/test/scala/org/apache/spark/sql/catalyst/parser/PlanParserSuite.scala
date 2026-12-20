@@ -1593,6 +1593,32 @@ class PlanParserSuite extends AnalysisTest {
         stop = 42))
   }
 
+  test("TABLESAMPLE reports overflow in the percentage and repeatable seed") {
+    val percent = "TABLESAMPLE (2147483648 PERCENT)"
+    checkError(
+      exception = parseException(s"SELECT * FROM t $percent"),
+      condition = "INVALID_NUMERIC_LITERAL_RANGE",
+      sqlState = "22003",
+      parameters = Map(
+        "rawStrippedQualifier" -> "2147483648",
+        "minValue" -> Int.MinValue.toString,
+        "maxValue" -> Int.MaxValue.toString,
+        "typeName" -> "int"),
+      context = ExpectedContext(fragment = percent, start = 16, stop = 47))
+
+    val repeatable = "TABLESAMPLE (10 PERCENT) REPEATABLE (9223372036854775808)"
+    checkError(
+      exception = parseException(s"SELECT * FROM t $repeatable"),
+      condition = "INVALID_NUMERIC_LITERAL_RANGE",
+      sqlState = "22003",
+      parameters = Map(
+        "rawStrippedQualifier" -> "9223372036854775808",
+        "minValue" -> Long.MinValue.toString,
+        "maxValue" -> Long.MaxValue.toString,
+        "typeName" -> "bigint"),
+      context = ExpectedContext(fragment = repeatable, start = 16, stop = 72))
+  }
+
   test("SPARK-55978: TABLESAMPLE SYSTEM and BERNOULLI - basic parsing") {
     val sql = "select * from t"
     // SYSTEM produces SampleMethod.System
@@ -2388,6 +2414,20 @@ class PlanParserSuite extends AnalysisTest {
         "r" -> (
           table("t").select($"level").union(table("r").where($"level" < 9).select($"level" + 1)),
           Seq("level"))))
+  }
+
+  test("recursive CTE reports overflow in MAX RECURSION LEVEL") {
+    val sql = "WITH RECURSIVE r MAX RECURSION LEVEL 2147483648 AS (SELECT 1) SELECT * FROM r"
+    checkError(
+      exception = parseException(sql),
+      condition = "INVALID_NUMERIC_LITERAL_RANGE",
+      sqlState = "22003",
+      parameters = Map(
+        "rawStrippedQualifier" -> "2147483648",
+        "minValue" -> Int.MinValue.toString,
+        "maxValue" -> Int.MaxValue.toString,
+        "typeName" -> "int"),
+      context = ExpectedContext(fragment = sql, start = 0, stop = sql.length - 1))
   }
 
   test("statement containing terminal semicolons") {
@@ -3259,14 +3299,14 @@ class PlanParserSuite extends AnalysisTest {
 
     // Test named parameters
     val sql1 = "SELECT :param_1"
-    val ParameterSubstitution(substituted1, _, _, _) = substitutor.substitute(
+    val ParameterSubstitution(substituted1, _, _) = substitutor.substitute(
       sql1, Map("param_1" -> "42"))
     comparePlans(
       parsePlan(substituted1),
       Project(UnresolvedAlias(Literal(42), None) :: Nil, OneRowRelation()))
 
     val sql2 = "SELECT abs(:1Abc)"
-    val ParameterSubstitution(substituted2, _, _, _) = substitutor.substitute(
+    val ParameterSubstitution(substituted2, _, _) = substitutor.substitute(
       sql2, Map("1Abc" -> "123"))
     comparePlans(
       parsePlan(substituted2),
@@ -3278,7 +3318,7 @@ class PlanParserSuite extends AnalysisTest {
         OneRowRelation()))
 
     val sql3 = "SELECT * FROM a LIMIT :limitA"
-    val ParameterSubstitution(substituted3, _, _, _) = substitutor.substitute(
+    val ParameterSubstitution(substituted3, _, _) = substitutor.substitute(
       sql3, Map("limitA" -> "10"))
     comparePlans(
       parsePlan(substituted3),
@@ -3287,14 +3327,14 @@ class PlanParserSuite extends AnalysisTest {
     // Test error cases - invalid parameter syntax should be caught by SubstituteParamsParser
     checkError(
       exception = intercept[org.apache.spark.sql.catalyst.parser.ParseException] {
-        val ParameterSubstitution(substituted, _, _, _) = substitutor.substitute("SELECT :-")
+        val ParameterSubstitution(substituted, _, _) = substitutor.substitute("SELECT :-")
         substituted
       },
       condition = "PARSE_SYNTAX_ERROR",
       parameters = Map("error" -> "'-'", "hint" -> ""))
     checkError(
       exception = intercept[org.apache.spark.sql.catalyst.parser.ParseException] {
-        val ParameterSubstitution(substituted, _, _, _) = substitutor.substitute("SELECT :")
+        val ParameterSubstitution(substituted, _, _) = substitutor.substitute("SELECT :")
         substituted
       },
       condition = "PARSE_SYNTAX_ERROR",
@@ -3326,14 +3366,14 @@ class PlanParserSuite extends AnalysisTest {
 
     // Test positional parameters
     val sql1 = "SELECT ?"
-    val ParameterSubstitution(substituted1, _, _, _) = substitutor.substitute(
+    val ParameterSubstitution(substituted1, _, _) = substitutor.substitute(
       sql1, positionalParams = List("42"))
     comparePlans(
       parsePlan(substituted1),
       Project(UnresolvedAlias(Literal(42), None) :: Nil, OneRowRelation()))
 
     val sql2 = "SELECT abs(?)"
-    val ParameterSubstitution(substituted2, _, _, _) = substitutor.substitute(
+    val ParameterSubstitution(substituted2, _, _) = substitutor.substitute(
       sql2, positionalParams = List("123"))
     comparePlans(
       parsePlan(substituted2),
@@ -3345,7 +3385,7 @@ class PlanParserSuite extends AnalysisTest {
         OneRowRelation()))
 
     val sql3 = "SELECT * FROM a LIMIT ?"
-    val ParameterSubstitution(substituted3, _, _, _) = substitutor.substitute(
+    val ParameterSubstitution(substituted3, _, _) = substitutor.substitute(
       sql3, positionalParams = List("10"))
     comparePlans(
       parsePlan(substituted3),

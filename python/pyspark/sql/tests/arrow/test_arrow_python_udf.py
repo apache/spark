@@ -28,7 +28,7 @@ from pyspark.serializers import read_int
 from pyspark.sql import Row
 from pyspark.sql.functions import col, udf
 from pyspark.sql.pandas.serializers import ArrowStreamSerializer, SpecialLengths
-from pyspark.sql.tests.test_udf import BaseUDFTestsMixin
+from pyspark.sql.tests.test_udf import BaseUDFTestsMixin, FileRefUDFTestsMixin
 from pyspark.sql.types import (
     ArrayType,
     BinaryType,
@@ -58,7 +58,7 @@ if have_pandas:
 @unittest.skipIf(
     not have_pandas or not have_pyarrow, pandas_requirement_message or pyarrow_requirement_message
 )
-class ArrowPythonUDFTestsMixin(BaseUDFTestsMixin):
+class ArrowPythonUDFTestsMixin(BaseUDFTestsMixin, FileRefUDFTestsMixin):
     @unittest.skip("Unrelated test, and it fails when it runs duplicatedly.")
     def test_broadcast_in_udf(self):
         super().test_broadcast_in_udf()

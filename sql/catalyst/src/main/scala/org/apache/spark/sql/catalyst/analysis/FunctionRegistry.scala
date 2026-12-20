@@ -906,7 +906,10 @@ object FunctionRegistry {
     expression[Rank]("rank"),
     expression[DenseRank]("dense_rank"),
     expression[PercentRank]("percent_rank"),
-    expressionBuilder("counter_diff", CounterDiffExpressionBuilder)
+    expressionBuilder("counter_diff", CounterDiffExpressionBuilder),
+    expressionBuilder("interpolate_ffill", InterpolateFFillExpressionBuilder),
+    expressionBuilder("interpolate_bfill", InterpolateBFillExpressionBuilder),
+    expressionBuilder("interpolate_linear", InterpolateLinearExpressionBuilder)
   )
 
   private def generatorExpressions: Seq[FunctionRegistryEntry] = Seq(
@@ -1387,7 +1390,9 @@ object FunctionRegistry {
       if (argSize != 1) {
         throw QueryCompilationErrors.wrongNumArgsError(name, Seq(1), argSize)
       }
-      Cast(args.head, dataType)
+      val cast = Cast(args.head, dataType)
+      cast.setTagValue(Cast.FUNCTION_CAST, ())
+      cast
     }
     val clazz = scala.reflect.classTag[Cast].runtimeClass
     val usage = "_FUNC_(expr) - Casts the value `expr` to the target data type `_FUNC_`."

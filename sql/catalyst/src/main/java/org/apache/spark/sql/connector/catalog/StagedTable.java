@@ -60,6 +60,9 @@ public interface StagedTable extends Table {
    * to {@link Write#reportDriverMetrics()}. Note that these metrics must be included in the
    * supported custom metrics reported by `supportedCustomMetrics` of the
    * {@link StagingTableCatalog} that returned the staged table.
+   * <p>
+   * CREATE TABLE AS SELECT and REPLACE TABLE AS SELECT return the reported
+   * {@code numOutputRows} metric, if any, as their row counts.
    *
    * @return an Array of commit metric values. Throws if the table has not been committed yet.
    */
