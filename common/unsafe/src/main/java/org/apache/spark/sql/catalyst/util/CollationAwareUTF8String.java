@@ -1717,6 +1717,9 @@ public class CollationAwareUTF8String {
     if (delimiter.numBytes() == 0) return new UTF8String[] { string };
     if (string.numBytes() == 0) return new UTF8String[] { UTF8String.EMPTY_UTF8 };
     List<UTF8String> strings = new ArrayList<>();
+    // TODO: Keep the original bytes of input that is not valid UTF-8 in the pieces, as the
+    // UTF8_BINARY split does. The pieces are cut from `toValidString`, which replaces each
+    // ill-formed subsequence with U+FFFD, and re-encoded, so their invalid bytes become EF BF BD.
     String target = string.toValidString(), pattern = delimiter.toValidString();
     StringSearch stringSearch = CollationFactory.getStringSearch(target, pattern, collationId);
     int start = 0, end;

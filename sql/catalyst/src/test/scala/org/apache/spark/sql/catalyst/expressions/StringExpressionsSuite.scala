@@ -388,6 +388,18 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Literal("www.apache.org"), Literal("."), Literal.create(null, IntegerType)), null)
   }
 
+  test("split_part keeps invalid UTF-8 bytes in the part it returns") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    val row = create_row(fromHex("4A6F73E92050E8"))
+    checkEvaluation(SplitPart(s, Literal(" "), Literal(1)), fromHex("4A6F73E9"), row)
+    checkEvaluation(SplitPart(s, Literal(" "), Literal(2)), fromHex("50E8"), row)
+    // The delimiter is a literal string, not a regex.
+    checkEvaluation(
+      SplitPart(s, Literal("."), Literal(2)), fromHex("E8"), create_row(fromHex("E92EE8")))
+  }
+
   test("SPARK-40213: ascii for Latin-1 Supplement characters") {
     // scalastyle:off
     checkEvaluation(Ascii(Literal("¥")), 165, create_row("¥"))
