@@ -9255,6 +9255,17 @@ object SQLConf {
       .checkValue(_ > 0, "The timeout value must be positive")
       .createWithDefault(10L)
 
+  val LEGACY_SCRIPT_TRANSFORMATION_REGEX_FIELD_DELIMITER =
+    buildConf("spark.sql.legacy.scriptTransformation.regexFieldDelimiter")
+      .internal()
+      .doc("When true, script TRANSFORM with ROW FORMAT DELIMITED splits each line of the " +
+        "script output on the FIELDS TERMINATED BY string read as a regular expression, as " +
+        "before Spark 5.0.0. When false, it splits on the string literally, as the input " +
+        "writer joins the fields with it.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val COALESCE_BUCKETS_IN_JOIN_ENABLED =
     buildConf("spark.sql.bucketing.coalesceBucketsInJoin.enabled")
       .doc("When true, if two bucketed tables with the different number of buckets are joined, " +

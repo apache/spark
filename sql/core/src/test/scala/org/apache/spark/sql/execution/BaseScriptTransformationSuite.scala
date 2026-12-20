@@ -651,6 +651,41 @@ abstract class BaseScriptTransformationSuite extends QueryTest {
     }
   }
 
+  test("SPARK-63125: TRANSFORM ROW FORMAT DELIMITED splits output on the field delimiter " +
+    "literally") {
+    withTempView("v") {
+      Seq[(Long, String, Integer)](
+        (101L, "/home", 350), (102L, "/cart", 1200), (103L, "/checkout", null))
+        .toDF("event_id", "page", "duration_ms").createTempView("v")
+      val expected = Seq(
+        Row(101L, "/home", 350), Row(102L, "/cart", 1200), Row(103L, "/checkout", null))
+      // Regex metacharacters alone and inside longer delimiters; ',' and '&' are controls.
+      Seq("|", ".", "$", "*", "^", "||", "a+b", "-|-", "\\\\|", ",", "&").foreach { delimiter =>
+        val rowFormat = "ROW FORMAT DELIMITED FIELDS TERMINATED BY '" + delimiter + "'"
+        withClue(s"delimiter $delimiter: ") {
+          checkAnswer(
+            sql("SELECT TRANSFORM(event_id, page, duration_ms) " + rowFormat +
+              " USING 'cat' AS (event_id BIGINT, page STRING, duration_ms INT) " + rowFormat +
+              " FROM v"),
+            expected)
+          // Without an output schema, the line is split into a key and a value.
+          checkAnswer(
+            sql("SELECT TRANSFORM(event_id, page) " + rowFormat + " USING 'cat' " +
+              rowFormat + " FROM v"),
+            Seq(Row("101", "/home"), Row("102", "/cart"), Row("103", "/checkout")))
+        }
+      }
+      // The legacy config keeps reading the delimiter as a regular expression.
+      withSQLConf(SQLConf.LEGACY_SCRIPT_TRANSFORMATION_REGEX_FIELD_DELIMITER.key -> "true") {
+        val rowFormat = "ROW FORMAT DELIMITED FIELDS TERMINATED BY '|'"
+        checkAnswer(
+          sql(s"SELECT TRANSFORM(event_id, page, duration_ms) $rowFormat " +
+            s"USING 'cat' AS (event_id BIGINT, page STRING, duration_ms INT) $rowFormat FROM v"),
+          Seq(Row(1L, "0", 1), Row(1L, "0", 2), Row(1L, "0", 3)))
+      }
+    }
+  }
+
   test("SPARK-32667: SCRIPT TRANSFORM pad null value to fill column" +
     " when without schema less (no-serde)") {
     val df = Seq(
