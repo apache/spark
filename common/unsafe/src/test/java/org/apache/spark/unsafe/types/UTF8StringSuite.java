@@ -653,8 +653,8 @@ public class UTF8StringSuite {
     assertArrayEquals(fromHexes("E9", "E82C"), fromHex("E92CE82C").split(fromString(","), 2));
     assertArrayEquals(fromHexes("E92CE82C"), fromHex("E92CE82C").split(fromString(","), 1));
     assertArrayEquals(fromHexes("E9E8"), fromHex("E9E8").split(fromString(","), -1));
-    // A positive limit with a regex delimiter that matches after the last piece, with a
-    // zero-width match at the start, and with no match.
+    assertArrayEquals(fromHexes("E9", "E82CFF2C61"),
+      fromHex("E92CE82CFF2C61").split(fromString(","), 2));
     assertArrayEquals(fromHexes("4A6F73E9", "50E9207A"),
       fromHex("4A6F73E9202050E9207A").split(fromString("\\s+"), 2));
     assertArrayEquals(fromHexes("E9", "61E8"), fromHex("E961E8").split(fromString("(?=.)"), 2));
