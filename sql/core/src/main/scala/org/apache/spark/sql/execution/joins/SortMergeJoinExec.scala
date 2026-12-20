@@ -86,9 +86,8 @@ case class SortMergeJoinExec(
         !rightKeys.forall(isNullOnNullPadding(_, right.outputSet))) {
       Nil
     } else {
-      val Seq(leftFirst, rightFirst) = coalescedKeys(leftKeys.zip(rightKeys))
-      leftFirst.zip(rightFirst).map { case (l, r) =>
-        SortOrder(l, Ascending, NullsFirst, Seq(r))
+      coalescedKeys(leftKeys.zip(rightKeys)).transpose.map { alternatives =>
+        SortOrder(alternatives.head, Ascending, NullsFirst, alternatives.tail)
       }
     }
   }

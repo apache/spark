@@ -426,6 +426,44 @@ class FullOuterJoinPartitioningSuite
     }
   }
 
+  test("FULL OUTER hash partitioning and ordering skip incompatible struct field names") {
+    withSQLConf(baseConfs :+ (SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false"): _*) {
+      val left = spark.range(0, 2, 1, 2).selectExpr("named_struct('a', id) AS lk")
+      val right = spark.range(1, 3, 1, 2).selectExpr("named_struct('b', id) AS rk")
+      val df = left.hint("merge").join(right, col("lk") === col("rk"), "full_outer")
+      val join = firstFullOuterJoin(df)
+      assert(join.isInstanceOf[SortMergeJoinExec])
+      assert(join.children.forall(_.outputPartitioning.isInstanceOf[HashPartitioning]))
+      assert(join.outputPartitioning == UnknownPartitioning(numShufflePartitions))
+      assert(join.outputOrdering.isEmpty)
+      checkAnswer(df.localCheckpoint(), Seq(
+        Row(Row(0L), null), Row(Row(1L), Row(1L)), Row(null, Row(2L))))
+    }
+  }
+
+  test("broadcast expansion skips incompatible struct fields in a full outer join key") {
+    withSQLConf(baseConfs ++ Seq(
+        SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false",
+        SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8"): _*) {
+      val left = spark.range(0, 2, 1, 2).selectExpr("named_struct('a', id) AS lk")
+      val right = spark.range(1, 3, 1, 2).selectExpr("named_struct('a', id) AS rk")
+      val dim = spark.range(0, 2).selectExpr("named_struct('b', id) AS dk")
+      // Cache so the inner join's null filter cannot eliminate the full outer join.
+      val joined = left.join(right, col("lk") === col("rk"), "full_outer").cache()
+      try {
+        val df = joined.join(dim.hint("broadcast"), col("lk") === col("dk")).select("dk", "rk")
+        val plan = df.queryExecution.executedPlan
+        val broadcasts = collect(plan) { case j: BroadcastHashJoinExec => j }
+        assert(broadcasts.size == 1 && members(broadcasts.head.outputPartitioning).size == 2)
+        // Only substituting dk for lk would make the partitioning survive this projection.
+        assert(plan.outputPartitioning == UnknownPartitioning(numShufflePartitions), plan)
+        checkAnswer(df.localCheckpoint(), Seq(Row(Row(0L), null), Row(Row(1L), Row(1L))))
+      } finally {
+        joined.unpersist()
+      }
+    }
+  }
+
   test("a null-safe equality keeps the output partitioning unknown") {
     // `a.k <=> b.k` plans as the keys (coalesce(k, 0), isnull(k)), which are 0 and true on a
     // NULL-padded row, so the coalesced key of an unmatched row is not its own key.

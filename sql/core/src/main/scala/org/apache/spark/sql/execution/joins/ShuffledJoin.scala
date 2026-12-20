@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coale
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.DataType
 
 /**
  * Holds common logic for join operators by shuffling two child relations
@@ -270,6 +271,9 @@ trait ShuffledJoin extends JoinCodegenSupport {
 
   /**
    * The coalesced keys of `keyPairs` with every key left first, and with every key right first.
+   * Return no alternatives when the keys compare equal by position but their struct field
+   * names differ. A checkpointed `LogicalRDD` must be able to resolve every `Coalesce`.
+   *
    * For keys that pass `isNullOnNullPadding`, `Coalesce(l, r)` and `Coalesce(r, l)` agree on every
    * output row: a matched row has equal keys, and an unmatched row has a NULL on the other side.
    * The partitioning claim reports only these two uniform orders. A sort merge join can use
@@ -281,6 +285,11 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * checkpointed `LogicalRDD`, though `k` is NULL on the rows padding its side.
    */
   protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
+    val canCoalesce = keyPairs.forall { case (l, r) =>
+      DataType.equalsIgnoreNullability(l.dataType, r.dataType)
+    }
+    if (!canCoalesce) return Nil
+
     def nullable(e: Expression): Expression = e.transform {
       case a: Attribute => a.withNullability(true)
     }
