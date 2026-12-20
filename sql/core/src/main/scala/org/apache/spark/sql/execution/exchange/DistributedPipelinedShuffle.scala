@@ -145,8 +145,16 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
       logSkip(r)
       return plan
     }
+    // Unlike AQE, this rule cannot materialize a blocking boundary within the group.
+    val ids = group.iterator.map(_.id).toSet
+    val policy = plan.session.sessionState.pipelinedExchangePlacementPolicy
+    if (policy.selectSubgroupBarrierIds(ids, plan, isAdaptive = false, conf).exists(ids) ||
+        !group.forall(s => policy.canPipelineExchange(s, plan, isAdaptive = false, conf))) {
+      logSkip("exchange placement policy requires a blocking shuffle")
+      return plan
+    }
     group.foreach(s => s.setTagValue(candidate, s.id))
-    PipelinedShuffleResultExec(plan, group.iterator.map(_.id).toSet)
+    PipelinedShuffleResultExec(plan, ids)
   }
 }
 
