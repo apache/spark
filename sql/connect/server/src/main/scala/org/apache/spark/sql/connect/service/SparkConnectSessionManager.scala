@@ -447,8 +447,9 @@ class SparkConnectSessionManager extends Logging {
    * Used for testing
    */
   private[connect] def invalidateAllSessions(): Unit = {
-    // Holders closed outside the manager are skipped. Any other close failure is rethrown after
-    // the remaining holders are closed and the cache is cleared.
+    // Holders closed outside the manager, or still being closed by another thread, are skipped.
+    // Any other non-fatal close failure is rethrown after the remaining holders are closed and
+    // the cache is cleared.
     var failure: Throwable = null
     sessionStore.forEach((key, sessionHolder) => {
       removeSessionHolder(key)
@@ -457,7 +458,7 @@ class SparkConnectSessionManager extends Logging {
           shutdownSessionHolder(sessionHolder)
         } catch {
           case NonFatal(ex) =>
-            if (failure == null) failure = ex else failure.addSuppressed(ex)
+            if (failure == null) failure = ex else if (ex ne failure) failure.addSuppressed(ex)
         }
       }
     })
@@ -474,9 +475,10 @@ class SparkConnectSessionManager extends Logging {
   }
 
   /**
-   * Used for testing.
+   * Clears the creator and caches `session` as the base session. Used for testing.
    */
   private[connect] def setBaseSessionForTesting(session: SparkSession): Unit = synchronized {
+    baseSessionCreator.set(None)
     _baseSession = Some(session)
   }
 

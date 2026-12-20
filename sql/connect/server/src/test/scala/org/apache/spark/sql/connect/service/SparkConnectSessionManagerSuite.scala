@@ -237,16 +237,20 @@ class SparkConnectSessionManagerSuite extends SharedSparkSession with SharedSpar
       val other = sessionManager.getOrCreateIsolatedSession(
         SessionKey("user", UUID.randomUUID().toString),
         None)
-      // A holder whose close() fails, standing in for a regression in SessionHolder.close().
-      val failing = new SessionHolder("user", UUID.randomUUID().toString, spark.newSession()) {
-        override private[connect] def close(): Unit = throw new IllegalStateException("close")
-      }
-      sessionManager.putSessionForTesting(failing)
+      // Holders whose close() fails, standing in for a regression in SessionHolder.close(). With
+      // two of them, one is always visited after a failure, whatever the visiting order.
+      def failingHolder(): SessionHolder =
+        new SessionHolder("user", UUID.randomUUID().toString, spark.newSession()) {
+          override private[connect] def close(): Unit = throw new IllegalStateException("close")
+        }
+      sessionManager.putSessionForTesting(failingHolder())
+      sessionManager.putSessionForTesting(failingHolder())
 
       val ex = intercept[IllegalStateException] {
         sessionManager.invalidateAllSessions()
       }
       assert(ex.getMessage == "close")
+      assert(ex.getSuppressed.length == 1)
       assert(other.eventManager.status == SessionStatus.Closed)
       assert(sessionManager.listActiveSessions.isEmpty)
       assert(sessionManager.listClosedSessions.isEmpty)

@@ -19,6 +19,7 @@ package org.apache.spark.sql.connect.service
 import org.scalatest.Suite
 
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.util.Utils
 
 /**
  * Mixin for Spark Connect test suites that use [[SparkConnectService.sessionManager]].
@@ -36,7 +37,6 @@ trait SharedSparkConnectSession extends SharedSparkSession { self: Suite =>
 
   protected override def beforeAll(): Unit = {
     super.beforeAll()
-    SparkConnectService.sessionManager.resetBaseSessionForTesting()
     SparkConnectService.sessionManager.setBaseSessionForTesting(spark.newSession())
   }
 
@@ -46,9 +46,9 @@ trait SharedSparkConnectSession extends SharedSparkSession { self: Suite =>
   }
 
   protected override def afterEach(): Unit = {
-    try {
+    Utils.tryWithSafeFinally {
       SparkConnectService.sessionManager.invalidateAllSessions()
-    } finally {
+    } {
       super.afterEach()
     }
   }
