@@ -64,6 +64,7 @@ private[sql] trait SqlApiConf {
   def timestampNanosTypesEnabled: Boolean
   def isFileTypeEnabled: Boolean
   def isUuidTypeEnabled: Boolean
+  def isVectorTypeEnabled: Boolean
   def optionalReferencesEnabled: Boolean
   def allowCreatingUDTFromString: Boolean
   def allowedDynamicUDTClasses: Seq[String]
@@ -130,6 +131,7 @@ private[sql] object DefaultSqlApiConf extends SqlApiConf {
   override def timestampNanosTypesEnabled: Boolean = SparkEnvUtils.isTesting
   override def isFileTypeEnabled: Boolean = false
   override def isUuidTypeEnabled: Boolean = false
+  override def isVectorTypeEnabled: Boolean = false
   override def optionalReferencesEnabled: Boolean = false
   override def allowCreatingUDTFromString: Boolean = true
   override def allowedDynamicUDTClasses: Seq[String] = Nil
