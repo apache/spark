@@ -909,13 +909,64 @@ object SQLConf {
         "tests enable it by default via Utils.isTesting. It also decides whether the Parquet " +
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
-        "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. Enabling " +
-        "this flag does not guarantee full SQL support: casts and other operations may still " +
-        "fail until their respective features are implemented.")
+        "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
+        "a FILE value to BINARY or STRING, including string(f) and binary(f), reads the file " +
+        "where the expression is evaluated: " +
+        "in the tasks, or on the driver for the operators that evaluate expressions there " +
+        "while a query runs, such as the projection of a top-N collect and the build keys of " +
+        "a broadcast hash join, which the driver evaluates one build row after another; a " +
+        "top-N collect whose sort order reads a file compares and projects its rows in tasks. " +
+        "TRY_CAST returns " +
+        "NULL for an invalid value or range, a missing file, a short read, a read above " +
+        "spark.sql.fileType.maxBytesToRead, a read that the file system rejects with an " +
+        "access-denied error, or a directory. Other I/O failures fail the task so it can be " +
+        "retried, including an existing file that fails to open as not found, as the local " +
+        "file system reports a file that the process may not read. The read uses the " +
+        "Hadoop configuration of the session, which every analysis of a plan with such a cast " +
+        "broadcasts to the executors, including an analysis that only asks for the schema or " +
+        "explains the plan; a subquery or view that is analyzed on its own broadcasts its own. " +
+        "A read in a sort or join key is evaluated several times for each row; to read each " +
+        "file once, sort or join on a materialized column that holds the read. A global sort " +
+        "into multiple ranges samples its input in a separate job, so a read below it is " +
+        "evaluated twice; reading after the sort avoids this. A sort on a read evaluates it " +
+        "again on both rows of each comparison with tied 8-byte prefixes. A runtime filter " +
+        "of a join key computed by a projection with a read reads that side again. A read in " +
+        "a non-equi join condition is evaluated for each pair of rows compared. The planner " +
+        "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
+        "of the file, so a join can broadcast a side that projects one; reading the file after " +
+        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +
+        "such a cast over a local relation is evaluated by a job instead of on the driver. A " +
+        "filter that reads a file is not used to prune partitions, so such a filter on a " +
+        "partition column scans every partition the other filters keep and is evaluated for " +
+        "each row. A condition that reads a file is not used to turn an outer join into an " +
+        "inner join, and a join gets no runtime filter from a side whose filter, or join key " +
+        "in the join condition, reads a file. With spark.sql.optimizer.metadataOnly on, an " +
+        "aggregate whose filter or projection reads a file is computed from the scan, not from " +
+        "the partition metadata. Enabling this flag does not guarantee full " +
+        "SQL support: casts and other operations may still fail until their respective features " +
+        "are implemented.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
+
+  val FILE_TYPE_MAX_BYTES_TO_READ =
+    buildConf("spark.sql.fileType.maxBytesToRead")
+      .internal()
+      .doc("The maximum number of bytes that a cast of a FILE value to BINARY or STRING reads " +
+        "from a file. The limit bounds the bytes that the value asks for, which are its range, " +
+        "or the whole file when it has no size. A larger request fails the cast, or gives NULL " +
+        "for TRY_CAST, before any byte is read, and a range of a larger file that fits is read. " +
+        "The value must be positive and at most 2147483632 bytes, the largest byte array that " +
+        "Spark supports, which is also the default. The bytes that a FILE value stores inline " +
+        "are not limited.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0 && v <= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
+        "The value must be positive and at most the largest byte array, " +
+          s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
+      .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
   val EXTENDED_EXPLAIN_PROVIDERS = buildConf("spark.sql.extendedExplainProviders")
     .doc("A comma-separated list of classes that implement the" +
