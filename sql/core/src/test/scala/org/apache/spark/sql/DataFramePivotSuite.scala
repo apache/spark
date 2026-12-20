@@ -670,4 +670,50 @@ class DataFramePivotSuite extends SharedSparkSession {
       checkAnswer(nanDf, Row(null, null, 20L))
     }
   }
+
+  test("SPARK-62938: pivot without values counts a string that is not valid UTF-8") {
+    val replacementChar = 0xFFFD.toChar.toString
+    val df = Seq(("x", Array[Byte](0x61, 0xFF.toByte))).toDF("k", "b")
+    // Nothing matches, so regexp_replace returns the bytes 61 FF, which are not valid UTF-8.
+    val replaced = regexp_replace($"b".cast("string"), "-", "")
+    assert(df.select(is_valid_utf8(replaced)).head() === Row(false))
+    val pivoted = df.groupBy("k").pivot(replaced).count()
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k", "a" + replacementChar))
+    checkAnswer(pivoted, Row("x", 1L))
+  }
+
+  test("SPARK-62938: pivot without values counts an array of strings that are not valid UTF-8") {
+    val replacementChar = 0xFFFD.toChar.toString
+    val df = Seq(("x", Array[Byte](0x61, 0xFF.toByte))).toDF("k", "b")
+    // regexp_extract_all returns an array whose element holds the bytes 61 FF.
+    val extracted = regexp_extract_all($"b".cast("string"), lit("(.+)"), lit(1))
+    assert(df.select(is_valid_utf8(extracted(0))).head() === Row(false))
+    val pivoted = df.groupBy("k").pivot(extracted).count()
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k", s"[a$replacementChar]"))
+    checkAnswer(pivoted, Row("x", 1L))
+  }
+
+  test("SPARK-62938: pivot without values keeps strings that decode to the same text apart") {
+    val replacementChar = 0xFFFD.toChar.toString
+    val df = Seq(
+      ("x", Array[Byte](0x61, 0xFF.toByte)),
+      ("x", Array[Byte](0x61, 0xFF.toByte)),
+      ("x", Array[Byte](0x61, 0xFE.toByte))).toDF("k", "b")
+      .select($"k", $"b".cast("string").as("s"))
+    assert(df.select(is_valid_utf8($"s")).distinct().collect() === Array(Row(false)))
+    val pivoted = df.groupBy("k").pivot("s").count()
+    // Both values decode to the same text, which names both columns. The columns follow the
+    // order of the values' bytes: 61 FE, then 61 FF.
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k") ++ Seq.fill(2)("a" + replacementChar))
+    checkAnswer(pivoted, Row("x", 1L, 2L))
+  }
+
+  test("SPARK-62938: pivot without values over an array whose elements cannot be null") {
+    val df = Seq(("x", "a,b"), ("x", "a,b"), ("y", "c")).toDF("k", "s")
+    val pieces = split($"s", ",")
+    assert(df.select(pieces).schema.head.dataType === ArrayType(StringType, containsNull = false))
+    val pivoted = df.groupBy("k").pivot(pieces).count()
+    assert(pivoted.schema.fieldNames.toSeq === Seq("k", "[a, b]", "[c]"))
+    checkAnswer(pivoted, Row("x", 2L, null) :: Row("y", null, 1L) :: Nil)
+  }
 }

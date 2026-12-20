@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import java.io.ByteArrayOutputStream
 import java.lang.{StringBuilder => JStringBuilder}
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -42,6 +41,7 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{StringTypeBinaryLcase, StringTypeWithCollation}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.{Platform, UTF8StringBuilder}
 import org.apache.spark.unsafe.types.UTF8String
 
 abstract class StringRegexExpression extends BinaryExpression
@@ -1606,7 +1606,7 @@ object RegExpUtils {
       replacement: String,
       pos: Int): UTF8String = {
     val byteOffsets = UTF8String.decodedCharByteOffsets(sourceString, bytes)
-    val result = new ByteArrayOutputStream(bytes.length)
+    val result = new UTF8StringBuilder(bytes.length)
     // The text that is not copied as bytes of the source: the replacement text, and each char of a
     // surrogate pair that a match boundary splits (the matcher moves on by char, not by code
     // point, e.g. after an empty match). As in the valid UTF-8 path, this text is encoded as a
@@ -1614,7 +1614,7 @@ object RegExpUtils {
     val text = new JStringBuilder
     def flushText(): Unit = {
       if (text.length > 0) {
-        result.writeBytes(text.toString.getBytes(StandardCharsets.UTF_8))
+        result.append(text.toString)
         text.setLength(0)
       }
     }
@@ -1636,7 +1636,10 @@ object RegExpUtils {
       }
       if (start < end) {
         flushText()
-        result.write(bytes, byteOffsets(start), byteOffsets(end) - byteOffsets(start))
+        result.appendBytes(
+          bytes,
+          Platform.BYTE_ARRAY_OFFSET + byteOffsets(start),
+          byteOffsets(end) - byteOffsets(start))
       }
       if (endsInsideSurrogatePair) {
         text.append(sourceString.charAt(end))
@@ -1654,7 +1657,7 @@ object RegExpUtils {
     } while (matcher.find())
     appendSource(appendPosition, sourceString.length)
     flushText()
-    UTF8String.fromBytes(result.toByteArray)
+    result.build()
   }
 
   /**
