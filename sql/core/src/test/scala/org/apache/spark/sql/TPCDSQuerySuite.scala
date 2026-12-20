@@ -53,19 +53,13 @@ class TPCDSQuerySuite extends BenchmarkQueryTest with TPCDSBase {
     }
   }
 
-  // List up the known queries having too large code in a generated function.
-  // A JIRA file for `modified-q3` is as follows;
-  // [SPARK-29128] Split predicate code in OR expressions
-  val excludeListForMethodCodeSizeCheck = Set("modified-q3")
-
   modifiedTPCDSQueries.foreach { name =>
     val queryString = resourceToString(s"tpcds-modifiedQueries/$name.sql",
       classLoader = Thread.currentThread().getContextClassLoader)
-    val testName = s"modified-$name"
-    test(testName) {
+    test(s"modified-$name") {
       // check the plans can be properly generated
       val plan = sql(queryString).queryExecution.executedPlan
-      checkGeneratedCode(plan, !excludeListForMethodCodeSizeCheck.contains(testName))
+      checkGeneratedCode(plan)
     }
   }
 }
