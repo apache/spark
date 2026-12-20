@@ -402,6 +402,45 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
     verify(mockExternalBlockStoreClient, times(1)).getHostLocalDirs(any(), any(), any(), any())
   }
 
+  test("host local dirs are fetched from the shuffle service this executor registered with") {
+    val blockManager = createMockBlockManager()
+    // Stubbed to model an external shuffle service that a ShuffleServiceEndpointProvider placed
+    // at a host and port other than the executor's own.
+    doReturn(true).when(blockManager).externalShuffleServiceEnabled
+    doReturn(BlockManagerId("test-client", "test-ess-host", 4)).when(blockManager).shuffleServerId
+    val hostLocalBlocks = Map[BlockId, ManagedBuffer](
+      ShuffleBlockId(0, 1, 0) -> createMockManagedBuffer())
+    hostLocalBlocks.foreach { case (blockId, buf) =>
+      doReturn(buf)
+        .when(blockManager)
+        .getHostLocalShuffleData(meq(blockId.asInstanceOf[ShuffleBlockId]), any())
+    }
+    val hostLocalBmId = BlockManagerId("test-host-local-client-1", "test-local-host", 3)
+
+    val mockExternalBlockStoreClient = mock(classOf[ExternalBlockStoreClient])
+    val hostLocalDirManager = new HostLocalDirManager(
+      cacheSize = 1,
+      blockStoreClient = mockExternalBlockStoreClient)
+    when(blockManager.hostLocalDirManager).thenReturn(Some(hostLocalDirManager))
+    when(mockExternalBlockStoreClient.getHostLocalDirs(any(), any(), any(), any()))
+      .thenAnswer { invocation =>
+        import scala.jdk.CollectionConverters._
+        invocation.getArgument[CompletableFuture[java.util.Map[String, Array[String]]]](3)
+          .complete(Map(hostLocalBmId.executorId -> Array("local-dir")).asJava)
+      }
+
+    configureMockTransfer(Map())
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(hostLocalBmId -> toBlockList(hostLocalBlocks.keys, 1L, 1)),
+      blockManager = Some(blockManager)
+    )
+    assert(iterator.next()._1 === ShuffleBlockId(0, 1, 0))
+    assert(!iterator.hasNext)
+    verify(mockExternalBlockStoreClient, times(1)).getHostLocalDirs(
+      meq("test-ess-host"), meq(4), meq(Array(hostLocalBmId.executorId)), any())
+    verify(blockManager, times(1)).getHostLocalShuffleData(any(), meq(Array("local-dir")))
+  }
+
   test("Hit maxBytesInFlight limitation before maxBlocksInFlightPerAddress") {
     val remoteBmId1 = BlockManagerId("test-remote-client-1", "test-remote-host1", 1)
     val remoteBmId2 = BlockManagerId("test-remote-client-2", "test-remote-host2", 2)

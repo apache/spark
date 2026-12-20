@@ -58,7 +58,7 @@ import org.apache.spark.network.util.TransportConf
 import org.apache.spark.rpc.RpcEnv
 import org.apache.spark.scheduler.ExecutorCacheTaskLocation
 import org.apache.spark.serializer.{SerializerInstance, SerializerManager}
-import org.apache.spark.shuffle.{BlockingShuffleManager, IndexShuffleBlockResolver, MigratableResolver, ShuffleBlockResolver, ShuffleManager, ShuffleWriteMetricsReporter}
+import org.apache.spark.shuffle.{BlockingShuffleManager, DefaultShuffleServiceEndpointProvider, IndexShuffleBlockResolver, MigratableResolver, ShuffleBlockResolver, ShuffleManager, ShuffleServiceEndpointProvider, ShuffleWriteMetricsReporter}
 import org.apache.spark.storage.BlockManagerMessages.{DecommissionBlockManager, ReplicateBlock}
 import org.apache.spark.storage.LogBlockType.LogBlockType
 import org.apache.spark.storage.memory._
@@ -717,9 +717,14 @@ private[spark] class BlockManager(
     // the registration with the ESS. Therefore, this registration should be prior to
     // the BlockManager registration. See SPARK-39647.
     if (externalShuffleServiceEnabled) {
-      logInfo(log"external shuffle service port = ${MDC(PORT, externalShuffleServicePort)}")
-      shuffleServerId = BlockManagerId(executorId, blockTransferService.hostName,
-        externalShuffleServicePort)
+      val endpointProvider = conf.get(config.SHUFFLE_SERVICE_ENDPOINT_PROVIDER)
+        .map(Utils.classForName[ShuffleServiceEndpointProvider](_).getConstructor().newInstance())
+        .getOrElse(new DefaultShuffleServiceEndpointProvider)
+      val endpoint = endpointProvider.getEndpoint(conf, blockTransferService.hostName)
+      logInfo(log"external shuffle service endpoint = " +
+        log"${MDC(HOST, endpoint.hostname)}:${MDC(PORT, endpoint.port)} (provided by " +
+        log"${MDC(CLASS_NAME, endpointProvider.getClass.getName)})")
+      shuffleServerId = BlockManagerId(executorId, endpoint.hostname, endpoint.port)
       if (!isDriver && !(Utils.isTesting && conf.get(Tests.TEST_SKIP_ESS_REGISTER))) {
         registerWithExternalShuffleServer()
       }
@@ -735,7 +740,8 @@ private[spark] class BlockManager(
       diskBlockManager.localDirsString,
       maxOnHeapMemory,
       maxOffHeapMemory,
-      storageEndpoint)
+      storageEndpoint,
+      shuffleServerId = Option.when(externalShuffleServiceEnabled)(shuffleServerId))
 
     blockManagerId = if (idFromMaster != null) idFromMaster else id
 
@@ -839,7 +845,8 @@ private[spark] class BlockManager(
     // TODO: We might need to rate limit re-registering.
     logInfo(log"BlockManager ${MDC(BLOCK_MANAGER_ID, blockManagerId)} re-registering with master")
     val id = master.registerBlockManager(blockManagerId, diskBlockManager.localDirsString,
-      maxOnHeapMemory, maxOffHeapMemory, storageEndpoint, isReRegister = true)
+      maxOnHeapMemory, maxOffHeapMemory, storageEndpoint, isReRegister = true,
+      shuffleServerId = Option.when(externalShuffleServiceEnabled)(shuffleServerId))
     if (id.executorId != BlockManagerId.INVALID_EXECUTOR_ID) {
       reportAllBlocks()
     } else {

@@ -66,13 +66,20 @@ private[spark] object BlockManagerMessages {
   //////////////////////////////////////////////////////////////////////////////////
   sealed trait ToBlockManagerMaster
 
+  /**
+   * @param shuffleServerId the external shuffle service endpoint the block manager registered
+   *                        with, or None if the external shuffle service is not used. When None,
+   *                        the master assumes the shuffle service runs on the block manager's host
+   *                        at spark.shuffle.service.port.
+   */
   case class RegisterBlockManager(
       blockManagerId: BlockManagerId,
       localDirs: Array[String],
       maxOnHeapMemSize: Long,
       maxOffHeapMemSize: Long,
       sender: RpcEndpointRef,
-      isReRegister: Boolean)
+      isReRegister: Boolean,
+      shuffleServerId: Option[BlockManagerId])
     extends ToBlockManagerMaster
 
   case class UpdateBlockInfo(
