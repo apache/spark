@@ -10086,8 +10086,11 @@ object SQLConf {
       .doc("When set to true, a name in HAVING, ORDER BY or a filter over an aggregate that is " +
         "first resolved to a column of the aggregate's input, and then re-resolved to a SELECT " +
         "alias, an outer column or a session variable because the column is neither grouped nor " +
-        "aggregated, keeps the type coercion done for the input column's type. When false, type " +
-        "coercion is done again for the type of the expression it is re-resolved to.")
+        "aggregated, keeps the type coercion and the field, element or key extractions done for " +
+        "the input column's type. When false, they are done again for the type of the " +
+        "expression it is re-resolved to, except where the analyzer keeps the previous " +
+        "analysis, for example for some expressions holding a parameter marker that the " +
+        "analyzer rather than the parser binds.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

@@ -1249,7 +1249,8 @@ class Analyzer(
       if (!keepInputColumnCoercionOnReResolution &&
           triedColumns.asScala.exists(ResolveAggregateFunctions.canReResolve(_, aggForResolving)) &&
           !cond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
-        return colResolved
+        // Keep the subqueries that the attempt resolved, so that they are not analyzed again.
+        return colResolved.copy(havingCondition = cond)
       }
 
       // Push the aggregate expressions into the aggregate (if any).
@@ -3624,7 +3625,10 @@ class Analyzer(
               val childWithTempCol = t.child.transformUp {
                 case a: Attribute => TempResolvedColumn(a, Seq(a.name))
               }
-              val newChild = buildAggExprList(childWithTempCol, agg, aggExprMap, triedColumns)
+              // The wrappers are not columns of the expression, so they don't go to
+              // `triedColumns`.
+              val newChild =
+                buildAggExprList(childWithTempCol, agg, aggExprMap, newColumnIdentitySet())
               if (newChild.containsPattern(TEMP_RESOLVED_COLUMN)) {
                 triedColumns.add(t)
                 withOrigin(t.origin)(markTried(t))

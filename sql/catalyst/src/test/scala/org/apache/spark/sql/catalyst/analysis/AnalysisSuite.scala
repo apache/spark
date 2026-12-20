@@ -1951,6 +1951,36 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     }
   }
 
+  test("SPARK-62941: going back to HAVING over grouping sets doesn't analyze a subquery again") {
+    val input = "FROM VALUES (1, 10, named_struct('a', 1, 'b', 2)), " +
+      "(2, 30, named_struct('a', 1, 'b', 2)) AS t(k, x, s) GROUP BY ROLLUP(k)"
+    val subquery = "(SELECT max(c) FROM VALUES (30) AS y(c))"
+    withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "false") {
+      Seq(
+        s"SELECT k, max(x) AS x $input HAVING x = $subquery" -> Nil,
+        s"SELECT k, named_struct('b', min(x), 'a', max(x)) AS s $input " +
+          s"HAVING s['a'] = $subquery" -> Seq("a")
+      ).foreach { case (query, fieldsRead) =>
+        val tracker = new QueryPlanningTracker
+        val analyzer = getAnalyzer
+        val analyzed = analyzer.executeAndTrack(parsePlan(query), tracker)
+        analyzer.checkAnalysis(analyzed)
+        assert(analyzed.exists(_.isInstanceOf[Expand]), analyzed)
+        // The condition is analyzed again for the alias: `s['a']` reads the field `a` of the
+        // alias, not the field of the column at the same position.
+        val condition = analyzed.collectFirst { case Filter(c, _: Aggregate) => c }.get
+        assert(condition.collect {
+          case g: GetStructField => g.childSchema(g.ordinal).name
+        } == fieldsRead, analyzed)
+        // `ResolveGroupingAnalytics` analyzes the subquery by calling `ResolveSubquery` directly,
+        // which the tracker doesn't count as a rule run, and keeps it when it leaves the condition
+        // to `ResolveAggregateFunctions`, so no run of the rule analyzes it again.
+        assert(tracker.rules.get(analyzer.ResolveSubquery.ruleName)
+          .forall(_.numEffectiveInvocations == 0), query)
+      }
+    }
+  }
+
   test("SPARK-39354: should be [TABLE_OR_VIEW_NOT_FOUND]") {
     assertAnalysisErrorCondition(parsePlan(
       s"""

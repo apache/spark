@@ -207,7 +207,7 @@ SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr;
 DROP TEMPORARY VARIABLE hav_thr;
 
--- The legacy behavior keeps the type coercion done for the column
+-- The legacy behavior keeps the type coercion and the extractions done for the column
 SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
