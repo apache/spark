@@ -641,6 +641,17 @@ class DataFramePivotSuite extends SharedSparkSession {
     checkAnswer(df, Row(1, 10L, 10L, 20L) :: Row(2, 30L, 30L, null) :: Nil)
   }
 
+  test("SPARK-62938: a null listed twice among the pivot values counts the null rows twice") {
+    val df = Seq(("x", "a,b"), ("y", null), ("y", null)).toDF("k", "s")
+    // An atomic pivot column, whose values PivotFirst indexes with a HashMap, and an array one,
+    // which it indexes with a TreeMap. Both null pivot values share the slot of the first one.
+    Seq($"s", split($"s", ",")).foreach { pivotColumn =>
+      val pivoted = df.groupBy("k").pivot(pivotColumn, Seq(null, null)).count()
+      assert(usesPivotFirst(pivoted))
+      checkAnswer(pivoted, Row("x", null, null) :: Row("y", 2L, 2L) :: Nil)
+    }
+  }
+
   test("SPARK-58959: signed zeros and repeated NaN as pivot values") {
     withTempView("dup_zero_pivot") {
       sql(
@@ -715,6 +726,15 @@ class DataFramePivotSuite extends SharedSparkSession {
     val pivoted = df.groupBy("k").pivot(pieces).count()
     assert(pivoted.schema.fieldNames.toSeq === Seq("k", "[a, b]", "[c]"))
     checkAnswer(pivoted, Row("x", 2L, null) :: Row("y", null, 1L) :: Nil)
+  }
+
+  test("SPARK-62938: plans show the array values that pivot without values collects") {
+    val df = Seq(("x", "a,b"), ("y", "c")).toDF("k", "s")
+    val pivoted = df.groupBy("k").pivot(split($"s", ",")).count()
+    val plan = pivoted.queryExecution.analyzed.toString
+    assert(plan.contains("[a,b]") && plan.contains("[c]"), plan)
+    assert(!plan.contains("UnsafeArrayData"), plan)
+    checkAnswer(pivoted, Row("x", 1L, null) :: Row("y", null, 1L) :: Nil)
   }
 
   test("SPARK-62938: pivot without values over arrays with a null row") {

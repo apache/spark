@@ -1972,7 +1972,14 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   public UTF8String translate(Map<String, String> dict) {
-    String srcStr = this.toString();
+    byte[] bytes = getBytes();
+    String srcStr = new String(bytes, StandardCharsets.UTF_8);
+    // The UTF-8 decoder writes U+FFFD for each ill-formed subsequence, so a decoded string
+    // without it comes from valid UTF-8; isValid is only needed to tell an encoded U+FFFD from
+    // ill-formed input.
+    if (srcStr.indexOf(0xFFFD) >= 0 && !isValid()) {
+      return translateKeepingBytes(bytes, srcStr, dict);
+    }
 
     StringBuilder sb = new StringBuilder();
     int charCount = 0;
@@ -1989,6 +1996,37 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       }
     }
     return fromString(sb.toString());
+  }
+
+  /**
+   * Translates {@code srcStr}, which is {@code new String(bytes, UTF_8)} of a string that is not
+   * valid UTF-8, as {@link #translate(Map)} does, but copies each code point that {@code dict}
+   * does not map from {@code bytes}, so that the ill-formed subsequences keep their original
+   * bytes instead of becoming EF BF BD. A code point that {@code dict} maps is written as its
+   * translation.
+   */
+  private static UTF8String translateKeepingBytes(
+      byte[] bytes, String srcStr, Map<String, String> dict) {
+    int[] byteOffsets = decodedCharByteOffsets(srcStr, bytes);
+    UTF8StringBuilder result = new UTF8StringBuilder(bytes.length);
+    // The first char not yet written. The chars from it to the current code point are copied
+    // from bytes when a mapped code point or the end of the input is reached.
+    int copyStart = 0;
+    int charCount = 0;
+    for (int k = 0; k < srcStr.length(); k += charCount) {
+      int codePoint = srcStr.codePointAt(k);
+      charCount = Character.charCount(codePoint);
+      String translated = dict.get(srcStr.substring(k, k + charCount));
+      if (translated != null) {
+        result.appendBytes(bytes, BYTE_ARRAY_OFFSET + byteOffsets[copyStart],
+          byteOffsets[k] - byteOffsets[copyStart]);
+        result.append(translated);
+        copyStart = k + charCount;
+      }
+    }
+    result.appendBytes(bytes, BYTE_ARRAY_OFFSET + byteOffsets[copyStart],
+      byteOffsets[srcStr.length()] - byteOffsets[copyStart]);
+    return result.build();
   }
 
   /**

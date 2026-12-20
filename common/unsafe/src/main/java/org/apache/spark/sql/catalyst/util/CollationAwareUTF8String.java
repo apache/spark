@@ -1103,6 +1103,9 @@ public class CollationAwareUTF8String {
    */
   public static UTF8String lowercaseTranslate(final UTF8String input,
       final Map<String, String> dict) {
+    // TODO: Keep the original bytes of input that is not valid UTF-8 in the result, as the
+    // UTF8_BINARY translate does. The iterator replaces each ill-formed subsequence with U+FFFD,
+    // and the result is re-encoded, so its invalid bytes become EF BF BD.
     // Iterator for the input string.
     Iterator<Integer> inputIter = input.codePointIterator(
       CodePointIteratorType.CODE_POINT_ITERATOR_MAKE_VALID);
@@ -1166,6 +1169,9 @@ public class CollationAwareUTF8String {
    */
   public static UTF8String translate(final UTF8String input,
       final Map<String, String> dict, final int collationId) {
+    // TODO: Keep the original bytes of input that is not valid UTF-8 in the result, as the
+    // UTF8_BINARY translate does. The result is built from `toValidString` and re-encoded, so
+    // its invalid bytes become EF BF BD.
     // Replace invalid UTF-8 sequences with the Unicode replacement character U+FFFD.
     String inputString = input.toValidString();
     // Create a character iterator for the validated input string. This will be used for searching

@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.toPrettySQL
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, ArrayData, GenericArrayData}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.classic.ExpressionUtils.generateAlias
 import org.apache.spark.sql.classic.TypedAggUtils.withInputType
@@ -643,7 +643,16 @@ private[sql] object RelationalGroupedDataset {
       // Collect such values as internal values, and return them as literals of the pivot
       // column's type, which keep the bytes the rows hold.
       sortedValues.collectInternalRows()
-        .map(row => Literal(row.get(0, pivotType), pivotType))
+        .map { row =>
+          val value = (row.get(0, pivotType), pivotType) match {
+            // Copied to a GenericArrayData, which plans and Literal.sql show by its elements, such
+            // as [a,b], where the UnsafeArrayData that the row holds shows an object name.
+            case (array: ArrayData, ArrayType(elementType, _)) =>
+              new GenericArrayData(array.toObjectArray(elementType))
+            case (other, _) => other
+          }
+          Literal(value, pivotType)
+        }
         .toImmutableArraySeq
     } else {
       sortedValues.collect().map(_.get(0)).toImmutableArraySeq
