@@ -20,9 +20,11 @@ package org.apache.spark.sql.catalyst.expressions
 import java.time.DateTimeException
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult}
+import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, FunctionRegistry, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLExpr, toSQLId, toSQLType, toSQLValue}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
@@ -76,18 +78,19 @@ trait TimeExpression extends Expression {
   group = "datetime_funcs",
   since = "4.1.0")
 // scalastyle:on line.size.limit
-case class ToTime(str: Expression, format: Option[Expression])
+case class ToTime(str: Expression, format: Option[Expression], nullOnError: Boolean = false)
   extends RuntimeReplaceable with ExpectsInputTypes with TimeExpression {
 
   def this(str: Expression, format: Expression) = this(str, Option(format))
   def this(str: Expression) = this(str, None)
 
+  // With `nullOnError`, for `try_to_time`, a string that cannot be parsed gives NULL.
   private def invokeParser(
       fmt: Option[String] = None,
       arguments: Seq[Expression] = children): Expression = {
     Invoke(
       targetObject = Literal.create(ToTimeParser(fmt), ObjectType(classOf[ToTimeParser])),
-      functionName = "parse",
+      functionName = if (nullOnError) "parseOrNull" else "parse",
       dataType = TimeType(),
       arguments = arguments,
       methodInputTypes = arguments.map(_.dataType))
@@ -108,9 +111,12 @@ case class ToTime(str: Expression, format: Option[Expression])
       format.map(_ => StringTypeWithCollation(supportsTrimCollation = true))
   }
 
-  override def prettyName: String = "to_time"
+  // `try_to_time` sets its own name as the alias.
+  override def prettyName: String = getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("to_time")
 
   override def children: Seq[Expression] = str +: format.toSeq
+
+  override protected def stringArgs: Iterator[Any] = Iterator(str, format)
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): Expression = {
@@ -142,6 +148,17 @@ case class ToTimeParser(fmt: Option[String]) {
     val format = fmt.toString
     withErrorCondition(s, Some(format)) {
       TimeFormatter(format, isParsing = true).parse(s.toString)
+    }
+  }
+
+  def parseOrNull(s: UTF8String): java.lang.Long = orNull(parse(s))
+
+  def parseOrNull(s: UTF8String, fmt: UTF8String): java.lang.Long = orNull(parse(s, fmt))
+
+  private def orNull(f: => Long): java.lang.Long = {
+    try f
+    catch {
+      case NonFatal(_) => null
     }
   }
 }
@@ -212,7 +229,7 @@ object TryToTimeExpressionBuilder extends ExpressionBuilder {
   override def build(funcName: String, expressions: Seq[Expression]): Expression = {
     val numArgs = expressions.length
     if (numArgs == 1 || numArgs == 2) {
-      TryEval(ToTime(expressions.head, expressions.drop(1).lastOption))
+      ToTime(expressions.head, expressions.drop(1).lastOption, nullOnError = true)
     } else {
       throw QueryCompilationErrors.wrongNumArgsError(funcName, Seq(1, 2), numArgs)
     }
@@ -649,7 +666,7 @@ case class MakeTime(
 /**
  * Adds day-time interval to time.
  */
-case class TimeAddInterval(time: Expression, interval: Expression)
+case class TimeAddInterval(time: Expression, interval: Expression, nullOnError: Boolean = false)
   extends BinaryExpression with RuntimeReplaceable with ExpectsInputTypes
   with TimeExpression {
   override def nullIntolerant: Boolean = true
@@ -673,10 +690,11 @@ case class TimeAddInterval(time: Expression, interval: Expression)
       TimeType.MICROS_PRECISION
     }
     val targetPrecision = Math.max(timePrecision, intervalPrecision)
+    // TRY mode calls the variant that returns NULL where the result does not fit in a time.
     StaticInvoke(
       classOf[DateTimeUtils.type],
       TimeType(targetPrecision),
-      "timeAddInterval",
+      if (nullOnError) "timeAddIntervalOrNull" else "timeAddInterval",
       Seq(time, Literal(timePrecision), interval, Literal(intervalEndField),
         Literal(targetPrecision)),
       Seq(AnyTimeType, IntegerType, DayTimeIntervalType, ByteType, IntegerType),
