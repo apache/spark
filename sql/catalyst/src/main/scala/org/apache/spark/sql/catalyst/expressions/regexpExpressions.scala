@@ -1057,7 +1057,8 @@ object RegExpExtractBase {
       } else if (hasNoIllFormedInput(group, subject)) {
         UTF8String.fromString(group)
       } else {
-        val byteOffsets = UTF8String.decodedCharByteOffsets(decoded, bytes)
+        // Only the offsets up to the end of the group are read.
+        val byteOffsets = UTF8String.decodedCharByteOffsets(decoded, bytes, matcher.end(idx))
         UTF8String.fromDecodedRange(
           decoded, bytes, byteOffsets, matcher.start(idx), matcher.end(idx))
       }
@@ -1610,8 +1611,10 @@ object RegExpUtils {
     // whole, so a lone surrogate becomes '?'.
     val text = new JStringBuilder
     def flushText(): Unit = {
-      result.writeBytes(text.toString.getBytes(StandardCharsets.UTF_8))
-      text.setLength(0)
+      if (text.length > 0) {
+        result.writeBytes(text.toString.getBytes(StandardCharsets.UTF_8))
+        text.setLength(0)
+      }
     }
     def isInsideSurrogatePair(index: Int): Boolean = {
       index > 0 && index < sourceString.length &&

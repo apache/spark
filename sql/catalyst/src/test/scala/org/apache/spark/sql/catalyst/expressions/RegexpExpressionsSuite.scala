@@ -506,7 +506,7 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     def split(regex: String, limit: Int): Expression =
       StringSplit(s, Literal(regex), Literal(limit))
 
-    // Two distinct values that differ only in invalid bytes give distinct pieces.
+    // Two distinct values whose pieces differ only in invalid bytes give distinct pieces.
     check(split("\\s+", -1), "4A6F73E9202050E972657A",
       Seq("4A6F73E9", "50E972657A").map(fromHex))
     check(split("\\s+", -1), "4A6F73E82050E872657A",
@@ -525,6 +525,10 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     check(split("(?=.)", -1), "F09F988061", Seq("3F", "3F", "61").map(fromHex))
 
     check(RegExpExtract(s, Literal("a(.)b"), Literal(1)), "61E962", fromHex("E9"))
+    // Groups with ill-formed input followed by a supplementary character or more ill-formed input.
+    check(RegExpExtract(s, Literal("a(.)b"), Literal(1)), "61E962F09F9880E980FF", fromHex("E9"))
+    check(RegExpExtract(s, Literal("a(.)b(..)"), Literal(2)), "61E962F09F9880E980FF",
+      fromHex("F09F9880E980"))
     check(RegExpExtract(s, Literal("(\\S+)"), Literal(1)), "4A6F73E9202050E972657A",
       fromHex("4A6F73E9"))
     check(RegExpExtract(s, Literal("(.)(.)"), Literal(2)), "E961", fromHex("61"))

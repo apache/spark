@@ -653,6 +653,13 @@ public class UTF8StringSuite {
     assertArrayEquals(fromHexes("E9", "E82C"), fromHex("E92CE82C").split(fromString(","), 2));
     assertArrayEquals(fromHexes("E92CE82C"), fromHex("E92CE82C").split(fromString(","), 1));
     assertArrayEquals(fromHexes("E9E8"), fromHex("E9E8").split(fromString(","), -1));
+    // A positive limit with a regex delimiter that matches after the last piece, with a
+    // zero-width match at the start, and with no match.
+    assertArrayEquals(fromHexes("4A6F73E9", "50E9207A"),
+      fromHex("4A6F73E9202050E9207A").split(fromString("\\s+"), 2));
+    assertArrayEquals(fromHexes("E9", "61E8"), fromHex("E961E8").split(fromString("(?=.)"), 2));
+    assertArrayEquals(fromHexes("E961E8"), fromHex("E961E8").split(fromString("(?=.)"), 1));
+    assertArrayEquals(fromHexes("E9E8"), fromHex("E9E8").split(fromString(","), 2));
     // No leading empty piece for a zero-width match at the start.
     assertArrayEquals(fromHexes("E961", "E8"),
       fromHex("E961E8").split(fromString("(?=\\x{FFFD})"), -1));
@@ -686,6 +693,25 @@ public class UTF8StringSuite {
     assertEquals(fromHex("3FEFBFBD"), fromDecodedRange(decoded, bytes, offsets, 2, 4));
     assertEquals(fromHex("3F"), fromDecodedRange(decoded, bytes, offsets, 2, 3));
     assertEquals(fromHex("3F"), fromDecodedRange(decoded, bytes, offsets, 1, 2));
+
+    // E9 and FF back to back, a supplementary character, the truncated sequence E9 80, FF, and
+    // E9 at the end of the input.
+    byte[] bytes2 = fromHex("E9FFF09F9880E980FFE9").getBytes();
+    String decoded2 = new String(bytes2, StandardCharsets.UTF_8);
+    assertEquals(7, decoded2.length());
+    int[] offsets2 = decodedCharByteOffsets(decoded2, bytes2);
+    assertArrayEquals(new int[] {0, 1, 2, 2, 6, 8, 9, 10}, offsets2);
+
+    // The map bounded at a char index, including one between the two chars of a surrogate pair,
+    // agrees with the full map up to that index.
+    for (int end = 0; end <= decoded.length(); end++) {
+      assertArrayEquals(Arrays.copyOf(offsets, end + 1),
+        decodedCharByteOffsets(decoded, bytes, end));
+    }
+    for (int end = 0; end <= decoded2.length(); end++) {
+      assertArrayEquals(Arrays.copyOf(offsets2, end + 1),
+        decodedCharByteOffsets(decoded2, bytes2, end));
+    }
   }
 
   @Test
