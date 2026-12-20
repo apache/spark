@@ -273,8 +273,9 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
             val floor = ExactDecimalBound(value, scale, ceiling = false)
             val ceil = ExactDecimalBound(value, scale, ceiling = true)
             val items = in.list.map(castIfNeeded(_, commonType))
-            // Only a NULL item makes an IN that matches no item NULL.
-            val noMatch = buildBalancedPredicate(items.map(noMatchUnlessNull), Or)
+            // Only a NULL item makes an IN that matches no item NULL. The common type holds each
+            // item exactly, so an item is NULL exactly when its cast is.
+            val noMatch = buildBalancedPredicate(in.list.map(noMatchUnlessNull), Or)
             And(In(Cast(value, commonType), items), Or(EqualNullSafe(floor, ceil), noMatch))
           } else if (roundedItems.nonEmpty && !roundsOperand(Seq(value.dataType), commonType) &&
               roundedItems.forall(_.isInstanceOf[Literal])) {
@@ -517,7 +518,8 @@ object DecimalPrecisionTypeCoercion extends SQLConfHelper with PredicateHelper {
 
   /**
    * Casts an integral or NULL operand to a decimal, as the casts to the common type would, for the
-   * rewrites that compare it through [[decimalAndDecimal]] or round it.
+   * rewrites that compare it with [[exactComparison]] or a cast to its pair type, round it, or
+   * check its range.
    */
   private def asDecimal(expression: Expression, commonType: DecimalType): Expression =
     expression.dataType match {

@@ -135,8 +135,10 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     // The common type of `a` and `c` is DECIMAL(38, 3), which rounds `a`.
     def floor(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), false)
     def ceil(e: Expression, scale: Int): Expression = ExactDecimalBound(e, Literal(scale), true)
-    val floorA = Cast(floor(a, 3), DecimalType(38, 3))
-    val ceilA = Cast(ceil(a, 3), DecimalType(38, 3))
+    // The bounds round straight to the common type, so they need no cast to it.
+    val floorA = floor(a, 3)
+    val ceilA = ceil(a, 3)
+    assert(floorA.dataType == DecimalType(38, 3) && ceilA.dataType == DecimalType(38, 3))
     // Each keeps the rounding cast comparison, with < and > relaxed, after the exact bound, which
     // a broadcast range join takes as its range key.
     val castA = Cast(a, DecimalType(38, 3))
@@ -152,8 +154,7 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     checkExact(LessThanOrEqual(c, a), And(LessThanOrEqual(c, floorA), LessThanOrEqual(c, castA)))
     // An inequality whose rounded operand is a constant compares only the bound, a constant.
     val constantOperand = Literal(BigDecimal("1.0005"))
-    checkExact(LessThan(c, constantOperand),
-      LessThan(c, Cast(ceil(constantOperand, 3), DecimalType(38, 3))))
+    checkExact(LessThan(c, constantOperand), LessThan(c, ceil(constantOperand, 3)))
     // An equality bounds the rounded operand, and its cast equality is its only equi-join key.
     def equalBounds(floor: Expression, ceil: Expression, other: Expression): Expression =
       And(GreaterThanOrEqual(floor, other), LessThanOrEqual(ceil, other))
@@ -188,15 +189,15 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
       withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
         checkExact(In(a, Seq(constant, decimal("1.5"))), And(In(castA, constantItems),
           Or(EqualNullSafe(floor(a, 3), ceil(a, 3)),
-            Or(LessThan(constantItems(0), constantItems(0)),
-              LessThan(constantItems(1), constantItems(1))))))
+            Or(LessThan(constant, constant), LessThan(decimal("1.5"), decimal("1.5"))))))
       }
     }
-    // An integral item is cast once, straight to the common type.
+    // An integral item is cast once, straight to the common type, and its no-match term compares
+    // the item itself.
     val castTwo = Cast(Literal(2), DecimalType(38, 3))
     checkExact(In(a, Seq(constant, Literal(2))), And(In(castA, Seq(constant, castTwo)),
       Or(EqualNullSafe(floor(a, 3), ceil(a, 3)),
-        Or(LessThan(constant, constant), LessThan(castTwo, castTwo)))))
+        Or(LessThan(constant, constant), LessThan(Literal(2), Literal(2))))))
     // A value-rounded IN with a column item compares the value with each item exactly, so that
     // every exact check refers to the items too.
     checkExact(In(a, Seq(c, d)), And(In(castA, Seq(c, Cast(d, DecimalType(38, 3)))),
@@ -218,11 +219,10 @@ class DecimalPrecisionSuite extends AnalysisTest with BeforeAndAfter {
     val castLiteral = Cast(literal, DecimalType(38, 3))
     checkExact(In(a, Seq(c, literal)), And(In(castA, Seq(c, castLiteral)),
       Or(equalBounds(floorA, ceilA, c),
-        equalBounds(Cast(floor(literal, 6), DecimalType(38, 6)),
-          Cast(ceil(literal, 6), DecimalType(38, 6)), a))))
+        equalBounds(floor(literal, 6), ceil(literal, 6), a))))
     // BIGINT is DECIMAL(20, 0), and its common type with DECIMAL(38, 20) is DECIMAL(38, 18).
     val decimalQ = Cast(Cast(q, DecimalType(20, 0)), DecimalType(38, 18))
-    checkExact(LessThan(q, e), And(LessThan(decimalQ, Cast(ceil(e, 18), DecimalType(38, 18))),
+    checkExact(LessThan(q, e), And(LessThan(decimalQ, ceil(e, 18)),
       LessThanOrEqual(decimalQ, Cast(e, DecimalType(38, 18)))))
     // `map_contains_key` casts the key to the map's key type where that is exact, and otherwise
     // finds no match.

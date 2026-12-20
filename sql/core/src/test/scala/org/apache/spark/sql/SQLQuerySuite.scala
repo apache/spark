@@ -3848,6 +3848,15 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             Seq(Row(BigDecimal("1.000500"), BigDecimal("2.000"), false),
               Row(BigDecimal("1.000500"), BigDecimal("2.000"), null),
               Row(BigDecimal("1.000500"), null, null), Row(null, null, null)))
+          // Also in an IN that rounds only the value, whose items are constants.
+          val valueRounded = sql("SELECT a, a IN (CAST(1.001 AS DECIMAL(38, 3)), 1.5) FROM " +
+            "VALUES (CAST(1.0005 AS DECIMAL(38, 6))) AS v(a) GROUP BY ROLLUP(a, 1.5)")
+          assert(valueRounded.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+            case EqualNullSafe(_: ExactDecimalBound, _: ExactDecimalBound) => true
+            case _ => false
+          })), valueRounded.queryExecution.analyzed)
+          checkAnswer(valueRounded, Seq(Row(BigDecimal("1.000500"), false),
+            Row(BigDecimal("1.000500"), null), Row(null, null)))
           checkAnswer(
             sql("SELECT c, c IN (1.0005) " +
               "FROM (SELECT CAST(id AS DECIMAL(38, 3)) AS c FROM range(1)) " +
