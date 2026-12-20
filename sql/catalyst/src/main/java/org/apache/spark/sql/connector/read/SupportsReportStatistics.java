@@ -87,18 +87,21 @@ public interface SupportsReportStatistics extends Scan {
   }
 
   /**
-   * Returns whether Spark should estimate original and inferred filters separately from the same
-   * reported scan statistics and use the smaller row-count estimate, including its column stats.
-   * This avoids compounding the selectivity of correlated original and inferred predicates.
+   * Returns whether Spark should use inferred-filter provenance to avoid counting the selectivity
+   * of an inferred predicate and the original query predicates it was derived from twice during
+   * best-effort statistics adjustment.
+   * Estimates remain approximate and use the provenance available at the scan boundary.
    * <p>
    * This option applies only when the source reports inferred filters and
    * {@link #reflectsFullyPushedDownFilters()} returns {@code false}. By default, Spark adds the
    * inferred predicates as logical filters for its existing best-effort statistics adjustment.
    * <p>
-   * When this returns {@code true}, inferred predicates remain scan metadata and are not added to
-   * executable filters in Spark. The separate estimates require cost-based optimization; when it
-   * is disabled, Spark leaves the reported scan statistics unadjusted. This option does not affect
-   * filter evaluation or partition pruning within the data source.
+   * When this returns {@code true}, inferred predicates remain scan metadata. Regardless of this
+   * option, Spark attempts to remove inferred predicates from executable filters. Removal is
+   * best effort: predicates propagated into other operators may still be evaluated by Spark.
+   * The separate estimates require cost-based optimization; when it is disabled, Spark leaves
+   * the reported scan statistics unadjusted. This option does not affect filter evaluation or
+   * partition pruning in the source.
    *
    * @since 4.4.0
    */
