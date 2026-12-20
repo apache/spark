@@ -129,12 +129,19 @@ private[spark] class TaskSchedulerImpl(
   // Keep loss information until DAGScheduler removes the stage, not just until taskSetFinished.
   private class PipelinedStageState {
     var executorLost = false
-    val pendingResults = new HashMap[Long, String] // FINISHED, envelope not yet decoded
+    val pendingResults = new HashMap[Long, String] // FINISHED or FAILED awaiting the getter
     val fetchingResults = new HashMap[Long, String] // task ID -> executor ID
     val deferredFailures = new ArrayBuffer[StageFailed]
 
     def hasPendingResultOnLostExecutor: Boolean =
-      pendingResults.valuesIterator.exists(id => !executorIdToRunningTaskIds.contains(id))
+      pendingResults.valuesIterator.exists(isLostExecutor)
+
+    def releaseDeferredFailures(): Unit = {
+      if (deferredFailures.nonEmpty && (executorLost || !hasPendingResultOnLostExecutor)) {
+        deferredFailures.foreach(dagScheduler.eventProcessLoop.post)
+        deferredFailures.clear()
+      }
+    }
   }
   private val pipelinedStages = new HashMap[Int, PipelinedStageState]
 
@@ -918,7 +925,8 @@ private[spark] class TaskSchedulerImpl(
           case Some(taskSet) =>
             assert(state != TaskState.LOST)
             if (TaskState.isFinished(state)) {
-              if (state == TaskState.FINISHED && taskSet.taskSet.isPipelined) {
+              if (taskSet.taskSet.isPipelined &&
+                  (state == TaskState.FINISHED || state == TaskState.FAILED)) {
                 pipelinedStages.get(taskSet.stageId).foreach { stage =>
                   stage.pendingResults(tid) = taskIdToExecutorId(tid)
                 }
@@ -1020,17 +1028,13 @@ private[spark] class TaskSchedulerImpl(
     pipelinedStages.get(stageId).foreach { stage =>
       stage.pendingResults.remove(tid).foreach { executorId =>
         if (indirect) {
-          if (executorIdToRunningTaskIds.contains(executorId)) {
-            stage.fetchingResults(tid) = executorId
-          } else {
+          if (isLostExecutor(executorId)) {
             recordPipelinedStageExecutorLoss(stageId)
+          } else {
+            stage.fetchingResults(tid) = executorId
           }
         }
-        if (stage.deferredFailures.nonEmpty &&
-            (stage.executorLost || !stage.hasPendingResultOnLostExecutor)) {
-          stage.deferredFailures.foreach(dagScheduler.eventProcessLoop.post)
-          stage.deferredFailures.clear()
-        }
+        stage.releaseDeferredFailures()
       }
     }
   }
@@ -1069,6 +1073,13 @@ private[spark] class TaskSchedulerImpl(
       reason: TaskFailedReason): Unit = synchronized {
     finishResultFetch(taskSetManager.taskSet, tid)
     taskSetManager.handleFailedTask(tid, taskState, reason)
+    // Let the manager record executor shutdown, even on a zombie, before replaying a peer failure.
+    if (taskState == TaskState.FAILED && taskSetManager.taskSet.isPipelined) {
+      pipelinedStages.get(taskSetManager.stageId).foreach { stage =>
+        stage.pendingResults -= tid
+        stage.releaseDeferredFailures()
+      }
+    }
     if (!taskSetManager.isZombie && !taskSetManager.someAttemptSucceeded(tid)) {
       // Need to revive offers again now that the task set manager state has been updated to
       // reflect failed tasks that need to be re-run.
@@ -1335,25 +1346,29 @@ private[spark] class TaskSchedulerImpl(
     pipelinedStages -= stageId
   }
 
+  // The backend can mark an executor inactive before it disconnects and we remove its tasks.
+  private def isLostExecutor(execId: String): Boolean = {
+    !SparkContext.isDriver(execId) &&
+      (!isExecutorAlive(execId) || (backend match {
+        case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
+        case _ => false
+      }))
+  }
+
   /**
-   * Whether any non-driver executor with a currently running task in `stageIds` is no longer
-   * active (or a pipelined stage in `stageIds` already recorded an executor loss).
+   * Whether a running task or an indirect result fetch in `stageIds` depends on an inactive
+   * non-driver executor (or a pipelined stage in `stageIds` already recorded an executor loss).
    * Ignore executors whose tasks already finished before the loss so an unrelated subsequent
    * task failure is not misattributed to executor loss.
    */
   private[scheduler] def hasLostExecutorWithLiveTask(
       stageIds: scala.collection.Set[Int]): Boolean = synchronized {
     stageIds.exists { stageId =>
-      pipelinedStages.get(stageId).exists(_.executorLost) ||
-        taskSetsByStageIdAndAttempt.get(stageId).exists(_.values.exists { tsm =>
-          tsm.runningTasksSet.iterator.flatMap(taskIdToExecutorId.get).exists { execId =>
-            !SparkContext.isDriver(execId) &&
-              (!isExecutorAlive(execId) || (backend match {
-                case client: ExecutorAllocationClient => !client.isExecutorActive(execId)
-                case _ => false
-              }))
-          }
-        })
+      pipelinedStages.get(stageId).exists { stage =>
+        stage.executorLost || stage.fetchingResults.valuesIterator.exists(isLostExecutor)
+      } || taskSetsByStageIdAndAttempt.get(stageId).exists(_.values.exists { tsm =>
+        tsm.runningTasksSet.iterator.flatMap(taskIdToExecutorId.get).exists(isLostExecutor)
+      })
     }
   }
 

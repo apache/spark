@@ -5386,8 +5386,8 @@ private[spark] class DAGScheduler(
     val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException])
     val pipelined = dependentJobs.exists(_.hasPipelinedDependency) &&
       isPipelinedGroupMember(failedStage)
-    // A peer may fail while another task's FINISHED status is queued on the result getter.
-    // Retry just the generic failure decision on the event loop once the envelope is known.
+    // A peer may fail while another task's FINISHED or FAILED status is queued on the getter.
+    // Retry the generic failure decision once the result type or failure reason is known.
     if (pipelined && userException.isEmpty && !groupLost) {
       taskScheduler match {
         case impl: TaskSchedulerImpl =>
