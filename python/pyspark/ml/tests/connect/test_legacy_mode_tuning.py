@@ -76,6 +76,7 @@ if should_test_connect:
             return model
 
 
+@unittest.skip("pyspark.ml.connect is deprecated.")
 class CrossValidatorTestsMixin:
     def test_gen_avg_and_std_metrics(self):
         metrics_all = [
