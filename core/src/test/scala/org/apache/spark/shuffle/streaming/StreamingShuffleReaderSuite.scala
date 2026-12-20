@@ -481,6 +481,9 @@ class StreamingShuffleReaderSuite
             // permits when the final TerminationControlMessage is dequeued.
             val reader = new StreamingShuffleReader[Int, Int](
                 new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0) {
+              // A safety poll must not be able to satisfy the five-second wakeup bound.
+              override private[streaming] def ackWaitIntervalMs: Long = 60000L
+
               override protected def createClient(
                   mapId: Int,
                   remoteHost: String,
@@ -504,6 +507,7 @@ class StreamingShuffleReaderSuite
             readerThread.start()
 
             eventually(timeout(10.seconds), interval(10.milliseconds)) {
+              assert(readerThread.getState == Thread.State.TIMED_WAITING)
               assert(readerThread.getStackTrace.exists(frame =>
                 frame.getClassName == classOf[Semaphore].getName &&
                   frame.getMethodName == "tryAcquire"))
@@ -513,9 +517,14 @@ class StreamingShuffleReaderSuite
             // Both listeners release allTermAcksSentNotice; checkTaskFailure() after tryAcquire
             // must throw boom instead of letting handleTerminationMessage return true.
             trigger(reader, context)
-            val caught = readError.get(5, TimeUnit.SECONDS)
-            caught should be theSameInstanceAs boom
-            readerThread.join(5000L)
+            try {
+              readError.get(5, TimeUnit.SECONDS) should be theSameInstanceAs boom
+            } catch {
+              case _: TimeoutException => fail("Reader did not wake on the term-ack semaphore")
+            } finally {
+              readerThread.interrupt()
+              readerThread.join(5000L)
+            }
           } finally {
             context.markTaskCompleted(None)
           }

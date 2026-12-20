@@ -164,6 +164,9 @@ class StreamingShuffleReader[K, C](
 
   private val allTermAcksSentNotice = new Semaphore(0)
 
+  // Poll for task cancellation even if no ack or failure listener wakes the reader.
+  private[streaming] def ackWaitIntervalMs: Long = 100L
+
   // Signals to other threads that task discovery should stop. For example, we may receive all
   // the termination messages before we actually put the clients in the client map. In that
   // scenario we can just exit without checking the client map for whether all the clients were
@@ -544,7 +547,7 @@ class StreamingShuffleReader[K, C](
               terminationControlMessageSet)}. Shutting down.")
 
         // make sure all term acks have been sent successfully
-        while (!allTermAcksSentNotice.tryAcquire(100, TimeUnit.MILLISECONDS)) {
+        while (!allTermAcksSentNotice.tryAcquire(ackWaitIntervalMs, TimeUnit.MILLISECONDS)) {
           checkTaskFailure()
         }
         checkTaskFailure()
