@@ -3582,11 +3582,8 @@ class Analyzer(
       if (extraAggExprs.isEmpty) {
         buildOperator(resolvedExprs, agg)
       } else {
-        val newAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)
-        // The new Aggregate is still that of a PIVOT relation, if `agg` is.
-        if (ColumnResolutionHelper.isPivotRelation(agg)) {
-          newAgg.setTagValue(ColumnResolutionHelper.PIVOT_RELATION, ())
-        }
+        val newAgg = ColumnResolutionHelper.keepPivotRelation(
+          agg, agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs))
         Project(agg.output, buildOperator(resolvedExprs, newAgg))
       }
     }
@@ -4590,7 +4587,8 @@ class Analyzer(
                 "objectName" -> a.sql,
                 "proposal" -> candidateAttrs.map(_.sql).mkString(", ")))
         }
-        val newAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)
+        val newAgg = ColumnResolutionHelper.keepPivotRelation(
+          agg, agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs))
         (newCond, newAgg)
 
       case p: Project =>
@@ -4602,7 +4600,8 @@ class Analyzer(
         val (newCond, newChild) = resolveQualifyCondition(
           subqueryResolved, candidateAttrs, p.child)
         val missingAttrs = (newCond.references -- p.outputSet).intersect(newChild.outputSet)
-        val newProject = p.copy(projectList = p.projectList ++ missingAttrs, child = newChild)
+        val newProject = ColumnResolutionHelper.keepPivotRelation(
+          p, p.copy(projectList = p.projectList ++ missingAttrs, child = newChild))
         (newCond, newProject)
 
       case w: Window =>

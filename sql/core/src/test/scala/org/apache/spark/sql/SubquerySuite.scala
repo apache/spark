@@ -4098,10 +4098,13 @@ class SubquerySuite extends SharedSparkSession
 
   test("SPARK-62934: ORDER BY or SORT BY over an unaliased PIVOT in the FROM clause still " +
     "resolves the pivot column to a variable") {
-    withTempView("hav_sales") {
+    withTempView("hav_sales", "hav_sales_names") {
       sql("CREATE TEMPORARY VIEW hav_sales AS SELECT * FROM VALUES " +
         "(2024, 'east', 10), (2024, 'west', 20), (2025, 'east', 30) AS t(year, region, amount)")
+      sql("CREATE TEMPORARY VIEW hav_sales_names AS SELECT * FROM VALUES " +
+        "(2024, 'east', 'a'), (2024, 'west', 'b'), (2025, 'east', 'c') AS t(year, region, name)")
       sql("DECLARE OR REPLACE VARIABLE region STRING DEFAULT 'east'")
+      sql("DECLARE OR REPLACE VARIABLE pcol STRING DEFAULT 'region'")
       try {
         // The single-pass resolver resolves `region` from the input of the PIVOT, and fails these
         // queries, so this pins the fixed-point analyzer.
@@ -4128,9 +4131,39 @@ class SubquerySuite extends SharedSparkSession
           val sortBy = sql(s"$pivot SORT BY $byRegion")
           assert(hasVariableReference(sortBy))
           assert(sortBy.collect().toSet == Set(Row(2025, 30, null), Row(2024, 10, 20)))
+
+          // `max` of a STRING makes the PIVOT one Aggregate. ORDER BY or SORT BY `year`, which
+          // the SELECT list leaves out, adds it to that Aggregate, and `IDENTIFIER(pcol)` becomes
+          // the name `region` only in a later pass, over the Aggregate rebuilt with `year`.
+          val onePivot = "hav_sales_names PIVOT (max(name) FOR region IN " +
+            "('east' AS east, 'west' AS west))"
+          val aggregatesOfOne = sql(s"SELECT * FROM $onePivot").queryExecution.analyzed.collect {
+            case a: Aggregate => a
+          }
+          assert(aggregatesOfOne.size == 1, aggregatesOfOne)
+          val orderByIdentifier = sql(s"SELECT east FROM $onePivot ORDER BY year, IDENTIFIER(pcol)")
+          assert(hasVariableReference(orderByIdentifier))
+          checkAnswer(orderByIdentifier, Seq(Row("a"), Row("c")))
+          val sortByIdentifier = sql(s"SELECT east FROM $onePivot SORT BY year, IDENTIFIER(pcol)")
+          assert(hasVariableReference(sortByIdentifier))
+          assert(sortByIdentifier.collect().toSet == Set(Row("a"), Row("c")))
+
+          // The resolution of QUALIFY rebuilds the operators below it, down to the PIVOT.
+          val qualify = "SELECT year, east, west, rank() OVER (ORDER BY year) AS r FROM %s " +
+            "QUALIFY r > 0 ORDER BY CASE WHEN region = 'east' THEN east ELSE west END"
+          Seq(
+            qualify.format(pivot.stripPrefix("SELECT * FROM ")) + " DESC" ->
+              Seq(Row(2025, 30, null, 2), Row(2024, 10, 20, 1)),
+            qualify.format(onePivot) -> Seq(Row(2024, "a", "b", 1), Row(2025, "c", null, 2))
+          ).foreach { case (query, expected) =>
+            val df = sql(query)
+            assert(hasVariableReference(df), query)
+            checkAnswer(df, expected)
+          }
         }
       } finally {
         sql("DROP TEMPORARY VARIABLE IF EXISTS region")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS pcol")
       }
     }
   }

@@ -76,8 +76,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
             case a @ Aggregate(groupExprs, aggExprs, child, _) =>
               if (missingAttrs.forall(attr => groupExprs.exists(_.semanticEquals(attr)))) {
                 // All the missing attributes are grouping expressions, valid case.
-                (newExprs,
-                  a.copy(aggregateExpressions = aggExprs ++ missingAttrs, child = newChild))
+                (newExprs, ColumnResolutionHelper.keepPivotRelation(
+                  a, a.copy(aggregateExpressions = aggExprs ++ missingAttrs, child = newChild)))
               } else {
                 // Need to add non-grouping attributes, invalid case.
                 (exprs, a)
@@ -1084,13 +1084,25 @@ object ColumnResolutionHelper {
    * Marks the plan that the SQL parser builds for a PIVOT clause, such as one in a FROM clause.
    * A PIVOT is a relation of its query block, and the Aggregates that its analysis builds (see
    * `PivotTransformer`) are not the query block's. The rule `ResolvePivot` keeps the mark on the
-   * plan it returns, because `resolveOperators` copies the tags of a rule's input to its result,
-   * and `ResolveAggregateFunctions` keeps it on an Aggregate that it rebuilds.
+   * plan it returns, because `resolveOperators` copies the tags of a rule's input to its result.
+   * A rule that rebuilds the root of that plan below the operator it resolves, such as to add a
+   * missing attribute, keeps the mark with `keepPivotRelation`.
    */
   val PIVOT_RELATION: TreeNodeTag[Unit] = TreeNodeTag[Unit]("pivotRelation")
 
   /** Whether `plan` is marked with `PIVOT_RELATION`. */
   def isPivotRelation(plan: LogicalPlan): Boolean = plan.getTagValue(PIVOT_RELATION).isDefined
+
+  /**
+   * Returns `newPlan`, which replaces `plan`, marked with `PIVOT_RELATION` if `plan` is. A
+   * case-class copy of a plan does not keep its tags.
+   */
+  def keepPivotRelation[T <: LogicalPlan](plan: LogicalPlan, newPlan: T): T = {
+    if (isPivotRelation(plan)) {
+      newPlan.setTagValue(PIVOT_RELATION, ())
+    }
+    newPlan
+  }
 
   /**
    * Returns the Aggregate of the query block of `sort`, if the Sort reaches it only through
