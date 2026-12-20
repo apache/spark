@@ -17,9 +17,9 @@
 
 package org.apache.spark.sql.execution.joins
 
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coalesce, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coalesce, Expression, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
+import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyedShuffleSpec, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -201,7 +201,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * Neither side's partitioning describes the output: a NULL-padded row of one side was placed by
    * the other side's key. The coalesced key does describe every row. A matched row has equal keys
    * on both sides, and an unmatched row has its own key next to NULLs, so it sits in the partition
-   * its coalesced key hashes to. That takes three things:
+   * its coalesced key describes. For hash layouts, that takes three things:
    *  - the two sides are co-partitioned hash layouts, so the i-th expressions of the two sides are
    *    the two sides of one join key pair and hash into the same partition space;
    *  - every key evaluates to NULL on a NULL-padded row (see `isNullOnNullPadding`);
@@ -209,23 +209,36 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * A null-aware side may have spread its NULL-keyed rows, and each of those has a NULL in its
    * coalesced key, so the output is null-aware whenever either side is.
    *
+   * Compatible grouped keyed layouts retain their keys. For a unary transform f, report
+   * f(coalesce(l, r)) so the unmatched row supplies the input even when f(NULL) is non-NULL.
+   *
    * Every sound pair of the children's members is reported, each in the two argument orders of
    * `coalescedKeys`, in a `PartitioningCollection`.
    */
   private lazy val fullOuterOutputPartitioning: Partitioning = {
     val leftPartitioning = left.outputPartitioning
+    val leftMembers = PartitioningCollection.flatten(leftPartitioning)
+    lazy val rightMembers = PartitioningCollection.flatten(right.outputPartitioning)
     // Spreading is allowed here rather than read from `requiredChildDistribution`, which follows
     // the live `spark.sql.shuffle.spreadNullJoinKeys.enabled`. A null-aware side then pairs with a
     // strict one however the conf has changed since planning, and the output takes the null-aware
     // shape, which is sound either way.
     val leftDist = ClusteredDistribution(leftKeys, allowNullKeySpreading = true)
     val rightDist = ClusteredDistribution(rightKeys, allowNullKeySpreading = true)
-    lazy val rightHashes = hashPartitionings(right.outputPartitioning, right.outputSet)
-    val coalesced = for {
-      l <- hashPartitionings(leftPartitioning, left.outputSet)
+    lazy val rightHashes = hashPartitionings(rightMembers, right.outputSet)
+    val hashes = for {
+      l <- hashPartitionings(leftMembers, left.outputSet)
       r <- rightHashes
       p <- coalescedPartitionings(l, leftDist, r, rightDist)
     } yield p
+    val leftSpecs = keyedShuffleSpecs(leftMembers, left.outputSet, leftDist)
+    val keyed = if (leftSpecs.isEmpty) {
+      Nil
+    } else {
+      val rightSpecs = keyedShuffleSpecs(rightMembers, right.outputSet, rightDist)
+      coalescedKeyedPartitionings(leftSpecs, rightSpecs)
+    }
+    val coalesced = hashes ++ keyed
     if (coalesced.isEmpty) {
       UnknownPartitioning(leftPartitioning.numPartitions)
     } else {
@@ -234,13 +247,13 @@ trait ShuffledJoin extends JoinCodegenSupport {
   }
 
   /**
-   * The hash members of `partitioning` whose every expression is NULL on the rows that pad
+   * The hash members of `partitionings` whose every expression is NULL on the rows that pad
    * `side` (see `isNullOnNullPadding`).
    */
   private def hashPartitionings(
-      partitioning: Partitioning,
+      partitionings: Seq[Partitioning],
       side: AttributeSet): Seq[HashPartitioningLike] =
-    PartitioningCollection.flatten(partitioning).collect {
+    partitionings.collect {
       case h: HashPartitioningLike if h.expressions.forall(isNullOnNullPadding(_, side)) => h
     }
 
@@ -322,6 +335,60 @@ trait ShuffledJoin extends JoinCodegenSupport {
       case x =>
         throw new IllegalArgumentException(
           s"${getClass.getSimpleName} not take $x as the JoinType")
+    }
+  }
+
+  private type KeyedInput = (KeyedShuffleSpec, Seq[Attribute])
+
+  private def keyedShuffleSpecs(
+      partitionings: Seq[Partitioning],
+      side: AttributeSet,
+      distribution: ClusteredDistribution): Seq[KeyedInput] = {
+
+    def input(e: Expression): Option[Attribute] = e match {
+      case a: Attribute => Some(a)
+      // Equality of transform results alone does not tie the input columns together.
+      case t @ TransformExpression(_, Seq(a: Attribute), _, _, _)
+          if !distribution.isClusterKey(t) => Some(a)
+      case _ => None
+    }
+    // Compare the reported layout directly. createShuffleSpec can project and regroup it.
+    partitionings.flatMap {
+      case k: KeyedPartitioning if k.isGrouped && k.expressionsDescribeKeys =>
+        val inputs = k.expressions.flatMap(input)
+        Option.when(inputs.size == k.expressions.size && inputs.forall(side.contains)) {
+          (KeyedShuffleSpec(k, distribution), inputs)
+        }
+      case _ => None
+    }
+  }
+
+  private def coalescedKeyedPartitionings(
+      leftSpecs: Seq[KeyedInput],
+      rightSpecs: Seq[KeyedInput]): Seq[Partitioning] = {
+
+    if (rightSpecs.isEmpty) return Nil
+    // All grouped members on each side share a layout, so compare the partition keys once.
+    val leftLayout = leftSpecs.head._1.partitioning.layout
+    val rightLayout = rightSpecs.head._1.partitioning.layout
+    if (!leftLayout.isAlignedWith(rightLayout)) return Nil
+    // FULL OUTER retains unmatched rows, including undeclared keys from either side.
+    val layout = leftLayout.copy(
+      isCollapsed = leftLayout.isCollapsed || rightLayout.isCollapsed,
+      unknownKeysOrigin = KeyedPartitioning.combine(
+        Seq(leftLayout.unknownKeysOrigin, rightLayout.unknownKeysOrigin)))
+
+    for {
+      (leftSpec, leftInputs) <- leftSpecs
+      (rightSpec, rightInputs) <- rightSpecs
+      if leftSpec.isCompatibleIgnoringKeyValues(rightSpec)
+      keys <- coalescedKeys(leftInputs.zip(rightInputs))
+    } yield {
+      val expressions = leftSpec.partitioning.expressions.zip(keys).map {
+        case (t: TransformExpression, key) => t.copy(children = Seq(key))
+        case (_, key) => key
+      }
+      KeyedPartitioning(expressions, layout)
     }
   }
 }
