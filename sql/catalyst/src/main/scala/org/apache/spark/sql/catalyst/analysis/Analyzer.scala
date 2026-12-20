@@ -3185,7 +3185,8 @@ class Analyzer(
         // resolved by ResolveAggregateFunctions or ResolveGroupingAnalytics, because rewriting SQL
         // functions in aggregate can add an additional project on top of the aggregate
         // which breaks the pattern matching in those rules.
-        f.copy(child = a.copy(child = rewrite(a.child)))
+        f.copy(child =
+          ColumnResolutionHelper.keepPivotRelation(a, a.copy(child = rewrite(a.child))))
 
       case h @ UnresolvedHaving(_, a: Aggregate) =>
         // Similarly UnresolvedHaving should be resolved by ResolveAggregateFunctions first
@@ -3232,7 +3233,8 @@ class Analyzer(
         } else {
           bottomProject
         }
-        if (topProjectList.nonEmpty) Project(topProjectList, newAgg) else newAgg
+        ColumnResolutionHelper.keepPivotRelation(
+          a, if (topProjectList.nonEmpty) Project(topProjectList, newAgg) else newAgg)
 
       case p: Project if p.resolved && hasSQLFunctionExpression(p.expressions) =>
         val newChild = rewrite(p.child)

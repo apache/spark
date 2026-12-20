@@ -4105,6 +4105,8 @@ class SubquerySuite extends SharedSparkSession
         "(2024, 'east', 'a'), (2024, 'west', 'b'), (2025, 'east', 'c') AS t(year, region, name)")
       sql("DECLARE OR REPLACE VARIABLE region STRING DEFAULT 'east'")
       sql("DECLARE OR REPLACE VARIABLE pcol STRING DEFAULT 'region'")
+      sql("CREATE OR REPLACE TEMPORARY FUNCTION hav_upper(s STRING) RETURNS STRING " +
+        "RETURN upper(s)")
       try {
         // The single-pass resolver resolves `region` from the input of the PIVOT, and fails these
         // queries, so this pins the fixed-point analyzer.
@@ -4132,9 +4134,7 @@ class SubquerySuite extends SharedSparkSession
           assert(hasVariableReference(sortBy))
           assert(sortBy.collect().toSet == Set(Row(2025, 30, null), Row(2024, 10, 20)))
 
-          // `max` of a STRING makes the PIVOT one Aggregate. ORDER BY or SORT BY `year`, which
-          // the SELECT list leaves out, adds it to that Aggregate, and `IDENTIFIER(pcol)` becomes
-          // the name `region` only in a later pass, over the Aggregate rebuilt with `year`.
+          // `max` of a STRING makes the PIVOT one Aggregate.
           val onePivot = "hav_sales_names PIVOT (max(name) FOR region IN " +
             "('east' AS east, 'west' AS west))"
           val aggregatesOfOne = sql(s"SELECT * FROM $onePivot").queryExecution.analyzed.collect {
@@ -4160,10 +4160,27 @@ class SubquerySuite extends SharedSparkSession
             assert(hasVariableReference(df), query)
             checkAnswer(df, expected)
           }
+
+          // A SQL function in the aggregate of the PIVOT, which `ResolveSQLFunctions` rewrites.
+          val sqlFunctionPivot = "hav_sales_names PIVOT (max(hav_upper(name)) FOR region IN " +
+            "('east' AS east, 'west' AS west))"
+          val window = "SELECT year, east, west, rank() OVER (ORDER BY year) AS r FROM " +
+            s"$sqlFunctionPivot ORDER BY CASE WHEN region = 'east' THEN east ELSE west END"
+          Seq(
+            s"SELECT east FROM $sqlFunctionPivot ORDER BY year, IDENTIFIER(pcol)" ->
+              Seq(Row("A"), Row("C")),
+            window -> Seq(Row(2024, "A", "B", 1), Row(2025, "C", null, 2)),
+            qualify.format(sqlFunctionPivot) -> Seq(Row(2024, "A", "B", 1), Row(2025, "C", null, 2))
+          ).foreach { case (query, expected) =>
+            val df = sql(query)
+            assert(hasVariableReference(df), query)
+            checkAnswer(df, expected)
+          }
         }
       } finally {
         sql("DROP TEMPORARY VARIABLE IF EXISTS region")
         sql("DROP TEMPORARY VARIABLE IF EXISTS pcol")
+        sql("DROP TEMPORARY FUNCTION IF EXISTS hav_upper")
       }
     }
   }

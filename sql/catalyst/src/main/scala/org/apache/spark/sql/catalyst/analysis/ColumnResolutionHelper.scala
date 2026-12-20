@@ -1085,8 +1085,8 @@ object ColumnResolutionHelper {
    * A PIVOT is a relation of its query block, and the Aggregates that its analysis builds (see
    * `PivotTransformer`) are not the query block's. The rule `ResolvePivot` keeps the mark on the
    * plan it returns, because `resolveOperators` copies the tags of a rule's input to its result.
-   * A rule that rebuilds the root of that plan below the operator it resolves, such as to add a
-   * missing attribute, keeps the mark with `keepPivotRelation`.
+   * A rule that rebuilds or replaces the root of that plan in another way, such as to add a
+   * missing attribute or to rewrite a SQL function call, keeps the mark with `keepPivotRelation`.
    */
   val PIVOT_RELATION: TreeNodeTag[Unit] = TreeNodeTag[Unit]("pivotRelation")
 
