@@ -20,10 +20,10 @@ import os
 import subprocess
 from argparse import ArgumentTypeError
 from collections.abc import Sequence
+from graphlib import TopologicalSorter
 
 from sparktestsupport import modules
 from sparktestsupport.shellutils import run_cmd
-from sparktestsupport.toposort import toposort_flatten
 
 # -------------------------------------------------------------------------------------------------
 # Functions for traversing module dependency graph
@@ -42,10 +42,19 @@ def determine_modules_for_files(filenames):
     ['root']
     >>> [x.name for x in determine_modules_for_files(["python/README.md"])]
     []
+
+    Ignored files select only the modules that opt in to matching them:
+    >>> [x.name for x in determine_modules_for_files(["python/pyspark/ml/connect/AGENTS.md"])]
+    ['lint-agent-docs']
     """
     changed_modules = set()
     for filename in filenames:
         if modules.is_ignored_file(filename):
+            changed_modules.update(
+                module
+                for module in modules.all_modules
+                if module.match_ignored_files and module.contains_file(filename)
+            )
             continue
         matched_at_least_one_module = False
         for module in modules.all_modules:
@@ -109,9 +118,16 @@ def determine_modules_to_test(changed_modules, deduplicated=True):
     # If we need to run all of the tests, then we should short-circuit and return 'root'
     if modules.root in modules_to_test:
         return [modules.root]
-    return toposort_flatten(
-        {m: set(m.dependencies).intersection(modules_to_test) for m in modules_to_test}, sort=True
+    sorter = TopologicalSorter(
+        {m: set(m.dependencies).intersection(modules_to_test) for m in modules_to_test}
     )
+    sorter.prepare()
+    ordered_modules = []
+    while sorter.is_active():
+        ready = sorted(sorter.get_ready())
+        ordered_modules.extend(ready)
+        sorter.done(*ready)
+    return ordered_modules
 
 
 def parse_test_modules(value: str) -> list[modules.Module]:

@@ -20,12 +20,15 @@ package org.apache.spark.sql.hive
 import java.io.IOException
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.analysis.AnalysisContext
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.planning._
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, InsertIntoDir, InsertIntoStatement, LogicalPlan, ScriptTransformation, Statistics, SubqueryAlias}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -262,7 +265,15 @@ case class RelationConversions(
 
       // Read path
       case relation: HiveTableRelation if doConvertHiveTableRelationForRead(relation) =>
-        val logicalRelation = convertHiveTableRelationForRead(relation)
+        val logicalRelation = try {
+          convertHiveTableRelationForRead(relation)
+        } catch {
+          case NonFatal(e) =>
+            AnalysisContext.get.getSinglePassResolverBridgeState.foreach { bridgeState =>
+              bridgeState.addHiveRelationConversionFailure(relation, e)
+            }
+            throw e
+        }
         // We put the resolved relation into the [[AnalyzerBridgeState]] for
         // it to be later reused by the single-pass [[Resolver]] to avoid resolving the
         // relation metadata twice.
@@ -327,6 +338,36 @@ case class RelationConversions(
   }
 }
 
+/**
+ * Converts metastore relations to data source relations for reads in the single-pass
+ * [[Resolver]] after it resolves names against them and [[DetermineTableStats]] determines their
+ * statistics, as [[RelationConversions]] does in the fixed-point [[Analyzer]].
+ *
+ * In dual-run mode with relation bridging, the single-pass [[Resolver]] reuses the conversions of
+ * the fixed-point [[Analyzer]] and avoids blocking calls, so this rule converts nothing and only
+ * rethrows the failure of a conversion in the fixed-point [[Analyzer]].
+ */
+case class SinglePassRelationConversions(sessionCatalog: HiveSessionCatalog)
+    extends Rule[LogicalPlan] {
+  private val relationConversions = RelationConversions(sessionCatalog)
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    plan resolveOperators {
+      case relation: HiveTableRelation
+          if relationConversions.doConvertHiveTableRelationForRead(relation) =>
+        AnalysisContext.get.getSinglePassResolverBridgeState match {
+          case Some(bridgeState) =>
+            bridgeState.getHiveRelationConversionFailure(relation) match {
+              case Some(failure) => throw failure
+              case None => relation
+            }
+          case None =>
+            relationConversions.convertHiveTableRelationForRead(relation)
+        }
+    }
+  }
+}
+
 private[hive] trait HiveStrategies {
   // Possibly being too clever with types here... or not clever enough.
   self: SparkPlanner =>
@@ -351,13 +392,18 @@ private[hive] trait HiveStrategies {
       case PhysicalOperation(projectList, filters, relation: HiveTableRelation) =>
         val partitionKeyIds = AttributeSet(relation.partitionCols)
         val sourceOutput = relation.output
+        // A filter that reads a file is not used for pruning, as the driver does not read files
+        // to prune partitions, so it stays above the scan for the tasks, as
+        // PruneHiveTablePartitions does not apply it either.
         val normalizedFilters = DataSourceStrategy.normalizeExprs(
-          filters.filter(_.deterministic), sourceOutput)
+          filters.filter(f => f.deterministic && !LoadFileContent.readsFileInExpression(f)),
+          sourceOutput)
         val partitionFilters = DataSourceStrategy.getPushedDownFilters(
           relation.partitionCols, normalizedFilters).toSeq
         // A non-deterministic predicate on partition columns must still run once per row.
         val residual = filters.filterNot { f =>
-          f.deterministic && f.references.nonEmpty && f.references.subsetOf(partitionKeyIds)
+          f.deterministic && !LoadFileContent.readsFileInExpression(f) && f.references.nonEmpty &&
+            f.references.subsetOf(partitionKeyIds)
         }
         val directScan = relation.readNormalization.flatMap { normalization =>
           val normalized = AttributeMap(normalization.columns.map { column =>

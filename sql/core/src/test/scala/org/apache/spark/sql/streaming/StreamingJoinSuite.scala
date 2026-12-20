@@ -19,7 +19,6 @@ package org.apache.spark.sql.streaming
 
 import java.io.File
 import java.lang.{Integer => JInteger}
-import java.nio.file.Files
 import java.sql.Timestamp
 import java.time.{LocalDateTime, ZoneId}
 import java.util.{Locale, UUID}
@@ -48,7 +47,7 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StructType}
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
 abstract class StreamingJoinSuite
@@ -2073,11 +2072,15 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
       val leftData = AddData(leftInput, (1, 1800000000000L))
       val rightData = AddData(rightInput, (1, 1800000005000L))
       val (first, second) = if (leftFirst) (leftData, rightData) else (rightData, leftData)
-      testStream(joined)(
-        first,
-        CheckNewAnswer(),
-        second,
-        CheckNewAnswer((1, 1800000000000L, 1800000005000L)))
+      // The constant bound gives the left input no cutoff that rises with the right watermark, so
+      // a new query fails (SPARK-61985). A checkpoint of an earlier version keeps running it.
+      withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
+        testStream(joined)(
+          first,
+          CheckNewAnswer(),
+          second,
+          CheckNewAnswer((1, 1800000000000L, 1800000005000L)))
+      }
     }
   }
 
@@ -3780,22 +3783,6 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
     (input1, input2, rightInput, joined)
   }
 
-  // Removes a conf set to true from every offset log entry of the checkpoint. The checksum
-  // files are deleted, as they no longer match the edited entries.
-  private def removeConfFromOffsetLog(checkpointDir: File, key: String): Unit = {
-    new File(checkpointDir, "offsets").listFiles().foreach { file =>
-      if (file.getName.endsWith(".crc")) {
-        assert(file.delete())
-      } else {
-        val content = Files.readString(file.toPath)
-        val updated = content.replace(s""""$key":"true",""", "")
-          .replace(s""","$key":"true"""", "")
-        assert(!updated.contains(key))
-        Files.writeString(file.toPath, updated)
-      }
-    }
-  }
-
   private def assertNumJoins(expected: Int): AssertOnQuery = AssertOnQuery { q =>
     val plan = q.lastExecution.executedPlan
     assert(plan.collect { case j: StreamingSymmetricHashJoinExec => j }.size == expected, plan)
@@ -3839,7 +3826,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           StopStream)
 
         // Remove the conf from the offset log, as in a checkpoint written before it existed.
-        removeConfFromOffsetLog(checkpointDir, key)
+        removeConfFromOffsetLog(checkpointDir, key, "true")
 
         // The legacy value applies, so the plan keeps a single join and finds its state.
         testStream(joined)(
@@ -3883,7 +3870,7 @@ abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
           StopStream)
 
         // Remove the conf from the offset log, as in a checkpoint written before it existed.
-        removeConfFromOffsetLog(checkpointDir, key)
+        removeConfFromOffsetLog(checkpointDir, key, "true")
 
         // The legacy value applies, so the plan keeps both joins and the second one finds the
         // row of input2 in its state.
@@ -4029,42 +4016,42 @@ abstract class StreamingLeftSemiJoinSuite extends StreamingLeftSemiJoinBase {
 
 // Concrete single-mode suites for parallel CI execution and failure isolation.
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinWithoutVCFSuite extends StreamingInnerJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinWithoutVCFSuite extends StreamingOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinWithoutVCFSuite extends StreamingFullOuterJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithVCF
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinWithoutVCFSuite extends StreamingLeftSemiJoinSuite {
   override protected def testMode = Mode.WithoutVCF
 }

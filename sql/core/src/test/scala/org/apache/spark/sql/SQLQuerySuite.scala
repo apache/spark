@@ -1892,10 +1892,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         exception = intercept[AnalysisException]{
           sql("select a.* from testData2")
         },
-        condition = "_LEGACY_ERROR_TEMP_1050",
-        sqlState = None,
-        parameters = Map("attributes" -> "(ArrayBuffer|List)\\(a\\)"),
-        matchPVals = true,
+        condition = "STAR_EXPAND_NON_STRUCT_TYPE",
+        sqlState = Some("42K09"),
+        parameters = Map("attribute" -> "`a`", "dataType" -> "\"INT\""),
         queryContext = Array(ExpectedContext(fragment = "a.*", start = 7, stop = 9)))
     }
   }
@@ -3833,17 +3832,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-33084: Add jar support Ivy URI in SQL") {
     val sc = spark.sparkContext
     // transitive=false, only download specified jar
-    sql(s"ADD JAR ivy://org.springframework:spring-core:6.1.6?transitive=false")
+    sql("ADD JAR " +
+      withAdditionalRemoteRepos("ivy://org.springframework:spring-core:6.1.6?transitive=false"))
     assert(sc.listJars().exists(_.contains("org.springframework_spring-core-6.1.6.jar")))
     assert(!sc.listJars().exists(_.contains("org.springframework_spring-jcl-6.1.6.jar")))
 
     // default transitive=true, test download ivy URL jar return multiple jars
-    sql("ADD JAR ivy://org.awaitility:awaitility:4.2.1")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.awaitility:awaitility:4.2.1"))
     assert(sc.listJars().exists(_.contains("org.awaitility_awaitility-4.2.1.jar")))
     assert(sc.listJars().exists(_.contains("org.hamcrest_hamcrest-2.1.jar")))
 
-    sql("ADD JAR ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
-      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
+      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true"))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-api-5.10.2.jar")))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-params-5.10.2.jar")))
     assert(!sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-engine-5.10.2.jar")))
@@ -5154,7 +5154,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       for (confValue <- Seq(false, true)) {
         withSQLConf(
           SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> confValue.toString,
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> confValue.toString
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> confValue.toString,
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"
         ) {
           val analyzedPlan = sql(
             """SELECT
@@ -5497,6 +5500,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     withSQLConf(
       SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX.key -> "false",
       // Single-pass analyzer doesn't support this legacy behavior.
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"
     ) {
       checkAnswer(sql(query), Row(1, 2))
@@ -5511,7 +5515,11 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-56035: Introduce `AggregationValidator` for single-pass `Aggregate` validation") {
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY ALL")
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY 1")
       sql("SELECT rand() FROM VALUES(1) GROUP BY ALL")
@@ -5638,7 +5646,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-57353: legacy analyzer handles CUBE/ROLLUP/GROUPING SETS correctly") {
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       checkAnswer(
         sql(
           """SELECT a, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
@@ -5757,6 +5768,39 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           s"SELECT l.a FROM join_r r RIGHT JOIN $top5 l ON l.a = r.b LIMIT 3").foreach { query =>
           val rows = sql(query).collect().map(_.getLong(0))
           assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62964: signed zero array literals in subexpression elimination") {
+    withTempView("t") {
+      sql("""
+        |CREATE OR REPLACE TEMP VIEW t AS
+        |SELECT id, IF(id = 0, CAST(NULL AS DOUBLE), CAST(id AS DOUBLE)) AS y
+        |FROM range(2)
+        |""".stripMargin)
+      def arr(zero: String): String =
+        s"CAST(coalesce(IF(y IS NULL, NULL, array(y)), array($zero)) AS STRING)"
+      Seq("true", "false").foreach { wholeStage =>
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+          checkAnswer(
+            sql(s"""
+              |SELECT id,
+              |       concat(${arr("-0.0D")}, '|', ${arr("0.0D")}) AS a,
+              |       concat(${arr("0.0D")}, '|', ${arr("-0.0D")}) AS b
+              |FROM t
+              |""".stripMargin),
+            Row(0L, "[-0.0]|[0.0]", "[0.0]|[-0.0]") :: Row(1L, "[1.0]|[1.0]", "[1.0]|[1.0]") :: Nil)
+          checkAnswer(
+            sql(s"""
+              |SELECT id FROM t
+              |WHERE concat(${arr("-0.0D")}, ${arr("0.0D")}) = '[-0.0][0.0]'
+              |  AND concat(${arr("0.0D")}, ${arr("-0.0D")}) = '[0.0][-0.0]'
+              |""".stripMargin),
+            Row(0L) :: Nil)
         }
       }
     }

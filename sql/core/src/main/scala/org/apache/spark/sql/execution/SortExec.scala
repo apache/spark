@@ -90,11 +90,8 @@ case class SortExec(
       val sorter = holder.createSorter()
 
       val metrics = TaskContext.get().taskMetrics()
-      // Remember spill data size of this task before execute this operator so that we can
-      // figure out how many bytes we spilled for this operator.
-      val spillSizeBefore = metrics.memoryBytesSpilled
       val sortedIterator = sorter.sort(iter.asInstanceOf[Iterator[UnsafeRow]])
-      SortExec.recordSortMetrics(sorter, metrics, spillSizeBefore, sortTime, peakMemory, spillSize)
+      SortExec.recordSortMetrics(sorter, metrics, sortTime, peakMemory, spillSize)
 
       sortedIterator
     }
@@ -138,15 +135,13 @@ case class SortExec(
     val outputRow = ctx.freshName("outputRow")
     val peakMemory = metricTerm(ctx, "peakMemory")
     val spillSize = metricTerm(ctx, "spillSize")
-    val spillSizeBefore = ctx.freshName("spillSizeBefore")
     val sortTime = metricTerm(ctx, "sortTime")
     s"""
        | if ($needToSort) {
-       |   long $spillSizeBefore = $metrics.memoryBytesSpilled();
        |   $addToSorterFuncName(partitionIndex);
        |   $sortedIterator = $sorterVariable.sort();
        |   org.apache.spark.sql.execution.SortExec.recordSortMetrics(
-       |     $sorterVariable, $metrics, $spillSizeBefore, $sortTime, $peakMemory, $spillSize);
+       |     $sorterVariable, $metrics, $sortTime, $peakMemory, $spillSize);
        |   $needToSort = false;
        | }
        |
@@ -176,19 +171,18 @@ object SortExec {
    * [[SortExec]] (through the static forwarder), so the type-independent metric bookkeeping is
    * compiled once per JVM instead of being re-emitted into every SortExec stage's generated code.
    *
-   * `spillSizeBefore` is the task's spilled-bytes count captured before the rows were fed to the
-   * sorter, so that `spillSize` reflects only this operator's contribution.
+   * The spill size comes from the sorter itself, so `spillSize` reflects only this operator's
+   * contribution even if an upstream operator spills while this sort reads its input.
    */
   def recordSortMetrics(
       sorter: UnsafeExternalRowSorter,
       metrics: TaskMetrics,
-      spillSizeBefore: Long,
       sortTime: SQLMetric,
       peakMemory: SQLMetric,
       spillSize: SQLMetric): Unit = {
     sortTime += NANOSECONDS.toMillis(sorter.getSortTimeNanos)
     peakMemory += sorter.getPeakMemoryUsage
-    spillSize += metrics.memoryBytesSpilled - spillSizeBefore
+    spillSize += sorter.getSpillSize()
     metrics.incPeakExecutionMemory(sorter.getPeakMemoryUsage)
   }
 }
