@@ -54,10 +54,23 @@ private[sql] object AlterTableValidation {
       }
     }
 
+    def checkMapKey(schema: StructType, path: Seq[String], dataType: DataType): Unit = {
+      val inMapKey = path.inits.exists {
+        case parent :+ "key" if parent.nonEmpty =>
+          schema.findNestedField(parent, includeCollections = true, alter.conf.resolver)
+            .exists(_._2.dataType.isInstanceOf[MapType])
+        case _ => false
+      }
+      if (inMapKey) {
+        VectorDataType.checkMapKey(dataType, errors.toSQLId(path))
+      }
+    }
+
     alter match {
       case AddColumns(table: ResolvedTable, colsToAdd) =>
         colsToAdd.foreach { colToAdd =>
           checkColumnNotExists("add", colToAdd.name, table.schema)
+          checkMapKey(table.schema, colToAdd.name, colToAdd.dataType)
         }
         checkColumnNameDuplication(colsToAdd)
         checkNoCollationsInMapKeys(colsToAdd)
@@ -132,6 +145,7 @@ private[sql] object AlterTableValidation {
                     "newName" -> errors.toSQLId(fieldName),
                     "newType" -> errors.toSQLType(newDataType)))
               }
+              checkMapKey(table.schema, col.name, newDataType)
             }
             if (nullable.isDefined) {
               if (!nullable.get && col.field.nullable) {

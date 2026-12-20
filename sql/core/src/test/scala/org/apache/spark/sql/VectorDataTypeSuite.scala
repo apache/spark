@@ -24,6 +24,7 @@ import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.analysis.CreateTableValidation
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, LocalRelation, ReplaceColumns}
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -64,6 +65,71 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
       withTempDir { path =>
         checkVectorDisabled(spark.read.schema(schema).json(path.getPath).queryExecution.analyzed)
       }
+    }
+  }
+
+  test("user-supplied schemas reject VECTOR in map keys only after the feature check") {
+    val vector = VectorDataType(DoubleType, 4)
+    val key = new StructType().add("embedding", ArrayType(vector))
+    val invalid = MapType(key, StringType)
+    def frame(map: MapType): DataFrame = {
+      val schema = new StructType().add("s", MapType(StringType, ArrayType(map)))
+      spark.createDataFrame(Collections.emptyList[Row](), schema)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkVectorDisabled(frame(invalid))
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[AnalysisException](frame(invalid)),
+        condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+        sqlState = "42K09",
+        parameters = Map("sqlExpr" -> toSQLType(invalid), "keyType" -> toSQLType(key)))
+      val valid = MapType(ArrayType(DoubleType), key)
+      assert(frame(valid).schema("s").dataType === MapType(StringType, ArrayType(valid)))
+    }
+  }
+
+  test("ALTER TABLE cannot introduce a VECTOR in an existing map key") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withTable("testcat.ns.points") {
+        sql("CREATE TABLE testcat.ns.points (m MAP<STRUCT<p: STRUCT<x: VOID>>, " +
+          "STRUCT<key: STRUCT<x: INT>>>) USING foo")
+        val add = "ALTER TABLE testcat.ns.points ADD COLUMN"
+        val ddl = s"$add m.key.p.v ARRAY<VECTOR(3, FLOAT)>"
+        checkError(
+          exception = intercept[AnalysisException](sql(ddl)),
+          condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+          sqlState = "42K09",
+          parameters = Map("sqlExpr" -> "`m`.`key`.`p`.`v`",
+            "keyType" -> "\"ARRAY<VECTOR(3, FLOAT)>\""))
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("ALTER TABLE testcat.ns.points ALTER COLUMN m.key.p.x TYPE VECTOR(3, FLOAT)")
+          },
+          condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+          sqlState = "42K09",
+          parameters = Map("sqlExpr" -> "`m`.`key`.`p`.`x`", "keyType" -> "\"VECTOR(3, FLOAT)\""))
+        sql(s"$add m.value.key.v ARRAY<VECTOR(3, FLOAT)>")
+        sql(s"$add m.key.p.coords ARRAY<FLOAT>")
+      }
+    }
+  }
+
+  test("map expressions reject VECTOR keys without evaluating them") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val schema = new StructType().add("v", VectorDataType(FloatType, 3))
+      val data = spark.createDataFrame(Collections.emptyList[Row](), schema)
+      checkError(
+        exception = intercept[AnalysisException] {
+          data.selectExpr("map(v, 1)").queryExecution.analyzed
+        },
+        condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+        sqlState = "42K09",
+        parameters = Map("sqlExpr" -> "\"map(v, 1)\"", "keyType" -> "\"VECTOR(3, FLOAT)\""),
+        context = ExpectedContext(fragment = "map(v, 1)", start = 0, stop = 8))
     }
   }
 

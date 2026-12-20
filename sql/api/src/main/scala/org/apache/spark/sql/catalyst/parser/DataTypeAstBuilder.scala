@@ -589,7 +589,9 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
       case SqlBaseParser.ARRAY =>
         ArrayType(typedVisit(ctx.dataType(0)))
       case SqlBaseParser.MAP =>
-        MapType(typedVisit(ctx.dataType(0)), typedVisit(ctx.dataType(1)))
+        val mapType = MapType(typedVisit(ctx.dataType(0)), typedVisit(ctx.dataType(1)))
+        VectorDataType.checkMapKey(mapType.keyType, toSQLType(mapType))
+        mapType
       case SqlBaseParser.STRUCT =>
         StructType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
     }

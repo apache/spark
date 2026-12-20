@@ -706,6 +706,36 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("VECTOR DDL rejects a VECTOR anywhere in a map key, not in a map value") {
+    val vector = VectorDataType(FloatType, 3)
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val valid = MapType(ArrayType(FloatType), new StructType().add("key", ArrayType(vector)))
+      assert(DataType.fromDDL(valid.sql) === valid)
+      val invalidKeys = Seq(vector, ArrayType(vector), new StructType().add("v", ArrayType(vector)),
+        MapType(StringType, vector))
+      invalidKeys.foreach { keyType =>
+        val map = MapType(keyType, IntegerType)
+        val params = Map(
+          "sqlExpr" -> DataTypeErrors.toSQLType(map),
+          "keyType" -> DataTypeErrors.toSQLType(keyType))
+        checkError(
+          exception = intercept[ParseException](DataType.fromDDL(map.sql)),
+          condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+          sqlState = "42K09",
+          parameters = params)
+        val ddl = s"CREATE TABLE points (s STRUCT<m: MAP<INT, ARRAY<${map.sql}>>>) USING parquet"
+        val start = ddl.indexOf(map.sql)
+        checkError(
+          exception = intercept[ParseException](CatalystSqlParser.parsePlan(ddl)),
+          condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+          sqlState = "42K09",
+          parameters = params,
+          context = ExpectedContext(fragment = map.sql, start = start,
+            stop = start + map.sql.length - 1))
+      }
+    }
+  }
+
   test("VECTOR DDL with a zero or an out-of-range dimension fails with DIMENSION") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
       Seq("0", "16385", "99999999999").foreach { dimension =>
@@ -797,7 +827,8 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   test("the grammar rejects VECTOR declarations when disabled, before checking dimensions") {
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
       val declarations = Seq("VECTOR(3, FLOAT)", "VECTOR(0, DOUBLE)", "VECTOR(16385, FLOAT)",
-        "VECTOR(99999999999, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>")
+        "VECTOR(99999999999, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>",
+        "MAP<ARRAY<VECTOR(3, FLOAT)>, INT>", "MAP<INT, VECTOR(3, FLOAT)>")
       declarations.foreach { ddl =>
         checkError(
           exception = intercept[ParseException](DataType.fromDDL(ddl)),

@@ -74,6 +74,12 @@ object VectorDataType {
   private[sql] def isValidDimension(dimension: Int): Boolean =
     dimension >= 1 && dimension <= MAX_DIMENSION
 
+  private[sql] def checkMapKey(keyType: DataType, sqlExpr: => String): Unit = {
+    if (keyType.existsRecursively(_.isInstanceOf[VectorDataType])) {
+      throw DataTypeErrors.invalidMapKeyTypeError(keyType, sqlExpr)
+    }
+  }
+
   def isSupportedElementType(elementType: DataType): Boolean =
     SUPPORTED_ELEMENT_TYPES.contains(elementType)
 }

@@ -325,6 +325,13 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       cause = null)
   }
 
+  def invalidMapKeyTypeError(keyType: DataType, sqlExpr: String): AnalysisException = {
+    new AnalysisException(
+      errorClass = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
+      messageParameters = Map("sqlExpr" -> sqlExpr, "keyType" -> toSQLType(keyType)),
+      origin = CurrentOrigin.get)
+  }
+
   def vectorTypeNotEnabledError(): SparkException = {
     new SparkException(
       errorClass = "FEATURE_NOT_ENABLED",
