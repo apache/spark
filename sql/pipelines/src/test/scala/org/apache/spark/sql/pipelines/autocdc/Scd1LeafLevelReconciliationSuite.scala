@@ -330,23 +330,33 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
     )
   }
 
-  test("collapseMicrobatchRowsPerKey collapses keys into upserts on delete and upsert " +
-    "sequencing ties") {
+  test("collapseMicrobatchRowsPerKey prefers upserts over deletes on sequencing ties") {
     val schema = new StructType()
       .add("id", IntegerType)
-      .add("value", StringType)
+      .add("name", StringType, nullable = false)
+      .add("value", StringType, nullable = false)
+      .add("nickname", StringType)
       .add(metadataColName, metadataSchema)
+    val name = encodedPath("name")
     val value = encodedPath("value")
-    val input = dataFrameOf(schema)(
-      Row(1, "upsert", Row(null, 2L, Map(value -> 2L))),
-      Row(1, null, Row(2L, null, null))
-    )
+    val nickname = encodedPath("nickname")
+    // The upsert leaves `nickname` unauthored, so the tied delete authors it.
+    val upsert = Row(1, "upsert-name", "upsert-value", null,
+      Row(null, 2L, Map(name -> 2L, value -> 2L, nickname -> null)))
+    val delete = Row(1, "delete-name", "delete-value", "delete-nickname", Row(2L, null, null))
 
-    val result = collapseMicrobatchRowsPerKey(input)
+    // `name` and `nickname` are reconciled leaf by leaf and `value` as a whole column.
+    Seq(Seq(upsert, delete), Seq(delete, upsert)).foreach { rows =>
+      val result = collapseMicrobatchRowsPerKey(
+        dataFrameOf(schema)(rows: _*),
+        ignoreNullSelection = Some(ColumnSelection.IncludeColumns(
+          Seq(UnqualifiedColumnName("name"), UnqualifiedColumnName("nickname")))))
 
-    // Leaf selection between events with equal sequencing values is undefined, so only the CDC
-    // metadata is deterministic.
-    checkAnswer(result.select(F.col(metadataColName)), Row(Row(null, 2L, Map(value -> 2L))))
+      checkAnswer(
+        result,
+        Row(1, "upsert-name", "upsert-value", null,
+          Row(null, 2L, Map(name -> 2L, value -> 2L, nickname -> 2L))))
+    }
   }
 
   test("collapseMicrobatchRowsPerKey reconstructs nested structs from selected leaves") {
@@ -523,23 +533,27 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
       .add("id", IntegerType)
       .add("name", StringType, nullable = false)
       .add("value", StringType, nullable = false)
+      .add("profile", new StructType().add("city", StringType))
       .add(metadataColName, metadataSchema)
-    val authored = Map(encodedPath("name") -> 1L, encodedPath("value") -> 1L)
+    val authored = Map(
+      encodedPath("name") -> 1L, encodedPath("value") -> 1L, encodedPath("profile", "city") -> 1L)
     val input = dataFrameOf(schema)(
-      Row(1, "name-1", "value-1", Row(null, 1L, authored)),
-      Row(1, "name-2", "value-2", Row(2L, null, null)),
-      Row(1, "name-3", "value-3", Row(3L, null, null)))
+      Row(1, "name-1", "value-1", Row("SF"), Row(null, 1L, authored)),
+      Row(1, "name-2", "value-2", Row("LA"), Row(2L, null, null)),
+      Row(1, "name-3", "value-3", null, Row(3L, null, null)))
 
-    // `name` is reconciled leaf by leaf and `value` as a whole column. Both are non-nullable, so
-    // the nulls that the deletes authored cannot be carried.
+    // `name` and `profile` are reconciled leaf by leaf and `value` as a whole column. `name` and
+    // `value` are non-nullable, so the nulls that the deletes authored cannot be carried. The
+    // latest delete's null `profile` stays null rather than becoming a struct of nulls.
     val result = collapseMicrobatchRowsPerKey(
       input,
-      ignoreNullSelection =
-        Some(ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("name")))))
+      ignoreNullSelection = Some(ColumnSelection.IncludeColumns(
+        Seq(UnqualifiedColumnName("name"), UnqualifiedColumnName("profile")))))
 
     assert(result.schema("name") == schema("name"))
     assert(result.schema("value") == schema("value"))
-    checkAnswer(result, Row(1, "name-3", "value-3", Row(3L, null, null)))
+    assert(result.schema("profile") == schema("profile"))
+    checkAnswer(result, Row(1, "name-3", "value-3", null, Row(3L, null, null)))
   }
 
   test("collapseMicrobatchRowsPerKey handles quoted paths and non-struct complex leaves") {

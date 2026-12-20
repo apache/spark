@@ -220,9 +220,10 @@ private[pipelines] object Scd1RowLevelReconciliation extends Scd1ReconciliationS
  *  2. Authorship candidates: each of the key's microbatch events either authors the field, with a
  *     value and the event's sequence, or leaves it unauthored. A delete authors null. An upsert
  *     authors a whole column unless the microbatch omits all of its leaves, and a selected leaf
- *     only when it provides the leaf.
+ *     only when it carries a non-null value for the leaf.
  *  3. Latest microbatch authorship: the candidate with the greatest sequence, or none if no event
- *     authored the field. This is the field's reconciled value.
+ *     authored the field. An upsert wins a tie with a delete. This is the field's reconciled
+ *     value.
  *  4. Output: the reconciled fields are reassembled into the key's columns, rebuilding each
  *     selected struct from the leaves beneath it. Each field also records its authoring sequence
  *     for every leaf it covers in the key's version map.
@@ -325,8 +326,8 @@ private[pipelines] object Scd1LeafLevelReconciliation {
    * version map to determine which leaves they author, and a null version map means every leaf is
    * authored by the upsert. Every other column is reconciled as a whole value, which an upsert
    * authors if its version map records any of the column's leaves as authored. Delete events
-   * always author null values for every leaf. Selection between events
-   * with equal sequencing values is undefined.
+   * always author null values for every leaf. An upsert wins a sequencing tie with a delete, while
+   * selection between upserts, or between deletes, with equal sequencing values is undefined.
    *
    * @param changeArgs The CDC configuration providing the key columns and the ignore-null
    *                   selection.
@@ -402,13 +403,6 @@ private[pipelines] object Scd1LeafLevelReconciliation {
       (aggregatedUpsertSequence.isNull || aggregatedDeleteSequence > aggregatedUpsertSequence)
     val latestDeleteUserData = F.col(latestDeleteUserDataColName)
 
-    // A net delete's user data is never stored, but must still satisfy the schema, so it carries
-    // the values of the key's latest delete event rather than the nulls that delete authored.
-    def collapsedValueOf(collapsedField: Scd1ReconciledField): Column = F.when(
-      collapsedRowRepresentsDelete,
-      collapsedField.fieldToReconcile.path.foldLeft(latestDeleteUserData)(_.getField(_))
-    ).otherwise(collapsedField.reconciledValue)
-
     // Reconstruct the `microbatchDf` but using the aggregated results per key. The resulting
     // dataframe has the same shape as the `microbatchDf`, but a single row per key, representing
     // the latest authored values per column in the microbatch.
@@ -441,24 +435,29 @@ private[pipelines] object Scd1LeafLevelReconciliation {
             sequencingType = resolvedSequencingType
           ).as(field.name, field.metadata)
         } else if (isKeyField) {
-          // Pass key columns through as-is.
           F.col(QuotingUtils.quoteIdentifier(field.name)).as(field.name, field.metadata)
         } else {
           // Every other column is a top-level user data column; construct the last-authored value
           // per column per key. A column outside the ignore-null selection takes its value whole,
           // while a column selected for ignore-null is rebuilt from the last-authored value per
           // leaf.
-          collapsedFieldsByTopLevelName.getOrElse(field.name, Seq.empty) match {
-            case Seq(column) if !column.isIgnoreNullLeaf =>
-              IgnoreNullColumnReconstruction.conformToField(
-                collapsedValueOf(column), Seq(field.name), field)
+          val upsertValue = collapsedFieldsByTopLevelName.getOrElse(field.name, Seq.empty) match {
+            case Seq(column) if !column.isIgnoreNullLeaf => column.reconciledValue
             case leaves =>
               IgnoreNullColumnReconstruction.reconstructColumn(
                 path = Seq(field.name),
                 field = field,
-                leafValues =
-                  leaves.map(leaf => leaf.fieldToReconcile.path -> collapsedValueOf(leaf)))
+                leafValues = leaves.map(leaf => leaf.fieldToReconcile.path -> leaf.reconciledValue))
           }
+          // A net delete's user data is never stored, but must still satisfy the schema, so it
+          // carries the values of the key's latest delete event rather than the nulls that delete
+          // authored. The rebuilt upsert value must not be evaluated for a net delete, since it
+          // asserts that non-nullable fields are not null.
+          IgnoreNullColumnReconstruction.conformToField(
+            F.when(collapsedRowRepresentsDelete, latestDeleteUserData.getField(field.name))
+              .otherwise(upsertValue),
+            Seq(field.name),
+            field)
         }
       }: _*
     )
@@ -494,13 +493,18 @@ private[pipelines] object Scd1LeafLevelReconciliation {
     // The effective value this field would author, if it is indeed authoring the field.
     val effectiveAuthoredValue = F.when(deleteSequence.isNull, currentValue)
 
-    // Aggregate the (last authored value, sequence authored at) per field.
+    // An upsert wins a sequencing tie with a delete, as it does when the collapsed row is
+    // classified. The ordering must stay null for a row that leaves the field unauthored, so that
+    // `max_by` skips it.
+    val authorshipOrdering = F.when(
+      effectiveAuthorshipSequence.isNotNull,
+      F.struct(effectiveAuthorshipSequence, deleteSequence.isNull))
     F.max_by(
       F.struct(
         effectiveAuthoredValue.as(aggregatedValueFieldName),
         effectiveAuthorshipSequence.as(aggregatedSequenceFieldName)
       ),
-      effectiveAuthorshipSequence
+      authorshipOrdering
     )
   }
 
