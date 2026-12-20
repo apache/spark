@@ -145,6 +145,32 @@ private[graph] object GraphErrors {
       messageParameters = Map("accumulatorName" -> quoteIdentifier(name)))
   }
 
+  def reservedColumnNameError(
+      dataFrameKind: String,
+      columnName: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_RESERVED_COLUMN_NAME",
+      messageParameters = Map(
+        "dataFrameKind" -> dataFrameKind,
+        "columnName" -> quoteIdentifier(columnName),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
+  }
+
+  def reservedNewColumnNameError(
+      columnName: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_RESERVED_NEW_COLUMN_NAME",
+      messageParameters = Map(
+        "columnName" -> quoteIdentifier(columnName),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
+  }
+
   def missingParameterError(
       operation: String,
       parameter: String,

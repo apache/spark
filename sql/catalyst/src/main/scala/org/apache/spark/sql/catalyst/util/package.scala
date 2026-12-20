@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TempResolvedColumn}
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.expressions.objects.InvokeLike
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.connector.catalog.MetadataColumn
@@ -98,6 +99,9 @@ package object util extends Logging {
       } else {
         PrettyAttribute(sql)
       }
+    // A read of a file is an implementation detail of a cast of a FILE, so that a name shows the
+    // cast as written, such as `upper(CAST(f AS STRING))`. Plans still show the read.
+    case l: LoadFileContent => usePrettyExpression(l.child, shouldTrimTempResolvedColumn)
     case a: Attribute => new PrettyAttribute(a)
     case Literal(s: UTF8String, StringType) => PrettyAttribute(s.toString, StringType)
     case Literal(v, t: NumericType) if v != null => PrettyAttribute(v.toString, t)
@@ -277,11 +281,14 @@ package object util extends Logging {
     MetadataColumn.PRESERVE_ON_UPDATE,
     MetadataColumn.PRESERVE_ON_REINSERT,
     GeneratedColumn.GENERATION_EXPRESSION_METADATA_KEY,
-    GeneratedColumn.AUTO_FILLED_GENERATED_COLUMN_METADATA_KEY
+    GeneratedColumn.AUTO_FILLED_GENERATED_COLUMN_METADATA_KEY,
+    CharVarcharUtils.UNION_FIRST_SELECT_TYPE_METADATA_KEY,
+    CharVarcharUtils.UNION_VARCHAR_NOT_WIDENED_METADATA_KEY
   )
 
   def removeInternalMetadata(schema: StructType, keepFieldIds: Boolean = false): StructType = {
-    StructType(schema.map { field =>
+    // The union keys can also be on nested struct fields, so drop them at every level.
+    StructType(CharVarcharUtils.removeUnionMergeMetadata(schema).map { field =>
       var builder = new MetadataBuilder().withMetadata(field.metadata)
       INTERNAL_METADATA_KEYS.foreach { key =>
         // Column IDs are listed as internal so most paths drop them, but some paths (e.g. the v2

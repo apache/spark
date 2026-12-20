@@ -27,7 +27,7 @@ import org.apache.spark.sql.connector.expressions.filter._
 import org.apache.spark.sql.execution.datasources.v2.V2PredicateSuite.ref
 import org.apache.spark.sql.internal.connector.PredicateUtils
 import org.apache.spark.sql.sources.{AlwaysFalse => V1AlwaysFalse, AlwaysTrue => V1AlwaysTrue, And => V1And, EqualNullSafe, EqualTo, Filter, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, LessThan, LessThanOrEqual, Not => V1Not, Or => V1Or, StringContains, StringEndsWith, StringStartsWith}
-import org.apache.spark.sql.types.{BooleanType, IntegerType, StringType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, IntegerType, StringType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -303,6 +303,24 @@ class V2PredicateSuite extends SparkFunSuite {
     assert(PredicateUtils.toV1(predicate3).get == v1Filter2)
     assert(PredicateUtils.toV1(v1Filter2.toV2).get == v1Filter2)
     assert(PredicateUtils.toV1(predicate3).get.toV2 == predicate3)
+  }
+
+  test("SPARK-62532: V1 runtime IN filters preserve stored CHAR and VARCHAR keys") {
+    def in(dt: StringType, values: String*): Predicate = {
+      val literals = values.map(v => LiteralValue(UTF8String.fromString(v), dt))
+      new Predicate("IN", (ref("dep") +: literals).toArray[Expression])
+    }
+
+    val charKeys = in(CharType(3), "hr", "hr ", null)
+    val varcharKeys = in(VarcharType(2), "it ", null)
+    assert(PredicateUtils.toV1RuntimeFilters(Array(charKeys, varcharKeys)).toSeq ==
+      Seq(In("dep", Array("hr", "hr ", null)), In("dep", Array("it ", null))))
+    assert(PredicateUtils.toV1(charKeys).contains(In("dep", Array("hr ", "hr ", null))))
+
+    val rtrim = VarcharType(2, "UTF8_BINARY_RTRIM")
+    val nested = new Predicate("IN", Array[Expression](ref("dep"), LiteralValue(null,
+      ArrayType(rtrim))))
+    assert(PredicateUtils.toV1RuntimeFilters(Array(in(rtrim, "it "), nested)).isEmpty)
   }
 
   test("SPARK-61684: CHAR_READ_SIDE_PADDING compared with literals") {
