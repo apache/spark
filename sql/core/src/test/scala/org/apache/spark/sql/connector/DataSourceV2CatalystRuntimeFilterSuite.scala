@@ -281,8 +281,9 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
         sqlState = "KD000")
       checkError(
         exception = e.getCause.asInstanceOf[AnalysisException],
-        condition = "_LEGACY_ERROR_TEMP_1137",
-        parameters = Map("name" -> "missing", "outputStr" -> "id,part"))
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`missing`", "proposal" -> "`id`, `part`"),
+        sqlState = "42703")
     }
   }
 
@@ -310,8 +311,9 @@ class DataSourceV2CatalystRuntimeFilterSuite extends SharedSparkSession {
         sqlState = "KD000")
       checkError(
         exception = e.getCause.asInstanceOf[AnalysisException],
-        condition = "_LEGACY_ERROR_TEMP_1137",
-        parameters = Map("name" -> "missing", "outputStr" -> "id,part"))
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`missing`", "proposal" -> "`id`, `part`"),
+        sqlState = "42703")
     }
   }
 
