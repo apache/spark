@@ -847,8 +847,8 @@ class OptionalReferencesParserSuite extends PlanTest {
     def tokensWithModes(lexer: SqlBaseLexer): Seq[(Int, Token)] =
       Iterator.continually((lexer._mode, lexer.nextToken()))
         .takeWhile(_._2.getType != Token.EOF).toSeq
-    val lexer = new SqlBaseLexer(new UpperCaseCharStream(
-      CharStreams.fromString("SELECT a?, $$x$$ FROM t WHERE b = ? AND c =? AND f(d?) AND e?b")))
+    val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(
+      "SELECT a?, $$x$$ FROM t WHERE b = ? AND c =? AND f(d?) AND e?b AND g? = h AND (?)")))
     withOptionalReferences(enabled = true) {
       AbstractParser.configureLexer(lexer, SQLConf.get)
     }
@@ -856,15 +856,18 @@ class OptionalReferencesParserSuite extends PlanTest {
     assert(tokens.map(_._1).toSet == SqlBaseLexer.modeNames.indices.toSet)
     // The first `?` caches the edge on `?` unless an earlier SqlBaseLexer did (the DFAs are
     // static), so the last `?`s go through the cached edge, and check that such a `?` is still
-    // an optional reference. The characters after the `?`s differ: the action of QUESTION runs
-    // when `_input` is already past the `?`, so the type must not depend on them.
+    // an optional reference. The characters after the `?`s differ, and both types are followed by
+    // a space and by another character: the action of QUESTION runs when `_input` is already past
+    // the `?`, so the type must not depend on them.
     val questionTypes = Set(SqlBaseLexer.QUESTION, SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES)
     assert(tokens.map(_._2.getType).filter(questionTypes.contains) == Seq(
       SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
       SqlBaseLexer.QUESTION,
       SqlBaseLexer.QUESTION,
       SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
-      SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES))
+      SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
+      SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
+      SqlBaseLexer.QUESTION))
     val dfas = lexer.getInterpreter.decisionToDFA
     SqlBaseLexer.modeNames.indices.foreach { mode =>
       assert(dfas(mode).s0 != null,
