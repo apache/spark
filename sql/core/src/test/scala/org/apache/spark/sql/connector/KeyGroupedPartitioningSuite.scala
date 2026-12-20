@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{HASH_ROUTING, KeyedPartitioning, PartitioningCollection, REPLICATED_FOR_JOIN, ROUTING_LOST, SPLIT_FOR_JOIN}
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, Identifier, InMemoryBaseTable, InMemoryCatalog, InMemoryCatalystRuntimeFilterCatalog, InMemoryTable, InMemoryTableCatalog, InMemoryWithV2FilterCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.constraints.Constraint.ValidationStatus
 import org.apache.spark.sql.connector.catalog.functions._
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions._
@@ -2691,6 +2692,75 @@ class KeyGroupedPartitioningSuite
             s"ORDER BY price DESC NULLS FIRST, id DESC NULLS FIRST",
           Seq(Row(null, 3), Row(41.0, 1), Row(40.0, 1),
             Row(15.5, null), Row(15.5, 3), Row(10.0, 2)), 1);
+      }
+    }
+  }
+
+  /**
+   * Creates `items` partitioned by identity(`partitionCol`) with a trusted functional dependency
+   * `source -> target`. Every key gets a single split, so the partitioning is grouped.
+   */
+  private def createItemsWithFD(partitionCol: String, source: String, target: String): Unit = {
+    val fd = Constraint.functionalDependency("fd_items", column(source), column(target))
+      .validationStatus(ValidationStatus.UNVALIDATED)
+      .rely(true)
+      .build()
+    catalog.createTable(Identifier.of(Array("ns"), items), itemsColumns,
+      Array(identity(partitionCol)), emptyProps, Distributions.unspecified(), Array.empty,
+      None, None, constraints = Array(fd))
+    // `id` determines `name`, and `name` is shared by several ids.
+    sql(s"INSERT INTO testcat.ns.$items VALUES " +
+      s"(1, 'aa', 40.0, cast('2020-01-01' as timestamp)), " +
+      s"(1, 'aa', 41.0, cast('2020-01-02' as timestamp)), " +
+      s"(2, 'bb', 10.0, cast('2020-01-01' as timestamp)), " +
+      s"(3, 'cc', 15.5, cast('2020-02-01' as timestamp)), " +
+      s"(4, 'bb', 20.0, cast('2020-02-02' as timestamp))")
+  }
+
+  test("SPARK-62827: functional dependency on a partition key avoids shuffle") {
+    createItemsWithFD(partitionCol = "name", source = "id", target = "name")
+
+    // The queries read `name`, so the scan outputs the partition key.
+    val groupBy = "SELECT id, MAX(name) AS name, MAX(price) AS res " +
+      s"FROM testcat.ns.$items GROUP BY id"
+    val window = "SELECT id, name, SUM(price) OVER (PARTITION BY id) AS total " +
+      s"FROM testcat.ns.$items"
+
+    Seq(
+      groupBy -> Seq(Row(1L, "aa", 41.0f), Row(2L, "bb", 10.0f), Row(3L, "cc", 15.5f),
+        Row(4L, "bb", 20.0f)),
+      window -> Seq(Row(1L, "aa", 81.0), Row(1L, "aa", 81.0), Row(2L, "bb", 10.0),
+        Row(3L, "cc", 15.5), Row(4L, "bb", 20.0))
+    ).foreach { case (query, answer) =>
+      Seq(false, true).foreach { fdEnabled =>
+        withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> fdEnabled.toString) {
+          val df = sql(query)
+          val plan = df.queryExecution.executedPlan
+          // `id` is not a superset of the partition key `name`, so only the functional
+          // dependency `id -> name` can make the scan's partitioning satisfy the requirement.
+          assert(collectAllShuffles(plan).size == (if (fdEnabled) 0 else 1), query)
+          assert(satisfiesRequirements(plan), query)
+          checkAnswer(df, answer)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62827: functional dependency in the wrong direction keeps the shuffle") {
+    // `id -> name` does not let a table partitioned by `id` satisfy a requirement on `name`.
+    createItemsWithFD(partitionCol = "id", source = "id", target = "name")
+
+    Seq(false, true).foreach { fdEnabled =>
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> fdEnabled.toString) {
+        val df = sql(s"SELECT name, MAX(price) AS res FROM testcat.ns.$items GROUP BY name")
+        val plan = df.queryExecution.executedPlan
+        assert(collectAllShuffles(plan).size == 1)
+        assert(satisfiesRequirements(plan))
+        checkAnswer(df, Seq(Row("aa", 41.0f), Row("bb", 20.0f), Row("cc", 15.5f)))
       }
     }
   }

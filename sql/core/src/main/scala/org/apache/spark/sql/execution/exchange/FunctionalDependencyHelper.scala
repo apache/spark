@@ -114,9 +114,9 @@ private[exchange] object FunctionalDependencyHelper {
         (childFDs ++ aliased).distinct
       }
 
-    case _: FilterExec | _: SortExec | _: ShuffleExchangeLike | _: BaseAggregateExec |
-        _: WindowExecBase | _: LocalLimitExec | _: GlobalLimitExec | _: SampleExec |
-        _: CoalesceExec | _: InputAdapter | _: WholeStageCodegenExec |
+    case _: FilterExec | _: SortExec | _: ShuffleExchangeLike | _: BroadcastExchangeLike |
+        _: BaseAggregateExec | _: WindowExecBase | _: LocalLimitExec | _: GlobalLimitExec |
+        _: SampleExec | _: CoalesceExec | _: InputAdapter | _: WholeStageCodegenExec |
         _: ColumnarToRowTransition | _: RowToColumnarTransition =>
       collectFDs(plan.children.head)
 
