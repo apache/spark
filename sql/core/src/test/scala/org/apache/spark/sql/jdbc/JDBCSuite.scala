@@ -2078,7 +2078,7 @@ class JDBCSuite extends SharedSparkSession {
     val ex = intercept[SparkArithmeticException] {
       Decimal(largeInt, p, newScale)
     }
-    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION")
+    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT")
 
     // Legacy config restores 28 integer digits via type mapping
     withSQLConf(SQLConf.LEGACY_ORACLE_NUMBER_MAPPING_ENABLED.key -> "true") {
@@ -2941,15 +2941,21 @@ class JDBCSuite extends SharedSparkSession {
         defaultMetadata(IntegerType, JdbcClientTypes.INTEGER))
     ))
     val parts = Array[String]("THEID < 2", "THEID >= 2")
-    val e1 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
-    }.getMessage
-    assert(e1.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
 
-    val e2 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
-    }.getMessage
-    assert(e2.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
   }
 
   test("jdbc API support custom schema") {
