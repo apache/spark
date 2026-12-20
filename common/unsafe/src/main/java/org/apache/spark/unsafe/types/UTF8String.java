@@ -1777,10 +1777,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    */
   private static UTF8String[] splitKeepingBytes(
       byte[] bytes, String decoded, String delimiter, int limit) {
-    int[] byteOffsets = decodedCharByteOffsets(decoded, bytes);
     Matcher matcher = Pattern.compile(delimiter).matcher(decoded);
     // The loop of Pattern.split, which String.split runs, on the char ranges of the pieces,
-    // except that it stops after the last piece for a positive limit.
+    // except that it stops after the last piece for a positive limit. The char-to-byte offset
+    // map is built when the first piece is cut, so a split that finds no delimiter, or that
+    // returns the whole input for limit 1, builds none. index stays 0 until a piece is cut.
+    int[] byteOffsets = null;
     List<UTF8String> pieces = new ArrayList<>();
     int index = 0;
     while (matcher.find()) {
@@ -1789,11 +1791,19 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
           // No leading empty piece for a zero-width match at the start.
           continue;
         }
+        if (byteOffsets == null) {
+          byteOffsets = decodedCharByteOffsets(decoded, bytes);
+        }
         pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, matcher.start()));
         index = matcher.end();
       } else if (pieces.size() == limit - 1) {
         // The last piece, which holds the rest of the input. No later match changes the pieces.
-        pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, decoded.length()));
+        if (index == 0) {
+          // No piece was cut, so limit is 1 and the only piece is the whole input.
+          pieces.add(fromBytes(bytes));
+        } else {
+          pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, decoded.length()));
+        }
         index = matcher.end();
         break;
       }

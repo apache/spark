@@ -424,7 +424,7 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     check("61E9802D62", "-", "_", "61E9805F62")
     check("2DE980", "-", "_", "5FE980")
     check("F09F982D", "-", "_", "F09F985F")
-    // An encoded surrogate, which the UTF-8 decoder reads as ill-formed subsequences.
+    // An encoded surrogate, which the UTF-8 decoder reads as one ill-formed subsequence.
     check("EDA0802D", "-", "_", "EDA0805F")
     check("2DEDA0", "-", "_", "5FEDA0")
     // A valid supplementary character, an encoded U+FFFD and an invalid byte.

@@ -1101,10 +1101,12 @@ object RegExpExtractBase {
     new GenericArrayData(matchResults.toArray.asInstanceOf[Array[Any]])
   }
 
-  // Whether `text`, a part of `subject` decoded as UTF-8, has no U+FFFD that the decoder wrote
-  // for an ill-formed subsequence of `subject`, so that encoding `text` gives its original
-  // bytes. The decoder writes U+FFFD for each ill-formed subsequence, so text without it has
-  // none; isValid is only needed to tell an encoded U+FFFD from ill-formed input.
+  // Whether `text`, a part of `subject` decoded as UTF-8, certainly holds no ill-formed input of
+  // `subject`: true when `text` has no U+FFFD, because the decoder writes one for each
+  // ill-formed subsequence, or when `subject` is valid UTF-8, so that every U+FFFD in it is
+  // encoded in the input. Then encoding `text` gives the bytes that fromDecodedRange would copy
+  // for it, including '?' for a char of a surrogate pair that the range splits. A false result
+  // does not mean that `text` holds ill-formed input.
   private def hasNoIllFormedInput(text: String, subject: UTF8String): Boolean =
     text.indexOf(0xFFFD) < 0 || subject.isValid
 }

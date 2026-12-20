@@ -397,6 +397,22 @@ class DataFrameStatSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62938: crosstab counts values that are not valid UTF-8") {
+    // crosstab casts the BINARY values to STRING values that are not valid UTF-8. Each one is
+    // counted under a column named with U+FFFD for each ill-formed subsequence, so X'61FF'
+    // shares the column of the valid X'61EFBFBD', and X'E96080' gets the column named by two
+    // U+FFFD chars once its backtick is removed.
+    val replacement = 0xFFFD.toChar.toString
+    val data = Seq(
+      Array[Byte](0x61, 0xFF.toByte) -> 2,
+      Array[Byte](0x61, 0xEF.toByte, 0xBF.toByte, 0xBD.toByte) -> 3,
+      Array[Byte](0xE9.toByte, 0x60, 0x80.toByte) -> 4)
+    val df = data.flatMap { case (bytes, n) => Seq.fill(n)(("x", bytes)) }.toDF("k", "v")
+    val ct = df.stat.crosstab("k", "v")
+    assert(ct.schema.fieldNames.toSeq === Seq("k_v", "a" + replacement, replacement * 2))
+    checkAnswer(ct, Row("x", 5L, 4L))
+  }
+
   test("Frequent Items") {
     val rows = Seq.tabulate(1000) { i =>
       if (i % 3 == 0) (1, toLetter(1), -1.0) else (i, toLetter(i), i * -1.0)

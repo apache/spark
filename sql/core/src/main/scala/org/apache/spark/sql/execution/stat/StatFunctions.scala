@@ -160,13 +160,20 @@ object StatFunctions extends Logging {
 
   /** Generate a table of frequencies for the elements of two columns. */
   def crossTabulate(df: DataFrame, col1: String, col2: String): DataFrame = {
+    // pivot collects the pivot values as Java Strings, which turn each ill-formed UTF-8
+    // subsequence into U+FFFD, and looks each row up by the bytes those Strings encode to. So a
+    // value that is not valid UTF-8 is encoded from its Java String first, before the backticks
+    // are removed, so that removing one does not join the bytes around it.
+    val value = col(col2).cast("string")
+    val validValue = when(is_valid_utf8(value), value)
+      .otherwise(decode(encode(value, "UTF-8"), "UTF-8"))
     df.groupBy(
       when(isnull(col(col1)), "null")
         .otherwise(col(col1).cast("string"))
         .as(s"${col1}_$col2")
     ).pivot(
       when(isnull(col(col2)), "null")
-        .otherwise(regexp_replace(col(col2).cast("string"), "`", ""))
+        .otherwise(regexp_replace(validValue, "`", ""))
     ).count().na.fill(0L)
   }
 
