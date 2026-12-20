@@ -1407,6 +1407,18 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * As [[makeTimestampNTZ]], but returns null where the timestamp overflows, for
+   * `try_make_timestamp_ntz`.
+   */
+  def makeTimestampNTZOrNull(days: Int, nanos: Long): java.lang.Long = {
+    try {
+      makeTimestampNTZ(days, nanos)
+    } catch {
+      case NonFatal(_) => null
+    }
+  }
+
+  /**
    * Makes a nanosecond-precision timestamp without time zone from a date and a local time,
    * flooring the combined value to the target `precision` in [7, 9] (see
    * [[localDateTimeToTimestampNanos]]).
@@ -1511,6 +1523,23 @@ object DateTimeUtils extends SparkDateTimeUtils {
     } else {
       throw QueryExecutionErrors.timeAddIntervalOverflowError(
         time, timePrecision, interval, intervalEndField)
+    }
+  }
+
+  /**
+   * As [[timeAddInterval]], but returns null where the result is out of the valid time range,
+   * for `try_add` and `try_subtract`.
+   */
+  def timeAddIntervalOrNull(
+      time: Long,
+      timePrecision: Int,
+      interval: Long,
+      intervalEndField: Byte,
+      targetPrecision: Int): java.lang.Long = {
+    try {
+      timeAddInterval(time, timePrecision, interval, intervalEndField, targetPrecision)
+    } catch {
+      case NonFatal(_) => null
     }
   }
 
