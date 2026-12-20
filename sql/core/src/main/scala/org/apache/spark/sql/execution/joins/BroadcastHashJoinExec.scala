@@ -162,8 +162,8 @@ case class BroadcastHashJoinExec private(
         }
       }
     } else if (joinType == Inner &&
-        broadcastRelation.value == EmptyHashedRelation &&
-        getTagValue(DistributedPipelinedShuffle.pipelinedProbe).isDefined) {
+        getTagValue(DistributedPipelinedShuffle.pipelinedProbe).isDefined &&
+        broadcastRelation.value == EmptyHashedRelation) {
       // The interpreted inner join skips its probe on an empty build. Cut the dependency
       // before submitting tasks so no writer waits for a reader, and no streamed expression
       // runs just to drain the channel. Preserve the partition count for downstream operators.

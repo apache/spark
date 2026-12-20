@@ -23,6 +23,7 @@ import java.util.concurrent.{Callable, CopyOnWriteArrayList, CountDownLatch, Exe
 import scala.concurrent.duration._
 
 import org.apache.logging.log4j.Level
+import org.mockito.Mockito.{never, spy, verify}
 import org.scalatest.concurrent.Eventually
 
 import org.apache.spark.{
@@ -36,6 +37,7 @@ import org.apache.spark.{
   SparkNumberFormatException,
   StreamingShuffleOutputTrackerMaster,
   TaskContext}
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.config
 import org.apache.spark.rdd.RDD
 import org.apache.spark.shuffle.{
@@ -59,9 +61,10 @@ import org.apache.spark.sql.execution.{
   QueryExecution,
   RangeExec,
   SparkPlan,
-  SQLExecution}
+  SQLExecution,
+  TakeOrderedAndProjectExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, ShuffledJoin}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, HashedRelation, ShuffledJoin}
 import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
 import org.apache.spark.sql.expressions.Window
@@ -83,6 +86,31 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
 
   private def withPipelinedSession(body: SparkSession => Unit): Unit =
     withPipelinedSession("pipelined-shuffle-sql", aqe = false)(body)
+
+  test("untagged interpreted inner join does not read the broadcast value on the driver") {
+    withPipelinedSession { spark =>
+      spark.conf.set(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key, false)
+      val plan = spark.sql(
+        """SELECT /*+ BROADCAST(b) */ a.id FROM range(4) a JOIN range(2) b
+          |ON a.id = b.id""".stripMargin).queryExecution.executedPlan
+      val join = plan.collectFirst { case j: BroadcastHashJoinExec => j }.get
+      val build = join.right.asInstanceOf[BroadcastExchangeExec]
+      // Spy only on the broadcast handle: constructing the RDD must not deserialize its value.
+      val handle = spy(build.executeBroadcast[HashedRelation]())
+      val counted = new BroadcastExchangeExec(build.mode, build.child) {
+        override protected def doPrepare(): Unit = ()
+        override protected[sql] def doExecuteBroadcast[T](): Broadcast[T] =
+          handle.asInstanceOf[Broadcast[T]]
+      }
+      val untagged = join.copy(right = counted)
+      untagged.execute()
+      verify(handle, never()).value
+      val tagged = join.copy(right = counted)
+      tagged.setTagValue(DistributedPipelinedShuffle.pipelinedProbe, 2)
+      tagged.execute()
+      verify(handle).value
+    }
+  }
 
   test("batch repartition($k) runs end-to-end through the pipelined channel shuffle") {
     withPipelinedSession { spark =>
@@ -1363,6 +1391,83 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         }
         assert(df.collect().isEmpty)
       }
+    }
+  }
+
+  test("FILE sort keys keep a two-partition Top-N join regular") {
+    withTempDir { dir =>
+      (0 until 8).foreach(i => Files.writeString(dir.toPath.resolve(s"$i.txt"), s"$i"))
+      withCluster(2, Map(SQLConf.FILE_TYPE_ENABLED.key -> "true")) { spark =>
+        val sqlText =
+          s"""SELECT /*+ SHUFFLE_HASH(b) */ a.id, b.id AS matched
+             |FROM range(0,8,1,2) a LEFT JOIN range(0,4,1,2) b ON a.id % 5 = b.id
+             |ORDER BY CAST(CAST(named_struct('uri', concat('${dir.toURI}', a.id, '.txt'),
+             |  'offset', CAST(NULL AS BIGINT), 'size', CAST(NULL AS BIGINT),
+             |  'content_type', CAST(NULL AS STRING), 'checksum', CAST(NULL AS STRING))
+             |  AS FILE) AS STRING), a.id LIMIT 3""".stripMargin
+        for (enabled <- Seq(false, true)) {
+          withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> enabled.toString) {
+            val df = spark.sql(sqlText)
+            assert(df.collect().toSeq == Seq(Row(0L, 0L), Row(1L, 1L), Row(2L, 2L)))
+            val top = df.queryExecution.executedPlan.asInstanceOf[TakeOrderedAndProjectExec]
+            assert(top.sortOrderReadsFile && top.child.outputPartitioning.numPartitions == 2)
+          }
+        }
+      }
+    }
+  }
+
+  test("loss of a verified prefix before admission retries once with fresh regular exchanges") {
+    withCluster(2) { spark =>
+      val tracker = spark.sparkContext.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+      val qe = spark.sql(
+        """SELECT /*+ SHUFFLE_HASH(b) */ a.id, b.id AS matched
+          |FROM range(0,8,1,2) a LEFT JOIN range(0,4,1,2) b ON a.id % 5 = b.id""".stripMargin)
+        .queryExecution
+      val root = qe.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
+      var attempts = 0
+      var lostId = -1
+      var rejection: SparkException = null
+      val rows = SQLExecution.withNewExecutionId(qe) {
+        root.collectWithPlan { plan =>
+          attempts += 1
+          val exchanges = plan.collect { case s: ShuffleExchangeExec => s }
+          assert(exchanges.size == 2)
+          if (attempts == 1) {
+            assert(exchanges.count(_.pipelined) == 1)
+            lostId = exchanges.find(!_.pipelined).get.shuffleId
+            assert(tracker.getNumAvailableOutputs(lostId) == 2)
+            tracker.unregisterAllMapAndMergeOutput(lostId)
+            assert(tracker.getNumAvailableOutputs(lostId) == 0)
+            rejection = intercept[SparkException](plan.executeCollectPublic())
+            throw rejection
+          } else {
+            assert(exchanges.forall(s => !s.pipelined && s.shuffleId != lostId))
+          }
+          plan.executeCollectPublic()
+        }
+      }
+      assert(attempts == 2)
+      assert(rows.sortBy(_.getLong(0)).toSeq == (0L until 8L).map { i =>
+        Row(i, if (i % 5 == 4) null else i % 5)
+      })
+
+      // Neither the same rejection with intact outputs nor an unrelated failure coinciding
+      // with output loss is retryable.
+      for (error <- Seq(rejection, new SparkException("unrelated failure"))) {
+        val thrown = intercept[SparkException] {
+          SQLExecution.withNewExecutionId(qe) {
+            root.collectWithPlan { plan =>
+              attempts += 1
+              val prefix = plan.collectFirst { case s: ShuffleExchangeExec if !s.pipelined => s }
+              if (error ne rejection) tracker.unregisterAllMapAndMergeOutput(prefix.get.shuffleId)
+              throw error
+            }
+          }
+        }
+        assert(thrown eq error)
+      }
+      assert(attempts == 4)
     }
   }
 

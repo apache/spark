@@ -288,8 +288,9 @@ private[sql] object DistributedPipelinedShuffle {
 
   private[exchange] def consumerInput(plan: SparkPlan): SparkPlan = plan match {
     // Only the root uses TakeOrderedAndProjectExec.executeCollect. With ordered input it
-    // takes at most K rows per partition, and nested Top-K can introduce another shuffle.
-    case k: TakeOrderedAndProjectExec if k.limit > 0 &&
+    // takes at most K rows per partition. FILE sort keys and nested Top-K use doExecute,
+    // which can introduce a regular shuffle above the group.
+    case k: TakeOrderedAndProjectExec if k.limit > 0 && !k.sortOrderReadsFile &&
         !SortOrder.orderingSatisfies(k.child.outputOrdering, k.sortOrder) => k.child
     case other => other
   }
@@ -413,9 +414,9 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
     }
   }
 
-  private def materializePrefixes(plan: SparkPlan): Boolean = {
+  private def materializePrefixes(plan: SparkPlan): Option[Seq[ShuffleExchangeExec]] = {
     val regular = plan.collect { case s: ShuffleExchangeExec if !s.pipelined => s }
-    if (regular.isEmpty) return true
+    if (regular.isEmpty) return Some(Nil)
 
     // Build the same cached RDD that collect will use. An empty broadcast can prune the probe,
     // and Top-K collects its child directly rather than executing its own shuffle.
@@ -443,10 +444,25 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
       }
     }
     // A previous prefix may have lost map outputs while a sibling was running.
-    prefixes.forall(ready)
+    Option.when(prefixes.forall(ready))(prefixes)
   }
 
-  private def collectWithPlan[T](collect: SparkPlan => T): T = {
+  private def lostPrefixAtAdmission(
+      e: SparkException,
+      prefixes: Seq[ShuffleExchangeExec]): Boolean = {
+    // DAGScheduler.handleJobSubmitted uses an unclassified SparkException for both missing
+    // outputs and invalid graphs. Require its exact rejection and evidence of a lost map.
+    val rejection = "A job that mixes a pipelined shuffle dependency with a regular shuffle " +
+      "dependency is only supported when every regular shuffle is a fully-materialized prefix " +
+      "below the pipelined shuffles; otherwise a job must be either all-regular or all-pipelined."
+    e.getCondition == null && e.getCause == null && e.getMessage == rejection &&
+      prefixes.exists { s =>
+        val tracker = sparkContext.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+        tracker.getNumAvailableOutputs(s.shuffleId) < s.numMappers
+      }
+  }
+
+  private[exchange] def collectWithPlan[T](collect: SparkPlan => T): T = {
     val id = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
     if (id == null || activePlan.get() == null) {
       logOrdinaryExecution("outside active SQL execution scope")
@@ -491,17 +507,21 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
 
     try {
       select(pipelined)
-      if (!materializePrefixes(pipelined)) {
-        runFallback("regular shuffle prefix no longer available", None, reusePrefixes = false)
-      } else {
-        try {
-          collect(pipelined)
-        } catch {
-          case e: SparkException if e.getCondition == "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT" =>
-            runFallback("insufficient free task slots", Some(e), reusePrefixes = true)
-          case e: PipelinedGroupLostException =>
-            runFallback("executor loss or shuffle fetch failure", Some(e), reusePrefixes = false)
-        }
+      materializePrefixes(pipelined) match {
+        case None =>
+          runFallback("regular shuffle prefix no longer available", None, reusePrefixes = false)
+        case Some(prefixes) =>
+          try {
+            collect(pipelined)
+          } catch {
+            case e: SparkException if e.getCondition == "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT" =>
+              runFallback("insufficient free task slots", Some(e), reusePrefixes = true)
+            case e: PipelinedGroupLostException =>
+              runFallback("executor loss or shuffle fetch failure", Some(e), reusePrefixes = false)
+            case e: SparkException if lostPrefixAtAdmission(e, prefixes) =>
+              runFallback("regular shuffle prefix lost before admission", Some(e),
+                reusePrefixes = false)
+          }
       }
     } finally {
       DistributedPipelinedShuffle.cleanup(selected)
