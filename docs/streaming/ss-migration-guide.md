@@ -162,6 +162,59 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   restarts and then puts new NULL values under a separate NULL key. To drop such keys, use a new
   checkpoint location.
 
+- Since Spark 4.4, a stream-stream join with state format version 4
+  (`spark.sql.streaming.join.stateFormatVersion` set to 4) fails to restart with
+  `STREAM_STREAM_JOIN_STATE_ORDER_CHANGED` when its watermark changed in a way that orders the
+  state of an input differently. State format version 4 stores each row under the value of the
+  first watermarked join key, else of the input's event time, else a random bucket, so after
+  such a change the restarted query looked up and evicted the stored rows by the wrong values:
+  it could miss matches, and an outer join could never emit a stored row with NULLs. When the
+  restarted query orders each input by a join key or an event time, the restart fails if an
+  input's order differs from the previous run's. When a join key carries a watermark, the first
+  such key, looking at the left input's join keys before the right input's, orders both inputs,
+  so the restart fails when:
+  - that join key is at another position than in the previous run, or only one of the two runs
+    has one, as when the watermark moved onto a join key while none carried one, moved off the
+    only join key that carried one, or was removed from the join key that ordered both inputs
+    while the other input's watermark is on a join key at another position;
+  - neither run has such a join key, and the watermark moved to another column of an input or
+    was added to an input, including one whose watermark an earlier restart removed.
+
+  A watermark change that keeps the order of both inputs runs, such as moving the watermark of
+  one input between columns that are not join keys while the same watermarked join key orders
+  both inputs in both runs.
+
+  This also holds for a query that reads no stored row by its timestamp, such as an inner join
+  whose condition bounds no event time, and for a restart that only switches a join key between
+  a reference to the watermarked column taken before `withWatermark` and one taken after it,
+  which moves the order between that join key and the event time, although both restarts would
+  read the stored rows correctly. To run the query, revert the change or start the changed query
+  from a new checkpoint.
+
+  These restarts still run: a change of the watermark delay; a renamed watermarked column;
+  any other removal of the watermark from an input; and any watermark change of one input while
+  the other input has no watermark and no join key carries one. In the last two, unless a
+  watermarked join key still orders both inputs, neither input is then evicted or probed by a
+  range, and the query reads every stored row of a key of either input. A restart with
+  `spark.sql.streaming.stateStore.stateSchemaCheck` set to `false` is not checked either. It
+  records its order, and once it commits a micro-batch, the next restart is compared with that
+  order, so any row stored under the earlier order is then read by the new order. Nor is a
+  restart that re-runs a first micro-batch that an earlier run never wrote to the commit log:
+  if that earlier attempt already stored the join's state and the sink skips the batch that it
+  already wrote, as the file sink does, the restarted query reads that state by its new order.
+  Keep the watermark unchanged when restarting a query whose last run stopped before it committed
+  its first micro-batch.
+
+  A checkpoint written by an earlier version records no order, so the check reads the
+  watermarks of the query's first run from its state schema, if it can read the schema where
+  the checkpoint records it. A restart that orders each input by a join key or an event time fails
+  when that order differs from the one those watermarks give, and one that restores them runs
+  without a check against the rows that later runs stored. The check does
+  not decide, and the restart runs as before, when it cannot read that schema, or when a join
+  key refers to a watermarked column as it was before `withWatermark`. If any earlier
+  run of such a checkpoint changed the watermark, including a first attempt that never
+  committed, start the query from a new checkpoint.
+
 ## Upgrading from Structured Streaming 4.2 to 4.3
 
 - Since Spark 4.3, in Spark Connect the DataFrame passed to a Python `foreachBatch` function is bound to the streaming query's own session, a clone of the session that started the query, matching classic `foreachBatch`. This runs the batch under the configuration the streaming engine pins on the clone rather than the root session's. As a result, the batch DataFrame can no longer be combined with the root session inside the function: a temporary view created from it is not visible to the root session, referencing it from `spark.sql` on the root session fails with `DATAFRAME_NOT_FOUND`, and joining it with a DataFrame captured from the root session fails with `SESSION_NOT_SAME`. Run such work through the batch DataFrame's own session (`batch_df.sparkSession`) instead, and pass results out through a table or a global temporary view rather than a session-local temporary view. To restore the previous behavior, set `spark.sql.connect.streaming.foreachBatch.useClonedSession` to `false`.
