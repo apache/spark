@@ -879,13 +879,14 @@ object Cast extends QueryErrorsBase {
         !toType.isWiderThan(fromType)
       case (BooleanType, _: IntegralType | FloatType | DoubleType) => false
       // A double has 15 significant decimal digits, so decimals of at most 15 digits convert to
-      // distinct doubles.
-      case (d: DecimalType, DoubleType) => d.precision > 15
-      // Each date becomes its start of day in UTC, whatever the session time zone.
-      case (DateType, TimestampNTZType) => false
+      // distinct doubles. A negative scale, which `spark.sql.legacy.allowNegativeScaleOfDecimal`
+      // allows, can exceed the DOUBLE range, where distinct decimals become Infinity.
+      case (d: DecimalType, DoubleType) => d.precision > 15 || d.scale < 0
       // E.g. DATE to TIMESTAMP stays here although it looks one-to-one: it takes each date's start
       // of day in the session time zone, and in a zone that skipped a day, DATE'2011-12-30' and
-      // DATE'2011-12-31' start at the same instant in Pacific/Apia.
+      // DATE'2011-12-31' start at the same instant in Pacific/Apia. DATE to TIMESTAMP_NTZ also
+      // stays here: it overflows for dates more than about 292,000 years from 1970, which TRY_CAST
+      // turns into NULL in a struct field or array element of a key.
       case _ => true
     }
 

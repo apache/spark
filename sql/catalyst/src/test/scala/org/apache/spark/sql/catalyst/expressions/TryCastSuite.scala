@@ -20,8 +20,9 @@ package org.apache.spark.sql.catalyst.expressions
 import scala.reflect.ClassTag
 
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.util.{GenericArrayData, MapData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, MapData}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC_OPT
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -162,6 +163,26 @@ class TryCastSuite extends CastWithAnsiOnSuite {
     }
   }
 
+  test("TRY_CAST of a map whose DATE key fields overflow TIMESTAMP_NTZ") {
+    // DATE to TIMESTAMP_NTZ overflows for dates more than about 292,000 years from 1970, and
+    // TRY_CAST makes each such struct field NULL, so both keys become {d: NULL}.
+    def date(s: String): Int = DateTimeUtils.stringToDate(UTF8String.fromString(s)).get
+    val input = Literal(
+      ArrayBasedMapData(
+        Array(InternalRow(date("1000000-01-01")), InternalRow(date("1000001-01-01"))),
+        Array(1, 2)),
+      MapType(new StructType().add("d", DateType), IntegerType, valueContainsNull = false))
+    val tryCast =
+      cast(input, MapType(new StructType().add("d", TimestampNTZType), IntegerType), UTC_OPT)
+    assert(tryCast.resolved)
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(tryCast, null)
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      checkEvaluation(tryCast, Map(Row(null) -> 2))
+    }
+  }
+
   test("TRY_CAST of a map with a key whose own cast fails") {
     // 3000000000 does not fit an INT, so its key becomes NULL, which a map key can not be.
     val input = Literal.create(Map(3000000000L -> 1, 1L -> 2), MapType(LongType, IntegerType))
@@ -199,7 +220,7 @@ class TryCastSuite extends CastWithAnsiOnSuite {
 
   test("TRY_CAST of small maps whose key casts merge keys after a much larger map") {
     // In generated code, the casts of all the maps run on one builder, whose key index the large
-    // map grows and the next, smaller map drops.
+    // map grows and from which each smaller map removes only its own keys.
     val largeKeys = 0 until 5000
     val large = create_map(largeKeys.map(_.toLong), largeKeys)
     val merged = create_map(Seq(1L << 53, (1L << 53) + 1), Seq(1, 2))

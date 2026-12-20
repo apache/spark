@@ -408,8 +408,13 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     val mapType = "map<string collate utf8_lcase, int>"
     val strict = Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')")
     val nonStrict = Seq(s"try_cast(v as $mapType)", s"try_variant_get(v, '$$', '$mapType')")
-    // The scan reads the map from the shredded object only when the cast is pushed into it.
-    (strict ++ nonStrict).foreach(expr => assert(readsMapInScan(path, expr) == isPushEnabled, expr))
+    // The scan reads the map from the shredded object only when the cast is pushed into it, which
+    // a strict cast is only while cast errors are not deferred.
+    withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false") {
+      (strict ++ nonStrict).foreach { expr =>
+        assert(readsMapInScan(path, expr) == isPushEnabled, expr)
+      }
+    }
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       strict.foreach(checkException(path, _, "DUPLICATED_MAP_KEY"))
       nonStrict.foreach(checkExpr(path, _, null, Map("a" -> 3, "b" -> 4)))

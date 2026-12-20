@@ -32,7 +32,7 @@ import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg,
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, IntegerType,
-  StringType, TimestampNTZNanosType, TimestampNTZType}
+  MapType, StringType, TimestampNTZNanosType, TimestampNTZType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -418,6 +418,13 @@ class V2ExpressionBuilder(
         case _ =>
           None
       }
+    // An extraction into a map whose key collation lacks binary equality applies
+    // `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`, which the connector form does not
+    // carry, as for a TRY up-cast holding a map cast that can fail on a duplicate key.
+    case v: VariantGet if v.targetType.existsRecursively {
+        case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
+        case _ => false
+      } => None
     case v: VariantGet if v.path.foldable =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))

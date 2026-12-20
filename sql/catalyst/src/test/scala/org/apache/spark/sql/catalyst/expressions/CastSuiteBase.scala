@@ -635,6 +635,24 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       }
     }
 
+    // A decimal with a negative scale, which the legacy config allows, can exceed the DOUBLE
+    // range, so 1E400 and 2E400 both become Infinity.
+    withSQLConf(
+        SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val decimalKeys = Literal(
+        ArrayBasedMapData(
+          Array(Decimal(BigDecimal("1E400"), 1, -400), Decimal(BigDecimal("2E400"), 1, -400)),
+          Array(1, 2)),
+        MapType(DecimalType(1, -400), IntegerType, valueContainsNull = false))
+      checkErrorInExpression[SparkRuntimeException](
+        cast(decimalKeys, MapType(DoubleType, IntegerType), UTC_OPT),
+        condition = "DUPLICATED_MAP_KEY",
+        parameters = Map(
+          "key" -> "Infinity",
+          "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+    }
+
     // A lossy key cast whose keys stay distinct keeps every entry.
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       checkEvaluation(
@@ -679,10 +697,13 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       BooleanType -> IntegerType,
       BooleanType -> DoubleType,
       DecimalType(10, 2) -> DoubleType,
-      DecimalType(15, 0) -> DoubleType,
-      DateType -> TimestampNTZType)
+      DecimalType(15, 0) -> DoubleType)
     oneToOne.foreach { case (from, to) =>
       assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
+    }
+    // A negative scale can exceed the DOUBLE range, where distinct decimals become Infinity.
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      assert(mapKeyCastMayMergeKeys(DecimalType(1, -400), DoubleType))
     }
     // The predicate is conservative: e.g. INT to UTF8_LCASE strings can not merge keys, but the
     // collation alone makes it return true.
@@ -699,6 +720,9 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       IntegerType -> StringType("UTF8_LCASE"),
       TimestampType -> DateType,
       DateType -> TimestampType,
+      // DATE to TIMESTAMP_NTZ overflows for dates far from 1970, which TRY_CAST turns into NULL
+      // in a struct field or array element of a key.
+      DateType -> TimestampNTZType,
       TimestampType -> TimestampNTZType,
       DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(DAY),
       ArrayType(DoubleType) -> ArrayType(IntegerType),

@@ -36,26 +36,19 @@ import org.apache.spark.unsafe.array.ByteArrayMethods
 class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Serializable {
   assert(!keyType.existsRecursively(_.isInstanceOf[MapType]), "key of map cannot be/contain map")
 
-  // Created on first use, and again after `reset` drops it, see `reset`.
-  private var keyToIndexOrNull: java.util.Map[Any, Int] = null
+  private val hashesKeys = ArrayBasedMapBuilder.hashesKeys(keyType)
 
-  private def keyToIndex: java.util.Map[Any, Int] = {
-    if (keyToIndexOrNull == null) {
-      keyToIndexOrNull = if (ArrayBasedMapBuilder.hashesKeys(keyType)) {
-        new java.util.HashMap[Any, Int]()
-      } else {
-        new java.util.TreeMap[Any, Int](TypeUtils.getInterpretedOrdering(keyType))
-      }
-    }
-    keyToIndexOrNull
+  private lazy val keyToIndex: java.util.Map[Any, Int] = if (hashesKeys) {
+    new java.util.HashMap[Any, Int]()
+  } else {
+    new java.util.TreeMap[Any, Int](TypeUtils.getInterpretedOrdering(keyType))
   }
 
   // TODO: specialize it
   private lazy val keys = mutable.ArrayBuffer.empty[Any]
   private lazy val values = mutable.ArrayBuffer.empty[Any]
 
-  // The most keys the builder has held since `keyToIndex` and the buffers were created or last
-  // shrunk, see `reset`.
+  // The most keys the builder has held, see `reset`.
   private var largestSize = 0
 
   private lazy val keyGetter = InternalRow.getAccessor(keyType)
@@ -119,22 +112,28 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 
   // Clearing a hash map walks its whole table, which never shrinks, so a builder reused across
   // maps would pay for the largest map it built on every later one. So once the builder has held
-  // more than `ArrayBasedMapBuilder.ShrinkMinLargestSize` keys and the map just built holds less
-  // than a quarter of them, this drops the key index and shrinks the buffers instead of clearing
-  // them.
+  // more than `ArrayBasedMapBuilder.SmallMapMinLargestSize` keys and the map just built holds
+  // less than a quarter of them, this removes only that map's keys, which `keys` lists, from the
+  // hash index instead of clearing it. The index and the buffers keep the size they grew to, so a
+  // large map after a small one does not grow them again.
   private def reset(): Unit = {
     val mapSize = keys.size
-    if (largestSize > ArrayBasedMapBuilder.ShrinkMinLargestSize && mapSize < largestSize / 4) {
-      keyToIndexOrNull = null
-      keys.clearAndShrink()
-      values.clearAndShrink()
-      largestSize = 0
+    if (hashesKeys && largestSize > ArrayBasedMapBuilder.SmallMapMinLargestSize &&
+        mapSize < largestSize / 4) {
+      var i = 0
+      while (i < mapSize) {
+        keyToIndex.remove(keys(i))
+        i += 1
+      }
+      if (!keyToIndex.isEmpty) {
+        keyToIndex.clear()
+      }
     } else {
       keyToIndex.clear()
-      keys.clear()
-      values.clear()
-      largestSize = math.max(largestSize, mapSize)
     }
+    keys.clear()
+    values.clear()
+    largestSize = math.max(largestSize, mapSize)
   }
 
   /**
@@ -179,8 +178,8 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 }
 
 object ArrayBasedMapBuilder {
-  // See `reset`: a builder that has held at most this many keys clears its key index and buffers.
-  private val ShrinkMinLargestSize = 128
+  // See `reset`: a builder that has held at most this many keys clears its whole key index.
+  private val SmallMapMinLargestSize = 128
 
   // Whether the builder finds duplicate keys of `keyType` by hashing; otherwise it orders them.
   private def hashesKeys(keyType: DataType): Boolean = keyType match {

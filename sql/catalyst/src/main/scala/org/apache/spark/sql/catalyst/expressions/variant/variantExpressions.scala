@@ -969,16 +969,29 @@ case object VariantGet {
       mapType: MapType,
       castArgs: VariantCastArgs): Any = {
     if (deduplicatesMapKeys(mapType, castArgs.allowDuplicateMapKeys)) {
-      try {
-        new ArrayBasedMapBuilder(mapType.keyType, mapType.valueType)
-          .from(new GenericArrayData(keys), new GenericArrayData(values))
-      } catch {
-        case e: SparkRuntimeException
-            if !castArgs.failOnError && e.getCondition == "DUPLICATED_MAP_KEY" =>
-          null
-      }
+      buildMap(keys, values, new ArrayBasedMapBuilder(mapType.keyType, mapType.valueType),
+        castArgs)
     } else {
       ArrayBasedMapData(keys, values)
+    }
+  }
+
+  /**
+   * Builds the map of `buildMap` for a map type whose keys `deduplicatesMapKeys`, with `builder`,
+   * a fresh builder of its key and value types. `from` leaves the builder fresh also when it fails,
+   * so a caller can reuse one builder for every map.
+   */
+  def buildMap(
+      keys: Array[_],
+      values: Array[_],
+      builder: ArrayBasedMapBuilder,
+      castArgs: VariantCastArgs): Any = {
+    try {
+      builder.from(new GenericArrayData(keys), new GenericArrayData(values))
+    } catch {
+      case e: SparkRuntimeException
+          if !castArgs.failOnError && e.getCondition == "DUPLICATED_MAP_KEY" =>
+        null
     }
   }
 

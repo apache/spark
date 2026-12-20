@@ -61,50 +61,59 @@ class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("from leaves the builder fresh when it fails") {
-    val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
-    val distinct = builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
-    Seq(
-      (new GenericArrayData(Seq(1, 1)), "DUPLICATED_MAP_KEY"),
-      (new GenericArrayData(Seq(1, null)), "NULL_MAP_KEY")).foreach { case (keys, condition) =>
-      val e = intercept[SparkRuntimeException] {
-        builder.from(keys, new GenericArrayData(Seq(1, 2)))
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      val distinct =
+        builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
+      Seq(
+        (new GenericArrayData(Seq(1, 1)), "DUPLICATED_MAP_KEY"),
+        (new GenericArrayData(Seq(1, null)), "NULL_MAP_KEY")).foreach { case (keys, condition) =>
+        val e = intercept[SparkRuntimeException] {
+          builder.from(keys, new GenericArrayData(Seq(1, 2)))
+        }
+        assert(e.getCondition == condition)
+        val map = builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
+        assert(ArrayBasedMapData.toScalaMap(map) == ArrayBasedMapData.toScalaMap(distinct))
       }
-      assert(e.getCondition == condition)
-      val map = builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
-      assert(ArrayBasedMapData.toScalaMap(map) == ArrayBasedMapData.toScalaMap(distinct))
     }
   }
 
-  test("a small map after a much larger one drops the key index the larger one grew") {
+  test("a small map after a much larger one keeps the key index the larger one grew") {
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
-      // Clearing a hash map walks its whole table, so `reset` drops the key index that grew for a
-      // much larger map instead of clearing it. Read the index to check that it does.
+      // Clearing a hash map walks its whole table, so after a much larger map `reset` removes only
+      // the keys of a small map from the key index instead of clearing it, and keeps the index, so
+      // a large map after the small one does not grow it again. Read the index to check that.
       val keyIndexField = classOf[ArrayBasedMapBuilder].getDeclaredFields
-        .find(_.getName.endsWith("keyToIndexOrNull")).get
+        .find(_.getType == classOf[java.util.Map[_, _]]).get
       keyIndexField.setAccessible(true)
-      def keyIndex: AnyRef = keyIndexField.get(builder)
+      def keyIndex: java.util.Map[_, _] =
+        keyIndexField.get(builder).asInstanceOf[java.util.Map[_, _]]
 
       val large = new GenericArrayData((0 until 5000).toArray)
       def small(keys: Int*): GenericArrayData = new GenericArrayData(keys.toArray)
       assert(builder.from(large, large).numElements() == 5000)
       val grownIndex = keyIndex
-      assert(grownIndex != null)
-      // A map of similar size keeps the index.
-      assert(builder.from(large, large).numElements() == 5000)
-      assert(keyIndex eq grownIndex)
+      assert(grownIndex != null && grownIndex.isEmpty)
 
-      val e = intercept[SparkRuntimeException](builder.from(small(1, 1), small(1, 2)))
-      assert(e.getCondition == "DUPLICATED_MAP_KEY")
-      assert(keyIndex == null)
       val map = builder.from(small(3, 4), small(5, 6))
       assert(ArrayBasedMapData.toScalaMap(map) == Map(3 -> 5, 4 -> 6))
-      assert(keyIndex != null && (keyIndex ne grownIndex))
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+      assert(builder.from(large, large).numElements() == 5000)
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+
+      // A small map that fails leaves the index empty too.
+      val e = intercept[SparkRuntimeException](builder.from(small(1, 1), small(1, 2)))
+      assert(e.getCondition == "DUPLICATED_MAP_KEY")
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+      val map2 = builder.from(small(4, 3), small(7, 8))
+      assert(ArrayBasedMapData.toScalaMap(map2) == Map(4 -> 7, 3 -> 8))
       // The builder still builds large maps and finds their duplicate keys.
       assert(builder.from(large, large).numElements() == 5000)
       val withDuplicate = new GenericArrayData((0 until 5000).toArray :+ 4999)
       val e2 = intercept[SparkRuntimeException](builder.from(withDuplicate, withDuplicate))
       assert(e2.getCondition == "DUPLICATED_MAP_KEY")
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
     }
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
       val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
@@ -112,6 +121,8 @@ class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
       assert(builder.from(large, large).numElements() == 5000)
       val map = builder.from(new GenericArrayData(Array(1, 1)), new GenericArrayData(Array(1, 2)))
       assert(ArrayBasedMapData.toScalaMap(map) == Map(1 -> 2))
+      val map2 = builder.from(new GenericArrayData(Array(1, 2)), new GenericArrayData(Array(3, 4)))
+      assert(ArrayBasedMapData.toScalaMap(map2) == Map(1 -> 3, 2 -> 4))
     }
   }
 

@@ -1052,6 +1052,31 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(result.isEmpty, "null path should not translate (graceful, no NPE)")
   }
 
+  test("VariantGet into a map with collated keys is not translated") {
+    // Such an extraction applies spark.sql.mapKeyDedupPolicy to field names that are equal under
+    // the collation, which the connector VariantGet does not carry.
+    val ref = AttributeReference("v", VariantType)()
+    val lcaseKeys = MapType(StringType("UTF8_LCASE"), IntegerType)
+    def isNullOfGet(targetType: DataType, failOnError: Boolean): Option[V2Expression] =
+      new V2ExpressionBuilder(IsNull(VariantGet(ref, Literal("$"), targetType, failOnError,
+        Some("UTC"), legacyPathBackslashAsLiteral = false)), isPredicate = true).build()
+    Seq(
+      lcaseKeys,
+      ArrayType(lcaseKeys),
+      new StructType().add("m", lcaseKeys),
+      MapType(StringType, lcaseKeys)).foreach { targetType =>
+      Seq(false, true).foreach { failOnError =>
+        assert(isNullOfGet(targetType, failOnError).isEmpty, s"${targetType.sql} $failOnError")
+      }
+    }
+    // Other target types keep their translation.
+    Seq(MapType(StringType, IntegerType), IntegerType).foreach { targetType =>
+      val expected = new Predicate("IS_NULL", Array[V2Expression](
+        new V2VariantGet(FieldReference("v"), "$", targetType, false, "UTC")))
+      assert(isNullOfGet(targetType, failOnError = false) == Some(expected), targetType.sql)
+    }
+  }
+
   test("SPARK-60542: percentile_cont over nanosecond timestamps is not pushed down") {
     def translate(agg: AggregateFunction): Option[V2Expression] =
       new V2ExpressionBuilder(AggregateExpression(agg, Complete, isDistinct = false)).build()

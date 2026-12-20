@@ -32,6 +32,14 @@ import org.apache.spark.sql.types.Metadata;
  * <p>
  * For example, if a query contains `variant_get(v, '$.a', 'int')`, this would be represented
  * as a VariantExtraction with columnName=["v"], path="$.a", and expectedDataType=IntegerType.
+ * <p>
+ * When the expected data type holds a map whose key collation lacks binary equality, such as
+ * {@code MAP<STRING COLLATE UTF8_LCASE, INT>}, two field names of an object can be equal under
+ * that collation, and the extraction applies the session's {@code spark.sql.mapKeyDedupPolicy}
+ * to them, taking the fields in the variant object's order, unless
+ * {@code spark.sql.legacy.castMapAllowDuplicateKeys} is true: under {@code EXCEPTION}, such
+ * field names fail the extraction when "failOnError" is true and make that map null otherwise,
+ * and under {@code LAST_WIN}, the map keeps the first of the keys with the last value.
  *
  * @since 4.1.0
  */
