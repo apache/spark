@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import java.time.LocalTime
+import java.time.{LocalDate, LocalTime}
 import java.util.{EnumSet, OptionalLong, TimeZone}
 
 import org.apache.logging.log4j.Level
@@ -1086,6 +1086,20 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     // A source would interpolate with its own rounding; percentile_disc returns an input value.
     assert(translate(new Percentile(ts, Literal(0.5))).isEmpty)
     assert(translate(PercentileDisc(ts, Literal(0.5))).isDefined)
+  }
+
+  test("SPARK-62950: a null-on-error date_add from try_add is not pushed down") {
+    val d = AttributeReference("d", DateType)()
+    val n = AttributeReference("n", IntegerType)()
+    val since = Literal(LocalDate.of(2020, 1, 1))
+    assert(new V2ExpressionBuilder(DateAdd(d, n)).build().isDefined)
+    assert(new V2ExpressionBuilder(GreaterThan(DateAdd(d, n), since), isPredicate = true)
+      .buildPredicate().isDefined)
+    // A source's DATE_ADD may fail where try_add returns NULL.
+    assert(new V2ExpressionBuilder(DateAdd(d, n, nullOnError = true)).build().isEmpty)
+    assert(new V2ExpressionBuilder(
+      GreaterThan(DateAdd(d, n, nullOnError = true), since), isPredicate = true)
+      .buildPredicate().isEmpty)
   }
 
   test("SPARK-61560: time-zone-dependent expressions are pushed only with the rules of the JVM " +

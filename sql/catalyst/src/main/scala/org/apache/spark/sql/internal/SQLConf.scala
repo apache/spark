@@ -8450,11 +8450,10 @@ object SQLConf {
     buildConf("spark.sql.legacy.castMapAllowDuplicateKeys")
       .internal()
       .doc("When true, a map cast keeps every entry, so a key cast that turns distinct keys " +
-        "into equal ones, such as MAP<DOUBLE, INT> to MAP<INT, INT>, can return duplicate keys, " +
-        "and a TRY_CAST of a map with a key whose own cast fails returns the map with a NULL " +
-        "key. When false, a map cast applies spark.sql.mapKeyDedupPolicy unless Spark knows " +
-        "that its key cast keeps distinct keys distinct or the keys cannot be compared, and " +
-        "such a TRY_CAST returns NULL. The same holds for a cast from VARIANT to a map whose " +
+        "into equal ones, such as MAP<DOUBLE, INT> to MAP<INT, INT>, can return duplicate keys. " +
+        "When false, a map cast applies spark.sql.mapKeyDedupPolicy unless Spark knows " +
+        "that its key cast keeps distinct keys distinct or the keys cannot be compared. " +
+        "The same holds for a cast from VARIANT to a map whose " +
         "key collation can make distinct strings equal, such as UTF8_LCASE, and for " +
         "variant_get and try_variant_get with such a map type: when true, they can return " +
         "duplicate keys.")
@@ -10260,6 +10259,18 @@ object SQLConf {
       .doc("When true, the local sort for a non-root LIMIT/OFFSET is not inserted when a " +
         "generator or a Python UDTF sits between the sort and the limit, so the limit may keep " +
         "arbitrary rows.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_SORTED_INPUT =
+    buildConf("spark.sql.legacy.orderingAwareLimitOffset.ignoreSortedInputWithoutGlobalSort")
+      .internal()
+      .doc("When true, the local sort for a non-root LIMIT/OFFSET is inserted only for a " +
+        "global sort below the limit, and not for other sorted inputs, such as the scan of a " +
+        "cached global sort or a range partitioned input whose partitions are sorted by the " +
+        "range partitioning columns first, so the limit may keep arbitrary rows of them.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

@@ -22,7 +22,7 @@ import scala.reflect.ClassTag
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, MapData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC_OPT
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -184,13 +184,14 @@ class TryCastSuite extends CastWithAnsiOnSuite {
   }
 
   test("TRY_CAST of a map with a key whose own cast fails") {
-    // 3000000000 does not fit an INT, so its key becomes NULL, which a map key can not be.
+    // 3000000000 does not fit an INT, and a map key can not be NULL, so the whole map is NULL,
+    // also when the cast keeps duplicate keys.
     val input = Literal.create(Map(3000000000L -> 1, 1L -> 2), MapType(LongType, IntegerType))
     val toType = MapType(IntegerType, IntegerType)
-    checkEvaluation(cast(input, toType), null)
-    withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
-      val map = cast(input, toType).eval().asInstanceOf[MapData]
-      assert(map.numElements() == 2 && map.keyArray().isNullAt(0))
+    Seq("false", "true").foreach { allowDuplicates =>
+      withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> allowDuplicates) {
+        checkEvaluation(cast(input, toType), null)
+      }
     }
   }
 

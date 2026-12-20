@@ -335,6 +335,8 @@ class ExpressionInfoSuite extends SharedSparkSession {
       .filterNot(classOf[NonSQLExpression].isAssignableFrom)
       // BinaryArithmetic overrides the eval method
       .filterNot(classOf[BinaryArithmetic].isAssignableFrom)
+      // NullOnErrorBinaryExpression overrides the eval method, for its TRY mode
+      .filterNot(classOf[NullOnErrorBinaryExpression].isAssignableFrom)
 
     exprTypesToCheck.foreach { superClass =>
       candidateExprsToCheck.filter(superClass.isAssignableFrom).foreach { clazz =>
