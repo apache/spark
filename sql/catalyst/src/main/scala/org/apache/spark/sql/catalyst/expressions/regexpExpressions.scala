@@ -1035,14 +1035,19 @@ object RegExpExtractBase {
     }
   }
 
-  // Extracts group `idx` of the first match, shared by RegExpExtract's eval and codegen so the
-  // generated Java is a single call rather than an inline match/group block. `matcher` runs on
-  // `subject` decoded as UTF-8.
+  // Extracts group `idx` of the first match of `pattern` in `subject`, shared by RegExpExtract's
+  // eval and codegen so the generated Java is a single call rather than an inline match/group
+  // block.
   def extract(
-      matcher: Matcher,
+      pattern: Pattern,
       subject: UTF8String,
       idx: Int,
       prettyName: String): UTF8String = {
+    // The bytes of `subject`, which `new String` decodes as `subject.toString` does, and which a
+    // group with ill-formed input is copied from.
+    val bytes = subject.getBytes
+    val decoded = new String(bytes, StandardCharsets.UTF_8)
+    val matcher = pattern.matcher(decoded)
     if (matcher.find()) {
       checkGroupIndex(prettyName, matcher.groupCount, idx)
       val group = matcher.group(idx)
@@ -1052,22 +1057,30 @@ object RegExpExtractBase {
       } else if (hasNoIllFormedInput(group, subject)) {
         UTF8String.fromString(group)
       } else {
-        new DecodedSubject(subject).slice(matcher.start(idx), matcher.end(idx))
+        val byteOffsets = UTF8String.decodedCharByteOffsets(decoded, bytes)
+        UTF8String.fromDecodedRange(
+          decoded, bytes, byteOffsets, matcher.start(idx), matcher.end(idx))
       }
     } else {
       UTF8String.EMPTY_UTF8
     }
   }
 
-  // Extracts group `idx` of every match, shared by RegExpExtractAll's eval and codegen.
-  // `matcher` runs on `subject` decoded as UTF-8.
+  // Extracts group `idx` of every match of `pattern` in `subject`, shared by RegExpExtractAll's
+  // eval and codegen.
   def extractAll(
-      matcher: Matcher,
+      pattern: Pattern,
       subject: UTF8String,
       idx: Int,
       prettyName: String): GenericArrayData = {
+    // The bytes of `subject`, which `new String` decodes as `subject.toString` does, and which a
+    // group with ill-formed input is copied from.
+    val bytes = subject.getBytes
+    val decoded = new String(bytes, StandardCharsets.UTF_8)
+    val matcher = pattern.matcher(decoded)
     val matchResults = new ArrayBuffer[UTF8String]()
-    var decodedSubject: DecodedSubject = null
+    // The char-to-byte offsets of `decoded`, mapped for the first group with ill-formed input.
+    var byteOffsets: Array[Int] = null
     while (matcher.find()) {
       checkGroupIndex(prettyName, matcher.groupCount, idx)
       val group = matcher.group(idx)
@@ -1077,10 +1090,11 @@ object RegExpExtractBase {
       } else if (hasNoIllFormedInput(group, subject)) {
         matchResults += UTF8String.fromString(group)
       } else {
-        if (decodedSubject == null) {
-          decodedSubject = new DecodedSubject(subject)
+        if (byteOffsets == null) {
+          byteOffsets = UTF8String.decodedCharByteOffsets(decoded, bytes)
         }
-        matchResults += decodedSubject.slice(matcher.start(idx), matcher.end(idx))
+        matchResults += UTF8String.fromDecodedRange(
+          decoded, bytes, byteOffsets, matcher.start(idx), matcher.end(idx))
       }
     }
     new GenericArrayData(matchResults.toArray.asInstanceOf[Array[Any]])
@@ -1092,19 +1106,6 @@ object RegExpExtractBase {
   // none; isValid is only needed to tell an encoded U+FFFD from ill-formed input.
   private def hasNoIllFormedInput(text: String, subject: UTF8String): Boolean =
     text.indexOf(0xFFFD) < 0 || subject.isValid
-
-  /**
-   * `subject` decoded as UTF-8, to copy a group of a match on the decoded string as the bytes
-   * of `subject`, so that the ill-formed subsequences in it keep their original bytes.
-   */
-  private class DecodedSubject(subject: UTF8String) {
-    private val bytes = subject.getBytes
-    private val decoded = new String(bytes, StandardCharsets.UTF_8)
-    private val byteOffsets = UTF8String.decodedCharByteOffsets(decoded, bytes)
-
-    def slice(start: Int, end: Int): UTF8String =
-      UTF8String.fromDecodedRange(decoded, bytes, byteOffsets, start, end)
-  }
 }
 
 abstract class RegExpExtractBase
@@ -1130,15 +1131,17 @@ abstract class RegExpExtractBase
 
   final lazy val collationId: Int = subject.dataType.asInstanceOf[StringType].collationId
 
-  protected def getLastMatcher(s: Any, p: Any): Matcher = {
+  protected def getLastPattern(p: Any): Pattern = {
     if (p != lastRegex) {
       // regex value changed
       val patternAndRegex = RegExpUtils.getPatternAndLastRegex(p, prettyName, collationId)
       pattern = patternAndRegex._1
       lastRegex = patternAndRegex._2
     }
-    pattern.matcher(s.toString)
+    pattern
   }
+
+  protected def getLastMatcher(s: Any, p: Any): Matcher = getLastPattern(p).matcher(s.toString)
 }
 
 /**
@@ -1190,7 +1193,7 @@ case class RegExpExtract(subject: Expression, regexp: Expression, idx: Expressio
 
   override def nullSafeEval(s: Any, p: Any, r: Any): Any = {
     RegExpExtractBase.extract(
-      getLastMatcher(s, p), s.asInstanceOf[UTF8String], r.asInstanceOf[Int], prettyName)
+      getLastPattern(p), s.asInstanceOf[UTF8String], r.asInstanceOf[Int], prettyName)
   }
 
   override def dataType: DataType =
@@ -1199,7 +1202,6 @@ case class RegExpExtract(subject: Expression, regexp: Expression, idx: Expressio
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val classNameRegExpExtractBase = classOf[RegExpExtractBase].getCanonicalName
-    val matcher = ctx.freshName("matcher")
     val setEvNotNull = if (nullable) {
       s"${ev.isNull} = false;"
     } else {
@@ -1207,10 +1209,12 @@ case class RegExpExtract(subject: Expression, regexp: Expression, idx: Expressio
     }
 
     nullSafeCodeGen(ctx, ev, (subject, regexp, idx) => {
+      val (patternCode, termPattern) =
+        RegExpUtils.initLastPatternCode(ctx, regexp, prettyName, collationId)
       s"""
-      ${RegExpUtils.initLastMatcherCode(ctx, subject, regexp, matcher, prettyName, collationId)}
+      $patternCode
       ${ev.value} =
-        $classNameRegExpExtractBase.extract($matcher, $subject, $idx, "$prettyName");
+        $classNameRegExpExtractBase.extract($termPattern, $subject, $idx, "$prettyName");
       $setEvNotNull"""
     })
   }
@@ -1269,7 +1273,7 @@ case class RegExpExtractAll(subject: Expression, regexp: Expression, idx: Expres
 
   override def nullSafeEval(s: Any, p: Any, r: Any): Any = {
     RegExpExtractBase.extractAll(
-      getLastMatcher(s, p), s.asInstanceOf[UTF8String], r.asInstanceOf[Int], prettyName)
+      getLastPattern(p), s.asInstanceOf[UTF8String], r.asInstanceOf[Int], prettyName)
   }
 
   override def dataType: DataType =
@@ -1278,18 +1282,18 @@ case class RegExpExtractAll(subject: Expression, regexp: Expression, idx: Expres
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val classNameRegExpExtractBase = classOf[RegExpExtractBase].getCanonicalName
-    val matcher = ctx.freshName("matcher")
     val setEvNotNull = if (nullable) {
       s"${ev.isNull} = false;"
     } else {
       ""
     }
     nullSafeCodeGen(ctx, ev, (subject, regexp, idx) => {
+      val (patternCode, termPattern) =
+        RegExpUtils.initLastPatternCode(ctx, regexp, prettyName, collationId)
       s"""
-         | ${RegExpUtils.initLastMatcherCode(ctx, subject, regexp, matcher, prettyName,
-        collationId)}
+         | $patternCode
          | ${ev.value} =
-         |   $classNameRegExpExtractBase.extractAll($matcher, $subject, $idx, "$prettyName");
+         |   $classNameRegExpExtractBase.extractAll($termPattern, $subject, $idx, "$prettyName");
          | $setEvNotNull
          """
     })
