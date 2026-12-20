@@ -134,7 +134,14 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  *                      query with the same options and CHAR/VARCHAR typing.
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
- *                   different read-specific options.
+ *                   different read-specific options. A reference under other CHAR/VARCHAR typing
+ *                   than the one the table was loaded under may load the table again for its
+ *                   column types, see `tableTypingCache`, and still reads the pinned table.
+ * @param tableTypingCache A mapping from a `tableCache` key and a CHAR/VARCHAR first-class
+ *                         setting to a load of the pinned table under that setting, whose column
+ *                         types references under that setting take: the pinned table itself for
+ *                         the setting it was loaded under. Each setting loads the table at most
+ *                         once per query.
  * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
  *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
  *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
@@ -163,6 +170,7 @@ case class AnalysisContext(
     maxNestedViewDepth: Int = -1,
     relationCache: mutable.Map[RelationCacheKey, LogicalPlan] = mutable.Map.empty,
     tableCache: mutable.Map[TableCacheKey, Table] = mutable.Map.empty,
+    tableTypingCache: mutable.Map[(TableCacheKey, Boolean), Table] = mutable.Map.empty,
     v2ViewCache: mutable.Map[RelationCacheKey, CachedV2View] = mutable.Map.empty,
     changelogCache: mutable.Map[ChangelogCacheKey, ChangelogTable] = mutable.Map.empty,
     referredTempViewNames: Seq[Seq[String]] = Seq.empty,
@@ -321,6 +329,7 @@ object AnalysisContext {
       maxNestedViewDepth = maxNestedViewDepth,
       relationCache = originContext.relationCache,
       tableCache = originContext.tableCache,
+      tableTypingCache = originContext.tableTypingCache,
       v2ViewCache = originContext.v2ViewCache,
       changelogCache = originContext.changelogCache,
       referredTempViewNames = viewDesc.viewReferredTempViewNames,

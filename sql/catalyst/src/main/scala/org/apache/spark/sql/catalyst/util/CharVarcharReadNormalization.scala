@@ -64,10 +64,10 @@ private[sql] object CharVarcharReadMode {
 /**
  * How an analyzed V2 table read would handle CHAR/VARCHAR, even if it has no such columns yet.
  * `firstClassTypes` records whether the analysis, and so the relation's input, types CHAR/VARCHAR
- * as first-class types: a relation cache hit under other CHAR/VARCHAR typing is built again from
- * the table. `trustNestedNotNull` records
- * [[CharVarcharUtils.trustsNestedNotNull]] at analysis, which decides whether the read keeps the
- * nested NOT NULL of a column and so whether a scan can own the read.
+ * as first-class types: a relation cache hit under other CHAR/VARCHAR typing is built again, with
+ * the column types of a load of the table under the typing of the read. `trustNestedNotNull`
+ * records [[CharVarcharUtils.trustsNestedNotNull]] at analysis, which decides whether the read
+ * keeps the nested NOT NULL of a column and so whether a scan can own the read.
  */
 private[sql] case class CharVarcharReadPolicy(
     mode: Option[CharVarcharReadMode],

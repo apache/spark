@@ -340,12 +340,14 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
       // matches a CACHE TABLE entry made under the earlier typing, so the table is read from its
       // source rather than the cached data while the typing configs differ from the values it was
-      // cached with.
+      // cached with. A derived relation replaces the cached one only without a time-to-live of
+      // the cache, whose expiry a write would restart, and only if the entry is still the one
+      // read here: otherwise each read under the other typing derives it again.
       case stale: LogicalRelation if hasStaleCharVarcharTypes(stale, table, fields) =>
         retypedRelation(stale, table, fields) match {
           case Some(relation) =>
             val plan = LogicalRelation(relation, table)
-            catalog.cacheTable(qualifiedTableName, plan)
+            catalog.replaceCachedTable(qualifiedTableName, stale, plan)
             plan
           case None =>
             catalog.invalidateCachedTable(qualifiedTableName)

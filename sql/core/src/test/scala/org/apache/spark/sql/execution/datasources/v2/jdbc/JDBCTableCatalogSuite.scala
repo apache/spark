@@ -23,7 +23,8 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.logging.log4j.Level
 
-import org.apache.spark.{SparkConf, SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.{SparkConf, SparkIllegalArgumentException, SparkRuntimeException,
+  SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -920,6 +921,53 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
           }
         } finally {
           cached.unpersist()
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a persisted view body of first-class CHAR/VARCHAR typing reads a JDBC table " +
+    "as a read of the view alone does, also after a direct read of the table") {
+    val table = "h2.test.view_char"
+    val charAsString = Seq(
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false")
+    val standardSemantics = Seq(
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false")
+    // The rows of a query, or the condition of the error it fails with.
+    def outcome(query: String): Either[String, Set[Row]] = {
+      try Right(sql(query).collect().toSet) catch {
+        case e: Exception with SparkThrowable => Left(e.getCondition)
+      }
+    }
+    withTable(table) {
+      withView("spark_catalog.default.v") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE TABLE $table (id INT, c CHAR(5))")
+          sql(s"INSERT INTO $table VALUES (1, 'ab')")
+        }
+        // The JDBC table types its columns by the configs of the session that loads it, so a
+        // table loaded for the direct read below types c otherwise than the view body.
+        def loadedType(): DataType = sql(s"SELECT c FROM $table").queryExecution.analyzed
+          .collectFirst { case r: DataSourceV2Relation => r.table }.get
+          .columns().find(_.name() == "c").get.dataType()
+        withSQLConf(standardSemantics: _*) {
+          assert(loadedType() === CharType(5))
+          sql(s"CREATE VIEW spark_catalog.default.v AS SELECT id, c = 'ab' AS eq FROM $table")
+        }
+        // The direct read comes first and pins the table, which the view body then reads.
+        val joined = s"SELECT v.eq FROM $table t JOIN spark_catalog.default.v v ON t.id = v.id"
+        for (inScan <- Seq(false, true)) {
+          withSQLConf((charAsString :+
+              (SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString)): _*) {
+            assert(loadedType() === StringType, s"inScan=$inScan")
+            // The query has the outcome of a read of the view alone, rows or an error.
+            assert(outcome(joined) === outcome("SELECT eq FROM spark_catalog.default.v"),
+              s"inScan=$inScan")
+          }
         }
       }
     }

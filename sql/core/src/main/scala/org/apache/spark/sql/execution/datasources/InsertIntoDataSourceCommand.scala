@@ -45,7 +45,7 @@ case class InsertIntoDataSourceCommand(
 
     // Re-cache all cached plans(including this relation itself, if it's cached) that refer to this
     // data source relation, or to its table through a relation of other CHAR/VARCHAR typing.
-    sparkSession.sharedState.cacheManager.recacheByDataSourceRelation(sparkSession, logicalRelation)
+    sparkSession.sharedState.cacheManager.recacheByTableRelation(sparkSession, logicalRelation)
 
     Seq.empty[Row]
   }

@@ -27,7 +27,7 @@ import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
+import org.apache.spark.sql.catalyst.{InternalRow, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
@@ -42,12 +42,19 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.classic.Dataset
-import org.apache.spark.sql.connector.SchemaRequiredDataSource
+import org.apache.spark.sql.connector.{
+  RangeInputPartition, SchemaRequiredDataSource, SimpleBatchTable, SimpleScanBuilder
+}
 import org.apache.spark.sql.connector.catalog.{
   CatalogManager, CatalogV2Util, InMemoryPartitionTableCatalog,
-  InMemoryRowLevelOperationTableCatalog, InMemoryTable
+  InMemoryRowLevelOperationTableCatalog, InMemoryTable, Table, TableProvider
+}
+import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.read.{
+  InputPartition, PartitionReader, PartitionReaderFactory, ScanBuilder
 }
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.command.DropTableCommand
 import org.apache.spark.sql.execution.datasources.{
   ApplyCharTypePadding, CatalogFileIndex, FileIndex, HadoopFsRelation, InMemoryFileIndex,
   LogicalRelation
@@ -56,12 +63,13 @@ import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
 }
 import org.apache.spark.sql.functions
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.sources.{
   BaseRelation, InsertableRelation, SchemaRelationProvider, SimpleInsertSource, TableScan
 }
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -4958,42 +4966,81 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
+  // A V1 table `t` that a test caches with CACHE TABLE: the columns of its DDL, the configs it is
+  // cached and read with besides the CHAR/VARCHAR typing, the VALUES of its rows, the rows that
+  // `query` reads from it, a function that builds a row of a file added outside Spark from a
+  // one-row DataFrame, and the rows `query` then reads. A partitioned table has one partition,
+  // which the file is added to.
+  private case class CachedCharTable(
+      columns: String,
+      confs: Seq[(String, String)],
+      values: String,
+      query: String,
+      rows: Seq[Row],
+      added: DataFrame => DataFrame,
+      rowsWithAdded: Seq[Row],
+      partitionedBy: Option[String] = None) {
+    def create(format: String): String = s"CREATE TABLE t($columns) USING $format" +
+      partitionedBy.fold("")(c => s" PARTITIONED BY ($c)")
+  }
+
+  private def cachedCharTables: Seq[CachedCharTable] = {
+    val padding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"
+    val noPadding = SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"
+    Seq(
+      // The analyzed read of the table is its relation.
+      CachedCharTable("v VARCHAR(10)", Seq(noPadding), "('a'), ('b')", "SELECT * FROM t",
+        Seq(Row("a"), Row("b")), _.selectExpr("'z' AS v"), Seq(Row("a"), Row("b"), Row("z"))),
+      // The analyzed read of the table is its relation under the read-side padding projection.
+      CachedCharTable("c CHAR(5)", Seq(padding), "('a'), ('b')", "SELECT * FROM t",
+        Seq(Row("a    "), Row("b    ")), _.selectExpr("'z' AS c"),
+        Seq(Row("a    "), Row("b    "), Row("z    "))),
+      // A CHAR/VARCHAR partition column, whose partitions the catalog tracks, so that the table is
+      // resolved again under other typing, with another file index.
+      CachedCharTable("id INT, c CHAR(5), pc CHAR(3)", Seq(noPadding), "(1, 'ab', 'x')",
+        "SELECT id FROM t", Seq(Row(1)), _.selectExpr("2 AS id", "'zz' AS c"), Seq(Row(1), Row(2)),
+        partitionedBy = Some("pc")))
+  }
+
+  // Adds a file to the table `t` outside Spark, so no write re-caches its entries by their path.
+  private def addFileOutsideSpark(table: CachedCharTable): Unit = {
+    val catalog = spark.sessionState.catalog
+    val location = new File(table.partitionedBy match {
+      case Some(_) => catalog.listPartitions(TableIdentifier("t")).head.location
+      case None => catalog.getTableMetadata(TableIdentifier("t")).location
+    })
+    withTempPath { dir =>
+      table.added(spark.range(1).toDF()).write.format(format).save(dir.toString)
+      dir.listFiles().filter(_.getName.endsWith(s".$format")).foreach { f =>
+        Files.copy(f.toPath, new File(location, s"external-${f.getName}").toPath)
+      }
+    }
+  }
+
   test("SPARK-62940: TRUNCATE TABLE and REFRESH TABLE under any CHAR/VARCHAR typing rebuild the " +
     "CACHE TABLE entry of a V1 table") {
-    for (command <- Seq("TRUNCATE TABLE", "REFRESH TABLE");
-        commandConfs <- Seq(preserveCharType, charAsString)) {
-      val clue = s"$command with ${commandConfs.mkString(", ")}"
+    for (table <- cachedCharTables; command <- Seq("TRUNCATE TABLE", "REFRESH TABLE");
+        typing <- Seq(preserveCharType, standardSemantics, charAsString)) {
+      val clue = s"$command with ${typing.mkString(", ")} of t(${table.columns})"
       withTable("t") {
-        withSQLConf(charAsString: _*) {
-          sql(s"CREATE TABLE t(v VARCHAR(10)) USING $format")
-          sql("INSERT INTO t VALUES ('a'), ('b')")
+        withSQLConf((charAsString ++ table.confs): _*) {
+          sql(table.create(format))
+          sql(s"INSERT INTO t VALUES ${table.values}")
           sql("SELECT * FROM t").collect()
           sql("CACHE TABLE t")
-          assert(readsCachedData("SELECT * FROM t"), clue)
+          assert(readsCachedData(table.query), clue)
         }
-        withSQLConf(commandConfs: _*) {
+        withSQLConf((typing ++ table.confs): _*) {
           // Under other typing, the read does not match the entry by plan.
-          assert(readsCachedData("SELECT * FROM t") === (commandConfs == charAsString), clue)
-          if (command == "TRUNCATE TABLE") {
-            sql("TRUNCATE TABLE t")
-          } else {
-            // Adds a file to the table outside Spark, so no write re-caches the entry by its path.
-            val location = new File(
-              spark.sessionState.catalog.getTableMetadata(TableIdentifier("t")).location)
-            withTempPath { dir =>
-              spark.range(1).selectExpr("'z' AS v").write.format(format).save(dir.toString)
-              dir.listFiles().filter(_.getName.endsWith(s".$format")).foreach { f =>
-                Files.copy(f.toPath, new File(location, s"external-${f.getName}").toPath)
-              }
-            }
-            sql("REFRESH TABLE t")
-          }
+          assert(readsCachedData(table.query) === (typing == charAsString), clue)
+          if (command == "REFRESH TABLE") addFileOutsideSpark(table)
+          sql(s"$command t")
         }
-        withSQLConf(charAsString: _*) {
+        withSQLConf((charAsString ++ table.confs): _*) {
           assert(spark.sharedState.cacheManager.numCachedEntries === 1, clue)
-          assert(readsCachedData("SELECT * FROM t"), clue)
-          val expected = if (command == "TRUNCATE TABLE") Nil else Seq(Row("a"), Row("b"), Row("z"))
-          checkAnswer(sql("SELECT * FROM t"), expected)
+          assert(readsCachedData(table.query), clue)
+          val expected = if (command == "TRUNCATE TABLE") Nil else table.rowsWithAdded
+          checkAnswer(sql(table.query), expected)
         }
       }
     }
@@ -5004,27 +5051,67 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     val uncaches = Seq[(String, () => Unit)](
       "UNCACHE TABLE" -> (() => sql("UNCACHE TABLE t")),
       "spark.catalog.uncacheTable" -> (() => spark.catalog.uncacheTable("t")))
-    for ((name, uncache) <- uncaches; uncacheConfs <- Seq(preserveCharType, charAsString)) {
-      val clue = s"$name with ${uncacheConfs.mkString(", ")}"
+    for (table <- cachedCharTables.take(2); (name, uncache) <- uncaches;
+        typing <- Seq(preserveCharType, standardSemantics, charAsString)) {
+      val clue = s"$name with ${typing.mkString(", ")} of t(${table.columns})"
       withTable("t") {
-        withSQLConf(charAsString: _*) {
-          sql(s"CREATE TABLE t(v VARCHAR(10)) USING $format")
-          sql("INSERT INTO t VALUES ('a'), ('b')")
+        withSQLConf((charAsString ++ table.confs): _*) {
+          sql(table.create(format))
+          sql(s"INSERT INTO t VALUES ${table.values}")
           sql("SELECT * FROM t").collect()
           sql("CACHE TABLE t")
-          assert(readsCachedData("SELECT * FROM t"), clue)
+          assert(readsCachedData(table.query), clue)
         }
-        withSQLConf(uncacheConfs: _*) {
+        withSQLConf((typing ++ table.confs): _*) {
           // Under other typing, the read does not match the entry by plan.
-          assert(readsCachedData("SELECT * FROM t") === (uncacheConfs == charAsString), clue)
+          assert(readsCachedData(table.query) === (typing == charAsString), clue)
           uncache()
           assert(!spark.catalog.isCached("t"), clue)
         }
-        withSQLConf(charAsString: _*) {
+        withSQLConf((charAsString ++ table.confs): _*) {
           assert(!spark.catalog.isCached("t"), clue)
           assert(spark.sharedState.cacheManager.numCachedEntries === 0, clue)
-          assert(!readsCachedData("SELECT * FROM t"), clue)
-          checkAnswer(sql("SELECT * FROM t"), Seq(Row("a"), Row("b")))
+          assert(!readsCachedData(table.query), clue)
+          checkAnswer(sql(table.query), table.rows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: the legacy DROP TABLE under any CHAR/VARCHAR typing removes the CACHE TABLE " +
+    "entry of a V1 table") {
+    val legacy = SQLConf.LEGACY_USE_V1_COMMAND.key -> "true"
+    // Whether the statement, analyzed without running it, is the legacy DropTableCommand.
+    def isDropTableCommand(sqlText: String): Boolean = spark.sessionState.analyzer
+      .execute(spark.sessionState.sqlParser.parsePlan(sqlText)).isInstanceOf[DropTableCommand]
+    for (table <- cachedCharTables.take(2);
+        typing <- Seq(preserveCharType, standardSemantics, charAsString)) {
+      val clue = s"DROP TABLE with ${typing.mkString(", ")} of t(${table.columns})"
+      withTable("t") {
+        withSQLConf((charAsString ++ table.confs :+ legacy): _*) {
+          sql(table.create(format))
+          sql(s"INSERT INTO t VALUES ${table.values}")
+          sql("CACHE TABLE t")
+          assert(readsCachedData(table.query), clue)
+        }
+        withSQLConf((typing ++ table.confs :+ legacy): _*) {
+          assert(isDropTableCommand("DROP TABLE t"), clue)
+          sql("DROP TABLE t")
+        }
+        assert(spark.sharedState.cacheManager.numCachedEntries === 0, clue)
+      }
+    }
+    // A cached view is removed by plan, as before.
+    withTable("t") {
+      withView("v") {
+        withSQLConf((charAsString :+ legacy): _*) {
+          sql(s"CREATE TABLE t(c CHAR(5)) USING $format")
+          sql("CREATE VIEW v AS SELECT * FROM t")
+          sql("CACHE TABLE v")
+          assert(spark.sharedState.cacheManager.numCachedEntries === 1)
+          assert(isDropTableCommand("DROP VIEW v"))
+          sql("DROP VIEW v")
+          assert(spark.sharedState.cacheManager.numCachedEntries === 0)
         }
       }
     }
@@ -5480,6 +5567,46 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
       // Under unchanged configs, the read still uses the cached data.
       withSQLConf(cacheConfs: _*) {
         assert(readsCachedData("SELECT * FROM t"))
+      }
+    }
+  }
+
+  test("SPARK-62940: a DSv2 table whose catalog schema keeps CHAR as STRING is read as STRING " +
+    "through a CACHE TABLE entry made under other CHAR/VARCHAR typing") {
+    // The catalog schema stores c as STRING with its CHAR(5) declaration, as a table created from
+    // the DataFrame schema of a CHAR table does, and the table reports that schema as its columns.
+    val annotated = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(5)").build()
+    val schema = new StructType().add("id", IntegerType).add("c", StringType, true, annotated)
+    val (t, fresh) = ("spark_catalog.default.t", "spark_catalog.default.fresh")
+    val cacheConfs = charAsString :+ (SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    def relationOf(query: String): DataSourceV2Relation = sql(query).queryExecution.analyzed
+      .collectFirst { case r: DataSourceV2Relation => r }.get
+    withTable(t, fresh) {
+      val cachedTable = withSQLConf(cacheConfs: _*) {
+        Seq(t, fresh).foreach { name =>
+          spark.catalog.createTable(name, classOf[CatalogSchemaSource].getName, schema,
+            Map.empty[String, String])
+        }
+        sql(s"CACHE TABLE $t")
+        assert(readsCachedData(s"SELECT * FROM $t"))
+        relationOf(s"SELECT * FROM $t").table
+      }
+      val queries = Seq("SELECT c FROM %s", "SELECT id FROM %s WHERE c = 'ab'")
+      for (typing <- Seq(preserveCharType, standardSemantics); inScan <- Seq(false, true)) {
+        withSQLConf((typing :+
+            (SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString)): _*) {
+          // The read takes the table of the CACHE TABLE entry.
+          assert(relationOf(s"SELECT * FROM $t").table eq cachedTable, (typing, inScan))
+          queries.foreach { query =>
+            // A copy of the table that was never cached gives the result of a fresh read.
+            assert(readOutcome(query.format(t)) === readOutcome(query.format(fresh)),
+              (typing, inScan, query))
+          }
+          if (!inScan) {
+            assert(sql(s"SELECT c FROM $t").schema.map(_.dataType) === Seq(StringType))
+          }
+        }
       }
     }
   }
@@ -6236,6 +6363,111 @@ class DSV2CharVarcharScanTestSuite extends DSV2CharVarcharTestSuite {
         }
         val refreshed = ApplyCharTypePadding.refreshedTableRead(raw, table)
         assert(refreshed.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(17L))
+      }
+    }
+  }
+}
+
+/**
+ * A DSv2 source that accepts the schema its catalog stores and reports it as the columns of its
+ * table, which holds the rows (1, "ab   ") and (2, "abcde") in an INT and a string column.
+ */
+class CatalogSchemaSource extends TableProvider {
+  override def supportsExternalMetadata(): Boolean = true
+
+  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
+    throw new IllegalArgumentException("requires a user-supplied schema")
+
+  override def getTable(
+      schema: StructType,
+      partitioning: Array[Transform],
+      properties: java.util.Map[String, String]): Table = {
+    val tableSchema = schema
+    new SimpleBatchTable {
+      override def schema(): StructType = tableSchema
+
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new SimpleScanBuilder {
+          override def readSchema(): StructType = tableSchema
+
+          override def planInputPartitions(): Array[InputPartition] =
+            Array(RangeInputPartition(0, 2))
+
+          override def createReaderFactory(): PartitionReaderFactory = CatalogSchemaReaderFactory
+        }
+    }
+  }
+}
+
+object CatalogSchemaReaderFactory extends PartitionReaderFactory {
+  private val rows = Seq(1 -> "ab   ", 2 -> "abcde")
+
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    val RangeInputPartition(start, end) = partition
+    new PartitionReader[InternalRow] {
+      private var current = start - 1
+
+      override def next(): Boolean = {
+        current += 1
+        current < end
+      }
+
+      override def get(): InternalRow = {
+        val (id, c) = rows(current)
+        InternalRow(id, UTF8String.fromString(c))
+      }
+
+      override def close(): Unit = {}
+    }
+  }
+}
+
+/**
+ * CHAR/VARCHAR reads of V1 tables with a time-to-live of the session catalog's cached relations.
+ */
+class FileSourceCharVarcharCacheTTLSuite extends QueryTest with SharedSparkSession {
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set(SQLConf.USE_V1_SOURCE_LIST, "parquet")
+    .set(StaticSQLConf.METADATA_CACHE_TTL_SECONDS.key, "1")
+
+  test("SPARK-62940: reads that alternate between CHAR/VARCHAR typings do not keep a V1 table's " +
+    "cached relation past its time-to-live") {
+    val charAsString = Seq(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+    val preserveCharType = Seq(
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+    def cachedRelation: LogicalPlan = spark.sessionState.catalog.getCachedTable(
+      QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", "t"))
+    withTable("t") {
+      withSQLConf(charAsString: _*) {
+        sql("CREATE TABLE t(id INT, c CHAR(5)) USING parquet")
+        sql("INSERT INTO t VALUES (1, 'ab')")
+        sql("SELECT * FROM t").collect()
+        assert(cachedRelation != null)
+      }
+      // A file added outside Spark is listed only once the cached relation has expired.
+      val location = new File(
+        spark.sessionState.catalog.getTableMetadata(TableIdentifier("t")).location)
+      withTempPath { dir =>
+        spark.range(1).selectExpr("2 AS id", "'zz' AS c").write.parquet(dir.toString)
+        dir.listFiles().filter(_.getName.endsWith(".parquet")).foreach { f =>
+          Files.copy(f.toPath, new File(location, s"external-${f.getName}").toPath)
+        }
+      }
+      // Reads under both typings, more often than the time-to-live, for three times its length.
+      val deadline = System.nanoTime() + 3L * 1000 * 1000 * 1000
+      var i = 0
+      while (System.nanoTime() < deadline) {
+        withSQLConf((if (i % 2 == 0) preserveCharType else charAsString): _*) {
+          sql("SELECT * FROM t").collect()
+        }
+        Thread.sleep(200)
+        i += 1
+      }
+      withSQLConf(charAsString: _*) {
+        checkAnswer(sql("SELECT id FROM t"), Seq(Row(1), Row(2)))
       }
     }
   }

@@ -40,7 +40,7 @@ import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperatio
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
-import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructType, VarcharType}
+import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -254,7 +254,7 @@ case class DataSourceV2Relation(
 
   /** Expose the current table columns in this read's analyzed CHAR/VARCHAR representation. */
   private[sql] def outputForRefreshedTable(currentTable: Table): Seq[AttributeReference] =
-    DataSourceV2Relation.outputAttributes(currentTable, readPolicy, readPolicy.inScan)
+    DataSourceV2Relation.outputAttributes(currentTable, readPolicy)
 
   override val nodePatterns: Seq[TreePattern] = Seq(DATA_SOURCE_V2_RELATION)
 
@@ -851,21 +851,44 @@ object DataSourceV2Relation {
       options: CaseInsensitiveStringMap,
       timeTravelSpec: Option[TimeTravelSpec] = None): DataSourceV2Relation = {
     val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
-    val output = outputAttributes(table, policy, restoreDeclaredTypes = policy.inScan)
+    val output = outputAttributes(table, policy)
     DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
   }
 
-  /** Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read. */
-  private[sql] def newInstanceForRead(r: DataSourceV2Relation): DataSourceV2Relation = {
+  /**
+   * Like [[create]], but takes the column types from `columnTypes`, a load of the same table
+   * under the CHAR/VARCHAR typing of this read, while the relation reads `table`. A table may type
+   * its columns by the session that loaded it (e.g. JDBC), so a read under other CHAR/VARCHAR
+   * typing than the one `table` was loaded under types its columns as a fresh read does.
+   */
+  private[sql] def createTypedAs(
+      table: Table,
+      columnTypes: Table,
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec]): DataSourceV2Relation = {
     val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
-    val otherTyping = policy.firstClassTypes != r.readPolicy.firstClassTypes
-    if (policy.inScan || r.readPolicy.inScan || otherTyping) {
+    val output = outputAttributes(table, policy, Some(columnTypes))
+    DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
+  }
+
+  /**
+   * Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read.
+   * `columnTypes`, when given, is a load of the same table under the configs of this read, whose
+   * column types the read takes when it does not keep the cached output, as [[createTypedAs]]
+   * does.
+   */
+  private[sql] def newInstanceForRead(
+      r: DataSourceV2Relation,
+      columnTypes: Option[Table] = None): DataSourceV2Relation = {
+    val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
+    if (policy.inScan || r.readPolicy.inScan ||
+        policy.firstClassTypes != r.readPolicy.firstClassTypes) {
       // Scan-owned reads may restore bounds and collation from metadata. Start from the table
       // when entering or leaving that representation, and when the cached relation types
-      // CHAR/VARCHAR otherwise than this read. A table may report the STRING columns of the
-      // session that loaded it (e.g. JDBC), so a first-class read restores the declared types.
-      val output = outputAttributes(r.table, policy,
-        restoreDeclaredTypes = policy.inScan || (otherTyping && policy.firstClassTypes))
+      // CHAR/VARCHAR otherwise than this read, with the column types of a fresh read.
+      val output = outputAttributes(r.table, policy, columnTypes)
       DataSourceV2Relation(r.table, output, r.catalog, r.identifier, r.options, r.timeTravelSpec,
         None)(policy)
     } else {
@@ -881,16 +904,33 @@ object DataSourceV2Relation {
   private def outputAttributes(
       table: Table,
       policy: CharVarcharReadPolicy,
-      restoreDeclaredTypes: Boolean): Seq[AttributeReference] = {
+      columnTypes: Option[Table] = None): Seq[AttributeReference] = {
     import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+    val columns = table.columns.asSchema
+    // The columns of `table`, with the type of each CHAR/VARCHAR column taken from the same column
+    // of `columnTypes`. The two are loads of one table state, so they differ at most in the
+    // CHAR/VARCHAR typing of the session that loaded them.
+    val typedColumns = columnTypes.filterNot(_ eq table).fold(columns) { typedTable =>
+      def isCharVarchar(f: StructField): Boolean =
+        CharVarcharUtils.hasCharVarchar(f.dataType) ||
+          CharVarcharUtils.getRawTypeString(f.metadata).isDefined
+      val typed = typedTable.columns.asSchema.filter(isCharVarchar).map(f => f.name -> f).toMap
+      StructType(columns.map { field =>
+        typed.get(field.name) match {
+          case Some(t) if isCharVarchar(field) =>
+            field.copy(dataType = t.dataType, metadata = t.metadata)
+          case _ => field
+        }
+      })
+    }
     // Annotate CHAR/VARCHAR columns whether represented as first-class types or STRING.
     // Strip internal metadata that may have leaked onto the table columns, so it does
     // not surface on the relation's output. Column IDs (FIELD_ID_METADATA_KEY) are an exception:
     // although the key is listed in INTERNAL_METADATA_KEYS so that other paths drop it, the
     // column-ID feature deliberately surfaces field IDs on the relation's output, so we keep them.
     val schema = removeInternalMetadata(
-      CharVarcharUtils.charVarcharSchema(table.columns.asSchema, policy.firstClassTypes,
-        restoreDeclaredTypes),
+      CharVarcharUtils.charVarcharSchema(typedColumns, policy.firstClassTypes,
+        restoreDeclaredTypes = policy.inScan),
       keepFieldIds = true)
     toAttributes(schema)
   }
