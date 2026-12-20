@@ -35,7 +35,7 @@ import org.scalatest.prop.TableDrivenPropertyChecks._
 import org.apache.spark.{SparkConf, SparkRuntimeException, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.TestUtils.withListener
 import org.apache.spark.internal.config.MAX_RESULT_SIZE
-import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerTaskEnd}
 import org.apache.spark.sql.catalyst.{FooClassWithEnum, FooEnum, ScroogeLikeExample}
 import org.apache.spark.sql.catalyst.DeserializerBuildHelper.createDeserializerForString
 import org.apache.spark.sql.catalyst.SerializerBuildHelper.createSerializerForString
@@ -3038,6 +3038,39 @@ class DatasetSuite extends SharedSparkSession
         assert(jobCounter === 0)
       }
     }
+  }
+
+  test("SPARK-63131: isEmpty does not scan every partition") {
+    @volatile var taskCounter = 0
+    val listener = new SparkListener {
+      override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit = {
+        taskCounter += 1
+      }
+    }
+    val ds = spark.range(0, 1000, 1, 100)
+    withListener(spark.sparkContext, listener) { _ =>
+      assert(!ds.isEmpty)
+    }
+    assert(taskCounter === 1)
+
+    assert(spark.range(0, 0, 1, 100).isEmpty)
+    assert(!spark.range(0, 1000, 1, 100).where("id = 999").isEmpty)
+  }
+
+  test("SPARK-63131: isEmpty keeps the limit pushed through a group-only aggregate") {
+    @volatile var taskCounter = 0
+    val listener = new SparkListener {
+      override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit = {
+        taskCounter += 1
+      }
+    }
+    val ds = spark.range(0, 1000, 1, 100).groupBy("id").count()
+    withListener(spark.sparkContext, listener) { _ =>
+      assert(!ds.isEmpty)
+    }
+    assert(taskCounter === 1)
+
+    assert(spark.range(0, 0, 1, 100).groupBy("id").count().isEmpty)
   }
 
   test("SPARK-49960: joinWith custom encoder") {

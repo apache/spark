@@ -554,7 +554,7 @@ class Dataset[T] private[sql](
   /** @inheritdoc */
   def isEmpty: Boolean = withAction("isEmpty",
       commandResultOptimized.select().limit(1).queryExecution) { plan =>
-    plan.executeTake(1).isEmpty
+    plan.executeCollect().isEmpty
   }
 
   /** @inheritdoc */
