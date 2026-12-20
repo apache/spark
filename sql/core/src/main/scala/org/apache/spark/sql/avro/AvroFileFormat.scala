@@ -72,7 +72,7 @@ private[sql] class AvroFileFormat extends FileFormat
       path: Path): Boolean = {
     val parsedOptions = new AvroOptions(options, sparkSession.sessionState.newHadoopConf())
     if (parsedOptions.archiveFormatEnabled && SupportsArchiveFormat.isArchivePath(path)) {
-      // A tar archive is read as one sequential stream (entry by entry), so it is never split.
+      // An archive is read whole by one reader, entry by entry, so it is never split.
       return false
     }
     true
@@ -103,10 +103,7 @@ private[sql] class AvroFileFormat extends FileFormat
     (file: PartitionedFile) => {
       val conf = broadcastedConf.value.value
       if (parsedOptions.archiveFormatEnabled && SupportsArchiveFormat.isArchivePath(file.toPath)) {
-        // A tar archive (always a single split, see `isSplitable`) is streamed entry by entry when
-        // archive reads are enabled; otherwise the file is read directly. The V2 data source has
-        // no archive support, so this dispatch lives here.
-        readArchive(file, conf, parsedOptions, requiredSchema, filters)
+        readArchive(file, conf, parsedOptions, dataSchema, requiredSchema, filters)
       } else {
       val userProvidedSchema = parsedOptions.schema
 
@@ -161,7 +158,8 @@ private[sql] class AvroFileFormat extends FileFormat
             avroFilters,
             parsedOptions.useStableIdForUnionType,
             parsedOptions.stableIdPrefixForUnionType,
-            parsedOptions.recursiveFieldMaxDepth)
+            parsedOptions.recursiveFieldMaxDepth,
+            dataSchema = Some(dataSchema))
           override val stopPosition = file.start + file.length
 
           override def hasNext: Boolean = hasNextRow
@@ -175,11 +173,10 @@ private[sql] class AvroFileFormat extends FileFormat
   }
 
   /**
-   * Streams a tar archive (`.tar`/`.tar.gz`/`.tgz`) entry by entry, deserializing each entry like a
-   * standalone Avro file via a forward-only [[DataFileStream]] (so the archive is never unpacked to
-   * disk and memory stays bounded). The whole archive is a single split (see `isSplitable`). A
-   * fresh datum reader and deserializer are built per entry, since each entry carries its own
-   * writer schema in its header.
+   * Streams an archive entry by entry, deserializing each entry like a standalone Avro file via a
+   * forward-only [[DataFileStream]] (so the archive is never unpacked to disk and memory stays
+   * bounded). The whole archive is a single split (see `isSplitable`). A fresh datum reader and
+   * deserializer are built per entry, since each entry carries its own writer schema in its header.
    *
    * Kept separate from the per-file reader (rather than dispatched inside it) because only this V1
    * read path supports archives; the V2 data source is intentionally left untouched.
@@ -188,12 +185,11 @@ private[sql] class AvroFileFormat extends FileFormat
       file: PartitionedFile,
       conf: Configuration,
       parsedOptions: AvroOptions,
+      dataSchema: StructType,
       requiredSchema: StructType,
       filters: Seq[Filter]): Iterator[InternalRow] = {
     val userProvidedSchema = parsedOptions.schema
-    // Filters depend only on (filters, requiredSchema), which are constant across entries, so build
-    // them once. The datum reader, writer schema, and rebase mode are per-entry (each entry carries
-    // its own header schema).
+    // Filters do not depend on the entry, so build them once.
     val avroFilters = if (SQLConf.get.avroFilterPushDown) {
       new OrderedFilters(filters, requiredSchema)
     } else {
@@ -218,9 +214,9 @@ private[sql] class AvroFileFormat extends FileFormat
         avroFilters,
         parsedOptions.useStableIdForUnionType,
         parsedOptions.stableIdPrefixForUnionType,
-        parsedOptions.recursiveFieldMaxDepth)
-      // The record is deserialized eagerly in `hasNext` because `AvroDeserializer#deserialize` may
-      // filter rows (returning None); the stream is closed once its records are exhausted.
+        parsedOptions.recursiveFieldMaxDepth,
+        dataSchema = Some(dataSchema))
+      // Deserialize in `hasNext`, since `AvroDeserializer#deserialize` may filter the row out.
       new Iterator[InternalRow] with Closeable {
         private var nextRow: Option[InternalRow] = None
 

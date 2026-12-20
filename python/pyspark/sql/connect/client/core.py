@@ -22,114 +22,113 @@ __all__ = [
 ]
 
 import atexit
-from dataclasses import dataclass, fields
-
-import pyspark
-from pyspark.sql.connect.proto.base_pb2 import FetchErrorDetailsResponse
-
 import concurrent.futures
-import logging
-import threading
-import os
 import copy
+import functools
+import logging
+import os
+import pickle
 import platform
-import urllib.parse
-import uuid
 import sys
+import threading
 import time
 import traceback
+import urllib.parse
+import uuid
 import weakref
+from dataclasses import dataclass, fields
 from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
     Iterable,
     Iterator,
-    Optional,
-    Any,
-    Union,
     List,
-    Tuple,
-    Dict,
-    Set,
-    NoReturn,
     Mapping,
-    cast,
-    TYPE_CHECKING,
+    NoReturn,
+    Optional,
+    Set,
+    Tuple,
     Type,
+    Union,
+    cast,
 )
-
-import pandas as pd
-import pyarrow as pa
 
 import google.protobuf.message
-from grpc_status import rpc_status
 import grpc
-from google.protobuf import text_format, any_pb2
+import pandas as pd
+import pyarrow as pa
+from google.protobuf import any_pb2, text_format
 from google.rpc import error_details_pb2
+from grpc_status import rpc_status
 
-from pyspark.util import is_remote_only, disable_gc
-from pyspark.accumulators import SpecialAccumulatorIds, pickleSer
-from pyspark.version import __version__
-from pyspark.traceback_utils import CallSite
-from pyspark.resource.information import ResourceInformation
-from pyspark.sql.metrics import MetricValue, PlanMetrics, ExecutionInfo, ObservedMetrics
-from pyspark.sql.connect.client.artifact import ArtifactManager
-from pyspark.sql.connect.logging import logger
-from pyspark.sql.connect.profiler import ConnectProfilerCollector
-from pyspark.sql.connect.client.reattach import ExecutePlanResponseReattachableIterator
-from pyspark.sql.connect.client.retries import (
-    RetryPolicy,
-    Retrying,
-    DefaultPolicy,
-    DEFAULT_MAX_RETRY_EXCEPTION_ELAPSED_TIME,
-)
-from pyspark.sql.connect.conversion import (
-    storage_level_to_proto,
-    proto_to_storage_level,
-    proto_to_remote_cached_dataframe,
-)
+import pyspark
 import pyspark.sql.connect.proto as pb2
 import pyspark.sql.connect.proto.base_pb2_grpc as grpc_lib
 import pyspark.sql.connect.types as types
-from pyspark.errors.exceptions.connect import (
-    convert_exception,
-    convert_observation_errors,
-    SparkConnectException,
-    SparkConnectGrpcException,
-)
-from pyspark.sql.connect.expressions import (
-    LiteralExpression,
-    PythonUDF,
-    CommonInlineUserDefinedFunction,
-    JavaUDF,
-)
-from pyspark.sql.connect.plan import (
-    CommonInlineUserDefinedTableFunction,
-    CommonInlineUserDefinedDataSource,
-    PythonUDTF,
-    PythonDataSource,
-)
-from pyspark.sql.connect.observation import Observation
-from pyspark.sql.connect.utils import get_python_ver
-from pyspark.sql.pandas.types import from_arrow_schema
-from pyspark.sql.pandas.conversion import _convert_arrow_table_to_pandas
-from pyspark.sql.types import DataType, StructType
-from pyspark.util import PythonEvalType
-from pyspark.storagelevel import StorageLevel
+from pyspark.accumulators import SpecialAccumulatorIds, specialAccumulatorSer
 from pyspark.errors import (
     PySparkAssertionError,
     PySparkNotImplementedError,
     PySparkValueError,
 )
+from pyspark.errors.exceptions.connect import (
+    SparkConnectException,
+    SparkConnectGrpcException,
+    convert_exception,
+    convert_observation_errors,
+)
+from pyspark.resource.information import ResourceInformation
+from pyspark.sql.connect.client.artifact import ArtifactManager
+from pyspark.sql.connect.client.reattach import ExecutePlanResponseReattachableIterator
+from pyspark.sql.connect.client.retries import (
+    DEFAULT_MAX_RETRY_EXCEPTION_ELAPSED_TIME,
+    DefaultPolicy,
+    Retrying,
+    RetryPolicy,
+)
+from pyspark.sql.connect.conversion import (
+    proto_to_storage_level,
+    storage_level_to_proto,
+)
+from pyspark.sql.connect.expressions import (
+    CommonInlineUserDefinedFunction,
+    JavaUDF,
+    LiteralExpression,
+    PythonUDF,
+)
+from pyspark.sql.connect.logging import logger
+from pyspark.sql.connect.observation import Observation
+from pyspark.sql.connect.plan import (
+    CommonInlineUserDefinedDataSource,
+    CommonInlineUserDefinedTableFunction,
+    PythonDataSource,
+    PythonUDTF,
+)
+from pyspark.sql.connect.profiler import ConnectProfilerCollector
+from pyspark.sql.connect.proto.base_pb2 import FetchErrorDetailsResponse
 from pyspark.sql.connect.shell.progress import Progress, ProgressHandler, from_proto
+from pyspark.sql.connect.utils import get_python_ver
+from pyspark.sql.metrics import ExecutionInfo, MetricValue, ObservedMetrics, PlanMetrics
+from pyspark.sql.pandas.conversion import _convert_arrow_table_to_pandas
+from pyspark.sql.pandas.types import from_arrow_schema
+from pyspark.sql.types import DataType, StructType
+from pyspark.storagelevel import StorageLevel
+from pyspark.traceback_utils import CallSite
+from pyspark.util import PythonEvalType, disable_gc, is_remote_only
+from pyspark.version import __version__
 
 if TYPE_CHECKING:
     from google.rpc.error_details_pb2 import ErrorInfo
     from google.rpc.status_pb2 import Status
+
     from pyspark.sql.connect._typing import DataTypeOrString
     from pyspark.sql.connect.session import SparkSession
     from pyspark.sql.datasource import DataSource
 
 
 PYSPARK_ROOT = os.path.dirname(pyspark.__file__)
+_OPERATION_ID_METADATA_KEY = "spark-connect-operation-id"
 
 
 @dataclass(frozen=True)
@@ -143,8 +142,16 @@ class RpcDeadlines:
     Note on ``reattachable_execute_plan`` and ``reattach_execute``: these timeouts apply to each
     individual gRPC stream segment, not to the overall query execution lifetime. When a deadline
     fires, the server-side operation continues running; the client opens a new ReattachExecute
-    stream to resume receiving results. Non-reattachable ExecutePlan has no deadline because a
-    timeout there would kill the execution with no recovery path.
+    stream to resume receiving results. Non-reattachable query ExecutePlan calls have no deadline
+    because a timeout there would kill the execution with no recovery path.
+
+    Note on ``release_relation``: the RemoveRemoteCachedRelation cleanup command is sent over a
+    blocking, non-reattachable ExecutePlan call issued from
+    :meth:`CachedRemoteRelation.__del__`. Unlike a query ExecutePlan, a timeout here does not kill
+    any recoverable execution -- it only abandons a best-effort cache eviction that the server also
+    performs independently -- so this call is given a bounded deadline. Without it the finalizer
+    can block forever if the release response is never delivered, which (on the foreachBatch
+    Connect path) stalls the streaming query indefinitely.
     """
 
     reattachable_execute_plan: Optional[float] = 10 * 60  # 10 min
@@ -158,6 +165,7 @@ class RpcDeadlines:
     clone_session: Optional[float] = 10 * 60  # 10 min
     get_status: Optional[float] = 10 * 60  # 10 min
     fetch_error_details: Optional[float] = 10 * 60  # 10 min
+    release_relation: Optional[float] = 60  # 1 min; short: per-batch finalizer
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -188,6 +196,7 @@ class RpcDeadlines:
             clone_session=None,
             get_status=None,
             fetch_error_details=None,
+            release_relation=None,
         )
 
 
@@ -686,6 +695,16 @@ class PlanObservedMetrics(ObservedMetrics):
         }
 
 
+_ExecutePlanResponseItem = Union[
+    "pa.RecordBatch",
+    StructType,
+    PlanMetrics,
+    PlanObservedMetrics,
+    Dict[str, Any],
+    any_pb2.Any,
+]
+
+
 class AnalyzeResult:
     def __init__(
         self,
@@ -795,6 +814,81 @@ def _is_pyspark_source(filename: str) -> bool:
     return filename.startswith(PYSPARK_ROOT)
 
 
+# Packages that call into PySpark on behalf of user code when a notebook displays a cell
+# result. Some IPython versions wrap their display formatters with the `decorator` package.
+_NOTEBOOK_DISPLAY_MODULES = ("IPython", "ipykernel", "decorator")
+
+# Code that runs under a synthetic filename instead of a path, and that is never a line the user
+# wrote: decorator releases before 5.0 compile each wrapper as `<decorator-gen-N>`, and CPython
+# 3.11+ runs frozen standard library modules (runpy, os, codecs, the importlib bootstrap) as
+# `<frozen NAME>`, e.g. when a process starts with `python -m`.
+_SYNTHETIC_NON_USER_PREFIXES = ("<decorator-gen-", "<frozen ")
+
+# Names of the third-party package directories that may sit inside the standard library
+# directory, as in conda, pyenv or Docker images without a venv.
+_SITE_PACKAGES_DIR_NAMES = ("site-packages", "dist-packages")
+
+
+def _normalize_dir(path: str) -> str:
+    # `normcase` makes the comparisons case-insensitive where the filesystem is (Windows).
+    return os.path.join(os.path.normcase(path), "")
+
+
+@functools.lru_cache(maxsize=None)
+def _python_install_dirs() -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """
+    Return the standard library directories and the third-party package directories of this
+    interpreter, normalized and with a trailing separator.
+
+    Frames carry the path that modules were loaded from, which may differ from the configured
+    one when it goes through a symlink, so both are listed. They are computed on first use
+    because only the opt-in AnalyzePlan INFO record needs them.
+    """
+    import sysconfig
+
+    stdlib_dirs = {
+        _normalize_dir(os.path.dirname(os.__file__)),
+        _normalize_dir(sysconfig.get_path("stdlib")),
+    }
+    package_dirs = {_normalize_dir(sysconfig.get_path(name)) for name in ("purelib", "platlib")}
+    return tuple(stdlib_dirs), tuple(package_dirs)
+
+
+def _is_non_user_source(filename: str) -> bool:
+    """
+    Check if the given filename belongs to the Python standard library or to the notebook
+    display machinery, i.e. code that may call into PySpark but is not user application code.
+
+    Standard library code is recognized by its directory, except for frozen standard library
+    modules, which carry a synthetic `<frozen ...>` filename instead of a path and are treated
+    as standard library code too.
+    """
+    if filename.startswith(_SYNTHETIC_NON_USER_PREFIXES):
+        return True
+    path = os.path.normcase(filename)
+    stdlib_dirs, package_dirs = _python_install_dirs()
+    for stdlib_dir in stdlib_dirs:
+        if path.startswith(stdlib_dir):
+            # Third-party packages may be installed under the standard library directory, as in
+            # conda, pyenv or Docker images without a venv. Those are checked below.
+            top_level = path[len(stdlib_dir) :].split(os.sep, 1)[0]
+            if top_level not in _SITE_PACKAGES_DIR_NAMES and not path.startswith(package_dirs):
+                return True
+            break
+    for name in _NOTEBOOK_DISPLAY_MODULES:
+        module_file = getattr(sys.modules.get(name), "__file__", None)
+        if module_file is None:
+            continue
+        module_file = os.path.normcase(module_file)
+        if os.path.basename(module_file) == "__init__.py":
+            # A package: match every file under its directory.
+            if path.startswith(os.path.dirname(module_file) + os.sep):
+                return True
+        elif path == module_file:
+            return True
+    return False
+
+
 class SparkConnectClient(object):
     """
     Conceptually the remote spark session that communicates with the server
@@ -887,6 +981,16 @@ class SparkConnectClient(object):
             if isinstance(connection, ChannelBuilder)
             else DefaultChannelBuilder(connection, channel_options)
         )
+        metadata = list(self._builder.metadata())
+        if any(key.lower() == _OPERATION_ID_METADATA_KEY for key, _ in metadata):
+            logger.warning(
+                "Connection option %s is ignored because Spark Connect sets it for each "
+                "ExecutePlan request.",
+                _OPERATION_ID_METADATA_KEY,
+            )
+        artifact_manager_metadata = [
+            (key, value) for key, value in metadata if key.lower() != _OPERATION_ID_METADATA_KEY
+        ]
         self._user_id = None
         self._retry_policies: List[RetryPolicy] = []
 
@@ -927,7 +1031,7 @@ class SparkConnectClient(object):
             self._user_id,
             self._session_id,
             self._channel,
-            self._builder.metadata(),
+            artifact_manager_metadata,
             add_artifacts_timeout=self._rpc_deadlines.add_artifacts,
             artifact_status_timeout=self._rpc_deadlines.artifact_status,
         )
@@ -1081,6 +1185,7 @@ class SparkConnectClient(object):
         name: Optional[str] = None,
         eval_type: int = PythonEvalType.SQL_BATCHED_UDF,
         deterministic: bool = True,
+        buffer_type: Optional["DataType"] = None,
     ) -> str:
         """
         Create a temporary UDF in the session catalog on the other side. We generate a
@@ -1096,6 +1201,8 @@ class SparkConnectClient(object):
             eval_type=eval_type,
             func=function,
             python_ver="%d.%d" % sys.version_info[:2],
+            # Set for the incremental aggregator (see pyspark.sql.aggregator).
+            buffer_type=buffer_type,
         )
 
         # construct a CommonInlineUserDefinedFunction
@@ -1346,7 +1453,7 @@ class SparkConnectClient(object):
                 if descriptor.type == descriptor.TYPE_MESSAGE:
                     if allowed_recursion_depth == 0:
                         p2.ClearField(field_name)
-                    elif descriptor.label == descriptor.LABEL_REPEATED:
+                    elif descriptor.is_repeated:
                         p2.ClearField(field_name)
                         getattr(p2, field_name).extend(
                             [self._truncate(v, allowed_recursion_depth - 1) for v in value]
@@ -1357,14 +1464,14 @@ class SparkConnectClient(object):
                         )
 
                 elif descriptor.type == descriptor.TYPE_STRING:
-                    if descriptor.label == descriptor.LABEL_REPEATED:
+                    if descriptor.is_repeated:
                         p2.ClearField(field_name)
                         getattr(p2, field_name).extend([truncate_str(v) for v in value])
                     else:
                         setattr(p2, field_name, truncate_str(value))
 
                 elif descriptor.type == descriptor.TYPE_BYTES:
-                    if descriptor.label == descriptor.LABEL_REPEATED:
+                    if descriptor.is_repeated:
                         p2.ClearField(field_name)
                         getattr(p2, field_name).extend([truncate_bytes(v) for v in value])
                     else:
@@ -1426,9 +1533,11 @@ class SparkConnectClient(object):
 
     def execute_command_as_iterator(
         self, command: pb2.Command, observations: Optional[Dict[str, Observation]] = None
-    ) -> Iterator[Dict[str, Any]]:
+    ) -> Iterator[_ExecutePlanResponseItem]:
         """
-        Execute given command. Similar to execute_command, but the value is returned using yield.
+        Execute given command, yielding each decoded response as it arrives.
+
+        Callers are responsible for handling the response types relevant to their command.
         """
         if logger.isEnabledFor(logging.DEBUG):
             # inside an if statement to not incur a performance cost converting proto to string
@@ -1438,16 +1547,7 @@ class SparkConnectClient(object):
             )
         req = self._execute_plan_request_with_metadata()
         self._set_command_in_plan(req.plan, command)
-        for response in self._execute_and_fetch_as_iterator(req, observations or {}):
-            if isinstance(response, dict):
-                yield response
-            else:
-                raise PySparkValueError(
-                    errorClass="UNKNOWN_RESPONSE",
-                    messageParameters={
-                        "response": str(response),
-                    },
-                )
+        yield from self._execute_and_fetch_as_iterator(req, observations or {})
 
     def same_semantics(self, plan: pb2.Plan, other: pb2.Plan) -> bool:
         """
@@ -1649,12 +1749,16 @@ class SparkConnectClient(object):
                 },
             )
 
+        # Analyze RPCs are issued eagerly (e.g. by `DataFrame.schema` or `DataFrame.columns`)
+        # and each one is a round trip to the server, so log the duration and the user code
+        # that triggered it to help find and remove unnecessary analysis.
+        start_time = time.monotonic() if logger.isEnabledFor(logging.INFO) else None
         try:
             for attempt in self._retrying():
                 with attempt:
                     resp = self._stub.AnalyzePlan(
                         req,
-                        metadata=self._builder.metadata(),
+                        metadata=self._builder_metadata(),
                         timeout=self._rpc_deadlines.analyze_plan,
                     )
                     self._verify_response_integrity(resp)
@@ -1662,6 +1766,39 @@ class SparkConnectClient(object):
             raise SparkConnectException("Invalid state during retry exception handling.")
         except Exception as error:
             self._handle_error(error)
+        finally:
+            if start_time is not None:
+                try:
+                    self._log_analyze_call(method, time.monotonic() - start_time)
+                except Exception:
+                    # The record is diagnostic only: never let it replace the result or the
+                    # error of the AnalyzePlan call.
+                    logger.debug("Failed to log the AnalyzePlan call", exc_info=True)
+
+    @classmethod
+    def _log_analyze_call(cls, method: str, duration_s: float) -> None:
+        """
+        Log an AnalyzePlan RPC together with its duration and the user code that triggered it.
+        """
+        stack_frames = cls._retrieve_stack_frames()
+        # The `function` of the last frame is the PySpark API that was called (e.g. `columns`).
+        # The last frame itself is not always user code: `functools.cached_property` APIs
+        # (e.g. `isStreaming`) are reached through functools.py, a notebook displaying a
+        # DataFrame calls in through IPython, ipykernel or the decorator package, and the
+        # client's own threads start in threading.py. So take the file and line from the
+        # nearest frame that is not standard-library or notebook display code, and fall back
+        # to `unknown call site` when there is none.
+        user_frame = next(
+            (f for f in reversed(stack_frames) if not _is_non_user_source(f.file)), None
+        )
+        if user_frame is not None:
+            api = stack_frames[-1].function
+            trigger = f"{api} at {user_frame.file}:{user_frame.linenum}"
+        else:
+            trigger = "unknown call site"
+        logger.info(
+            "AnalyzePlan(%s) took %.0f ms, triggered by %s", method, duration_s * 1000, trigger
+        )
 
     def _execute(self, req: pb2.ExecutePlanRequest) -> None:
         """
@@ -1690,7 +1827,7 @@ class SparkConnectClient(object):
                     req,
                     self._stub,
                     self._retrying,
-                    self._builder.metadata(),
+                    self._execute_plan_metadata(req.operation_id),
                     reattachable_execute_plan_timeout=self._rpc_deadlines.reattachable_execute_plan,
                     reattach_execute_timeout=self._rpc_deadlines.reattach_execute,
                 )
@@ -1704,25 +1841,31 @@ class SparkConnectClient(object):
                 for attempt in self._retrying():
                     with attempt:
                         with disable_gc():
-                            for b in self._stub.ExecutePlan(req, metadata=self._builder.metadata()):
+                            for b in self._stub.ExecutePlan(
+                                req, metadata=self._execute_plan_metadata(req.operation_id)
+                            ):
                                 handle_response(b)
         except Exception as error:
             self._handle_error(error, req.operation_id)
+
+    def _builder_metadata(self) -> List[Tuple[str, str]]:
+        return [
+            (key, value)
+            for key, value in self._builder.metadata()
+            if key.lower() != _OPERATION_ID_METADATA_KEY
+        ]
+
+    def _execute_plan_metadata(self, operation_id: str) -> List[Tuple[str, str]]:
+        metadata = self._builder_metadata()
+        metadata.append((_OPERATION_ID_METADATA_KEY, operation_id))
+        return metadata
 
     def _execute_and_fetch_as_iterator(
         self,
         req: pb2.ExecutePlanRequest,
         observations: Dict[str, Observation],
         progress: Optional["Progress"] = None,
-    ) -> Iterator[
-        Union[
-            "pa.RecordBatch",
-            StructType,
-            PlanMetrics,
-            PlanObservedMetrics,
-            Dict[str, Any],
-        ]
-    ]:
+    ) -> Iterator[_ExecutePlanResponseItem]:
         if logger.isEnabledFor(logging.DEBUG):
             # inside an if statement to not incur a performance cost converting proto to string
             # when not at debug log level.
@@ -1732,22 +1875,12 @@ class SparkConnectClient(object):
         for hook in self._session_hooks:
             req = hook.on_execute_plan(req)
             req.operation_id = operation_id
-
         num_records = 0
         arrow_batch_chunks_to_assemble: List[bytes] = []
 
         def handle_response(
             b: pb2.ExecutePlanResponse,
-        ) -> Iterator[
-            Union[
-                "pa.RecordBatch",
-                StructType,
-                PlanMetrics,
-                PlanObservedMetrics,
-                Dict[str, Any],
-                any_pb2.Any,
-            ]
-        ]:
+        ) -> Iterator[_ExecutePlanResponseItem]:
             nonlocal num_records
             # The session ID is the local session ID and should match what we expect.
             self._verify_response_integrity(b)
@@ -1774,7 +1907,15 @@ class SparkConnectClient(object):
                     else:
                         if observed_metrics.name == "__python_accumulator__":
                             for metric in observed_metrics.metrics:
-                                aid, update = pickleSer.loads(LiteralExpression._to_value(metric))
+                                try:
+                                    aid, update = specialAccumulatorSer.loads(
+                                        LiteralExpression._to_value(metric)
+                                    )
+                                except pickle.UnpicklingError as e:
+                                    # We found unexpected class/function in the accumulator metric.
+                                    # We will ignore this metric and continue.
+                                    logger.warning(f"Error unpickling accumulator metric: {e}")
+                                    continue
                                 if aid == SpecialAccumulatorIds.SQL_UDF_PROFIER_V2:
                                     self._profiler_collector._update(update)
                         elif observed_metrics.name in observations:
@@ -1893,9 +2034,7 @@ class SparkConnectClient(object):
                 yield {"create_resource_profile_command_result": profile_id}
             if b.HasField("checkpoint_command_result"):
                 yield {
-                    "checkpoint_command_result": proto_to_remote_cached_dataframe(
-                        b.checkpoint_command_result.relation
-                    )
+                    "checkpoint_command_result": (b.checkpoint_command_result.relation.relation_id)
                 }
             if b.HasField("ml_command_result"):
                 yield {"ml_command_result": b.ml_command_result}
@@ -1907,7 +2046,7 @@ class SparkConnectClient(object):
                     req,
                     self._stub,
                     self._retrying,
-                    self._builder.metadata(),
+                    self._execute_plan_metadata(req.operation_id),
                     reattachable_execute_plan_timeout=self._rpc_deadlines.reattachable_execute_plan,
                     reattach_execute_timeout=self._rpc_deadlines.reattach_execute,
                 )
@@ -1922,7 +2061,9 @@ class SparkConnectClient(object):
                     with attempt:
                         with disable_gc():
                             it = iter(
-                                self._stub.ExecutePlan(req, metadata=self._builder.metadata())
+                                self._stub.ExecutePlan(
+                                    req, metadata=self._execute_plan_metadata(req.operation_id)
+                                )
                             )
                         while True:
                             try:
@@ -1978,7 +2119,7 @@ class SparkConnectClient(object):
                     raise PySparkValueError(
                         errorClass="UNKNOWN_RESPONSE",
                         messageParameters={
-                            "response": response,
+                            "response": str(response),
                         },
                     )
 
@@ -2064,7 +2205,7 @@ class SparkConnectClient(object):
                     with disable_gc():
                         resp = self._stub.Config(
                             req,
-                            metadata=self._builder.metadata(),
+                            metadata=self._builder_metadata(),
                             timeout=self._rpc_deadlines.config,
                         )
                     self._verify_response_integrity(resp)
@@ -2110,7 +2251,7 @@ class SparkConnectClient(object):
                 with attempt:
                     resp = self._stub.Interrupt(
                         req,
-                        metadata=self._builder.metadata(),
+                        metadata=self._builder_metadata(),
                         timeout=self._rpc_deadlines.interrupt,
                     )
                     self._verify_response_integrity(resp)
@@ -2126,7 +2267,7 @@ class SparkConnectClient(object):
                 with attempt:
                     resp = self._stub.Interrupt(
                         req,
-                        metadata=self._builder.metadata(),
+                        metadata=self._builder_metadata(),
                         timeout=self._rpc_deadlines.interrupt,
                     )
                     self._verify_response_integrity(resp)
@@ -2142,7 +2283,7 @@ class SparkConnectClient(object):
                 with attempt:
                     resp = self._stub.Interrupt(
                         req,
-                        metadata=self._builder.metadata(),
+                        metadata=self._builder_metadata(),
                         timeout=self._rpc_deadlines.interrupt,
                     )
                     self._verify_response_integrity(resp)
@@ -2162,7 +2303,7 @@ class SparkConnectClient(object):
                 with attempt:
                     resp = self._stub.ReleaseSession(
                         req,
-                        metadata=self._builder.metadata(),
+                        metadata=self._builder_metadata(),
                         timeout=self._rpc_deadlines.release_session,
                     )
                     self._verify_response_integrity(resp)
@@ -2218,7 +2359,7 @@ class SparkConnectClient(object):
                 with attempt:
                     resp = self._stub.GetStatus(
                         req,
-                        metadata=self._builder.metadata(),
+                        metadata=self._builder_metadata(),
                         timeout=self._rpc_deadlines.get_status,
                     )
                     self._verify_response_integrity(resp)
@@ -2257,7 +2398,7 @@ class SparkConnectClient(object):
         spark_job_tags_sep = ","
         if tag is None:
             raise PySparkValueError(
-                errorClass="CANNOT_BE_NONE", message_paramters={"arg_name": "Spark Connect tag"}
+                errorClass="CANNOT_BE_NONE", messageParameters={"arg_name": "Spark Connect tag"}
             )
         if spark_job_tags_sep in tag:
             raise PySparkValueError(
@@ -2354,7 +2495,7 @@ class SparkConnectClient(object):
         try:
             return self._stub.FetchErrorDetails(
                 req,
-                metadata=self._builder.metadata(),
+                metadata=self._builder_metadata(),
                 timeout=self._rpc_deadlines.fetch_error_details,
             )
         except grpc.RpcError:
@@ -2773,7 +2914,7 @@ class SparkConnectClient(object):
             with attempt:
                 response: pb2.CloneSessionResponse = self._stub.CloneSession(
                     request,
-                    metadata=self._builder.metadata(),
+                    metadata=self._builder_metadata(),
                     timeout=self._rpc_deadlines.clone_session,
                 )
 

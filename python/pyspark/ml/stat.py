@@ -16,13 +16,13 @@
 #
 
 import sys
-from typing import Optional, Tuple, TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from pyspark import since
 from pyspark.ml.common import _java2py, _py2java
 from pyspark.ml.linalg import Matrix, Vector
-from pyspark.ml.wrapper import JavaWrapper, _jvm
 from pyspark.ml.util import invoke_helper_relation
+from pyspark.ml.wrapper import JavaWrapper, _jvm
 from pyspark.sql.column import Column
 from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.functions import lit
@@ -271,14 +271,14 @@ class KolmogorovSmirnovTest:
 
             javaTestObj = getattr(_jvm(), "org.apache.spark.ml.stat.KolmogorovSmirnovTest")
             dataset = _py2java(sc, dataset)
-            params = [float(param) for param in params]  # type: ignore[assignment]
+            float_params = [float(param) for param in params]
             return _java2py(
                 sc,
                 javaTestObj.test(
                     dataset,
                     sampleCol,
                     distName,
-                    _jvm().PythonUtils.toSeq(params),
+                    _jvm().PythonUtils.toSeq(float_params),
                 ),
             )
 
@@ -559,7 +559,9 @@ class MultivariateGaussian:
 
 if __name__ == "__main__":
     import doctest
+
     import numpy
+
     import pyspark.ml.stat
     from pyspark.sql import SparkSession
 

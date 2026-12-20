@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.analysis.AnalysisContext
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, UnaryLike}
+import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TreeNodeTag, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, TreePattern}
 
 /**
@@ -35,7 +35,12 @@ trait Command extends LogicalPlan {
   // is created. That said, the statistics of a command is useless. Here we just return a dummy
   // statistics to avoid unnecessary statistics calculation of command's children.
   override def stats: Statistics = Statistics.DUMMY
-  final override val nodePatterns: Seq[TreePattern] = Seq(COMMAND)
+  // Every command carries the shared COMMAND pattern. Keeping this `final` guarantees no subclass
+  // can drop COMMAND; subclasses add their own identity pattern(s) via `nodePatternsInternal()`.
+  final override val nodePatterns: Seq[TreePattern] = Seq(COMMAND) ++ nodePatternsInternal()
+
+  // Subclasses can override this to contribute additional identity tree patterns.
+  protected def nodePatternsInternal(): Seq[TreePattern] = Seq()
 }
 
 trait LeafCommand extends Command with LeafLike[LogicalPlan]
@@ -62,6 +67,21 @@ trait AnalysisOnlyCommand extends Command {
   // After the analysis finished, we give the command a chance to update it's state based
   // on the `AnalysisContext`
   def markAsAnalyzed(analysisContext: AnalysisContext): LogicalPlan
+}
+
+/**
+ * A command that defines a view: it stores the text of a query, which is analyzed again whenever
+ * the view is read. CREATE VIEW, ALTER VIEW ... AS, and CACHE TABLE ... AS SELECT define views.
+ * See `AnalysisContext.isViewDefinition`.
+ */
+trait DefinesView extends Command
+
+object DefinesView {
+  /**
+   * Marks a plan that builds a [[DefinesView]] command only after the analysis of its children,
+   * such as that of `CREATE TEMPORARY VIEW IDENTIFIER('v') AS ...`, whose query is its child.
+   */
+  val BUILDER_TAG: TreeNodeTag[Unit] = TreeNodeTag[Unit]("definesView")
 }
 
 /**

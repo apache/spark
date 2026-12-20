@@ -40,11 +40,16 @@ class FailureSafeParser[IN](
   // set the bad record to this field, and set other fields according to the partial result or null.
   private val toResultRow: (Option[InternalRow], () => UTF8String) => InternalRow = {
     if (corruptFieldIndex.isDefined) {
+      // The position in `schema` of each field of `actualSchema`, the schema of the rows returned
+      // by the raw parser. The fields are placed by position, not by name, as a schema may repeat
+      // a name.
+      val actualFieldPositions =
+        schema.indices.filterNot(schema(_).name == columnNameOfCorruptRecord).toArray
       (row, badRecord) => {
         var i = 0
         while (i < actualSchema.length) {
           val from = actualSchema(i)
-          resultRow(schema.fieldIndex(from.name)) = row.map(_.get(i, from.dataType)).orNull
+          resultRow(actualFieldPositions(i)) = row.map(_.get(i, from.dataType)).orNull
           i += 1
         }
         resultRow(corruptFieldIndex.get) = badRecord()
@@ -59,30 +64,63 @@ class FailureSafeParser[IN](
     try {
       rawParser.apply(input).iterator.map(row => toResultRow(Some(row), () => null))
     } catch {
-      case e: BadRecordException => mode match {
-        case PermissiveMode =>
-          val partialResults = e.partialResults()
-          if (partialResults.nonEmpty) {
-            partialResults.iterator.map(row => toResultRow(Some(row), e.record))
-          } else {
-            Iterator(toResultRow(None, e.record))
+      case e: BadRecordException => parseFailure(e)
+    }
+  }
+
+  def parseIterator(
+      input: IN,
+      iteratorParser: IN => Iterator[InternalRow]): Iterator[InternalRow] = {
+    var delegate = try {
+      iteratorParser.apply(input).map(row => toResultRow(Some(row), () => null))
+    } catch {
+      case e: BadRecordException => parseFailure(e)
+    }
+    new Iterator[InternalRow] {
+      private def handleFailure[T](operation: Iterator[InternalRow] => T): T = {
+        while (true) {
+          try {
+            return operation(delegate)
+          } catch {
+            case e: BadRecordException =>
+              val source = delegate
+              val recovery = parseFailure(e)
+              delegate = if (e.recoverable) recovery ++ source else recovery
           }
-        case DropMalformedMode =>
-          Iterator.empty
-        case FailFastMode =>
-          e.getCause match {
-            case _: JsonArraysAsStructsException =>
-              // SPARK-42298 we recreate the exception here to make sure the error message
-              // have the record content.
-              throw QueryExecutionErrors.cannotParseJsonArraysAsStructsError(e.record().toString)
-            case StringAsDataTypeException(fieldName, fieldValue, dataType) =>
-              throw QueryExecutionErrors.cannotParseStringAsDataTypeError(e.record().toString,
-                fieldName, fieldValue, dataType)
-            case causeWrapper: LazyBadRecordCauseWrapper =>
-              throwMalformedRecordsDetectedInRecordParsingError(e, causeWrapper.cause())
-            case cause => throwMalformedRecordsDetectedInRecordParsingError(e, cause)
-          }
+        }
+        throw new IllegalStateException("unreachable")
       }
+
+      override def hasNext: Boolean = handleFailure(_.hasNext)
+
+      override def next(): InternalRow = handleFailure(_.next())
+    }
+  }
+
+  private def parseFailure(e: BadRecordException): Iterator[InternalRow] = {
+    mode match {
+      case PermissiveMode =>
+        val partialResults = e.partialResults()
+        if (partialResults.nonEmpty) {
+          partialResults.iterator.map(row => toResultRow(Some(row), e.record))
+        } else {
+          Iterator(toResultRow(None, e.record))
+        }
+      case DropMalformedMode =>
+        Iterator.empty
+      case FailFastMode =>
+        e.getCause match {
+          case _: JsonArraysAsStructsException =>
+            // SPARK-42298 we recreate the exception here to make sure the error message
+            // has the record content.
+            throw QueryExecutionErrors.cannotParseJsonArraysAsStructsError(e.record().toString)
+          case StringAsDataTypeException(fieldName, fieldValue, dataType) =>
+            throw QueryExecutionErrors.cannotParseStringAsDataTypeError(e.record().toString,
+              fieldName, fieldValue, dataType)
+          case causeWrapper: LazyBadRecordCauseWrapper =>
+            throwMalformedRecordsDetectedInRecordParsingError(e, causeWrapper.cause())
+          case cause => throwMalformedRecordsDetectedInRecordParsingError(e, cause)
+        }
     }
   }
 

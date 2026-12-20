@@ -23,17 +23,20 @@ import java.time.{Duration, Period}
 
 import org.apache.hadoop.fs.{FileAlreadyExistsException, FSDataOutputStream, Path, RawLocalFileSystem}
 
-import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.connector.{FakeV2Provider, FakeV2ProviderWithCustomSchema}
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
+import org.apache.spark.sql.internal.SQLConf.{PartitionOverwriteMode, StoreAssignmentPolicy}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.util.Utils
 
 class SimpleInsertSource extends SchemaRelationProvider {
@@ -57,6 +60,18 @@ case class SimpleInsert(userSpecifiedSchema: StructType)(@transient val sparkSes
   }
 }
 
+class SimpleSaveSource extends SimpleInsertSource with CreatableRelationProvider {
+  override def createRelation(
+      sqlContext: SQLContext,
+      mode: SaveMode,
+      parameters: Map[String, String],
+      data: DataFrame): BaseRelation = {
+    data.collect()
+    SimpleInsert(data.schema)(sqlContext.sparkSession)
+  }
+}
+
+@ExtendedSQLTest
 class InsertSuite extends DataSourceTest with SharedSparkSession {
   import testImplicits._
 
@@ -555,6 +570,24 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("the PARTITION clause of an INSERT must specify every partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t (x INT, a INT, b INT) USING parquet PARTITIONED BY (a, b)")
+      Seq(
+        "INSERT INTO t PARTITION (a = 1) SELECT 1, 2" -> "`b`",
+        "INSERT OVERWRITE t PARTITION (b) SELECT 1, 2, 3" -> "`a`").foreach {
+        case (insert, missingPartitionColumns) =>
+          checkError(
+            exception = intercept[AnalysisException](sql(insert)),
+            condition = "INSERT_PARTITION_SPEC_INCOMPLETE",
+            sqlState = "42601",
+            parameters = Map(
+              "tableName" -> "`spark_catalog`.`default`.`t`",
+              "missingPartitionColumns" -> missingPartitionColumns))
+      }
+    }
+  }
+
   test("new partitions should be added to catalog after writing to catalog table") {
     val table = "partitioned_catalog_table"
     val tempTable = "partitioned_catalog_temp_table"
@@ -685,7 +718,7 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
           parameters = Map(
             "tableName" -> "`spark_catalog`.`default`.`t`",
             "tableColumns" -> "`i`, `d`",
-            "dataColumns" -> "`1`, `2`.`0`, `3`"))
+            "dataColumns" -> "`1`, `2.0`, `3`"))
 
         // Insert into table successfully.
         sql("insert into t select 1, 2.0D")
@@ -2061,6 +2094,169 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  // Creates a table in `format` with two old rows, then adds columns whose existence defaults
+  // have a NULL field, a NULL array element, a NULL nested struct or a decimal whose unscaled
+  // value overflows a long, at the top level or in a struct and array (s, a, n, ta, sa, d, e, f,
+  // w); compact and wide decimals that fit in a long (i, l, c); a binary value (b); and maps,
+  // with a NULL or an overflowing decimal value, in a struct, next to a NULL or an overflowing
+  // decimal in a struct, and in an array next to a NULL element (m, md, sm, sn, sw, am).
+  private def withNullFieldAndWideDecimalDefaults(format: String)(f: => Unit): Unit = {
+    val wide = "99999999999999999999999999999999999999"
+    withSQLConf(
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true",
+      SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.ORC_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+      withTable("t") {
+        sql(s"create table t(id int) using $format")
+        sql("insert into t values (1), (2)")
+        sql("alter table t add columns (" +
+          "s struct<tier: int, nickname: string> " +
+          "default named_struct('tier', 1, 'nickname', cast(null as string)), " +
+          "a struct<tier: int, scores: array<int>> " +
+          "default named_struct('tier', 1, 'scores', array(1, null, 3)), " +
+          "n struct<x: int, inner: struct<y: int>> " +
+          "default named_struct('x', 1, 'inner', cast(null as struct<y: int>)), " +
+          "ta array<int> default array(1, null, 3), " +
+          "sa array<struct<x: int>> " +
+          "default array(named_struct('x', 1), cast(null as struct<x: int>)), " +
+          s"d decimal(38, 0) default $wide, " +
+          "e decimal(19, 0) default -9999999999999999999, " +
+          "f decimal(38, 30) default 1.5, " +
+          "i decimal(9, 2) default 1.25, " +
+          "l decimal(18, 0) default 999999999999999999, " +
+          "c decimal(38, 10) default 123.5, " +
+          "w struct<v: decimal(38, 0), vs: array<decimal(38, 0)>> " +
+          s"default named_struct('v', $wide, 'vs', array($wide)), " +
+          "b binary default X'0102', " +
+          "m map<string, int> default map('a', cast(null as int), 'b', 2), " +
+          s"md map<string, decimal(38, 0)> default map('a', $wide), " +
+          "sm struct<m: map<string, decimal(38, 0)>> " +
+          s"default named_struct('m', map('a', $wide)), " +
+          "sn struct<n: int, m: map<string, int>> " +
+          "default named_struct('n', cast(null as int), 'm', map('a', 1, 'b', 2)), " +
+          "sw struct<v: decimal(38, 0), m: map<string, int>> " +
+          s"default named_struct('v', $wide, 'm', map('a', 1, 'b', 2)), " +
+          "am array<map<string, int>> " +
+          "default array(map('a', 1, 'b', 2), cast(null as map<string, int>)))")
+        f
+      }
+    }
+  }
+
+  test("SPARK-62034: vectorized readers fill existence defaults with NULL fields, wide " +
+    "decimals, binary values and maps") {
+    val wide = BigDecimal("99999999999999999999999999999999999999")
+    val columns = Seq("s", "a", "n", "ta", "sa", "d", "e", "f", "w", "i", "l", "c", "b", "m", "md",
+      "sm", "sn", "sw", "am")
+    val twoEntries = Map("a" -> 1, "b" -> 2)
+    // checkAnswer does not convert decimals inside arrays or maps to Scala BigDecimal.
+    val values = Seq(Row(1, null), Row(1, Seq(1, null, 3)), Row(1, null), Seq(1, null, 3),
+      Seq(Row(1), null), wide, BigDecimal("-9999999999999999999"), BigDecimal("1.5"),
+      Row(wide, Seq(wide.bigDecimal)),
+      BigDecimal("1.25"), BigDecimal("999999999999999999"), BigDecimal("123.5"),
+      Array[Byte](1, 2), Map("a" -> null, "b" -> 2), Map("a" -> wide.bigDecimal),
+      Row(Map("a" -> wide.bigDecimal)), Row(null, twoEntries), Row(wide, twoEntries),
+      Seq(twoEntries, null))
+    Seq("parquet", "orc").foreach { format =>
+      withNullFieldAndWideDecimalDefaults(format) {
+        // The catalog table reads through the V1 file format. Its files, read by path with the
+        // table schema (which carries the existence defaults) and no V1 fallback, read through
+        // the V2 reader factories.
+        val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
+        Seq(true, false).foreach { useV1 =>
+          withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> (if (useV1) "parquet,orc" else "")) {
+            val clue = s"$format, useV1 = $useV1"
+            val df = if (useV1) {
+              sql(s"select id, ${columns.mkString(", ")} from t")
+            } else {
+              spark.read.schema(table.schema).format(format).load(table.location.toString)
+                .select("id", columns: _*)
+            }
+            // The defaults are filled only by a columnar scan.
+            val scan = df.queryExecution.executedPlan.collectFirst {
+              case scan: FileSourceScanExec => scan
+              case scan: BatchScanExec => scan
+            }
+            assert(scan.exists(_.isInstanceOf[FileSourceScanExec]) == useV1, clue)
+            assert(scan.exists(_.supportsColumnar), clue)
+            checkAnswer(df, Seq(Row(1 +: values: _*), Row(2 +: values: _*)))
+          }
+        }
+      }
+    }
+  }
+
+  test("Row-based Parquet reader fills existence defaults of columns the file lacks, " +
+    "wherever they are in the schema") {
+    withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false") {
+      withTempPath { dir =>
+        Seq((1, "click", "app"), (2, "view", "store")).toDF("event_id", "kind", "channel")
+          .write.parquet(dir.getCanonicalPath)
+        withTable("t") {
+          // `source` is missing from the files and comes before `kind` and `channel`, which the
+          // files have; `channel` has a default but must read its stored values.
+          sql("create table t (event_id int, source string default 'legacy', kind string, " +
+            s"channel string default 'web') using parquet location '${dir.toURI}'")
+          val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
+          // Without schema pruning the requested Parquet schema keeps the fields the file lacks.
+          for (useV1 <- Seq(true, false); pruning <- Seq(true, false)) {
+            withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> (if (useV1) "parquet" else ""),
+                SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString) {
+              // The catalog table reads through the V1 file format; reading the files by path
+              // with the table schema, which carries the existence defaults, goes through V2.
+              def read(columns: String*): DataFrame = if (useV1) {
+                spark.table("t").select(columns.head, columns.tail: _*)
+              } else {
+                spark.read.schema(table.schema).parquet(dir.getCanonicalPath)
+                  .select(columns.head, columns.tail: _*)
+              }
+              val clue = s"useV1 = $useV1, pruning = $pruning"
+              val all = read("event_id", "source", "kind", "channel")
+              assert(!all.queryExecution.executedPlan.exists {
+                case scan: FileSourceScanExec => scan.supportsColumnar
+                case scan: BatchScanExec => scan.supportsColumnar
+                case _ => false
+              }, clue)
+              checkAnswer(all, Seq(Row(1, "legacy", "click", "app"),
+                Row(2, "legacy", "view", "store")))
+              // Without `source`, every column the file lacks comes after the ones it has.
+              checkAnswer(read("event_id", "channel"), Seq(Row(1, "app"), Row(2, "store")))
+              checkAnswer(read("source", "event_id"), Seq(Row("legacy", 1), Row("legacy", 2)))
+            }
+          }
+          // A column added after the ones the file has still reads its default.
+          sql("alter table t add column (region string default 'us')")
+          Seq(true, false).foreach { pruning =>
+            withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString) {
+              checkAnswer(spark.table("t"), Seq(Row(1, "legacy", "click", "app", "us"),
+                Row(2, "legacy", "view", "store", "us")))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("Row-based Parquet reader keeps existence defaults off columns the file has " +
+    "when the requested schema drops them") {
+    withSQLConf(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "false",
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARQUET_RETURN_NULL_STRUCT_IF_ALL_FIELDS_MISSING.key -> "true") {
+      withTempPath { dir =>
+        sql("select 1 as id, named_struct('x', 10) as s").write.parquet(dir.getCanonicalPath)
+        withTable("t") {
+          // The files have `s` but none of its fields in the table, so the requested Parquet
+          // schema drops `s`. It must read as NULL, as with the vectorized reader.
+          sql("create table t (id int, s struct<a: int> default named_struct('a', 5)) " +
+            s"using parquet location '${dir.toURI}'")
+          checkAnswer(spark.table("t"), Row(1, null))
+          checkAnswer(spark.table("t").select("s", "id"), Row(null, 1))
+        }
+      }
+    }
+  }
+
   test("SPARK-39985 Enable implicit DEFAULT column values in inserts from DataFrames") {
     // Negative test: explicit column "default" references are not supported in write operations
     // from DataFrames: since the operators are resolved one-by-one, any .select referring to
@@ -3069,6 +3265,129 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62738: V1 INSERT rejects a NULL static partition value for a NOT NULL " +
+      "partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t(i INT, p INT NOT NULL) USING parquet PARTITIONED BY (p)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("INSERT INTO t PARTITION (p = NULL) SELECT 1")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+        sql("INSERT INTO t PARTITION (p = NULL) SELECT 1")
+      }
+      checkAnswer(sql("SHOW PARTITIONS t"), Row("p=__HIVE_DEFAULT_PARTITION__"))
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql("INSERT OVERWRITE t PARTITION (p = NULL) SELECT 2")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+      checkAnswer(sql("SELECT i FROM t"), Row(1))
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT rejects an empty dynamic partition value for a NOT NULL " +
+      "partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t(i INT, p STRING NOT NULL, q STRING, b BINARY NOT NULL) USING parquet " +
+        "PARTITIONED BY (p, q, b)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        Seq("SELECT 1, '', 'a', X'01'" -> "p", "SELECT 1, 'a', 'a', X''" -> "b").foreach {
+          case (query, column) =>
+            checkError(
+              exception = intercept[SparkRuntimeException] {
+                sql(s"INSERT INTO t $query")
+              },
+              condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+              parameters = Map("columnName" -> s"`$column`"))
+        }
+        sql("INSERT INTO t SELECT 1, 'a', '', X'01'")
+      }
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+        sql("INSERT INTO t SELECT 2, '', 'a', X''")
+      }
+      checkAnswer(sql("SELECT i, q FROM t"), Seq(Row(1, null), Row(2, "a")))
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT rejects an empty static partition value for a NOT NULL " +
+      "partition column of a table whose partitions are not tracked in the catalog") {
+    withSQLConf(SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t(i INT, p STRING NOT NULL, q STRING) USING parquet " +
+          "PARTITIONED BY (p, q)")
+        withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql("INSERT INTO t PARTITION (p = '', q = 'a') SELECT 1")
+            },
+            condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+            parameters = Map("columnName" -> "`p`"))
+          sql("INSERT INTO t PARTITION (p = 'a', q = '') SELECT 1")
+        }
+        checkAnswer(sql("SELECT i, q FROM t"), Row(1, null))
+      }
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT accepts an empty string for a NOT NULL data column") {
+    withSQLConf(
+      SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true",
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+      withTable("t") {
+        sql("CREATE TABLE t(s STRING NOT NULL) USING parquet")
+        sql("INSERT INTO t SELECT ''")
+        checkAnswer(spark.table("t"), Row(""))
+      }
+    }
+  }
+
+  test("SPARK-62801: V1 saveAsTable append rejects an empty partition value for a NOT NULL " +
+      "partition column of a file source table") {
+    withTable("t", "s") {
+      sql("CREATE TABLE t(i INT, p STRING NOT NULL) USING parquet PARTITIONED BY (p)")
+      sql(s"CREATE TABLE s(i INT, p STRING NOT NULL) USING ${classOf[SimpleSaveSource].getName} " +
+        "PARTITIONED BY (p)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        val df = Seq((1, "")).toDF("i", "p")
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            df.write.mode(SaveMode.Append).format("parquet").partitionBy("p").saveAsTable("t")
+          },
+          condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+          parameters = Map("columnName" -> "`p`"))
+        df.write.mode(SaveMode.Append).format(classOf[SimpleSaveSource].getName)
+          .partitionBy("p").saveAsTable("s")
+      }
+    }
+  }
+
+  test("SPARK-62801: V1 INSERT rejects the default partition name as a value of a NOT NULL " +
+      "partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t(i INT, p STRING NOT NULL) USING parquet PARTITIONED BY (p)")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        Seq(
+          "INSERT INTO t PARTITION (p = '__HIVE_DEFAULT_PARTITION__') SELECT 1",
+          "INSERT INTO t SELECT 1, '__HIVE_DEFAULT_PARTITION__'").foreach { query =>
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql(query)
+            },
+            condition = "INVALID_NOT_NULL_PARTITION_VALUE",
+            parameters = Map("columnName" -> "`p`"))
+        }
+      }
+    }
+  }
+
   test("UNSUPPORTED_OVERWRITE.PATH: Can't overwrite a path that is also being read from") {
     val tableName = "t1"
     withTable(tableName) {
@@ -3117,6 +3436,119 @@ class InsertSuite extends DataSourceTest with SharedSparkSession {
         // The table path must survive a failed overwrite.
         assert(new java.io.File(tablePath).exists(),
           "Table path should not be permanently lost after a failed INSERT OVERWRITE")
+      }
+    }
+  }
+
+  Seq(
+    // Rejected by the data schema check of FileFormatWriter.
+    ("an unsupported data type", "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+      (dir: String) => Seq(1 -> Map("a" -> 1)).toDF("id", "m").write.mode("overwrite").csv(dir)),
+    // Rejected by the write option check of ParquetFileFormat.prepareWrite.
+    ("an invalid write option", "CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION",
+      (dir: String) =>
+        spark.range(5).write.mode("overwrite").option("compression", "bogus").parquet(dir)),
+    ("an invalid INSERT OVERWRITE DIRECTORY option",
+      "CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION",
+      (dir: String) => sql(s"INSERT OVERWRITE DIRECTORY '$dir' USING parquet " +
+        "OPTIONS (compression 'bogus') SELECT 5L AS id")),
+    // Rejected by BinaryFileFormat.prepareWrite, as the format does not support writes.
+    ("a format that does not support writes", "UNSUPPORTED_FEATURE.WRITE_FOR_BINARY_SOURCE",
+      (dir: String) => spark.range(5).write.mode("overwrite").format("binaryFile").save(dir))
+  ).foreach { case (reason, condition, overwrite) =>
+    test(s"SPARK-60360: overwrite keeps the existing data when it fails on $reason") {
+      withTempPath { path =>
+        val dir = path.getCanonicalPath
+        spark.range(3).write.parquet(dir)
+        assert(intercept[SparkThrowable](overwrite(dir)).getCondition === condition)
+        checkAnswer(spark.read.parquet(dir), spark.range(3).toDF())
+      }
+    }
+  }
+
+  test("SPARK-60360: INSERT OVERWRITE keeps the existing partitions when it fails on " +
+      "an invalid write option") {
+    withTable("t") {
+      sql("CREATE TABLE t (i INT, p INT) USING parquet PARTITIONED BY (p)")
+      sql("INSERT INTO t VALUES (1, 1), (2, 2)")
+      Seq(PartitionOverwriteMode.STATIC, PartitionOverwriteMode.DYNAMIC).foreach { mode =>
+        withSQLConf(SQLConf.PARTITION_OVERWRITE_MODE.key -> mode.toString) {
+          Seq(
+            "INSERT OVERWRITE t WITH ('compression' = 'bogus') PARTITION (p = 1) SELECT 3",
+            "INSERT OVERWRITE t WITH ('compression' = 'bogus') SELECT 3, 1"
+          ).foreach { insert =>
+            assert(intercept[SparkThrowable](sql(insert)).getCondition ===
+              "CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION")
+            checkAnswer(spark.table("t"), Seq(Row(1, 1), Row(2, 2)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-51830: dynamic partition insert into a table with a non-numeric partition value") {
+    // `spark.sql.legacy.skipTypeValidationOnAlterPartition` lets us register a partition whose
+    // value does not match the numeric type of the partition column
+    withSQLConf(SQLConf.SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t(c1 int, p1 int) USING parquet PARTITIONED BY (p1)")
+        sql("ALTER TABLE t ADD PARTITION (p1 = 'legacy_value')")
+        val legacyLocation = new File(spark.sessionState.catalog
+          .getPartition(TableIdentifier("t"), Map("p1" -> "legacy_value")).location)
+        assert(legacyLocation.getName === "p1=legacy_value")
+
+        // A dynamic partition insert lists all the partitions of the table to collect the custom
+        // partition locations, which computes the default path of every existing partition.
+        intercept[NumberFormatException] {
+          sql("INSERT INTO t VALUES (1, 1)")
+        }
+
+        withSQLConf(SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "false") {
+          sql("INSERT INTO t VALUES (1, 1)")
+        }
+        val newLocation = new File(spark.sessionState.catalog
+          .getPartition(TableIdentifier("t"), Map("p1" -> "1")).location)
+        assert(newLocation.getParentFile === legacyLocation.getParentFile)
+        checkAnswer(spark.read.parquet(newLocation.getCanonicalPath), Row(1))
+      }
+    }
+  }
+
+  test("static partition after a dynamic partition is rejected") {
+    withTable("t") {
+      sql("CREATE TABLE t (a INT, b INT, c INT) USING parquet PARTITIONED BY (b, c)")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("INSERT INTO t PARTITION (b, c=1) SELECT 1, 2")
+        },
+        condition = "STATIC_PARTITION_AFTER_DYNAMIC_PARTITION",
+        parameters = Map("staticPartitionColumn" -> "`c`", "dynamicPartitionColumn" -> "`b`"),
+        sqlState = "42000")
+    }
+  }
+
+  test("SPARK-51830: static partition insert with a non-numeric partition value") {
+    // The LEGACY store assignment policy keeps the non-numeric static partition value out of an
+    // ANSI cast, so the insert reaches the partition metadata refresh of the write command.
+    withSQLConf(
+      SQLConf.SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION.key -> "true",
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+      withTable("t") {
+        sql("CREATE TABLE t(c1 int, p1 int) USING parquet PARTITIONED BY (p1)")
+
+        // Inserting no rows into a fully specified static partition registers the partition
+        // from its path fragment, which is computed from the static partition value.
+        intercept[NumberFormatException] {
+          sql("INSERT INTO t PARTITION (p1 = 'legacy_value') SELECT c1 FROM VALUES (1) t(c1)" +
+            " WHERE false")
+        }
+
+        withSQLConf(SQLConf.VALIDATE_PARTITION_COLUMNS.key -> "false") {
+          sql("INSERT INTO t PARTITION (p1 = 'legacy_value') SELECT c1 FROM VALUES (1) t(c1)" +
+            " WHERE false")
+        }
+        assert(spark.sessionState.catalog.listPartitions(TableIdentifier("t")).map(_.spec) ===
+          Seq(Map("p1" -> "legacy_value")))
       }
     }
   }

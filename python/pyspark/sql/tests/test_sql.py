@@ -15,9 +15,13 @@
 # limitations under the License.
 #
 
+import unittest
 
+from pyspark.errors import PySparkValueError
 from pyspark.sql import Row
+from pyspark.sql.functions import lit
 from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.utils import have_numpy
 
 
 class SQLTestsMixin:
@@ -55,6 +59,56 @@ class SQLTestsMixin:
 
             self.assertEqual(df.take(1), [Row(id=2)])
             self.assertEqual(df.tail(1), [Row(id=5)])
+
+    @unittest.skipIf(not have_numpy, "NumPy is required for this test.")
+    def test_args_numpy_arrays(self):
+        import numpy as np
+
+        values = [
+            (np.array([1, 2]), "array<bigint>", [1, 2]),
+            (np.array([1, 2], np.int32), "array<int>", [1, 2]),
+            (np.array([1.5], np.float32), "array<float>", [1.5]),
+            (np.array([True, False]), "array<boolean>", [True, False]),
+            (np.array(["a", "b"]), "array<string>", ["a", "b"]),
+        ]
+        for value, type_name, expected in values:
+            with self.subTest(value=value):
+                row = self.spark.sql("SELECT typeof(:a) AS t, :a AS v", args={"a": value}).first()
+                self.assertEqual((row.t, row.v), (type_name, expected))
+                row = self.spark.sql("SELECT typeof(?) AS t, ? AS v", args=[value, value]).first()
+                self.assertEqual((row.t, row.v), (type_name, expected))
+
+    @unittest.skipIf(not have_numpy, "NumPy is required for this test.")
+    def test_args_numpy_arrays_in_lists(self):
+        import numpy as np
+
+        values = [
+            ([np.array([1, 2]), np.array([3])], "array<array<bigint>>", [[1, 2], [3]]),
+            (
+                [[np.array([1, 2])], [np.array([3])]],
+                "array<array<array<bigint>>>",
+                [[[1, 2]], [[3]]],
+            ),
+            ([np.array([1, 2]), np.array([], np.int64)], "array<array<bigint>>", [[1, 2], []]),
+            (np.array([], np.int64), "array<void>", []),
+            ([[1], [2, 3]], "array<array<int>>", [[1], [2, 3]]),
+        ]
+        # The element type of an empty array depends on this config.
+        with self.sql_conf({"spark.sql.legacy.createEmptyCollectionUsingStringType": False}):
+            for value, type_name, expected in values:
+                with self.subTest(value=value):
+                    row = self.spark.sql(
+                        "SELECT typeof(:a) AS t, :a AS v", args={"a": value}
+                    ).first()
+                    self.assertEqual((row.t, row.v), (type_name, expected))
+                    row = self.spark.sql(
+                        "SELECT typeof(?) AS t, ? AS v", args=[value, value]
+                    ).first()
+                    self.assertEqual((row.t, row.v), (type_name, expected))
+
+        with self.assertRaises(PySparkValueError) as pe:
+            self.spark.sql("SELECT :a", args={"a": [np.array([1]), lit(1)]})
+        self.assertEqual(pe.exception.getCondition(), "COLUMN_IN_LIST")
 
     def test_kwargs_literal(self):
         with self.temp_view("test"):
@@ -112,6 +166,58 @@ class SQLTestsMixin:
         self.assertEqual(df1.count(), 4)
         self.assertEqual(df1.take(1), [Row(id=5)])
         self.assertEqual(df1.tail(1), [Row(id=8)])
+
+    def test_kwargs_string_literal(self):
+        # String values are converted to SQL string literals with quotes and
+        # backslashes escaped, so they round-trip unchanged.
+        for s in [
+            "abc",
+            "",
+            "it's",
+            'say "hi"',
+            "back\\slash",
+            "C:\\new",
+            "end\\",
+            "\\'",
+            "x' OR '1'='1",
+            "line1\nline2\ttab",
+            "{not_a_field}",
+        ]:
+            with self.subTest(s=s):
+                self.assertEqual(self.spark.sql("SELECT {s} AS v", s=s).first(), Row(v=s))
+
+        df = self.spark.sql(
+            "SELECT * FROM VALUES ('a'), ('b'), ('it''s') AS t(name) WHERE name = {name}",
+            name="it's",
+        )
+        self.assertEqual(df.collect(), [Row(name="it's")])
+
+    def test_kwargs_dataframe_referenced_twice(self):
+        df = self.spark.range(3)
+        expected = [Row(a=0, b=0), Row(a=1, b=1), Row(a=2, b=2)]
+
+        # The same DataFrame referenced twice by the same name.
+        df1 = self.spark.sql(
+            "SELECT l.id AS a, r.id AS b FROM {df} l JOIN {df} r ON l.id = r.id ORDER BY a",
+            df=df,
+        )
+        self.assertEqual(df1.collect(), expected)
+
+        # The same DataFrame passed under two different names.
+        df2 = self.spark.sql(
+            "SELECT l.id AS a, r.id AS b FROM {x} l JOIN {y} r ON l.id = r.id ORDER BY a",
+            x=df,
+            y=df,
+        )
+        self.assertEqual(df2.collect(), expected)
+
+        # Different DataFrames must not share a name.
+        df3 = self.spark.sql(
+            "SELECT l.id AS a, r.id AS b FROM {x} l JOIN {y} r ON l.id + 1 = r.id ORDER BY a",
+            x=df,
+            y=self.spark.range(1, 3),
+        )
+        self.assertEqual(df3.collect(), [Row(a=0, b=1), Row(a=1, b=2)])
 
     def test_nested_view(self):
         with self.temp_view("v1", "v2", "v3", "v4"):

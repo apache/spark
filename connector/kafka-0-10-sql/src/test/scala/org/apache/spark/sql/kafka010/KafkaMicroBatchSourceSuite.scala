@@ -323,6 +323,146 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
     assert(index == 3)
   }
 
+  /**
+   * Runs a Trigger.AvailableNow query against `topic` until it terminates, and returns the number
+   * of records read in each micro-batch along with all the values read.
+   */
+  private def runAvailableNowQuery(
+      topic: String,
+      checkpointLocation: Option[String],
+      options: Map[String, String]): (Seq[Int], Seq[String]) = {
+    val batchSizes = new scala.collection.mutable.ArrayBuffer[Int]()
+    val values = new scala.collection.mutable.ArrayBuffer[String]()
+
+    val reader = spark
+      .readStream
+      .format("kafka")
+      .option("kafka.bootstrap.servers", testUtils.brokerAddress)
+      .option("kafka.metadata.max.age.ms", "1")
+      .option("subscribe", topic)
+      .option("startingOffsets", "earliest")
+      .options(options)
+      .load()
+
+    val writer = reader.writeStream
+      .foreachBatch((df: Dataset[Row], _: Long) => {
+        val batchValues = df.selectExpr("CAST(value AS STRING)").collect().map(_.getString(0))
+        batchSizes.synchronized {
+          batchSizes += batchValues.length
+          values ++= batchValues
+        }
+        ()
+      })
+      .trigger(Trigger.AvailableNow)
+    val query = checkpointLocation.map(writer.option("checkpointLocation", _)).getOrElse(writer)
+      .start()
+    try {
+      assert(query.awaitTermination(streamingTimeout.toMillis))
+    } finally {
+      query.stop()
+    }
+    (batchSizes.synchronized(batchSizes.toSeq), values.synchronized(values.toSeq))
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes all available data when remaining offsets " +
+    "are below minOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val expected = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, expected.toArray, Some(0))
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map("minOffsetsPerTrigger" -> "5", "maxOffsetsPerTrigger" -> "10"))
+
+    // The last batch only has 3 offsets, which is below minOffsetsPerTrigger, but it must still
+    // be processed, and maxOffsetsPerTrigger must still be respected for every batch.
+    assert(batchSizes === Seq(10, 10, 3))
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes the last batch when " +
+    "minOffsetsPerTrigger equals maxOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val expected = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, expected.toArray, Some(0))
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map(
+        "minOffsetsPerTrigger" -> "10",
+        "maxOffsetsPerTrigger" -> "10",
+        "maxTriggerDelay" -> "1h"))
+
+    // The last batch only has 3 offsets, which is below minOffsetsPerTrigger.
+    assert(batchSizes === Seq(10, 10, 3))
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow with minOffsetsPerTrigger only reads all data") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val expected = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, expected.toArray, Some(0))
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map("minOffsetsPerTrigger" -> "1000", "maxTriggerDelay" -> "1h"))
+
+    assert(batchSizes === Seq(23))
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes all data across multiple partitions when " +
+    "remaining offsets are below minOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 3)
+    val expected = (0 until 25).map(x => s"foo-$x")
+    expected.zipWithIndex.groupBy(_._2 % 3).foreach { case (partition, records) =>
+      testUtils.sendMessages(topic, records.map(_._1).toArray, Some(partition))
+    }
+
+    val (batchSizes, values) = runAvailableNowQuery(
+      topic,
+      checkpointLocation = None,
+      Map("minOffsetsPerTrigger" -> "8", "maxOffsetsPerTrigger" -> "10"))
+
+    // 9/8/8 records are rate limited to batches of 9, 9 and 7, so the last batch is below
+    // minOffsetsPerTrigger; maxOffsetsPerTrigger is still respected in every batch.
+    assert(batchSizes.forall(_ <= 10), s"maxOffsetsPerTrigger is not respected: $batchSizes")
+    assert(batchSizes.length >= 3, s"Expected at least 3 batches but got: $batchSizes")
+    assert(batchSizes.sum === 25)
+    assert(values.sorted === expected.sorted)
+  }
+
+  test("SPARK-62681: Trigger.AvailableNow processes all new data after restart when remaining " +
+    "offsets are below minOffsetsPerTrigger") {
+    val topic = newTopic()
+    testUtils.createTopic(topic, partitions = 1)
+    val firstData = (0 until 23).map(x => s"foo-$x")
+    testUtils.sendMessages(topic, firstData.toArray, Some(0))
+
+    val options = Map("minOffsetsPerTrigger" -> "5", "maxOffsetsPerTrigger" -> "10")
+    withTempDir { dir =>
+      val checkpoint = Some(dir.getCanonicalPath)
+      val (batchSizes1, values1) = runAvailableNowQuery(topic, checkpoint, options)
+      assert(batchSizes1 === Seq(10, 10, 3))
+      assert(values1.sorted === firstData.sorted)
+
+      // Add more data and restart the query with the same checkpoint.
+      val secondData = (23 until 37).map(x => s"foo-$x")
+      testUtils.sendMessages(topic, secondData.toArray, Some(0))
+
+      val (batchSizes2, values2) = runAvailableNowQuery(topic, checkpoint, options)
+      assert(batchSizes2 === Seq(10, 4))
+      assert(values2.sorted === secondData.sorted)
+    }
+  }
+
   test("Query with Trigger.AvailableNow should throw error when topic partitions got unavailable " +
     "during subsequent batches") {
     val topic = newTopic()
@@ -908,6 +1048,54 @@ abstract class KafkaMicroBatchSourceSuiteBase extends KafkaSourceSuiteBase with 
         // The offset of `topic2` should be changed from 2 to 1
         assert(e.getMessage.contains("was changed from 2 to 1"))
       })
+    )
+  }
+
+  test("topic-level offsets tolerate a new topic matching subscribePattern after the start") {
+    val topicPrefix = newTopic()
+    val topic = s"$topicPrefix-a"
+    val topic2 = s"$topicPrefix-b"
+    testUtils.createTopic(topic, partitions = 1)
+    testUtils.sendMessages(topic, Array("1"), Some(0))
+
+    // The starting offsets only name the topic that exists when the query starts
+    val ds = spark
+      .readStream
+      .format("kafka")
+      .option("kafka.bootstrap.servers", testUtils.brokerAddress)
+      .option("kafka.metadata.max.age.ms", "1")
+      .option("subscribePattern", s"$topicPrefix-.*")
+      .option("startingOffsets", s"""{"$topic":"earliest"}""")
+      .load()
+      .selectExpr("CAST(value AS STRING)")
+      .as[String]
+      .map(_.toInt)
+
+    testStream(ds)(
+      StartStream(),
+      AssertOnQuery { q =>
+        q.processAllAvailable()
+        true
+      },
+      CheckAnswer(1),
+      // A topic created after the initial offsets were resolved is picked up as a new partition,
+      // starting at earliest, instead of tripping the strict topic check
+      WithOffsetSync(new TopicPartition(topic2, 0), expectedOffset = 1) { () =>
+        testUtils.createTopic(topic2, partitions = 1)
+        testUtils.sendMessages(topic2, Array("2"), Some(0))
+      },
+      AssertOnQuery { q =>
+        // The consumer based reader only sees a newly created topic on its next metadata refresh,
+        // so keep triggering batches until the topic shows up in the query's offsets
+        eventually(timeout(streamingTimeout)) {
+          q.processAllAvailable()
+          val progress = q.lastProgress
+          assert(progress != null && progress.sources.exists(_.endOffset.contains(topic2)),
+            s"$topic2 has not been discovered yet")
+        }
+        true
+      },
+      CheckAnswer(1, 2)
     )
   }
 
@@ -1882,6 +2070,8 @@ abstract class KafkaMicroBatchV2SourceSuite extends KafkaMicroBatchSourceSuiteBa
 
     // test null latestAvailablePartitionOffsets
     assert(KafkaMicroBatchStream.metrics(Optional.ofNullable(offset), None).isEmpty)
+    assert(KafkaMicroBatchStream.metrics(
+      Optional.ofNullable(offset), Some(null).asInstanceOf[Option[PartitionOffsetMap]]).isEmpty)
   }
 
   test("SPARK-57438: metrics should not NPE when latestPartitionOffsets is null") {
@@ -2098,6 +2288,42 @@ abstract class KafkaSourceSuiteBase extends KafkaSourceTest {
         addPartitions = true,
         "subscribePattern" -> s"$topicPrefix-.*")
     }
+  }
+
+  test("subscribing topics from topic-level offsets") {
+    val topic1 = newTopic()
+    val topic2 = newTopic()
+    testUtils.createTopic(topic1, partitions = 3)
+    testUtils.createTopic(topic2, partitions = 2)
+    testUtils.sendMessages(topic1, (1 to 3).map(_.toString).toArray, Some(0))
+    testUtils.sendMessages(topic2, Array("11"), Some(0))
+
+    // topic1 is read from its beginning while topic2 only contributes the records added after
+    // the query started, without either topic having its partitions enumerated in the option.
+    val kafka = spark
+      .readStream
+      .format("kafka")
+      .option("kafka.bootstrap.servers", testUtils.brokerAddress)
+      .option("kafka.metadata.max.age.ms", "1")
+      .option("subscribe", s"$topic1,$topic2")
+      .option("startingOffsets", s"""{"$topic1":"earliest","$topic2":"latest"}""")
+      .load()
+      .selectExpr("CAST(value AS STRING)")
+      .as[String]
+    val mapped = kafka.map(_.toInt)
+
+    testStream(mapped)(
+      makeSureGetOffsetCalled,
+      // Records written to topic2 after the query started are read, unlike "11" which predates it
+      WithOffsetSync(new TopicPartition(topic2, 0), expectedOffset = 2) { () =>
+        testUtils.sendMessages(topic2, Array("12"), Some(0))
+      },
+      AddKafkaData(Set(topic1, topic2), 4),
+      CheckAnswer(1, 2, 3, 12, 4),
+      StopStream,
+      StartStream(),
+      CheckAnswer(1, 2, 3, 12, 4) // Should get the data back on recovery
+    )
   }
 
   test("subscribing topic by name from specific timestamps with non-matching starting offset") {
@@ -2339,7 +2565,11 @@ abstract class KafkaSourceSuiteBase extends KafkaSourceTest {
       (STARTING_OFFSETS_OPTION_KEY, "earLiEst", EarliestOffsetRangeLimit),
       (ENDING_OFFSETS_OPTION_KEY, "laTest", LatestOffsetRangeLimit),
       (STARTING_OFFSETS_OPTION_KEY, """{"topic-A":{"0":23}}""",
-        SpecificOffsetRangeLimit(Map(new TopicPartition("topic-A", 0) -> 23))))) {
+        SpecificOffsetRangeLimit(Map(new TopicPartition("topic-A", 0) -> 23))),
+      (STARTING_OFFSETS_OPTION_KEY, """{"topic-A":"eArLiEst","topic-B":{"0":23}}""",
+        SpecificOffsetRangeLimit(
+          Map(new TopicPartition("topic-B", 0) -> 23),
+          Map("topic-A" -> KafkaOffsetRangeLimit.EARLIEST))))) {
       val offset = getKafkaOffsetRangeLimit(
         CaseInsensitiveMap[String](Map(optionKey -> optionValue)), "dummy", "dummy", optionKey,
         answer)

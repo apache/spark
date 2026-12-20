@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   CollationTypeCoercion,
   DecimalPrecisionTypeCoercion,
   DivisionTypeCoercion,
+  FileCastCoercion,
   IntegralDivisionTypeCoercion,
   StackTypeCoercion,
   StringLiteralTypeCoercion,
@@ -91,7 +92,15 @@ trait CoercesExpressionTypes extends SQLConfHelper with ResolverMetricTracker {
 
         val coercionResult = expressionTreeTraversal.defaultCollation match {
           case Some(defaultCollation) =>
-            DefaultCollationTypeCoercion(expressionAfterTypeCoercion, defaultCollation)
+            // A `Cast` wrapped on here comes after `applyTypeCoercion` resolved child-cast
+            // timezones, so resolve its timezone too -- else it reaches `ResolutionValidator`
+            // unset (seen on the view re-resolution path).
+            DefaultCollationTypeCoercion(expressionAfterTypeCoercion, defaultCollation) match {
+              case cast: Cast =>
+                TimezoneAwareExpressionResolver
+                  .resolveTimezone(cast, expressionTreeTraversal.sessionLocalTimeZone)
+              case other => other
+            }
           case None =>
             expressionAfterTypeCoercion
         }
@@ -146,6 +155,7 @@ object CoercesExpressionTypes {
 
   // Ordering in the list of type coercions should be in sync with the list in [[AnsiTypeCoercion]].
   val DEFAULT_ANSI_TYPE_COERCION_TRANSFORMATIONS: Transformations = Seq(
+    FileCastCoercion.apply,
     CollationTypeCoercion.apply,
     AnsiTypeCoercion.InTypeCoercion.apply,
     AnsiStringPromotionTypeCoercion.apply,
@@ -167,6 +177,7 @@ object CoercesExpressionTypes {
 
   // Ordering in the list of type coercions should be in sync with the list in [[TypeCoercion]].
   val DEFAULT_NON_ANSI_TYPE_COERCION_TRANSFORMATIONS: Transformations = Seq(
+    FileCastCoercion.apply,
     CollationTypeCoercion.apply,
     TypeCoercion.InTypeCoercion.apply,
     StringPromotionTypeCoercion.apply,

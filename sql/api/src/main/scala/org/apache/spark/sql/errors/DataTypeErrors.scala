@@ -18,11 +18,11 @@ package org.apache.spark.sql.errors
 
 import org.apache.spark.{QueryContext, SparkArithmeticException, SparkException, SparkIllegalArgumentException, SparkNumberFormatException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.trees.Origin
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.catalyst.util.QuotingUtils.toSQLSchema
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{DataType, Decimal, StringType}
+import org.apache.spark.sql.types.{DataType, Decimal, StringType, VectorDataType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -202,15 +202,24 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
     numericValueOutOfRange(value, decimalPrecision, decimalScale, context)
   }
 
+  // A decimal whose scale is below -MAX_PLAIN_STRING_TRAILING_ZEROS (that is, with more than
+  // this many zeros implied by a negative scale) is rendered in scientific notation in error
+  // messages instead of plain notation.
+  private val MAX_PLAIN_STRING_TRAILING_ZEROS = 1000
+
   private def numericValueOutOfRange(
       value: Decimal,
       decimalPrecision: Int,
       decimalScale: Int,
       context: QueryContext): ArithmeticException = {
+    // A huge negative scale (legacy mode only) makes the plain string too long to build,
+    // e.g. for 1E+2147483647.
+    val valueString =
+      if (value.scale < -MAX_PLAIN_STRING_TRAILING_ZEROS) value.toString else value.toPlainString
     new SparkArithmeticException(
       errorClass = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
       messageParameters = Map(
-        "value" -> value.toPlainString,
+        "value" -> valueString,
         "precision" -> decimalPrecision.toString,
         "scale" -> decimalScale.toString,
         "config" -> toSQLConf("spark.sql.ansi.enabled")),
@@ -286,7 +295,7 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
 
   def userSpecifiedSchemaUnsupportedError(operation: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1189",
+      errorClass = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
       messageParameters = Map("operation" -> operation))
   }
 
@@ -314,6 +323,43 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       errorClass = "DATATYPE_PARAMETER_VALUE_OUT_OF_RANGE",
       messageParameters = Map("parameter" -> parameter, "value" -> value, "type" -> typeName),
       cause = null)
+  }
+
+  def vectorTypeNotEnabledError(): SparkException = {
+    new SparkException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "VECTOR data type",
+        "configKey" -> "spark.sql.vectorType.enabled",
+        "configValue" -> "true"),
+      cause = null)
+  }
+
+  def invalidVectorDimensionError(dimension: String): SparkIllegalArgumentException = {
+    val context = CurrentOrigin.get.getQueryContext
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.DIMENSION",
+      messageParameters =
+        Map("dimension" -> dimension, "maxDimension" -> VectorDataType.MAX_DIMENSION.toString),
+      context = context,
+      summary = context.headOption.fold("")(_.summary),
+      cause = null)
+  }
+
+  def missingVectorCoordinateTypeError(): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.COORDINATE_TYPE_MISSING",
+      messageParameters = Map.empty[String, String])
+  }
+
+  def unsupportedVectorCoordinateTypeError(
+      coordinateType: DataType): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+      messageParameters = Map(
+        "coordinateType" -> toSQLType(coordinateType),
+        "supportedTypes" ->
+          VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => toSQLType(t)).mkString(", ")))
   }
 
   // Raised when a GEOMETRY/GEOGRAPHY SRID literal is a well-formed digit sequence outside the range

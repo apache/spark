@@ -60,7 +60,8 @@ case class ApproxCountDistinctForIntervals(
     this(
       child = child,
       endpointsExpression = endpointsExpression,
-      relativeSD = HyperLogLogPlusPlus.validateDoubleLiteral(relativeSD),
+      relativeSD = HyperLogLogPlusPlus.validateDoubleLiteral(
+        "approx_count_distinct_for_intervals", relativeSD),
       mutableAggBufferOffset = 0,
       inputAggBufferOffset = 0)
   }
@@ -86,7 +87,8 @@ case class ApproxCountDistinctForIntervals(
         errorSubClass = "NON_FOLDABLE_INPUT",
         messageParameters = Map(
           "inputName" -> toSQLId("endpointsExpression"),
-          "inputType" -> toSQLType(endpointsExpression.dataType)))
+          "inputType" -> toSQLType(endpointsExpression.dataType),
+          "inputExpr" -> toSQLExpr(endpointsExpression)))
     } else {
       endpointsExpression.dataType match {
         case ArrayType(_: NumericType | DateType | TimestampType | TimestampNTZType |

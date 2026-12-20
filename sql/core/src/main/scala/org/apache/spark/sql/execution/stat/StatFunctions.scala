@@ -21,8 +21,9 @@ import java.util.Locale
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Column
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.expressions.aggregate._
-import org.apache.spark.sql.classic.{DataFrame, Dataset}
+import org.apache.spark.sql.classic.{DataFrame, Dataset, ExpressionUtils}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
@@ -81,7 +82,8 @@ object StatFunctions extends Logging {
     val accuracy = if (relativeError == 0.0) {
       Int.MaxValue
     } else {
-      math.min(Int.MaxValue, (1.0 / relativeError).ceil.toLong).toInt
+      val raw = (1.0 / relativeError).ceil.toLong
+      math.max(1, math.min(Int.MaxValue, raw)).toInt
     }
 
     val results = Array.fill(cols.size)(Seq.empty[Double])
@@ -161,12 +163,29 @@ object StatFunctions extends Logging {
   def crossTabulate(df: DataFrame, col1: String, col2: String): DataFrame = {
     df.groupBy(
       when(isnull(col(col1)), "null")
-        .otherwise(col(col1).cast("string"))
+        .otherwise(castToString(df, col1))
         .as(s"${col1}_$col2")
     ).pivot(
       when(isnull(col(col2)), "null")
-        .otherwise(regexp_replace(col(col2).cast("string"), "`", ""))
+        .otherwise(regexp_replace(castToString(df, col2), "`", ""))
     ).count().na.fill(0L)
+  }
+
+  /**
+   * The cast of a column of `df` to STRING, for an operation that casts a caller's column itself.
+   * `Column.cast` tags its cast as written by the user, and a cast of a FILE that a user writes
+   * reads the file. So the cast of a FILE column is built without that tag: it fails at analysis,
+   * as a cast of a FILE to STRING that no user wrote, before any file is read.
+   */
+  private def castToString(df: DataFrame, name: String): Column = {
+    val isFile = df.queryExecution.analyzed
+      .resolveQuoted(name, df.sparkSession.sessionState.analyzer.resolver)
+      .exists(_.dataType.isInstanceOf[FileType])
+    if (isFile) {
+      ExpressionUtils.column(Cast(ExpressionUtils.expression(col(name)), StringType))
+    } else {
+      col(name).cast("string")
+    }
   }
 
   /** Calculate selected summary statistics for a dataset */

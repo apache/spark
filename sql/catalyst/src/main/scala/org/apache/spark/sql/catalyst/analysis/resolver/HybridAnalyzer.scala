@@ -19,7 +19,11 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import java.util.Random
 
+import scala.util.DynamicVariable
+import scala.util.control.NonFatal
+
 import org.apache.spark.internal.Logging
+import org.apache.spark.internal.LogKeys.ERROR
 import org.apache.spark.sql.catalyst.{QueryPlanningTracker, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, Analyzer}
 import org.apache.spark.sql.catalyst.plans.NormalizePlan
@@ -28,35 +32,35 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 
 /**
- * The HybridAnalyzer routes the unresolved logical plan between the legacy Analyzer and
- * a single-pass Analyzer when the query that we are processing is being run from unit tests
- * depending on the testing flags set and the structure of this unresolved logical plan:
- *   - If the "spark.sql.analyzer.singlePassResolver.enabled" is "true", the [[HybridAnalyzer]]
- *      will unconditionally run the single-pass Analyzer, which would usually result in some
- *      unexpected behavior and failures. This flag is used only for development.
- *   - If the "spark.sql.analyzer.singlePassResolver.dualRunEnabled" is "true", the
- *      [[HybridAnalyzer]] will invoke the legacy analyzer and optionally _also_ the fixed-point
- *      one depending on the structure of the unresolved plan. This decision is based on which
- *      features are supported by the single-pass Analyzer, and the checking is implemented in the
- *      [[ResolverGuard]]. It's also determined if the query should be run in dual run mode by the
- *      [[SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE]] flag value.
- *      After that we validate the results using the following logic:
+ * The HybridAnalyzer routes the unresolved logical plan between the fixed-point Analyzer and
+ * the single-pass Analyzer according to the configuration and the plan:
+ *   - In restricted mode it always runs the fixed-point Analyzer.
+ *   - If "spark.sql.analyzer.singlePassResolver.enabled" is true, it unconditionally runs the
+ *      single-pass Analyzer. This flag is used only for development.
+ *   - Otherwise, if "spark.sql.analyzer.singlePassResolver.enabledTentatively" is true, it tries
+ *      the single-pass Analyzer for supported plans and falls back to fixed-point on failure.
+ *   - Otherwise, if "spark.sql.analyzer.singlePassResolver.dualRunWithLegacy" is true, it runs
+ *      both analyzers for supported plans selected by [[SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE]].
+ *      The [[ResolverGuard]] checks the plan before and after [[PlanPreprocessor]].
+ *      Dual run validates the results using the following logic:
  *        - If the fixed-point Analyzer fails and the single-pass one succeeds, we throw an
  *          appropriate exception (please check the
  *          [[QueryCompilationErrors.fixedPointFailedSinglePassSucceeded]] method).
  *        - If both the fixed-point and the single-pass Analyzers failed, we throw the exception
  *          from the fixed-point Analyzer.
- *        - If the single-pass Analyzer failed, we throw an exception from its failure.
+ *        - If the single-pass Analyzer rejects an explicitly unsupported feature, we return the
+ *          fixed-point result; otherwise, its failure is reported.
  *        - If both the fixed-point and the single-pass Analyzers succeeded, we compare the logical
- *          plans and output schemas, and return the resolved plan from the fixed-point Analyzer.
- *   - Otherwise we run the legacy analyzer.
+ *          plans and output schemas, and return either result according to configuration.
+ *   - Otherwise it runs the fixed-point Analyzer.
  * */
 class HybridAnalyzer(
     legacyAnalyzer: Analyzer,
-    resolverGuard: ResolverGuard,
+    resolverGuardFactory: ResolverGuardFactory,
     resolver: Resolver,
     tracker: QueryPlanningTracker,
-    extendedResolutionChecks: Seq[LogicalPlan => Unit] = Seq.empty)
+    extendedResolutionChecks: Seq[LogicalPlan => Unit] = Seq.empty,
+    validatorExtensions: Seq[ResolutionValidatorExtension] = Seq.empty)
     extends SQLConfHelper
     with Logging {
   private var singlePassResolutionDuration: Option[Long] = None
@@ -64,17 +68,26 @@ class HybridAnalyzer(
   private val sampleRateGenerator = new Random()
 
   def apply(plan: LogicalPlan): LogicalPlan = {
+    // Restricted execution mode is enforced by `CheckAnalysis.checkRestrictedMode`, which runs
+    // only in the fixed-point analyzer. When it is enabled, always use the fixed-point analyzer so
+    // the gate cannot be bypassed by enabling the (internal, in-development) single-pass resolver,
+    // which does not run `checkAnalysis`. This routes to the `resolveInFixedPoint` branch even
+    // when single-pass resolution or dual run is enabled.
+    val restrictedMode = conf.restrictedModeEnabled
     val dualRun =
+      !restrictedMode &&
       conf.getConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER) &&
       !conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED) &&
       !conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY) &&
       checkResolverGuard(plan) &&
-      checkDualRunSampleRate()
+      checkDualRunSampleRate() &&
+      checkPreprocessedPlanWithResolverGuard(plan)
 
     withTrackedAnalyzerBridgeState(dualRun) {
-      if (conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED)) {
+      if (!restrictedMode && conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED)) {
         resolveInSinglePass(plan)
-      } else if (conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY)) {
+      } else if (!restrictedMode &&
+          conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY)) {
         resolveInSinglePassTentatively(plan)
       } else if (dualRun) {
         resolveInDualRun(plan)
@@ -195,18 +208,18 @@ class HybridAnalyzer(
    * unsupported plans. Running the single-pass analyzer on unsupported plans would result in extra
    * table metadata lookups, extra CPU/RAM overhead, and potentially unexpected behavior.
    *
-   * Some exceptions thrown from the single-pass Analyzer are considered unrecoverable - for
-   * example, exceptions thrown from the metadata resolver. These will be just
-   * rethrown without falling back to the fixed-point Analyzer.
+   * Exceptions thrown during single-pass resolution are caught and cause a fallback to the
+   * fixed-point Analyzer. Guard failures may be exposed according to the configuration.
    */
   private def resolveInSinglePassTentatively(plan: LogicalPlan): LogicalPlan = {
     logInfo(log"trying to run single-pass analyzer in fallback (tentative) mode")
 
-    val singlePassResult = if (checkResolverGuard(plan)) {
-      tryRunSinglePassInTentativeMode(plan)
-    } else {
-      None
-    }
+    val singlePassResult =
+      if (checkResolverGuard(plan) && checkPreprocessedPlanWithResolverGuard(plan)) {
+        tryRunSinglePassInTentativeMode(plan)
+      } else {
+        None
+      }
 
     singlePassResult match {
       case Some(resolvedPlan) =>
@@ -230,15 +243,15 @@ class HybridAnalyzer(
     } catch {
       case ex: ExplicitlyUnsupportedResolverFeature =>
         logInfo(
-          "single-pass analyzer is falling back to the fixed-point analyzer because " +
-          s"of an ExplicitlyUnsupportedResolverFeature: $ex"
+          log"single-pass analyzer is falling back to the fixed-point analyzer because " +
+          log"of an ExplicitlyUnsupportedResolverFeature: ${MDC(ERROR, ex)}"
         )
 
         None
       case ex: Throwable =>
         logInfo(
-          "single-pass analyzer is falling back to the fixed-point analyzer because " +
-          s"of an exception: $ex"
+          log"single-pass analyzer is falling back to the fixed-point analyzer because " +
+          log"of an exception: ${MDC(ERROR, ex)}"
         )
 
         None
@@ -255,14 +268,17 @@ class HybridAnalyzer(
   private def resolveInSinglePass(plan: LogicalPlan, inDualRun: Boolean = false): LogicalPlan = {
     val resolverRunner = new ResolverRunner(
       resolver = resolver,
-      extendedResolutionChecks = extendedResolutionChecks
+      extendedResolutionChecks = extendedResolutionChecks,
+      validatorExtensions = validatorExtensions
     )
 
-    resolverRunner.resolve(
-      plan = plan,
-      analyzerBridgeState = AnalysisContext.get.getSinglePassResolverBridgeState,
-      tracker = tracker
-    )
+    HybridAnalyzer.singlePassResolverInDualRun.withValue(inDualRun) {
+      resolverRunner.resolve(
+        plan = plan,
+        analyzerBridgeState = AnalysisContext.get.getSinglePassResolverBridgeState,
+        tracker = tracker
+      )
+    }
   }
 
   /**
@@ -312,7 +328,35 @@ class HybridAnalyzer(
 
   private def checkResolverGuard(plan: LogicalPlan): Boolean = {
     try {
-      resolverGuard.apply(plan).planUnsupportedReason.isEmpty
+      resolverGuardFactory.create().apply(plan).planUnsupportedReason.isEmpty
+    } catch {
+      case _: Throwable
+          if !conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_EXPOSE_RESOLVER_GUARD_FAILURE) =>
+        false
+    }
+  }
+
+  /**
+   * Rechecks the plan surface materialized by preprocessing with a fresh [[ResolverGuard]], so
+   * that a coverage gap revealed only after preprocessing - e.g. a relation IDENTIFIER that
+   * materializes into an unsupported operator - falls back to the fixed-point Analyzer instead of
+   * being run through single-pass. Expression IDENTIFIERs are materialized from root-scope names
+   * here, so the guard also checks a function named through a SQL variable, e.g.
+   * `IDENTIFIER(function_name)(col1)`. A preprocessing failure is treated as an unsupported plan.
+   */
+  private def checkPreprocessedPlanWithResolverGuard(plan: LogicalPlan): Boolean = {
+    try {
+      val planPreprocessor =
+        new PlanPreprocessor(resolver, resolveExpressionIdentifiersInRootScope = true)
+      val preprocessedPlan = try {
+        Some(planPreprocessor.substitutePlan(plan))
+      } catch {
+        case NonFatal(_) =>
+          None
+      }
+      preprocessedPlan.exists { preprocessedPlan =>
+        resolverGuardFactory.create().apply(preprocessedPlan).planUnsupportedReason.isEmpty
+      }
     } catch {
       case _: Throwable
           if !conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_EXPOSE_RESOLVER_GUARD_FAILURE) =>
@@ -339,6 +383,15 @@ class HybridAnalyzer(
 }
 
 object HybridAnalyzer {
+
+  /**
+   * Whether the single-pass resolver is currently running in dual-run mode, after the fixed-point
+   * Analyzer. In that case the single-pass resolver must not report user-facing notifications
+   * (e.g. hint warnings), because the fixed-point Analyzer already reported them.
+   */
+  private val singlePassResolverInDualRun = new DynamicVariable[Boolean](false)
+
+  def isSinglePassResolverInDualRun: Boolean = singlePassResolverInDualRun.value
 
   /**
    * Confs that views should inherit from current session rather then from their descriptor.
@@ -369,8 +422,9 @@ object HybridAnalyzer {
     val relationResolution = legacyAnalyzer.getRelationResolution
     new HybridAnalyzer(
       legacyAnalyzer = legacyAnalyzer,
-      resolverGuard = new ResolverGuard(
+      resolverGuardFactory = new ResolverGuardFactory(
         catalogManager = legacyAnalyzer.catalogManager,
+        resolverExtensions = legacyAnalyzer.singlePassResolverExtensions,
         tracker = Some(tracker)
       ),
       resolver = new Resolver(
@@ -380,10 +434,13 @@ object HybridAnalyzer {
         metadataResolverExtensions = legacyAnalyzer.singlePassMetadataResolverExtensions,
         externalRelationResolution = Some(relationResolution),
         extendedRewriteRules = legacyAnalyzer.singlePassPostHocResolutionRules,
-        tracker = Some(tracker)
+        hintResolutionRules = legacyAnalyzer.singlePassHintResolutionRules
       ),
       tracker = tracker,
-      extendedResolutionChecks = legacyAnalyzer.singlePassExtendedResolutionChecks
+      extendedResolutionChecks = legacyAnalyzer.singlePassExtendedResolutionChecks,
+      validatorExtensions = legacyAnalyzer.singlePassResolverExtensions.collect {
+        case extension: ResolutionValidatorExtension => extension
+      }
     )
   }
 }

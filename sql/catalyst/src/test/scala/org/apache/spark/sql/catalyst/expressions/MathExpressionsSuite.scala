@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.nio.charset.StandardCharsets
-import java.time.{Duration, Period}
+import java.time.{Duration, LocalTime, Period}
 import java.time.temporal.ChronoUnit
 
 import com.google.common.math.LongMath
@@ -488,9 +488,116 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkConsistencyBetweenInterpretedAndCodegen(Factorial.apply _, IntegerType)
   }
 
+  test("gcd") {
+    checkEvaluation(Gcd(Literal(24L), Literal(36L)), 12L)
+    checkEvaluation(Gcd(Literal(36L), Literal(24L)), 12L)
+    checkEvaluation(Gcd(Literal(17L), Literal(5L)), 1L)
+    // The result is non-negative regardless of the inputs' signs.
+    checkEvaluation(Gcd(Literal(-24L), Literal(36L)), 12L)
+    checkEvaluation(Gcd(Literal(24L), Literal(-36L)), 12L)
+    checkEvaluation(Gcd(Literal(-24L), Literal(-36L)), 12L)
+    // Zero is divisible by everything, so it acts as the identity.
+    checkEvaluation(Gcd(Literal(0L), Literal(0L)), 0L)
+    checkEvaluation(Gcd(Literal(0L), Literal(-7L)), 7L)
+    checkEvaluation(Gcd(Literal(7L), Literal(0L)), 7L)
+    checkEvaluation(Gcd(Literal(Long.MaxValue), Literal(Long.MaxValue)), Long.MaxValue)
+    checkEvaluation(Gcd(Literal.create(null, LongType), Literal(5L)), null)
+    checkEvaluation(Gcd(Literal(5L), Literal.create(null, LongType)), null)
+    // The only overflowing inputs are those whose result would be -Long.MinValue. As elsewhere in
+    // Spark, the overflow raises under ANSI mode and yields null otherwise.
+    Seq(
+      (Long.MinValue, 0L),
+      (0L, Long.MinValue),
+      (Long.MinValue, Long.MinValue)).foreach { case (left, right) =>
+      checkExceptionInExpression[SparkArithmeticException](
+        Gcd(Literal(left), Literal(right), ansiEnabled = true), "ARITHMETIC_OVERFLOW")
+      checkEvaluation(Gcd(Literal(left), Literal(right), ansiEnabled = false), null)
+    }
+    checkEvaluation(Gcd(Literal(Long.MinValue), Literal(2L)), 2L)
+    checkConsistencyBetweenInterpretedAndCodegenAllowingException(
+      (left, right) => Gcd(left, right), LongType, LongType)
+  }
+
+  test("lcm") {
+    checkEvaluation(Lcm(Literal(4L), Literal(6L)), 12L)
+    checkEvaluation(Lcm(Literal(6L), Literal(4L)), 12L)
+    checkEvaluation(Lcm(Literal(17L), Literal(5L)), 85L)
+    // The result is non-negative regardless of the inputs' signs.
+    checkEvaluation(Lcm(Literal(-4L), Literal(6L)), 12L)
+    checkEvaluation(Lcm(Literal(4L), Literal(-6L)), 12L)
+    checkEvaluation(Lcm(Literal(-4L), Literal(-6L)), 12L)
+    // Zero has no non-zero multiple in common with anything.
+    checkEvaluation(Lcm(Literal(0L), Literal(0L)), 0L)
+    checkEvaluation(Lcm(Literal(0L), Literal(5L)), 0L)
+    checkEvaluation(Lcm(Literal(5L), Literal(0L)), 0L)
+    checkEvaluation(Lcm(Literal(Long.MaxValue), Literal(Long.MaxValue)), Long.MaxValue)
+    checkEvaluation(Lcm(Literal.create(null, LongType), Literal(5L)), null)
+    checkEvaluation(Lcm(Literal(5L), Literal.create(null, LongType)), null)
+    // Dividing by the gcd before multiplying keeps a representable result in range: the naive
+    // product 2^62 * 2 would overflow, while the least common multiple 2^62 does not.
+    checkEvaluation(Lcm(Literal(1L << 62), Literal(2L)), 1L << 62)
+    // Genuinely unrepresentable results still overflow. Long.MaxValue and Long.MaxValue - 2 are
+    // both odd and differ by 2, so they are coprime and their product is far out of range.
+    Seq(
+      (Long.MaxValue, Long.MaxValue - 2L),
+      (Long.MinValue, Long.MinValue),
+      (Long.MinValue, 3L)).foreach { case (left, right) =>
+      checkExceptionInExpression[SparkArithmeticException](
+        Lcm(Literal(left), Literal(right), ansiEnabled = true), "ARITHMETIC_OVERFLOW")
+      checkEvaluation(Lcm(Literal(left), Literal(right), ansiEnabled = false), null)
+    }
+    checkConsistencyBetweenInterpretedAndCodegenAllowingException(
+      (left, right) => Lcm(left, right), LongType, LongType)
+  }
+
+  test("gcd and lcm input types") {
+    // Narrower integral arguments are widened to BIGINT.
+    checkEvaluation(Gcd(Literal(24.toByte), Literal(36.toShort)), 12L)
+    checkEvaluation(Lcm(Literal(4), Literal(6L)), 12L)
+    checkEvaluation(Gcd(Literal(Int.MinValue), Literal(0)), 2147483648L)
+    checkEvaluation(Lcm(Literal(Int.MaxValue), Literal(Int.MaxValue - 2)),
+      Int.MaxValue.toLong * (Int.MaxValue - 2))
+    Seq(ByteType, ShortType, IntegerType).foreach { dt =>
+      checkConsistencyBetweenInterpretedAndCodegenAllowingException(
+        (left, right) => Gcd(left, right), dt, dt)
+      checkConsistencyBetweenInterpretedAndCodegenAllowingException(
+        (left, right) => Lcm(left, right), dt, dt)
+    }
+    // Fractional arguments fail type checking instead of being truncated.
+    Seq(Literal(7.5), Literal(7.5f), Literal(BigDecimal("7.5"))).foreach { fractional =>
+      assert(Gcd(fractional, Literal(15L)).checkInputDataTypes().isFailure)
+      assert(Gcd(Literal(15L), fractional).checkInputDataTypes().isFailure)
+      assert(Lcm(fractional, Literal(3L)).checkInputDataTypes().isFailure)
+      assert(Lcm(Literal(3L), fractional).checkInputDataTypes().isFailure)
+    }
+  }
+
   test("rint") {
     testUnary(Rint, math.rint)
     checkConsistencyBetweenInterpretedAndCodegen(Rint, DoubleType)
+  }
+
+  test("SPARK-61175: rint returns the canonical NaN") {
+    val expr = Rint(BoundReference(0, DoubleType, nullable = true))
+    val canonical = java.lang.Double.doubleToRawLongBits(Double.NaN)
+    // A NaN with a payload, a signalling one, and the two with the sign bit set. Every JIT tier
+    // keeps the payload of the first two, so they fail without the fix wherever the test runs.
+    // The sign is cleared by the interpreter and C1 but kept by C2, so the last two check the
+    // sign only when the code under test has been compiled by C2.
+    val nans = Seq(0x7ff8000000000001L, 0x7ff0000000000001L, 0xfff8000000000000L,
+      0xfff0000000000001L).map(java.lang.Double.longBitsToDouble)
+    for (nan <- nans) {
+      val row = InternalRow(nan)
+      // checkEvaluation compares the UnsafeRow bytes in both factory modes, which sees the bits.
+      checkEvaluation(expr, Double.NaN, row)
+      val interpreted = evaluateWithoutCodegen(expr, row).asInstanceOf[Double]
+      assert(java.lang.Double.doubleToRawLongBits(interpreted) === canonical)
+    }
+    // Every other result keeps its bits, the signed zeros and the infinities included.
+    for (d <- Seq(-0.0, 0.0, -0.4, 0.5, 1.5, -2.5, 1e300, Double.MinPositiveValue,
+        Double.PositiveInfinity, Double.NegativeInfinity)) {
+      checkEvaluation(expr, math.rint(d), InternalRow(d))
+    }
   }
 
   test("exp") {
@@ -1042,6 +1149,38 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(WidthBucket(5.35, 0.024, Double.NaN, 5L), null)
     checkEvaluation(WidthBucket(5.35, 0.024, Double.NegativeInfinity, 5L), null)
     checkEvaluation(WidthBucket(5.35, 0.024, Double.PositiveInfinity, 5L), null)
+  }
+
+  test("width_bucket with the TIME type") {
+    def time(t: LocalTime, precision: Int = TimeType.MICROS_PRECISION): Literal =
+      Literal.create(t.toNanoOfDay, TimeType(precision))
+    val t08 = time(LocalTime.of(8, 0, 0))
+    val t09 = time(LocalTime.of(9, 0, 0))
+    val t12 = time(LocalTime.of(12, 0, 0))
+    val t17 = time(LocalTime.of(17, 0, 0))
+    val n8 = Literal(8L)
+
+    // 09:00:00..17:00:00 split into 8 one-hour buckets.
+    checkEvaluation(WidthBucket(t12, t09, t17, n8), 4L)
+    checkEvaluation(WidthBucket(t09, t09, t17, n8), 1L)   // lower edge
+    checkEvaluation(WidthBucket(t17, t09, t17, n8), 9L)   // >= max -> numBucket + 1
+    checkEvaluation(WidthBucket(t08, t09, t17, n8), 0L)   // < min -> 0
+    // Reversed range (min > max).
+    checkEvaluation(WidthBucket(t12, t17, t09, n8), 6L)
+
+    // Mixed precisions are allowed; comparison uses the shared nanos-of-day value.
+    checkEvaluation(
+      WidthBucket(
+        time(LocalTime.of(12, 0, 0), 0),
+        time(LocalTime.of(9, 0, 0), 3),
+        time(LocalTime.of(17, 0, 0), 9),
+        n8),
+      4L)
+
+    // Null and degenerate inputs.
+    checkEvaluation(WidthBucket(Literal.create(null, TimeType()), t09, t17, n8), null)
+    checkEvaluation(WidthBucket(t12, t09, t17, Literal.create(null, LongType)), null)
+    checkEvaluation(WidthBucket(t12, t09, t09, n8), null) // min == max
   }
 
   test("context independent foldable math expressions") {

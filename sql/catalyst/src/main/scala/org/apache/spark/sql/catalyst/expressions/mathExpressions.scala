@@ -345,6 +345,8 @@ trait CeilFloorExpressionBuilderBase extends ExpressionBuilder {
         An expression that evaluates to a numeric.
       * scale - The number of decimal places to round to.
         An expression that evaluates to an integer. Must be a constant.
+        When `scale` is specified the result is a decimal, whatever the type of `expr`.
+        When it is omitted the result is a long, or a decimal if `expr` is a decimal.
   """,
   examples = """
     Examples:
@@ -646,6 +648,8 @@ case class Floor(child: Expression, failOnError: Boolean = SQLConf.get.ansiEnabl
         An expression that evaluates to a numeric.
       * scale - The number of decimal places to round to.
         An expression that evaluates to an integer. Must be a constant.
+        When `scale` is specified the result is a decimal, whatever the type of `expr`.
+        When it is omitted the result is a long, or a decimal if `expr` is a decimal.
   """,
   examples = """
     Examples:
@@ -763,6 +767,142 @@ case class Factorial(child: Expression)
 }
 
 @ExpressionDescription(
+  usage = "_FUNC_(expr1, expr2) - Returns the greatest common divisor of `expr1` and `expr2`.",
+  arguments = """
+    Arguments:
+      * expr1 - The first value. An expression that evaluates to an integral number.
+      * expr2 - The second value. An expression that evaluates to an integral number.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(24, 36);
+       12
+      > SELECT _FUNC_(-24, 36);
+       12
+      > SELECT _FUNC_(0, 0);
+       0
+  """,
+  since = "4.5.0",
+  group = "math_funcs")
+case class Gcd(
+    left: Expression,
+    right: Expression,
+    ansiEnabled: Boolean = SQLConf.get.ansiEnabled)
+  extends BinaryExpression with ImplicitCastInputTypes with SupportQueryContext {
+  override def nullIntolerant: Boolean = true
+
+  def this(left: Expression, right: Expression) =
+    this(left, right, ansiEnabled = SQLConf.get.ansiEnabled)
+
+  // Not LongType: an implicit cast would silently truncate a fractional argument.
+  override def inputTypes: Seq[AbstractDataType] = Seq(IntegralType, IntegralType)
+
+  override def dataType: DataType = LongType
+
+  // Overflow yields null in non-ANSI mode.
+  override def nullable: Boolean = true
+
+  override def initQueryContext(): Option[QueryContext] = if (ansiEnabled) {
+    Some(origin.context)
+  } else {
+    None
+  }
+
+  protected override def nullSafeEval(left: Any, right: Any): Any = {
+    MathUtils.gcd(
+      left.asInstanceOf[Number].longValue, right.asInstanceOf[Number].longValue, ansiEnabled,
+      getContextOrNull())
+  }
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val errorContext = getContextOrNullCode(ctx, ansiEnabled)
+    val result = ctx.freshName("gcd")
+    nullSafeCodeGen(ctx, ev, (leftValue, rightValue) => {
+      s"""
+        java.lang.Long $result = org.apache.spark.sql.catalyst.util.MathUtils.gcd(
+          (long) $leftValue, (long) $rightValue, $ansiEnabled, $errorContext);
+        if ($result == null) {
+          ${ev.isNull} = true;
+        } else {
+          ${ev.value} = $result;
+        }
+      """
+    })
+  }
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): Gcd = copy(left = newLeft, right = newRight)
+}
+
+@ExpressionDescription(
+  usage = "_FUNC_(expr1, expr2) - Returns the least common multiple of `expr1` and `expr2`.",
+  arguments = """
+    Arguments:
+      * expr1 - The first value. An expression that evaluates to an integral number.
+      * expr2 - The second value. An expression that evaluates to an integral number.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(4, 6);
+       12
+      > SELECT _FUNC_(-4, 6);
+       12
+      > SELECT _FUNC_(0, 5);
+       0
+  """,
+  since = "4.5.0",
+  group = "math_funcs")
+case class Lcm(
+    left: Expression,
+    right: Expression,
+    ansiEnabled: Boolean = SQLConf.get.ansiEnabled)
+  extends BinaryExpression with ImplicitCastInputTypes with SupportQueryContext {
+  override def nullIntolerant: Boolean = true
+
+  def this(left: Expression, right: Expression) =
+    this(left, right, ansiEnabled = SQLConf.get.ansiEnabled)
+
+  // Not LongType: an implicit cast would silently truncate a fractional argument.
+  override def inputTypes: Seq[AbstractDataType] = Seq(IntegralType, IntegralType)
+
+  override def dataType: DataType = LongType
+
+  // Overflow yields null in non-ANSI mode.
+  override def nullable: Boolean = true
+
+  override def initQueryContext(): Option[QueryContext] = if (ansiEnabled) {
+    Some(origin.context)
+  } else {
+    None
+  }
+
+  protected override def nullSafeEval(left: Any, right: Any): Any = {
+    MathUtils.lcm(
+      left.asInstanceOf[Number].longValue, right.asInstanceOf[Number].longValue, ansiEnabled,
+      getContextOrNull())
+  }
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val errorContext = getContextOrNullCode(ctx, ansiEnabled)
+    val result = ctx.freshName("lcm")
+    nullSafeCodeGen(ctx, ev, (leftValue, rightValue) => {
+      s"""
+        java.lang.Long $result = org.apache.spark.sql.catalyst.util.MathUtils.lcm(
+          (long) $leftValue, (long) $rightValue, $ansiEnabled, $errorContext);
+        if ($result == null) {
+          ${ev.isNull} = true;
+        } else {
+          ${ev.value} = $result;
+        }
+      """
+    })
+  }
+
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): Lcm = copy(left = newLeft, right = newRight)
+}
+
+@ExpressionDescription(
   usage = "_FUNC_(expr) - Returns the natural logarithm (base e) of `expr`.",
   arguments = """
     Arguments:
@@ -864,9 +1004,15 @@ case class Log1p(child: Expression) extends UnaryLogExpression(StrictMath.log1p,
   since = "1.4.0",
   group = "math_funcs")
 // scalastyle:on line.size.limit
-case class Rint(child: Expression) extends UnaryMathExpression(math.rint, "ROUND") {
+case class Rint(child: Expression) extends UnaryMathExpression(MathUtils.rint, "ROUND") {
   override def funcName: String = "rint"
   override def prettyName: String = getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("rint")
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val mathUtils = MathUtils.getClass.getCanonicalName.stripSuffix("$")
+    defineCodeGen(ctx, ev, c => s"$mathUtils.rint($c)")
+  }
+
   override protected def withNewChildInternal(newChild: Expression): Rint = copy(child = newChild)
 }
 
@@ -1282,6 +1428,8 @@ case class Hex(child: Expression)
     Seq(TypeCollection(LongType, BinaryType, StringTypeWithCollation(supportsTrimCollation = true)))
 
   override def dataType: DataType = child.dataType match {
+    // After ImplicitTypeCasts, a CHAR/VARCHAR input is STRING. Keep collation from the
+    // promoted child rather than DefaultStringProducingExpression's UTF8_BINARY StringType.
     case st: StringType => st
     case _ => super.dataType
   }
@@ -2088,11 +2236,11 @@ object WidthBucket {
   arguments = """
     Arguments:
       * value - The value to assign to a bucket.
-        An expression that evaluates to a double or interval.
+        An expression that evaluates to a double, interval, or time.
       * min_value - The minimum value of the histogram range.
-        An expression that evaluates to a double or interval.
+        An expression that evaluates to a double, interval, or time.
       * max_value - The maximum value of the histogram range.
-        An expression that evaluates to a double or interval.
+        An expression that evaluates to a double, interval, or time.
       * num_bucket - The number of equiwidth buckets in the histogram.
         An expression that evaluates to a long.
   """,
@@ -2114,6 +2262,8 @@ object WidthBucket {
        1
       > SELECT _FUNC_(INTERVAL '1' DAY, INTERVAL '0' DAY, INTERVAL '10' DAY, 10);
        2
+      > SELECT _FUNC_(TIME'12:00:00', TIME'09:00:00', TIME'17:00:00', 8);
+       4
   """,
   since = "3.1.0",
   group = "math_funcs")
@@ -2126,9 +2276,9 @@ case class WidthBucket(
   override def nullIntolerant: Boolean = true
 
   override def inputTypes: Seq[AbstractDataType] = Seq(
-    TypeCollection(DoubleType, YearMonthIntervalType, DayTimeIntervalType),
-    TypeCollection(DoubleType, YearMonthIntervalType, DayTimeIntervalType),
-    TypeCollection(DoubleType, YearMonthIntervalType, DayTimeIntervalType),
+    TypeCollection(DoubleType, YearMonthIntervalType, DayTimeIntervalType, AnyTimeType),
+    TypeCollection(DoubleType, YearMonthIntervalType, DayTimeIntervalType, AnyTimeType),
+    TypeCollection(DoubleType, YearMonthIntervalType, DayTimeIntervalType, AnyTimeType),
     LongType)
 
   override def checkInputDataTypes(): TypeCheckResult = {
@@ -2138,6 +2288,8 @@ case class WidthBucket(
           case (_: YearMonthIntervalType, _: YearMonthIntervalType, _: YearMonthIntervalType) =>
             TypeCheckSuccess
           case (_: DayTimeIntervalType, _: DayTimeIntervalType, _: DayTimeIntervalType) =>
+            TypeCheckSuccess
+          case (_: TimeType, _: TimeType, _: TimeType) =>
             TypeCheckSuccess
           case _ =>
             val types = Seq(value.dataType, minValue.dataType, maxValue.dataType)

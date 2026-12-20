@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Parquet Files
-displayTitle: Parquet Files
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -44,12 +43,6 @@ Using the data from the above example:
 
 <div data-lang="java"  markdown="1">
 {% include_example basic_parquet_example java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-
-{% include_example basic_parquet_example r/RSparkSQLExample.R %}
-
 </div>
 
 <div data-lang="SQL"  markdown="1">
@@ -162,12 +155,6 @@ turned it off by default starting from 1.5.0. You may enable it by
 {% include_example schema_merging java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% include_example schema_merging r/RSparkSQLExample.R %}
-
-</div>
-
 </div>
 
 ### Hive metastore Parquet table conversion
@@ -234,14 +221,6 @@ spark.catalog().refreshTable("my_table");
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-refreshTable("my_table")
-{% endhighlight %}
-
-</div>
-
 <div data-lang="SQL"  markdown="1">
 
 {% highlight sql %}
@@ -251,6 +230,30 @@ REFRESH TABLE my_table;
 </div>
 
 </div>
+
+### Nanosecond Timestamps
+
+The nanosecond-precision timestamp types `TIMESTAMP_LTZ(p)` and `TIMESTAMP_NTZ(p)`, with `p` in
+`[7, 9]`, are a preview feature that requires `spark.sql.timestampNanosTypes.enabled` to be `true`.
+They map to Parquet `INT64` columns annotated as `TIMESTAMP(NANOS, isAdjustedToUTC)`:
+
+- Spark writes `TIMESTAMP_LTZ(p)` as `INT64 (TIMESTAMP(NANOS, true))` and `TIMESTAMP_NTZ(p)` as
+  `INT64 (TIMESTAMP(NANOS, false))`, and reads them back with the precision `p` recorded in the
+  Spark schema in the file footer. A 64-bit count of nanoseconds only covers about 1677-09-21 to
+  2262-04-11, so writing a value outside this range fails with a `DATETIME_OVERFLOW` error.
+- For Parquet files not written by Spark, schema inference maps `INT64 (TIMESTAMP(NANOS, true))` to
+  `TIMESTAMP_LTZ(9)` and `INT64 (TIMESTAMP(NANOS, false))` to `TIMESTAMP_NTZ(9)`, regardless of
+  `spark.sql.parquet.inferTimestampNTZ.enabled`. A read schema with a lower precision `p`
+  floor-truncates the values to that precision.
+
+For files not written by Spark, the legacy configuration `spark.sql.legacy.parquet.nanosAsLong`
+takes precedence over this inference: when it is `true`, these columns are inferred as `BIGINT`
+holding the number of nanoseconds since the epoch. When both configurations are `false`, schema
+inference fails with `PARQUET_TYPE_ILLEGAL`. `spark.sql.legacy.parquet.nanosAsLong` doesn't affect
+files written by Spark, which are read with the schema stored in their footer. An explicit `BIGINT`
+read schema returns the raw nanoseconds regardless of either configuration. See the
+[SQL migration guide](sql-migration-guide.html#upgrading-from-spark-sql-42-to-43) for how to
+migrate away from `spark.sql.legacy.parquet.nanosAsLong`.
 
 ## Columnar Encryption
 
@@ -621,12 +624,38 @@ Configuration of Parquet can be done via `spark.conf.set` or by running
   <td>
     When enabled, Parquet timestamp columns with annotation <code>isAdjustedToUTC = false</code>
     are inferred as TIMESTAMP_NTZ type during schema inference. Otherwise, all the Parquet
-    timestamp columns are inferred as TIMESTAMP_LTZ types. Note that Spark writes the
-    output schema into Parquet's footer metadata on file writing and leverages it on file
+    timestamp columns are inferred as TIMESTAMP_LTZ types, except <code>TIMESTAMP(NANOS)</code>
+    columns (see <a href="#nanosecond-timestamps">Nanosecond Timestamps</a>). Note that Spark
+    writes the output schema into Parquet's footer metadata on file writing and leverages it on file
     reading. Thus this configuration only affects the schema inference on Parquet files
     which are not written by Spark.
   </td>
   <td>3.4.0</td>
+</tr>
+<tr>
+  <td><code>spark.sql.legacy.parquet.nanosAsLong</code></td>
+  <td>false</td>
+  <td>
+    When true, schema inference maps Parquet <code>INT64 (TIMESTAMP(NANOS, isAdjustedToUTC))</code>
+    columns to <code>BIGINT</code> holding the number of nanoseconds since the epoch, even when
+    <code>spark.sql.timestampNanosTypes.enabled</code> is true. Like
+    <code>spark.sql.parquet.inferTimestampNTZ.enabled</code>, this configuration only affects the
+    schema inference on Parquet files which are not written by Spark. See
+    <a href="#nanosecond-timestamps">Nanosecond Timestamps</a>.
+  </td>
+  <td>3.2.4</td>
+</tr>
+<tr>
+  <td><code>spark.sql.parquet.timeType.allowIsAdjustedToUtcRead</code></td>
+  <td>false</td>
+  <td>
+    When enabled, Parquet TIME columns with annotation <code>isAdjustedToUTC = true</code> are
+    inferred as TIME type during schema inference, for compatibility with writers such as Apache
+    Arrow. Otherwise, schema inference rejects such columns with an error. This only affects schema
+    inference: a read with an explicit user-specified TIME schema succeeds regardless of this flag,
+    since Spark's zone-less TIME type decodes the same time-of-day either way.
+  </td>
+  <td>4.4.0</td>
 </tr>
 <tr>
 <td>spark.sql.parquet.datetimeRebaseModeInRead</td>

@@ -240,6 +240,17 @@ trait ReadStateStore {
       colFamilyName: String = StateStore.DEFAULT_COL_FAMILY_NAME): StateStoreIterator[UnsafeRowPair]
 
   /**
+   * [[prefixScanWithMultiValues]] with a hint that the store may reuse a native iterator across
+   * the scans of the task. Scans of a task that overlap still read separate iterators.
+   */
+  def prefixScanWithMultiValues(
+      prefixKey: UnsafeRow,
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    prefixScanWithMultiValues(prefixKey, colFamilyName)
+  }
+
+  /**
    * Scan key-value pairs in the range [startKey, endKey).
    *
    * @param startKey None to scan from the beginning of the column family,
@@ -282,6 +293,18 @@ trait ReadStateStore {
       colFamilyName: String = StateStore.DEFAULT_COL_FAMILY_NAME)
     : StateStoreIterator[UnsafeRowPair] = {
     throw StateStoreErrors.unsupportedOperationException("rangeScanWithMultiValues", "")
+  }
+
+  /**
+   * [[rangeScanWithMultiValues]] with a hint that the store may reuse a native iterator across
+   * the scans of the task. Scans of a task that overlap still read separate iterators.
+   */
+  def rangeScanWithMultiValues(
+      startKey: Option[UnsafeRow],
+      endKey: Option[UnsafeRow],
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    rangeScanWithMultiValues(startKey, endKey, colFamilyName)
   }
 
   /** Return an iterator containing all the key-value pairs in the StateStore. */
@@ -528,6 +551,13 @@ class WrappedReadStateStore(store: StateStore) extends ReadStateStore {
     store.prefixScanWithMultiValues(prefixKey, colFamilyName)
   }
 
+  override def prefixScanWithMultiValues(
+      prefixKey: UnsafeRow,
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    store.prefixScanWithMultiValues(prefixKey, colFamilyName, reuseIterator)
+  }
+
   override def rangeScan(
       startKey: Option[UnsafeRow],
       endKey: Option[UnsafeRow],
@@ -540,6 +570,14 @@ class WrappedReadStateStore(store: StateStore) extends ReadStateStore {
       endKey: Option[UnsafeRow],
       colFamilyName: String): StateStoreIterator[UnsafeRowPair] = {
     store.rangeScanWithMultiValues(startKey, endKey, colFamilyName)
+  }
+
+  override def rangeScanWithMultiValues(
+      startKey: Option[UnsafeRow],
+      endKey: Option[UnsafeRow],
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    store.rangeScanWithMultiValues(startKey, endKey, colFamilyName, reuseIterator)
   }
 
   override def iteratorWithMultiValues(
@@ -655,7 +693,7 @@ case class StateStoreCustomTimingMetric(name: String, desc: String) extends Stat
     SQLMetrics.createTimingMetric(sparkContext, desc)
 }
 
-trait StateStoreInstanceMetric {
+trait StateStoreInstanceMetric extends Serializable {
   def metricPrefix: String
   def descPrefix: String
   def partitionId: Option[Int]
@@ -680,6 +718,23 @@ trait StateStoreInstanceMetric {
    * the original metric value is at its initial value.
    */
   def combine(originalMetric: SQLMetric, value: Long): Long
+
+  /**
+   * Defines how to merge metric values from different task attempts or executors for the same
+   * state store instance (e.g. speculative execution, retries, or multiple stores within the
+   * same task).
+   *
+   * By default, this delegates to [[combine(SQLMetric, Long)]] to preserve the contract for
+   * existing custom StateStoreInstanceMetric implementations. Subclasses may override this
+   * method to provide a direct primitive-value combination without allocating a SQLMetric.
+   */
+  def combine(originalValue: Long, value: Long): Long = {
+    val metric = new SQLMetric("instanceMetric", math.min(initValue, 0L))
+    if (originalValue != initValue) {
+      metric.set(originalValue)
+    }
+    combine(metric, value)
+  }
 
   def name: String = {
     assert(partitionId.isDefined, "Partition ID must be defined for instance metric name")
@@ -724,7 +779,15 @@ case class StateStoreSnapshotLastUploadInstanceMetric(
     } else {
       // Use max to grab the most recent snapshot version across all executors
       // of the same store instance
-      Math.max(originalMetric.value, value)
+      combine(originalMetric.value, value)
+    }
+  }
+
+  override def combine(originalValue: Long, value: Long): Long = {
+    if (originalValue == initValue) {
+      value
+    } else {
+      Math.max(originalValue, value)
     }
   }
 
@@ -1174,17 +1237,32 @@ object StateStoreProvider extends Logging {
   private[state] def coordinatorRef: Option[StateStoreCoordinatorRef] = synchronized {
     val env = SparkEnv.get
     if (env != null) {
-      val isDriver = SparkContext.isDriver(env.executorId)
-      // If running locally, then the coordinator reference in stateStoreCoordinatorRef may have
-      // become inactive as SparkContext + SparkEnv may have been restarted. Hence, when running in
-      // driver, always recreate the reference.
-      if (isDriver || stateStoreCoordinatorRef == null) {
-        logDebug("Getting StateStoreCoordinatorRef")
-        stateStoreCoordinatorRef = StateStoreCoordinatorRef.forExecutor(env)
+      try {
+        val isDriver = SparkContext.isDriver(env.executorId)
+        // If running locally, then the coordinator reference in stateStoreCoordinatorRef may have
+        // become inactive as SparkContext + SparkEnv may have been restarted. Hence, when running
+        // in driver, always recreate the reference.
+        if (isDriver || stateStoreCoordinatorRef == null) {
+          logDebug("Getting StateStoreCoordinatorRef")
+          stateStoreCoordinatorRef = StateStoreCoordinatorRef.forExecutor(env)
+        }
+        logInfo(log"Retrieved reference to StateStoreCoordinator: " +
+          log"${MDC(LogKeys.STATE_STORE_COORDINATOR, stateStoreCoordinatorRef)}")
+        Some(stateStoreCoordinatorRef)
+      } catch {
+        // SPARK-58973: The StateStoreCoordinator endpoint is only registered when
+        // StreamingQueryManager is initialized (lazy val in SessionState since SPARK-29423).
+        // In non-streaming batch reads of state stores (e.g., spark.read.format("statestore")),
+        // the coordinator may not exist. Return None to make snapshot upload reporting
+        // best-effort rather than failing the read.
+        case e: SparkException if e.getCause != null &&
+            e.getCause.getMessage != null &&
+            e.getCause.getMessage.contains("Cannot find endpoint") =>
+          logWarning(log"StateStoreCoordinator endpoint not available: " +
+            log"${MDC(LogKeys.ERROR, e.getMessage)}")
+          stateStoreCoordinatorRef = null
+          None
       }
-      logInfo(log"Retrieved reference to StateStoreCoordinator: " +
-        log"${MDC(LogKeys.STATE_STORE_COORDINATOR, stateStoreCoordinatorRef)}")
-      Some(stateStoreCoordinatorRef)
     } else {
       stateStoreCoordinatorRef = null
       None
@@ -1406,8 +1484,8 @@ object StateStore extends Logging {
         task(processUnloadedOnly)
       } catch {
         case NonFatal(e) =>
-          logWarning(s"Error running maintenance task, " +
-            s"processUnloadedOnly=$processUnloadedOnly", e)
+          logWarning(log"Error running maintenance task, " +
+            log"processUnloadedOnly=${MDC(LogKeys.PROCESS_UNLOADED_ONLY, processUnloadedOnly)}", e)
           throw e
       }
     }
@@ -1873,7 +1951,29 @@ object StateStore extends Logging {
       processUnloadedOnly: Boolean = false): Unit = {
     logDebug("Doing maintenance")
     if (SparkEnv.get == null) {
-      throw new IllegalStateException("SparkEnv not active, cannot do maintenance on StateStores")
+      val (providers, pools) = loadedProviders.synchronized {
+        if (maintenanceTask != null) maintenanceTask.stop()
+        val providers = loadedProviders.toSeq
+        loadedProviders.clear()
+        (providers, Seq(highPriorityThreadPool, lowPriorityThreadPool).filter(_ != null))
+      }
+      pools.foreach(_.shutdown())
+      pools.foreach(_.awaitStop())
+      val queued = Iterator.continually(unloadedProvidersToClose.poll()).takeWhile(_ != null)
+        .map { case (id, provider, _) => (id, provider) }
+      val error = new IllegalStateException(
+        "SparkEnv not active, cannot do maintenance on StateStores")
+      (providers.iterator ++ queued).foreach { case (id, provider) =>
+        provider.maintenanceLock.writeLock().lock()
+        try {
+          closeProvider(id, provider)
+        } catch {
+          case NonFatal(e) => error.addSuppressed(e)
+        } finally {
+          provider.maintenanceLock.writeLock().unlock()
+        }
+      }
+      throw error
     }
 
     // Providers that couldn't be processed now and need to be added back to the queue

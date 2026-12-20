@@ -166,7 +166,6 @@ private object FakeStateStoreProviderTracksCloseThread {
   var closeThreadNames: List[String] = Nil
 }
 
-@ExtendedSQLTest
 abstract class StateStoreDecoupledMaintenanceSuiteBase[
     ProviderClass <: StateStoreProvider]
     extends SparkFunSuite
@@ -1244,6 +1243,7 @@ class StateStoreDecoupledMaintenanceSuiteWithRowChecksum
     extends StateStoreDecoupledMaintenanceSuite
     with EnableStateStoreRowChecksum
 
+@ExtendedSQLTest
 class RocksDBDecoupledMaintenanceSuite
     extends StateStoreDecoupledMaintenanceSuiteBase[RocksDBStateStoreProvider]
     with AlsoTestWithEncodingTypes
@@ -1252,6 +1252,7 @@ class RocksDBDecoupledMaintenanceSuite
   override def afterEach(): Unit = {}
 }
 
+@ExtendedSQLTest
 class RocksDBDecoupledMaintenanceSuiteWithRowChecksum
     extends RocksDBDecoupledMaintenanceSuite
     with EnableStateStoreRowChecksum

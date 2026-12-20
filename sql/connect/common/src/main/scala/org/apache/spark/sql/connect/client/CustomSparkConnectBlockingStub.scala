@@ -40,15 +40,36 @@ private[connect] class CustomSparkConnectBlockingStub(
     d.map(dur => stub.withDeadline(Deadline.after(dur.toMillis, TimeUnit.MILLISECONDS)))
       .getOrElse(stub)
 
+  private def validationStub(timeout: Int, defaultDeadline: Option[FiniteDuration])
+      : SparkConnectServiceGrpc.SparkConnectServiceBlockingStub = {
+    if (timeout > 0) {
+      stub.withDeadlineAfter(timeout.toLong, TimeUnit.SECONDS)
+    } else {
+      withDeadline(defaultDeadline)
+    }
+  }
+
   private val retryHandler = stubState.retryHandler
 
   // GrpcExceptionConverter with a GRPC stub for fetching error details from server.
   private val grpcExceptionConverter = stubState.exceptionConverter
 
+  private def executePlanStub(operationId: String) = {
+    Option(operationId)
+      .filter(_.nonEmpty)
+      .map { id =>
+        stub.withInterceptors(
+          new SparkConnectClient.MetadataHeaderClientInterceptor(
+            Map(SparkConnectClient.OPERATION_ID_HEADER -> id)))
+      }
+      .getOrElse(stub)
+  }
+
   // Non-reattachable executePlan intentionally has no deadline: a timeout here would kill the
   // server-side execution with no way to recover (there is no ReattachExecute for this path).
   // Use reattachable execution for long-running queries that need deadline protection.
   def executePlan(request: ExecutePlanRequest): CloseableIterator[ExecutePlanResponse] = {
+    val stubWithOperationId = executePlanStub(request.getOperationId)
     grpcExceptionConverter.convert(
       request.getSessionId,
       request.getUserContext,
@@ -62,7 +83,7 @@ private[connect] class CustomSparkConnectBlockingStub(
           request,
           r => {
             stubState.responseValidator.wrapIterator(
-              CloseableIterator(stub.executePlan(r).asScala))
+              CloseableIterator(stubWithOperationId.executePlan(r).asScala))
           }),
         Option(request.getOperationId).filter(_.nonEmpty))
     }
@@ -114,6 +135,20 @@ private[connect] class CustomSparkConnectBlockingStub(
           withDeadline(stubState.rpcDeadlines.config).config(request)
         }
       }
+    }
+  }
+
+  def validateSession(request: ConfigRequest, timeout: Int): Unit = {
+    // Do not retry or fetch error details: validation must respect its own timeout.
+    stubState.responseValidator.verifyResponse {
+      validationStub(timeout, stubState.rpcDeadlines.config).config(request)
+    }
+  }
+
+  def validateSession(request: GetStatusRequest, timeout: Int): Unit = {
+    // Do not retry or fetch error details: validation must respect its own timeout.
+    stubState.responseValidator.verifyResponse {
+      validationStub(timeout, stubState.rpcDeadlines.getStatus).getStatus(request)
     }
   }
 

@@ -524,6 +524,43 @@ class SelectedFieldSuite extends AnalysisTest {
           StructField("subfield4", IntegerType) :: Nil)) :: Nil), containsNull = false)))
   }
 
+  //  |-- col1: string (nullable = false)
+  //  |-- col2: struct (nullable = true) (metadata = {"outer":"meta"})
+  //  |    |-- field1: long (nullable = true) (metadata = {"inner":"meta"})
+  //  |    |-- field2: long (nullable = true)
+  private val outerMetadata = new MetadataBuilder().putString("outer", "meta").build()
+  private val innerMetadata = new MetadataBuilder().putString("inner", "meta").build()
+  private val structWithMetadata = StructType(ignoredField ::
+    StructField("col2", StructType(
+      StructField("field1", LongType, nullable = true, innerMetadata) ::
+      StructField("field2", LongType) :: Nil), nullable = true, outerMetadata) :: Nil)
+
+  testSelect(structWithMetadata, "col2.field1") {
+    StructField("col2", StructType(
+      StructField("field1", LongType, nullable = true, innerMetadata) :: Nil),
+      nullable = true, outerMetadata)
+  }
+
+  //  |-- col1: string (nullable = false)
+  //  |-- col2: struct (nullable = true)
+  //  |    |-- field3: array (nullable = false)
+  //  |    |    |-- element: struct (containsNull = true)
+  //  |    |    |    |-- subfield1: long (nullable = true) (metadata = {"elem":"meta"})
+  //  |    |    |    |-- subfield2: long (nullable = true)
+  private val elementMetadata = new MetadataBuilder().putString("elem", "meta").build()
+  private val arrayOfStructWithMetadata = StructType(ignoredField ::
+    StructField("col2", StructType(
+      StructField("field3", ArrayType(StructType(
+        StructField("subfield1", LongType, nullable = true, elementMetadata) ::
+        StructField("subfield2", LongType) :: Nil)), nullable = false) :: Nil)) :: Nil)
+
+  testSelect(arrayOfStructWithMetadata, "col2.field3.subfield1") {
+    StructField("col2", StructType(
+      StructField("field3", ArrayType(StructType(
+        StructField("subfield1", LongType, nullable = true, elementMetadata) :: Nil)),
+        nullable = false) :: Nil))
+  }
+
   def assertResult(expected: StructField)(actual: StructField)(selectExpr: String): Unit = {
     try {
       super.assertResult(expected)(actual)
@@ -571,6 +608,38 @@ class SelectedFieldSuite extends AnalysisTest {
     val select = relation.select(parsedExpr)
     val analyzed = getAnalyzer.execute(select)
     SelectedField.unapply(analyzed.expressions.head)
+  }
+
+  // A FILE is not pruned to the fields that are accessed, so SelectedField keeps the FileType,
+  // with its mode, instead of a struct of the accessed field.
+  test("SelectedField keeps the FileType over a top-level FileType attribute") {
+    val fileAttr = AttributeReference("file_data", FileType.external)()
+    val getUri = GetStructField(fileAttr, FileType.URI_INDEX, Some("uri"))
+    SelectedField.unapply(getUri) match {
+      case Some(field) =>
+        assert(field.name == "file_data")
+        assert(field.dataType === FileType.external)
+      case None =>
+        fail("SelectedField did not match GetStructField over a FileType attribute")
+    }
+  }
+
+  test("SelectedField keeps the FileType when nested under a StructType") {
+    // parent: struct<owner: string, file_data: file external>, query: parent.file_data.uri
+    val parentType = StructType(
+      StructField("owner", StringType) ::
+      StructField("file_data", FileType.external) :: Nil)
+    val parentAttr = AttributeReference("parent", parentType)()
+    val innerAccess = GetStructField(parentAttr, 1, Some("file_data"))
+    val uriAccess = GetStructField(innerAccess, FileType.URI_INDEX, Some("uri"))
+    SelectedField.unapply(uriAccess) match {
+      case Some(field) =>
+        assert(field.name == "parent")
+        assert(field.dataType ===
+          StructType(StructField("file_data", FileType.external) :: Nil))
+      case None =>
+        fail("SelectedField did not match a nested GetStructField over FileType")
+    }
   }
 
   private def parseAsCatalystExpression(exprs: Seq[String]) = {

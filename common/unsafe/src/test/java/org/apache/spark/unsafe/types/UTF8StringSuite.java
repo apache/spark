@@ -17,8 +17,11 @@
 
 package org.apache.spark.unsafe.types;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -68,6 +71,36 @@ public class UTF8StringSuite {
     checkBasic("大 千 世 界", 7);
     checkBasic("︽﹋％", 3); // 3 * 3 bytes chars
     checkBasic("\uD83E\uDD19", 1); // 4 bytes char
+  }
+
+  @Test
+  public void numCharsCachesAsciiness() {
+    // numChars() determines ASCII-ness as a byproduct of its scan and caches it. Verify it
+    // agrees with getIsFullAscii() (reached via a fresh isFullAscii()), including for invalid
+    // UTF-8 where the code-point count equals the byte count but a byte is >= 0x80 (not ASCII).
+    byte[][] inputs = new byte[][] {
+      {0x68, 0x65, 0x6c, 0x6c, 0x6f},                     // "hello" - full ASCII
+      {},                                                 // empty
+      {0x61, (byte) 0x80},                                // 'a' + stray continuation (invalid)
+      {(byte) 0x80},                                      // lone continuation byte (invalid)
+      {(byte) 0xC3, (byte) 0xA9},                         // valid 2-byte char U+00E9
+      {0x61, (byte) 0xE5, (byte) 0xA4, (byte) 0xA7, 0x62} // 'a' + 3-byte char + 'b'
+    };
+    for (byte[] bytes : inputs) {
+      // Reference: a fresh string computes ASCII-ness via getIsFullAscii().
+      boolean expected = fromBytes(bytes).isFullAscii();
+      // Under test: numChars() runs first and must cache the identical answer.
+      UTF8String s = fromBytes(bytes);
+      s.numChars();
+      assertEquals(expected, s.isFullAscii(),
+        "numChars() cached wrong ASCII flag for " + Arrays.toString(bytes));
+    }
+
+    // The specific invalid case a naive `numChars == numBytes` test would misflag as ASCII:
+    // the count equals the byte count, but the 0x80 byte is not ASCII.
+    UTF8String invalid = fromBytes(new byte[] {0x61, (byte) 0x80});
+    assertEquals(invalid.numBytes(), invalid.numChars());
+    assertFalse(invalid.isFullAscii());
   }
 
   @Test
@@ -229,13 +262,54 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void asciiLocateFastPathMatchesScan() {
+    // substring, getChar, charPosToByte and bytePosToChar take an ASCII fast-path when the
+    // isFullAscii flag is already FULL_ASCII. For each input, compare a cold instance (flag
+    // UNKNOWN -> general scan) against a warmed instance (isFullAscii() called -> fast-path for
+    // ASCII) and assert identical results. Covers ASCII, empty, multi-byte, and invalid UTF-8.
+    byte[][] inputs = new byte[][] {
+      "hello world".getBytes(StandardCharsets.UTF_8), // full ASCII -> exercises the fast-path
+      {}, // empty (vacuously ASCII)
+      {0x61, (byte) 0xC3, (byte) 0xA9, 0x62}, // 'a' + U+00E9 (2-byte) + 'b' (not ASCII)
+      {0x61, (byte) 0x80, 0x62} // invalid UTF-8, stray continuation (not ASCII)
+    };
+    int[] positions = {Integer.MIN_VALUE, -3, -1, 0, 1, 2, 3, 5, 100, Integer.MAX_VALUE};
+
+    for (byte[] bytes : inputs) {
+      UTF8String cold = fromBytes(bytes);
+      UTF8String warm = fromBytes(bytes);
+      warm.isFullAscii(); // warm the cached flag; fast-path branches read it without recomputing
+      String label = Arrays.toString(bytes);
+
+      for (int a : positions) {
+        for (int b : positions) {
+          assertEquals(cold.substring(a, b), warm.substring(a, b),
+            "substring(" + a + ", " + b + ") on " + label);
+        }
+        assertEquals(cold.charPosToByte(a), warm.charPosToByte(a),
+          "charPosToByte(" + a + ") on " + label);
+        assertEquals(cold.bytePosToChar(a), warm.bytePosToChar(a),
+          "bytePosToChar(" + a + ") on " + label);
+      }
+
+      for (int idx = 0; idx < warm.numChars(); idx++) {
+        assertEquals(cold.getChar(idx), warm.getChar(idx),
+          "getChar(" + idx + ") on " + label);
+      }
+    }
+  }
+
+  @Test
   public void trims() {
     assertEquals(fromString("1"), fromString("1").trim());
     assertEquals(fromString("1"), fromString("1\t").trimAll());
 
     assertEquals(fromString("1中文").toString(), fromString("1中文").trimAll().toString());
     assertEquals(fromString("1"), fromString("1\u0003").trimAll());
-    assertEquals(fromString("1"), fromString("1\u007F").trimAll());
+    assertEquals(fromString("1"), fromString("\u0000\u001F 1 \u0001").trimAll());
+    // DEL (U+007F) is not trimmed, as in String.trim().
+    assertEquals(fromString("1\u007F"), fromString("1\u007F").trimAll());
+    assertEquals(fromString("\u007F1"), fromString("\u007F1").trimAll());
 
     assertEquals(fromString("hello"), fromString("  hello ").trim());
     assertEquals(fromString("hello "), fromString("  hello ").trimLeft());
@@ -332,6 +406,8 @@ public class UTF8StringSuite {
     assertEquals(-1, fromString("hello").indexOf(fromString("o"), 6, 1));
     assertEquals(0, fromString("hello").indexOf(fromString("h"), -5, 1));
     assertEquals(-1, fromString("hello").indexOf(fromString("h"), -6, 1));
+    assertEquals(-1, fromString("abcabc").indexOf(fromString("abc"), Integer.MIN_VALUE, 1));
+    assertEquals(-1, fromString("abcabc").indexOf(fromString("abc"), Integer.MIN_VALUE + 1, 1));
 
     // Target larger than string
     assertEquals(-1, fromString("ab").indexOf(fromString("abc"), 1, 1));
@@ -381,6 +457,10 @@ public class UTF8StringSuite {
     // overlapped delim
     assertEquals(fromString("||"), fromString("||||||").subStringIndex(fromString("|||"), 3));
     assertEquals(fromString("|||"), fromString("||||||").subStringIndex(fromString("|||"), -4));
+    assertEquals(fromString("www.apache.org"),
+      fromString("www.apache.org").subStringIndex(fromString("."), Integer.MIN_VALUE));
+    assertEquals(fromString("www.apache.org"),
+      fromString("www.apache.org").subStringIndex(fromString("."), Integer.MIN_VALUE + 1));
   }
 
   @Test
@@ -420,6 +500,7 @@ public class UTF8StringSuite {
     assertEquals(fromString("数d数d数d数d数d"), fromString("数d").repeat(5));
     assertEquals(fromString("数d"), fromString("数d").repeat(1));
     assertEquals(EMPTY_UTF8, fromString("数d").repeat(-1));
+    assertEquals(fromString("aaaaa"), fromString("a").repeat(5)); // single-byte Arrays.fill path
   }
 
   @Test
@@ -467,6 +548,30 @@ public class UTF8StringSuite {
     assertEquals(fromString("数据砖头"), fromString("数据砖头").rpad(5, EMPTY_UTF8));
     assertEquals(fromString("数据砖"), fromString("数据砖头").rpad(3, EMPTY_UTF8));
     assertEquals(EMPTY_UTF8, EMPTY_UTF8.rpad(3, EMPTY_UTF8));
+
+    // SPARK-58708: `len - numChars()` wraps for len == Integer.MIN_VALUE, which used to send
+    // a non-positive length down the padding branch and fail with an ArithmeticException.
+    for (int len : new int[]{0, -1, -100, Integer.MIN_VALUE}) {
+      assertEquals(EMPTY_UTF8, fromString("hello").lpad(len, fromString("??")));
+      assertEquals(EMPTY_UTF8, fromString("hello").rpad(len, fromString("??")));
+      assertEquals(EMPTY_UTF8, fromString("hello").lpad(len, EMPTY_UTF8));
+      assertEquals(EMPTY_UTF8, fromString("hello").rpad(len, EMPTY_UTF8));
+    }
+  }
+
+  @Test
+  public void padExponentialDoubling() {
+    // Exercise the doubling fill with counts that trigger multiple doubling steps and the
+    // toCopy clamp (counts 3, 4 and 5), plus a multi-byte pad.
+    assertEquals(fromString("abababax"), fromString("x").lpad(8, fromString("ab")));
+    assertEquals(fromString("xabababa"), fromString("x").rpad(8, fromString("ab")));
+    assertEquals(fromString("abababababx"), fromString("x").lpad(11, fromString("ab")));
+    assertEquals(fromString("Zababababab"), fromString("Z").rpad(11, fromString("ab")));
+    assertEquals(fromString("数数数数x"), fromString("x").lpad(5, fromString("数")));
+    assertEquals(fromString("x数数数数"), fromString("x").rpad(5, fromString("数")));
+    // Single-byte pad takes the Arrays.fill fast path.
+    assertEquals(fromString("-----x"), fromString("x").lpad(6, fromString("-")));
+    assertEquals(fromString("x-----"), fromString("x").rpad(6, fromString("-")));
   }
 
   @Test
@@ -490,6 +595,38 @@ public class UTF8StringSuite {
     assertEquals(EMPTY_UTF8, e.substringSQL(-1207959552, -1207959552));
     assertEquals(fromString("pl"), e.substringSQL(-3, 2));
     assertEquals(EMPTY_UTF8, e.substringSQL(Integer.MIN_VALUE, 6));
+
+    // SPARK-62933: a length of Integer.MAX_VALUE runs to the end of the input from every
+    // position, Integer.MIN_VALUE included. It used to drop the last character there.
+    UTF8String multiByte = fromString("世界ab");
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(EMPTY_UTF8, EMPTY_UTF8.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    // Neighbouring positions and lengths keep their results.
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(fromString("examp"), e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
+    assertEquals(fromString("世界"),
+      multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
+  }
+
+  @Test
+  public void substringOfTruncatedMultiByteSequence() {
+    // Each value is the first 2 bytes of a larger array, and its last byte is a lead byte that
+    // claims more bytes than remain. A substring must stop at the end of the value instead of
+    // copying the bytes that follow it in the array.
+    for (byte lead : new byte[]{(byte) 0xE0, (byte) 0xF0}) {
+      byte[] bytes = new byte[]{0x41, lead, 0x58, 0x59, 0x5A};
+      byte[] expected = new byte[]{0x41, lead};
+      UTF8String s = UTF8String.fromBytes(bytes, 0, 2);
+      assertArrayEquals(expected, s.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected,
+        s.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected, s.substringSQL(1, 5).getBytes());
+      assertArrayEquals(expected, s.substring(0, s.numChars()).getBytes());
+      assertArrayEquals(new byte[]{lead}, s.substring(1, s.numChars()).getBytes());
+      assertEquals(EMPTY_UTF8, s.substring(2, 3));
+    }
   }
 
   @Test
@@ -847,6 +984,7 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1);
     inputToExpectedOutput.put("0", 0);
     inputToExpectedOutput.put("11111.1234567", 11111);
+    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1);
     inputToExpectedOutput.put(String.valueOf(Integer.MAX_VALUE), Integer.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Integer.MIN_VALUE), Integer.MIN_VALUE);
 
@@ -862,8 +1000,8 @@ public class UTF8StringSuite {
       assertEquals((int) entry.getValue(), intWrapper.value);
     }
 
-    List<String> negativeInputs =
-      Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890");
+    List<String> negativeInputs = Arrays.asList(
+      "", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890", "1\u007F", "\u007F1");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toInt(intWrapper), negativeInput);
@@ -878,6 +1016,7 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1L);
     inputToExpectedOutput.put("0", 0L);
     inputToExpectedOutput.put("1076753423.12345678901234567890", 1076753423L);
+    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1L);
     inputToExpectedOutput.put(String.valueOf(Long.MAX_VALUE), Long.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Long.MIN_VALUE), Long.MIN_VALUE);
 
@@ -894,7 +1033,7 @@ public class UTF8StringSuite {
     }
 
     List<String> negativeInputs = Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121",
-        "1234567890123456789012345678901234");
+        "1234567890123456789012345678901234", "1\u007F", "\u007F1");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toLong(wrapper), negativeInput);
@@ -1532,5 +1671,32 @@ public class UTF8StringSuite {
       sb.appendCodePoint(i);
       assert(usb.build().equals(UTF8String.fromString(sb.toString())));
     }
+  }
+
+  @Test
+  public void hashCodeIsCachedAndStable() throws Exception {
+    // Repeated calls return the same value (the cache must not change it).
+    UTF8String s = fromString("hashcode-cache-test");
+    int h = s.hashCode();
+    assertEquals(h, s.hashCode());
+    assertEquals(h, s.hashCode());
+    // Equal strings built differently agree (consistency with equals).
+    assertEquals(h, fromBytes("hashcode-cache-test".getBytes(StandardCharsets.UTF_8)).hashCode());
+
+    // A Java-serialization round-trip (which re-points the fields via readExternal) yields the
+    // same hash, even when the source's hash was already cached.
+    UTF8String before = fromString("round-trip");
+    before.hashCode();
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    try (ObjectOutputStream oos = new ObjectOutputStream(bos)) {
+      oos.writeObject(before);
+    }
+    ByteArrayInputStream bis = new ByteArrayInputStream(bos.toByteArray());
+    UTF8String after;
+    try (ObjectInputStream ois = new ObjectInputStream(bis)) {
+      after = (UTF8String) ois.readObject();
+    }
+    assertEquals(before, after);
+    assertEquals(before.hashCode(), after.hashCode());
   }
 }

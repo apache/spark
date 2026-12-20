@@ -22,11 +22,12 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, CurrentRow, DateAdd, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, IdentityProjection, IntegerLiteral, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnsafeProjection, WindowExpression}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, DeclarativeAggregate}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, IdentityProjection, IntegerLiteral, InterpolateFunction, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnixDate, UnsafeProjection, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, DeclarativeAggregate, Max, Min}
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CalendarIntervalType, DateType, DayTimeIntervalType, DecimalType, IntegerType, TimestampNTZType, TimestampType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DateType, DayTimeIntervalType, DecimalType, IntegerType, LongType, TimestampNTZType, TimestampType, YearMonthIntervalType}
 import org.apache.spark.sql.types.DayTimeIntervalType.DAY
 import org.apache.spark.util.collection.Utils
 
@@ -44,6 +45,29 @@ trait WindowEvaluatorFactoryBase {
    */
   def numSegmentTreeFrames: Option[SQLMetric] = None
   def numSegmentTreeFallbackFrames: Option[SQLMetric] = None
+
+  /**
+   * Fail fast if the buffered partition has more rows than its frames can handle.
+   *
+   * Most frames track the row index within a partition and the window bounds in 32-bit `Int`s
+   * (including the row index the driver passes to [[WindowFunctionFrame.write]]). A partition
+   * with more than `Int.MaxValue` rows would overflow those counters and silently produce wrong
+   * results, so throw a clear user-facing error instead, unless every frame declares
+   * [[WindowFunctionFrame.supportsLargePartition]] (e.g. LEAD/LAG).
+   */
+  protected def checkPartitionSizeLimit(
+      numRows: Long, frames: Array[WindowFunctionFrame]): Unit = {
+    if (numRows > Int.MaxValue && frames.exists(!_.supportsLargePartition)) {
+      throw QueryExecutionErrors.windowFunctionPartitionSizeExceedsLimitError(numRows)
+    }
+  }
+
+  /**
+   * Counter for [[SlidingWindowMinMaxFunctionFrame]] observability. Incremented each time a
+   * monotonic deque frame is prepared. Default `None` means the subclass does not integrate with
+   * the deque path.
+   */
+  def numMonotonicDequeFrames: Option[SQLMetric] = None
 
   /**
    * Create the resulting projection.
@@ -92,6 +116,29 @@ trait WindowEvaluatorFactoryBase {
         val ordering = RowOrdering.create(orderSpec, childOutput)
         RangeBoundOrdering(ordering, IdentityProjection, IdentityProjection)
 
+      case (RangeFrame, offset: Expression) if orderSpec.size == 1 &&
+          orderSpec.head.dataType == DateType &&
+          (offset.dataType == IntegerType || offset.dataType == DayTimeIntervalType(DAY, DAY)) =>
+        // Compare the dates and the bound as numbers of days since the epoch in a BIGINT, where
+        // the bound cannot overflow. A DATE bound would not fit past the ends of the DATE range,
+        // where the frame still has a meaning: `2147483647 FOLLOWING` reaches all the following
+        // rows, and `1 FOLLOWING AND 2 FOLLOWING` is empty for the maximum DATE.
+        val sortExpr = orderSpec.head
+        val days = Cast(UnixDate(sortExpr.child), LongType)
+        val offsetDays = offset.dataType match {
+          case IntegerType => Cast(offset, LongType)
+          case _ => Cast(ExtractANSIIntervalDays(offset), LongType)
+        }
+        val boundOffset = sortExpr.direction match {
+          case Descending => UnaryMinus(offsetDays)
+          case Ascending => offsetDays
+        }
+        val current = MutableProjection.create(days :: Nil, childOutput)
+        val bound = MutableProjection.create(Add(days, boundOffset) :: Nil, childOutput)
+        val boundSortExprs =
+          sortExpr.copy(BoundReference(0, LongType, sortExpr.child.nullable)) :: Nil
+        RangeBoundOrdering(RowOrdering.create(boundSortExprs, Nil), current, bound)
+
       case (RangeFrame, offset: Expression) if orderSpec.size == 1 =>
         // Use only the first order expression when the offset is non-null.
         val sortExpr = orderSpec.head
@@ -108,10 +155,7 @@ trait WindowEvaluatorFactoryBase {
 
         // Create the projection which returns the current 'value' modified by adding the offset.
         val boundExpr = (expr.dataType, boundOffset.dataType) match {
-          case (DateType, IntegerType) => DateAdd(expr, boundOffset)
           case (DateType, _: YearMonthIntervalType) => DateAddYMInterval(expr, boundOffset)
-          case (DateType, DayTimeIntervalType(DAY, DAY)) =>
-            DateAdd(expr, ExtractANSIIntervalDays(boundOffset))
           case (TimestampType | TimestampNTZType, CalendarIntervalType) =>
             TimestampAddInterval(expr, boundOffset, Some(timeZone))
           case (TimestampType | TimestampNTZType, _: YearMonthIntervalType) =>
@@ -180,6 +224,7 @@ trait WindowEvaluatorFactoryBase {
                 case _ => collect("AGGREGATE", frame, e, f)
               }
             case f: AggregateWindowFunction => collect("AGGREGATE", frame, e, f)
+            case f: InterpolateFunction => collect("INTERPOLATE", frame, e, f)
             case f => throw SparkException.internalError(s"Unsupported window function: $f")
           }
         case _ =>
@@ -264,6 +309,17 @@ trait WindowEvaluatorFactoryBase {
                 expr.nonEmpty)
             }
 
+          // One frame for all the INTERPOLATE functions of the window.
+          case ("INTERPOLATE", _, _, _, _) =>
+            target: InternalRow =>
+              new InterpolateWindowFunctionFrame(
+                target,
+                ordinal,
+                functions.map(_.asInstanceOf[InterpolateFunction]),
+                childOutput,
+                (expressions, schema) =>
+                  MutableProjection.create(expressions, schema))
+
           // Entire Partition Frame.
           case ("AGGREGATE", _, UnboundedPreceding, UnboundedFollowing, _) =>
             target: InternalRow => {
@@ -334,7 +390,26 @@ trait WindowEvaluatorFactoryBase {
 
           // Moving Frame.
           case ("AGGREGATE", frameType, lower, upper, _) =>
-            if (eligibleForSegTree(functions, aggFilters, frameType, conf)) {
+            val isMinMaxOnly = functions.nonEmpty && functions.forall {
+              case _: Min => true
+              case _: Max => true
+              case _ => false
+            } && aggFilters.forall(_.isEmpty) &&
+              conf.getConf(SQLConf.WINDOW_MONOTONIC_DEQUE_ENABLED)
+            if (isMinMaxOnly) {
+              target: InternalRow => {
+                val lb = createBoundOrdering(frameType, lower, timeZone)
+                val ub = createBoundOrdering(frameType, upper, timeZone)
+                new SlidingWindowMinMaxFunctionFrame(
+                  target,
+                  processor,
+                  lb,
+                  ub,
+                  functions,
+                  childOutput,
+                  numMonotonicDequeFrames)
+              }
+            } else if (eligibleForSegTree(functions, aggFilters, frameType, conf)) {
               val segFns = functions.map(_.asInstanceOf[DeclarativeAggregate])
               val cacheHint = estimateMaxCachedBlocks(lower, upper, frameType, blockSize)
               target: InternalRow => {
