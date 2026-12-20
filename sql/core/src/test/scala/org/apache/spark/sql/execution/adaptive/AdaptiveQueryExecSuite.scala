@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, Eliminate
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter,
   LeftSemi, LeftSingle}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, EmptyRelation, GlobalLimit, Join, JoinHint, LeafNode, LocalRelation, LogicalPlan, Statistics, Union}
-import org.apache.spark.sql.catalyst.plans.physical.{CoalescedNullAwareHashPartitioning, SinglePartition}
+import org.apache.spark.sql.catalyst.plans.physical.{CoalescedNullAwareHashPartitioning, MapIndexPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.Strategy
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
@@ -483,22 +483,23 @@ class AdaptiveQueryExecSuite
         .distinct()
       val initialPlan = sorted.queryExecution.executedPlan
         .asInstanceOf[AdaptiveSparkPlanExec].initialPlan
-      val (plannedSort, plannedShuffle) = initialPlan.collectFirst {
-        case GlobalLimitExec(_, sort @ SortExec(_, false, shuffle: ShuffleExchangeExec, _), _)
-            if sort.logicalLink.exists(logical =>
-              shuffle.logicalLink.exists(_ eq logical)) => (sort, shuffle)
-      }.getOrElse(fail("expected a logically linked sort above the middle-limit shuffle"))
+      // The middle limit reads a map-index shuffle, which keeps the sort's order with no sort
+      // above it; an empty stage made from that shuffle propagates through the limit.
+      val (plannedLimit, plannedShuffle) = initialPlan.collectFirst {
+        case limit @ GlobalLimitExec(_, shuffle: ShuffleExchangeExec, _)
+            if shuffle.outputPartitioning == MapIndexPartitioning => (limit, shuffle)
+      }.getOrElse(fail("expected a map-index shuffle below the middle limit"))
 
-      val emptySortStage = TestExchangeQueryStageExec(
+      val emptyShuffleStage = TestExchangeQueryStageExec(
         3,
         plannedShuffle,
         plannedShuffle.canonicalized,
         runtimeRowCount = Some(BigInt(0)))
-      emptySortStage.resultOption.set(Some(()))
-      val sortedEmptyStage = plannedSort.withNewChildren(Seq(emptySortStage))
+      emptyShuffleStage.resultOption.set(Some(()))
+      val limitedEmptyStage = plannedLimit.withNewChildren(Seq(emptyShuffleStage))
 
-      Seq(sortedEmptyStage, LocalLimitExec(5, sortedEmptyStage)).foreach { physicalPlan =>
-        val logicalStage = LogicalQueryStage(plannedSort.logicalLink.get, physicalPlan)
+      Seq(limitedEmptyStage, LocalLimitExec(5, limitedEmptyStage)).foreach { physicalPlan =>
+        val logicalStage = LogicalQueryStage(plannedLimit.logicalLink.get, physicalPlan)
         assert(AQEPropagateEmptyRelation(logicalStage).isInstanceOf[EmptyRelation])
       }
 
