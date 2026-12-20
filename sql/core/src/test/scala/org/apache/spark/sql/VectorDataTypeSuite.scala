@@ -24,6 +24,9 @@ import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.analysis.CreateTableValidation
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, CreateTable, LocalRelation, ReplaceColumns}
+import org.apache.spark.sql.connector.ReserveSchemaNullabilityCatalog
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryRelationCatalog, InMemoryTableCatalog}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -147,6 +150,99 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
         spark.sessionState.conf))
       checkVectorDisabled(AddColumns(add.table, add.columnsToAdd))
       checkVectorDisabled(ReplaceColumns(replace.table, replace.columnsToAdd))
+    }
+  }
+
+  test("SPARK-62978: V2 CREATE TABLE and empty CTAS preserve VECTOR and ARRAY columns") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.vectors" -> classOf[InMemoryTableCatalog].getName,
+        "spark.sql.catalog.vectors.copyOnLoad" -> "true",
+        "spark.sql.catalog.preserve" -> classOf[ReserveSchemaNullabilityCatalog].getName) {
+      def storedSchema(catalogName: String, tableName: String): StructType = {
+        val catalog = spark.sessionState.catalogManager.catalog(catalogName).asTableCatalog
+        val table = catalog.loadTable(Identifier.of(Array.empty, tableName))
+        CatalogV2Util.v2ColumnsToStructType(table.columns())
+      }
+
+      withTable("vectors.points", "vectors.projected", "preserve.projected") {
+        sql(
+          """CREATE TABLE vectors.points (
+            |  embedding VECTOR(3, FLOAT) NOT NULL,
+            |  samples ARRAY<FLOAT> NOT NULL,
+            |  optional VECTOR(7, DOUBLE),
+            |  nested STRUCT<point: VECTOR(2, DOUBLE) NOT NULL>
+            |) USING foo""".stripMargin)
+        def source(nullable: Boolean): StructType = {
+          val nested = new StructType().add("point", VectorDataType(DoubleType, 2), nullable)
+          new StructType()
+            .add("embedding", VectorDataType(FloatType, 3), nullable)
+            .add("samples", ArrayType(FloatType), nullable)
+            .add("optional", VectorDataType(DoubleType, 7))
+            .add("nested", nested)
+        }
+        val stored = storedSchema("vectors", "points")
+        assert(stored == source(nullable = false))
+        assert(stored.treeString ==
+          """root
+            | |-- embedding: vector(3,float) (nullable = false)
+            | |-- samples: array (nullable = false)
+            | |    |-- element: float (containsNull = true)
+            | |-- optional: vector(7,double) (nullable = true)
+            | |-- nested: struct (nullable = true)
+            | |    |-- point: vector(2,double) (nullable = false)
+            |""".stripMargin)
+
+        val query =
+          """SELECT embedding, samples, optional, nested, reverse(samples) AS reversed
+            |FROM vectors.points WHERE false""".stripMargin
+        def projected(nullable: Boolean): StructType =
+          source(nullable).add("reversed", ArrayType(FloatType), nullable)
+        assert(sql(query).schema == projected(nullable = false))
+
+        sql(s"CREATE TABLE vectors.projected USING foo AS $query")
+        assert(storedSchema("vectors", "projected") == projected(nullable = true))
+        sql(s"CREATE TABLE preserve.projected USING foo AS $query")
+        assert(storedSchema("preserve", "projected") == projected(nullable = false))
+      }
+    }
+  }
+
+  test("SPARK-62978: persistent views keep projected VECTORs and array expression results") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.vectors" -> classOf[InMemoryTableCatalog].getName,
+        "spark.sql.catalog.vectors.copyOnLoad" -> "true",
+        "spark.sql.catalog.views" -> classOf[InMemoryRelationCatalog].getName) {
+      withTable("vectors.docs") {
+        sql(
+          """CREATE TABLE vectors.docs (
+            |  embedding VECTOR(8, DOUBLE) NOT NULL,
+            |  samples ARRAY<DOUBLE>,
+            |  history ARRAY<VECTOR(3, FLOAT)>
+            |) USING foo""".stripMargin)
+        val query =
+          """SELECT embedding AS point, samples, reverse(samples) AS reversed, history
+            |FROM vectors.docs""".stripMargin
+        val expected = new StructType()
+          .add("point", VectorDataType(DoubleType, 8), nullable = false)
+          .add("samples", ArrayType(DoubleType))
+          .add("reversed", ArrayType(DoubleType))
+          .add("history", ArrayType(VectorDataType(FloatType, 3)))
+        withView("projected", "views.ns.projected") {
+          sql(s"CREATE VIEW projected AS $query")
+          sql(s"CREATE VIEW views.ns.projected AS $query")
+          val views = spark.sessionState.catalogManager.catalog("views")
+            .asInstanceOf[InMemoryRelationCatalog]
+          withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+            val stored = spark.sharedState.externalCatalog.getTable("default", "projected")
+            assert(stored.schema == expected)
+            assert(views.getStoredView(Array("ns"), "projected").schema() == expected)
+          }
+          assert(spark.table("projected").schema == expected)
+          assert(spark.table("views.ns.projected").schema == expected)
+        }
+      }
     }
   }
 

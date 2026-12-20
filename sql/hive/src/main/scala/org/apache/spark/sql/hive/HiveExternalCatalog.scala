@@ -1580,6 +1580,7 @@ object HiveExternalCatalog {
     case _: TimestampNTZType => false
     case _: AnyTimestampNanoType => false
     case _: TimeType => false
+    case _: VectorDataType => false
     case _: VariantType => false
     case _: GeometryType | _: GeographyType => false
     case _: FileType => false
