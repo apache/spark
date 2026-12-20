@@ -9428,6 +9428,34 @@
     ],
     "sqlState" : "0A000"
   },
+  "STREAM_STREAM_JOIN_STATE_ORDER_CHANGED" : {
+    "message" : [
+      "Cannot restart the stream-stream join from the checkpoint because of the order of the state format version 4 state of the <side> input. The query orders that state by <queryOrderKind> <queryOrderBy> at position <queryOrderPosition>, where the position of a JOIN_KEY counts the join keys and that of an EVENT_TIME the input's columns."
+    ],
+    "subClass" : {
+      "EVENT_TIME" : {
+        "message" : [
+          "The checkpoint orders it by EVENT_TIME <checkpointOrderBy> at position <checkpointOrderPosition>: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "JOIN_KEY" : {
+        "message" : [
+          "The checkpoint orders it by JOIN_KEY <checkpointOrderBy> at position <checkpointOrderPosition>: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "RANDOM_BUCKETS" : {
+        "message" : [
+          "The checkpoint orders it by RANDOM_BUCKETS, as that input had no watermark and no join key carried one: the watermark or the join keys changed the order, and the query would read and evict the stored rows by the wrong timestamps. Revert the watermark change or start the query from a new checkpoint."
+        ]
+      },
+      "UNRECOGNIZED" : {
+        "message" : [
+          "The checkpoint records its order as <checkpointRecord>, which a later version of Spark wrote and this version does not recognize, so it cannot tell whether the query keeps that order. Restart the query with the version of Spark that wrote the checkpoint, or start the query from a new checkpoint."
+        ]
+      }
+    },
+    "sqlState" : "55019"
+  },
   "STREAM_STREAM_JOIN_STATE_TIMESTAMP_COLUMN_CHANGED" : {
     "message" : [
       "Cannot restart the stream-stream join because the state store <storeName> would read the stored timestamp column <storedColumn> as <newColumn>.",
