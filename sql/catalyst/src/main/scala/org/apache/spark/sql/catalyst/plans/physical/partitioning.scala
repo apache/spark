@@ -612,6 +612,10 @@ case class KeyLayout(
   def describesSameKeys(other: KeyLayout): Boolean =
     dataTypes == other.dataTypes && partitionKeys == other.partitionKeys
 
+  /** Whether both declared keys and any undeclared rows line up by partition index. */
+  private[sql] def isAlignedWith(other: KeyLayout): Boolean =
+    routesUndeclaredRowsWith(other) && describesSameKeys(other)
+
   /**
    * Whether `other` carries the same layout state: whether the keys are unique, whether they were
    * collapsed, and why they repeat. The unknown-keys state is not asked, since it records where
@@ -2509,22 +2513,28 @@ case class KeyedShuffleSpec(
     //        transform's argument, the shapes need not match. A pair the join would first reduce
     //        onto one key space does not count, see `areKeysCompatible`'s `allowReduce`.
     //  5. the partition values from both sides are following the same order.
-    case otherSpec @ KeyedShuffleSpec(otherPartitioning, otherDistribution, _) =>
-      distribution.clustering.length == otherDistribution.clustering.length &&
-        numPartitions == otherSpec.numPartitions &&
-        ((partitioning.ungroupingOrigin, otherPartitioning.ungroupingOrigin) match {
-          case (None, None) => true
-          case (Some(l), Some(r)) =>
-            Set(l, r) == Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN)
-          case _ => false
-        }) &&
-        areKeysCompatible(otherSpec, allowReduce = false) &&
-        // The reason the types are asked as well as the rows is on `describesSameKeys`, so the
-        // next site comparing keys cannot forget the type clause.
-        partitioning.layout.describesSameKeys(otherPartitioning.layout)
+    case otherSpec: KeyedShuffleSpec =>
+      isCompatibleIgnoringKeyValues(otherSpec) &&
+        partitioning.layout.isAlignedWith(otherSpec.partitioning.layout)
     case ShuffleSpecCollection(specs) =>
       specs.exists(isCompatibleWith)
     case _ => false
+  }
+
+  /**
+   * The checks in `isCompatibleWith` that do not walk the partition keys. A full outer join
+   * checks `KeyLayout.isAlignedWith` once for all members sharing each side's layout.
+   */
+  private[sql] def isCompatibleIgnoringKeyValues(other: KeyedShuffleSpec): Boolean = {
+    distribution.clustering.length == other.distribution.clustering.length &&
+      numPartitions == other.numPartitions &&
+      ((partitioning.ungroupingOrigin, other.partitioning.ungroupingOrigin) match {
+        case (None, None) => true
+        case (Some(l), Some(r)) =>
+          Set(l, r) == Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN)
+        case _ => false
+      }) &&
+      hasCompatibleKeyExpressions(other, allowReduce = false)
   }
 
   /**
@@ -2552,16 +2562,7 @@ case class KeyedShuffleSpec(
    *                    key `k` on the reducing side can belong with key `r(k)` on the other one.
    */
   def areKeysCompatible(other: KeyedShuffleSpec, allowReduce: Boolean): Boolean = {
-    val expressions = partitioning.expressions
-    val otherExpressions = other.partitioning.expressions
-    // A side with unknown partition keys downgrades a lenient caller, for the reason on the block
-    // that reads this below: the comparison there has to happen in a single key space, and a pair
-    // the reduce admits holds raw values on one side and transform outputs on the other.
-    val unknownKeys = partitioning.mayContainUnknownPartitionKeys ||
-      other.partitioning.mayContainUnknownPartitionKeys
-    expressions.length == otherExpressions.length && expressions.indices.forall { i =>
-      isKeyCompatible(i, other, i, allowReduce && !unknownKeys)
-    } && {
+    hasCompatibleKeyExpressions(other, allowReduce) && {
       // An unknown-keyed side co-locates only its declared keys, and the out-of-set routing is a
       // deterministic hash, so it can pair only with a side whose keys are a subset of those
       // declared keys (see `KeyedPartitioning.mayContainUnknownPartitionKeys`). Asking the shape
@@ -2574,32 +2575,35 @@ case class KeyedShuffleSpec(
       // a differing declared order would push the out-of-set keys into different output
       // partitions and lose their matches. They also have to still route by that hash: a side a
       // regrouping moved off it reports `ROUTING_LOST`, and two such sides cannot pair this way.
-      if (unknownKeys) {
-        // Comparing the declared keys also asks that neither side's keys were reduced, since
-        // reduced keys are in a space neither expression describes. A marked layout never carries
-        // them: `canCreatePartitioning` requires `expressionsDescribeKeys` before
-        // `KeyedShuffleSpec.createPartitioning` can mark anything, a `GroupPartitionsExec` that
-        // reduces rewrites keys and so gives the keyed claim up, and
-        // `ShuffledJoin.clearUnknownPartitionKeys` strips the marker a `PartitioningCollection`
-        // would otherwise OR onto a merged layout. Asked rather than asserted, so that a producer
-        // this misses costs a shuffle rather than the query.
-        partitioning.expressionsDescribeKeys && other.partitioning.expressionsDescribeKeys && {
-          if (partitioning.mayContainUnknownPartitionKeys &&
-              other.partitioning.mayContainUnknownPartitionKeys) {
-            partitioning.layout.routesUndeclaredRowsWith(other.partitioning.layout) &&
-              partitioning.partitionKeys == other.partitioning.partitionKeys
-          } else if (partitioning.mayContainUnknownPartitionKeys) {
-            val declared = partitioning.partitionKeys.toSet
-            other.partitioning.partitionKeys.forall(declared.contains)
-          } else {
-            val declared = other.partitioning.partitionKeys.toSet
-            partitioning.partitionKeys.forall(declared.contains)
-          }
-        }
+      if (partitioning.mayContainUnknownPartitionKeys &&
+          other.partitioning.mayContainUnknownPartitionKeys) {
+        partitioning.layout.routesUndeclaredRowsWith(other.partitioning.layout) &&
+          partitioning.partitionKeys == other.partitioning.partitionKeys
+      } else if (partitioning.mayContainUnknownPartitionKeys) {
+        val declared = partitioning.partitionKeys.toSet
+        other.partitioning.partitionKeys.forall(declared.contains)
+      } else if (other.partitioning.mayContainUnknownPartitionKeys) {
+        val declared = other.partitioning.partitionKeys.toSet
+        partitioning.partitionKeys.forall(declared.contains)
       } else {
         true
       }
     }
+  }
+
+  private def hasCompatibleKeyExpressions(
+      other: KeyedShuffleSpec,
+      allowReduce: Boolean): Boolean = {
+
+    // A marked side needs the declared keys compared in one key space. This rules out both
+    // already reduced keys and pairs that would first need a reduction.
+    val unknownKeys = partitioning.mayContainUnknownPartitionKeys ||
+      other.partitioning.mayContainUnknownPartitionKeys
+    val expressions = partitioning.expressions
+    expressions.length == other.partitioning.expressions.length &&
+      (!unknownKeys || (partitioning.expressionsDescribeKeys &&
+        other.partitioning.expressionsDescribeKeys)) &&
+      expressions.indices.forall(i => isKeyCompatible(i, other, i, allowReduce && !unknownKeys))
   }
 
   /**
