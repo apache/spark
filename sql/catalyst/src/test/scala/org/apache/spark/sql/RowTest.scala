@@ -138,6 +138,13 @@ class RowTest extends AnyFunSpec with Matchers {
         new GenericArrayData(Array(nan)).hashCode shouldEqual
           new GenericArrayData(Array(otherNaN)).hashCode
       }
+
+      val floatNaN: Any = Float.NaN
+      val doubleNaN: Any = Double.NaN
+      InternalRow(floatNaN) should not equal InternalRow(doubleNaN)
+      InternalRow(doubleNaN) should not equal InternalRow(floatNaN)
+      new GenericArrayData(Array(floatNaN)) should not equal new GenericArrayData(Array(doubleNaN))
+      new GenericArrayData(Array(doubleNaN)) should not equal new GenericArrayData(Array(floatNaN))
     }
   }
 
