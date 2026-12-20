@@ -119,8 +119,13 @@ case class BroadcastHashJoinExec private(
         p.multiTransformDown {
           case e: Expression if streamedKeyToBuildKeyMapping.contains(e.canonicalized) =>
             e +: streamedKeyToBuildKeyMapping(e.canonicalized)
-        }.asInstanceOf[LazyList[Partitioning]]
-          .take(conf.broadcastHashJoinOutputPartitioningExpandLimit)
+        }.take(conf.broadcastHashJoinOutputPartitioningExpandLimit)
+          // Join equality allows different struct field names, but substituting a build key
+          // inside e.g. coalesce(l, r) can leave a checkpoint with an unresolved expression.
+          // Bound the expansion before filtering so rejected alternatives still count.
+          .collect {
+            case candidate: Partitioning if (candidate eq p) || candidate.resolved => candidate
+          }
           // Materialize the bounded expansion into a strict `List` -- never an unforced `LazyList`,
           // which chained across nodes can overflow the stack when serialized or deeply traversed.
           // A `List` also lets the `case p :: Nil` in `outputPartitioning` unwrap a single-element
