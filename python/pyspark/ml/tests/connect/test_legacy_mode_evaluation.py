@@ -32,6 +32,7 @@ if should_test_connect:
     )
 
 
+@unittest.skip("pyspark.ml.connect is deprecated.")
 class EvaluationTestsMixin:
     def test_regressor_evaluator(self):
         df1 = self.spark.createDataFrame(

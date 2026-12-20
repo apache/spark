@@ -39,7 +39,7 @@ import org.apache.spark.sql.connector.read.streaming.{Offset, SparkDataStream}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationTable, SupportsDelta}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
 import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
@@ -360,7 +360,8 @@ object ExternalLookupRelations {
  * @param inferredFilters Source-guaranteed Catalyst expressions inferred from pushed query
  *                        filters. Spark may add matching logical Filters for statistics adjustment.
  *                        Scans that opt into `useInferredFilterEstimation` keep them as metadata
- *                        and take the smaller estimate from the original and inferred predicates.
+ *                        and compare each connected group of original and inferred predicates.
+ *                        Removal of inferred predicates from executable filters is best effort.
  *                        They are discarded by join, aggregate, or variant extraction pushdown,
  *                        and do not duplicate `pushedFilters`.
  * @param mergeableScan whether this scan may be fused with an equivalent scan by a Spark-side scan
@@ -394,7 +395,7 @@ case class DataSourceV2ScanRelation(
     keyGroupedPartitioning: Option[Seq[Expression]] = None,
     ordering: Option[Seq[SortOrder]] = None,
     pushedFilters: Seq[Expression] = Seq.empty,
-    inferredFilters: Seq[Expression] = Seq.empty,
+    inferredFilters: Seq[InferredFilter] = Seq.empty,
     mergeableScan: Boolean = false,
     onlyRowWisePushdowns: Boolean = false,
     repeatableRead: Boolean = false) extends LeafNode with NamedRelation {
@@ -560,27 +561,38 @@ case class DataSourceV2ScanRelation(
   }
 
   /**
-   * Include residual filters in the original predicate group before comparing it with the
-   * inferred group. Re-read the unadjusted scan statistics instead of filtering this node's
-   * already adjusted stats, which would count the inferred selectivity a second time.
+   * Includes residual predicates when comparing mapped original and inferred groups. Re-read
+   * unadjusted scan statistics so a parent filter does not count inferred selectivity twice.
    */
   private[sql] def estimateStatsWithFilters(filters: Seq[Expression]): Option[Statistics] = {
-    estimateStatsWithFilters(computeScanStats(), filters)
+    val residuals = filters.filterNot(_ == Literal.TrueLiteral)
+    val scanStats = computeScanStats()
+    val scanEstimate = estimateStatsWithFilters(scanStats, Nil, hasResidualFilters = false)
+    if (residuals.isEmpty) {
+      scanEstimate
+    } else {
+      // Unmatched provenance must not make a filter's estimate exceed the scan's own estimate.
+      for {
+        filtered <- estimateStatsWithFilters(scanStats, residuals, hasResidualFilters = true)
+        bound <- scanEstimate
+      } yield if (filtered.rowCount.get <= bound.rowCount.get) filtered else bound
+    }
   }
 
   private def estimateStatsWithFilters(
       scanStats: Statistics,
-      filters: Seq[Expression]): Option[Statistics] = {
+      filters: Seq[Expression],
+      hasResidualFilters: Boolean): Option[Statistics] = {
     val originalCondition = ExpressionSet(outputBoundPushedFilters ++ filters).toSeq
       .reduceLeftOption(And).getOrElse(Literal.TrueLiteral)
     FilterEstimation(originalCondition, scanStats, output, childIsLeaf = true)
-      .estimateWithInferredCondition(inferredFilters.reduceLeft(And))
+      .estimateWithInferredFilters(inferredFilters, hasResidualFilters)
   }
 
   private def computeFullStats(): Statistics = {
     val scanStats = computeScanStats()
     if (conf.cboEnabled && shouldEstimateInferredFilters) {
-      estimateStatsWithFilters(scanStats, Nil).getOrElse(scanStats)
+      estimateStatsWithFilters(scanStats, Nil, hasResidualFilters = false).getOrElse(scanStats)
     } else {
       scanStats
     }
@@ -676,8 +688,8 @@ case class DataSourceV2ScanRelation(
           .map(o => o.copy(child = QueryPlan.normalizeExpressions(o.child, attributes)))
       ),
       // pushedFilters may reference columns pruned out of `output` (see the field doc), so they are
-      // normalized against the relation's full output rather than `output`. inferredFilters only
-      // reference `output` (pruneColumns drops the rest), so the same normalization is safe.
+      // normalized against the relation's full output. InferredFilter.canonicalized drops the
+      // originals, leaving only inferred predicates that reference the pruned output.
       pushedFilters = pushedFilters.map(QueryPlan.normalizeExpressions(_, attributes)),
       inferredFilters = inferredFilters.map(QueryPlan.normalizeExpressions(_, attributes))
     )

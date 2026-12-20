@@ -286,31 +286,6 @@ object ApplyCharTypePaddingHelper {
           .map(c => padInWithLiterals(i, padCharCol, constantString, Some(c)))
           .getOrElse(i)
 
-      // `value IN (SELECT 'a')` is padded like `value IN ('a')`: pad the value, and the column
-      // that the subquery returns, to the longer length.
-      case i @ InSubquery(Seq(e @ AttrOrOuterRef(attr)), query: ListQuery)
-          if i.resolved && !query.isCorrelated && query.joinCond.isEmpty &&
-            query.plan.output.length == 1 =>
-        charTypeOf(attr)
-          .flatMap(c => constantString.returnedConstant(query.plan).map(c -> _))
-          .flatMap { case (c, lit) => Option(lit.value.asInstanceOf[UTF8String]).map(c -> _) }
-          .map { case (c, str) =>
-            val litLen = str.numChars()
-            val targetLen = math.max(c.length, litLen)
-            val newPlan = if (targetLen > litLen) {
-              val output = query.plan.output.head
-              Project(
-                Seq(Alias(createStringRPad(output, Literal(targetLen)), output.name)()),
-                query.plan)
-            } else {
-              query.plan
-            }
-            i.copy(
-              values = Seq(addPadding(e, c.length, targetLen, alwaysPad = padCharCol)),
-              query = query.copy(plan = newPlan))
-          }
-          .getOrElse(i)
-
       // For char type column or inner field comparison, pad the shorter one to the longer length.
       case b @ BinaryComparison(e1 @ AttrOrOuterRef(left), e2 @ AttrOrOuterRef(right))
           // For the same attribute, they must be the same length and no padding is needed.
@@ -333,6 +308,12 @@ object ApplyCharTypePaddingHelper {
 
       case i @ In(AttrOrOuterRef(_), list) if list.forall(_.isInstanceOf[Attribute]) =>
         padInWithColumns(i, padCharCol)
+
+      // A subquery that returns a constant string is padded as an IN list of that literal, and
+      // one that returns columns as an IN list of those columns.
+      case i @ InSubquery(_, query: ListQuery) if i.resolved =>
+        padInSubqueryWithConstant(i, query, padCharCol, constantString)
+          .getOrElse(padInSubqueryWithColumns(i, query, padCharCol))
 
       case other => other
     }
@@ -395,6 +376,88 @@ object ApplyCharTypePaddingHelper {
     case _ => i
   }
 
+  /**
+   * Pads `value IN (SELECT 'a')` like `value IN ('a')`: the value, and the column that the
+   * uncorrelated subquery returns, to the longer length. Returns None if the value is not a char
+   * type column or the subquery does not return a non-NULL constant string.
+   */
+  private def padInSubqueryWithConstant(
+      i: InSubquery,
+      query: ListQuery,
+      padCharCol: Boolean,
+      constantString: ConstantString): Option[Expression] = i.values match {
+    case Seq(e @ AttrOrOuterRef(attr))
+        if !query.isCorrelated && query.joinCond.isEmpty && query.plan.output.length == 1 =>
+      charTypeOf(attr)
+        .flatMap(c => constantString.returnedConstant(query.plan).map(c -> _))
+        .flatMap { case (c, lit) => Option(lit.value.asInstanceOf[UTF8String]).map(c -> _) }
+        .map { case (c, str) =>
+          val litLen = str.numChars()
+          val targetLen = math.max(c.length, litLen)
+          val newPlan = if (targetLen > litLen) {
+            val output = query.plan.output.head
+            Project(
+              Seq(Alias(createStringRPad(output, Literal(targetLen)), output.name)()),
+              query.plan)
+          } else {
+            query.plan
+          }
+          i.copy(
+            values = Seq(addPadding(e, c.length, targetLen, alwaysPad = padCharCol)),
+            query = query.copy(plan = newPlan))
+        }
+    case _ => None
+  }
+
+  /**
+   * Pads each value of `values IN (query)` that is a column, or an outer reference to one, and the
+   * column that the subquery returns at the same position, as the comparison of the two columns
+   * pads them: wherever both hold a CHAR type, as top-level columns or as fields or elements of
+   * struct and array columns, their CHAR values are padded to the common length. A column of the
+   * subquery is padded in a projection over its plan, which keeps the name and the position of
+   * every column. The other values and columns are left as they are.
+   *
+   * TODO: A literal value compared with a CHAR column of the subquery is not padded, as a literal
+   * value with an IN list of CHAR columns is not. A CHAR column compared with a scalar subquery
+   * that returns a CHAR column, such as `c = (SELECT c8 FROM t LIMIT 1)`, is not padded either.
+   */
+  private def padInSubqueryWithColumns(
+      i: InSubquery,
+      query: ListQuery,
+      padCharCol: Boolean): Expression = {
+    val outputs = query.childOutputs
+    val paddedPairs = i.values.zip(outputs).map {
+      case (e @ AttrOrOuterRef(attr), output) if !attr.semanticEquals(output) =>
+        val Seq(newValue, newOutput) =
+          CharVarcharUtils.addPaddingInStringComparison(Seq(attr, output), padCharCol)
+        val value = if (newValue eq attr) {
+          e
+        } else if (e.isInstanceOf[OuterReference]) {
+          newValue.transform { case a: Attribute if a.semanticEquals(attr) => OuterReference(a) }
+        } else {
+          newValue
+        }
+        value -> newOutput
+      case (value, output) => value -> output
+    }
+    val (newValues, newOutputs) = paddedPairs.unzip
+    val outputsPadded = newOutputs.zip(outputs).exists { case (n, o) => n ne o }
+    if (!outputsPadded && newValues.zip(i.values).forall { case (n, v) => n eq v }) {
+      i
+    } else {
+      val newQuery = if (outputsPadded) {
+        val projectList = newOutputs.zip(outputs).map {
+          case (output: Attribute, _) => output
+          case (padded, output) => Alias(padded, output.name)()
+        } ++ query.plan.output.drop(outputs.length)
+        query.withNewPlan(Project(projectList, query.plan))
+      } else {
+        query
+      }
+      i.copy(values = newValues, query = newQuery)
+    }
+  }
+
   // How an element of `value IN (list)` is padded in its comparison with the value.
   private sealed trait InElementPadding
   private case object NotPadded extends InElementPadding
@@ -424,8 +487,8 @@ object ApplyCharTypePaddingHelper {
           }
           .getOrElse(NotPadded)
       // TODO: Pad outer references used as list elements the way their equalities with the value
-      // pad them. They are compared unpadded for now. IN subqueries that do not return a constant
-      // string, and a literal value with a list of CHAR columns, are not padded either.
+      // pad them. They are compared unpadded for now. A literal value with a list of CHAR
+      // columns is not padded either.
       case _ => NotPadded
     }
 
