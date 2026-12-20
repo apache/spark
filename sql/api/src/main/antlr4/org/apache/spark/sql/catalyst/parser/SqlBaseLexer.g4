@@ -192,8 +192,8 @@ import java.util.Deque;
    * substitution see the same tokens, and so that the state that the parser changes in the lexer
    * as it goes (see `complex_type_level_counter`) is taken into account. It is called in the
    * action of QUESTION, once the `?` is matched, where `_input` is already past the `?`, so it
-   * must not read `_input`. It reads only the previous tokens (which the lexer produced in that
-   * state), `_tokenStartCharIndex` and the settings.
+   * must not read `_input`. It reads only the fields that `emit` sets from the previous tokens
+   * (which the lexer created with that state), `_tokenStartCharIndex` and the settings.
    */
   public boolean isOptionalReferenceMarker() {
     if (!optional_references_enabled || previousTokenStopIndex + 1 != _tokenStartCharIndex) {
