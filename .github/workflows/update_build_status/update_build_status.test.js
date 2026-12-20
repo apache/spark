@@ -190,6 +190,26 @@ checkCase('queued run with a running matrix job is in progress via GraphQL', [[
   assert.equal(out.jobsCalls.length, 0)
 })
 
+checkCase('an aligned queued check updates in place to in progress', [[
+  prNode({
+    number: 1,
+    checks: [buildCheck({id: 1, runId: 10, status: 'QUEUED'})],
+    runs: [forkRun({id: 10, status: 'IN_PROGRESS', conclusion: null})]
+  }),
+  prNode({
+    number: 2,
+    checks: [buildCheck({id: 2, runId: 11, status: 'QUEUED'})],
+    runs: [forkRun({id: 11, status: 'QUEUED', conclusion: null, runningJobs: 1})]
+  })
+]], (out) => {
+  assert.equal(out.creates.length, 0)
+  assert.equal(out.updates.length, 2)
+  assert.deepEqual(out.updates.map(u => [u.check_run_id, u.status, runIdOf(u)]), [
+    [1, 'in_progress', 10],
+    [2, 'in_progress', 11]
+  ])
+})
+
 checkCase('an in-progress check is not downgraded to queued between stages', [[
   prNode({
     checks: [buildCheck({id: 1, runId: 10, status: 'IN_PROGRESS'})],
@@ -449,6 +469,7 @@ checkCase('a truncated fork page uses REST workflow runs and paginates queued jo
   assert.equal(out.jobsCalls[0].owner, 'f')
   assert.equal(out.jobsCalls[0].repo, 'spark')
   assert.equal(out.jobsCalls[0].filter, 'latest')
+  assert.equal(out.jobsCalls[0].per_page, 100)
   assert.equal(out.jobsCalls[0].page, 1)
   assert.equal(out.jobsCalls[1].page, 2)
   assert.equal(runIdOf(out.creates[0]), 12)

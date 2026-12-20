@@ -4,7 +4,7 @@ Fork PR builds run in the contributor's fork (`build_main.yml`). A scheduled wor
 
 ## Invariants
 
-These are the spec. A pass may be late, or skip a PR whose head is in flux, but it must not leave a check that violates them.
+These are the spec. A pass may be late, or skip a PR whose head is in flux, but it must not leave a check that violates them. PRs that share a head SHA share one `Build` check, set from the most recently updated PR whose head is not in flux.
 
 "The latest `Build` check" means the most recently created check run named `Build` on the PR head SHA in `apache/spark` from GitHub Actions (app ID `15368`, the app the sync writes as).
 
