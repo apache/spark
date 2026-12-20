@@ -22,11 +22,11 @@ import scala.reflect.ClassTag
 import org.apache.spark.AccumulatorSuite
 import org.apache.spark.internal.config.EXECUTOR_MEMORY
 import org.apache.spark.sql.{QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BitwiseAnd, BitwiseOr, Cast, Expression, Literal, ShiftLeft}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BitwiseAnd, BitwiseOr, Cast, Coalesce, Expression, Literal, ShiftLeft}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.BROADCAST
-import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection}
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, PartitioningCollection}
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.{DummySparkPlan, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecutionSuite, EnableAdaptiveExecutionSuite}
@@ -34,7 +34,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.{EnsureRequirements, ShuffleExchangeExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{LongType, ShortType}
+import org.apache.spark.sql.types.{LongType, ShortType, StructType}
 import org.apache.spark.tags.ExtendedSQLTest
 
 /**
@@ -647,6 +647,30 @@ abstract class BroadcastJoinSuiteBase extends QueryTest
         assert(bhj.outputPartitioning === expectedPartitioning)
       }
     }
+  }
+
+  test("BroadcastHashJoinExec counts rejected output partitioning alternatives toward the limit") {
+    val streamedType = new StructType().add("a", LongType)
+    val buildType = new StructType().add("b", LongType)
+    val streamedKeys = Seq("l1", "l2").map(AttributeReference(_, streamedType)())
+    val buildKeys = Seq("r1", "r2").map(AttributeReference(_, buildType)())
+    val original = HashPartitioning(Seq(Coalesce(streamedKeys)), 5)
+    val substituted = HashPartitioning(Seq(Coalesce(buildKeys)), 5)
+
+    def expand(limit: Int): Partitioning = {
+      withSQLConf(
+          SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> limit.toString) {
+        // Only the streamed partitioning and join keys are needed to exercise expansion.
+        BroadcastHashJoinExec(
+          streamedKeys, buildKeys, Inner, BuildRight, None,
+          left = DummySparkPlan(outputPartitioning = original),
+          right = DummySparkPlan()).outputPartitioning
+      }
+    }
+
+    // Replacing either key alone mixes field names. Replacing both is valid again.
+    assert(expand(3) === original)
+    assert(expand(4) === PartitioningCollection(Seq(original, substituted)))
   }
 
   test("SPARK-37742: join planning shouldn't read invalid InMemoryRelation stats") {

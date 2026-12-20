@@ -123,6 +123,7 @@ case class BroadcastHashJoinExec private(
           // Join equality allows different struct field names, but substituting a build key
           // inside e.g. coalesce(l, r) can leave a checkpoint with an unresolved expression.
           // Bound the expansion before filtering so rejected alternatives still count.
+          // Only substitutions need validation. Keeping the original ensures a nonempty result.
           .collect {
             case candidate: Partitioning if (candidate eq p) || candidate.resolved => candidate
           }

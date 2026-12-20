@@ -270,21 +270,32 @@ trait ShuffledJoin extends JoinCodegenSupport {
   }
 
   /**
-   * The coalesced keys of `keyPairs` with every key left first, and with every key right first.
-   * Return no alternatives when the keys compare equal by position but their struct field
-   * names differ. A checkpointed `LogicalRDD` must be able to resolve every `Coalesce`.
+   * Report only the two uniform partitionings, with every key left first or every key
+   * right first.
+   */
+  protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
+    val pairs = coalescedKeyPairs(keyPairs)
+    if (pairs.isEmpty) return Nil
+
+    val (leftFirst, rightFirst) = pairs.unzip
+    Seq(leftFirst, rightFirst)
+  }
+
+  /**
+   * Return both argument orders per key, or no pairs if any struct field names differ.
+   * Join equality compares fields by position, but a checkpointed `LogicalRDD` must be able
+   * to resolve every `Coalesce`.
    *
    * For keys that pass `isNullOnNullPadding`, `Coalesce(l, r)` and `Coalesce(r, l)` agree on every
    * output row: a matched row has equal keys, and an unmatched row has a NULL on the other side.
-   * The partitioning claim reports only these two uniform orders. A sort merge join can use
-   * the corresponding expressions as ordering alternatives at each key position without
-   * enumerating mixed orders.
+   * A sort merge join can use both expressions as ordering alternatives at each key position.
    *
    * The attributes are nullable, as in `output`. A child's non-nullable attribute would let the
    * optimizer simplify `coalesce(k, ...)` to `k` once the claim is recorded in a plan, such as a
    * checkpointed `LogicalRDD`, though `k` is NULL on the rows padding its side.
    */
-  protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
+  protected def coalescedKeyPairs(
+      keyPairs: Seq[(Expression, Expression)]): Seq[(Expression, Expression)] = {
     val canCoalesce = keyPairs.forall { case (l, r) =>
       DataType.equalsIgnoreNullability(l.dataType, r.dataType)
     }
@@ -293,11 +304,10 @@ trait ShuffledJoin extends JoinCodegenSupport {
     def nullable(e: Expression): Expression = e.transform {
       case a: Attribute => a.withNullability(true)
     }
-    val (leftFirst, rightFirst) = keyPairs.map { case (l, r) =>
+    keyPairs.map { case (l, r) =>
       val (nl, nr) = (nullable(l), nullable(r))
       (Coalesce(Seq(nl, nr)), Coalesce(Seq(nr, nl)))
-    }.unzip
-    Seq(leftFirst, rightFirst)
+    }
   }
 
   /**
