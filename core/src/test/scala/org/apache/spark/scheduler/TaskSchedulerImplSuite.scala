@@ -3218,7 +3218,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
         assert(scheduler.taskSetManagerForAttempt(0, 0).isEmpty)
       }
       // Neither a direct result nor a decoded user failure should keep a peer waiting.
-      assert(!scheduler.deferFailureForPendingResult(Set(0), StageFailed(0, "peer", None)))
+      assert(scheduler.classifyPipelinedFailure(Set(0), StageFailed(0, "peer", None)) ==
+        PipelinedFailure.PlainFailure)
       if (state == TaskState.FINISHED) {
         assert(tsm.tasksSuccessful == 1)
         assert(!failedTaskSet)
@@ -3355,6 +3356,94 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
 
   test("SPARK-63032: pipelined peer failure during a fetch on an executor pending removal") {
     checkPeerFailureDuringFetch(beforeCallback = true, pendingRemoval = true)
+  }
+
+  test("SPARK-63032: pipelined peer failure with X queued and Y finishing an indirect fetch") {
+    val conf = new SparkConf().set("spark.resultGetter.threads", "3")
+    sc = new SparkContext("local[4]", "TaskSchedulerImplSuite", conf)
+    val classifyX = new CountDownLatch(1)
+    val fetchingY = new CountDownLatch(1)
+    val resumeY = new CountDownLatch(1)
+    val succeededY = new CountDownLatch(1)
+    @volatile var xId = -1L
+    taskScheduler = new TaskSchedulerImpl(sc) {
+      override private[scheduler] def classifyPipelinedResult(
+          stageId: Int, tid: Long, indirect: Boolean): Unit = {
+        if (tid == xId) assert(classifyX.await(30, TimeUnit.SECONDS))
+        super.classifyPipelinedResult(stageId, tid, indirect)
+      }
+
+      override def handleTaskGettingResult(tsm: TaskSetManager, tid: Long): Unit = {
+        super.handleTaskGettingResult(tsm, tid)
+        if (tid != xId) {
+          fetchingY.countDown()
+          assert(resumeY.await(30, TimeUnit.SECONDS))
+        }
+      }
+
+      override def handleSuccessfulTask(
+          tsm: TaskSetManager, tid: Long, result: DirectTaskResult[_]): Unit = {
+        super.handleSuccessfulTask(tsm, tid, result)
+        succeededY.countDown()
+      }
+    }
+    val backend = mockActiveBackend()
+    taskScheduler.initialize(backend)
+    // abortStage stamps the stage completion time between the former defer and loss checks.
+    // Once it has seen Y inactive, let Y succeed at precisely that point, with X still queued.
+    val sawInactiveY = new AtomicBoolean(false)
+    val clock = new ManualClock() {
+      override def getTimeMillis(): Long = {
+        if (sawInactiveY.compareAndSet(true, false)) {
+          resumeY.countDown()
+          assert(succeededY.await(10, TimeUnit.SECONDS))
+        }
+        super.getTimeMillis()
+      }
+    }
+    dagScheduler = new DAGScheduler(sc, taskScheduler, sc.listenerBus,
+      sc.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster], sc.env.blockManager.master,
+      sc.env, clock)
+    val (job, tsm) = submitPipelinedJob(numProducers = 3)
+    val tasks = taskScheduler.resourceOffers(
+      IndexedSeq("X", "Y", "peer").map(id => WorkerOffer(id, s"host$id", 1))).flatten
+    xId = tasks.find(_.executorId == "X").get.taskId
+    val yId = tasks.find(_.executorId == "Y").get.taskId
+    val peer = tasks.find(_.executorId == "peer").get
+    val serializer = sc.env.closureSerializer.newInstance()
+    val block = TaskResultBlockId(yId)
+    val status = MapStatus(sc.env.blockManager.blockManagerId, Array(1L), yId)
+    val value = sc.env.serializer.newInstance().serialize(status)
+    val bytes = serializer.serialize(
+      new DirectTaskResult[MapStatus](value, Nil, Array.emptyLongArray))
+    assert(sc.env.blockManager.putBytes[Byte](
+      block, new ChunkedByteBuffer(bytes), StorageLevel.MEMORY_ONLY_SER))
+    try {
+      taskScheduler.statusUpdate(xId, TaskState.FINISHED,
+        serializer.serialize(IndirectTaskResult(TaskResultBlockId(xId), 1L)))
+      taskScheduler.statusUpdate(yId, TaskState.FINISHED,
+        serializer.serialize(IndirectTaskResult(block, bytes.remaining().toLong)))
+      assert(fetchingY.await(10, TimeUnit.SECONDS))
+      when(backend.isExecutorActive("X")).thenReturn(false)
+      when(backend.isExecutorActive("Y")).thenAnswer { _ =>
+        sawInactiveY.set(true)
+        false
+      }
+      val error = new IOException("Connection reset by peer")
+      taskScheduler.statusUpdate(peer.taskId, TaskState.FAILED,
+        serializer.serialize(new ExceptionFailure(error, Nil)))
+      val failure = ThreadUtils.awaitResult(job.completionFuture.failed, 10.seconds)
+      assert(succeededY.getCount == 0)
+      assert(tsm.taskInfos(xId).running)
+      assert(failure.isInstanceOf[PipelinedGroupLostException], s"Unexpected job failure: $failure")
+      assert(failure.getCause.getMessage == error.getMessage)
+    } finally {
+      resumeY.countDown()
+      classifyX.countDown()
+    }
+    eventually(timeout(10.seconds)) {
+      taskScheduler.synchronized { assert(tsm.taskInfos(xId).finished) }
+    }
   }
 
   // Model killExecutors marking an executor inactive before the scheduler sees a disconnect.

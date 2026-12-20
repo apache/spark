@@ -1039,16 +1039,21 @@ private[spark] class TaskSchedulerImpl(
     }
   }
 
-  private[scheduler] def deferFailureForPendingResult(
+  override private[scheduler] def classifyPipelinedFailure(
       stageIds: scala.collection.Set[Int],
-      failure: StageFailed): Boolean = synchronized {
-    val pending = stageIds.iterator.flatMap(pipelinedStages.get)
-      .find(_.hasPendingResultOnLostExecutor)
-    if (pending.nonEmpty && !hasLostExecutorWithLiveTask(stageIds)) {
-      pending.get.deferredFailures += failure
-      true
+      failure: StageFailed): PipelinedFailure = synchronized {
+    // Decide under one lock: an indirect fetch can finish while another result is still
+    // queued. Once we observe a loss, don't recheck it after releasing the lock.
+    if (hasLostExecutorWithLiveTask(stageIds)) {
+      PipelinedFailure.GroupLost
     } else {
-      false
+      stageIds.iterator.flatMap(pipelinedStages.get).find(_.hasPendingResultOnLostExecutor) match {
+        case Some(stage) =>
+          stage.deferredFailures += failure
+          PipelinedFailure.Deferred
+        case None =>
+          PipelinedFailure.PlainFailure
+      }
     }
   }
 

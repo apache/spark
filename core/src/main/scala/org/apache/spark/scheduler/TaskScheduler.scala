@@ -24,6 +24,14 @@ import org.apache.spark.scheduler.SchedulingMode.SchedulingMode
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.AccumulatorV2
 
+private[scheduler] sealed trait PipelinedFailure
+
+private[scheduler] object PipelinedFailure {
+  case object Deferred extends PipelinedFailure
+  case object GroupLost extends PipelinedFailure
+  case object PlainFailure extends PipelinedFailure
+}
+
 /**
  * Low-level task scheduler interface, currently implemented exclusively by
  * [[org.apache.spark.scheduler.TaskSchedulerImpl]].
@@ -53,6 +61,14 @@ private[spark] trait TaskScheduler {
 
   // Submit a sequence of tasks to run.
   def submitTasks(taskSet: TaskSet): Unit
+
+  /**
+   * Classify a peer failure across the group's stages. If deferred, the scheduler must repost
+   * the failure when it can resolve the pending result.
+   */
+  private[scheduler] def classifyPipelinedFailure(
+      stageIds: scala.collection.Set[Int],
+      failure: StageFailed): PipelinedFailure = PipelinedFailure.PlainFailure
 
   /**
    * Kills a task attempt.
