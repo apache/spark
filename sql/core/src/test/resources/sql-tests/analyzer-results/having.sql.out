@@ -752,6 +752,12 @@ DropTempViewCommand hav_outer, false
 
 
 -- !query
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+-- !query analysis
+SetCommand (spark.sql.analyzer.singlePassResolver.enabledTentatively,Some(false))
+
+
+-- !query
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5
 -- !query analysis
 Filter (v#x >= cast(2.5 as double))
@@ -965,18 +971,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=false
--- !query analysis
-SetCommand (spark.sql.analyzer.singlePassResolver.dualRunWithLegacy,Some(false))
-
-
--- !query
-SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
--- !query analysis
-SetCommand (spark.sql.analyzer.singlePassResolver.enabledTentatively,Some(false))
-
-
--- !query
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k, v > 0 HAVING v >= 2.5
 -- !query analysis
@@ -1058,6 +1052,6 @@ SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(false))
 
 
 -- !query
-SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
 -- !query analysis
-SetCommand (spark.sql.analyzer.singlePassResolver.dualRunWithLegacy,Some(true))
+ResetCommand spark.sql.analyzer.singlePassResolver.enabledTentatively

@@ -128,6 +128,9 @@ SELECT col2 FROM hav_outer GROUP BY col2 HAVING (SELECT col1);
 
 DROP VIEW hav_outer;
 
+-- The following cases test the fixed-point analyzer
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
+
 -- A name in HAVING or ORDER BY that is a column of the aggregate input, neither grouped nor
 -- aggregated, and also a SELECT alias, an outer column or a session variable of a different type
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5;
@@ -170,8 +173,6 @@ SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k H
 
 -- The same, when a grouping expression references the column. The single-pass analyzer resolves
 -- the name to the column there and rejects these queries.
-SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=false;
-SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k, v > 0 HAVING v >= 2.5;
 SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
@@ -188,4 +189,4 @@ SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5;
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
 SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=false;
-SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true;
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;

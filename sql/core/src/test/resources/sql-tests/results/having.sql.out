@@ -549,6 +549,14 @@ struct<>
 
 
 -- !query
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.analyzer.singlePassResolver.enabledTentatively	false
+
+
+-- !query
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5
 -- !query schema
 struct<k:int,v:double>
@@ -745,22 +753,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=false
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.analyzer.singlePassResolver.dualRunWithLegacy	false
-
-
--- !query
-SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
--- !query schema
-struct<key:string,value:string>
--- !query output
-spark.sql.analyzer.singlePassResolver.enabledTentatively	false
-
-
--- !query
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k, v > 0 HAVING v >= 2.5
 -- !query schema
@@ -840,8 +832,8 @@ spark.sql.legacy.keepInputColumnCoercionOnReResolution	false
 
 
 -- !query
-SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
 -- !query schema
-struct<key:string,value:string>
+struct<>
 -- !query output
-spark.sql.analyzer.singlePassResolver.dualRunWithLegacy	true
+

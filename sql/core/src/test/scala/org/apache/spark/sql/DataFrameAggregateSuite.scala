@@ -32,7 +32,7 @@ import org.scalatest.matchers.must.Matchers.the
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, KllSketchTestUtils, Partial}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Sort}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
@@ -6600,6 +6600,110 @@ class DataFrameAggregateSuite extends SharedSparkSession
           case Cast(a: AttributeReference, _, _, _) => a.name == "v"
           case _ => false
         }, condition)
+      }
+    }
+  }
+
+  private def havingCondition(df: DataFrame): Expression = {
+    val conditions = df.queryExecution.analyzed.collect {
+      case Filter(condition, _: Aggregate) => condition
+    }
+    assert(conditions.length == 1, df.queryExecution.analyzed)
+    conditions.head
+  }
+
+  private def hasCast(e: Expression)(isTarget: DataType => Boolean): Boolean = e.exists {
+    case c: Cast => isTarget(c.dataType)
+    case _ => false
+  }
+
+  test("SPARK-62941: HAVING coerces a name re-resolved from a collated input column for the " +
+      "collation of the alias") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t (k INT, c STRING COLLATE UTF8_LCASE, str_col STRING COLLATE UNICODE) " +
+          "USING parquet")
+        sql("INSERT INTO t VALUES (1, 'x', 'ab'), (2, 'y', 'AB')")
+        val query = "SELECT k, str_col AS c FROM t GROUP BY k, str_col HAVING c = 'AB'"
+        val castToInputCollation = (dt: DataType) => dt == StringType("UTF8_LCASE")
+        withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+          val df = sql(query)
+          assert(hasCast(havingCondition(df))(castToInputCollation), df.queryExecution.analyzed)
+          checkAnswer(df, Seq(Row(1, "ab"), Row(2, "AB")))
+        }
+        val df = sql(query)
+        checkAnswer(df, Row(2, "AB"))
+        assert(!hasCast(havingCondition(df))(castToInputCollation), df.queryExecution.analyzed)
+      }
+    }
+  }
+
+  Seq("a literal" -> "c = 'ab '", "an IN subquery" -> "c IN (SELECT s FROM s_t)").foreach {
+    case (operand, having) =>
+      test("SPARK-62941: HAVING coerces a name re-resolved from a collated CHAR input column " +
+          s"for the type of the alias, compared with $operand") {
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+          withTable("t", "s_t") {
+            sql("CREATE TABLE t (k INT, c CHAR(5) COLLATE UTF8_LCASE, " +
+              "str_col STRING COLLATE UTF8_LCASE) USING parquet")
+            sql("INSERT INTO t VALUES (1, 'x', 'ab '), (2, 'y', 'ab')")
+            sql("CREATE TABLE s_t (s CHAR(3) COLLATE UTF8_LCASE) USING parquet")
+            sql("INSERT INTO s_t VALUES ('ab')")
+            val query = s"SELECT k, str_col AS c FROM t GROUP BY k, str_col HAVING $having"
+            val castToChar = (dt: DataType) => dt.isInstanceOf[CharType]
+            withSQLConf(
+                SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+              val df = sql(query)
+              assert(hasCast(havingCondition(df))(castToChar), df.queryExecution.analyzed)
+              checkAnswer(df, Seq(Row(1, "ab "), Row(2, "ab")))
+            }
+            val df = sql(query)
+            checkAnswer(df, Row(1, "ab "))
+            assert(!hasCast(havingCondition(df))(castToChar), df.queryExecution.analyzed)
+          }
+        }
+      }
+  }
+
+  test("SPARK-62941: HAVING coerces a name re-resolved from a collated CHAR input column for the " +
+      "type of the alias in an IN subquery of a view with a default collation") {
+    // When the collation casts don't run before alias assignment, `ApplyDefaultCollation` casts
+    // the resolved subquery for the column's type before `ResolveAggregateFunctions` goes back.
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+        SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT.key -> "false") {
+      withTable("t", "s_t") {
+        sql("CREATE TABLE t (k INT, c CHAR(5) COLLATE UTF8_LCASE, " +
+          "str_col STRING COLLATE UTF8_LCASE) USING parquet")
+        sql("INSERT INTO t VALUES (1, 'x', 'ab '), (2, 'y', 'ab')")
+        sql("CREATE TABLE s_t (s CHAR(3) COLLATE UTF8_LCASE) USING parquet")
+        sql("INSERT INTO s_t VALUES ('ab')")
+        withTempView("tv", "v") {
+          spark.table("t").createOrReplaceTempView("tv")
+          // The literal gets the default collation, so `ApplyDefaultCollation` changes the plan.
+          val createView = "CREATE OR REPLACE TEMPORARY VIEW v DEFAULT COLLATION UTF8_LCASE AS " +
+            "SELECT k, str_col AS c, 'lit' AS z FROM tv GROUP BY k, str_col " +
+            "HAVING c IN (SELECT s FROM s_t)"
+          def subqueryCastsToChar(df: DataFrame): Boolean =
+            havingCondition(df).exists {
+              case s: SubqueryExpression =>
+                s.plan.exists(_.expressions.exists(hasCast(_)(_.isInstanceOf[CharType])))
+              case _ => false
+            }
+          withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+            sql(createView)
+            val df = spark.table("v")
+            assert(subqueryCastsToChar(df), df.queryExecution.analyzed)
+            checkAnswer(df, Seq(Row(1, "ab ", "lit"), Row(2, "ab", "lit")))
+          }
+          sql(createView)
+          val df = spark.table("v")
+          checkAnswer(df, Row(1, "ab ", "lit"))
+          assert(!subqueryCastsToChar(df), df.queryExecution.analyzed)
+        }
       }
     }
   }

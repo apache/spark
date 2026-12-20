@@ -1385,12 +1385,17 @@ case class TempResolvedColumn(
    * column, e.g. when type coercion changes its child, keep it. It is not a tree node tag, as tags
    * are also copied to the expression that replaces the column.
    *
-   * The record is taken when `ResolveReferences` creates the column, so going back undoes every
-   * rewrite of the expression made after that, not only type coercion. Each rule that can run
-   * between the record and the decision must run again, cheaply, on the expression the analyzer
-   * goes back to, or be handled or named here:
-   *  - A subquery that `ResolveSubquery` resolves after the record is carried into it at the start
-   *    of `ResolveAggregateFunctions`, so that it is not analyzed again.
+   * The record is taken when `resolveColWithAgg` creates the column, for `ResolveReferences` or,
+   * for HAVING over grouping sets, `ResolveGroupingAnalytics`, so going back undoes every rewrite
+   * of the expression made after that, not only type coercion. Each rule that can run between the
+   * record and the decision must run again, cheaply, on the expression the analyzer goes back to,
+   * or be handled or named here:
+   *  - A subquery that `ResolveSubquery` resolves after the record is carried into it, so that it
+   *    is not analyzed again, by a rule that runs directly after `ResolveSubquery`, before any
+   *    type coercion rule can cast the subquery for the column's type.
+   *  - Collation type coercion caches the collation context of each node in a tree node tag,
+   *    which copies of the column keep. Going back removes these tags, so the re-resolved name
+   *    gets its own context.
    *  - `BindParameters` binds parameter markers only once, so nothing is recorded while the
    *    expression holds one, which happens whenever the analyzer rather than the parser binds
    *    them, e.g. under `spark.sql.legacy.parameterSubstitution.constantsOnly` or for the

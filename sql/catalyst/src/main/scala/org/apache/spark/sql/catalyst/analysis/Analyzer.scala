@@ -969,6 +969,7 @@ class Analyzer(
       ResolveSQLTableFunctions ::
       ResolveAliases ::
       ResolveSubquery ::
+      RefreshSubqueriesBeforeTypeCoercion ::
       ResolveSubqueryColumnAliases ::
       ApplyDefaultCollation ::
       ResolveWindowOrder ::
@@ -2988,6 +2989,57 @@ class Analyzer(
   }
 
   /**
+   * The expression recorded when `resolveColWithAgg` creates a `TempResolvedColumn`, see
+   * `TempResolvedColumn.beforeTypeCoercion`, can hold a subquery that `ResolveSubquery` resolves
+   * later. This rule carries each subquery that `ResolveSubquery` resolved since then into the
+   * record, keeping each column of the record the same instance, so that going back to the record
+   * doesn't analyze the subquery again. It doesn't change the plan. It must stay directly after
+   * `ResolveSubquery`, as type coercion, such as the `CollationTypeCasts` that
+   * `ApplyDefaultCollation` runs, can rewrite a subquery for the column's type, e.g. the plan of
+   * an IN subquery.
+   */
+  object RefreshSubqueriesBeforeTypeCoercion extends Rule[LogicalPlan] {
+    def apply(plan: LogicalPlan): LogicalPlan = {
+      // A node's pattern bits are the union of its expressions' and children's bits, so only the
+      // subtrees whose bits hold both patterns can hold a record to refresh.
+      def visit(operator: LogicalPlan): Unit = {
+        if (operator.containsAllPatterns(TEMP_RESOLVED_COLUMN, PLAN_EXPRESSION)) {
+          val exprs = operator.expressions.filter(_.containsPattern(TEMP_RESOLVED_COLUMN))
+          if (exprs.exists(_.containsPattern(PLAN_EXPRESSION))) refreshResolvedSubqueries(exprs)
+          operator.children.foreach(visit)
+        }
+      }
+      if (!keepInputColumnCoercionOnReResolution) visit(plan)
+      plan
+    }
+
+    private def refreshResolvedSubqueries(exprs: Seq[Expression]): Unit = {
+      val resolvedSubqueries = exprs.flatMap(_.collect {
+        case s: SubqueryExpression if s.plan.resolved => s.exprId -> s
+      }).toMap
+      if (resolvedSubqueries.nonEmpty) {
+        val refreshed = new util.IdentityHashMap[Expression, Expression]
+        def refresh(host: Expression): Expression =
+          host.transformWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+            case s: SubqueryExpression
+                if !s.plan.resolved && resolvedSubqueries.contains(s.exprId) =>
+              resolvedSubqueries(s.exprId)
+          }
+        exprs.foreach(_.foreach {
+          case t: TempResolvedColumn =>
+            t.beforeTypeCoercion.foreach { b =>
+              val newHost = refreshed.computeIfAbsent(b.host, (h: Expression) => refresh(h))
+              if (!(newHost eq b.host)) {
+                t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(newHost, b.column))
+              }
+            }
+          case _ =>
+        })
+      }
+    }
+  }
+
+  /**
    * Replaces unresolved column aliases for a subquery with projections.
    */
   object ResolveSubqueryColumnAliases extends Rule[LogicalPlan] {
@@ -3428,7 +3480,6 @@ class Analyzer(
    */
   object ResolveAggregateFunctions extends Rule[LogicalPlan] {
     def apply(plan: LogicalPlan): LogicalPlan = {
-      refreshResolvedSubqueries(plan)
       val collatedPlan =
         if (conf.getConf(SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT)) {
           CollationRulesRunner(plan)
@@ -3610,8 +3661,9 @@ class Analyzer(
 
     /**
      * Returns `exprs` as they were before type coercion, see
-     * `TempResolvedColumn.beforeTypeCoercion`, with the columns of `triedColumns` marked as tried,
-     * so that type coercion runs again after `ResolveReferences` re-resolves them. Returns None if
+     * `TempResolvedColumn.beforeTypeCoercion`, with the columns of `triedColumns` marked as tried
+     * and without the collation contexts that collation type coercion cached on the nodes, so
+     * that type coercion runs again after `ResolveReferences` re-resolves them. Returns None if
      * none of the tried columns can be re-resolved, so the analysis fails on them as before, or if
      * an expression doesn't have all of them before type coercion, e.g. as some were created later
      * or while a parameter marker in the expression was not bound yet. The record keeps the
@@ -3638,7 +3690,19 @@ class Analyzer(
           case (e, Nil) => Some(e)
           case (e, tried) => markTriedBeforeTypeCoercion(e, tried, agg)
         }
-        if (marked.forall(_.isDefined)) Some(marked.map(_.get)) else None
+        if (marked.forall(_.isDefined)) {
+          // The recorded nodes keep the collation contexts that collation type coercion cached on
+          // them, which depend on the columns' types, and the re-resolution copies the tags of a
+          // column to the expression that replaces it. Removing the contexts gives the re-resolved
+          // names the contexts of their own types, as when they are named directly.
+          triedPerExpr.zip(marked).foreach {
+            case (Nil, _) =>
+            case (_, restored) => CollationTypeCoercion.removeCollationContexts(restored.get)
+          }
+          Some(marked.map(_.get))
+        } else {
+          None
+        }
       }
     }
 
@@ -3729,53 +3793,6 @@ class Analyzer(
         } else {
           None
         }
-      }
-    }
-
-    /**
-     * The expression recorded when `ResolveReferences` creates a `TempResolvedColumn`, see
-     * `TempResolvedColumn.beforeTypeCoercion`, can hold a subquery that `ResolveSubquery` resolves
-     * later in the same iteration. Carries the resolved subquery into the record, keeping each
-     * column of the record the same instance, so that going back to the record doesn't analyze the
-     * subquery again. This relies on `ResolveSubquery` running before this rule with no type
-     * coercion rule in between, as type coercion can rewrite a subquery for the column's type,
-     * e.g. the plan of an IN subquery.
-     */
-    private def refreshResolvedSubqueries(plan: LogicalPlan): Unit = {
-      // A node's pattern bits are the union of its expressions' and children's bits, so only the
-      // subtrees whose bits hold both patterns can hold a record to refresh.
-      def visit(operator: LogicalPlan): Unit = {
-        if (operator.containsAllPatterns(TEMP_RESOLVED_COLUMN, PLAN_EXPRESSION)) {
-          val exprs = operator.expressions.filter(_.containsPattern(TEMP_RESOLVED_COLUMN))
-          if (exprs.exists(_.containsPattern(PLAN_EXPRESSION))) refreshResolvedSubqueries(exprs)
-          operator.children.foreach(visit)
-        }
-      }
-      if (!keepInputColumnCoercionOnReResolution) visit(plan)
-    }
-
-    private def refreshResolvedSubqueries(exprs: Seq[Expression]): Unit = {
-      val resolvedSubqueries = exprs.flatMap(_.collect {
-        case s: SubqueryExpression if s.plan.resolved => s.exprId -> s
-      }).toMap
-      if (resolvedSubqueries.nonEmpty) {
-        val refreshed = new util.IdentityHashMap[Expression, Expression]
-        def refresh(host: Expression): Expression =
-          host.transformWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
-            case s: SubqueryExpression
-                if !s.plan.resolved && resolvedSubqueries.contains(s.exprId) =>
-              resolvedSubqueries(s.exprId)
-          }
-        exprs.foreach(_.foreach {
-          case t: TempResolvedColumn =>
-            t.beforeTypeCoercion.foreach { b =>
-              val newHost = refreshed.computeIfAbsent(b.host, (h: Expression) => refresh(h))
-              if (!(newHost eq b.host)) {
-                t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(newHost, b.column))
-              }
-            }
-          case _ =>
-        })
       }
     }
 
