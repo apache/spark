@@ -5808,6 +5808,13 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
         checkAnswer(df, Row(1000))
       }
+      // Also in the right row, and at a leading position after the first.
+      Seq(
+        "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (id, 1) > (next_call(), 0)",
+        "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call(), 0) < (0, id, 1)"
+      ).foreach { query =>
+        checkAnswer(sql(query), Row(1000))
+      }
     }
     // A nondeterministic last field: (0, v) <= (0, true) holds for any boolean v.
     checkAnswer(
@@ -5847,7 +5854,10 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
 
   test("SPARK-62678: row value comparisons of mixed types resolve in both analyzers") {
     Seq("false", "true").foreach { singlePass =>
-      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+      // With the tentative mode off, the `false` leg resolves with the fixed-point Analyzer.
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
         // The single-pass analyzer cannot analyze the plan that `checkToRDD` deserializes.
         QueryTest.checkAnswer(
           sql("SELECT (1, 2) < (1L, 3L), (1, 2) >= (1L, 3L), " +
@@ -5887,7 +5897,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             SQLConf.ANSI_ENABLED.key -> "false",
             SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
           // `=` would compare these as timestamps and `<` compares them as strings; a leading
-          // pair is equal only when it is under the ordering, so '2024-01-02' is less.
+          // pair counts as equal only when neither `<` nor `>` holds, so '2024-01-02' is less.
           QueryTest.checkAnswer(
             sql("SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
               "('2024-01-02', 1) >= (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
@@ -5902,6 +5912,23 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             Row(false, true, true) :: Nil,
             checkToRDD = false)
         }
+      }
+    }
+  }
+
+  test("SPARK-62678: a type mismatch error names a nondeterministic input read through a With") {
+    // The ordering reads its nondeterministic leading field, and BETWEEN its input, through a
+    // reference of a `With`; the error shows the expression the reference stands for.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      Seq(
+        ("SELECT (rand(), 1) < (DATE'2024-01-01', 2)", "(rand() < DATE '2024-01-01')"),
+        ("SELECT rand() BETWEEN DATE'2024-01-01' AND DATE'2024-02-01'",
+          "(rand() >= DATE '2024-01-01')")
+      ).foreach { case (query, sqlExpr) =>
+        val e = intercept[AnalysisException](sql(query))
+        assert(e.getCondition == "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", query)
+        assert(e.messageParameters == Map(
+          "sqlExpr" -> s""""$sqlExpr"""", "left" -> "\"DOUBLE\"", "right" -> "\"DATE\""), query)
       }
     }
   }

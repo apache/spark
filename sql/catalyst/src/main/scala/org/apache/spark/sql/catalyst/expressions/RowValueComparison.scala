@@ -119,7 +119,8 @@ object RowValueComparison {
    *
    * Likewise, an integral field and a decimal literal with a fractional part are never equal,
    * as the orderings find: they compare the field with the literal rounded to an integer, while
-   * `=` can coerce both to a decimal whose scale rounds the literal, so `0 = 1E-30BD` is true.
+   * `=` can coerce both to a decimal whose scale rounds the literal, so
+   * `CAST(0 AS BIGINT) = 1E-30BD` is true.
    */
   def fieldEquality(l: Expression, r: Expression): Expression = {
     val conf = SQLConf.get
@@ -200,6 +201,9 @@ object RowValueComparison {
 
   // TODO: a deterministic leading field is evaluated again when its pair is not less, while a
   // nondeterministic one is read once through the `With` that `apply` builds.
+  // TODO: the IF form generates the comparisons of every pair inline, so the generated method grows
+  // with the number of fields, and an ordering of many fields can pass the JIT's method size
+  // limit. Splitting the generated code of each pair into its own function is left to a follow-up.
   private def lexicographic(
       symbol: String,
       left: Seq[Expression],

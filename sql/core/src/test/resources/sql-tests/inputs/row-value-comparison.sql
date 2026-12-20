@@ -73,8 +73,9 @@ SELECT id, (r.*, 0) <= (2, 1, 2, 0), (r.*, 0) > (2, 1, 2, 0) FROM row_values r O
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 2);
 SELECT id FROM row_values r WHERE (r.*, 0) < (1, 2);
 
--- After EXCEPT a star can expand to one field, compared and tested on its own, or to none, which
--- the SQL standard does not have and which compares and tests as an empty struct.
+-- After EXCEPT a row value with a star can be left with one field, compared and tested on its
+-- own, or with none, which the SQL standard does not have and which compares and tests as an
+-- empty struct.
 CREATE TABLE row_value_one (a INT) USING parquet;
 INSERT INTO row_value_one VALUES (NULL), (1);
 SELECT a, (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a), (t.* EXCEPT (a), a) <> (t.* EXCEPT (a), 1),
