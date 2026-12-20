@@ -10128,8 +10128,8 @@ object SQLConf {
       .internal()
       .doc("When true, the local sort for a non-root LIMIT/OFFSET is inserted only for a " +
         "global sort below the limit, and not for other sorted inputs, such as the scan of a " +
-        "cached global sort or a range partitioned input sorted within each partition, so the " +
-        "limit may keep arbitrary rows of them.")
+        "cached global sort or a range partitioned input whose partitions are sorted by the " +
+        "range partitioning columns first, so the limit may keep arbitrary rows of them.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

@@ -28,6 +28,7 @@ import org.apache.spark.sql.IntegratedUDFTestUtils._
 import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.python.EvalPythonUDTFExec
 import org.apache.spark.sql.functions.{array, explode, explode_outer, posexplode, rand}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -432,8 +433,57 @@ class InsertSortForLimitAndOffsetSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62945: middle LIMIT/OFFSET over a cached global sort read through a LATERAL " +
+      "Python UDTF preserves data ordering") {
+    assume(shouldTestPythonUDFs)
+    val udtfScript =
+      """
+        |class PlusMinusUDTF:
+        |    def eval(self, v: int):
+        |        yield v,
+        |        yield -v,
+        |""".stripMargin
+    val evalTypes = Seq(PythonEvalType.SQL_TABLE_UDF) ++
+      (if (shouldTestPandasUDFs) Seq(PythonEvalType.SQL_ARROW_TABLE_UDF) else Nil)
+    withCachedSortConfs {
+      for (aqe <- Seq("true", "false")) withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        // Drops `sorted` before `t`, which its query reads: dropping `t` first leaves the cache
+        // of `sorted` in place for the next setting.
+        withTempView("sorted", "t") {
+          1.to(10).map(v => (v, v * 2)).toDF("c1", "c2").createOrReplaceTempView("t")
+          sql("CACHE TABLE sorted AS SELECT * FROM t ORDER BY c1 DESC")
+          evalTypes.foreach { evalType =>
+            val name = s"plusMinusUDTF$evalType"
+            spark.udtf.registerPython(name, createUserDefinedPythonTableFunction(
+              "PlusMinusUDTF", udtfScript, Some(StructType.fromDDL("e int")),
+              evalType = evalType))
+            val df = sql(s"SELECT u.e FROM sorted s, LATERAL $name(s.c1) u")
+            Seq(df.limit(2) -> Seq(Row(10), Row(-10)), df.offset(18) -> Seq(Row(1), Row(-1)))
+              .foreach { case (query, expected) =>
+                // The plan has the Python UDTF and the scan of the cache, but no global sort, so
+                // only the walk through the Python UDTF to the scan of the cache can add the sort.
+                val plan = query.queryExecution.executedPlan
+                assert(collect(plan) { case u: EvalPythonUDTFExec => u }.nonEmpty)
+                assert(collect(plan) { case s: SortExec if s.global => s }.isEmpty)
+                assertReadsCacheInPartitions(query)
+                // UNION ALL keeps duplicates and makes the LIMIT/OFFSET non-root.
+                checkAnswer(query.union(query), expected ++ expected)
+                verifySortAdded(query)
+                withSQLConf(ignoreGenerate.key -> "true") {
+                  val shuffled = query.distinct()
+                  shuffled.collect()
+                  assert(!hasLocalSort(shuffled.queryExecution.executedPlan))
+                }
+              }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-62945: middle LIMIT/OFFSET over a range partitioned input sorted within each " +
-      "partition preserves data ordering") {
+      "partition by the range partitioning columns first preserves data ordering") {
     withCachedSortConfs {
       val range = spark.range(0, 10, 1, 4).toDF()
       Seq(range.offset(7) -> Seq(7L, 8L, 9L), range.limit(3) -> Seq(0L, 1L, 2L)).foreach {
