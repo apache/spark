@@ -50,5 +50,4 @@ public class TestMurmurHash {
 
         assertEquals(expectedHash, actualHash, "MurmurHash.hash64(String) returns wrong hash value");
     }
-
 }

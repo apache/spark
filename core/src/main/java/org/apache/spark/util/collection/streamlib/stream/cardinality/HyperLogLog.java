@@ -20,6 +20,11 @@
 
 package org.apache.spark.util.collection.streamlib.stream.cardinality;
 
+/**
+ * Java implementation of HyperLogLog (HLL) algorithm from this paper:
+ * <p/>
+ * http://algo.inria.fr/flajolet/Publications/FlFuGaMe07.pdf
+ */
 public class HyperLogLog {
 
     protected static double getAlphaMM(final int p, final int m) {

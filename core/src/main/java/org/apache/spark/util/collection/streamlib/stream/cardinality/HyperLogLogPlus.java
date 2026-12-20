@@ -1,6 +1,6 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/main/java/com/clearspring/analytics/stream/cardinality/HyperLogLogPlus.java
-// Changed: the package prefix, and code that Spark does not use is removed.
+// Changed: the package prefix, and some code that Spark does not use is removed.
 
 /*
  * Copyright (C) 2011 Clearspring Technologies, Inc.
@@ -34,8 +34,6 @@ import java.io.Serializable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -620,14 +618,6 @@ public class HyperLogLogPlus implements ICardinality, Serializable {
             }
         }
         return (newSetCounter < newSet.length)?Arrays.copyOf(newSet, newSetCounter):newSet;
-    }
-
-    private static int[] toIntArray(List<Integer> list) {
-        int[] ret = new int[list.size()];
-        for (int i = 0; i < ret.length; i++) {
-            ret[i] = list.get(i);
-        }
-        return ret;
     }
 
     /**

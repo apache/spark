@@ -1,6 +1,6 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/main/java/com/clearspring/analytics/stream/cardinality/RegisterSet.java
-// Changed: the package prefix, and code that Spark does not use is removed.
+// Changed: the package prefix, and some code that Spark does not use is removed.
 
 /*
  * Copyright (C) 2012 Clearspring Technologies, Inc.

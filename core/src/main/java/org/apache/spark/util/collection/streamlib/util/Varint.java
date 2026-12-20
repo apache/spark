@@ -1,6 +1,6 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/main/java/com/clearspring/analytics/util/Varint.java
-// Changed: the package prefix, and code that Spark does not use is removed.
+// Changed: the package prefix, and some code that Spark does not use is removed.
 
 /**
  * Licensed to the Apache Software Foundation (ASF) under one or more
@@ -28,14 +28,11 @@ import java.io.IOException;
 
 
 /**
- * <p>Encodes signed and unsigned values using a common variable-length
+ * <p>Encodes unsigned values using a common variable-length
  * scheme, found for example in
  * <a href="http://code.google.com/apis/protocolbuffers/docs/encoding.html">
  * Google's Protocol Buffers</a>. It uses fewer bytes to encode smaller values,
  * but will use slightly more bytes to encode large values.</p>
- * <p/>
- * <p>Signed values are further encoded using so-called zig-zag encoding
- * in order to make them "compatible" with variable-length encoding.</p>
  */
 public final class Varint {
 
@@ -51,7 +48,6 @@ public final class Varint {
     }
 
     /**
-     * <p/>
      * This one does not use streams and is much faster.
      * Makes a single object each time, and that object is a primitive array.
      */
