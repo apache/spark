@@ -25,7 +25,8 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
 import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
-import org.apache.spark.sql.Row
+import org.apache.spark.SparkException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -149,6 +150,62 @@ class ParquetInteroperabilitySuite extends ParquetCompatibilityTest with SharedS
               )
             }
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63012: reject a LIST-annotated group without exactly one repeated field") {
+    import ParquetCompatibilityTest._
+
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // The only field of `a` is not repeated, and `b` has two fields.
+      val schema =
+        """message root {
+          |  optional group a (LIST) {
+          |    required int32 array;
+          |  }
+          |  optional group b (LIST) {
+          |    repeated int32 array;
+          |    repeated int32 array2;
+          |  }
+          |}
+        """.stripMargin
+
+      writeDirect(path, schema, { rc =>
+        rc.message {
+          rc.field("a", 0) {
+            rc.group {
+              rc.field("array", 0) {
+                rc.addInteger(1)
+                rc.addInteger(2)
+              }
+            }
+          }
+        }
+      }, { rc =>
+        rc.message {
+          rc.field("a", 0) {
+            rc.group {
+              rc.field("array", 0) {
+                rc.addInteger(3)
+              }
+            }
+          }
+        }
+      })
+
+      val parquetSchema = readParquetSchema(path).asGroupType()
+      Seq("a", "b").foreach { name =>
+        withAllParquetReaders {
+          val e = intercept[SparkException] {
+            spark.read.schema(s"$name ARRAY<INT>").parquet(path).collect()
+          }
+          checkError(
+            exception = e.getCause.asInstanceOf[AnalysisException],
+            condition = "_LEGACY_ERROR_TEMP_3071",
+            parameters = Map("msg" -> s"Invalid list type ${parquetSchema.getType(name)}"))
         }
       }
     }

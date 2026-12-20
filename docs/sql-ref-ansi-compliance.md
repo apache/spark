@@ -899,6 +899,7 @@ Below is a list of all the keywords in Spark SQL.
 |VAR|non-reserved|non-reserved|non-reserved|
 |VARIABLE|non-reserved|non-reserved|non-reserved|
 |VARIANT|non-reserved|non-reserved|reserved|
+|VECTOR|non-reserved|non-reserved|non-reserved|
 |VERSION|non-reserved|non-reserved|non-reserved|
 |VIEW|non-reserved|non-reserved|non-reserved|
 |VIEWS|non-reserved|non-reserved|non-reserved|
