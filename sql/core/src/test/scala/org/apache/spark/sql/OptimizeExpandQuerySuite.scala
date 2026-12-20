@@ -23,9 +23,18 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 class OptimizeExpandQuerySuite extends SharedSparkSession {
 
+  private def hasPreAggBeforeExpand(df: DataFrame): Boolean = {
+    df.queryExecution.optimizedPlan.collect {
+      case e: Expand => e.child.isInstanceOf[Aggregate]
+    }.exists(identity)
+  }
+
   private def checkOptimizationCorrectness(
-      sqlText: String): Unit = {
+      sqlText: String,
+      expectPreAgg: Boolean = false): Unit = {
     withTempView("t") {
+      // Use duplicate-rich integer columns and nullable predicates to
+      // exercise deduplication and filters.
       spark.range(10000)
         .selectExpr(
           "id % 100 as key",
@@ -35,19 +44,27 @@ class OptimizeExpandQuerySuite extends SharedSparkSession {
           "cast(id % 10 as int) as col4",
           "cast(id % 5 as int) as col5",
           "cast(id as double) as value",
-          "cast(id as int) as id_val")
+          "cast(id as int) as id_val",
+          "if(id % 7 = 0, null, id % 10) as nullable_col")
         .createOrReplaceTempView("t")
 
-      // collect() inside withSQLConf to materialize the plan
-      // while the config is active (lazy plans read conf at
-      // optimization time, not at DataFrame creation time).
+      // Collect the baseline with optimization disabled, keeping lazy
+      // planning inside this configuration scope.
       val expected = withSQLConf(
         SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "-1") {
         spark.sql(sqlText).collect()
       }
+
+      // Re-plan with optimization enabled and optionally assert that
+      // pre-aggregation was inserted.
       withSQLConf(
         SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
-        checkAnswer(spark.sql(sqlText), expected.toSeq)
+        val df = spark.sql(sqlText)
+        if (expectPreAgg) {
+          assert(hasPreAggBeforeExpand(df),
+            "Expected pre-aggregation before Expand")
+        }
+        checkAnswer(df, expected.toSeq)
       }
     }
   }
@@ -71,7 +88,8 @@ class OptimizeExpandQuerySuite extends SharedSparkSession {
         |  count(distinct col3),
         |  count(distinct col4),
         |  count(distinct col5)
-        |FROM t""".stripMargin)
+        |FROM t""".stripMargin,
+      expectPreAgg = true)
   }
 
   test("correctness: with null values") {
@@ -105,13 +123,94 @@ class OptimizeExpandQuerySuite extends SharedSparkSession {
   test("correctness: with filter on count distinct") {
     checkOptimizationCorrectness(
       """SELECT key,
-        |  count(distinct col1) FILTER (WHERE id_val > 100),
-        |  count(distinct col2) FILTER (WHERE id_val > 200),
+        |  count(distinct col1) FILTER (WHERE nullable_col > 0),
+        |  count(distinct col2) FILTER (WHERE col3 > 5),
         |  count(distinct col3)
+        |FROM t GROUP BY key""".stripMargin,
+      expectPreAgg = true)
+  }
+
+  test("correctness: conditional normalization with pre-aggregation") {
+    withSQLConf(
+      SQLConf.REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED.key -> "true") {
+      checkOptimizationCorrectness(
+        """SELECT key,
+          |  count(distinct if(col4 = 1, col1, null)),
+          |  count(distinct if(col5 = 2, col1, null)),
+          |  count(distinct col2),
+          |  count(distinct col3)
+          |FROM t GROUP BY key""".stripMargin,
+        expectPreAgg = true)
+    }
+  }
+
+  test("correctness: non-distinct count remains multiplicity-sensitive") {
+    checkOptimizationCorrectness(
+      """SELECT key,
+        |  count(distinct col1),
+        |  count(distinct col2),
+        |  count(*)
         |FROM t GROUP BY key""".stripMargin)
   }
 
-  test("skips optimization when distinct agg has filter clause") {
+  test("correctness: signed-zero predicate inputs") {
+    withTempView("t") {
+      // The rows differ only by signed zero, which the string-cast
+      // predicate must distinguish.
+      spark.createDataFrame(Seq((1, 1, 1, -0.0), (1, 1, 1, 0.0)))
+        .toDF("k", "a", "b", "d")
+        .createOrReplaceTempView("t")
+      val sqlText =
+        """SELECT k,
+          |  count(distinct a) FILTER (WHERE cast(d as string) = '-0.0'),
+          |  count(distinct b)
+          |FROM t GROUP BY k""".stripMargin
+
+      // Collect the original result before enabling pre-aggregation.
+      val expected = withSQLConf(
+        SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "-1") {
+        spark.sql(sqlText).collect()
+      }
+      withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
+        val df = spark.sql(sqlText)
+        // The pre-aggregate would normalize d before the string-cast
+        // predicate evaluates it.
+        assert(!hasPreAggBeforeExpand(df))
+        checkAnswer(df, expected.toSeq)
+      }
+    }
+  }
+
+  test("correctness: signed-zero distinct expression inputs") {
+    withTempView("t") {
+      // The string-cast distinct expressions must distinguish the rows
+      // before grouping merges them.
+      spark.createDataFrame(Seq((-0.0, 1, 7), (0.0, 1, 7)))
+        .toDF("d", "flag", "b")
+        .createOrReplaceTempView("t")
+      val sqlText =
+        """SELECT
+          |  count(distinct cast(d as string)) FILTER (WHERE flag > 0),
+          |  count(distinct cast(d as string)) FILTER (WHERE flag < 2),
+          |  count(distinct b)
+          |FROM t""".stripMargin
+
+      // Collect the original result before enabling pre-aggregation.
+      val expected = withSQLConf(
+        SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "-1") {
+        spark.sql(sqlText).collect()
+      }
+      withSQLConf(SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
+        val df = spark.sql(sqlText)
+        // Pre-aggregation must not normalize d before the distinct
+        // expressions evaluate it.
+        checkAnswer(df, expected.toSeq)
+        assert(!hasPreAggBeforeExpand(df))
+      }
+    }
+  }
+
+  test("inserts pre-aggregate when distinct agg has filter clause") {
     withTempView("t") {
       spark.range(1000)
         .selectExpr(
@@ -131,12 +230,10 @@ class OptimizeExpandQuerySuite extends SharedSparkSession {
 
       val hasPreAgg = withSQLConf(
         SQLConf.OPTIMIZE_EXPAND_RATIO.key -> "2") {
-        spark.sql(sqlText).queryExecution.optimizedPlan.collect {
-          case e: Expand => e.child.isInstanceOf[Aggregate]
-        }.exists(identity)
+        hasPreAggBeforeExpand(spark.sql(sqlText))
       }
-      assert(!hasPreAgg,
-        "Should skip optimization when distinct agg has filter clause")
+      assert(hasPreAgg,
+        "Should insert pre-aggregation for filtered distinct")
     }
   }
 
