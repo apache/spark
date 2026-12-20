@@ -23,9 +23,11 @@ import org.apache.spark.sql.types.{DataType, IntegerType, LongType}
 /**
  * A partition transform on a long key that reduces itself: `reducer` returns a merging reducer
  * (x -> x % 2) when the other side is this same function. The both-sides reduce contract
- * r1(f(x)) = r2(f(x)) is vacuous when the two sides share the function, so any merging reducer is
- * admitted. No in-tree reducible function reduces itself. This one lets a test check that a
- * same-function pair is not reduced under partial clustering (SPARK-59234).
+ * r1(f(x)) = r2(f(x)) is vacuous when the two sides share the function. Spark reads a pair of one
+ * function whose result types agree as it stands, so it does not ask this one for a reducer
+ * either. No function in `transformFunctions.scala` returns a reducer onto itself at the same
+ * bucket count. This one lets a test check that a same-function pair is not reduced: under partial
+ * clustering (SPARK-59234), and where a join may reduce keys (SPARK-62858).
  *
  * Like [[FlipLowBitFunction]], it lives in catalyst's test sources so `InMemoryBaseTable` can
  * compute its partition keys by calling `produceResult` here instead of repeating the arithmetic.

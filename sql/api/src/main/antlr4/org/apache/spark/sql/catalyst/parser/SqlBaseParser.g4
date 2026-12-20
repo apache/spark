@@ -66,6 +66,11 @@ options { tokenVocab = SqlBaseLexer; }
   public boolean file_type_enabled = false;
 
   /**
+   * When true, the parser recognizes VECTOR in SQL type declarations.
+   */
+  public boolean vector_type_enabled = false;
+
+  /**
    * Checks if the next token after PIPE can start an operator pipe right side.
    * This disambiguates between bitwise OR (|) in expressions and pipe operator (|) in queries.
    * Used to maintain backwards compatibility when allowing both | and |> as pipe operators.
@@ -2090,6 +2095,8 @@ dataType
     : complex=ARRAY (LT dataType GT)?                           #complexDataType
     | complex=MAP (LT dataType COMMA dataType GT)?              #complexDataType
     | complex=STRUCT ((LT complexColTypeList? GT) | NEQ {((SqlBaseLexer) getTokenStream().getTokenSource()).decComplexTypeLevelCounter();})?       #complexDataType
+    | {vector_type_enabled}? VECTOR LEFT_PAREN dimension=integerValue COMMA
+        elementType=dataType RIGHT_PAREN                        #vectorDataType
     | primitiveType                                             #primitiveDataType
     ;
 
@@ -2892,6 +2899,7 @@ ansiNonReserved
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS
@@ -3383,6 +3391,7 @@ nonReserved
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS

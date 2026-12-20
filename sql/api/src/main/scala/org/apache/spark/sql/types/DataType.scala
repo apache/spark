@@ -506,6 +506,24 @@ object DataType {
       assertValidTypeForCharVarcharCollations(fieldPath, "udt", charVarcharCollationsMap)
       new PythonUserDefinedType(parseDataType(v), pyClass, serialized)
 
+    case JSortedObject(
+          ("dimension", JInt(dimension)),
+          ("elementType", t: JValue),
+          ("type", JString("vector"))) =>
+      if (!dimension.isValidInt) {
+        throw DataTypeErrors.invalidVectorDimensionError(dimension.toString)
+      }
+      assertValidTypeForCollations(fieldPath, "vector", collationsMap)
+      assertValidTypeForCharVarcharCollations(fieldPath, "vector", charVarcharCollationsMap)
+      val elementType = parseDataType(
+        t,
+        appendFieldToPath(fieldPath, "element"),
+        collationsMap,
+        charVarcharCollationsMap,
+        remainingCharVarcharPaths,
+        inStructField)
+      VectorDataType(elementType, dimension.toInt)
+
     case other =>
       throw new SparkIllegalArgumentException(
         errorClass = "INVALID_JSON_DATA_TYPE",

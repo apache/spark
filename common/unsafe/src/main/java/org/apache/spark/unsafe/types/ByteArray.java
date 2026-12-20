@@ -111,7 +111,11 @@ public final class ByteArray {
   }
 
   public static byte[] subStringSQL(byte[] bytes, int pos, int len) {
-    // This pos calculation is according to UTF8String#subStringSQL
+    // This pos calculation is according to UTF8String#substringSQL, including the remap of
+    // `Integer.MIN_VALUE` for the no-length form, which would otherwise drop the last byte.
+    if (pos == Integer.MIN_VALUE && len == Integer.MAX_VALUE) {
+      pos = Integer.MIN_VALUE + 1;
+    }
     int start = 0;
     if (pos > 0) {
       start = pos - 1;
