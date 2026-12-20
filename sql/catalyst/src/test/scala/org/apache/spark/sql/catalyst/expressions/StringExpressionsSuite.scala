@@ -419,6 +419,13 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     // A mapped U+FFFD is translated, whether it is encoded or decoded from ill-formed bytes.
     checkEvaluation(StringTranslate(s, Literal(replacementChar), Literal("?")), "?A?",
       create_row(fromHex("E941EFBFBD")))
+    // A mapped supplementary character (U+1F600, F09F9880) between ill-formed bytes is written
+    // once as its translation, without its original bytes, or is deleted.
+    val grinning = new String(Character.toChars(0x1F600))
+    checkEvaluation(StringTranslate(s, Literal(grinning), Literal("X")), fromHex("E958E8"),
+      create_row(fromHex("E9F09F9880E8")))
+    checkEvaluation(StringTranslate(s, Literal(grinning), Literal("")), fromHex("E9E8"),
+      create_row(fromHex("E9F09F9880E8")))
   }
 
   test("mask keeps invalid UTF-8 bytes in the text it copies") {
@@ -435,6 +442,9 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(
       new Mask(s, Literal('X'), Literal('x'), Literal('n'), Literal('*')), "*X*",
       create_row(fromHex("E941EFBFBD")))
+    // A masked supplementary upper-case letter (U+1D400, F09D9080) between ill-formed bytes is
+    // written once as 'X', without its original bytes.
+    checkEvaluation(new Mask(s), fromHex("E958E8"), create_row(fromHex("E9F09D9080E8")))
   }
 
   test("SPARK-40213: ascii for Latin-1 Supplement characters") {

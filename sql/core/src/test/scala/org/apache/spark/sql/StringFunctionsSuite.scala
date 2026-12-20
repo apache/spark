@@ -222,7 +222,7 @@ class StringFunctionsSuite extends SharedSparkSession {
   }
 
   test("regexp_replace keeps invalid UTF-8 bytes outside the matches") {
-    // Two distinct values that differ only in invalid UTF-8 bytes outside the matches.
+    // Two distinct values whose results differ only in invalid UTF-8 bytes outside the matches.
     checkAnswer(
       sql("""
         |SELECT count(DISTINCT regexp_replace(s, '\\s+', ' '))
