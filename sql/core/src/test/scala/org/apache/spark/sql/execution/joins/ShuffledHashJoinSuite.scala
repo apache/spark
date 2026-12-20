@@ -35,7 +35,10 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.exchange.{
-  BroadcastExchangeExec, PipelinedShuffleTestSession, ShuffleExchangeExec}
+  BroadcastExchangeExec,
+  PipelinedShuffleEligibility,
+  PipelinedShuffleTestSession,
+  ShuffleExchangeExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.LongType
 
@@ -56,6 +59,90 @@ class ShuffledHashJoinSuite extends SparkFunSuite
     assert(executed.isInstanceOf[WholeStageCodegenExec] == conf.wholeStageEnabled)
     implicit val signaler: Signaler = ThreadSignaler
     failAfter(Span(60, Seconds))(executed.executeCollectPublic().toSeq)
+  }
+
+  private def checkProbeProjection(spark: SparkSession, streaming: Boolean): Unit = {
+    for (codegen <- Seq(false, true); kind <- Seq(Inner, LeftSemi)) {
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+          SQLConf.CODEGEN_FALLBACK.key -> "false",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        val df = spark.sql(
+          s"""SELECT /*+ SHUFFLE_HASH(b) */ p.bad
+             |FROM (SELECT id, IF(spark_partition_id() >= 0, raise_error('probe-evaluated'), id) bad
+             |      FROM (SELECT /*+ REPARTITION(2, id) */ id FROM range(0,100,1,2))) p
+             |${kind.sql} JOIN (SELECT id FROM range(0,4,1,2) WHERE spark_partition_id() < 0) b
+             |ON p.id=b.id""".stripMargin)
+        val prepared = df.queryExecution.executedPlan
+        // The local SQL rule only selects channel shuffles. Exercise the same physical plan
+        // with the streaming transport, whose writers require termination acknowledgements.
+        val plan = if (streaming) {
+          PipelinedShuffleEligibility.markExchanges(prepared)(_ => true)
+        } else {
+          prepared
+        }
+        val shj = plan.collectFirst { case j: ShuffledHashJoinExec => j }.get
+        assert(shj.joinType == kind && shj.buildSide == BuildRight)
+        assert(shj.left.exists(_.isInstanceOf[WholeStageCodegenExec]) == codegen)
+        assert(shj.left.exists {
+          case p: ProjectExec => p.child.exists {
+            case s: ShuffleExchangeExec => s.pipelined
+            case _ => false
+          }
+          case _ => false
+        }, plan)
+        implicit val signaler: Signaler = ThreadSignaler
+        failAfter(Span(60, Seconds)) {
+          assert(if (streaming) plan.executeCollect().isEmpty else df.collect().isEmpty)
+        }
+        if (!streaming) {
+          val probe = shj.left.collectFirst { case s: ShuffleExchangeExec => s }.get
+          assert(probe.longMetric("recordsRead").value == 100)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63062: drain a channel shuffle without evaluating the probe projection") {
+    withPipelinedSession("probe-projection", aqe = false, channelBatchSize = 2,
+        channelQueueCapacity = 1) { spark =>
+      checkProbeProjection(spark, streaming = false)
+    }
+  }
+
+  test("SPARK-63062: evaluate the projected probe with a nonempty build") {
+    withPipelinedSession("projected-probe", aqe = false) { spark =>
+      for (codegen <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+            SQLConf.CODEGEN_FALLBACK.key -> "false",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+          val df = spark.sql(
+            """SELECT /*+ SHUFFLE_HASH(b) */ p.v
+              |FROM (SELECT id, IF(spark_partition_id() >= 0, id + 10, id) v
+              |      FROM (SELECT /*+ REPARTITION(2, id) */ id FROM range(0,100,1,2))) p
+              |JOIN range(0,4,1,2) b ON p.id=b.id""".stripMargin)
+          val plan = df.queryExecution.executedPlan
+          assert(plan.collect { case s: ShuffleExchangeExec => s.pipelined } == Seq(true, true))
+          assert(df.collect().map(_.getLong(0)).sorted.toSeq == Seq(10L, 11L, 12L, 13L))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63062: drain a streaming shuffle without evaluating the probe projection") {
+    val session = SparkSession.builder().master("local[8]").appName("streaming-projection")
+      .config("spark.shuffle.manager.incremental", "streaming")
+      .config("spark.shuffle.streaming.writerConnectionTimeout", "30s")
+      .getOrCreate()
+    withSparkSession(session) { spark =>
+      assert(SparkEnv.get.pipelinedShuffleManager.isInstanceOf[StreamingShuffleManager])
+      checkProbeProjection(spark, streaming = true)
+    }
   }
 
   test("SPARK-63062: drain a streaming shuffle writer with an empty build") {
