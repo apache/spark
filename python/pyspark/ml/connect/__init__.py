@@ -17,9 +17,18 @@
 
 """Spark Connect Python Client - ML module"""
 
+import warnings
+
 from pyspark.sql.connect.utils import check_dependencies
 
 check_dependencies()
+
+warnings.warn(
+    "pyspark.ml.connect is deprecated as of Spark 4.0.0. "
+    "Use pyspark.ml instead, which supports Spark Connect.",
+    FutureWarning,
+    stacklevel=2,
+)
 
 from pyspark.ml.connect import (
     evaluation,
