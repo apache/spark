@@ -106,6 +106,12 @@ object CatalystTypeConverters {
       case DoubleType => DoubleConverter
       case DayTimeIntervalType(_, endField) => DurationConverter(endField)
       case YearMonthIntervalType(_, endField) => PeriodConverter(endField)
+      // VECTOR has no physical representation yet. Only nulls can cross this boundary.
+      case vector: VectorDataType =>
+        new IdentityConverter(vector) {
+          override def toCatalystImpl(scalaValue: Any): Any =
+            throwInvalidExternalValue(scalaValue, vector.sql)
+        }
       case dataType: DataType => IdentityConverter(dataType)
     }
     converter.asInstanceOf[CatalystTypeConverter[Any, Any, Any]]
