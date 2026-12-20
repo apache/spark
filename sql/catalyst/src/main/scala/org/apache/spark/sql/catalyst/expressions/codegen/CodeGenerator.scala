@@ -2430,10 +2430,12 @@ class CodegenContext extends Logging {
    * predicate, the subexpression is evaluated right before that expression instead of before all
    * of them (SPARK-56032, SPARK-60332).
    *
-   * An occurrence in a conditionally evaluated part of an expression, such as a branch of CASE
+   * An occurrence in a conditionally evaluated part of an expression, such as one branch of CASE
    * WHEN or the right side of OR, does not count: evaluating the subexpression before such an
    * expression could raise an error on a row where the expression does not evaluate it
-   * (SPARK-60774). The state of the subexpression is not evaluated yet before the returned
+   * (SPARK-60774). An occurrence that every branch of a branch group holds counts, since whichever
+   * branch is taken evaluates it: with `IF(c, e, e)` as the first expression, the result for `e`
+   * is 0. The state of the subexpression is not evaluated yet before the returned
    * expression, so the code of the expressions before it must not read the state: they evaluate
    * their occurrences of the subexpression themselves.
    */
@@ -2443,10 +2445,13 @@ class CodegenContext extends Logging {
 
   /**
    * Whether evaluating `expr` always evaluates `subexpr`. Only the children that `expr` always
-   * evaluates are followed, as `EquivalentExpressions` does: the always evaluated inputs of a
-   * conditional expression, and the expressions that every branch of one of its `branchGroups`
-   * always evaluates (`commonChildrenToRecurse` there), the left side of AND and OR, which
-   * short-circuit, the value of IN, which stops at the first element of its list that matches
+   * evaluates are followed, as `EquivalentExpressions` does with
+   * `spark.sql.subexpressionElimination.skipForShortcutExpr` on; at its default, off, and for the
+   * child of a `TryEval` or of a `With`, `EquivalentExpressions` follows more children, so this
+   * method follows fewer, which is the safe side. The followed children are the always evaluated
+   * inputs of a conditional expression, and the expressions that every branch of one of its
+   * `branchGroups` always evaluates (`commonChildrenToRecurse` there), the left side of AND and OR,
+   * which short-circuit, the value of IN, which stops at the first element of its list that matches
    * and, with `spark.sql.legacy.nullInEmptyListBehavior` off, does not evaluate the value for an
    * empty list, and the always evaluated arguments of a higher-order function. The children of a
    * `CodegenFallback`, of a `With` and of a `TryEval`, which catches the error of its child, are

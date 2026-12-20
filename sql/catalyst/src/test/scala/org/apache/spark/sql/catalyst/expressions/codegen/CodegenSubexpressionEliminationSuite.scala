@@ -146,11 +146,13 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
       LessThan(Add(a, b), Literal(100)))
     val instance = GeneratePredicate.generate(cond, useSubexprElimination = true)
     instance.initialize(0)
-    // Rows with different values, in both orders, so that a stale state shows. The last one
-    // passes every conjunct, so a stale `(a + b) + c` or `a + b` from the row before it, -4 or
-    // -5, would drop it.
+    // Rows with different values, in both orders, so that a stale state shows. The fourth one
+    // passes the first conjunct on `d > 100`, without evaluating `(a + b) + c` there, and is
+    // dropped at the second, after the states hold -5 for `a + b` and -4 for `(a + b) + c`. The
+    // last one passes every conjunct, so reading either state from the row before it, as with
+    // `a + b` evaluated before the fourth conjunct, would drop it.
     val rows = Seq(InternalRow(3, 3, 1, 1), InternalRow(1, 1, 1, 1),
-      InternalRow(3, 3, 1, 1), InternalRow(-5, 0, 1, 1), InternalRow(3, 3, 1, 1))
+      InternalRow(3, 3, 1, 1), InternalRow(-5, 0, 1, 101), InternalRow(3, 3, 1, 1))
     rows.foreach { row =>
       assert(instance.eval(row) === cond.eval(row), row)
     }
@@ -227,8 +229,9 @@ class CodegenSubexpressionEliminationSuite extends SparkFunSuite with SQLHelper 
       "conjunct holds only inside TryEval before that conjunct") {
     // `a + 1` raises an error on `Int.MaxValue` in ANSI mode, and is common to the last two
     // conjuncts. The first one holds it only inside a TryEval, which catches the error and gives
-    // FALSE, so `a + 1` is not evaluated before the first conjunct, outside of the TryEval, which
-    // would raise the error on a row that the first conjunct drops.
+    // NULL, which the Coalesce turns into FALSE, so `a + 1` is not evaluated before the first
+    // conjunct, outside of the TryEval, which would raise the error on a row that the first
+    // conjunct drops.
     val a = BoundReference(0, IntegerType, nullable = true)
     def plusOne: Expression = Add(a, Literal(1), EvalMode.ANSI)
     val cond = And(And(

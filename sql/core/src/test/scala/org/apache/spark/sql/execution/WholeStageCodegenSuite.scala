@@ -4584,10 +4584,13 @@ class WholeStageCodegenSuite extends SharedSparkSession
     // `a + b`, which is common to the first copy, the one that `EquivalentExpressions` keeps, and
     // the last two conjuncts. `a + b` is evaluated before the second conjunct, which the function
     // of `(a + b) + c` reads, not before the fourth, or `(a + b) + c` would read the previous
-    // row's `a + b`. The filter runs through the generated predicate
-    // both when the optimizer filters the local data, with `ConvertToLocalRelation`, which the
-    // shared session excludes, and in `FilterExec` without whole-stage codegen.
-    val localData = "SELECT a FROM VALUES (3, 3, 1, 1), (-5, 0, 1, 1), (3, 3, 1, 1) " +
+    // row's `a + b`. The middle row passes the first conjunct on `d > 100`, without evaluating
+    // `a + b + c` there, and is dropped at the second, after `a + b` holds -5, so the last row,
+    // which passes every conjunct, would be dropped if it read that state. The filter runs
+    // through the generated predicate both when the optimizer filters the local data, with
+    // `ConvertToLocalRelation`, which the shared session excludes, and in `FilterExec` without
+    // whole-stage codegen.
+    val localData = "SELECT a FROM VALUES (3, 3, 1, 1), (-5, 0, 1, 101), (3, 3, 1, 1) " +
       "AS t(a, b, c, d) WHERE (d > 100 OR a + b + c > 0) AND a + c + b > 1 AND a + c + b < 10 " +
       "AND a + b > 5 AND a + b < 100"
     Seq(
@@ -4669,7 +4672,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
               // The CASE WHEN has `g(s)` in every branch, so it always evaluates it, and the
               // filter evaluates it once per row, before the first conjunct, for all 3 uses.
               // The other filter has it in a branch that only half of the rows take, which
-              // does not count, and evaluates it again for the last conjunct.
+              // does not count: on a row that takes it, `g(s)` is evaluated again before the
+              // second conjunct, the first that always evaluates it, and the last conjunct reads
+              // the state.
               Seq(
                 "(CASE WHEN id % 2 = 0 THEN g(s) + 1 ELSE g(s) + 2 END) > 0 AND g(s) > -1" -> 10,
                 "(CASE WHEN id > 4 THEN g(s) ELSE 0 END) + id > 0 AND g(s) > 0 AND g(s) > -1" ->
