@@ -67,7 +67,7 @@ object InsertMapSortInAggregate extends Rule[LogicalPlan] {
     }
 
     plan transformUpWithNewOutput {
-      case agg @ Aggregate(groupingExprs, aggregateExpressions, child, hint) =>
+      case agg @ Aggregate(groupingExprs, aggregateExpressions, child, _) =>
         val distinctExpressions = if (normalizeDistinctAggregates) {
           distinctAggregateChildren(aggregateExpressions)
         } else {
@@ -118,7 +118,7 @@ object InsertMapSortInAggregate extends Rule[LogicalPlan] {
           val newChild = Project(
             child.output ++ (groupingMapSortAliases ++ distinctMapSortAliases).values,
             distinctInput)
-          val newAgg = Aggregate(newGroupingKeys, newAggregateExprs, newChild, hint)
+          val newAgg = agg.copy(newGroupingKeys, newAggregateExprs, newChild)
           newAgg -> agg.output.zip(newAgg.output)
         }
     }

@@ -1447,6 +1447,7 @@ case class Range(
  * This is a Group by operator with the aggregate functions and projections.
  *
  * @param groupingExpressions expressions for grouping keys
+ * @param mandatoryGroups constant keys that must be emitted even when the input is empty
  * @param aggregateExpressions expressions for a project list, which could contain
  *                             [[AggregateExpression]]s.
  *
@@ -1459,8 +1460,35 @@ case class Aggregate(
     groupingExpressions: Seq[Expression],
     aggregateExpressions: Seq[NamedExpression],
     child: LogicalPlan,
-    hint: Option[AggregateHint] = None)
+    hint: Option[AggregateHint] = None,
+    mandatoryGroups: Seq[Seq[Expression]] = Nil)
   extends UnaryNode {
+
+  // Keep the four-argument constructor and copy used by existing callers.
+  def this(
+      grouping: Seq[Expression],
+      results: Seq[NamedExpression],
+      input: LogicalPlan,
+      aggHint: Option[AggregateHint]) = this(grouping, results, input, aggHint, Nil)
+
+  def copy(
+      grouping: Seq[Expression],
+      results: Seq[NamedExpression],
+      input: LogicalPlan,
+      aggHint: Option[AggregateHint]): Aggregate =
+    new Aggregate(grouping, results, input, aggHint, mandatoryGroups)
+
+  def copy(
+      groupingExpressions: Seq[Expression] = this.groupingExpressions,
+      aggregateExpressions: Seq[NamedExpression] = this.aggregateExpressions,
+      child: LogicalPlan = this.child,
+      hint: Option[AggregateHint] = this.hint,
+      mandatoryGroups: Seq[Seq[Expression]] = this.mandatoryGroups): Aggregate =
+    new Aggregate(groupingExpressions, aggregateExpressions, child, hint, mandatoryGroups)
+
+  // A grouped aggregate normally emits nothing on empty input. Each mandatory key instead
+  // produces a group with the aggregate functions' initial values.
+  def producesRowsOnEmptyInput: Boolean = groupingExpressions.isEmpty || mandatoryGroups.nonEmpty
 
   override lazy val resolved: Boolean = {
     val hasWindowExpressions = aggregateExpressions.exists ( _.collect {
@@ -1479,6 +1507,8 @@ case class Aggregate(
   override def maxRows: Option[Long] = {
     if (groupingExpressions.isEmpty) {
       Some(1L)
+    } else if (mandatoryGroups.nonEmpty) {
+      child.maxRows.filter(_ <= Long.MaxValue - mandatoryGroups.size).map(_ + mandatoryGroups.size)
     } else {
       child.maxRows
     }
@@ -1500,7 +1530,7 @@ case class Aggregate(
   private[sql] def groupOnly: Boolean = {
     // aggregateExpressions can be empty through Dateset.agg,
     // so we should also check groupingExpressions is non empty
-    groupingExpressions.nonEmpty && aggregateExpressions.map {
+    !producesRowsOnEmptyInput && aggregateExpressions.map {
       case Alias(child, _) => child
       case e => e
     }.forall(a => a.foldable || groupingExpressions.exists(g => a.semanticEquals(g)))
@@ -1508,6 +1538,19 @@ case class Aggregate(
 }
 
 object Aggregate {
+  // Retain the existing extractor so rules that do not inspect mandatory groups can match
+  // the same four fields. Use copy when rewriting the aggregate.
+  def unapply(a: Aggregate): Option[
+      (Seq[Expression], Seq[NamedExpression], LogicalPlan, Option[AggregateHint])] =
+    Some((a.groupingExpressions, a.aggregateExpressions, a.child, a.hint))
+
+  def apply(
+      grouping: Seq[Expression],
+      results: Seq[NamedExpression],
+      input: LogicalPlan,
+      aggHint: Option[AggregateHint]): Aggregate =
+    new Aggregate(grouping, results, input, aggHint)
+
   def isAggregateBufferMutable(schema: StructType): Boolean = {
     schema.forall(f => UnsafeRow.isMutable(f.dataType))
   }

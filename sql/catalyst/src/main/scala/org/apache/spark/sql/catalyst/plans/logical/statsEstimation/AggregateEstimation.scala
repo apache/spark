@@ -55,9 +55,8 @@ object AggregateEstimation {
         // functions: aggregated results for non-empty input or initial values for empty input.
         1
       } else {
-        // Here we set another upper bound for the number of output rows: it must not be larger than
-        // child's number of rows.
-        outputRows.min(childStats.rowCount.get)
+        // Mandatory keys may be absent from the child, even if its row count is zero.
+        outputRows.min(childStats.rowCount.get) + agg.mandatoryGroups.size
       }
 
       val aliasStats = EstimationUtils.getAliasStats(

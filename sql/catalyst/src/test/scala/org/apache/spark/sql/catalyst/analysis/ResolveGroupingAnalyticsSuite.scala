@@ -41,6 +41,15 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
   lazy val nulInt = Literal(null, IntegerType)
   lazy val nulStr = Literal(null, StringType)
   lazy val r1 = LocalRelation(a, b, c)
+  private lazy val grandTotal = Seq(Seq(nulInt, nulStr, Literal(3L)))
+
+  private def checkGroupingAnalysis(plan: LogicalPlan, expected: LogicalPlan): Unit = {
+    withSQLConf(
+        SQLConf.LOWER_EMPTY_GROUPING_SET_TO_GLOBAL_AGGREGATE.key -> "true",
+        SQLConf.LEGACY_INTEGER_GROUPING_ID.key -> "false") {
+      checkAnalysis(plan, expected)
+    }
+  }
 
   test("rollupExprs") {
     val testRollup = (exprs: Seq[Expression], rollup: Seq[Seq[Expression]]) => {
@@ -76,8 +85,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
       Expand(
         Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L), Seq(a, b, c, a, b, 0L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan, expected)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan, expected)
 
     val originalPlan2 = Aggregate(
       Seq(GroupingSets(Seq(), Seq(unresolved_a, unresolved_b))),
@@ -87,7 +97,7 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
         Seq(),
         Seq(a, b, c, a, b, gid),
         Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan2, expected2)
+    checkGroupingAnalysis(originalPlan2, expected2)
 
     // `b` should be included in the GROUP BY expressions even though it's not in the grouping sets.
     val originalPlan3 = Aggregate(
@@ -97,8 +107,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
       Expand(
         Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan3, expected3)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan3, expected3)
 
     // Computation of grouping expression should remove duplicate expression based on their
     // semantics (semanticEqual).
@@ -127,14 +138,15 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
         Seq(Seq(a, b, c, a, b, 0L), Seq(a, b, c, a, nulStr, 1L),
           Seq(a, b, c, nulInt, b, 2L), Seq(a, b, c, nulInt, nulStr, 3L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan, expected)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan, expected)
 
     // CUBE() over no columns is a single empty grouping set, i.e. a grand total, so it lowers
     // to a global Aggregate (no Expand) and returns one row even over empty input.
     val originalPlan2 = Aggregate(Seq(Cube(Seq())), Seq(UnresolvedAlias(count(unresolved_c))), r1)
     val expected2 = Aggregate(Seq.empty[Expression], Seq(count(c).as("count(c)")), r1)
-    checkAnalysis(originalPlan2, expected2)
+    checkGroupingAnalysis(originalPlan2, expected2)
   }
 
   test("rollup") {
@@ -144,14 +156,15 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
       Expand(
         Seq(Seq(a, b, c, a, b, 0L), Seq(a, b, c, a, nulStr, 1L), Seq(a, b, c, nulInt, nulStr, 3L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan, expected)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan, expected)
 
     // ROLLUP() over no columns is a single empty grouping set, i.e. a grand total, so it lowers
     // to a global Aggregate (no Expand) and returns one row even over empty input.
     val originalPlan2 = Aggregate(Seq(Rollup(Seq())), Seq(UnresolvedAlias(count(unresolved_c))), r1)
     val expected2 = Aggregate(Seq.empty[Expression], Seq(count(c).as("count(c)")), r1)
-    checkAnalysis(originalPlan2, expected2)
+    checkGroupingAnalysis(originalPlan2, expected2)
   }
 
   test("grouping function") {
@@ -165,8 +178,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
       Expand(
         Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L), Seq(a, b, c, a, b, 0L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan, expected)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan, expected)
 
     // Cube
     val originalPlan2 = Aggregate(Seq(Cube(Seq(Seq(unresolved_a), Seq(unresolved_b)))),
@@ -178,8 +192,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
         Seq(Seq(a, b, c, a, b, 0L), Seq(a, b, c, a, nulStr, 1L),
           Seq(a, b, c, nulInt, b, 2L), Seq(a, b, c, nulInt, nulStr, 3L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan2, expected2)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan2, expected2)
 
     // Rollup
     val originalPlan3 = Aggregate(Seq(Rollup(Seq(Seq(unresolved_a), Seq(unresolved_b)))),
@@ -190,8 +205,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
       Expand(
         Seq(Seq(a, b, c, a, b, 0L), Seq(a, b, c, a, nulStr, 1L), Seq(a, b, c, nulInt, nulStr, 3L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan3, expected3)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan3, expected3)
   }
 
   test("grouping_id") {
@@ -205,8 +221,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
       Expand(
         Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L), Seq(a, b, c, a, b, 0L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan, expected)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan, expected)
 
     // Cube
     val originalPlan2 = Aggregate(Seq(Cube(Seq(Seq(unresolved_a), Seq(unresolved_b)))),
@@ -218,8 +235,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
         Seq(Seq(a, b, c, a, b, 0L), Seq(a, b, c, a, nulStr, 1L),
           Seq(a, b, c, nulInt, b, 2L), Seq(a, b, c, nulInt, nulStr, 3L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan2, expected2)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan2, expected2)
 
     // Rollup
     val originalPlan3 = Aggregate(Seq(Rollup(Seq(Seq(unresolved_a), Seq(unresolved_b)))),
@@ -230,8 +248,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
       Expand(
         Seq(Seq(a, b, c, a, b, 0L), Seq(a, b, c, a, nulStr, 1L), Seq(a, b, c, nulInt, nulStr, 3L)),
         Seq(a, b, c, a, b, gid),
-        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))
-    checkAnalysis(originalPlan3, expected3)
+        Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+      mandatoryGroups = grandTotal)
+    checkGroupingAnalysis(originalPlan3, expected3)
   }
 
   test("filter with grouping function") {
@@ -248,8 +267,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
           Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L),
             Seq(a, b, c, a, b, 0L)),
           Seq(a, b, c, a, b, gid),
-          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))))
-    checkAnalysis(originalPlan, expected)
+          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+        mandatoryGroups = grandTotal)))
+    checkGroupingAnalysis(originalPlan, expected)
 
     val originalPlan2 = Filter(Grouping(unresolved_a) === 0,
       Aggregate(Seq(unresolved_a), Seq(UnresolvedAlias(count(unresolved_b))), r1))
@@ -268,8 +288,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
           Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L),
             Seq(a, b, c, a, b, 0L)),
           Seq(a, b, c, a, b, gid),
-          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))))
-    checkAnalysis(originalPlan3, expected3)
+          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+        mandatoryGroups = grandTotal)))
+    checkGroupingAnalysis(originalPlan3, expected3)
 
     val originalPlan4 = Filter(GroupingID(Seq(unresolved_a)) === 1,
       Aggregate(Seq(unresolved_a), Seq(UnresolvedAlias(count(unresolved_b))), r1))
@@ -472,8 +493,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
           Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L),
             Seq(a, b, c, a, b, 0L)),
           Seq(a, b, c, a, b, gid),
-          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))))
-    checkAnalysis(originalPlan, expected)
+          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+        mandatoryGroups = grandTotal)))
+    checkGroupingAnalysis(originalPlan, expected)
 
     val originalPlan2 = Sort(Seq(SortOrder(Grouping(unresolved_a), Ascending)), true,
       Aggregate(Seq(unresolved_a), Seq(unresolved_a, UnresolvedAlias(count(unresolved_b))), r1))
@@ -494,8 +516,9 @@ class ResolveGroupingAnalyticsSuite extends AnalysisTest {
           Seq(Seq(a, b, c, nulInt, nulStr, 3L), Seq(a, b, c, a, nulStr, 1L),
             Seq(a, b, c, a, b, 0L)),
           Seq(a, b, c, a, b, gid),
-          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)))))
-    checkAnalysis(originalPlan3, expected3)
+          Project(Seq(a, b, c, a.as("a"), b.as("b")), r1)),
+        mandatoryGroups = grandTotal)))
+    checkGroupingAnalysis(originalPlan3, expected3)
 
     val originalPlan4 = Sort(
       Seq(SortOrder(GroupingID(Seq(unresolved_a)), Ascending)), true,

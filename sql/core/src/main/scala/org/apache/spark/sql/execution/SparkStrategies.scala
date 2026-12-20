@@ -620,13 +620,10 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    */
   object Aggregation extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-      case PhysicalAggregation(keys, functions, results,
-          org.apache.spark.sql.catalyst.optimizer.MandatoryGroups(groups, input)) =>
-        AggUtils.planWithMandatoryGroups(keys, functions, results, planLater(input), groups)
-
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
         if !aggExpressions.exists(ae => ae.aggregateFunction.isInstanceOf[PythonUDAF] ||
           ae.aggregateFunction.isInstanceOf[PythonAggregate]) =>
+        val mandatoryGroups = plan.asInstanceOf[Aggregate].mandatoryGroups
         val (functionsWithDistinct, functionsWithoutDistinct) =
           aggExpressions.partition(_.isDistinct)
         def evalDistinctChildren(ae: aggregate.AggregateExpression): Seq[Expression] = {
@@ -661,7 +658,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
               normalizedGroupingExpressions,
               aggExpressions,
               resultExpressions,
-              planLater(child))
+              planLater(child),
+              mandatoryGroups)
           } else {
             // functionsWithDistinct is guaranteed to be non-empty. Even though it may contain
             // more than one DISTINCT aggregate function, all of those functions will have the
@@ -692,7 +690,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
               distinctExpressions,
               normalizedNamedDistinctExpressions,
               resultExpressions,
-              planLater(child))
+              planLater(child),
+              mandatoryGroups)
           }
 
         aggregateOperator

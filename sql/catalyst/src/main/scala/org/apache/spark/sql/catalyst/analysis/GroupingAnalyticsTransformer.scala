@@ -124,10 +124,21 @@ object GroupingAnalyticsTransformer extends SQLConfHelper with AliasHelper {
         gid = gid
       )
 
+      // Reuse Expand's exact bit mask and duplicate-set position for each empty set.
+      val mandatoryGroups = if (!child.isStreaming &&
+          conf.getConf(SQLConf.LOWER_EMPTY_GROUPING_SET_TO_GLOBAL_AGGREGATE)) {
+        selectedGroupByExpressions.zip(expand.projections).collect {
+          case (set, projection) if set.isEmpty => projection.takeRight(groupingAttributes.size)
+        }
+      } else {
+        Nil
+      }
+
       Aggregate(
         groupingExpressions = groupingAttributes,
         aggregateExpressions = aggregations,
-        child = expand
+        child = expand,
+        mandatoryGroups = mandatoryGroups
       )
     }
   }

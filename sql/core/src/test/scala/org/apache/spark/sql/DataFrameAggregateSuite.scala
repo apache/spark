@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, Kll
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
-import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{FileSourceScanExec, RangeExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
@@ -182,6 +182,43 @@ class DataFrameAggregateSuite extends SharedSparkSession
         """SELECT a, grouping_id(), count(*), sum(x) FROM VALUES
           | (CAST(NULL AS INT), 1), (2, 3) AS t(a, x) GROUP BY ROLLUP(a)""".stripMargin),
         Seq(Row(null, 0L, 1L, 1L), Row(2, 0L, 1L, 3L), Row(null, 1L, 2L, 4L)))
+    }
+  }
+
+  test("GH-61334: seed grand totals after distinct aggregation without rescanning input") {
+    withSQLConf(
+        SQLConf.LOWER_EMPTY_GROUPING_SET_TO_GLOBAL_AGGREGATE.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      for (extra <- Seq("sum(id)", "sum(DISTINCT id)", "sum(DISTINCT id) FILTER (WHERE id > 0)")) {
+        val df = sql(
+          s"""SELECT k, count(DISTINCT k), $extra
+             |FROM (SELECT id, id % 2 AS k FROM range(0, 4, 1, 2))
+             |GROUP BY ROLLUP(k)""".stripMargin)
+        checkAnswer(df, Seq(Row(0L, 1L, 2L), Row(1L, 1L, 4L), Row(null, 2L, 6L)))
+        assert(collect(df.queryExecution.executedPlan) { case r: RangeExec => r }.size == 1)
+      }
+    }
+  }
+
+  test("GH-61334: empty distinct groups retain aggregate defaults and duplicate positions") {
+    withSQLConf(SQLConf.LOWER_EMPTY_GROUPING_SET_TO_GLOBAL_AGGREGATE.key -> "true") {
+      for (predicate <- Seq("false", "id < 0")) {
+        checkAnswer(sql(
+          s"""SELECT count(DISTINCT id), sum(DISTINCT id % 2), count(*),
+             | count(DISTINCT 1) FILTER (WHERE id > 0)
+             |FROM range(10) WHERE $predicate GROUP BY GROUPING SETS ((id), (), ())""".stripMargin),
+          Seq.fill(2)(Row(0L, null, 0L, 0L)))
+      }
+    }
+  }
+
+  test("GH-61334: preserve mandatory groups when bypassing partial aggregation") {
+    withSQLConf(
+        SQLConf.LOWER_EMPTY_GROUPING_SET_TO_GLOBAL_AGGREGATE.key -> "true",
+        SQLConf.BYPASS_PARTIAL_AGGREGATION.key -> "true") {
+      checkAnswer(sql("SELECT count(*) FROM range(0) GROUP BY ROLLUP(id)"), Row(0L))
+      checkAnswer(sql("SELECT id FROM range(0) GROUP BY ROLLUP(id) HAVING grouping_id() = 0"),
+        Seq.empty)
     }
   }
 
