@@ -243,10 +243,9 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
   // Finds for a column name the field that `table.schema.find(f => conf.resolver(f.name, name))`
-  // finds, without a scan of the schema per name, so that looking up every column of a wide table
-  // takes time linear in its width. The first lookup groups the fields by a key that two names
-  // share whenever the resolver matches them, and the resolver then picks the first match in the
-  // group of the name.
+  // finds, without a scan of the whole schema per name: the first lookup groups the fields by a key
+  // that two names share whenever the resolver matches them, and the resolver then picks the first
+  // match in the group of the name.
   private class CatalogFieldLookup(table: CatalogTable) {
     private lazy val resolver = conf.resolver
     private lazy val fieldsByKey = table.schema.fields.toSeq.groupBy(f => key(f.name))

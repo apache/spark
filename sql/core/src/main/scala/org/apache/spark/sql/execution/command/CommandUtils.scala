@@ -490,9 +490,10 @@ object CommandUtils extends Logging {
   // uncaches plans that reference the provided table/view by plan
   // if the passed relation is a DSv2 relation without time travel,
   // this method invalidates all cache entries for the given table by name (including time travel)
-  // if the passed relation reads a V1 data source table and `cascade` is true, this method also
-  // uncaches the plans that read the same catalog table, such as plans analyzed with other
-  // CHAR/VARCHAR typing, which do not match by plan
+  // if the passed relation is a direct read of a table's LogicalRelation, as for a V1 data source
+  // table or a converted Hive table, not a view, and `cascade` is true, this method also uncaches
+  // the plans that read the same catalog table, such as plans analyzed with other CHAR/VARCHAR
+  // typing, which do not match by plan
   def uncacheTableOrView(
       sparkSession: SparkSession,
       relation: LogicalPlan,
@@ -525,9 +526,10 @@ object CommandUtils extends Logging {
   // recaches all plans that reference the provided table/view by plan
   // if the passed relation is a DSv2 relation without time travel,
   // this method recaches all cache entries for the given table by name (including time travel)
-  // if the passed relation reads a V1 data source table, this method also recaches the plans that
-  // read the same catalog table, such as plans analyzed with other CHAR/VARCHAR typing, which do
-  // not match by plan
+  // if the passed relation is a direct read of a table's LogicalRelation, as for a V1 data source
+  // table or a converted Hive table, not a view, this method also recaches the plans that read the
+  // same catalog table, such as plans analyzed with other CHAR/VARCHAR typing, which do not match
+  // by plan
   def recacheTableOrView(sparkSession: SparkSession, relation: LogicalPlan): Unit = {
     EliminateSubqueryAliases(relation) match {
       case r @ ExtractV2CatalogAndIdentifier(catalog, ident) if r.timeTravelSpec.isEmpty =>
@@ -541,10 +543,11 @@ object CommandUtils extends Logging {
   }
 
   /**
-   * Extracts the [[LogicalRelation]] of a V1 data source table from a resolved read of the table
-   * without its subquery aliases: the relation itself, or the relation under the read-side
-   * CHAR/VARCHAR padding projection that ApplyCharTypePadding adds, which keeps one column per
-   * column of the relation. A view, or any other plan, does not match.
+   * Extracts the [[LogicalRelation]] of a catalog table, such as a V1 data source table or a
+   * converted Hive table, from a resolved read of the table without its subquery aliases: the
+   * relation itself, or the relation under the read-side CHAR/VARCHAR padding projection that
+   * ApplyCharTypePadding adds, which keeps one column per column of the relation. A view, or any
+   * other plan, does not match.
    */
   private object DataSourceTableRead {
     def unapply(plan: LogicalPlan): Option[LogicalRelation] = plan match {
