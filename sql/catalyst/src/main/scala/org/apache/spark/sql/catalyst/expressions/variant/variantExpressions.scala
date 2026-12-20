@@ -946,10 +946,11 @@ case object VariantGet {
 
   /**
    * Whether a cast from a variant object to `mapType` applies `spark.sql.mapKeyDedupPolicy` to its
-   * result, see `buildMap`.
+   * result, see `buildMap`. `allowDuplicateMapKeys` is the value of
+   * `spark.sql.legacy.castMapAllowDuplicateKeys`.
    */
-  def deduplicatesMapKeys(mapType: MapType, castArgs: VariantCastArgs): Boolean =
-    !castArgs.allowDuplicateMapKeys && (mapType.keyType match {
+  def deduplicatesMapKeys(mapType: MapType, allowDuplicateMapKeys: Boolean): Boolean =
+    !allowDuplicateMapKeys && (mapType.keyType match {
       case s: StringType => !s.supportsBinaryEquality
       case _ => false
     })
@@ -967,7 +968,7 @@ case object VariantGet {
       values: Array[_],
       mapType: MapType,
       castArgs: VariantCastArgs): Any = {
-    if (deduplicatesMapKeys(mapType, castArgs)) {
+    if (deduplicatesMapKeys(mapType, castArgs.allowDuplicateMapKeys)) {
       try {
         new ArrayBasedMapBuilder(mapType.keyType, mapType.valueType)
           .from(new GenericArrayData(keys), new GenericArrayData(values))

@@ -358,9 +358,11 @@ private[this] final class MapReader(
   // A key collation without binary equality can make two field names equal, and the map then
   // applies `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`. Its LAST_WIN keeps the first
   // of the keys, so the fields go in the order of the variant object, sorted by name, as for a
-  // cast after a scan that reads the whole variant. Unlike an invalid cast, a duplicate key fails
-  // the read at once, also with `spark.sql.variant.pushVariantIntoScan.deferCastError`.
-  private[this] val sortFields = VariantGet.deduplicatesMapKeys(targetType, castArgs)
+  // cast after a scan that reads the whole variant. As the scan does not defer a duplicate key
+  // error, `PushVariantIntoScan` does not push a strict cast to such a map when it defers cast
+  // errors.
+  private[this] val sortFields =
+    VariantGet.deduplicatesMapKeys(targetType, castArgs.allowDuplicateMapKeys)
 
   override def readFromTyped(row: InternalRow, topLevelMetadata: Array[Byte]): Any = {
     if (schema.objectSchema == null) return invalidCast(row, topLevelMetadata)

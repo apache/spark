@@ -283,12 +283,22 @@ class VariantInRelation {
     map.getOrElseUpdate(field, idx)
   }
 
+  private lazy val allowDuplicateMapKeys =
+    SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
+
   // The Parquet variant readers cannot produce a FILE, so an extraction whose type contains one
-  // reads the whole variant and is evaluated above the scan, in `VariantGet.cast`. The same check
-  // is applied in `collectRequestedFields` and `rewriteExpr`, as the rewrite looks up the field
-  // that collection requested.
-  private def isPushableTarget(dataType: DataType): Boolean =
-    !dataType.existsRecursively(_.isInstanceOf[FileType])
+  // reads the whole variant and is evaluated above the scan, in `VariantGet.cast`. So does a
+  // strict extraction whose type contains a map that fails on a duplicate key, see
+  // `VariantGet.buildMap`, when cast errors are deferred: the deferral covers only an invalid
+  // cast, so in the scan the error would also fail rows that the query does not cast. The same
+  // check is applied in `collectRequestedFields` and `rewriteExpr`, as the rewrite looks up the
+  // field that collection requested.
+  private def isPushableTarget(dataType: DataType, failOnError: Boolean): Boolean =
+    !dataType.existsRecursively(_.isInstanceOf[FileType]) &&
+      !(failOnError && deferCastErrorEnabled && dataType.existsRecursively {
+        case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys)
+        case _ => false
+      })
 
   // Update `mapping` with any access to a variant. Add the requested fields of each variant and
   // potentially remove non-eligible variants.
@@ -298,9 +308,10 @@ class VariantInRelation {
   // the original struct value. This is not a big loss, because we need the full variant anyway.
   def collectRequestedFields(expr: Expression): Unit = expr match {
     case v@VariantGet(StructPathToVariant(fields), path, _, _, _, _)
-        if path.foldable && isPushableTarget(v.dataType) =>
+        if path.foldable && isPushableTarget(v.dataType, v.failOnError) =>
       addField(fields, RequestedVariantField(v))
-    case c@Cast(StructPathToVariant(fields), _, _, _) if isPushableTarget(c.dataType) =>
+    case c@Cast(StructPathToVariant(fields), _, _, _)
+        if isPushableTarget(c.dataType, c.evalMode != EvalMode.TRY) =>
       addField(fields, RequestedVariantField(c))
     case IsNotNull(StructPath(_, _)) | IsNull(StructPath(_, _)) =>
     case StructPath(attrId, path) =>
@@ -355,11 +366,12 @@ class VariantInRelation {
     // Rewrite patterns should be consistent with visit patterns in `collectRequestedFields`.
     expr.transformDown {
       case g@VariantGet(v@StructPathToVariant(fields), path, _, _, _, _)
-          if path.foldable && isPushableTarget(g.dataType) =>
+          if path.foldable && isPushableTarget(g.dataType, g.failOnError) =>
         // Rewrite the attribute in advance, rather than depending on the last branch to rewrite it.
         // Ww need to avoid the `v@StructPathToVariant(fields)` branch to rewrite the child again.
         accessRequestedField(fields, RequestedVariantField(g), rewriteAttribute(v))
-      case c@Cast(v@StructPathToVariant(fields), _, _, _) if isPushableTarget(c.dataType) =>
+      case c@Cast(v@StructPathToVariant(fields), _, _, _)
+          if isPushableTarget(c.dataType, c.evalMode != EvalMode.TRY) =>
         accessRequestedField(fields, RequestedVariantField(c), rewriteAttribute(v))
       case i@IsNotNull(StructPath(_, _)) => rewriteAttribute(i)
       case i@IsNull(StructPath(_, _)) => rewriteAttribute(i)

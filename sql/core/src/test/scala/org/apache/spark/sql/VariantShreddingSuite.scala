@@ -108,6 +108,17 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
       || ex.getCause.getCause.getMessage.contains(msg))
   }
 
+  // Whether the scan reads a map out of the variant for `expr`, as it does when the extraction to a
+  // map is pushed into it.
+  def readsMapInScan(path: File, expr: String): Boolean =
+    read(path).selectExpr(expr).queryExecution.optimizedPlan.collectFirst {
+      case r: LogicalRelation => r.output.exists(_.dataType match {
+        case s: StructType if VariantMetadata.isVariantStruct(s) =>
+          s.fields.exists(_.dataType.isInstanceOf[MapType])
+        case _ => false
+      })
+    }.contains(true)
+
   testWithTempPath("scalar types rebuild") { path =>
     val scalarTypes = Array(
       BooleanType, ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType,
@@ -398,12 +409,7 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     val strict = Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')")
     val nonStrict = Seq(s"try_cast(v as $mapType)", s"try_variant_get(v, '$$', '$mapType')")
     // The scan reads the map from the shredded object only when the cast is pushed into it.
-    (strict ++ nonStrict).foreach { expr =>
-      val pushed = read(path).selectExpr(expr).queryExecution.optimizedPlan.collectFirst {
-        case r: LogicalRelation => r.output.exists(a => VariantMetadata.isVariantStruct(a.dataType))
-      }
-      assert(pushed.contains(isPushEnabled), expr)
-    }
+    (strict ++ nonStrict).foreach(expr => assert(readsMapInScan(path, expr) == isPushEnabled, expr))
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       strict.foreach(checkException(path, _, "DUPLICATED_MAP_KEY"))
       nonStrict.foreach(checkExpr(path, _, null, Map("a" -> 3, "b" -> 4)))
@@ -422,6 +428,31 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       checkExpr(path, "cast(v as map<string, int>)", Map("A" -> 2, "a" -> 1),
         Map("a" -> 3, "b" -> 4))
+    }
+  }
+
+  testWithTempPath("SPARK-62948: deferred cast errors and a map with collated keys") { path =>
+    // {"a":1,"A":2}, whose keys are equal under UTF8_LCASE, and {"a":3,"b":4}.
+    writeRows(path, "v struct<metadata binary, value binary, typed_value struct<" +
+      "a struct<value binary, typed_value int>>>",
+      Row(metadata(Seq("a", "A")), shreddedValue("""{"A": 2}""", Seq("a", "A")),
+        Row(Row(null, 1))),
+      Row(metadata(Seq("a", "b")), shreddedValue("""{"b": 4}""", Seq("a", "b")),
+        Row(Row(null, 3))))
+    val mapType = "map<string collate utf8_lcase, int>"
+    val strict = Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')")
+    withSQLConf(
+      SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true",
+      SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      // The scan would raise a duplicate key error also for the rows the query does not cast, so
+      // the strict casts are not pushed into it, while the TRY cast is.
+      strict.foreach(expr => assert(!readsMapInScan(path, expr), expr))
+      assert(readsMapInScan(path, s"try_cast(v as $mapType)") == isPushEnabled)
+      strict.foreach { expr =>
+        checkExpr(path, s"case when variant_get(v, '$$.b', 'int') is not null then $expr end",
+          null, Map("a" -> 3, "b" -> 4))
+        checkException(path, expr, "DUPLICATED_MAP_KEY")
+      }
     }
   }
 }
