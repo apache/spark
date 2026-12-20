@@ -981,6 +981,12 @@ final class GapFillNeighborsWindowFunctionFrame(
   private[this] val last = new Array[Any](numColumns)
 
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    // After the last row of a partition, the iterator one row ahead has read every row, so it holds
+    // no spill reader. A partition left before its last row still has one, so it is closed here.
+    ahead match {
+      case closeable: Closeable => closeable.close()
+      case _ =>
+    }
     ahead = rows.generateIterator()
     if (ahead.hasNext) {
       ahead.next()
