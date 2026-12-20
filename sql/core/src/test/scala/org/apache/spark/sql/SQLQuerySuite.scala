@@ -5993,6 +5993,39 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       }
     }
   }
+
+  test("SPARK-62964: signed zero array literals in subexpression elimination") {
+    withTempView("t") {
+      sql("""
+        |CREATE OR REPLACE TEMP VIEW t AS
+        |SELECT id, IF(id = 0, CAST(NULL AS DOUBLE), CAST(id AS DOUBLE)) AS y
+        |FROM range(2)
+        |""".stripMargin)
+      def arr(zero: String): String =
+        s"CAST(coalesce(IF(y IS NULL, NULL, array(y)), array($zero)) AS STRING)"
+      Seq("true", "false").foreach { wholeStage =>
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+          checkAnswer(
+            sql(s"""
+              |SELECT id,
+              |       concat(${arr("-0.0D")}, '|', ${arr("0.0D")}) AS a,
+              |       concat(${arr("0.0D")}, '|', ${arr("-0.0D")}) AS b
+              |FROM t
+              |""".stripMargin),
+            Row(0L, "[-0.0]|[0.0]", "[0.0]|[-0.0]") :: Row(1L, "[1.0]|[1.0]", "[1.0]|[1.0]") :: Nil)
+          checkAnswer(
+            sql(s"""
+              |SELECT id FROM t
+              |WHERE concat(${arr("-0.0D")}, ${arr("0.0D")}) = '[-0.0][0.0]'
+              |  AND concat(${arr("0.0D")}, ${arr("-0.0D")}) = '[0.0][-0.0]'
+              |""".stripMargin),
+            Row(0L) :: Nil)
+        }
+      }
+    }
+  }
 }
 
 case class Foo(bar: Option[String])
