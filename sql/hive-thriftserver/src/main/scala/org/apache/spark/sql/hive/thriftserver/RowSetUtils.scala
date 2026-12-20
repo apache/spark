@@ -26,7 +26,7 @@ import org.apache.hive.service.rpc.thrift._
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.HiveResult._
-import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DoubleType, FloatType, GeographyType, GeometryType, IntegerType, LongType, ShortType, StringType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DoubleType, FloatType, GeographyType, GeometryType, IntegerType, LongType, ShortType, StringType, UuidType}
 
 object RowSetUtils {
 
@@ -147,12 +147,11 @@ object RowSetUtils {
             // types that reach this branch do not use the `nested` flag in `toHiveString`. Now,
             // Geospatial types use it for wrapping EWKT in quotes when nested = true, so we need
             // to set `nested` here to false to avoid spurious quotes for standalone geo values.
-            // String types need the same treatment: the fast path above matches only the
-            // default-collation StringType singleton, so CHAR/VARCHAR and collated strings land
-            // here and would otherwise be rendered as "value" instead of value.
+            // UUID and string types other than the default-collation StringType singleton
+            // also land here and would otherwise be rendered as "value" instead of value.
             val nested = typ match {
               case _: GeometryType | _: GeographyType => false
-              case _: StringType => false
+              case _: StringType | UuidType => false
               case _ => true
             }
             toHiveString((row.get(ordinal), typ), nested, timeFormatters, binaryFormatter)

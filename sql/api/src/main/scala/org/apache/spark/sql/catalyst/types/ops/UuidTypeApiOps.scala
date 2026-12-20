@@ -34,6 +34,8 @@ private[spark] class UuidTypeApiOps extends TypeApiOps {
 
   override def getEncoder: AgnosticEncoder[_] = UuidEncoder
 
+  override def thriftTypeName: Option[String] = Some("STRING_TYPE")
+
   override def formatExternal(value: Any): Option[String] =
     Some(value.asInstanceOf[UUID].toString)
 
