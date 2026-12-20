@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.{Ascending, CreateNamedStruct, 
   OuterReference, PlanExpression, Rand, SortOrder, SubqueryExpression, VariableReference}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, Sort, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, RebalancePartitions, RepartitionOperation, Sort, Union}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecution}
 import org.apache.spark.sql.execution.datasources.FileScanRDD
@@ -3904,6 +3904,15 @@ class SubquerySuite extends SharedSparkSession
           "SELECT store_id AS s, s + 1 AS t, rank() OVER (ORDER BY store_id) AS r " +
             "FROM hav_orders GROUP BY store_id ORDER BY status, r",
           "SELECT store_id, hav_plus_one(store_id) AS p FROM hav_orders GROUP BY store_id " +
+            "ORDER BY status, store_id",
+          // A partitioning hint in the SELECT clause puts a repartition over the query block.
+          "SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id " +
+            "ORDER BY status, store_id",
+          "SELECT /*+ COALESCE(1) */ store_id FROM hav_orders GROUP BY store_id " +
+            "HAVING count(*) > 0 SORT BY status, store_id",
+          "SELECT /*+ REPARTITION_BY_RANGE(2, store_id), REBALANCE */ DISTINCT store_id " +
+            "FROM hav_orders GROUP BY store_id ORDER BY status, store_id",
+          "(SELECT /*+ REPARTITION(2, store_id) */ store_id FROM hav_orders GROUP BY store_id) " +
             "ORDER BY status, store_id")
         def grouped: DataFrame = spark.table("hav_orders").groupBy("store_id").count()
         val distinctQuery = "SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id"
@@ -3925,10 +3934,15 @@ class SubquerySuite extends SharedSparkSession
           "SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status",
           "SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY store_id SORT BY status",
           "SELECT store_id FROM hav_orders GROUP BY store_id CLUSTER BY status",
-          "SELECT store_id FROM hav_orders GROUP BY store_id |> ORDER BY status, store_id")
+          "SELECT store_id FROM hav_orders GROUP BY store_id |> ORDER BY status, store_id",
+          // The repartition of a DISTRIBUTE BY, unlike that of a hint, ends the query block.
+          "(SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY store_id) " +
+            "ORDER BY status, store_id")
         def resolvedDataFrames(singlePassResolverEnabled: Boolean): Seq[DataFrame] = Seq(
           grouped.repartition(col("status")).select("store_id"),
           grouped.repartition(2).orderBy(col("status"), col("store_id")).select("store_id"),
+          grouped.hint("repartition", 2).orderBy(col("status"), col("store_id"))
+            .select("store_id"),
           grouped.select("store_id").filter(col("status") === "open"),
           grouped.select("store_id").orderBy(col("status"), col("store_id")),
           grouped.filter(col("count") > 0).select("store_id")
@@ -3955,7 +3969,9 @@ class SubquerySuite extends SharedSparkSession
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString,
             // Without the single-pass resolver, compare both analyzers in a dual run.
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+            // The REBALANCE hint builds a repartition only with adaptive execution.
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
             def checkRejected(clue: String, error: Exception, withoutVariable: Exception): Unit = {
               // The query fails as if no variable `status` existed. The single-pass resolver does
               // not support some of these queries, such as one that calls a SQL function.
@@ -4012,12 +4028,20 @@ class SubquerySuite extends SharedSparkSession
             SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key -> "true",
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString,
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
             rejectedQueries.foreach { query =>
               val clue = s"$query (single-pass: $singlePassResolverEnabled)"
               try {
                 val df = sql(query)
                 assert(hasVariableReference(df), clue)
+                if (query.contains("/*+")) {
+                  // The hints build a repartition between the ORDER BY and the aggregation.
+                  assert(df.queryExecution.analyzed.exists {
+                    case _: RepartitionOperation | _: RebalancePartitions => true
+                    case _ => false
+                  }, s"$clue\n${df.queryExecution.analyzed}")
+                }
                 if (!singlePassResolverEnabled) {
                   assert(storeIds(df) == Seq(1, 2, 3), clue)
                 }
@@ -4147,6 +4171,21 @@ class SubquerySuite extends SharedSparkSession
           val sortByIdentifier = sql(s"SELECT east FROM $onePivot SORT BY year, IDENTIFIER(pcol)")
           assert(hasVariableReference(sortByIdentifier))
           assert(sortByIdentifier.collect().toSet == Set(Row("a"), Row("c")))
+          // A FROM clause with no SELECT puts the ORDER BY or SORT BY directly on that Aggregate.
+          val pivotRows = Seq(Row(2024, "a", "b"), Row(2025, "c", null))
+          Seq("ORDER BY", "SORT BY").foreach { clause =>
+            val query = s"FROM $onePivot $clause year, region"
+            val df = sql(query)
+            val sortChildren = df.queryExecution.analyzed.collect { case s: Sort => s.child }
+            assert(sortChildren.size == 1 && sortChildren.head.isInstanceOf[Aggregate],
+              s"$query\n${df.queryExecution.analyzed}")
+            assert(hasVariableReference(df), query)
+            if (clause == "ORDER BY") {
+              checkAnswer(df, pivotRows)
+            } else {
+              assert(df.collect().toSet == pivotRows.toSet, query)
+            }
+          }
 
           // The resolution of QUALIFY rebuilds the operators below it, down to the PIVOT.
           val qualify = "SELECT year, east, west, rank() OVER (ORDER BY year) AS r FROM %s " +

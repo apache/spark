@@ -455,8 +455,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    * That is the default. This returns `fallback` instead, if it is defined, as before Spark 4.5,
    * when `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true, or when
    * `aggregateOwnsTriedColumns` is false because the Aggregate that marked `column` is not the
-   * query block's own, such as the Aggregate of a PIVOT relation below a WHERE (see
-   * `ColumnResolutionHelper.PIVOT_RELATION`).
+   * query block's own, such as the Aggregate of a PIVOT relation below a WHERE, an ORDER BY or a
+   * SORT BY (see `ColumnResolutionHelper.PIVOT_RELATION`).
    */
   private def resolveAggregateInputColumnByFallback(
       column: Expression,
@@ -673,9 +673,9 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   }
 
   /**
-   * `resolveColsLastResort` for a condition directly on the Aggregate of a PIVOT relation, which
-   * is not the Aggregate of the query block, so a name that it marks as neither grouped nor
-   * aggregated still resolves to an outer column or a variable (see
+   * `resolveColsLastResort` for a condition or an ordering directly on the Aggregate of a PIVOT
+   * relation, which is not the Aggregate of the query block, so a name that it marks as neither
+   * grouped nor aggregated still resolves to an outer column or a variable (see
    * `resolveAggregateInputColumnByFallback`).
    */
   protected def resolveColsLastResortOverPivotRelation(e: Expression): Expression = {
@@ -1081,6 +1081,18 @@ object ColumnResolutionHelper {
   val QUERY_BLOCK_ORDER_BY: TreeNodeTag[Unit] = TreeNodeTag[Unit]("queryBlockOrderBy")
 
   /**
+   * Marks a Sort that the SQL parser marks with `QUERY_BLOCK_ORDER_BY` and builds directly on the
+   * hints of a SELECT clause, such as a REPARTITION hint. These hints wrap the whole query
+   * specification, HAVING, SELECT DISTINCT and QUALIFY included, so the Repartition,
+   * RepartitionByExpression and RebalancePartitions that the partitioning hints become are a chain
+   * directly below the Sort, above the rest of its query block. A repartition below another Sort,
+   * such as a DISTRIBUTE BY at the end of a parenthesized query, or a DataFrame `repartition` or
+   * `hint`, ends the query block of the Aggregate.
+   */
+  val QUERY_BLOCK_ORDER_BY_OVER_HINTS: TreeNodeTag[Unit] =
+    TreeNodeTag[Unit]("queryBlockOrderByOverHints")
+
+  /**
    * Marks the plan that the SQL parser builds for a PIVOT clause, such as one in a FROM clause.
    * A PIVOT is a relation of its query block, and the Aggregates that its analysis builds (see
    * `PivotTransformer`) are not the query block's. The rule `ResolvePivot` keeps the mark on the
@@ -1106,21 +1118,36 @@ object ColumnResolutionHelper {
 
   /**
    * Returns the Aggregate of the query block of `sort`, if the Sort reaches it only through
-   * operators that the query block adds above its Aggregate: a HAVING or QUALIFY filter, SELECT
-   * DISTINCT, a Window, a Generate and, for an ORDER BY of the SQL query block
-   * (`QUERY_BLOCK_ORDER_BY`), a Project. Any other operator, such as a DataFrame `select`, a
-   * DISTRIBUTE BY, a repartition, a pipe operator, a subquery alias or a PIVOT in the FROM
-   * clause (`PIVOT_RELATION`), ends the query block.
+   * operators that the query block adds above its Aggregate: any Filter, such as a HAVING or
+   * QUALIFY filter or a DataFrame `filter`, SELECT DISTINCT, a Window, a Generate and, for an
+   * ORDER BY of the SQL query block (`QUERY_BLOCK_ORDER_BY`), a Project. For an ORDER BY of the
+   * SQL query block directly on the hints of its SELECT clause (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`),
+   * it first passes the repartitions that these hints build. Any other operator, such as a
+   * DataFrame `select`, a DISTRIBUTE BY, any other repartition, a pipe operator, a subquery alias
+   * or a PIVOT in the FROM clause (`PIVOT_RELATION`), ends the query block.
    */
   def aggregateOfQueryBlock(sort: Sort): Option[Aggregate] =
     aggregateOfQueryBlock(
-      sort.child, throughProjects = sort.getTagValue(QUERY_BLOCK_ORDER_BY).isDefined)
+      sort.child,
+      throughProjects = sort.getTagValue(QUERY_BLOCK_ORDER_BY).isDefined,
+      throughHintRepartitions = sort.getTagValue(QUERY_BLOCK_ORDER_BY_OVER_HINTS).isDefined)
 
   /**
    * See `aggregateOfQueryBlock(Sort)`. `throughProjects` is whether every Project below `plan`
-   * belongs to the query block of the Aggregate.
+   * belongs to the query block of the Aggregate, and `throughHintRepartitions` is whether the
+   * chain of repartitions at the top of `plan` is the one that the hints of a SELECT clause build
+   * (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`).
    */
-  def aggregateOfQueryBlock(plan: LogicalPlan, throughProjects: Boolean): Option[Aggregate] = {
+  def aggregateOfQueryBlock(
+      plan: LogicalPlan,
+      throughProjects: Boolean,
+      throughHintRepartitions: Boolean): Option[Aggregate] = {
+    def skipHintRepartitions(plan: LogicalPlan): LogicalPlan = plan match {
+      case repartition: Repartition => skipHintRepartitions(repartition.child)
+      case repartition: RepartitionByExpression => skipHintRepartitions(repartition.child)
+      case rebalance: RebalancePartitions => skipHintRepartitions(rebalance.child)
+      case other => other
+    }
     def find(plan: LogicalPlan): Option[Aggregate] = plan match {
       case pivot if isPivotRelation(pivot) => None
       case aggregate: Aggregate => Some(aggregate)
@@ -1131,7 +1158,7 @@ object ColumnResolutionHelper {
       case generate: Generate => find(generate.child)
       case _ => None
     }
-    find(plan)
+    find(if (throughHintRepartitions) skipHintRepartitions(plan) else plan)
   }
 
   /**

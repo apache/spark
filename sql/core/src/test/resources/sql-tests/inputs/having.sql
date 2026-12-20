@@ -177,12 +177,18 @@ CREATE OR REPLACE TEMPORARY FUNCTION hav_plus_one(x INT) RETURNS INT RETURN x + 
 SELECT store_id, hav_plus_one(store_id) AS p FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 -- An ORDER BY name that an IDENTIFIER clause builds from a variable.
 SELECT store_id AS s FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY store_id, IDENTIFIER(colname);
--- Valid: a qualified variable, a selected column under SELECT DISTINCT, and DISTRIBUTE BY and a
--- pipe ORDER BY, which resolve the name to the variable.
+-- A partitioning hint in the SELECT clause puts a repartition over the query block.
+SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT /*+ COALESCE(1) */ store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 SORT BY status, store_id;
+(SELECT /*+ REPARTITION_BY_RANGE(2, store_id) */ store_id FROM hav_orders GROUP BY store_id) ORDER BY status, store_id;
+-- Valid: a qualified variable, a selected column under SELECT DISTINCT, and DISTRIBUTE BY, also
+-- at the end of a parenthesized query before an ORDER BY, and a pipe ORDER BY, which resolve the
+-- name to the variable.
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id;
 SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY system.session.status, store_id;
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY store_id;
 SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status;
+(SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY store_id) ORDER BY status, store_id;
 SELECT store_id FROM hav_orders GROUP BY store_id |> ORDER BY status, store_id;
 
 -- The legacy behavior resolves these names to the outer column, function parameter or variable.
@@ -191,6 +197,7 @@ SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM ha
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open';
 SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
 SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1;

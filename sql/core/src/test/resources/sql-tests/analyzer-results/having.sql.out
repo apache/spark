@@ -1369,6 +1369,69 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 82,
+    "stopIndex" : 87,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT /*+ COALESCE(1) */ store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 SORT BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 98,
+    "stopIndex" : 103,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+(SELECT /*+ REPARTITION_BY_RANGE(2, store_id) */ store_id FROM hav_orders GROUP BY store_id) ORDER BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 103,
+    "stopIndex" : 108,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id
 -- !query analysis
 Sort [store_id#x ASC NULLS FIRST], true
@@ -1420,6 +1483,20 @@ RepartitionByExpression [variablereference(system.session.status='open')]
             +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
                +- SubqueryAlias t
                   +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+(SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY store_id) ORDER BY status, store_id
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
++- RepartitionByExpression [store_id#x]
+   +- Aggregate [store_id#x], [store_id#x]
+      +- SubqueryAlias hav_orders
+         +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+            +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+               +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [order_id#x, store_id#x, status#x]
 
 
 -- !query
@@ -1497,6 +1574,20 @@ SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, stor
 -- !query analysis
 Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
 +- Distinct
+   +- Aggregate [store_id#x], [store_id#x]
+      +- SubqueryAlias hav_orders
+         +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])
+            +- Project [cast(order_id#x as int) AS order_id#x, cast(store_id#x as int) AS store_id#x, cast(status#x as string) AS status#x, cast(info#x as struct<status:string>) AS info#x]
+               +- Project [order_id#x, store_id#x, status#x, named_struct(status, status#x) AS info#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [order_id#x, store_id#x, status#x]
+
+
+-- !query
+SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query analysis
+Sort [variablereference(system.session.status='open') ASC NULLS FIRST, store_id#x ASC NULLS FIRST], true
++- Repartition 2, true
    +- Aggregate [store_id#x], [store_id#x]
       +- SubqueryAlias hav_orders
          +- View (`hav_orders`, [order_id#x, store_id#x, status#x, info#x])

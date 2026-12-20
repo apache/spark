@@ -1623,9 +1623,15 @@ class AstBuilder extends DataTypeAstBuilder
     }
   }
 
-  /** See [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY]]. */
-  private def withQueryBlockOrderByTag(sort: Sort): Sort = {
+  /**
+   * See [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY]] and
+   * [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS]].
+   */
+  private def withQueryBlockOrderByTag(sort: Sort, forPipeOperators: Boolean): Sort = {
     sort.setTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY, ())
+    if (!forPipeOperators && sort.child.isInstanceOf[UnresolvedHint]) {
+      sort.setTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS, ())
+    }
     sort
   }
 
@@ -1650,11 +1656,13 @@ class AstBuilder extends DataTypeAstBuilder
       !order.isEmpty && sort.isEmpty && distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.orderByClause
       withQueryBlockOrderByTag(
-        Sort(order.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = true, query))
+        Sort(order.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = true, query),
+        forPipeOperators)
     } else if (order.isEmpty && !sort.isEmpty && distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.sortByClause
       withQueryBlockOrderByTag(
-        Sort(sort.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = false, query))
+        Sort(sort.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = false, query),
+        forPipeOperators)
     } else if (order.isEmpty && sort.isEmpty && !distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.distributeByClause
       withRepartitionByExpression(ctx, expressionList(distributeBy), query)

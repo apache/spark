@@ -1248,8 +1248,10 @@ class ExpressionResolver(
    * clears the query block's [[Aggregate]]. SELECT DISTINCT clears it too, so above a
    * [[Distinct]] the scope of the [[Aggregate]] below it, which the current scope keeps until an
    * operator such as a [[Project]] replaces it ([[NameScope.getAggregateScopeBelowDistinct]]),
-   * stands in for it, as for a [[Sort]] over a [[Filter]] over SELECT DISTINCT. Other clauses,
-   * such as DISTRIBUTE BY, and a [[Sort]] over a DISTRIBUTE BY, a repartition or a pipe operator,
+   * stands in for it, as for a [[Sort]] over a [[Filter]] over SELECT DISTINCT. A [[Sort]] that
+   * the parser marks with [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS]] first passes
+   * the repartitions that the hints of the SELECT clause build. Other clauses, such as
+   * DISTRIBUTE BY, and a [[Sort]] over a DISTRIBUTE BY, any other repartition or a pipe operator,
    * keep that fallback.
    */
   private def isAggregateInputOwningClause: Boolean = {
@@ -1260,7 +1262,12 @@ class ExpressionResolver(
       case Sort(_, _, _: Distinct, _) => true
       case sort: Sort =>
         (hasAggregate || scopes.current.getAggregateScopeBelowDistinct.isDefined) &&
-          ColumnResolutionHelper.aggregateOfQueryBlock(sort.child, throughProjects = true).isDefined
+          ColumnResolutionHelper.aggregateOfQueryBlock(
+            sort.child,
+            throughProjects = true,
+            throughHintRepartitions = sort
+              .getTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS)
+              .isDefined).isDefined
       case _ => false
     }
   }
