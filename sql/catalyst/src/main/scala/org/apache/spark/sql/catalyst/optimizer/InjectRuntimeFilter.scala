@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, LOAD_FILE_CONTENT, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -195,20 +195,25 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
    * least one partition key for each per-partition threshold's worth of its size. Without a row
    * count, the per-partition expected number of items and number of bits are for a creation side
    * within that threshold. A bigger one gets them once for each threshold's worth of its size.
-   * With an expected false positive probability, the number of bits comes from it instead.
+   * With an expected false positive probability, the number of bits comes from it instead. With
+   * folding on and version 3 bloom filters, each bloom filter also folds to it.
    */
   private def perPartitionSizing(filterCreationSide: FilterCreationSide): PerPartitionSizing = {
     val threshold = math.max(1L,
       conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_CREATION_SIDE_THRESHOLD))
     val thresholds = ((filterCreationSide.sizeInBytes + threshold - 1) / threshold).max(1)
     val rowCount = filterCreationSide.rowCount
+    // Only version 3 keeps its expected false positive probability in a small filter.
+    val folds = conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FOLD_ENABLED) &&
+      conf.getConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION) == 3
     PerPartitionSizing(
       capped(rowCount.getOrElse(
         thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS))),
       Option.when(rowCount.isEmpty)(
         capped(thresholds * conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS))),
       conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_FPP),
-      capped(thresholds))
+      capped(thresholds),
+      folds)
   }
 
   private def capped(n: BigInt): Long = n.min(Long.MaxValue).longValue
@@ -415,7 +420,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
 
   private def isSimpleExpression(e: Expression): Boolean = {
     !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY,
-      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF)
+      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF, LOAD_FILE_CONTENT)
   }
 
   // A broadcast hash join can build only a side that its join type allows, and a hint can rule it

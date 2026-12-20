@@ -1,7 +1,6 @@
 ---
 layout: global
 title: ANSI Compliance
-displayTitle: ANSI Compliance
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -900,6 +899,7 @@ Below is a list of all the keywords in Spark SQL.
 |VAR|non-reserved|non-reserved|non-reserved|
 |VARIABLE|non-reserved|non-reserved|non-reserved|
 |VARIANT|non-reserved|non-reserved|reserved|
+|VECTOR|non-reserved|non-reserved|non-reserved|
 |VERSION|non-reserved|non-reserved|non-reserved|
 |VIEW|non-reserved|non-reserved|non-reserved|
 |VIEWS|non-reserved|non-reserved|non-reserved|

@@ -17,8 +17,11 @@
 
 package org.apache.spark.unsafe.types;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -303,7 +306,10 @@ public class UTF8StringSuite {
 
     assertEquals(fromString("1中文").toString(), fromString("1中文").trimAll().toString());
     assertEquals(fromString("1"), fromString("1\u0003").trimAll());
-    assertEquals(fromString("1"), fromString("1\u007F").trimAll());
+    assertEquals(fromString("1"), fromString("\u0000\u001F 1 \u0001").trimAll());
+    // DEL (U+007F) is not trimmed, as in String.trim().
+    assertEquals(fromString("1\u007F"), fromString("1\u007F").trimAll());
+    assertEquals(fromString("\u007F1"), fromString("\u007F1").trimAll());
 
     assertEquals(fromString("hello"), fromString("  hello ").trim());
     assertEquals(fromString("hello "), fromString("  hello ").trimLeft());
@@ -589,6 +595,38 @@ public class UTF8StringSuite {
     assertEquals(EMPTY_UTF8, e.substringSQL(-1207959552, -1207959552));
     assertEquals(fromString("pl"), e.substringSQL(-3, 2));
     assertEquals(EMPTY_UTF8, e.substringSQL(Integer.MIN_VALUE, 6));
+
+    // SPARK-62933: a length of Integer.MAX_VALUE runs to the end of the input from every
+    // position, Integer.MIN_VALUE included. It used to drop the last character there.
+    UTF8String multiByte = fromString("世界ab");
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    assertEquals(EMPTY_UTF8, EMPTY_UTF8.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE));
+    // Neighbouring positions and lengths keep their results.
+    assertEquals(e, e.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(multiByte, multiByte.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    assertEquals(fromString("examp"), e.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
+    assertEquals(fromString("世界"),
+      multiByte.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
+  }
+
+  @Test
+  public void substringOfTruncatedMultiByteSequence() {
+    // Each value is the first 2 bytes of a larger array, and its last byte is a lead byte that
+    // claims more bytes than remain. A substring must stop at the end of the value instead of
+    // copying the bytes that follow it in the array.
+    for (byte lead : new byte[]{(byte) 0xE0, (byte) 0xF0}) {
+      byte[] bytes = new byte[]{0x41, lead, 0x58, 0x59, 0x5A};
+      byte[] expected = new byte[]{0x41, lead};
+      UTF8String s = UTF8String.fromBytes(bytes, 0, 2);
+      assertArrayEquals(expected, s.substringSQL(Integer.MIN_VALUE, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected,
+        s.substringSQL(Integer.MIN_VALUE + 1, Integer.MAX_VALUE).getBytes());
+      assertArrayEquals(expected, s.substringSQL(1, 5).getBytes());
+      assertArrayEquals(expected, s.substring(0, s.numChars()).getBytes());
+      assertArrayEquals(new byte[]{lead}, s.substring(1, s.numChars()).getBytes());
+      assertEquals(EMPTY_UTF8, s.substring(2, 3));
+    }
   }
 
   @Test
@@ -946,6 +984,7 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1);
     inputToExpectedOutput.put("0", 0);
     inputToExpectedOutput.put("11111.1234567", 11111);
+    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1);
     inputToExpectedOutput.put(String.valueOf(Integer.MAX_VALUE), Integer.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Integer.MIN_VALUE), Integer.MIN_VALUE);
 
@@ -961,8 +1000,8 @@ public class UTF8StringSuite {
       assertEquals((int) entry.getValue(), intWrapper.value);
     }
 
-    List<String> negativeInputs =
-      Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890");
+    List<String> negativeInputs = Arrays.asList(
+      "", "  ", "null", "NULL", "\n", "~1212121", "12345678901234567890", "1\u007F", "\u007F1");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toInt(intWrapper), negativeInput);
@@ -977,6 +1016,7 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1L);
     inputToExpectedOutput.put("0", 0L);
     inputToExpectedOutput.put("1076753423.12345678901234567890", 1076753423L);
+    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1L);
     inputToExpectedOutput.put(String.valueOf(Long.MAX_VALUE), Long.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Long.MIN_VALUE), Long.MIN_VALUE);
 
@@ -993,7 +1033,7 @@ public class UTF8StringSuite {
     }
 
     List<String> negativeInputs = Arrays.asList("", "  ", "null", "NULL", "\n", "~1212121",
-        "1234567890123456789012345678901234");
+        "1234567890123456789012345678901234", "1\u007F", "\u007F1");
 
     for (String negativeInput : negativeInputs) {
       assertFalse(UTF8String.fromString(negativeInput).toLong(wrapper), negativeInput);
@@ -1631,5 +1671,32 @@ public class UTF8StringSuite {
       sb.appendCodePoint(i);
       assert(usb.build().equals(UTF8String.fromString(sb.toString())));
     }
+  }
+
+  @Test
+  public void hashCodeIsCachedAndStable() throws Exception {
+    // Repeated calls return the same value (the cache must not change it).
+    UTF8String s = fromString("hashcode-cache-test");
+    int h = s.hashCode();
+    assertEquals(h, s.hashCode());
+    assertEquals(h, s.hashCode());
+    // Equal strings built differently agree (consistency with equals).
+    assertEquals(h, fromBytes("hashcode-cache-test".getBytes(StandardCharsets.UTF_8)).hashCode());
+
+    // A Java-serialization round-trip (which re-points the fields via readExternal) yields the
+    // same hash, even when the source's hash was already cached.
+    UTF8String before = fromString("round-trip");
+    before.hashCode();
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    try (ObjectOutputStream oos = new ObjectOutputStream(bos)) {
+      oos.writeObject(before);
+    }
+    ByteArrayInputStream bis = new ByteArrayInputStream(bos.toByteArray());
+    UTF8String after;
+    try (ObjectInputStream ois = new ObjectInputStream(bis)) {
+      after = (UTF8String) ois.readObject();
+    }
+    assertEquals(before, after);
+    assertEquals(before.hashCode(), after.hashCode());
   }
 }

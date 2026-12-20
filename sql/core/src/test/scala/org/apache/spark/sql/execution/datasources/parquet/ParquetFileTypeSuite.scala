@@ -122,6 +122,29 @@ class ParquetFileTypeSuite extends QueryTest with SharedSparkSession {
     roundTrip(schema, values.zipWithIndex.map { case (v, i) => Row(i, v) })
   }
 
+  test("a FILE with inline bytes casts to BINARY and STRING with every Parquet reader") {
+    // The uri of the value does not exist: the cast returns the inline bytes without a read.
+    val text = FileRefInternals.create(
+      "file:///does/not/exist.txt", null, null, null, null, "abc".getBytes("UTF-8"))
+    val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+    val rows = Seq(Row(1, text), Row(2, inlineOnly), Row(3, null))
+    withSourceAndReader { (source, reader) =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
+          .write.parquet(path)
+        withClue(s"$source, $reader: ") {
+          checkAnswer(
+            spark.read.parquet(path).selectExpr("id", "CAST(f AS BINARY)", "TRY_CAST(f AS STRING)"),
+            Seq(
+              Row(1, "abc".getBytes("UTF-8"), "abc"),
+              Row(2, Array[Byte](9), "\t"),
+              Row(3, null, null)))
+        }
+      }
+    }
+  }
+
   test("FILE column of unknown mode round trip") {
     val schema = new StructType().add("id", IntegerType).add("f", FileType())
     roundTrip(schema, Seq(Row(1, f1), Row(2, null), Row(3, withInline)))
@@ -342,6 +365,38 @@ class ParquetFileTypeSuite extends QueryTest with SharedSparkSession {
               case s: BatchScanExec => s.scan.readSchema()
             }.get
             assert(idSchema === new StructType().add("id", IntegerType))
+          }
+        }
+      }
+    }
+  }
+
+  test("nested schema pruning reads only the FILE of an exploded struct") {
+    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        val schema = new StructType()
+          .add("id", IntegerType)
+          .add("docs", ArrayType(new StructType()
+            .add("name", StringType)
+            .add("f", FileType.external)
+            .add("payload", BinaryType)))
+        spark.createDataFrame(spark.sparkContext.parallelize(
+          Seq(Row(1, Seq(Row("a", f1, Array[Byte](1)), Row("b", null, Array[Byte](2))))), 1),
+          schema).write.parquet(path)
+        withSourceAndReader { (source, reader) =>
+          withClue(s"$source, $reader: ") {
+            withTempView("docs_t") {
+              spark.read.schema(schema).parquet(path).createOrReplaceTempView("docs_t")
+              val df = sql("SELECT d.f.uri FROM docs_t LATERAL VIEW explode(docs) e AS d")
+              val readSchema = df.queryExecution.executedPlan.collectFirst {
+                case s: FileSourceScanExec => s.requiredSchema
+                case s: BatchScanExec => s.scan.readSchema()
+              }.get
+              assert(readSchema === new StructType().add("docs",
+                ArrayType(new StructType().add("f", FileType.external))))
+              checkAnswer(df, Seq(Row(f1.uri), Row(null)))
+            }
           }
         }
       }
