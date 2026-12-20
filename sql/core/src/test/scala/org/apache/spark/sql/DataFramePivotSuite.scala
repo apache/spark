@@ -380,7 +380,7 @@ class DataFramePivotSuite extends SharedSparkSession {
   test("SPARK-55483: pivot with null non-atomic pivot column should not throw NPE") {
     // When the pivot column is a non-atomic type (struct, array), PivotFirst uses a TreeMap
     // whose comparison-based lookup throws NPE on null keys. Null pivot column values should
-    // be silently ignored since they can never match any declared pivot value.
+    // be silently ignored since they match none of the declared pivot values here.
     withTempView("struct_pivot_data") {
       sql(
         """CREATE OR REPLACE TEMP VIEW struct_pivot_data AS
@@ -715,5 +715,17 @@ class DataFramePivotSuite extends SharedSparkSession {
     val pivoted = df.groupBy("k").pivot(pieces).count()
     assert(pivoted.schema.fieldNames.toSeq === Seq("k", "[a, b]", "[c]"))
     checkAnswer(pivoted, Row("x", 2L, null) :: Row("y", null, 1L) :: Nil)
+  }
+
+  test("SPARK-62938: pivot without values over arrays with a null row") {
+    val df = Seq(("x", "a,b"), ("y", null)).toDF("k", "s")
+    // Both arrays are null for the null string, so null is one of the collected pivot values.
+    Seq(split($"s", ","), regexp_extract_all($"s", lit("([a-z])"), lit(1))).foreach { pieces =>
+      val pivoted = df.groupBy("k").pivot(pieces).count()
+      assert(usesPivotFirst(pivoted))
+      assert(pivoted.schema.fieldNames.length === 3)
+      assert(pivoted.schema.fieldNames(1) === "null")
+      checkAnswer(pivoted, Row("x", null, 1L) :: Row("y", 1L, null) :: Nil)
+    }
   }
 }
