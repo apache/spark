@@ -109,6 +109,7 @@ __all__ = [
     "Row",
     "ShortType",
     "ArrayType",
+    "VectorDataType",
     "MapType",
     "StructField",
     "StructType",
@@ -1153,6 +1154,99 @@ class CalendarIntervalType(DataType, metaclass=DataTypeSingleton):
             errorClass="NOT_IMPLEMENTED",
             messageParameters={"feature": "CalendarIntervalType.fromInternal"},
         )
+
+
+class VectorDataType(DataType):
+    """A fixed-dimension vector of non-null floating-point coordinates.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    elementType : :class:`FloatType` or :class:`DoubleType`
+        The type of each coordinate.
+    dimension : int
+        The number of coordinates, from 1 through 16384.
+
+    Notes
+    -----
+    This type describes schemas only. Non-null vector values are not yet supported.
+    Parsing ``VECTOR(dimension, elementType)`` in DDL requires ``spark.sql.vectorType.enabled``.
+
+    Examples
+    --------
+    >>> from pyspark.sql.types import FloatType, VectorDataType
+    >>> VectorDataType(FloatType(), 768).simpleString()
+    'vector(768,float)'
+    """
+
+    MAX_DIMENSION = 16384
+
+    def __init__(self, elementType: DataType, dimension: int):
+        if not isinstance(elementType, (FloatType, DoubleType)):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "elementType",
+                    "expected_type": "FloatType or DoubleType",
+                    "arg_type": type(elementType).__name__,
+                },
+            )
+        if not isinstance(dimension, int) or isinstance(dimension, bool):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "dimension",
+                    "expected_type": "int",
+                    "arg_type": type(dimension).__name__,
+                },
+            )
+        if not 1 <= dimension <= self.MAX_DIMENSION:
+            raise PySparkValueError(
+                errorClass="VALUE_NOT_BETWEEN",
+                messageParameters={
+                    "arg_name": "dimension",
+                    "min": "1",
+                    "max": str(self.MAX_DIMENSION),
+                },
+            )
+        self.elementType = elementType
+        self.dimension = dimension
+
+    def simpleString(self) -> str:
+        return f"vector({self.dimension},{self.elementType.simpleString()})"
+
+    class _TypeName:
+        """Keep the class name generic and include both parameters on instances, as on the JVM."""
+
+        def __get__(
+            self, instance: Optional["VectorDataType"], owner: Type["VectorDataType"]
+        ) -> Callable[[], str]:
+            return instance.simpleString if instance is not None else lambda: "vector"
+
+    typeName = _TypeName()
+
+    def __repr__(self) -> str:
+        return f"VectorDataType({self.elementType!r}, {self.dimension})"
+
+    def jsonValue(self) -> Dict[str, Any]:
+        return {
+            "type": "vector",
+            "elementType": self.elementType.jsonValue(),
+            "dimension": self.dimension,
+        }
+
+    def needConversion(self) -> bool:
+        return True
+
+    def toInternal(self, obj: Any) -> None:
+        if obj is not None:
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "Conversion of non-null VECTOR values"},
+            )
+
+    fromInternal = toInternal
 
 
 class ArrayType(DataType):
@@ -3160,6 +3254,23 @@ def _parse_datatype_json_value(  # type: ignore[return]
                     inStructField,
                 )
             return StructType.fromJson(json_value)
+        elif tpe == "vector":
+            if json_value.keys() != {"type", "elementType", "dimension"} or not isinstance(
+                json_value["elementType"], str
+            ):
+                raise PySparkValueError(
+                    errorClass="CANNOT_PARSE_DATATYPE",
+                    messageParameters={"msg": str(json_value)},
+                )
+            elementType = _parse_datatype_json_value(
+                json_value["elementType"],
+                _append_field_to_path(fieldPath, "element"),
+                collationsMap,
+                charVarcharCollationsMap,
+                remainingCharVarcharPaths,
+                inStructField,
+            )
+            return VectorDataType(elementType, json_value["dimension"])
         elif tpe == "udt":
             return UserDefinedType.fromJson(json_value)
         else:
@@ -3974,6 +4085,16 @@ def _make_type_verifier(
                 )
         else:
             return False
+
+    if isinstance(dataType, VectorDataType):
+
+        def verify_vector(obj: Any) -> None:
+            if obj is None:
+                verify_nullability(obj)
+            else:
+                dataType.toInternal(obj)
+
+        return verify_vector
 
     _type = type(dataType)
 
