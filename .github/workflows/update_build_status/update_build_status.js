@@ -43,8 +43,6 @@ const ACTIONS_SETTINGS_DOCS_URL = 'https://docs.github.com/en/repositories/'
   + 'managing-your-repositorys-settings-and-features/'
   + 'enabling-features-for-your-repository/'
   + 'managing-github-actions-settings-for-a-repository'
-const ENABLE_WORKFLOWS_IMAGE_URL = 'https://raw.githubusercontent.com/apache/spark/master/'
-  + '.github/workflows/images/workflow-enable-button.png'
 
 const prPageQuery = `
   query($owner: String!, $repo: String!, $size: Int!, $cursor: String, $appId: Int!) {
@@ -247,13 +245,7 @@ function guidanceOutput(source) {
       + 'See [Managing GitHub Actions settings for a repository]('
       + ACTIONS_SETTINGS_DOCS_URL + ') for details.\n\n'
       + 'After enabling workflows, push a new commit to your PR branch to start the build.',
-    text,
-    images: [
-      {
-        alt: 'enabling workflows button',
-        image_url: ENABLE_WORKFLOWS_IMAGE_URL
-      }
-    ]
+    text
   }
 }
 
