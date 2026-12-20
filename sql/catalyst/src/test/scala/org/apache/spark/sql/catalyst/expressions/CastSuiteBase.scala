@@ -679,7 +679,8 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       BooleanType -> IntegerType,
       BooleanType -> DoubleType,
       DecimalType(10, 2) -> DoubleType,
-      DecimalType(15, 0) -> DoubleType)
+      DecimalType(15, 0) -> DoubleType,
+      DateType -> TimestampNTZType)
     oneToOne.foreach { case (from, to) =>
       assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }

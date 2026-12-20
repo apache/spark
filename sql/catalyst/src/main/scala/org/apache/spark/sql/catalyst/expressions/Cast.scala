@@ -881,6 +881,8 @@ object Cast extends QueryErrorsBase {
       // A double has 15 significant decimal digits, so decimals of at most 15 digits convert to
       // distinct doubles.
       case (d: DecimalType, DoubleType) => d.precision > 15
+      // Each date becomes its start of day in UTC, whatever the session time zone.
+      case (DateType, TimestampNTZType) => false
       // E.g. DATE to TIMESTAMP stays here although it looks one-to-one: it takes each date's start
       // of day in the session time zone, and in a zone that skipped a day, DATE'2011-12-30' and
       // DATE'2011-12-31' start at the same instant in Pacific/Apia.
