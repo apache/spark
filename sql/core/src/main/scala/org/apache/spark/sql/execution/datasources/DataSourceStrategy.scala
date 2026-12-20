@@ -242,21 +242,48 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
  * data source.
  */
 class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] {
+  // Finds for a column name the field that `table.schema.find(f => conf.resolver(f.name, name))`
+  // finds, without a scan of the schema per name, so that looking up every column of a wide table
+  // takes time linear in its width. The first lookup groups the fields by a key that two names
+  // share whenever the resolver matches them, and the resolver then picks the first match in the
+  // group of the name.
+  private class CatalogFieldLookup(table: CatalogTable) {
+    private lazy val resolver = conf.resolver
+    private lazy val fieldsByKey = table.schema.fields.toSeq.groupBy(f => key(f.name))
+
+    // String.equalsIgnoreCase, the resolver of case-insensitive analysis, matches two names
+    // without surrogates only when Character.toLowerCase(Character.toUpperCase(_)) maps their
+    // characters to the same characters, and never matches a name with a surrogate with one
+    // without, so the names with surrogates share one key, which no other name maps to.
+    private def key(name: String): String = {
+      if (name.exists(Character.isSurrogate)) {
+        Character.MIN_SURROGATE.toString
+      } else {
+        name.map(c => Character.toLowerCase(Character.toUpperCase(c)))
+      }
+    }
+
+    def find(name: String): Option[StructField] =
+      fieldsByKey.getOrElse(key(name), Nil).find(f => resolver(f.name, name))
+  }
+
   // Whether `cached` types its CHAR/VARCHAR columns differently from a relation built now from
   // `table`, the metadata the read received: CHAR/VARCHAR were first-class types
   // (spark.sql.preserveCharVarcharTypeInfo or spark.sql.charVarchar.standardSemantics.enabled) when
   // it was built and are not now, or the other way around. A column that the catalog schema keeps
   // as STRING with CHAR/VARCHAR metadata is STRING in every build, so it never makes a relation
   // stale. Without a catalog schema, the relation is compared with the current configs.
-  private def hasStaleCharVarcharTypes(cached: LogicalRelation, table: CatalogTable): Boolean = {
+  private def hasStaleCharVarcharTypes(
+      cached: LogicalRelation,
+      table: CatalogTable,
+      fields: CatalogFieldLookup): Boolean = {
     lazy val firstClassTypes = conf.charVarcharFirstClassTypes
     cached.output.exists { attr =>
       CharVarcharUtils.getRawTypeString(attr.metadata).isDefined && {
         val builtFirstClass = if (table.schema.isEmpty) {
           Some(firstClassTypes)
         } else {
-          table.schema.find(f => conf.resolver(f.name, attr.name))
-            .map(f => CharVarcharUtils.hasCharVarchar(f.dataType))
+          fields.find(attr.name).map(f => CharVarcharUtils.hasCharVarchar(f.dataType))
         }
         builtFirstClass.exists(_ != CharVarcharUtils.hasCharVarchar(attr.dataType))
       }
@@ -264,16 +291,18 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
   }
 
   // The relation of a stale `cached` with the CHAR/VARCHAR typing of `table`, derived from it where
-  // a new resolution would only repeat work: a file index that the catalog does not track, whose
-  // listing it keeps, or a JDBC relation, whose partitions it keeps, so that it equals the cached
-  // relation again once the typing returns and still matches a CACHE TABLE entry. None for other
-  // relations, and for a file index that types a CHAR/VARCHAR partition column, which are resolved
+  // a new resolution would only repeat work: an InMemoryFileIndex, whose listing it keeps, a
+  // CatalogFileIndex of the partitions the catalog tracks, whose file listing cache it keeps, or a
+  // JDBC relation, whose partitions it keeps, so that it equals the cached relation again once the
+  // typing returns and still matches a CACHE TABLE entry. None for other relations and file
+  // indexes, and for a file index that types a CHAR/VARCHAR partition column, which are resolved
   // again.
   private def retypedRelation(
       cached: LogicalRelation,
-      table: CatalogTable): Option[BaseRelation] = {
+      table: CatalogTable,
+      fields: CatalogFieldLookup): Option[BaseRelation] = {
     def retype(schema: StructType): StructType = StructType(schema.map { field =>
-      table.schema.find(f => conf.resolver(f.name, field.name)) match {
+      fields.find(field.name) match {
         case Some(f) if CharVarcharUtils.getRawTypeString(f.metadata).isDefined =>
           CharVarcharUtils.charVarcharField(field,
             firstClassTypes = CharVarcharUtils.hasCharVarchar(f.dataType),
@@ -285,7 +314,10 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       None
     } else {
       cached.relation match {
-        case fs: HadoopFsRelation if fs.location.isInstanceOf[InMemoryFileIndex] &&
+        // A CatalogFileIndex reads only the table's identifier, location, storage properties and
+        // partition columns, none of which re-typing the data columns changes.
+        case fs: HadoopFsRelation if (fs.location.isInstanceOf[InMemoryFileIndex] ||
+              fs.location.isInstanceOf[CatalogFileIndex]) &&
             retype(fs.partitionSchema) == fs.partitionSchema =>
           Some(fs.copy(dataSchema = retype(fs.dataSchema))(sparkSession))
         case jdbc: JDBCRelation =>
@@ -303,14 +335,15 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     val dsOptions = DataSourceUtils.generateDatasourceOptions(extraOptions, table)
     val readFileSourceTableCacheIgnoreOptions =
       SQLConf.get.getConf(SQLConf.READ_FILE_SOURCE_TABLE_CACHE_IGNORE_OPTIONS)
+    val fields = new CatalogFieldLookup(table)
     val cached = catalog.getCachedTable(qualifiedTableName) match {
       // The plan above the relation is resolved against its types, so a relation built under
       // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
       // matches a CACHE TABLE entry made under the earlier typing, so the table is read from its
       // source rather than the cached data while the typing configs differ from the values it was
       // cached with.
-      case stale: LogicalRelation if hasStaleCharVarcharTypes(stale, table) =>
-        retypedRelation(stale, table) match {
+      case stale: LogicalRelation if hasStaleCharVarcharTypes(stale, table, fields) =>
+        retypedRelation(stale, table, fields) match {
           case Some(relation) =>
             val plan = LogicalRelation(relation, table)
             catalog.cacheTable(qualifiedTableName, plan)

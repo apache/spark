@@ -740,8 +740,9 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // cleanAttrMetadata, so a second application of the rule finds no raw type and leaves the plan
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
-    // The padding keeps the type of `attr`, which the plan above it was resolved against, as
-    // ApplyCharTypePadding.padV2Read does for a DSv2 relation reused with its cached types.
+    // The padding keeps the type of `attr`, which the plan above it was resolved against: under
+    // first-class CHAR/VARCHAR typing, a column that the relation keeps as STRING with CHAR/VARCHAR
+    // metadata, such as one whose catalog schema stores it so, is padded as STRING.
     getRawType(attr.dataType, attr.metadata).map { dt =>
       val mode = if (SQLConf.get.charVarcharStandardSemantics) {
         CharVarcharReadMode.Check

@@ -399,6 +399,29 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   private[sql] def recacheByDataSourceRelation(
       spark: SparkSession,
       relation: LogicalRelation): Unit = {
+    val readsRelation = readsDataSourceRelation(spark, relation)
+    recacheByCondition(spark, cd => readsRelation(cd.plan))
+  }
+
+  /**
+   * Like [[uncacheQuery]] with `cascade` for a data source `relation`, and also un-caches the
+   * entries that read a [[LogicalRelation]] of the same catalog table, which
+   * [[recacheByDataSourceRelation]] re-caches.
+   */
+  private[sql] def uncacheByDataSourceRelation(
+      spark: SparkSession,
+      relation: LogicalRelation,
+      blocking: Boolean = false): Unit = {
+    val readsRelation = readsDataSourceRelation(spark, relation)
+    // With `cascade`, no remaining entry is re-compiled, so `refersToRemoved` is not used.
+    uncacheByEntryCondition(spark, readsRelation, readsRelation, cascade = true, blocking)
+  }
+
+  // Whether a cache entry's plan contains `relation` by plan, as invalidation by plan with
+  // `cascade` finds it, or reads a LogicalRelation of the same catalog table.
+  private def readsDataSourceRelation(
+      spark: SparkSession,
+      relation: LogicalRelation): LogicalPlan => Boolean = {
     val normalized = QueryExecution.normalize(spark, relation)
     val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
       existsWithSubqueries(entryPlan)(_.sameResult(target))
@@ -410,7 +433,7 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
       }
       case None => _ => false
     }
-    recacheByCondition(spark, cd => matches(cd.plan) || readsTable(cd.plan))
+    plan => matches(plan) || readsTable(plan)
   }
 
   /**

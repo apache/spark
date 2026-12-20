@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql
 
+import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.util.Try
@@ -47,7 +49,8 @@ import org.apache.spark.sql.connector.catalog.{
 }
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{
-  ApplyCharTypePadding, FileIndex, HadoopFsRelation, LogicalRelation
+  ApplyCharTypePadding, CatalogFileIndex, FileIndex, HadoopFsRelation, InMemoryFileIndex,
+  LogicalRelation
 }
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
@@ -4853,39 +4856,52 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         assert(cached.output.map(_.dataType) === Seq(StringType))
         checkAnswer(sql("SELECT * FROM t"), Row("ab   "))
         assert(cachedRelation("t") eq cached)
+        // The read reports the column as STRING, the type the plan above it is resolved against.
+        assert(sql("SELECT c FROM t").schema.map(_.dataType) === Seq(StringType))
+        checkAnswer(sql("SELECT count(*) FROM t WHERE c = 'ab   '"), Row(1))
       }
     }
   }
 
   test("SPARK-62940: reads that alternate between a persisted view of other CHAR/VARCHAR typing " +
     "and the session's keep the cached relation's file index") {
-    withTable("t") {
-      withView("v") {
-        withSQLConf(charAsString: _*) {
-          sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
-          sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
-          sql("CREATE VIEW v AS SELECT * FROM t")
-        }
-        def fileIndex: FileIndex = cachedRelation("t") match {
-          case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) => fs.location
-        }
-        val queries = Seq(
-          "SELECT * FROM v",
-          "SELECT * FROM t",
-          "SELECT a.id, b.c FROM v a JOIN t b ON a.id = b.id")
-        withSQLConf(preserveCharType: _*) {
-          sql("SELECT * FROM v").collect()
-          val index = fileIndex
-          val outcomes = (1 to 2).flatMap(_ => queries.map { q =>
-            val outcome = readOutcome(q)
-            assert(fileIndex eq index, q)
-            q -> outcome
-          })
-          assert(outcomes.forall(_._2.isRight), outcomes)
-          // Every read gives what a read after REFRESH TABLE gives.
-          outcomes.foreach { case (q, outcome) =>
-            sql("REFRESH TABLE t")
-            assert(readOutcome(q) === outcome, q)
+    // A table without partitions, and one partitioned by a column that is not CHAR/VARCHAR, whose
+    // partitions the catalog tracks.
+    for (partitioned <- Seq(false, true)) {
+      withTable("t") {
+        withView("v") {
+          withSQLConf(charAsString: _*) {
+            if (partitioned) {
+              sql(s"CREATE TABLE t(id INT, c CHAR(5), p INT) USING $format PARTITIONED BY (p)")
+              sql("INSERT INTO t VALUES (1, 'ab', 1), (2, 'abcde', 2)")
+            } else {
+              sql(s"CREATE TABLE t(id INT, c CHAR(5)) USING $format")
+              sql("INSERT INTO t VALUES (1, 'ab'), (2, 'abcde')")
+            }
+            sql("CREATE VIEW v AS SELECT * FROM t")
+          }
+          def fileIndex: FileIndex = cachedRelation("t") match {
+            case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) => fs.location
+          }
+          val queries = Seq(
+            "SELECT * FROM v",
+            "SELECT * FROM t",
+            "SELECT a.id, b.c FROM v a JOIN t b ON a.id = b.id")
+          withSQLConf(preserveCharType: _*) {
+            sql("SELECT * FROM v").collect()
+            val index = fileIndex
+            assert(index.isInstanceOf[CatalogFileIndex] === partitioned, index)
+            val outcomes = (1 to 2).flatMap(_ => queries.map { q =>
+              val outcome = readOutcome(q)
+              assert(fileIndex eq index, s"$q, partitioned=$partitioned")
+              q -> outcome
+            })
+            assert(outcomes.forall(_._2.isRight), outcomes)
+            // Every read gives what a read after REFRESH TABLE gives.
+            outcomes.foreach { case (q, outcome) =>
+              sql("REFRESH TABLE t")
+              assert(readOutcome(q) === outcome, s"$q, partitioned=$partitioned")
+            }
           }
         }
       }
@@ -4908,6 +4924,107 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
         outcomes.foreach { case (q, outcome) =>
           sql("REFRESH TABLE t")
           assert(readOutcome(q) === outcome, q)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a V1 table with a CHAR/VARCHAR partition column whose partitions the " +
+    "catalog does not track is read with the current CHAR/VARCHAR typing") {
+    withTable("t") {
+      withSQLConf(
+          (charAsString :+ (SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "false")): _*) {
+        sql(s"CREATE TABLE t(id INT, c CHAR(5), pc CHAR(3)) USING $format PARTITIONED BY (pc)")
+        sql("INSERT INTO t VALUES (1, 'ab', 'x'), (2, 'abcde', 'yz')")
+      }
+      withSQLConf(charAsString: _*) {
+        sql("SELECT * FROM t").collect()
+        // The cached relation lists the table's location, not the catalog's partitions.
+        cachedRelation("t") match {
+          case LogicalRelation(fs: HadoopFsRelation, _, _, _, _, _) =>
+            assert(fs.location.isInstanceOf[InMemoryFileIndex], fs.location)
+        }
+      }
+      withSQLConf(preserveCharType: _*) {
+        val queries = Seq("SELECT * FROM t", "SELECT id FROM t WHERE pc = 'x  '")
+        val outcomes = queries.map(q => q -> readOutcome(q))
+        assert(outcomes.head._2.map(_._1.map(_.dataType)) ===
+          Right(Seq(IntegerType, CharType(5), CharType(3))))
+        outcomes.foreach { case (q, outcome) =>
+          sql("REFRESH TABLE t")
+          assert(readOutcome(q) === outcome, q)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: TRUNCATE TABLE and REFRESH TABLE under any CHAR/VARCHAR typing rebuild the " +
+    "CACHE TABLE entry of a V1 table") {
+    for (command <- Seq("TRUNCATE TABLE", "REFRESH TABLE");
+        commandConfs <- Seq(preserveCharType, charAsString)) {
+      val clue = s"$command with ${commandConfs.mkString(", ")}"
+      withTable("t") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE TABLE t(v VARCHAR(10)) USING $format")
+          sql("INSERT INTO t VALUES ('a'), ('b')")
+          sql("SELECT * FROM t").collect()
+          sql("CACHE TABLE t")
+          assert(readsCachedData("SELECT * FROM t"), clue)
+        }
+        withSQLConf(commandConfs: _*) {
+          // Under other typing, the read does not match the entry by plan.
+          assert(readsCachedData("SELECT * FROM t") === (commandConfs == charAsString), clue)
+          if (command == "TRUNCATE TABLE") {
+            sql("TRUNCATE TABLE t")
+          } else {
+            // Adds a file to the table outside Spark, so no write re-caches the entry by its path.
+            val location = new File(
+              spark.sessionState.catalog.getTableMetadata(TableIdentifier("t")).location)
+            withTempPath { dir =>
+              spark.range(1).selectExpr("'z' AS v").write.format(format).save(dir.toString)
+              dir.listFiles().filter(_.getName.endsWith(s".$format")).foreach { f =>
+                Files.copy(f.toPath, new File(location, s"external-${f.getName}").toPath)
+              }
+            }
+            sql("REFRESH TABLE t")
+          }
+        }
+        withSQLConf(charAsString: _*) {
+          assert(spark.sharedState.cacheManager.numCachedEntries === 1, clue)
+          assert(readsCachedData("SELECT * FROM t"), clue)
+          val expected = if (command == "TRUNCATE TABLE") Nil else Seq(Row("a"), Row("b"), Row("z"))
+          checkAnswer(sql("SELECT * FROM t"), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: UNCACHE TABLE under any CHAR/VARCHAR typing removes the CACHE TABLE entry " +
+    "of a V1 table") {
+    val uncaches = Seq[(String, () => Unit)](
+      "UNCACHE TABLE" -> (() => sql("UNCACHE TABLE t")),
+      "spark.catalog.uncacheTable" -> (() => spark.catalog.uncacheTable("t")))
+    for ((name, uncache) <- uncaches; uncacheConfs <- Seq(preserveCharType, charAsString)) {
+      val clue = s"$name with ${uncacheConfs.mkString(", ")}"
+      withTable("t") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE TABLE t(v VARCHAR(10)) USING $format")
+          sql("INSERT INTO t VALUES ('a'), ('b')")
+          sql("SELECT * FROM t").collect()
+          sql("CACHE TABLE t")
+          assert(readsCachedData("SELECT * FROM t"), clue)
+        }
+        withSQLConf(uncacheConfs: _*) {
+          // Under other typing, the read does not match the entry by plan.
+          assert(readsCachedData("SELECT * FROM t") === (uncacheConfs == charAsString), clue)
+          uncache()
+          assert(!spark.catalog.isCached("t"), clue)
+        }
+        withSQLConf(charAsString: _*) {
+          assert(!spark.catalog.isCached("t"), clue)
+          assert(spark.sharedState.cacheManager.numCachedEntries === 0, clue)
+          assert(!readsCachedData("SELECT * FROM t"), clue)
+          checkAnswer(sql("SELECT * FROM t"), Seq(Row("a"), Row("b")))
         }
       }
     }

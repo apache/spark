@@ -128,9 +128,10 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param nestedViewDepth The nested depth in the view resolution, this enables us to limit the
  *                        depth of nested views.
  * @param maxNestedViewDepth The maximum allowed depth of nested view resolution.
- * @param relationCache A mapping from (qualified table name, time travel spec, options) to
- *                      resolved relations. This can ensure that the table is resolved only once if
- *                      a table is used multiple times in a query with the same options.
+ * @param relationCache A mapping from (qualified table name, time travel spec, options,
+ *                      CHAR/VARCHAR first-class setting) to resolved relations. This can ensure
+ *                      that the table is resolved only once if a table is used multiple times in a
+ *                      query with the same options and CHAR/VARCHAR typing.
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
  *                   different read-specific options.
