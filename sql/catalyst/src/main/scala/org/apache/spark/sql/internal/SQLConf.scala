@@ -8438,7 +8438,9 @@ object SQLConf {
       "MapFromEntries, StringToMap, MapConcat and TransformKeys, and in a map cast, unless " +
       "Spark knows that its key cast keeps distinct keys distinct, as for integral widening, " +
       "INT to DOUBLE or BOOLEAN to INT, or the keys cannot be compared, such as a struct with " +
-      "a CALENDAR INTERVAL. EXCEPTION fails the query " +
+      "a CALENDAR INTERVAL. It also applies in a cast from VARIANT to a map whose key " +
+      "collation can make distinct strings equal, such as UTF8_LCASE, and in variant_get and " +
+      "try_variant_get with such a map type. EXCEPTION fails the query " +
       "when duplicate keys are detected. LAST_WIN makes the last inserted key take precedence.")
     .version("3.0.0")
     .enumConf(MapKeyDedupPolicy)
@@ -8452,7 +8454,10 @@ object SQLConf {
         "and a TRY_CAST of a map with a key whose own cast fails returns the map with a NULL " +
         "key. When false, a map cast applies spark.sql.mapKeyDedupPolicy unless Spark knows " +
         "that its key cast keeps distinct keys distinct or the keys cannot be compared, and " +
-        "such a TRY_CAST returns NULL.")
+        "such a TRY_CAST returns NULL. The same holds for a cast from VARIANT to a map whose " +
+        "key collation can make distinct strings equal, such as UTF8_LCASE, and for " +
+        "variant_get and try_variant_get with such a map type: when true, they can return " +
+        "duplicate keys.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

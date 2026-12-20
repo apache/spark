@@ -225,9 +225,12 @@ object Cast extends QueryErrorsBase {
     !tryCastNullsNotNullSlot(from, to) && canTryCastInternal(from, to)
 
   // Whether TRY_CAST can put NULL in an array element, map value or struct field that is not
-  // nullable, at any depth, where `forceNullable` does not say so, as the other modes fail
-  // instead of returning NULL. TRY_CAST catches the errors of each nested cast, so a slot becomes
-  // NULL only for a failure of its own cast:
+  // nullable, at any depth, in one of the two cases below, where `forceNullable` does not say so,
+  // as the other modes fail instead of returning NULL; `canTryCast` rejects such a cast. TRY_CAST
+  // catches the errors of each nested cast, so a slot becomes NULL only for a failure of its own
+  // cast. This does not cover other nested casts that `forceNullable` does not flag and that TRY
+  // turns into NULL, such as BIGINT to INT on overflow, which LEGACY wraps, or an INTERVAL SECOND
+  // to INT overflow, which fails in every other mode. The two cases:
   // - a struct without a uri casts to a NULL FILE. A map key cannot be a FILE in any mode, see
   //   `castsToFile`.
   // - a map cast that fails on a duplicate map key returns NULL, see `mayFailOnDuplicateMapKey`.
@@ -1207,7 +1210,8 @@ case class Cast(
   private lazy val castArgs = variant.VariantCastArgs(
     evalMode != EvalMode.TRY,
     timeZoneId,
-    zoneId)
+    zoneId,
+    allowDuplicateMapKeys)
 
   def needsTimeZone: Boolean = Cast.needsTimeZone(child.dataType, dataType)
 
@@ -1905,11 +1909,16 @@ case class Cast(
     })
   }
 
+  // Read once per instance: the interpreted TRY cast builds its cast function again for every
+  // input, see `cast`.
+  private lazy val allowDuplicateMapKeys =
+    SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
+
   // Whether a map cast rebuilds its result to apply `spark.sql.mapKeyDedupPolicy`, as the key
-  // cast can turn distinct keys into equal ones.
+  // cast can turn distinct keys into equal ones. The key types are checked first, so a map cast
+  // that needs no deduplication does not read the config.
   private[this] def castMapAppliesDedupPolicy(from: MapType, to: MapType): Boolean =
-    !SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS) &&
-      Cast.mapKeyCastNeedsDeduplication(from.keyType, to.keyType)
+    Cast.mapKeyCastNeedsDeduplication(from.keyType, to.keyType) && !allowDuplicateMapKeys
 
   private[this] def castMap(from: MapType, to: MapType): Any => Any = {
     val keyCast = castArray(from.keyType, to.keyType)

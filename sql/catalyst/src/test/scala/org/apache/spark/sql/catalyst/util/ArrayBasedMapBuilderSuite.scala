@@ -75,6 +75,46 @@ class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("a small map after a much larger one drops the key index the larger one grew") {
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      // Clearing a hash map walks its whole table, so `reset` drops the key index that grew for a
+      // much larger map instead of clearing it. Read the index to check that it does.
+      val keyIndexField = classOf[ArrayBasedMapBuilder].getDeclaredFields
+        .find(_.getName.endsWith("keyToIndexOrNull")).get
+      keyIndexField.setAccessible(true)
+      def keyIndex: AnyRef = keyIndexField.get(builder)
+
+      val large = new GenericArrayData((0 until 5000).toArray)
+      def small(keys: Int*): GenericArrayData = new GenericArrayData(keys.toArray)
+      assert(builder.from(large, large).numElements() == 5000)
+      val grownIndex = keyIndex
+      assert(grownIndex != null)
+      // A map of similar size keeps the index.
+      assert(builder.from(large, large).numElements() == 5000)
+      assert(keyIndex eq grownIndex)
+
+      val e = intercept[SparkRuntimeException](builder.from(small(1, 1), small(1, 2)))
+      assert(e.getCondition == "DUPLICATED_MAP_KEY")
+      assert(keyIndex == null)
+      val map = builder.from(small(3, 4), small(5, 6))
+      assert(ArrayBasedMapData.toScalaMap(map) == Map(3 -> 5, 4 -> 6))
+      assert(keyIndex != null && (keyIndex ne grownIndex))
+      // The builder still builds large maps and finds their duplicate keys.
+      assert(builder.from(large, large).numElements() == 5000)
+      val withDuplicate = new GenericArrayData((0 until 5000).toArray :+ 4999)
+      val e2 = intercept[SparkRuntimeException](builder.from(withDuplicate, withDuplicate))
+      assert(e2.getCondition == "DUPLICATED_MAP_KEY")
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      val large = new GenericArrayData((0 until 5000).toArray)
+      assert(builder.from(large, large).numElements() == 5000)
+      val map = builder.from(new GenericArrayData(Array(1, 1)), new GenericArrayData(Array(1, 2)))
+      assert(ArrayBasedMapData.toScalaMap(map) == Map(1 -> 2))
+    }
+  }
+
   test("apply key normalization when creating") {
     val builderDouble = new ArrayBasedMapBuilder(DoubleType, IntegerType)
     builderDouble.put(-0.0, 1)

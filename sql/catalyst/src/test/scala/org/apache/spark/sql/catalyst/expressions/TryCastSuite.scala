@@ -22,7 +22,7 @@ import scala.reflect.ClassTag
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC_OPT
-import org.apache.spark.sql.catalyst.util.MapData
+import org.apache.spark.sql.catalyst.util.{GenericArrayData, MapData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -194,6 +194,24 @@ class TryCastSuite extends CastWithAnsiOnSuite {
     }
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
       checkEvaluation(cast(input, toType), Seq(castMerged, castDistinct, castMerged, castDistinct))
+    }
+  }
+
+  test("TRY_CAST of small maps whose key casts merge keys after a much larger map") {
+    // In generated code, the casts of all the maps run on one builder, whose key index the large
+    // map grows and the next, smaller map drops.
+    val largeKeys = 0 until 5000
+    val large = create_map(largeKeys.map(_.toLong), largeKeys)
+    val merged = create_map(Seq(1L << 53, (1L << 53) + 1), Seq(1, 2))
+    val distinct = create_map(Seq(1L, 2L), Seq(1, 2))
+    val input = Literal(new GenericArrayData(Array[Any](large, merged, distinct, merged, distinct)),
+      ArrayType(MapType(LongType, IntegerType, false), false))
+    val toType = ArrayType(MapType(DoubleType, IntegerType, false), true)
+    val castDistinct = create_map(Seq(1.0D, 2.0D), Seq(1, 2))
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(cast(input, toType),
+        Seq(create_map(largeKeys.map(_.toDouble), largeKeys), null, castDistinct, null,
+          castDistinct))
     }
   }
 

@@ -37,7 +37,7 @@ import org.apache.spark.sql.catalyst.json.JsonInferSchema
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter}
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, VARIANT_GET}
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -613,7 +613,8 @@ case class VariantGet(
   private lazy val castArgs = VariantCastArgs(
     failOnError,
     timeZoneId,
-    zoneId)
+    zoneId,
+    SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS))
 
   override def eval(input: InternalRow): Any = {
     val _ = parsedPath
@@ -675,10 +676,13 @@ case class VariantGet(
 }
 
 // Several parameters used by `VariantGet.cast`. Packed together to simplify parameter passing.
+// `allowDuplicateMapKeys` is the value of `spark.sql.legacy.castMapAllowDuplicateKeys`, see
+// `VariantGet.buildMap`.
 case class VariantCastArgs(
     failOnError: Boolean,
     zoneStr: Option[String],
-    zoneId: ZoneId) {
+    zoneId: ZoneId,
+    allowDuplicateMapKeys: Boolean) {
   // Building a `Cast` is costly, so each scalar cast is built once and reused for every value.
   @transient private lazy val scalarCasts =
     new ConcurrentHashMap[(DataType, DataType), Option[Cast]]()
@@ -874,7 +878,7 @@ case object VariantGet {
         } else {
           invalidCast()
         }
-      case MapType(kt: StringType, valueType, _) if StringHelper.isPlainString(kt) =>
+      case mt @ MapType(kt: StringType, valueType, _) if StringHelper.isPlainString(kt) =>
         if (variantType == Type.OBJECT) {
           val size = v.objectSize()
           val keyArray = new Array[Any](size)
@@ -884,7 +888,7 @@ case object VariantGet {
             keyArray(i) = UTF8String.fromString(field.key)
             valueArray(i) = cast(field.value, valueType, castArgs)
           }
-          ArrayBasedMapData(keyArray, valueArray)
+          buildMap(keyArray, valueArray, mt, castArgs)
         } else {
           invalidCast()
         }
@@ -937,6 +941,43 @@ case object VariantGet {
         } else {
           invalidCast()
         }
+    }
+  }
+
+  /**
+   * Whether a cast from a variant object to `mapType` applies `spark.sql.mapKeyDedupPolicy` to its
+   * result, see `buildMap`.
+   */
+  def deduplicatesMapKeys(mapType: MapType, castArgs: VariantCastArgs): Boolean =
+    !castArgs.allowDuplicateMapKeys && (mapType.keyType match {
+      case s: StringType => !s.supportsBinaryEquality
+      case _ => false
+    })
+
+  /**
+   * Builds the map that a cast from a variant object to `mapType` returns, from the object's field
+   * names and cast values. The field names of an object are distinct, but a key collation without
+   * binary equality, such as UTF8_LCASE, can make two of them equal. So such a map applies
+   * `spark.sql.mapKeyDedupPolicy`, as a map-to-map cast does, unless
+   * `spark.sql.legacy.castMapAllowDuplicateKeys` is true: under EXCEPTION, a duplicate key fails
+   * the cast when `castArgs.failOnError` is true and makes it return NULL otherwise.
+   */
+  def buildMap(
+      keys: Array[_],
+      values: Array[_],
+      mapType: MapType,
+      castArgs: VariantCastArgs): Any = {
+    if (deduplicatesMapKeys(mapType, castArgs)) {
+      try {
+        new ArrayBasedMapBuilder(mapType.keyType, mapType.valueType)
+          .from(new GenericArrayData(keys), new GenericArrayData(values))
+      } catch {
+        case e: SparkRuntimeException
+            if !castArgs.failOnError && e.getCondition == "DUPLICATED_MAP_KEY" =>
+          null
+      }
+    } else {
+      ArrayBasedMapData(keys, values)
     }
   }
 

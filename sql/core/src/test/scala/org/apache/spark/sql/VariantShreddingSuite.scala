@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils._
+import org.apache.spark.sql.execution.datasources.{LogicalRelation, VariantMetadata}
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetTest, SparkShreddingUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -381,5 +382,46 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     // decimal -> string
     checkExpr(path, "cast(v as string)",
       "1000000000000000000", "100", "10", "1", "0", "0.1", "0.01", "0.000000000000000001")
+  }
+
+  testWithTempPath("SPARK-62948: map with collated keys from a shredded object") { path =>
+    // {"a":1,"A":2}, a is shredded and A is in the left over value, so a shredded read sees a
+    // before A, while the object, sorted by name, has A first.
+    writeRows(path, "v struct<metadata binary, value binary, typed_value struct<" +
+      "a struct<value binary, typed_value int>>>",
+      Row(metadata(Seq("a", "A")), shreddedValue("""{"A": 2}""", Seq("a", "A")),
+        Row(Row(null, 1))),
+      // {"a":3,"b":4}
+      Row(metadata(Seq("a", "b")), shreddedValue("""{"b": 4}""", Seq("a", "b")),
+        Row(Row(null, 3))))
+    val mapType = "map<string collate utf8_lcase, int>"
+    val strict = Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')")
+    val nonStrict = Seq(s"try_cast(v as $mapType)", s"try_variant_get(v, '$$', '$mapType')")
+    // The scan reads the map from the shredded object only when the cast is pushed into it.
+    (strict ++ nonStrict).foreach { expr =>
+      val pushed = read(path).selectExpr(expr).queryExecution.optimizedPlan.collectFirst {
+        case r: LogicalRelation => r.output.exists(a => VariantMetadata.isVariantStruct(a.dataType))
+      }
+      assert(pushed.contains(isPushEnabled), expr)
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      strict.foreach(checkException(path, _, "DUPLICATED_MAP_KEY"))
+      nonStrict.foreach(checkExpr(path, _, null, Map("a" -> 3, "b" -> 4)))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      // The first key in the object's order is kept, with the last value.
+      (strict ++ nonStrict).foreach(checkExpr(path, _, Map("A" -> 1), Map("a" -> 3, "b" -> 4)))
+    }
+    withSQLConf(
+      SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+      SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+      (strict ++ nonStrict).foreach(
+        checkExpr(path, _, Map("A" -> 2, "a" -> 1), Map("a" -> 3, "b" -> 4)))
+    }
+    // Keys whose collation has binary equality keep every entry.
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkExpr(path, "cast(v as map<string, int>)", Map("A" -> 2, "a" -> 1),
+        Map("a" -> 3, "b" -> 4))
+    }
   }
 }

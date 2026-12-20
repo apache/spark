@@ -26,11 +26,12 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.expressions.variant._
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, DateTimeUtils, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayData, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.RowToColumnConverter
 import org.apache.spark.sql.execution.datasources.VariantMetadata
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant._
 import org.apache.spark.types.variant.VariantUtil.Type
@@ -354,6 +355,12 @@ private[this] final class MapReader(
   } else {
     null
   }
+  // A key collation without binary equality can make two field names equal, and the map then
+  // applies `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`. Its LAST_WIN keeps the first
+  // of the keys, so the fields go in the order of the variant object, sorted by name, as for a
+  // cast after a scan that reads the whole variant. Unlike an invalid cast, a duplicate key fails
+  // the read at once, also with `spark.sql.variant.pushVariantIntoScan.deferCastError`.
+  private[this] val sortFields = VariantGet.deduplicatesMapKeys(targetType, castArgs)
 
   override def readFromTyped(row: InternalRow, topLevelMetadata: Array[Byte]): Any = {
     if (schema.objectSchema == null) return invalidCast(row, topLevelMetadata)
@@ -394,12 +401,16 @@ private[this] final class MapReader(
       mapLength += 1
       i += 1
     }
-    // Need to shrink the arrays if there are missing shredded fields.
-    if (mapLength < keyArray.length) {
+    if (sortFields) {
+      val order = (0 until mapLength).sortWith((i, j) => keyArray(i).binaryCompare(keyArray(j)) < 0)
+      keyArray = order.map(keyArray).toArray
+      valueArray = order.map(valueArray).toArray
+    } else if (mapLength < keyArray.length) {
+      // Need to shrink the arrays if there are missing shredded fields.
       keyArray = keyArray.slice(0, mapLength)
       valueArray = valueArray.slice(0, mapLength)
     }
-    ArrayBasedMapData(keyArray, valueArray)
+    VariantGet.buildMap(keyArray, valueArray, targetType, castArgs)
   }
 }
 
@@ -735,6 +746,8 @@ case object SparkShreddingUtils {
     targetType match {
       case _: VariantType => null
       case s: StructType if VariantMetadata.isVariantStruct(s) =>
+        val allowDuplicateMapKeys =
+          SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
         // Companions are identified by their `castErrorFor` metadata key. The key's value is the
         // NAME of the paired data field, so the pairing is stable across any field renaming or
         // reordering that the scan layer might apply.
@@ -779,7 +792,8 @@ case object SparkShreddingUtils {
             val reader = ParquetVariantReader(schema, f.dataType, VariantCastArgs(
               metadata.failOnError,
               Some(metadata.timeZoneId),
-              DateTimeUtils.getZoneId(metadata.timeZoneId)),
+              DateTimeUtils.getZoneId(metadata.timeZoneId),
+              allowDuplicateMapKeys),
               isTopLevelUnshredded = schemaPath.isEmpty && inputSchema.isUnshredded)
             val castErrorOrdinal = companionIdxByDataName.getOrElse(f.name, -1)
             if (castErrorOrdinal >= 0) {

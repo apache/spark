@@ -362,6 +362,16 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     // The ANSI cast fails on such a map, as a pushed cast does.
     assert(isNullOfCast(m, doubleKeys, EvalMode.ANSI) ==
       isNullOfV2Cast("m", longKeys, doubleKeys))
+    // Also for such a map in an array element or a map value.
+    Seq(
+      ArrayType(longKeys) -> ArrayType(doubleKeys),
+      MapType(IntegerType, longKeys) -> MapType(IntegerType, doubleKeys)).foreach {
+      case (from, to) =>
+        val nested = AttributeReference("n", from)()
+        assert(Cast.canUpCast(from, to), from.sql)
+        assert(isNullOfCast(nested, to, EvalMode.TRY).isEmpty, from.sql)
+        assert(isNullOfCast(nested, to, EvalMode.ANSI) == isNullOfV2Cast("n", from, to), from.sql)
+    }
     // TRY up-casts that can not fail on a duplicate key keep their translation.
     val intKeys = MapType(IntegerType, IntegerType)
     val i = AttributeReference("i", intKeys)()
