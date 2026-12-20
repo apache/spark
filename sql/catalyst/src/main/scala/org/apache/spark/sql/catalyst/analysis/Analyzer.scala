@@ -3241,10 +3241,11 @@ class Analyzer(
         val projectList = ArrayBuffer.empty[NamedExpression]
         val newPList = p.projectList.map(rewriteSQLFunctions(_, projectList))
         if (newPList != newChild.output) {
-          p.copy(newPList, Project(newChild.output ++ projectList, newChild))
+          ColumnResolutionHelper.keepPivotRelation(
+            p, p.copy(newPList, Project(newChild.output ++ projectList, newChild)))
         } else {
           assert(projectList.isEmpty)
-          p.copy(child = newChild)
+          ColumnResolutionHelper.keepPivotRelation(p, p.copy(child = newChild))
         }
 
       case f: Filter if f.resolved && hasSQLFunctionExpression(f.expressions) =>

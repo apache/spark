@@ -4161,20 +4161,27 @@ class SubquerySuite extends SharedSparkSession
             checkAnswer(df, expected)
           }
 
-          // A SQL function in the aggregate of the PIVOT, which `ResolveSQLFunctions` rewrites.
-          val sqlFunctionPivot = "hav_sales_names PIVOT (max(hav_upper(name)) FOR region IN " +
-            "('east' AS east, 'west' AS west))"
-          val window = "SELECT year, east, west, rank() OVER (ORDER BY year) AS r FROM " +
-            s"$sqlFunctionPivot ORDER BY CASE WHEN region = 'east' THEN east ELSE west END"
-          Seq(
-            s"SELECT east FROM $sqlFunctionPivot ORDER BY year, IDENTIFIER(pcol)" ->
-              Seq(Row("A"), Row("C")),
-            window -> Seq(Row(2024, "A", "B", 1), Row(2025, "C", null, 2)),
-            qualify.format(sqlFunctionPivot) -> Seq(Row(2024, "A", "B", 1), Row(2025, "C", null, 2))
-          ).foreach { case (query, expected) =>
-            val df = sql(query)
-            assert(hasVariableReference(df), query)
-            checkAnswer(df, expected)
+          // A SQL function in or around the aggregate function of the PIVOT, which
+          // `ResolveSQLFunctions` rewrites.
+          Seq("max(hav_upper(name))", "hav_upper(max(name))").foreach { aggregate =>
+            val sqlFunctionPivot = s"hav_sales_names PIVOT ($aggregate FOR region IN " +
+              "('east' AS east, 'west' AS west))"
+            val window = "SELECT year, east, west, rank() OVER (ORDER BY year) AS r FROM " +
+              s"$sqlFunctionPivot ORDER BY CASE WHEN region = 'east' THEN east ELSE west END"
+            val windowIdentifier = "SELECT east, rank() OVER (ORDER BY east) AS r FROM " +
+              s"$sqlFunctionPivot ORDER BY year, IDENTIFIER(pcol)"
+            Seq(
+              s"SELECT east FROM $sqlFunctionPivot ORDER BY year, IDENTIFIER(pcol)" ->
+                Seq(Row("A"), Row("C")),
+              window -> Seq(Row(2024, "A", "B", 1), Row(2025, "C", null, 2)),
+              windowIdentifier -> Seq(Row("A", 1), Row("C", 2)),
+              qualify.format(sqlFunctionPivot) ->
+                Seq(Row(2024, "A", "B", 1), Row(2025, "C", null, 2))
+            ).foreach { case (query, expected) =>
+              val df = sql(query)
+              assert(hasVariableReference(df), query)
+              checkAnswer(df, expected)
+            }
           }
         }
       } finally {
