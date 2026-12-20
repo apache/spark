@@ -767,6 +767,14 @@ struct<>
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE colname STRING DEFAULT 'status'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open'
 -- !query schema
 struct<>
@@ -876,6 +884,29 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectName" : "",
     "startIndex" : 80,
     "stopIndex" : 85,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 SORT BY status, store_id
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 79,
+    "stopIndex" : 84,
     "fragment" : "status"
   } ]
 }
@@ -1097,6 +1128,29 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT store_id AS s FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY store_id, IDENTIFIER(colname)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`s`, `hav_orders`.`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 95,
+    "stopIndex" : 113,
+    "fragment" : "IDENTIFIER(colname)"
+  } ]
+}
+
+
+-- !query
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id
 -- !query schema
 struct<store_id:int>
@@ -1250,6 +1304,14 @@ struct<>
 
 -- !query
 DROP TEMPORARY VARIABLE status
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE colname
 -- !query schema
 struct<>
 -- !query output

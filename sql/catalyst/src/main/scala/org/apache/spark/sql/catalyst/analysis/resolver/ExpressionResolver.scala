@@ -1245,8 +1245,12 @@ class ExpressionResolver(
    * or a variable. A [[Sort]] reaches the [[Aggregate]] through the same operators as there (see
    * [[ColumnResolutionHelper.aggregateOfQueryBlock]]); its [[Project]]s are the query block's own,
    * because a [[Project]] that does not become an [[Aggregate]], such as a DataFrame `select`,
-   * clears the query block's [[Aggregate]]. Other clauses, such as DISTRIBUTE BY, and a [[Sort]]
-   * over a DISTRIBUTE BY, a repartition or a pipe operator, keep that fallback.
+   * clears the query block's [[Aggregate]]. SELECT DISTINCT clears it too, so above a
+   * [[Distinct]] the scope of the [[Aggregate]] below it, which the current scope keeps until an
+   * operator such as a [[Project]] replaces it ([[NameScope.getAggregateScopeBelowDistinct]]),
+   * stands in for it, as for a [[Sort]] over a [[Filter]] over SELECT DISTINCT. Other clauses,
+   * such as DISTRIBUTE BY, and a [[Sort]] over a DISTRIBUTE BY, a repartition or a pipe operator,
+   * keep that fallback.
    */
   private def isAggregateInputOwningClause: Boolean = {
     val hasAggregate = queryBlockScopes.current.getBaseAggregate.isDefined
@@ -1255,7 +1259,7 @@ class ExpressionResolver(
       case Filter(_, _: Aggregate) => true
       case Sort(_, _, _: Distinct, _) => true
       case sort: Sort =>
-        hasAggregate &&
+        (hasAggregate || scopes.current.getAggregateScopeBelowDistinct.isDefined) &&
           ColumnResolutionHelper.aggregateOfQueryBlock(sort.child, throughProjects = true).isDefined
       case _ => false
     }

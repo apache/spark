@@ -155,13 +155,15 @@ SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM ha
 SELECT hav_open_sum_qualified('open'), hav_open_sum_qualified('closed');
 
 DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open';
+DECLARE OR REPLACE VARIABLE colname STRING DEFAULT 'status';
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
 SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 -- An ambiguous name, in HAVING and in ORDER BY.
 SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open';
 SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
--- ORDER BY over the operators that the query block adds above its aggregation.
+-- ORDER BY and SORT BY over the operators that the query block adds above its aggregation.
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 SORT BY status, store_id;
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id QUALIFY r > 0 ORDER BY status, store_id;
@@ -173,8 +175,10 @@ SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY stat
 SELECT store_id AS s, s + 1 AS t, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, r;
 CREATE OR REPLACE TEMPORARY FUNCTION hav_plus_one(x INT) RETURNS INT RETURN x + 1;
 SELECT store_id, hav_plus_one(store_id) AS p FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
--- Valid: a qualified variable, a selected column under SELECT DISTINCT, and DISTRIBUTE BY, which
--- resolves the name to the variable.
+-- An ORDER BY name that an IDENTIFIER clause builds from a variable.
+SELECT store_id AS s FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY store_id, IDENTIFIER(colname);
+-- Valid: a qualified variable, a selected column under SELECT DISTINCT, and DISTRIBUTE BY and a
+-- pipe ORDER BY, which resolve the name to the variable.
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING session.status = 'open' ORDER BY store_id;
 SELECT store_id FROM hav_orders GROUP BY store_id ORDER BY system.session.status, store_id;
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY store_id;
@@ -196,6 +200,7 @@ SELECT hav_open_sum('open'), hav_open_sum('closed');
 RESET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable;
 
 DROP TEMPORARY VARIABLE status;
+DROP TEMPORARY VARIABLE colname;
 DROP TEMPORARY FUNCTION hav_open_sum;
 DROP TEMPORARY FUNCTION hav_open_sum_qualified;
 DROP TEMPORARY FUNCTION hav_plus_one;

@@ -400,11 +400,12 @@ object SQLConf {
       .internal()
       .version("4.5.0")
       .doc(
-        "When true, a column in HAVING, or in ORDER BY over an aggregation, that names an " +
-        "input column of the aggregation that is neither grouped nor aggregated, or that is " +
-        "ambiguous among these input columns, is resolved to a same-named outer query column, " +
-        "SQL function parameter or SQL variable if there is one. When false, the column fails " +
-        "to resolve with UNRESOLVED_COLUMN, as the innermost query that defines the name owns it.")
+        "When true, a column in HAVING, or in ORDER BY or SORT BY over an aggregation, that " +
+        "names an input column of the aggregation that is neither grouped nor aggregated, or " +
+        "that is ambiguous among these input columns, is resolved to a same-named outer query " +
+        "column, SQL function parameter or SQL variable if there is one. When false, the column " +
+        "fails to resolve with UNRESOLVED_COLUMN, as the innermost query that defines the name " +
+        "owns it.")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)

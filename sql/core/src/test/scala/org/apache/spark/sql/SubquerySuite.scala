@@ -23,9 +23,10 @@ import scala.reflect.ClassTag
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, EqualTo, EvalOnlyWhen, Expression,
-  ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression, OuterReference,
-  PlanExpression, Rand, SubqueryExpression, VariableReference}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.expressions.{Ascending, CreateNamedStruct, EqualTo,
+  EvalOnlyWhen, Expression, ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression,
+  OuterReference, PlanExpression, Rand, SortOrder, SubqueryExpression, VariableReference}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, Sort, Union}
@@ -3875,6 +3876,7 @@ class SubquerySuite extends SharedSparkSession
         "(10, 'done'), (11, 'done'), (12, 'done'), (13, 'done') AS t(order_id, status)")
       sql("CREATE OR REPLACE TEMPORARY FUNCTION hav_plus_one(x INT) RETURNS INT RETURN x + 1")
       sql("DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open'")
+      sql("DECLARE OR REPLACE VARIABLE colname STRING DEFAULT 'status'")
       try {
         import org.apache.spark.sql.functions.{array, col, explode, lit}
         val join = "FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id " +
@@ -3888,6 +3890,8 @@ class SubquerySuite extends SharedSparkSession
           s"SELECT o.store_id $join HAVING count(*) > 0 ORDER BY status, o.store_id",
           "SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 " +
             "ORDER BY status, store_id",
+          "SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 " +
+            "SORT BY status, store_id",
           "SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id",
           "SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders " +
             "GROUP BY store_id ORDER BY status, store_id",
@@ -3902,10 +3906,20 @@ class SubquerySuite extends SharedSparkSession
           "SELECT store_id, hav_plus_one(store_id) AS p FROM hav_orders GROUP BY store_id " +
             "ORDER BY status, store_id")
         def grouped: DataFrame = spark.table("hav_orders").groupBy("store_id").count()
-        // DataFrame calls made directly on an aggregation, given the name of the column.
+        val distinctQuery = "SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id"
+        // DataFrame calls made directly on an aggregation, or on a filter over a SQL SELECT
+        // DISTINCT with GROUP BY, given the name of the column. The last one is the unresolved
+        // plan of the same calls over the parsed query, which a Spark Connect client sends.
         val rejectedDataFrames: Seq[String => DataFrame] = Seq(
           name => grouped.filter(col(name) === "open"),
-          name => grouped.orderBy(col(name), col("store_id")))
+          name => grouped.orderBy(col(name), col("store_id")),
+          name => spark.sql(distinctQuery).filter(col("store_id") > 0).orderBy(col(name)),
+          name => classic.Dataset.ofRows(spark, Sort(
+            Seq(SortOrder(UnresolvedAttribute(name), Ascending)),
+            global = true,
+            Filter(
+              GreaterThanOrEqual(UnresolvedAttribute("store_id"), Literal(1)),
+              spark.sessionState.sqlParser.parsePlan(distinctQuery)))))
         // These resolve `status` to the variable, as before.
         val resolvedQueries = Seq(
           "SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status",
@@ -3918,7 +3932,8 @@ class SubquerySuite extends SharedSparkSession
           grouped.select("store_id").filter(col("status") === "open"),
           grouped.select("store_id").orderBy(col("status"), col("store_id")),
           grouped.filter(col("count") > 0).select("store_id")
-            .orderBy(col("status"), col("store_id"))
+            .orderBy(col("status"), col("store_id")),
+          spark.sql(distinctQuery).select("store_id").orderBy(col("status"))
         ) ++ (if (singlePassResolverEnabled) {
           // The single-pass resolver does not support a generator in a DataFrame select yet.
           Seq.empty
@@ -3974,6 +3989,24 @@ class SubquerySuite extends SharedSparkSession
           }
         }
 
+        // `IDENTIFIER(colname)` becomes the name `status` only in a later pass than the one in
+        // which ORDER BY adds the missing `store_id` below it and wraps its Sort in a Project, so
+        // there the Sort is the one that `ResolveReferencesInSort` rebuilt. A dual run with the
+        // legacy conf reports a plan mismatch for this query, so it is not in `rejectedQueries`.
+        val identifierQuery = "SELECT store_id AS s FROM hav_orders GROUP BY store_id " +
+          "HAVING count(*) > 0 ORDER BY store_id, IDENTIFIER(colname)"
+        Seq((false, false), (false, true), (true, false)).foreach { case (singlePass, dualRun) =>
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> dualRun.toString) {
+            val clue = s"single-pass: $singlePass, dual run: $dualRun"
+            val e = intercept[AnalysisException](sql(identifierQuery))
+            assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", clue)
+            assert(e.getMessageParameters.get("objectName") == "`status`", clue)
+          }
+        }
+
         Seq(false, true).foreach { singlePassResolverEnabled =>
           withSQLConf(
             SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key -> "true",
@@ -4000,6 +4033,7 @@ class SubquerySuite extends SharedSparkSession
         }
       } finally {
         sql("DROP TEMPORARY VARIABLE IF EXISTS status")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS colname")
         sql("DROP TEMPORARY FUNCTION IF EXISTS hav_plus_one")
       }
     }
@@ -4032,6 +4066,113 @@ class SubquerySuite extends SharedSparkSession
         }
       } finally {
         sql("DROP TEMPORARY VARIABLE IF EXISTS status")
+      }
+    }
+  }
+
+  test("SPARK-62934: an optional reference to an ungrouped column in ORDER BY over SELECT " +
+    "DISTINCT fails instead of resolving to NULL") {
+    withTempView("hav_orders") {
+      sql("CREATE TEMPORARY VIEW hav_orders AS SELECT * " +
+        "FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped') " +
+        "AS t(order_id, store_id, status)")
+      val query = "SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY %s, store_id"
+      Seq(false, true).foreach { singlePassResolverEnabled =>
+        withSQLConf(
+          SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePassResolverEnabled.toString,
+          // Without the single-pass resolver, compare both analyzers in a dual run.
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+          val clue = s"single-pass: $singlePassResolverEnabled"
+          // `status` is an input column of the aggregation that is not grouped, not a missing one.
+          val e = intercept[AnalysisException](sql(query.format("status?")))
+          assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", clue)
+          assert(e.getMessageParameters.get("objectName") == "`status`", clue)
+          assert(sql(query.format("missing?")).collect().map(_.getInt(0)).toSeq == Seq(1, 2, 3),
+            clue)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62934: ORDER BY or SORT BY over an unaliased PIVOT in the FROM clause still " +
+    "resolves the pivot column to a variable") {
+    withTempView("hav_sales") {
+      sql("CREATE TEMPORARY VIEW hav_sales AS SELECT * FROM VALUES " +
+        "(2024, 'east', 10), (2024, 'west', 20), (2025, 'east', 30) AS t(year, region, amount)")
+      sql("DECLARE OR REPLACE VARIABLE region STRING DEFAULT 'east'")
+      try {
+        // The single-pass resolver resolves `region` from the input of the PIVOT, and fails these
+        // queries, so this pins the fixed-point analyzer.
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+          val pivot = "SELECT * FROM hav_sales PIVOT (sum(amount) FOR region IN " +
+            "('east' AS east, 'west' AS west))"
+          // The PIVOT becomes a Project over two Aggregates, the outer one grouped by `year` only.
+          val aggregates = sql(s"$pivot ORDER BY year").queryExecution.analyzed.collect {
+            case a: Aggregate => a
+          }
+          assert(aggregates.size == 2, aggregates)
+          def hasVariableReference(df: DataFrame): Boolean =
+            df.queryExecution.analyzed.exists(
+              _.expressions.exists(_.exists(_.isInstanceOf[VariableReference])))
+          val byRegion = "CASE WHEN region = 'east' THEN east ELSE west END DESC"
+          Seq(s"$pivot ORDER BY $byRegion", s"$pivot AS p ORDER BY $byRegion").foreach { query =>
+            val df = sql(query)
+            assert(hasVariableReference(df), query)
+            checkAnswer(df, Seq(Row(2025, 30, null), Row(2024, 10, 20)))
+          }
+          val sortBy = sql(s"$pivot SORT BY $byRegion")
+          assert(hasVariableReference(sortBy))
+          assert(sortBy.collect().toSet == Set(Row(2025, 30, null), Row(2024, 10, 20)))
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS region")
+      }
+    }
+  }
+
+  test("SPARK-62934: WHERE on an unaliased PIVOT in the FROM clause still resolves a column of " +
+    "the PIVOT input to a variable") {
+    withTempView("hav_sales_names", "hav_regions") {
+      sql("CREATE TEMPORARY VIEW hav_sales_names AS SELECT * FROM VALUES " +
+        "(2024, 'east', 'a'), (2024, 'west', 'b'), (2025, 'east', 'c') AS t(year, region, name)")
+      sql("CREATE TEMPORARY VIEW hav_regions AS SELECT * FROM VALUES " +
+        "('east', 1), ('west', 2) AS t(region, k)")
+      sql("DECLARE OR REPLACE VARIABLE region STRING DEFAULT 'east'")
+      try {
+        // The single-pass resolver resolves `region` from the input of the PIVOT, and fails this
+        // query, so this pins the fixed-point analyzer.
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+          val pivot = "SELECT * FROM hav_sales_names PIVOT (max(name) FOR region IN " +
+            "('east' AS east, 'west' AS west))"
+          // `max` of a STRING makes the PIVOT one Aggregate, so the WHERE is a Filter directly
+          // over it, like a HAVING.
+          val filters = sql(s"$pivot WHERE year > 0").queryExecution.analyzed.collect {
+            case f @ Filter(_, _: Aggregate) => f
+          }
+          assert(filters.size == 1, filters)
+          // An aggregate function in the WHERE adds itself to that Aggregate.
+          Seq(s"$pivot WHERE region = 'east'", s"$pivot WHERE region = 'east' AND count(*) > 0")
+            .foreach { query =>
+              val df = sql(query)
+              assert(df.queryExecution.analyzed.exists(
+                _.expressions.exists(_.exists(_.isInstanceOf[VariableReference]))), query)
+              checkAnswer(df, Seq(Row(2024, "a", "b"), Row(2025, "c", null)))
+            }
+          // In a subquery, the name resolves to the outer column, ahead of the variable.
+          checkAnswer(
+            sql(s"SELECT k FROM hav_regions WHERE EXISTS ($pivot WHERE region = 'west')"),
+            Row(2))
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS region")
       }
     }
   }

@@ -1020,6 +1020,13 @@ CreateVariable default(cast(open as string), sql=''open''), true
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE colname STRING DEFAULT 'status'
+-- !query analysis
+CreateVariable default(cast(status as string), sql=''status''), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.colname
+
+
+-- !query
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open'
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
@@ -1119,6 +1126,27 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "objectName" : "",
     "startIndex" : 80,
     "stopIndex" : 85,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 SORT BY status, store_id
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 79,
+    "stopIndex" : 84,
     "fragment" : "status"
   } ]
 }
@@ -1315,6 +1343,27 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 89,
     "stopIndex" : 94,
     "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id AS s FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY store_id, IDENTIFIER(colname)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`s`, `hav_orders`.`store_id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 95,
+    "stopIndex" : 113,
+    "fragment" : "IDENTIFIER(colname)"
   } ]
 }
 
@@ -1559,6 +1608,13 @@ DROP TEMPORARY VARIABLE status
 -- !query analysis
 DropVariable false
 +- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.status
+
+
+-- !query
+DROP TEMPORARY VARIABLE colname
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.colname
 
 
 -- !query

@@ -2155,8 +2155,13 @@ class Analyzer(
         val resolvedWithAgg = resolveColWithAgg(resolvedBasic, child)
         val (newCond, newChild) = resolveExprsAndAddMissingAttrs(Seq(resolvedWithAgg), child)
         // Missing columns should be resolved right after basic column resolution.
-        // See the doc of `ResolveReferences`.
-        val resolvedFinal = resolveColsLastResort(newCond.head)
+        // See the doc of `ResolveReferences`. A WHERE directly on the Aggregate of a PIVOT
+        // relation is not a HAVING, because that Aggregate is not the query block's.
+        val resolvedFinal = if (ColumnResolutionHelper.isPivotRelation(child)) {
+          resolveColsLastResortOverPivotRelation(newCond.head)
+        } else {
+          resolveColsLastResort(newCond.head)
+        }
         if (child.output == newChild.output) {
           f.copy(condition = resolvedFinal)
         } else {
@@ -3577,8 +3582,12 @@ class Analyzer(
       if (extraAggExprs.isEmpty) {
         buildOperator(resolvedExprs, agg)
       } else {
-        Project(agg.output, buildOperator(resolvedExprs, agg.copy(
-          aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)))
+        val newAgg = agg.copy(aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)
+        // The new Aggregate is still that of a PIVOT relation, if `agg` is.
+        if (ColumnResolutionHelper.isPivotRelation(agg)) {
+          newAgg.setTagValue(ColumnResolutionHelper.PIVOT_RELATION, ())
+        }
+        Project(agg.output, buildOperator(resolvedExprs, newAgg))
       }
     }
   }

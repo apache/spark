@@ -828,9 +828,10 @@ class NameScope(
 
   /**
    * The scope of the [[Aggregate]] below the SELECT DISTINCT whose output this scope is, if any.
-   * [[Distinct]] hides the input columns of the [[Aggregate]], but ORDER BY directly above it must
-   * still keep an ungrouped or ambiguous input column from resolving to an outer column or a
-   * variable (see [[isUnresolvableAggregateInputReference]]). [[overwrite]] does not carry it over.
+   * [[Distinct]] hides the input columns of the [[Aggregate]], but ORDER BY above it, directly or
+   * over a [[Filter]], must still keep an ungrouped or ambiguous input column from resolving to an
+   * outer column or a variable (see [[isUnresolvableAggregateInputReference]]). [[overwrite]] does
+   * not carry it over.
    */
   private var aggregateScopeBelowDistinct: Option[NameScope] = None
 
@@ -1648,17 +1649,16 @@ class NameScopeStack(
         nameTargetFromCurrentScope
       } else {
         // The ownership check comes first, because resolving the name from the outer scope or as
-        // a variable can fail, e.g. on a field of a variable that is not a struct.
-        val nameTargetFromFallback =
-          if (isUnresolvableAggregateInputReference(multipartName, parameters)) {
-            None
-          } else {
-            resolveMultipartNameFromOuterScopeOrAsVariable(multipartName, parameters)
+        // a variable can fail, e.g. on a field of a variable that is not a struct. A name that
+        // the check finds is not missing either, so an optional reference to it does not resolve
+        // to NULL.
+        if (isUnresolvableAggregateInputReference(multipartName, parameters)) {
+          nameTargetFromCurrentScope
+        } else {
+          resolveMultipartNameFromOuterScopeOrAsVariable(multipartName, parameters).getOrElse {
+            tryResolveOptionalReferenceAsNull(multipartName, parameters)
+              .getOrElse(nameTargetFromCurrentScope)
           }
-
-        nameTargetFromFallback.getOrElse {
-          tryResolveOptionalReferenceAsNull(multipartName, parameters)
-            .getOrElse(nameTargetFromCurrentScope)
         }
       }
     }

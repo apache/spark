@@ -307,10 +307,11 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   }
 
   // Resolves `UnresolvedAttribute` to `OuterReference`, except for the ones for which `skip`
-  // returns true.
+  // returns true. See `resolveAggregateInputColumnByFallback` for `aggregateOwnsTriedColumns`.
   protected def resolveOuterRef(
       e: Expression,
-      skip: UnresolvedAttribute => Boolean = _ => false): Expression = {
+      skip: UnresolvedAttribute => Boolean = _ => false,
+      aggregateOwnsTriedColumns: Boolean = true): Expression = {
     val outerPlan = AnalysisContext.get.outerPlan
     if (outerPlan.isEmpty) return e
 
@@ -339,14 +340,16 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       case u: UnresolvedAttribute if !skip(u) =>
         resolve(u.nameParts).getOrElse(u)
       case t: TempResolvedColumn if t.hasTried =>
-        resolveAggregateInputColumnByFallback(t, resolve(t.nameParts))
+        resolveAggregateInputColumnByFallback(t, resolve(t.nameParts), aggregateOwnsTriedColumns)
     }
   }
 
   // Resolves `UnresolvedAttribute` to its value, except for the ones for which `skip` returns true.
+  // See `resolveAggregateInputColumnByFallback` for `aggregateOwnsTriedColumns`.
   protected def resolveVariables(
       e: Expression,
-      skip: UnresolvedAttribute => Boolean = _ => false): Expression = {
+      skip: UnresolvedAttribute => Boolean = _ => false,
+      aggregateOwnsTriedColumns: Boolean = true): Expression = {
     val variableResolution =
       new VariableResolution(catalogManager.tempVariableManager, catalogManager)
 
@@ -378,7 +381,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
           resolveAggregateInputColumnByFallback(
             t,
             resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t))
-              .filterNot(_.isInstanceOf[UnresolvedAttribute]))
+              .filterNot(_.isInstanceOf[UnresolvedAttribute]),
+            aggregateOwnsTriedColumns)
         }
 
         case _ => e.mapChildren(innerResolve(_, isTopLevel = false))
@@ -415,12 +419,16 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   }
 
   /**
-   * Returns `attribute`, which `error` reports as ambiguous among the input columns of `agg`, as a
-   * `TempResolvedColumn` that `hasTried`, the mark of an input column that is neither grouped nor
-   * aggregated, so that `resolveOuterRef` and `resolveVariables` keep it unresolved. Its child is
-   * one of the input columns the name matches; nothing reads it, because the mark is unresolved.
-   * The mark is a node of the plan that the analysis returns, not of the plan it is given, so a
-   * later analysis of the same plan decides again.
+   * Returns `attribute`, which resolving against the input columns of `agg` failed with `error`.
+   * When `error` is an `AMBIGUOUS_REFERENCE` and the name matches input columns of `agg`, this
+   * returns it as a `TempResolvedColumn` that `hasTried` over one of those input columns, the mark
+   * of an input column that is neither grouped nor aggregated, so that `resolveOuterRef` and
+   * `resolveVariables` keep it unresolved, unless
+   * `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true or `agg` is not the
+   * query block's own (see `resolveAggregateInputColumnByFallback`). For any other error, or when
+   * no input column matches, it returns `attribute` unchanged. Nothing reads the child of the
+   * mark, because the mark is unresolved. The mark is a node of the plan that the analysis
+   * returns, not of the plan it is given, so a later analysis of the same plan decides again.
    */
   private def markAmbiguousAggregateInputColumn(
       attribute: UnresolvedAttribute,
@@ -444,13 +452,18 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    * `TempResolvedColumn` that `hasTried`). As in the SQL standard, the innermost scope that defines
    * the name owns it, so the name is kept unresolved and fails with `UNRESOLVED_COLUMN`, instead
    * of resolving to `fallback`, a same-named outer column, SQL function parameter or SQL variable.
-   * That is the default: when `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is
-   * true, this returns `fallback` instead, if it is defined, as before Spark 4.5.
+   * That is the default. This returns `fallback` instead, if it is defined, as before Spark 4.5,
+   * when `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true, or when
+   * `aggregateOwnsTriedColumns` is false because the Aggregate that marked `column` is not the
+   * query block's own, such as the Aggregate of a PIVOT relation below a WHERE (see
+   * `ColumnResolutionHelper.PIVOT_RELATION`).
    */
   private def resolveAggregateInputColumnByFallback(
       column: Expression,
-      fallback: => Option[Expression]): Expression = {
-    if (conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE)) {
+      fallback: => Option[Expression],
+      aggregateOwnsTriedColumns: Boolean): Expression = {
+    if (!aggregateOwnsTriedColumns ||
+        conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE)) {
       fallback.getOrElse(column)
     } else {
       column
@@ -657,6 +670,17 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    */
   protected def resolveColsLastResort(e: Expression): Expression = {
     resolveVariables(resolveOuterRef(e))
+  }
+
+  /**
+   * `resolveColsLastResort` for a condition directly on the Aggregate of a PIVOT relation, which
+   * is not the Aggregate of the query block, so a name that it marks as neither grouped nor
+   * aggregated still resolves to an outer column or a variable (see
+   * `resolveAggregateInputColumnByFallback`).
+   */
+  protected def resolveColsLastResortOverPivotRelation(e: Expression): Expression = {
+    resolveVariables(
+      resolveOuterRef(e, aggregateOwnsTriedColumns = false), aggregateOwnsTriedColumns = false)
   }
 
   /**
@@ -1057,11 +1081,24 @@ object ColumnResolutionHelper {
   val QUERY_BLOCK_ORDER_BY: TreeNodeTag[Unit] = TreeNodeTag[Unit]("queryBlockOrderBy")
 
   /**
+   * Marks the plan that the SQL parser builds for a PIVOT clause, such as one in a FROM clause.
+   * A PIVOT is a relation of its query block, and the Aggregates that its analysis builds (see
+   * `PivotTransformer`) are not the query block's. The rule `ResolvePivot` keeps the mark on the
+   * plan it returns, because `resolveOperators` copies the tags of a rule's input to its result,
+   * and `ResolveAggregateFunctions` keeps it on an Aggregate that it rebuilds.
+   */
+  val PIVOT_RELATION: TreeNodeTag[Unit] = TreeNodeTag[Unit]("pivotRelation")
+
+  /** Whether `plan` is marked with `PIVOT_RELATION`. */
+  def isPivotRelation(plan: LogicalPlan): Boolean = plan.getTagValue(PIVOT_RELATION).isDefined
+
+  /**
    * Returns the Aggregate of the query block of `sort`, if the Sort reaches it only through
    * operators that the query block adds above its Aggregate: a HAVING or QUALIFY filter, SELECT
    * DISTINCT, a Window, a Generate and, for an ORDER BY of the SQL query block
    * (`QUERY_BLOCK_ORDER_BY`), a Project. Any other operator, such as a DataFrame `select`, a
-   * DISTRIBUTE BY, a repartition, a pipe operator or a subquery alias, ends the query block.
+   * DISTRIBUTE BY, a repartition, a pipe operator, a subquery alias or a PIVOT in the FROM
+   * clause (`PIVOT_RELATION`), ends the query block.
    */
   def aggregateOfQueryBlock(sort: Sort): Option[Aggregate] =
     aggregateOfQueryBlock(
@@ -1073,6 +1110,7 @@ object ColumnResolutionHelper {
    */
   def aggregateOfQueryBlock(plan: LogicalPlan, throughProjects: Boolean): Option[Aggregate] = {
     def find(plan: LogicalPlan): Option[Aggregate] = plan match {
+      case pivot if isPivotRelation(pivot) => None
       case aggregate: Aggregate => Some(aggregate)
       case Project(_, child) if throughProjects => find(child)
       case Filter(_, child) => find(child)

@@ -2370,6 +2370,7 @@ class AstBuilder extends DataTypeAstBuilder
     }
     val pivotValues = ctx.pivotValues.asScala.map(visitPivotValue)
     val pivot = Pivot(None, pivotColumn, pivotValues.toSeq, aggregates, query)
+    pivot.setTagValue(ColumnResolutionHelper.PIVOT_RELATION, ())
 
     if (ctx.errorCapturingIdentifier() != null) {
       val alias = getIdentifierText(ctx.errorCapturingIdentifier())
