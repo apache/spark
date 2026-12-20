@@ -17,8 +17,8 @@
 
 'use strict';
 
-// Run with: node --test .github/workflows/update_build_status.test.js
-// Covers the invariants and edge cases documented in update_build_status.md.
+// Run with: node --test .github/workflows/update_build_status/update_build_status.test.js
+// Covers the invariants and edge cases documented in README.md.
 
 const assert = require('node:assert/strict')
 const test = require('node:test')

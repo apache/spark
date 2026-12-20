@@ -18,7 +18,7 @@
 'use strict';
 
 // Mirrors each open PR's fork build_main.yml run onto a Build check.
-// Spec and design notes: .github/workflows/update_build_status.md.
+// Spec and design notes: .github/workflows/update_build_status/README.md.
 
 const GITHUB_ACTIONS_APP_ID = 15368
 const PR_PAGE_SIZE = 25

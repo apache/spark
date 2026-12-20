@@ -47,7 +47,7 @@ A workflow run has one run ID and one check suite shared across all re-attempts 
 Run locally with:
 
 ```bash
-node --test .github/workflows/update_build_status.test.js
+node --test .github/workflows/update_build_status/update_build_status.test.js
 ```
 
 CI runs it through `dev/lint-workflows` (the `lint-workflows` test module) when files under `.github/workflows/` change.
