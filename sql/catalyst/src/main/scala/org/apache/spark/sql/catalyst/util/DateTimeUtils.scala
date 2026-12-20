@@ -1496,22 +1496,24 @@ object DateTimeUtils extends SparkDateTimeUtils {
    * @param intervalEndField The rightmost field which the interval comprises of.
    *                         Valid values: 0 (DAY), 1 (HOUR), 2 (MINUTE), 3 (SECOND).
    * @param targetPrecision The number of digits of the fraction part of the resulting time.
-   * @return A time value in nanoseconds or throw an arithmetic overflow
-   *         if the result out of valid time range [00:00, 24:00).
+   * @return A time value in nanoseconds, wrapped modulo 24 hours per ANSI SQL semantics
+   *         (TIME arithmetic that crosses midnight wraps around).
    */
   def timeAddInterval(
       time: Long,
       timePrecision: Int,
       interval: Long,
       intervalEndField: Byte,
-      targetPrecision: Int): Long = {
-    val result = MathUtils.addExact(time, MathUtils.multiplyExact(interval, NANOS_PER_MICROS))
-    if (0 <= result && result < NANOS_PER_DAY) {
-      truncateTimeToPrecision(result, targetPrecision)
-    } else {
-      throw QueryExecutionErrors.timeAddIntervalOverflowError(
-        time, timePrecision, interval, intervalEndField)
-    }
+      targetPrecision: Int,
+      negate: Boolean = false): Long = {
+    // ANSI SQL modulo-24 semantics: TIME + INTERVAL wraps around midnight.
+    // Reduce the interval modulo one day in microseconds first to prevent Long overflow
+    // when converting to nanos (interval can be up to Long.MaxValue micros).
+    // Negation happens after reduction so it's always safe (reduced value < MICROS_PER_DAY).
+    val reducedMicros = Math.floorMod(interval, MICROS_PER_DAY)
+    val effectiveMicros = if (negate) -reducedMicros else reducedMicros
+    val result = Math.floorMod(time + effectiveMicros * NANOS_PER_MICROS, NANOS_PER_DAY)
+    truncateTimeToPrecision(result, targetPrecision)
   }
 
   /**

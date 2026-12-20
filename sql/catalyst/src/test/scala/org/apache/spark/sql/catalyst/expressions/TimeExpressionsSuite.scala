@@ -447,6 +447,38 @@ class TimeExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkConsistencyBetweenInterpretedAndCodegenAllowingException(
       (time: Expression, interval: Expression) => TimeAddInterval(time, interval).replacement,
       TimeType(), DayTimeIntervalType())
+    // ANSI modulo-24 wrap: TIME + INTERVAL wraps around midnight
+    checkEvaluation(
+      TimeAddInterval(Literal(LocalTime.of(23, 0)), Literal(Duration.ofHours(2))),
+      LocalTime.of(1, 0))
+    checkEvaluation(
+      TimeAddInterval(Literal(LocalTime.of(0, 0)), Literal(Duration.ofHours(24))),
+      LocalTime.of(0, 0))
+    checkEvaluation(
+      TimeAddInterval(Literal(LocalTime.of(0, 0)), Literal(Duration.ofNanos(-1000))),
+      LocalTime.of(23, 59, 59, 999999000))
+    checkEvaluation(
+      TimeAddInterval(Literal(LocalTime.of(6, 30)), Literal(Duration.ofHours(48))),
+      LocalTime.of(6, 30))
+  }
+
+  test("SPARK-57853: Subtract ANSI day-time intervals from TIME with negate") {
+    // Subtraction uses negate = true to bypass UnaryMinus overflow on extreme intervals
+    checkEvaluation(
+      TimeAddInterval(Literal(LocalTime.of(1, 0)), Literal(Duration.ofHours(3)), negate = true),
+      LocalTime.of(22, 0))
+    checkEvaluation(
+      TimeAddInterval(Literal(LocalTime.of(12, 0)), Literal(Duration.ofHours(2)), negate = true),
+      LocalTime.of(10, 0))
+    // Full day subtraction wraps to same time
+    checkEvaluation(
+      TimeAddInterval(Literal(LocalTime.of(12, 0)), Literal(Duration.ofHours(24)), negate = true),
+      LocalTime.of(12, 0))
+    // Microsecond-precision subtraction wrap
+    checkEvaluation(
+      TimeAddInterval(
+        Literal(LocalTime.of(0, 0)), Literal(Duration.ofNanos(1000)), negate = true),
+      LocalTime.of(23, 59, 59, 999999000))
   }
 
   test("SPARK-51555: Time difference") {
