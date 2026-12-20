@@ -397,7 +397,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       case a: Attribute => a.semanticEquals(column)
       case Cast(child, TimestampType, _, _) if child.dataType == TimestampType =>
         isExactShiftOf(child, column)
-      case s @ TimestampAddInterval(start, _, _) =>
+      case s @ TimestampAddInterval(start, _, _, _) =>
         StreamingJoinHelper.constantTimeShiftMicros(s).exists { case (least, most) =>
           least == most
         } && isExactShiftOf(start, column)
