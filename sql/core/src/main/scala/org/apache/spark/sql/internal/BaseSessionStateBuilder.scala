@@ -34,7 +34,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{ColumnarRule, CommandExecutionMode, QueryExecution, SparkOptimizer, SparkPlanner, SparkSqlParser}
 import org.apache.spark.sql.execution.adaptive.AdaptiveRulesHolder
 import org.apache.spark.sql.execution.aggregate.{ResolveEncodersInScalaAgg, ScalaUDAF}
-import org.apache.spark.sql.execution.analysis.DetectAmbiguousSelfJoin
+import org.apache.spark.sql.execution.analysis.{BindFileTypeHadoopConf, DetectAmbiguousSelfJoin}
 import org.apache.spark.sql.execution.command.{CheckViewReferences, CommandCheck}
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.v2.{TableCapabilityCheck, V2SessionCatalog}
@@ -208,6 +208,7 @@ abstract class BaseSessionStateBuilder(
     )
 
     override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
+      BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
       ApplyCharTypePadding +:
       singlePassCustomPostHocResolutionRules
@@ -249,6 +250,10 @@ abstract class BaseSessionStateBuilder(
         customResolutionRules
 
     override val postHocResolutionRules: Seq[Rule[LogicalPlan]] =
+      // First, while the query of a command is still its child: DataSourceAnalysis, which
+      // follows, turns CTAS and INSERT OVERWRITE DIRECTORY with a data source into commands that
+      // hold their query as an inner child, which a rule does not reach.
+      BindFileTypeHadoopConf(session) +:
       DetectAmbiguousSelfJoin +:
         QualifyLocationWithWarehouse(catalog) +:
         PreprocessTableCreation(catalog) +:
