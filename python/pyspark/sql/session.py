@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 import filecmp
+import json
 import os
 import sys
 import warnings
@@ -45,6 +46,7 @@ from urllib.parse import urlparse
 from pyspark.conf import SparkConf
 from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
 from pyspark.errors.exceptions.captured import install_exception_handler
+from pyspark.serializers import CPickleSerializer
 from pyspark.sql.conf import RuntimeConfig
 from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.functions import lit
@@ -55,8 +57,11 @@ from pyspark.sql.sql_formatter import SQLStringFormatter
 from pyspark.sql.streaming import DataStreamReader
 from pyspark.sql.types import (
     AtomicType,
+    BinaryType,
     DataType,
     FileRef,
+    StringType,
+    StructField,
     StructType,
     VariantVal,
     _create_converter,
@@ -97,6 +102,97 @@ if TYPE_CHECKING:
 
 
 __all__ = ["SparkSession"]
+
+
+def _sum_padded_bytes(lengths: Iterable[int]) -> int:
+    """UnsafeRow aligns each variable-width value to an eight-byte boundary."""
+    return sum((length + 7) // 8 * 8 for length in lengths)
+
+
+class _LocalInputStats:
+    """Keep only counts and sizes so measuring rows does not extend their lifetime."""
+
+    _MAX_CELLS = 8192
+    _MAX_UTF8_BYTES = 64 * 1024
+    _MAX_SCHEMA_CHARS = 64 * 1024
+
+    def __init__(self, rows: List[Tuple], schema: StructType) -> None:
+        self.row_count = len(rows)
+        self.column_bytes = self._measure_variable_columns(rows, schema)
+
+    def _measure_variable_columns(
+        self, rows: List[Tuple], schema: StructType
+    ) -> Dict[Tuple[int, str], int]:
+        """Inspect exact built-in types to avoid calling user code while estimating size."""
+        if not rows or len(rows) > self._MAX_CELLS or type(schema) is not StructType:
+            return {}
+        fields = schema.fields
+        if type(fields) is not list and type(fields) is not tuple:
+            return {}
+        # With more fields than characters allowed in the JSON, no measured
+        # payload could be matched to the final schema.
+        if len(fields) > self._MAX_SCHEMA_CHARS:
+            return {}
+
+        positions = []
+        for i, field in enumerate(fields):
+            if type(field) is not StructField:
+                continue
+            kind = type(field.dataType)
+            if kind is StringType or kind is BinaryType:
+                positions.append(i)
+                if len(rows) * len(positions) > self._MAX_CELLS:
+                    return {}
+        if not positions or any(
+            type(row) is not tuple or len(row) <= positions[-1] for row in rows
+        ):
+            return {}
+
+        encoding_budget = self._MAX_UTF8_BYTES
+        column_bytes = {}
+        for i in positions:
+            values = [row[i] for row in rows if row[i] is not None]
+            # An all-null column has zero payload under either schema.
+            if all(type(v) is bytes for v in values):
+                column_bytes[i, "binary"] = _sum_padded_bytes(len(v) for v in values)
+            if not all(type(v) is str for v in values):
+                continue
+
+            # Charge the maximum UTF-8 width before allocating any encoded strings.
+            encoding_budget -= 4 * sum(len(v) for v in values if not v.isascii())
+            if encoding_budget < 0:
+                break
+            try:
+                lengths = (len(v) if v.isascii() else len(v.encode("utf-8")) for v in values)
+                column_bytes[i, "string"] = _sum_padded_bytes(lengths)
+            except UnicodeEncodeError:
+                continue
+        return column_bytes
+
+    def jvm_args(self, schema_json: str) -> Tuple[int, int, int]:
+        """Return row count, measured variable-width column count, and padded payload bytes."""
+        # Match against the schema actually sent to the JVM. A custom schema
+        # can place variable-width fields at different positions in its JSON.
+        no_payload = (self.row_count, 0, 0)
+        if (
+            not self.column_bytes
+            or type(schema_json) is not str
+            or len(schema_json) > self._MAX_SCHEMA_CHARS
+        ):
+            return no_payload
+        try:
+            fields = json.loads(schema_json)["fields"]
+            sizes = [
+                self.column_bytes[i, f["type"]]
+                for i, f in enumerate(fields)
+                if f["type"] in ("string", "binary")
+            ]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return no_payload
+        payload_bytes = sum(sizes)
+        if payload_bytes > sys.maxsize:
+            return no_payload
+        return self.row_count, len(sizes), payload_bytes
 
 
 def _monkey_patch_RDD(sparkSession: "SparkSession") -> None:
@@ -1260,13 +1356,19 @@ class SparkSession(SparkConversionMixin):
         internal_rdd = tupled_rdd.map(struct.toInternal)
         return internal_rdd, struct
 
+    @cached_property
+    def _local_stats_config_entry(self) -> Optional["JavaObject"]:
+        assert self._jvm is not None
+        # An older JVM can store an arbitrary setting under this name. Only a
+        # registered entry tells us the applySchemaToPythonRDD overload exists.
+        return self._jvm.org.apache.spark.internal.config.ConfigEntry.findEntry(
+            "spark.sql.pyspark.localDataFrameStats.enabled"
+        )
+
     def _createFromLocal(
         self, data: Iterable[Any], schema: Optional[Union[DataType, List[str]]]
-    ) -> Tuple["RDD[Tuple]", StructType]:
-        """
-        Create an RDD for DataFrame from a list or pandas.DataFrame, returns
-        the RDD and schema.
-        """
+    ) -> Tuple["RDD[Tuple]", StructType, Optional[_LocalInputStats]]:
+        """Build the local RDD and optionally measure its input for query planning."""
         # make sure data could consumed multiple times
         if not isinstance(data, list):
             data = list(data)
@@ -1307,7 +1409,13 @@ class SparkSession(SparkConversionMixin):
 
         # convert python objects to sql data
         internal_data = [struct.toInternal(row) for row in tupled_data]
-        return self._sc.parallelize(internal_data), struct
+        rdd = self._sc.parallelize(internal_data)
+        report_stats = (
+            type(self._sc._unbatched_serializer) is CPickleSerializer
+            and self._local_stats_config_entry is not None
+            and self.conf._jconf.get(self._local_stats_config_entry)
+        )
+        return rdd, struct, _LocalInputStats(internal_data, struct) if report_stats else None
 
     @staticmethod
     def _create_shell_session() -> "SparkSession":
@@ -1726,16 +1834,20 @@ class SparkSession(SparkConversionMixin):
 
         if not is_remote_only():
             from pyspark.core.rdd import RDD
+
+        local_stats = None
         if not is_remote_only() and isinstance(data, RDD):
             rdd, struct = self._createFromRDD(data.map(prepare), schema, samplingRatio)
         else:
-            rdd, struct = self._createFromLocal(
+            rdd, struct, local_stats = self._createFromLocal(
                 map(prepare, data),  # type: ignore[arg-type]
                 schema,
             )
         assert self._jvm is not None
-        jrdd = self._jvm.SerDeUtil.toJavaArray(rdd._to_java_object_rdd())
-        jdf = self._jsparkSession.applySchemaToPythonRDD(jrdd.rdd(), struct.json())
+        jrdd = self._jvm.SerDeUtil.toJavaArray(rdd._to_java_object_rdd()).rdd()
+        schema_json = struct.json()
+        stats_args = local_stats.jvm_args(schema_json) if local_stats is not None else ()
+        jdf = self._jsparkSession.applySchemaToPythonRDD(jrdd, schema_json, *stats_args)
         df = DataFrame(jdf, self)
         df._schema = struct
         return df

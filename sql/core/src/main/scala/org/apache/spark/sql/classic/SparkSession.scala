@@ -45,9 +45,9 @@ import org.apache.spark.sql.artifact.ArtifactManager
 import org.apache.spark.sql.catalyst._
 import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, NameParameterizedQuery, OptionalReferences, ParameterizedQueryArgumentsValidator, PosParameterizedQuery, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.encoders._
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal, UnsafeRow}
 import org.apache.spark.sql.catalyst.parser.{HybridParameterContext, NamedParameterContext, ParserInterface, PositionalParameterContext}
-import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range}
+import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range, Statistics}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession.applyAndLoadExtensions
@@ -59,7 +59,7 @@ import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal._
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
 import org.apache.spark.sql.sources.BaseRelation
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{DataType, DecimalType, StructType, UserDefinedType}
 import org.apache.spark.sql.util.ExecutionListenerManager
 import org.apache.spark.util.{CallSite, SparkFileUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -896,6 +896,39 @@ class SparkSession private(
   }
 
   /**
+   * Leave originStats unset for partial measurements so LogicalRDD reads the fallback size
+   * at planning time.
+   */
+  private[sql] def applySchemaToPythonRDD(
+      rdd: RDD[Array[Any]],
+      schemaString: String,
+      rowCount: Long,
+      measuredVariableColumns: Int,
+      paddedPayloadBytes: Long): DataFrame = {
+    val schema = DataType.fromJson(schemaString).asInstanceOf[StructType]
+    val sizeInBytes = if (rowCount == 0) {
+      Some(BigInt(0))
+    } else {
+      var fixedBytesPerRow =
+        UnsafeRow.calculateBitSetWidthInBytes(schema.length) + 8L * schema.length
+      var variableColumns = 0
+      schema.iterator.map(f => UserDefinedType.sqlType(f.dataType))
+        .filterNot(UnsafeRow.isFixedLength)
+        .foreach {
+          // UnsafeRowWriter reserves these bytes even for a null wide decimal.
+          case _: DecimalType => fixedBytesPerRow += 16
+          case _ => variableColumns += 1
+        }
+      Option.when(variableColumns == measuredVariableColumns) {
+        // Keep nonempty, zero-column inputs from multiplying a join estimate by zero.
+        BigInt(rowCount) * math.max(8L, fixedBytesPerRow) + paddedPayloadBytes
+      }
+    }
+    val stats = sizeInBytes.map(bytes => Statistics(bytes, rowCount = Some(rowCount)))
+    applySchemaToPythonRDD(rdd, schema, stats)
+  }
+
+  /**
    * Apply `schema` to an RDD.
    *
    * @note Used by PySpark only
@@ -903,13 +936,21 @@ class SparkSession private(
   private[sql] def applySchemaToPythonRDD(
       rdd: RDD[Array[Any]],
       schema: StructType): DataFrame = {
+    applySchemaToPythonRDD(rdd, schema, None)
+  }
+
+  private def applySchemaToPythonRDD(
+      rdd: RDD[Array[Any]],
+      schema: StructType,
+      stats: Option[Statistics]): DataFrame = {
     // A FILE in Python local data needs the same flag as in a query.
     TypeUtils.failIfFileTypeDisabled(schema, sessionState.conf)
     val rowRdd = rdd.mapPartitions { iter =>
       val fromJava = python.EvaluatePython.makeFromJava(schema)
       iter.map(r => fromJava(r).asInstanceOf[InternalRow])
     }
-    internalCreateDataFrame(rowRdd, schema)
+    val logicalPlan = LogicalRDD(toAttributes(schema), rowRdd)(self, originStats = stats)
+    Dataset.ofRows(self, logicalPlan)
   }
 
   /**
