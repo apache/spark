@@ -5377,21 +5377,35 @@ private[spark] class DAGScheduler(
     }
     val dependentJobs: Seq[ActiveJob] =
       activeJobs.filter(job => stageDependsOn(job.finalStage, failedStage)).toSeq
+    val userException = exception.collect {
+      // Expose user-facing errors without wrapping them in "Job aborted".
+      case st: Exception with SparkThrowable if st.getCondition != null &&
+          !SparkThrowableHelper.isInternalError(st.getCondition) =>
+        st
+    }
+    val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException])
+    val pipelined = dependentJobs.exists(_.hasPipelinedDependency) &&
+      isPipelinedGroupMember(failedStage)
+    // A peer may fail while another task's FINISHED status is queued on the result getter.
+    // Retry just the generic failure decision on the event loop once the envelope is known.
+    if (pipelined && userException.isEmpty && !groupLost) {
+      taskScheduler match {
+        case impl: TaskSchedulerImpl =>
+          val failure = StageFailed(failedStage.id, reason, exception)
+          val stageIds = dependentJobs.iterator.flatMap(job => jobIdToStageIds.get(job.jobId))
+          if (stageIds.exists(impl.deferFailureForPendingResult(_, failure))) {
+            return
+          }
+        case _ =>
+      }
+    }
     failedStage.latestInfo.completionTime = Some(clock.getTimeMillis())
     updateStageInfoForPushBasedShuffle(failedStage)
     for (job <- dependentJobs) {
-      val finalException = exception.collect {
-        // If the error is user-facing (defines error class and is not internal error), we don't
-        // wrap it with "Job aborted" and expose this error to the end users directly.
-        case st: Exception with SparkThrowable if st.getCondition != null &&
-            !SparkThrowableHelper.isInternalError(st.getCondition) =>
-          st
-      }.getOrElse {
+      val finalException = userException.getOrElse {
         val message = s"Job aborted due to stage failure: $reason"
-        val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException]) ||
-          (job.hasPipelinedDependency && isPipelinedGroupMember(failedStage) &&
-            jobIdToStageIds.get(job.jobId).exists(hasLostExecutorWithLiveTask))
-        if (groupLost) {
+        if (groupLost || (pipelined && job.hasPipelinedDependency &&
+            jobIdToStageIds.get(job.jobId).exists(hasLostExecutorWithLiveTask))) {
           new PipelinedGroupLostException(message, exception.orNull)
         } else {
           new SparkException(message, cause = exception.orNull)

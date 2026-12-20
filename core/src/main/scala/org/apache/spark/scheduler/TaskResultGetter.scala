@@ -21,6 +21,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.{ExecutorService, RejectedExecutionException}
 
 import scala.language.existentials
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.spark._
@@ -62,7 +63,17 @@ private[spark] class TaskResultGetter(sparkEnv: SparkEnv, scheduler: TaskSchedul
     getTaskResultExecutor.execute(new Runnable {
       override def run(): Unit = Utils.logUncaughtExceptions {
         try {
-          val (result, size) = serializer.get().deserialize[TaskResult[_]](serializedData) match {
+          def decode() = serializer.get().deserialize[TaskResult[_]](serializedData)
+          val envelope = if (taskSetManager.taskSet.isPipelined) {
+            // A malformed envelope must also release any peer failure waiting for classification.
+            val decoded = Try(decode())
+            scheduler.classifyPipelinedResult(taskSetManager.stageId, tid,
+              indirect = decoded.toOption.exists(_.isInstanceOf[IndirectTaskResult[_]]))
+            decoded.get
+          } else {
+            decode()
+          }
+          val (result, size) = envelope match {
             case directResult: DirectTaskResult[_] =>
               if (!taskSetManager.canFetchMoreResults(directResult.valueByteBuffer.size)) {
                 // kill the task so that it will not become zombie task

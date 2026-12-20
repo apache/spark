@@ -129,7 +129,12 @@ private[spark] class TaskSchedulerImpl(
   // Keep loss information until DAGScheduler removes the stage, not just until taskSetFinished.
   private class PipelinedStageState {
     var executorLost = false
+    val pendingResults = new HashMap[Long, String] // FINISHED, envelope not yet decoded
     val fetchingResults = new HashMap[Long, String] // task ID -> executor ID
+    val deferredFailures = new ArrayBuffer[StageFailed]
+
+    def hasPendingResultOnLostExecutor: Boolean =
+      pendingResults.valuesIterator.exists(id => !executorIdToRunningTaskIds.contains(id))
   }
   private val pipelinedStages = new HashMap[Int, PipelinedStageState]
 
@@ -913,6 +918,11 @@ private[spark] class TaskSchedulerImpl(
           case Some(taskSet) =>
             assert(state != TaskState.LOST)
             if (TaskState.isFinished(state)) {
+              if (state == TaskState.FINISHED && taskSet.taskSet.isPipelined) {
+                pipelinedStages.get(taskSet.stageId).foreach { stage =>
+                  stage.pendingResults(tid) = taskIdToExecutorId(tid)
+                }
+              }
               cleanupTaskState(tid)
               taskSet.removeRunningTask(tid)
               if (state == TaskState.FINISHED) {
@@ -999,16 +1009,42 @@ private[spark] class TaskSchedulerImpl(
 
   def handleTaskGettingResult(taskSetManager: TaskSetManager, tid: Long): Unit = synchronized {
     taskSetManager.handleTaskGettingResult(tid)
-    val stageId = taskSetManager.taskSet.stageId
+  }
+
+  // Do not wait for the result getter on either scheduler thread. Only an indirect result
+  // still depends on its executor, and we know that before fetching or decoding its value.
+  private[scheduler] def classifyPipelinedResult(
+      stageId: Int,
+      tid: Long,
+      indirect: Boolean): Unit = synchronized {
     pipelinedStages.get(stageId).foreach { stage =>
-      // Only an indirect result still needs its executor after FINISHED. The executor may
-      // already have been removed while the result was queued for deserialization.
-      val executorId = taskSetManager.taskInfos(tid).executorId
-      if (executorIdToRunningTaskIds.contains(executorId)) {
-        stage.fetchingResults(tid) = executorId
-      } else {
-        recordPipelinedStageExecutorLoss(stageId)
+      stage.pendingResults.remove(tid).foreach { executorId =>
+        if (indirect) {
+          if (executorIdToRunningTaskIds.contains(executorId)) {
+            stage.fetchingResults(tid) = executorId
+          } else {
+            recordPipelinedStageExecutorLoss(stageId)
+          }
+        }
+        if (stage.deferredFailures.nonEmpty &&
+            (stage.executorLost || !stage.hasPendingResultOnLostExecutor)) {
+          stage.deferredFailures.foreach(dagScheduler.eventProcessLoop.post)
+          stage.deferredFailures.clear()
+        }
       }
+    }
+  }
+
+  private[scheduler] def deferFailureForPendingResult(
+      stageIds: scala.collection.Set[Int],
+      failure: StageFailed): Boolean = synchronized {
+    val pending = stageIds.iterator.flatMap(pipelinedStages.get)
+      .find(_.hasPendingResultOnLostExecutor)
+    if (pending.nonEmpty && !hasLostExecutorWithLiveTask(stageIds)) {
+      pending.get.deferredFailures += failure
+      true
+    } else {
+      false
     }
   }
 
@@ -1231,21 +1267,15 @@ private[spark] class TaskSchedulerImpl(
           recordPipelinedStageExecutorLoss(stageId)
         }
       }
-      if (reason == LossReasonPending) {
-        // Only these attempts still owe a terminal status. Abort their pipelined groups now,
-        // before peers fail on broken connections, but let rootPool.executorLost report each
-        // task's failure once the backend supplies the actual reason.
-        taskIds.foreach { tid =>
-          val tsm = taskIdToTaskSetManager.get(tid)
-          if (tsm.taskSet.isPipelined) {
-            if (tsm.isZombie) {
-              // A peer's failure may already be queued. Preserve the loss for DAGScheduler
-              // before cleanupTaskState removes the task's executor, without aborting twice.
-              recordPipelinedStageExecutorLoss(tsm.taskSet.stageId)
-            } else {
-              tsm.abortOnPipelinedExecutorLoss(
-                s"Lost executor $executorId running ${tsm.taskName(tid)}")
-            }
+      taskIds.foreach { tid =>
+        val tsm = taskIdToTaskSetManager.get(tid)
+        if (tsm.taskSet.isPipelined) {
+          // Preserve the loss for a queued peer failure even if the set is already a zombie.
+          // With a final reason, rootPool.executorLost will fail the task and abort a live set.
+          recordPipelinedStageExecutorLoss(tsm.taskSet.stageId)
+          if (reason == LossReasonPending && !tsm.isZombie) {
+            tsm.abortOnPipelinedExecutorLoss(
+              s"Lost executor $executorId running ${tsm.taskName(tid)}")
           }
         }
       }

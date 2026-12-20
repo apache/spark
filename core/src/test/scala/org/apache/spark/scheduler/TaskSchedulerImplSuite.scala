@@ -3248,24 +3248,52 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(failure.isInstanceOf[PipelinedGroupLostException], s"Unexpected job failure: $failure")
   }
 
-  test("SPARK-63032: pipelined executor loss after a peer failure made the set a zombie") {
+  for (reason <- Seq(LossReasonPending, ExecutorKilled)) {
+    test(s"SPARK-63032: pipelined executor loss after a peer made the set a zombie: $reason") {
+      val scheduler = setupScheduler(numCores = 3)
+      val (job, tsm) = submitPipelinedJob(numProducers = 2)
+      val tasks = scheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("A", "hostA", 1), WorkerOffer("B", "hostB", 1))).flatten
+      val peer = tasks.find(_.executorId == "B").get
+      val data = sc.env.closureSerializer.newInstance().serialize(
+        new ExceptionFailure(new IOException("Connection reset by peer"), Nil))
+      scheduler.statusUpdate(peer.taskId, TaskState.FAILED, data)
+      eventually(timeout(10.seconds)) {
+        scheduler.synchronized {
+          assert(tsm.isZombie)
+          assert(failedTaskSetException.exists(_.isInstanceOf[IOException]))
+        }
+      }
+
+      scheduler.executorLost("A", reason)
+      assert(failedTaskSetException.exists(_.isInstanceOf[IOException]))
+      val producer = tasks.find(_.executorId == "A").get
+      assert(tsm.taskInfos(producer.taskId).running == (reason == LossReasonPending))
+      checkPipelinedGroupLost(job, tsm)
+    }
+  }
+
+  test("SPARK-63032: queued ExecutorLostFailure on a pipelined zombie preserves the loss") {
     val scheduler = setupScheduler(numCores = 3)
     val (job, tsm) = submitPipelinedJob(numProducers = 2)
     val tasks = scheduler.resourceOffers(
       IndexedSeq(WorkerOffer("A", "hostA", 1), WorkerOffer("B", "hostB", 1))).flatten
+    val producer = tasks.find(_.executorId == "A").get
     val peer = tasks.find(_.executorId == "B").get
-    val data = sc.env.closureSerializer.newInstance().serialize(
-      new ExceptionFailure(new IOException("Connection reset by peer"), Nil))
-    scheduler.statusUpdate(peer.taskId, TaskState.FAILED, data)
+    val error = new IOException("Connection reset by peer")
+    val loss = ExecutorLostFailure("A", exitCausedByApp = false, Some(ExecutorKilled.toString))
+    scheduler.synchronized {
+      scheduler.statusUpdate(producer.taskId, TaskState.FAILED,
+        sc.env.closureSerializer.newInstance().serialize(loss))
+      failTask(peer.taskId, TaskState.FAILED, new ExceptionFailure(error, Nil), tsm)
+      assert(tsm.isZombie)
+    }
     eventually(timeout(10.seconds)) {
       scheduler.synchronized {
-        assert(tsm.isZombie)
-        assert(failedTaskSetException.exists(_.isInstanceOf[IOException]))
+        assert(tsm.taskInfos(producer.taskId).finished)
       }
     }
-
-    scheduler.executorLost("A", LossReasonPending)
-    assert(failedTaskSetException.exists(_.isInstanceOf[IOException]))
+    assert(failedTaskSetException.contains(error))
     checkPipelinedGroupLost(job, tsm)
   }
 
@@ -3320,17 +3348,25 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     checkPipelinedGroupLost(job, tsm)
   }
 
-  test("SPARK-63032: DAG processes a pipelined peer failure during an indirect result fetch") {
+  for (beforeCallback <- Seq(false, true)) {
+    test("SPARK-63032: DAG processes a pipelined peer failure during an indirect result fetch " +
+        s"(before getting-result callback: $beforeCallback)") {
+      checkPeerFailureDuringFetch(beforeCallback)
+    }
+  }
+
+  private def checkPeerFailureDuringFetch(beforeCallback: Boolean): Unit = {
     val conf = new SparkConf().set("spark.resultGetter.threads", "2")
     sc = new SparkContext("local[3]", "TaskSchedulerImplSuite", conf)
     val fetching = new CountDownLatch(1)
     val resume = new CountDownLatch(1)
     taskScheduler = new TaskSchedulerImpl(sc) {
       override def handleTaskGettingResult(tsm: TaskSetManager, tid: Long): Unit = {
-        super.handleTaskGettingResult(tsm, tid)
+        if (!beforeCallback) super.handleTaskGettingResult(tsm, tid)
         // Pause the getter before getRemoteBytes, without holding the scheduler lock.
         fetching.countDown()
         assert(resume.await(30, TimeUnit.SECONDS))
+        if (beforeCallback) super.handleTaskGettingResult(tsm, tid)
       }
     }
     taskScheduler.initialize(new FakeSchedulerBackend)
@@ -3367,6 +3403,73 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
     assert(ends.poll(10, TimeUnit.SECONDS) == TaskResultLost)
     assert(!taskScheduler.hasLostExecutorWithLiveTask(Set(tsm.taskSet.stageId)))
+  }
+
+  for (indirectResult <- Seq(false, true)) {
+    test(s"SPARK-63032: pipelined peer failure before classification, indirect=$indirectResult") {
+      val conf = new SparkConf().set("spark.resultGetter.threads", "2")
+      sc = new SparkContext("local[3]", "TaskSchedulerImplSuite", conf)
+      val classify = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      val peerProcessed = new CountDownLatch(1)
+      taskScheduler = new TaskSchedulerImpl(sc) {
+        override private[scheduler] def classifyPipelinedResult(
+            stageId: Int,
+            tid: Long,
+            indirect: Boolean): Unit = {
+          assert(classify.await(30, TimeUnit.SECONDS))
+          super.classifyPipelinedResult(stageId, tid, indirect)
+          // The decision must not wait for a block fetch or for direct value deserialization.
+          assert(resume.await(30, TimeUnit.SECONDS))
+        }
+      }
+      taskScheduler.initialize(new FakeSchedulerBackend)
+      dagScheduler = new DAGScheduler(sc, taskScheduler) {
+        override private[scheduler] def handleTaskSetFailed(
+            taskSet: TaskSet,
+            reason: String,
+            exception: Option[Throwable]): Unit = {
+          super.handleTaskSetFailed(taskSet, reason, exception)
+          peerProcessed.countDown()
+        }
+      }
+      val (job, tsm) = submitPipelinedJob(numProducers = 2)
+      val tasks = taskScheduler.resourceOffers(
+        IndexedSeq(WorkerOffer("A", "hostA", 1), WorkerOffer("B", "hostB", 1))).flatten
+      val producer = tasks.find(_.executorId == "A").get
+      val peer = tasks.find(_.executorId == "B").get
+      val serializer = sc.env.closureSerializer.newInstance()
+      val result = if (indirectResult) {
+        serializer.serialize(IndirectTaskResult(TaskResultBlockId(producer.taskId), 1L))
+      } else {
+        val value = sc.env.serializer.newInstance().serialize(42)
+        serializer.serialize(new DirectTaskResult[Int](value, Nil, Array.emptyLongArray))
+      }
+      try {
+        taskScheduler.statusUpdate(producer.taskId, TaskState.FINISHED, result)
+        taskScheduler.executorLost("A", ExecutorKilled)
+        val error = new IOException("Connection reset by peer")
+        taskScheduler.statusUpdate(peer.taskId, TaskState.FAILED,
+          serializer.serialize(new ExceptionFailure(error, Nil)))
+        assert(peerProcessed.await(10, TimeUnit.SECONDS))
+        assert(!job.completionFuture.isCompleted)
+        classify.countDown()
+        val failure = ThreadUtils.awaitResult(job.completionFuture.failed, 10.seconds)
+        assert(failure.isInstanceOf[PipelinedGroupLostException] == indirectResult)
+        assert(failure.getCause.isInstanceOf[IOException])
+        assert(failure.getCause.getMessage == error.getMessage)
+      } finally {
+        classify.countDown()
+        resume.countDown()
+      }
+      // Let the getter deliver the terminal status before teardown stops its thread pool.
+      eventually(timeout(10.seconds)) {
+        taskScheduler.synchronized {
+          assert(tsm.taskInfos(producer.taskId).finished)
+          assert(!taskScheduler.hasLostExecutorWithLiveTask(Set(tsm.stageId)))
+        }
+      }
+    }
   }
 
   for (lossFirst <- Seq(false, true)) {

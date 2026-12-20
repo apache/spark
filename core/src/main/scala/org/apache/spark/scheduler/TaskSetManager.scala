@@ -1173,9 +1173,13 @@ private[spark] class TaskSetManager(
     emptyTaskInfoAccumulablesAndNotifyDagScheduler(tid, tasks(index), reason, null,
       accumUpdates, metricPeaks)
 
-    if (isZombie && taskSet.isPipelined && reason == TaskResultLost) {
-      // A peer may have aborted the set while the getter was fetching this indirect result.
-      // Record the loss for the queued TaskSetFailed without aborting the set again.
+    val pipelinedLoss = taskSet.isPipelined && (reason match {
+      case _: ExecutorLostFailure | _: ExecutorShutdownFailure | TaskResultLost => true
+      case _ => false
+    })
+    if (isZombie && pipelinedLoss) {
+      // A peer may have aborted the set while the getter was decoding this failure or
+      // fetching an indirect result. Preserve the loss without aborting the set again.
       sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
     }
 
@@ -1203,12 +1207,10 @@ private[spark] class TaskSetManager(
         val abortMessage =
           "Task %d in stage %s failed %d times, most recent failure: %s\nDriver stacktrace:"
             .format(index, taskSet.id, effectiveMaxTaskFailures, failureReasonString)
-        reason match {
-          // An executor can disappear after FINISHED but before we fetch its indirect result.
-          case _: ExecutorLostFailure | _: ExecutorShutdownFailure | TaskResultLost
-              if taskSet.isPipelined =>
-            abortOnPipelinedExecutorLoss(abortMessage)
-          case _ => abort(abortMessage, failureException)
+        if (pipelinedLoss) {
+          abortOnPipelinedExecutorLoss(abortMessage)
+        } else {
+          abort(abortMessage, failureException)
         }
         return
       }
