@@ -135,13 +135,16 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
  *                   different read-specific options. A reference under other CHAR/VARCHAR typing
- *                   than the one the table was loaded under may load the table again for its
- *                   column types, see `tableTypingCache`, and still reads the pinned table.
+ *                   than the one the table was loaded under may load the table again, see
+ *                   `tableTypingCache`: a DSv2 relation takes its column types from that load and
+ *                   still reads the pinned table, while a v1 read is built from the metadata of
+ *                   that load.
  * @param tableTypingCache A mapping from a `tableCache` key and a CHAR/VARCHAR first-class
- *                         setting to a load of the pinned table under that setting, whose column
- *                         types references under that setting take: the pinned table itself for
- *                         the setting it was loaded under. Each setting loads the table at most
- *                         once per query.
+ *                         setting to the table whose column types the references under that
+ *                         setting take: a table this query loaded under that setting, which may be
+ *                         the pinned table, or one derived from the pinned table when that already
+ *                         shows the types of that setting. The table is loaded at most once per
+ *                         setting and query.
  * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
  *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
  *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so

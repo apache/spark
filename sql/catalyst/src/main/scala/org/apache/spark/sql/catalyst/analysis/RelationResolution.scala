@@ -978,15 +978,17 @@ class RelationResolution(
   private case class TypedPinnedTable(table: Table, columnTypes: Option[Table])
 
   /**
-   * Gives a reference the pinned `table` with the column types of a load under its CHAR/VARCHAR
-   * typing. A table may type its CHAR/VARCHAR columns by the configs of the session that loaded
-   * it, as a session-catalog [[V1Table]] and JDBC do, and a reference under other typing than the
-   * one the table was pinned under, such as one in a persisted view body, must get the types of a
-   * fresh read. The load for each typing is recorded once per query. A table pinned under
-   * first-class typing shows which columns are declared CHAR/VARCHAR, so it is typed as STRING
-   * without a load. Under first-class typing, a STRING column with CHAR/VARCHAR metadata of a table
-   * pinned under STRING typing may be either a CHAR/VARCHAR column typed by the session or a
-   * column that the catalog schema stores so, which only a load under that typing tells apart.
+   * Gives a reference to the pinned `table` the column types of a load under its CHAR/VARCHAR
+   * typing: a DSv2 relation reads the pinned table with those types, and a v1 read is built from
+   * the metadata of that load. A table may type its CHAR/VARCHAR columns by the configs of the
+   * session that loaded it, as a session-catalog [[V1Table]] and JDBC do, and a reference under
+   * other typing than the one the table was pinned under, such as one in a persisted view body,
+   * must get the types of a fresh read. The load for each typing is recorded once per query. A
+   * [[V1Table]] or DSv2 table pinned under first-class typing shows which columns are declared
+   * CHAR/VARCHAR, so it is typed as STRING without a load. Under first-class typing, a STRING
+   * column with CHAR/VARCHAR metadata of a table pinned under STRING typing may be either a
+   * CHAR/VARCHAR column typed by the session or a column that the catalog schema stores so, which
+   * only a load under that typing tells apart.
    */
   private def typedPinnedTable(
       catalog: CatalogPlugin,

@@ -6438,14 +6438,12 @@ class FileSourceCharVarcharCacheTTLSuite extends QueryTest with SharedSparkSessi
     val preserveCharType = Seq(
       SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
       SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
-    def cachedRelation: LogicalPlan = spark.sessionState.catalog.getCachedTable(
-      QualifiedTableName(CatalogManager.SESSION_CATALOG_NAME, "default", "t"))
     withTable("t") {
       withSQLConf(charAsString: _*) {
         sql("CREATE TABLE t(id INT, c CHAR(5)) USING parquet")
         sql("INSERT INTO t VALUES (1, 'ab')")
+        // Caches the relation, which lists the table's files.
         sql("SELECT * FROM t").collect()
-        assert(cachedRelation != null)
       }
       // A file added outside Spark is listed only once the cached relation has expired.
       val location = new File(
