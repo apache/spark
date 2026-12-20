@@ -762,6 +762,8 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
         primitiveFloor),
       // A struct of its fields.
       "FileType" -> Sized(Seq(FileType()), stringFloor),
+      // VECTOR currently has a schema descriptor but no runtime value representation.
+      "VectorDataType" -> NotAnInput,
       // Internal types that no column or expression gives an aggregate.
       "ObjectType" -> NotAnInput)
     val discovered = concreteDataTypeClasses()

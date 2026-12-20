@@ -26,11 +26,11 @@ import org.antlr.v4.runtime.tree.ParseTree
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.util.CollationFactory
-import org.apache.spark.sql.catalyst.util.SparkParserUtils.{string, withOrigin}
+import org.apache.spark.sql.catalyst.util.SparkParserUtils.{command, string, withOrigin}
 import org.apache.spark.sql.connector.catalog.IdentityColumnSpec
 import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryParsingErrors}
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FileType, FloatType, GeographyType, GeometryType, IntegerType, LongType, MapType, MetadataBuilder, NullType, ShortType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UuidType, VarcharType, VariantType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FileType, FloatType, GeographyType, GeometryType, IntegerType, LongType, MapType, MetadataBuilder, NullType, ShortType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UuidType, VarcharType, VariantType, VectorDataType, YearMonthIntervalType}
 
 /**
  * AST builder for parsing data type definitions and table schemas.
@@ -598,6 +598,21 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
       case SqlBaseParser.STRUCT =>
         StructType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
     }
+  }
+
+  override def visitVectorDataType(ctx: VectorDataTypeContext): DataType = withOrigin(ctx) {
+    def rejectDimension(value: String): Nothing = withOrigin(ctx, Some(command(ctx))) {
+      throw DataTypeErrors.invalidVectorDimensionError(value)
+    }
+
+    val dimension =
+      try ctx.dimension.getText.toInt
+      catch {
+        case _: NumberFormatException => rejectDimension(ctx.dimension.getText)
+      }
+    val elementType = typedVisit[DataType](ctx.elementType)
+    if (!VectorDataType.isValidDimension(dimension)) rejectDimension(dimension.toString)
+    VectorDataType(elementType, dimension)
   }
 
   /**
