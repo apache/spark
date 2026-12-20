@@ -116,7 +116,8 @@ private[exchange] object FunctionalDependencyHelper {
 
     case _: FilterExec | _: SortExec | _: ShuffleExchangeLike | _: BaseAggregateExec |
         _: WindowExecBase | _: LocalLimitExec | _: GlobalLimitExec | _: SampleExec |
-        _: CoalesceExec | _: InputAdapter | _: WholeStageCodegenExec =>
+        _: CoalesceExec | _: InputAdapter | _: WholeStageCodegenExec |
+        _: ColumnarToRowTransition | _: RowToColumnarTransition =>
       collectFDs(plan.children.head)
 
     case s: ShuffleQueryStageExec =>
@@ -252,7 +253,8 @@ private[exchange] object FunctionalDependencyHelper {
     val own = PartitioningCollection.flatten(plan.outputPartitioning)
     val below = plan match {
       case _: ProjectExec | _: FilterExec | _: LocalLimitExec |
-          _: InputAdapter | _: WholeStageCodegenExec =>
+          _: InputAdapter | _: WholeStageCodegenExec |
+          _: ColumnarToRowTransition | _: RowToColumnarTransition =>
         effectivePartitionings(plan.children.head, requireOrderPreserving)
       case _: SortExec =>
         effectivePartitionings(plan.children.head, requireOrderPreserving)
@@ -273,7 +275,8 @@ private[exchange] object FunctionalDependencyHelper {
     val own = if (plan.outputOrdering.nonEmpty) Seq(plan.outputOrdering) else Seq.empty
     val below = plan match {
       case _: ProjectExec | _: FilterExec | _: LocalLimitExec |
-          _: InputAdapter | _: WholeStageCodegenExec =>
+          _: InputAdapter | _: WholeStageCodegenExec |
+          _: ColumnarToRowTransition | _: RowToColumnarTransition =>
         effectiveOrderings(plan.children.head)
       case _ =>
         Seq.empty

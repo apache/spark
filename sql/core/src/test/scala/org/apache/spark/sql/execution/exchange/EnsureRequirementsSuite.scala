@@ -3917,8 +3917,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
     withSQLConf(SQLConf.FUNCTIONAL_DEPENDENCY_OPTIMIZATION_ENABLED.key -> "true") {
       val planned = EnsureRequirements.apply(consumerOnPost)
-      assert(planned.collect { case s: ShuffleExchangeExec => s }.size == 1,
-        s"Expected only one shuffle:\n$planned")
+      assert(planned.collect { case s: ShuffleExchangeExec => s }.size == 1)
       assert(ValidateRequirements.validate(planned))
     }
 

@@ -515,10 +515,12 @@ class ValidateRequirementsSuite extends SharedSparkSession {
 
     val reqClusterPost = DummySparkPlan(
       children = Seq(hashByUser),
-      requiredChildDistribution = Seq(ClusteredDistribution(Seq(postId))))
+      requiredChildDistribution = Seq(ClusteredDistribution(Seq(postId))),
+      requiredChildOrdering = Seq(Seq.empty))
     val reqClusterUser = DummySparkPlan(
       children = Seq(ShuffleExchangeExec(HashPartitioning(Seq(postId), 5), scan)),
-      requiredChildDistribution = Seq(ClusteredDistribution(Seq(userId))))
+      requiredChildDistribution = Seq(ClusteredDistribution(Seq(userId))),
+      requiredChildOrdering = Seq(Seq.empty))
     val reqOrderDtDesc = DummySparkPlan(
       children = Seq(sortByTsAsc),
       requiredChildDistribution =
