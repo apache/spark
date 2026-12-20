@@ -464,6 +464,17 @@ NULL	true	false
 
 
 -- !query
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) <> (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) >= (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a
+-- !query schema
+struct<a:int,(NOT (named_struct() = named_struct())):boolean,(named_struct() >= named_struct()):boolean>
+-- !query output
+NULL	false	true
+1	false	true
+
+
+-- !query
 SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
   (CAST(NULL AS INT), 0) >= (-100000000000000000000, 0),
   (0, CAST(NULL AS INT)) < (0, 100000000000000000000),

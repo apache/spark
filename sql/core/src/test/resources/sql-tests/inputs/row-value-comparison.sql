@@ -90,6 +90,9 @@ FROM row_value_one t ORDER BY a;
 SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) <= (t.* EXCEPT (a), t.* EXCEPT (a)),
   (t.* EXCEPT (a), t.* EXCEPT (a)) > (t.* EXCEPT (a), t.* EXCEPT (a))
 FROM row_value_one t ORDER BY a;
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) <> (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) >= (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a;
 
 -- A NULL field stays unknown when coercion folds its comparison, here an INT against a decimal
 -- beyond the BIGINT range, in a leading and in the final position.

@@ -474,6 +474,18 @@ Sort [a#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT a, (t.* EXCEPT (a), t.* EXCEPT (a)) <> (t.* EXCEPT (a), t.* EXCEPT (a)),
+  (t.* EXCEPT (a), t.* EXCEPT (a)) >= (t.* EXCEPT (a), t.* EXCEPT (a))
+FROM row_value_one t ORDER BY a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Project [a#x, NOT (named_struct() = named_struct()) AS (NOT (named_struct() = named_struct()))#x, (named_struct() >= named_struct()) AS (named_struct() >= named_struct())#x]
+   +- SubqueryAlias t
+      +- SubqueryAlias spark_catalog.default.row_value_one
+         +- Relation spark_catalog.default.row_value_one[a#x] parquet
+
+
+-- !query
 SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0),
   (CAST(NULL AS INT), 0) >= (-100000000000000000000, 0),
   (0, CAST(NULL AS INT)) < (0, 100000000000000000000),

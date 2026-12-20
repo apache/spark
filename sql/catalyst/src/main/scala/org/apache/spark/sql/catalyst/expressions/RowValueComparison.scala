@@ -18,7 +18,6 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.optimizer.MemoizeSimpleCaseOperand
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType, StringType, TimestampLTZNanosType, TimestampType}
@@ -42,9 +41,9 @@ import org.apache.spark.sql.types.{BooleanType, DataType, IntegralType, StringTy
  * The IF form reads every field but the last more than once, and two reads of a nondeterministic
  * field can disagree. So when such a field is nondeterministic, `comparison` reads the
  * nondeterministic fields of the pairs before the last through a [[With]], and the replacement is
- * that `With` marked with `MemoizeSimpleCaseOperand.READ_IN_PLACE`, which `RewriteWithExpression`
- * leaves where it is. It is evaluated in place, so each of those fields is read at most once, and
- * only when the comparison reaches it, also under a lambda or a short-circuiting parent.
+ * that `With` in a [[RowValueReadInPlace]], which `RewriteWithExpression` recognizes by its type
+ * and leaves where it is. It is evaluated in place, so each of those fields is read at most once,
+ * and only when the comparison reaches it, also under a lambda or a short-circuiting parent.
  *
  * The parser builds this expression through the internal function registry, so that it is created
  * over resolved fields, after any star field is expanded.
@@ -64,10 +63,7 @@ case class RowValueComparison private (
   override def foldable: Boolean = comparison.foldable
 
   override lazy val replacement: Expression = comparison match {
-    case fieldsReadOnce: With =>
-      val inPlace = fieldsReadOnce.copy()
-      inPlace.setTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE, ())
-      inPlace
+    case fieldsReadOnce: With => RowValueReadInPlace(fieldsReadOnce)
     case other => other
   }
 

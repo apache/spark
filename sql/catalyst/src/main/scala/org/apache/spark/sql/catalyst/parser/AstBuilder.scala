@@ -4118,9 +4118,10 @@ class AstBuilder extends DataTypeAstBuilder
         // (ISO/IEC 9075-2 8.8), so `(1, NULL)` is neither.
         val isNull = withNot == null
         val row = ctx.getParent match {
-          case p: PredicatedContext
-              if !conf.legacyRowValueComparisonAsStruct && !isInAsOfMatchCondition(p) =>
-            rowValue(p.valueExpression, e)
+          // Only a row value walks up for an ASOF match condition, as in `visitComparison`, so a
+          // scalar null test does not pay for a walk that grows with its depth.
+          case p: PredicatedContext if !conf.legacyRowValueComparisonAsStruct =>
+            rowValue(p.valueExpression, e).filterNot(_ => isInAsOfMatchCondition(p))
           case _ => None
         }
         row match {

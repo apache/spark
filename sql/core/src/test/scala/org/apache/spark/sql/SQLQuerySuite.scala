@@ -5916,7 +5916,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
-  test("SPARK-62678: a type mismatch error names a nondeterministic input read through a With") {
+  test("SPARK-62678: a type mismatch error names the input read through a With") {
     // The ordering reads its nondeterministic leading field, and BETWEEN its input, through a
     // reference of a `With`; the error shows the expression the reference stands for, also when
     // the fixed-point Analyzer resolves it in HAVING, where its columns are resolved through
