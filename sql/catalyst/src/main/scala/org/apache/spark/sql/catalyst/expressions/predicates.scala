@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLim
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util.{CollationFactory, TypeUtils}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
@@ -413,6 +414,7 @@ trait PredicateHelper extends AliasHelper with Logging {
    * Returns whether an expression is likely to be selective
    */
   def isLikelySelective(e: Expression): Boolean = e match {
+    case InferredFilter(child, _) => isLikelySelective(child)
     case Not(expr) => isLikelySelective(expr)
     case And(l, r) => isLikelySelective(l) || isLikelySelective(r)
     case Or(l, r) => isLikelySelective(l) && isLikelySelective(r)

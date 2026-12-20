@@ -1106,14 +1106,6 @@ object Overlay {
   private def clamp(value: Long): Int =
     math.max(Int.MinValue.toLong, math.min(Int.MaxValue.toLong, value)).toInt
 
-  // The tail of the result starts at `pos + length`. `substringSQL` derives its end offset from
-  // `start + Int.MaxValue`, which still reaches the end of the input for every position down to
-  // `Int.MinValue + 1` but falls one character short at `Int.MinValue` itself. Both denote the
-  // same tail, the whole input, so raise the floor by one rather than reading the input length,
-  // which would cost an O(n) scan on every call to spare the one extreme position.
-  private def clampTail(value: Long): Int =
-    math.max(Int.MinValue.toLong + 1, math.min(Int.MaxValue.toLong, value)).toInt
-
   def calculate(input: UTF8String, replace: UTF8String, pos: Int, len: Int): UTF8String = {
     val builder = new UTF8StringBuilder
     builder.append(input.substringSQL(1, clamp(pos.toLong - 1)))
@@ -1126,7 +1118,7 @@ object Overlay {
     } else {
       replace.numChars
     }
-    val tail = clampTail(pos.toLong + length)
+    val tail = clamp(pos.toLong + length)
     builder.append(input.substringSQL(tail, Int.MaxValue))
     builder.build()
   }
@@ -1140,7 +1132,7 @@ object Overlay {
     } else {
       replace.length
     }
-    val tail = clampTail(pos.toLong + length)
+    val tail = clamp(pos.toLong + length)
     ByteArray.concat(ByteArray.subStringSQL(input, 1, clamp(pos.toLong - 1)),
       replace, ByteArray.subStringSQL(input, tail, Int.MaxValue))
   }
