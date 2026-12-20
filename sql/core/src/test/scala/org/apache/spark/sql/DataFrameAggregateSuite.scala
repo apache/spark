@@ -32,7 +32,7 @@ import org.scalatest.matchers.must.Matchers.the
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Final, KllSketchTestUtils, Partial}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Sort}
 import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
@@ -6601,6 +6601,72 @@ class DataFrameAggregateSuite extends SharedSparkSession
           case _ => false
         }, condition)
       }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a correlated subquery on both sides of " +
+      "a self-join") {
+    // `DeduplicateRelations` renews the attribute that the subquery correlates on, on one side,
+    // after the expression before type coercion is recorded, so going back also brings the outer
+    // references inside the plan of the recorded subquery current.
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val df = sql(
+        """
+          |WITH c AS (
+          |  SELECT k, w, CAST(k AS DOUBLE) AS v
+          |  FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s
+          |  GROUP BY k, w
+          |  HAVING v >= 1.5 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) WHERE x.b = w))
+          |SELECT a.k, b.v FROM c a JOIN c b ON a.k = b.k""".stripMargin)
+      val subqueries = df.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) =>
+          assert(condition.references.exists(a => a.name == "v" && a.dataType == DoubleType),
+            condition)
+          assert(!condition.exists {
+            case Cast(a: AttributeReference, _, _, _) => a.name == "v"
+            case _ => false
+          }, condition)
+          val subquery = condition.collect { case s: SubqueryExpression => s }
+          assert(subquery.length == 1, condition)
+          subquery.head
+      }
+      assert(subqueries.length == 2, df.queryExecution.analyzed)
+      // The two sides correlate on different attributes, as `DeduplicateRelations` renewed one.
+      val outerAttrs = subqueries.map(_.getOuterAttrs.flatMap(_.references).map(_.exprId).toSet)
+      assert(outerAttrs.distinct.length == 2, subqueries)
+      checkAnswer(df, Row(2, 2.0))
+      subqueries.zip(outerAttrs).foreach { case (subquery, attrs) =>
+        val outerRefs = subquery.plan.collectWithSubqueries { case p => p.expressions }.flatten
+          .flatMap(_.collect { case OuterReference(a) => a.exprId }).toSet
+        assert(outerRefs == attrs, subquery)
+      }
+    }
+  }
+
+  test("SPARK-62941: HAVING re-resolved to an alias with a subquery correlated to an enclosing " +
+      "subquery") {
+    // The outer reference of the nested subquery names an attribute of the plan of the enclosing
+    // subquery, not of the input of the aggregation.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val query = "SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (3, 3) AS t(k, v) " +
+        "GROUP BY k HAVING v >= 1.2 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) " +
+        "WHERE EXISTS (SELECT 1 FROM VALUES (3) AS y(c) WHERE y.c = x.b))"
+      val castToLong = (dt: DataType) => dt == LongType
+      withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+        val df = sql(query)
+        assert(hasCast(havingCondition(df))(castToLong), df.queryExecution.analyzed)
+        checkAnswer(df, Seq.empty)
+      }
+      val df = sql(query)
+      val condition = havingCondition(df)
+      val outerRefs = condition.collect { case s: SubqueryExpression => s.plan }
+        .flatMap(_.collectWithSubqueries { case p => p.expressions }).flatten
+        .flatMap(_.collect { case OuterReference(a) => a.name })
+      assert(outerRefs.distinct == Seq("b"), condition)
+      checkAnswer(df, Row(3, 1.5))
+      assert(!hasCast(condition)(castToLong), df.queryExecution.analyzed)
     }
   }
 
