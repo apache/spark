@@ -164,10 +164,11 @@ public class UTF8StringSuite {
   }
 
   @Test
-  public void upperAndLowerWithTurkishDefaultLocale() {
+  public void binaryCaseConversionUsesRootLocaleWithTurkishDefault() {
     Locale original = Locale.getDefault();
     try {
       Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+      // UTF8_BINARY maps I to i even when the JVM default locale maps it to dotless i.
       String[][] cityNames = {
         {"MIAMI", "miami"},
         {"Z\u00DCRICH", "z\u00FCrich"},
