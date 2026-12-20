@@ -3404,6 +3404,21 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62964: cached VALUES with -0.0 is not reused for VALUES with 0.0") {
+    Seq("FLOAT", "DOUBLE").foreach { dataType =>
+      def query(zero: String): String =
+        s"SELECT CAST(f AS STRING) AS s FROM VALUES (CAST('$zero' AS $dataType)) AS t(f)"
+      val cached = sql(query("-0.0"))
+      cached.persist()
+      try {
+        checkAnswer(cached, Row("-0.0"))
+        checkAnswer(sql(query("0.0")), Row("0.0"))
+      } finally {
+        cached.unpersist()
+      }
+    }
+  }
+
   private def cacheManager = spark.sharedState.cacheManager
 
   private def pinTable(
