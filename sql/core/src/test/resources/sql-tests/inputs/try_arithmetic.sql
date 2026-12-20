@@ -152,7 +152,8 @@ SELECT try_negative(true);
 SELECT try_abs(make_interval(0, 1));
 
 -- An error raised by an argument surfaces, and only an error of the operation itself gives NULL.
--- The queries over `range` are evaluated at runtime, the others are folded by the optimizer.
+-- The queries over `range` are evaluated at runtime. The others take constant arguments and are
+-- folded by the optimizer, except raise_error, which cannot be folded and runs at runtime too.
 CREATE TEMPORARY VIEW try_args AS
 SELECT id, CAST(id AS STRING) || 'x' AS s, CAST(id AS INT) AS i FROM range(1);
 -- datetime arithmetic
