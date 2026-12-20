@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import scala.collection.mutable.HashMap
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -67,10 +68,15 @@ case class VariantMetadata(
   }
 
   def parsedPath(): Array[VariantPathSegment] = {
-    VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
+    val parsed = VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
       val name = if (failOnError) "variant_get" else "try_variant_get"
       throw QueryExecutionErrors.invalidVariantGetPath(path, name)
     }
+    if (parsed.contains(ArrayWildcardExtraction)) {
+      throw SparkException.internalError(
+        s"A requested variant field path cannot have a `[*]` segment: $path")
+    }
+    parsed
   }
 }
 

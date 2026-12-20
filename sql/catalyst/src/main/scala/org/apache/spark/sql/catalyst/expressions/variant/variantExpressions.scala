@@ -1107,7 +1107,7 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches, which is empty if no value matches. Returns null if there is no array at the first `[*]`. Throws an exception if the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. A `[*]` in `path` matches every element of an array, and the sub-variant is then an array of all the values `path` matches, which is empty if no value matches. `type` applies to that whole array, so use an array type such as `array<int>` to cast its values. Returns null if there is no array at the first `[*]`. Throws an exception if the cast fails.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
@@ -1129,6 +1129,8 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
        "hello"
       > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
        [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'array<int>');
+       [1,3]
   """,
   since = "4.0.0",
   group = "variant_funcs"
@@ -1138,7 +1140,7 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails. A `[*]` in `path` matches every element of an array, and the result is then an array of all the values `path` matches, which is empty if no value matches. Returns null if there is no array at the first `[*]`.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails. A `[*]` in `path` matches every element of an array, and the sub-variant is then an array of all the values `path` matches, which is empty if no value matches. `type` applies to that whole array, so use an array type such as `array<int>` to cast its values. Returns null if there is no array at the first `[*]`.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
@@ -1162,6 +1164,10 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
        NULL
       > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
        [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'array<int>');
+       [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'int');
+       NULL
   """,
   since = "4.0.0",
   group = "variant_funcs"

@@ -17,8 +17,8 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import org.apache.spark.{SparkConf, SparkRuntimeException}
-import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
+import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -990,6 +990,34 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
               case _ => false
             })), plan)
           }
+        }
+      }
+    }
+  }
+
+  test("a requested variant field path with [*] fails the read") {
+    val sourceListConf: Seq[(String, String)] =
+      if (useV2) Seq(SQLConf.USE_V1_SOURCE_LIST.key -> "") else Nil
+    for (vectorized <- Seq("true", "false")) {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("""select parse_json('{"a": [{"b": 1}, {"b": 3}], "[*]": 5}') as v""")
+          .write.parquet(path)
+        def read(dataType: DataType, variantPath: String): DataFrame = {
+          val v = StructField("v", StructType(Seq(field(0, dataType, variantPath))))
+          spark.read.schema(StructType(Seq(v))).parquet(path)
+        }
+        withSQLConf(sourceListConf ++ Seq(
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+            SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized): _*) {
+          val e = intercept[SparkException] {
+            read(ArrayType(IntegerType), "$.a[*].b").collect()
+          }
+          val internalError = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+            .collectFirst { case s: SparkException if s.getCondition == "INTERNAL_ERROR" => s }
+          assert(internalError.exists(_.getMessage.contains("$.a[*].b")), e)
+          // A quoted key named `[*]` is not a wildcard.
+          checkAnswer(read(IntegerType, "$['[*]']"), Row(Row(5)))
         }
       }
     }
