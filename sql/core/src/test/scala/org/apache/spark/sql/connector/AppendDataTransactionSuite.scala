@@ -145,6 +145,33 @@ class AppendDataTransactionSuite extends RowLevelOperationSuiteBase {
         Row(11, 100, "hr"))) // appended
   }
 
+  for (includeCurrentScan <- Seq(false, true)) {
+    test(s"transactional append preserves time travel: current scan=$includeCurrentScan") {
+      val schema = "pk INT NOT NULL, salary INT, dep STRING"
+      createAndInitTable(schema, """{ "pk": 1, "salary": 100, "dep": "hr" }""")
+      catalog.pinTable(ident, "pinned")
+
+      val historical = sql(
+        s"SELECT pk + 10 AS pk, salary, dep FROM $tableNameAsString VERSION AS OF 'pinned'")
+      val input = if (includeCurrentScan) {
+        historical.union(sql(s"SELECT pk + 20 AS pk, salary, dep FROM $tableNameAsString"))
+      } else {
+        historical
+      }
+      input.queryExecution.assertAnalyzed()
+
+      append(schema, """{ "pk": 2, "salary": 200, "dep": "software" }""")
+      val (txn, _) = executeTransaction {
+        input.writeTo(tableNameAsString).append()
+      }
+
+      assert(txn.currentState === Committed)
+      val expected = Seq(Row(1, 100, "hr"), Row(2, 200, "software"), Row(11, 100, "hr")) ++
+        (if (includeCurrentScan) Seq(Row(21, 100, "hr"), Row(22, 200, "software")) else Nil)
+      checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), expected)
+    }
+  }
+
   test("SQL INSERT INTO with transactional checks") {
     // create table with initial data
     createAndInitTable("pk INT NOT NULL, salary INT, dep STRING",

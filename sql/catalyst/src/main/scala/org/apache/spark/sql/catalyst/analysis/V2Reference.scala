@@ -46,8 +46,8 @@ import org.apache.spark.util.ArrayImplicits._
 /**
  * A reference to a V2 table or changelog.
  *
- * References are placeholders for the latest table metadata and are replaced with actual table
- * versions during analysis, allowing Spark to reload tables with up-to-date metadata. The newly
+ * References are placeholders for table metadata and are replaced with actual table versions
+ * during analysis, allowing Spark to reload the requested snapshot or the current table. The newly
  * loaded table metadata is validated against the original metadata depending on the context.
  * For instance, temporary views with fully resolved logical plans retain their captured schema.
  */
@@ -66,6 +66,8 @@ private[sql] sealed abstract class V2Reference
 
   def context: Context
 
+  def timeTravelSpec: Option[TimeTravelSpec] = None
+
   /** The read mode that the referenced relation recorded, see [[DataSourceV2Relation]]. */
   def charVarcharReadMode: Option[CharVarcharReadMode]
   def readPolicy: CharVarcharReadPolicy
@@ -83,11 +85,11 @@ private[sql] sealed abstract class V2Reference
 
   def toRelation(table: Table, resolvedCatalog: TableCatalog = catalog): DataSourceV2Relation = {
     DataSourceV2Relation(table, output, Some(resolvedCatalog), Some(identifier), options,
-      timeTravelSpec = None, charVarcharReadMode = charVarcharReadMode)(readPolicy)
+      timeTravelSpec = timeTravelSpec, charVarcharReadMode = charVarcharReadMode)(readPolicy)
   }
 }
 
-/** A reference that reloads ordinary table metadata. */
+/** A reference that reloads table metadata, honoring an explicit time-travel specification. */
 private[sql] case class V2TableReference private[analysis](
     catalog: TableCatalog,
     identifier: Identifier,
@@ -96,7 +98,8 @@ private[sql] case class V2TableReference private[analysis](
     output: Seq[AttributeReference],
     context: Context,
     charVarcharReadMode: Option[CharVarcharReadMode] = None,
-    readPolicy: CharVarcharReadPolicy = CharVarcharReadPolicy.fromConf(SQLConf.get))
+    readPolicy: CharVarcharReadPolicy = CharVarcharReadPolicy.fromConf(SQLConf.get),
+    override val timeTravelSpec: Option[TimeTravelSpec] = None)
     extends V2Reference {
 
   override def newInstance(): V2TableReference = {
@@ -188,7 +191,7 @@ private[sql] object V2Reference {
           relation.output, context, relation.charVarcharReadMode, relation.readPolicy)
       case _ =>
         V2TableReference(catalog, identifier, relation.options, info, relation.output, context,
-          relation.charVarcharReadMode, relation.readPolicy)
+          relation.charVarcharReadMode, relation.readPolicy, relation.timeTravelSpec)
     }
     ref.copyTagsFrom(relation)
     ref

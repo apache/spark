@@ -848,20 +848,21 @@ class RelationResolution(
   }
 
   private def getOrLoadRelation(ref: V2TableReference): LogicalPlan = {
-    val key = typedRelationCacheKey(toCacheKey(ref.catalog, ref.identifier, None, ref.options))
+    val key = typedRelationCacheKey(
+      toCacheKey(ref.catalog, ref.identifier, ref.timeTravelSpec, ref.options))
     relationCache.get(key) match {
       case Some(cached) =>
         adaptCachedRelation(cached, ref)
       case None =>
         val catalog = catalogManager.catalog(ref.catalog.name).asTableCatalog
-        val tableKey = toTableCacheKey(catalog, ref.identifier, None, ref.options)
+        val tableKey = toTableCacheKey(catalog, ref.identifier, ref.timeTravelSpec, ref.options)
         val relation = tableCache.get(tableKey) match {
           case Some(pinnedTable) =>
             createRelation(ref, catalog, pinnedTable)
           case None =>
             val table = CatalogV2Util.getTableWithStateOptions(
-              catalog, ref.identifier, tableKey.stateOptions)
-            val sharedCacheMatch = if (ref.context.sharedCacheable) {
+              catalog, ref.identifier, tableKey.stateOptions, ref.timeTravelSpec)
+            val sharedCacheMatch = if (ref.context.sharedCacheable && ref.timeTravelSpec.isEmpty) {
               lookupSharedRelationCache(catalog, ref.identifier, table, tableKey.stateOptions)
             } else {
               None
