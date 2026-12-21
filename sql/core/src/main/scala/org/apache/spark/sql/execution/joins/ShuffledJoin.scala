@@ -239,7 +239,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
     if (coalesced.isEmpty) {
       UnknownPartitioning(leftPartitioning.numPartitions)
     } else {
-      PartitioningCollection.fromPartitionings(coalesced)
+      PartitioningCollection(coalesced)
     }
   }
 
