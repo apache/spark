@@ -26,6 +26,8 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
 /**
  * Remove redundant aggregates from a query plan. A redundant aggregate is an aggregate whose
  * only goal is to keep distinct values, while its parent aggregate would ignore duplicate values.
+ * An aggregate that groups by a session window also merges overlapping windows, which can
+ * change the grouping key even when the input windows are distinct.
  */
 object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformUpWithPruning(
@@ -35,6 +37,7 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
       upper.copy(child = Project(projectList, lower.child))
     case agg @ Aggregate(groupingExps, _, child, _)
         if agg.groupOnly && child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
+          PushPredicateThroughNonJoin.sessionWindowKey(agg).isEmpty &&
           !NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions) =>
       Project(agg.aggregateExpressions, child)
   }
@@ -83,7 +86,7 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     }
 
     upperHasNoDuplicateSensitiveAgg && upperRefsOnlyDeterministicNonAgg && !lowerIsGlobalAgg &&
-      !upperReadsNormalizedKeys
+      PushPredicateThroughNonJoin.sessionWindowKey(lower).isEmpty && !upperReadsNormalizedKeys
   }
 
   private def isDuplicateSensitive(ae: AggregateExpression): Boolean = {

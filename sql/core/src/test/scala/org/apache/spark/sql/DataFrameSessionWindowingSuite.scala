@@ -292,11 +292,11 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
     }
   }
 
-  test("filter on the session end in a lateral join") {
+  test("SPARK-63091: filter on the session end pushed through a lateral join") {
     checkAnswer(
       spark.sql(
         """
-          |SELECT count(DISTINCT r.cutoff)
+          |SELECT r.cutoff, start_s, end_s, cnt
           |FROM VALUES (0), (1) AS r(cutoff), LATERAL (
           |  SELECT unix_seconds(session_window.start) AS start_s,
           |         unix_seconds(session_window.end) AS end_s, count(*) AS cnt
@@ -306,10 +306,14 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
           |) AS sessions
           |WHERE start_s = r.cutoff AND end_s = 3 AND cnt = 2 - r.cutoff
           |""".stripMargin),
-      Row(2L))
+      Seq(
+        Row(0, 0L, 3L, 2L),
+        Row(1, 1L, 3L, 1L)
+      )
+    )
   }
 
-  test("filter on the session start after merging overlapping events") {
+  test("SPARK-63091: filter on the session start after merging overlapping events") {
     checkAnswer(
       spark.sql(
         """
@@ -331,6 +335,42 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
         Row(2, "2024-01-01 10:25:00", "2024-01-01 10:30:00", 1L)
       )
     )
+  }
+
+  test("SPARK-63091: keep the session aggregate when computing the latest session start") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT a, CAST(max(start) AS STRING)
+          |FROM (
+          |  SELECT a, session_window.start
+          |  FROM VALUES
+          |    (1, TIMESTAMP '2024-01-01 10:00:00'),
+          |    (1, TIMESTAMP '2024-01-01 10:03:00') AS events(a, ts)
+          |  GROUP BY a, session_window(ts, '5 minutes')
+          |)
+          |GROUP BY a
+          |""".stripMargin),
+      Row(1, "2024-01-01 10:00:00"))
+  }
+
+  test("SPARK-63091: left semi and anti joins on the session start") {
+    val sessions = spark.sql(
+      """
+        |SELECT a, session_window.start, count(*) AS cnt
+        |FROM VALUES
+        |  (1, TIMESTAMP '2024-01-01 10:00:00'),
+        |  (1, TIMESTAMP '2024-01-01 10:03:00') AS events(a, ts)
+        |GROUP BY a, session_window(ts, '5 minutes')
+        |""".stripMargin)
+    val lookup = broadcast(
+      spark.sql("SELECT * FROM VALUES (TIMESTAMP '2024-01-01 10:03:00') AS t(ts)"))
+
+    checkAnswer(sessions.join(lookup, $"start" === $"ts", "left_semi"), Seq.empty[Row])
+    checkAnswer(
+      sessions.join(lookup, $"start" === $"ts", "left_anti")
+        .select($"a", $"start".cast("string"), $"cnt"),
+      Row(1, "2024-01-01 10:00:00", 2L))
   }
 
   test("SPARK-36465: time window in SQL with dynamic string expression") {

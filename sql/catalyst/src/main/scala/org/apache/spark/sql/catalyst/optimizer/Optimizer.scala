@@ -3100,8 +3100,10 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
 
     // We can push down deterministic predicate through Aggregate, including throwable predicate.
     // If we can push down a filter through Aggregate, it means the filter only references the
-    // grouping keys or constants. Session windows are an exception because the aggregate merges
-    // overlapping windows, so their boundaries can change. Float/double grouping keys are
+    // grouping keys or constants. The Aggregate operator can't reduce distinct values of grouping
+    // keys so the filter won't see any new data after push down. The session window key that the
+    // Aggregate merges is an exception. Merging overlapping windows can change its start and end,
+    // so a predicate that reads it stays above the Aggregate. Float/double grouping keys are
     // normalized by the Aggregate, so the pushed filter reads them normalized wherever that could
     // change its result (see `pushBelowAggregate`). A throwable predicate written after one that
     // stays up is not pushed, though (see `splitPushable`). This includes a predicate over a
@@ -3225,24 +3227,35 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     case _ => false
   }
 
+  // AggUtils merges only the first grouping key marked as a session window.
+  private[optimizer] def sessionWindowKey(aggregate: Aggregate): Option[Attribute] = {
+    aggregate.groupingExpressions.collectFirst {
+      case key: NamedExpression if key.metadata.contains(SessionWindow.marker) => key.toAttribute
+    }
+  }
+
   // Splits `conds`, the conjuncts of a filter on top of `aggregate`, into the ones to push below
   // it, rewritten in terms of the aggregate's child, and the ones that stay above it. A conjunct
   // can be pushed if it is deterministic and, after alias expansion, only reads the aggregate's
-  // child (excluding session windows), unless it is throwable and a conjunct written
+  // child (excluding the merged session window), unless it is throwable and a conjunct written
   // before it stays above (see `splitPushable`). Expressions above the aggregate see its
   // float/double grouping keys normalized (see NormalizeFloatingNumbers: -0.0 becomes 0.0 and every
   // NaN becomes one canonical NaN), so a pushed conjunct reads them normalized too, wherever the
   // raw value could change its result. If the form of the keys the aggregate outputs may still
   // change (with grouped-agg pandas UDFs, see NormalizeFloatingNumbers.mayChangeKeyForm), a
   // conjunct that normalizing would change stays above it instead, where it reads whatever the
-  // final plan outputs. Streaming aggregates keep the previous behavior, with conjuncts pushed
-  // below them unnormalized: rules can still replace them with a Project of the raw keys (see
-  // NormalizeFloatingNumbers.readsNormalizedKeys), and keeping a conjunct above one could separate
-  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
+  // final plan outputs. For float/double and Variant grouping keys, streaming aggregates keep
+  // the previous behavior, with conjuncts pushed below them unnormalized. Rules can still replace
+  // a streaming aggregate with a Project of the raw keys (see
+  // NormalizeFloatingNumbers.readsNormalizedKeys). Keeping a conjunct above it could separate two
+  // aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
+  // A conjunct that reads the merged session window stays above the aggregate in both batch
+  // and streaming queries because pushing it down can change which events belong to a session.
   private[optimizer] def pushBelowAggregate(
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {
     val aliasMap = getAliasMap(aggregate)
+    val sessionWindow = sessionWindowKey(aggregate)
     val keys = if (aggregate.isStreaming) {
       Nil
     } else {
@@ -3269,7 +3282,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       val replaced = replaceAlias(cond, aliasMap)
       val pushable = cond.deterministic && cond.references.nonEmpty &&
         replaced.references.subsetOf(aggregate.child.outputSet) &&
-        !replaced.references.exists(_.metadata.contains(SessionWindow.marker))
+        !sessionWindow.exists(replaced.references.contains)
       val normalized = if (pushable && keys.nonEmpty) {
         normalizeGroupingExpressions(replaced, keys)
       } else {
