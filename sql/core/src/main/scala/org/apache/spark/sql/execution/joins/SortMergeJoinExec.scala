@@ -86,8 +86,8 @@ case class SortMergeJoinExec(
         !rightKeys.forall(isNullOnNullPadding(_, right.outputSet))) {
       Nil
     } else {
-      coalescedKeyPairs(leftKeys.zip(rightKeys)).map { case (leftFirst, rightFirst) =>
-        SortOrder(leftFirst, Ascending, NullsFirst, Seq(rightFirst))
+      coalescedKeys(leftKeys.zip(rightKeys)).transpose.map { alternatives =>
+        SortOrder(alternatives.head, Ascending, NullsFirst, alternatives.tail)
       }
     }
   }

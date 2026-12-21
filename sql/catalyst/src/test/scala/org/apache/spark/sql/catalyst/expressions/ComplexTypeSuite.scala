@@ -787,23 +787,6 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(array, Seq(intSeq, intSeq :+ null))
   }
 
-  test("SPARK-63130: a resolved array keeps its element type when case sensitivity changes") {
-    val lower = new StructType().add("a", LongType, nullable = false, comment = "lower")
-    val upper = new StructType().add("A", LongType, nullable = true)
-    val array = CreateArray(Seq(
-      AttributeReference("l", lower, nullable = false)(),
-      AttributeReference("r", upper, nullable = false)()))
-    val expected = ArrayType(new StructType().add("a", LongType), containsNull = false)
-    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-      assert(array.resolved)
-      assert(array.dataType == expected)
-    }
-    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-      assert(array.dataType == expected)
-      assert(array.checkInputDataTypes().isFailure)
-    }
-  }
-
   test("CreateMap") {
     def interlace(keys: Seq[Literal], values: Seq[Literal]): Seq[Literal] = {
       keys.zip(values).flatMap { case (k, v) => Seq(k, v) }

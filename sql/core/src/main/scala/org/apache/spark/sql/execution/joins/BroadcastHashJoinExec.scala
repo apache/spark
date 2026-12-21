@@ -120,11 +120,15 @@ case class BroadcastHashJoinExec private(
           case e: Expression if streamedKeyToBuildKeyMapping.contains(e.canonicalized) =>
             e +: streamedKeyToBuildKeyMapping(e.canonicalized)
         }.take(conf.broadcastHashJoinOutputPartitioningExpandLimit)
+          // A build key with different struct field names can invalidate a Coalesce.
           // Keep the original and count rejected substitutions toward the limit.
           .collect {
             case candidate: Partitioning if (candidate eq p) || candidate.resolved => candidate
           }
-          // A strict List avoids stack overflow from nested LazyLists and supports `p :: Nil`.
+          // Materialize the bounded expansion into a strict `List` -- never an unforced `LazyList`,
+          // which chained across nodes can overflow the stack when serialized or deeply traversed.
+          // A `List` also lets the `case p :: Nil` in `outputPartitioning` unwrap a single-element
+          // expansion to the partitioning itself, not a one-element `PartitioningCollection`.
           .toList
       case other => Seq(other)
     }

@@ -214,32 +214,23 @@ object LogicalRDD extends Logging {
     val outputSet = AttributeSet(logicalPlan.output)
     def remap[E <: Expression](e: E): E =
       e.transform { case a: Attribute => toOutput.getOrElse(a, a) }.asInstanceOf[E]
-
-    // Case sensitivity may have changed since the physical plan was built. Recheck input
-    // types bottom-up because `resolved` may cache a result from the earlier configuration.
-    def hasValidInputTypes(e: Expression): Boolean =
-      e.children.forall(hasValidInputTypes) && e.checkInputDataTypes().isSuccess
-
-    def isValid(e: Expression): Boolean =
-      e.references.subsetOf(outputSet) && hasValidInputTypes(e)
-
     val partitioning = firstLeafPartitioning(executedPlan.outputPartitioning) match {
       case p: Expression =>
         val remapped = remap(p)
-        if (isValid(remapped)) {
+        if (remapped.references.subsetOf(outputSet)) {
           remapped
         } else {
           UnknownPartitioning(p.numPartitions)
         }
       case p => p
     }
-    // Keep the leading sort orders for which at least one equivalent expression is valid.
-    val ordering = executedPlan.outputOrdering.iterator.map(remap).map { order =>
-      order.children.filter(isValid) match {
+    // Like `AliasAwareQueryOutputOrdering`, take the leading sort orders over the output only.
+    val ordering = executedPlan.outputOrdering.map(remap).map { order =>
+      order.children.filter(_.references.subsetOf(outputSet)) match {
         case child +: rest => Some(order.copy(child = child, sameOrderExpressions = rest))
         case _ => None
       }
-    }.takeWhile(_.isDefined).flatten.toSeq
+    }.takeWhile(_.isDefined).flatten
 
     LogicalRDD(
       originDataset.logicalPlan.output,
