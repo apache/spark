@@ -56,6 +56,35 @@ import org.apache.spark.util.collection.BitSet
 /** Used by [[TreeNode.getNodeNumbered]] when traversing the tree for a given number */
 private class MutableInt(var i: Int)
 
+/** The state of a tree string being generated, see [[TreeNode.printInnerChildrenOnce]]. */
+private class TreeStringState {
+  // The number of lines of the tree string generated so far.
+  var numLines: Int = 0
+  // The shared inner children shown so far, each with the line it started with and the number of
+  // that line once generated.
+  val shownInnerChildren = new IdentityHashMap[TreeNode[_], (String, Int)]()
+  // The shared inner child being shown whose first line is not generated yet, or null.
+  var startingInnerChild: TreeNode[_] = null
+
+  /** Wraps `append` so that the lines of the tree string are counted. */
+  def countingLines(append: String => Unit): String => Unit = { str =>
+    var i = str.indexOf('\n')
+    while (i >= 0) {
+      numLines += 1
+      i = str.indexOf('\n', i + 1)
+    }
+    append(str)
+  }
+}
+
+private object TreeNode {
+  // The state of the tree string this thread is generating, or null outside of one.
+  val treeStringState = new ThreadLocal[TreeStringState]
+
+  def newIdentitySet(): java.util.Set[TreeNode[_]] =
+    java.util.Collections.newSetFromMap(new IdentityHashMap[TreeNode[_], java.lang.Boolean]())
+}
+
 // A tag of a `TreeNode`, which defines name and type
 // Note: In general, if developers only care about its tagging capabilities,
 // then Unit should be considered first before using Boolean.
@@ -977,8 +1006,17 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
       maxFields: Int,
       printOperatorId: Boolean,
       printOutputColumns: Boolean): Unit = {
-    generateTreeString(0, new java.util.ArrayList(), append, verbose, "", addSuffix, maxFields,
-      printOperatorId, printOutputColumns, 0)
+    // A node may print a tree string of its own while this one is generated, so restore the
+    // enclosing scope afterwards.
+    val enclosingState = TreeNode.treeStringState.get()
+    val state = new TreeStringState
+    TreeNode.treeStringState.set(state)
+    try {
+      generateTreeString(0, new java.util.ArrayList(), state.countingLines(append), verbose, "",
+        addSuffix, maxFields, printOperatorId, printOutputColumns, 0)
+    } finally {
+      TreeNode.treeStringState.set(enclosingState)
+    }
   }
 
   /**
@@ -999,7 +1037,8 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    * physical plan for innerChildren, e.g. in-memory relation logical plan node has a reference
    * to the physical plan node it is referencing.
    */
-  def apply(number: Int): TreeNode[_] = getNodeNumbered(new MutableInt(number)).orNull
+  def apply(number: Int): TreeNode[_] =
+    getNodeNumbered(new MutableInt(number), TreeNode.newIdentitySet()).orNull
 
   /**
    * Returns the tree node at the specified number, used primarily for interactive debugging.
@@ -1009,7 +1048,9 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    */
   def p(number: Int): BaseType = apply(number).asInstanceOf[BaseType]
 
-  private def getNodeNumbered(number: MutableInt): Option[TreeNode[_]] = {
+  private def getNodeNumbered(
+      number: MutableInt,
+      printed: java.util.Set[TreeNode[_]]): Option[TreeNode[_]] = {
     if (number.i < 0) {
       None
     } else if (number.i == 0) {
@@ -1017,8 +1058,20 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
     } else {
       number.i -= 1
       // Note that this traversal order must be the same as numberedTreeString.
-      innerChildren.map(_.getNodeNumbered(number)).find(_ != None).getOrElse {
-        children.map(_.getNodeNumbered(number)).find(_ != None).flatten
+      innerChildren.map { innerChild =>
+        if (printInnerChildrenOnce && !printed.add(innerChild)) {
+          // An inner child printed before is shown as a single line.
+          if (number.i == 0) {
+            Some(innerChild)
+          } else {
+            if (number.i > 0) number.i -= 1
+            None
+          }
+        } else {
+          innerChild.getNodeNumbered(number, printed)
+        }
+      }.find(_ != None).getOrElse {
+        children.map(_.getNodeNumbered(number, printed)).find(_ != None).flatten
       }
     }
   }
@@ -1028,6 +1081,21 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
    * For example, this can be used to show sub-queries.
    */
   def innerChildren: Seq[TreeNode[_]] = Seq.empty
+
+  /**
+   * Whether the inner children of this node may also be inner children of other nodes of the same
+   * tree, e.g. a cached plan that is read more than once. A tree string then shows each of them in
+   * full only once and later occurrences as a single line, so that a plan whose shared inner
+   * children nest does not print an exponential number of copies of them.
+   *
+   * That line repeats the first line generated while the inner child was shown in full, which is
+   * usually its own line but can be a descendant's, e.g. the first operator under a whole-stage
+   * codegen node. Without operator ids it also says how many lines above it that line is, since
+   * e.g. every adaptive cached plan starts with the same line. The count is relative so that it
+   * stays correct wherever the tree string is embedded. An inner child that generates no line is
+   * repeated by its simple string.
+   */
+  protected def printInnerChildrenOnce: Boolean = false
 
   def nodeWithOutputColumnsString(maxColumns: Int): String = simpleString(maxColumns)
 
@@ -1051,46 +1119,59 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
       printNodeId: Boolean,
       printOutputColumns: Boolean,
       indent: Int = 0): Unit = {
-    (0 until indent).foreach(_ => append("   "))
-    if (depth > 0) {
-      val iter = lastChildren.iterator
-      (0 until lastChildren.size - 1).foreach { i =>
-        val isLast = iter.next
-        append(if (isLast) "   " else ":  ")
-      }
-      append(if (lastChildren.get(lastChildren.size() - 1)) "+- " else ":- ")
-    }
-
-    val str = if (verbose) {
-      if (addSuffix) verboseStringWithSuffix(maxFields) else verboseString(maxFields)
-    } else if (printNodeId) {
-      simpleStringWithNodeId()
-    } else if (printOutputColumns) {
-      nodeWithOutputColumnsString(maxFields)
-    } else {
-      simpleString(maxFields)
-    }
-    append(prefix)
-    append(str)
-    append("\n")
+    generateNodeString(depth, lastChildren, append, verbose, prefix, addSuffix, maxFields,
+      printNodeId, printOutputColumns, indent)
 
     val innerChildrenLocal = innerChildren
     if (innerChildrenLocal.nonEmpty) {
+      val state = if (printInnerChildrenOnce) TreeNode.treeStringState.get() else null
+      def generateInnerChildTreeString(innerChild: TreeNode[_]): Unit = {
+        if (state != null && state.shownInnerChildren.containsKey(innerChild)) {
+          // Repeat the line the inner child started with, e.g. the one of the first operator
+          // under a whole-stage codegen node, which identifies it better than its own string.
+          generateTreePrefix(depth + 2, lastChildren, append, indent)
+          state.shownInnerChildren.get(innerChild) match {
+            case (line, _) if printNodeId =>
+              // The operator id in the line identifies the inner child.
+              append(line)
+              append(" (already shown above)\n")
+            case (line, lineNumber) =>
+              // Count back from this line rather than from the start of the tree string, which
+              // is usually embedded in a longer string, e.g. after the header of an explain.
+              val linesAbove = state.numLines - lineNumber
+              append(line)
+              append(s" (already shown $linesAbove ${if (linesAbove == 1) "line" else "lines"} " +
+                "above)\n")
+            case null =>
+              append(innerChild.simpleString(maxFields))
+              append(" (already shown above)\n")
+          }
+        } else {
+          if (state != null) {
+            state.shownInnerChildren.put(innerChild, null)
+            state.startingInnerChild = innerChild
+          }
+          innerChild.generateTreeString(
+            depth + 2, lastChildren, append, verbose,
+            addSuffix = addSuffix, maxFields = maxFields, printNodeId = printNodeId,
+            printOutputColumns = printOutputColumns, indent = indent)
+          // An inner child that generates no line, e.g. a subquery in formatted mode, must not be
+          // repeated by a line generated after it.
+          if (state != null && (state.startingInnerChild eq innerChild)) {
+            state.startingInnerChild = null
+          }
+        }
+      }
+
       lastChildren.add(children.isEmpty)
       lastChildren.add(false)
-      innerChildrenLocal.init.foreach(_.generateTreeString(
-        depth + 2, lastChildren, append, verbose,
-        addSuffix = addSuffix, maxFields = maxFields, printNodeId = printNodeId,
-        printOutputColumns = printOutputColumns, indent = indent))
+      innerChildrenLocal.init.foreach(generateInnerChildTreeString)
       lastChildren.remove(lastChildren.size() - 1)
       lastChildren.remove(lastChildren.size() - 1)
 
       lastChildren.add(children.isEmpty)
       lastChildren.add(true)
-      innerChildrenLocal.last.generateTreeString(
-        depth + 2, lastChildren, append, verbose,
-        addSuffix = addSuffix, maxFields = maxFields, printNodeId = printNodeId,
-        printOutputColumns = printOutputColumns, indent = indent)
+      generateInnerChildTreeString(innerChildrenLocal.last)
       lastChildren.remove(lastChildren.size() - 1)
       lastChildren.remove(lastChildren.size() - 1)
     }
@@ -1110,6 +1191,59 @@ abstract class TreeNode[BaseType <: TreeNode[BaseType]]
         addSuffix, maxFields, printNodeId = printNodeId, printOutputColumns = printOutputColumns,
         indent = indent)
       lastChildren.remove(lastChildren.size() - 1)
+    }
+  }
+
+  /** Appends the line of this node alone, without its inner children and children. */
+  private def generateNodeString(
+      depth: Int,
+      lastChildren: java.util.ArrayList[Boolean],
+      append: String => Unit,
+      verbose: Boolean,
+      prefix: String,
+      addSuffix: Boolean,
+      maxFields: Int,
+      printNodeId: Boolean,
+      printOutputColumns: Boolean,
+      indent: Int): Unit = {
+    val state = TreeNode.treeStringState.get()
+    val lineNumber = if (state != null) state.numLines else -1
+    generateTreePrefix(depth, lastChildren, append, indent)
+
+    val str = if (verbose) {
+      if (addSuffix) verboseStringWithSuffix(maxFields) else verboseString(maxFields)
+    } else if (printNodeId) {
+      simpleStringWithNodeId()
+    } else if (printOutputColumns) {
+      nodeWithOutputColumnsString(maxFields)
+    } else {
+      simpleString(maxFields)
+    }
+    append(prefix)
+    append(str)
+    append("\n")
+
+    if (state != null && state.startingInnerChild != null) {
+      // This line starts the shared inner child being shown.
+      state.shownInnerChildren.put(state.startingInnerChild, (prefix + str, lineNumber))
+      state.startingInnerChild = null
+    }
+  }
+
+  /** Appends the indentation and tree branches that start the line of a node. */
+  private def generateTreePrefix(
+      depth: Int,
+      lastChildren: java.util.ArrayList[Boolean],
+      append: String => Unit,
+      indent: Int): Unit = {
+    (0 until indent).foreach(_ => append("   "))
+    if (depth > 0) {
+      val iter = lastChildren.iterator
+      (0 until lastChildren.size - 1).foreach { i =>
+        val isLast = iter.next
+        append(if (isLast) "   " else ":  ")
+      }
+      append(if (lastChildren.get(lastChildren.size() - 1)) "+- " else ":- ")
     }
   }
 
