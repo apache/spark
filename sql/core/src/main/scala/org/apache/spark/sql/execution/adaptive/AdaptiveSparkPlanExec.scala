@@ -1026,10 +1026,12 @@ case class AdaptiveSparkPlanExec(
           // e.g, when we do `df.collect` multiple times. Here we create a new result stage to
           // execute it again, as the handler function can be different.
           // Only regular jobs can recover a barrier whose files a prior action cleaned up.
-          val missing = !context.shuffleIds.isEmpty && optimizedPlan.collect {
-            case ShuffleQueryStageExec(_, s: ShuffleExchangeExec, _)
-                if s.containsTag(PipelinedExchangePlacementPolicy.barrier) => s
-          }.exists(s => !PipelinedExchangePlacementPolicy.hasOutputs(s))
+          val missing = optimizedPlan.exists {
+            case q: ShuffleQueryStageExec =>
+              q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier) &&
+                !PipelinedExchangePlacementPolicy.hasOutputs(q.shuffle)
+            case _ => false
+          }
           val nextPlan = if (missing) optimizedPlan.transformDown {
             case s: ShuffleExchangeExec if s.pipelined => s.copy(pipelined = false)
           } else optimizedPlan

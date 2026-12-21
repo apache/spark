@@ -38,6 +38,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveS
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.{isPipelined, Shuffle}
 import org.apache.spark.sql.execution.ui.SparkListenerSQLAdaptiveExecutionUpdate
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.internal.SQLConf
@@ -50,7 +51,7 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
 
   private def hasUnpipelinedShuffle(plan: SparkPlan): Boolean = {
     existsWithSubqueries(plan) {
-      case s: ShuffleExchangeExec => !s.pipelined
+      case Shuffle(s) => !isPipelined(s)
       case _ => false
     }
   }
@@ -63,8 +64,6 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
         "command execution is not supported"
       case p if p.subqueries.nonEmpty =>
         "plan contains subqueries"
-      case _: ReusedExchangeExec =>
-        "plan contains a reused exchange"
     }
   }
 
@@ -100,7 +99,9 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
     val group = singleSourceGroup(consumerInput(candidatePlan)) match {
       case Right(exchanges) => exchanges
       case Left(reason) =>
-        logSkip(reason)
+        logSkip(if (exists(plan)(_.isInstanceOf[ReusedExchangeExec])) {
+          "plan contains a reused exchange"
+        } else reason)
         return plan
     }
 
@@ -153,6 +154,10 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
       logSkip("exchange placement policy requires a blocking shuffle")
       return plan
     }
+    if (plan.exists(PipelinedShuffleEligibility.unsupportedShuffle)) {
+      logSkip("plan contains a reused exchange or unsupported shuffle implementation")
+      return plan
+    }
     group.foreach(s => s.setTagValue(candidate, s.id))
     PipelinedShuffleResultExec(plan, ids)
   }
@@ -185,14 +190,14 @@ private[sql] object DistributedPipelinedShuffle {
   @tailrec
   private def singleSourceGroup(
       plan: SparkPlan,
-      downstream: List[ShuffleExchangeExec] = Nil): Either[String, List[ShuffleExchangeExec]] = {
+      downstream: List[ShuffleExchangeLike] = Nil): Either[String, List[ShuffleExchangeLike]] = {
     boundary(plan) match {
-      case s: ShuffleExchangeExec if !s.pipelined &&
+      case Shuffle(s) if !isPipelined(s) &&
           s.outputPartitioning.isInstanceOf[HashPartitioning] =>
         singleSourceGroup(s.child, s :: downstream)
-      case s: ShuffleExchangeExec if s.pipelined =>
+      case Shuffle(s) if isPipelined(s) =>
         Left("plan already contains a pipelined shuffle")
-      case s: ShuffleExchangeExec =>
+      case Shuffle(s) =>
         val partName = s.outputPartitioning.getClass.getSimpleName.stripSuffix("$")
         Left(s"unsupported shuffle partitioning $partName")
       case _: RangeExec | _: FileSourceScanExec if downstream.nonEmpty =>

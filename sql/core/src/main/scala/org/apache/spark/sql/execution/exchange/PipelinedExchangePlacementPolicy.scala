@@ -21,13 +21,16 @@ import org.apache.spark.{MapOutputTrackerMaster, SparkEnv}
 import org.apache.spark.annotation.Unstable
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.Shuffle
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 import org.apache.spark.sql.internal.SQLConf
 
 /**
  * A session policy can restrict Spark's pipelined shuffle candidates, not override safety checks.
  * All registered policies must agree to pipeline an exchange. Any policy can request a blocking
- * boundary, for example to limit a group's peak memory use.
+ * boundary, for example to limit a group's peak memory use. Both callbacks use the underlying
+ * shuffle exchange and its id, not a reuse alias. Approval does not imply that the exchange
+ * implementation supports pipelining or that a group with multiple readers is safe.
  */
 @Unstable
 trait PipelinedExchangePlacementPolicy extends Serializable {
@@ -58,9 +61,13 @@ private[sql] object PipelinedExchangePlacementPolicy {
 
   val barrier = TreeNodeTag[Unit]("pipelinedShuffleBarrier")
 
-  def hasOutputs(s: ShuffleExchangeExec): Boolean = s.initializedShuffleId.exists { id =>
-    SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
-      .getNumAvailableOutputs(id) == s.numMappers
+  def hasOutputs(s: ShuffleExchangeLike): Boolean = s match {
+    case e: ShuffleExchangeExec => e.initializedShuffleId.exists { id =>
+      SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+        .getNumAvailableOutputs(id) == e.numMappers
+    }
+    // A custom exchange exposes no non-initializing way to verify retained map outputs.
+    case _ => false
   }
 
   def applyLocal(plan: SparkPlan, ids: Set[Int], isAdaptive: Boolean): SparkPlan = {
@@ -70,7 +77,8 @@ private[sql] object PipelinedExchangePlacementPolicy {
     } else {
       localSuffix(plan, ids, isAdaptive, policy)
     }
-    if (suffix.isEmpty || !PipelinedShuffleEligibility.fitsLocalCapacity(plan, suffix)) {
+    if (suffix.isEmpty || plan.exists(PipelinedShuffleEligibility.unsupportedShuffle) ||
+        !PipelinedShuffleEligibility.fitsLocalCapacity(plan, suffix)) {
       return plan
     }
     val marked = PipelinedShuffleEligibility.markExchanges(plan)(s => suffix(s.id))
@@ -93,21 +101,21 @@ private[sql] object PipelinedExchangePlacementPolicy {
       isAdaptive: Boolean,
       policy: PipelinedExchangePlacementPolicy): (Set[Int], Set[Int]) = {
     val cuts = policy.selectSubgroupBarrierIds(ids, plan, isAdaptive, plan.conf)
-    def allowed(s: ShuffleExchangeExec): Boolean =
+    def allowed(s: ShuffleExchangeLike): Boolean =
       !cuts(s.id) && policy.canPipelineExchange(s, plan, isAdaptive, plan.conf)
     val suffix = Set.newBuilder[Int]
     val barriers = Set.newBuilder[Int]
     def visit(p: SparkPlan): Boolean = p match {
       case j: ShuffledJoin if isAdaptive =>
         // AQE only admits the two immediate join inputs as a pair.
-        val pair = j.collect { case s: ShuffleExchangeExec if ids(s.id) => s }
+        val pair = j.collect { case Shuffle(s) if ids(s.id) => s }
         if (pair.forall(allowed)) suffix ++= pair.map(_.id)
         else barriers ++= pair.map(_.id)
         true
-      case s: ShuffleExchangeExec if ids(s.id) && allowed(s) =>
+      case Shuffle(s) if ids(s.id) && allowed(s) =>
         suffix += s.id
         visit(s.child)
-      case s: ShuffleExchangeExec if ids(s.id) =>
+      case Shuffle(s) if ids(s.id) =>
         // Stop here: only AQE can materialize a missing prefix before the result job.
         if (isAdaptive) barriers += s.id
         isAdaptive || hasOutputs(s)

@@ -46,8 +46,8 @@ import org.apache.spark.shuffle.{
   ShuffleWriteMetricsReporter,
   ShuffleWriter}
 import org.apache.spark.shuffle.local.pipelined.ChannelShuffleRendezvous
-import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession, SparkSessionExtensions}
-import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+import org.apache.spark.sql.{Column, DataFrame, Dataset, MyShuffleExchangeExec, Row, SparkSession, SparkSessionExtensions}
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
 import org.apache.spark.sql.connector.catalog.CatalogPlugin
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
@@ -1128,11 +1128,14 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
   }
 
   test("SPARK-63025: distributed placement honors composed vetoes and barriers before tagging") {
+    val seen = new CopyOnWriteArrayList[Int]()
     withCluster(2, extensions = { ext =>
       ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
         override def canPipelineExchange(
-            ex: ShuffleExchangeLike, plan: SparkPlan, aqe: Boolean, c: SQLConf): Boolean =
+            ex: ShuffleExchangeLike, plan: SparkPlan, aqe: Boolean, c: SQLConf): Boolean = {
+          seen.add(ex.id)
           aqe || c.getConfString("spark.test.cut", "") != "veto"
+        }
       })
       ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
         override def selectSubgroupBarrierIds(
@@ -1150,6 +1153,17 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         }
         val allowed = cut == "allow"
         assert(flags == Seq((allowed, allowed)), s"$cut: $plan")
+      }
+      spark.conf.set("spark.test.cut", "allow")
+      val leaf = spark.range(0, 4, 1, 2).queryExecution.sparkPlan
+      val native = ShuffleExchangeExec(HashPartitioning(leaf.output, 2), leaf)
+      val custom = MyShuffleExchangeExec(native)
+      for (s <- Seq(custom, native); input <- Seq(s, ReusedExchangeExec(s.output, s))
+          if input ne native) {
+        seen.clear()
+        assert(DistributedPipelinedShuffle()(input) eq input)
+        assert(seen.toArray.toSeq == Seq(s.id))
+        assert(!s.containsTag(DistributedPipelinedShuffle.candidate))
       }
     }
   }
