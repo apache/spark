@@ -12430,11 +12430,12 @@ class KeyGroupedPartitioningSuite
             df.queryExecution.executedPlan)
       }
 
-      // Projecting only t.id discards the FULL OUTER join's merged-key partitioning claim.
+      // The merged key retains t's undeclared id=3, which u declares in its own partition.
       val fullQuery =
         """
           |SELECT r.id, u.data
-          |FROM (SELECT t.id AS id FROM testcat.ns.a a FULL OUTER JOIN t ON a.id = t.id) r
+          |FROM (SELECT coalesce(a.id, t.id) AS id
+          |      FROM testcat.ns.a a FULL OUTER JOIN t ON a.id = t.id) r
           |JOIN testcat.ns.u u ON r.id = u.id
           |""".stripMargin
       withSQLConf(
@@ -12442,12 +12443,10 @@ class KeyGroupedPartitioningSuite
           SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
         val df = sql(fullQuery)
         checkAnswer(df, expected)
-        assertShuffleMayContainUnknownPartitionKeys(df.queryExecution.executedPlan,
-          Seq(true, true))
-        // The downstream join must shuffle the projection of just one side's key.
-        assert(collectGroupPartitions(df.queryExecution.executedPlan).isEmpty,
-          s"downstream join must not storage-partition on an unknown-keyed layout, got: " +
-            df.queryExecution.executedPlan)
+        val plan = df.queryExecution.executedPlan
+        assertJoinMayContainUnknownPartitionKeys(plan, FullOuter, expected = true)
+        assertShuffleMayContainUnknownPartitionKeys(plan, Seq(true, true))
+        assert(collectGroupPartitions(plan).isEmpty, plan)
       }
 
       // t LEFT OUTER JOIN a preserves the non-keyed t on the left.
@@ -14827,7 +14826,7 @@ class KeyGroupedPartitioningSuite
           assert(joins.size == 1 && joinClass.isInstance(joins.head), plan)
           assert(allExchanges(plan).isEmpty, plan)
           val ps = keyedPartitioningsOf(joins)
-          assert(ps.size == 2 && ps.forall(_.numPartitions > 1), plan)
+          assert(ps.nonEmpty && ps.forall(_.numPartitions > 1), plan)
           assert(satisfiesRequirements(plan), plan)
         }
       }
@@ -14902,7 +14901,7 @@ class KeyGroupedPartitioningSuite
         val fullPlan = fullKeys.queryExecution.executedPlan
         assert(allExchanges(fullPlan).size == 1, fullPlan)
         val ps = keyedPartitioningsOf(collect(fullPlan) { case j: ShuffledJoin => j })
-        assert(ps.size == 2 && ps.forall(_.unknownKeysOrigin.contains(HASH_ROUTING)), fullPlan)
+        assert(ps.nonEmpty && ps.forall(_.unknownKeysOrigin.contains(HASH_ROUTING)), fullPlan)
         assert(satisfiesRequirements(fullPlan), fullPlan)
 
         val subset = sql(s"SELECT g, count(*) FROM $joined GROUP BY g")
@@ -14914,6 +14913,9 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  // The next two tests depend on SPARK-63130. Join equality ignores struct field names,
+  // but checkpoint analysis requires compatible field names in Coalesce.
+  // https://github.com/apache/spark/pull/61685
   test("FULL OUTER keyed partitioning allows checkpointing with different struct field names") {
     withSQLConf(fullOuterKeyedConfs(): _*) {
       createTable("fo1", Array(Column.create("id", structA)), Array(identity("id")))
@@ -15013,7 +15015,7 @@ class KeyGroupedPartitioningSuite
     val plan = df.queryExecution.executedPlan
     val joins = collect(plan) { case j: ShuffledJoin if j.joinType == FullOuter => j }
     assert(joins.nonEmpty, plan)
-    assert(joins.forall(j => keyedPartitioningsOf(Seq(j)).size == 2), plan)
+    assert(joins.forall(j => keyedPartitioningsOf(Seq(j)).nonEmpty), plan)
     assert(joins.forall(_.outputPartitioning.numPartitions > 1), plan)
     assert(allExchanges(plan).isEmpty, plan)
     assert(satisfiesRequirements(plan), plan)

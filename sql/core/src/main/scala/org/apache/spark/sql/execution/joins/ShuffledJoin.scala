@@ -21,12 +21,15 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coale
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyedShuffleSpec, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.util.collection.Utils.sequenceToOption
 
 /**
  * Holds common logic for join operators by shuffling two child relations
  * using the join keys.
  */
 trait ShuffledJoin extends JoinCodegenSupport {
+  import ShuffledJoin.KeyedInput
+
   def isSkewJoin: Boolean
 
   private lazy val canSpreadNullJoinKeys: Boolean = {
@@ -215,7 +218,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * Every sound pair of the children's members is reported, each in the two argument orders of
    * `coalescedKeys`, in a `PartitioningCollection`.
    */
-  private lazy val fullOuterOutputPartitioning: Partitioning = {
+  @transient private lazy val fullOuterOutputPartitioning: Partitioning = {
     val leftPartitioning = left.outputPartitioning
     val leftMembers = PartitioningCollection.flatten(leftPartitioning)
     lazy val rightMembers = PartitioningCollection.flatten(right.outputPartitioning)
@@ -231,13 +234,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
       r <- rightHashes
       p <- coalescedPartitionings(l, leftDist, r, rightDist)
     } yield p
-    val leftSpecs = keyedShuffleSpecs(leftMembers, left.outputSet, leftDist)
-    val keyed = if (leftSpecs.isEmpty) {
-      Nil
-    } else {
-      val rightSpecs = keyedShuffleSpecs(rightMembers, right.outputSet, rightDist)
-      coalescedKeyedPartitionings(leftSpecs, rightSpecs)
-    }
+    val keyed = coalescedKeyedPartitionings(leftMembers, leftDist, rightMembers, rightDist)
     val coalesced = hashes ++ keyed
     if (coalesced.isEmpty) {
       UnknownPartitioning(leftPartitioning.numPartitions)
@@ -338,9 +335,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
     }
   }
 
-  private type KeyedInput = (KeyedShuffleSpec, Seq[Attribute])
-
-  private def keyedShuffleSpecs(
+  private def keyedInputs(
       partitionings: Seq[Partitioning],
       side: AttributeSet,
       distribution: ClusteredDistribution): Seq[KeyedInput] = {
@@ -355,22 +350,25 @@ trait ShuffledJoin extends JoinCodegenSupport {
     // Compare the reported layout directly. createShuffleSpec can project and regroup it.
     partitionings.flatMap {
       case k: KeyedPartitioning if k.isGrouped && k.expressionsDescribeKeys =>
-        val inputs = k.expressions.flatMap(input)
-        Option.when(inputs.size == k.expressions.size && inputs.forall(side.contains)) {
-          (KeyedShuffleSpec(k, distribution), inputs)
-        }
+        sequenceToOption(k.expressions.map(input))
+          .filter(_.forall(side.contains))
+          .map(attributes => KeyedInput(KeyedShuffleSpec(k, distribution), attributes))
       case _ => None
     }
   }
 
   private def coalescedKeyedPartitionings(
-      leftSpecs: Seq[KeyedInput],
-      rightSpecs: Seq[KeyedInput]): Seq[Partitioning] = {
+      leftMembers: Seq[Partitioning],
+      leftDist: ClusteredDistribution,
+      rightMembers: => Seq[Partitioning],
+      rightDist: ClusteredDistribution): Seq[Partitioning] = {
 
-    if (rightSpecs.isEmpty) return Nil
+    val leftInputs = keyedInputs(leftMembers, left.outputSet, leftDist)
+    lazy val rightInputs = keyedInputs(rightMembers, right.outputSet, rightDist)
+    if (leftInputs.isEmpty || rightInputs.isEmpty) return Nil
     // All grouped members on each side share a layout, so compare the partition keys once.
-    val leftLayout = leftSpecs.head._1.partitioning.layout
-    val rightLayout = rightSpecs.head._1.partitioning.layout
+    val leftLayout = leftInputs.head.spec.partitioning.layout
+    val rightLayout = rightInputs.head.spec.partitioning.layout
     if (!leftLayout.isAlignedWith(rightLayout)) return Nil
     // FULL OUTER retains unmatched rows, including undeclared keys from either side.
     val layout = leftLayout.copy(
@@ -379,12 +377,12 @@ trait ShuffledJoin extends JoinCodegenSupport {
         Seq(leftLayout.unknownKeysOrigin, rightLayout.unknownKeysOrigin)))
 
     for {
-      (leftSpec, leftInputs) <- leftSpecs
-      (rightSpec, rightInputs) <- rightSpecs
-      if leftSpec.isCompatibleIgnoringKeyValues(rightSpec)
-      keys <- coalescedKeys(leftInputs.zip(rightInputs))
+      l <- leftInputs
+      r <- rightInputs
+      if l.spec.isCompatibleIgnoringKeyValues(r.spec)
+      keys <- coalescedKeys(l.attributes.zip(r.attributes))
     } yield {
-      val expressions = leftSpec.partitioning.expressions.zip(keys).map {
+      val expressions = l.spec.partitioning.expressions.zip(keys).map {
         case (t: TransformExpression, key) => t.copy(children = Seq(key))
         case (_, key) => key
       }
@@ -394,6 +392,8 @@ trait ShuffledJoin extends JoinCodegenSupport {
 }
 
 object ShuffledJoin {
+  private case class KeyedInput(spec: KeyedShuffleSpec, attributes: Seq[Attribute])
+
   /**
    * Whether replicating the right side over splits of the left cannot change the result. The
    * right partition then reaches every left split, so no output row may come from a right row
