@@ -19,30 +19,56 @@ package org.apache.spark.sql.catalyst.analysis
 
 import java.util
 
+import org.apache.spark.sql.catalyst.ProjectingInternalRow
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Literal, ScalarSubquery}
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, DeleteFromTable, InsertAction, InsertOnlyMerge, LocalRelation, LogicalPlan, MergeIntoTable, ReplaceData, Union, UpdateTable, WriteDelta}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, EqualTo, Literal, ScalarSubquery}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, DeleteFromTable, Expand, InsertAction, InsertOnlyMerge, LocalRelation, LogicalPlan, MergeIntoTable, ReplaceData, Union, UpdateTable, WriteDelta}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.RowDeltaUtils.{INSERT_OPERATION, OPERATION_COLUMN, UPDATE_OPERATION}
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTable
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class RewriteRowLevelCommandSuite extends AnalysisTest {
 
-  private def relation(supportsDeltas: Boolean): DataSourceV2Relation = {
+  private def relation(
+      supportsDeltas: Boolean,
+      schema: StructType = StructType(Seq(
+        StructField("pk", IntegerType, nullable = false),
+        StructField("value", IntegerType))),
+      extraProperties: Map[String, String] = Map.empty): DataSourceV2Relation = {
     val properties = new util.HashMap[String, String]
     if (supportsDeltas) {
       properties.put("supports-deltas", "true")
     }
-    val table = new InMemoryRowLevelOperationTable(
-      "table",
-      StructType(Seq(
-        StructField("pk", IntegerType, nullable = false),
-        StructField("value", IntegerType))),
-      Array.empty,
-      properties)
+    extraProperties.foreach { case (key, value) => properties.put(key, value) }
+    val table = new InMemoryRowLevelOperationTable("table", schema, Array.empty, properties)
     DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty())
+  }
+
+  // the name and nullability of each field of a projection, if any
+  private type Layout = Option[Seq[(String, Boolean)]]
+
+  private object ProjectionBuilder extends RewriteRowLevelCommand {
+    override def apply(plan: LogicalPlan): LogicalPlan = plan
+
+    // the row, column update and updated row layouts of the ReplaceData and WriteDelta
+    // projections of a plan
+    def layouts(
+        plan: LogicalPlan,
+        rowAttrs: Seq[Attribute],
+        columnUpdateAttrs: Option[Seq[Attribute]]): Seq[(Layout, Layout, Layout)] = {
+      def layout(projection: Option[ProjectingInternalRow]): Layout =
+        projection.map(_.schema.fields.toSeq.map(field => field.name -> field.nullable))
+      val replace = buildReplaceDataProjections(plan, rowAttrs, Nil, columnUpdateAttrs)
+      val rowIdAttrs = rowAttrs.take(1)
+      val delta = buildWriteDeltaProjections(plan, rowAttrs, rowIdAttrs, Nil, columnUpdateAttrs)
+      Seq(replace, delta).map { p =>
+        (layout(p.rowProjection), layout(p.columnUpdateProjection), layout(p.updatedRowProjection))
+      }
+    }
   }
 
   private val source = LocalRelation(
@@ -116,6 +142,81 @@ class RewriteRowLevelCommandSuite extends AnalysisTest {
 
       assert(rewritten.isInstanceOf[InsertOnlyMerge], notMatchedActions)
       assert(rewritten.output === original.output, notMatchedActions)
+    }
+  }
+
+  test("SPARK-63100: DELETE and delete-only MERGE resolve on a table without data columns") {
+    def deleteOnlyCommands(table: DataSourceV2Relation): Seq[LogicalPlan] = Seq(
+      DeleteFromTable(table, EqualTo(Literal(1), Literal(0))),
+      MergeIntoTable(
+        table,
+        source,
+        EqualTo(Literal(1), Literal(1)),
+        Seq(DeleteAction(None)),
+        Seq.empty,
+        Seq.empty,
+        false))
+    // copied rows are written through the row projection, even without data columns
+    val groupTable = relation(supportsDeltas = false, schema = StructType(Nil))
+    deleteOnlyCommands(groupTable).foreach { original =>
+      original.analyze match {
+        case write: ReplaceData =>
+          assert(write.projections.rowProjection.isDefined, original)
+          val withoutRows = write.projections.copy(rowProjection = None)
+          assert(!write.copy(projections = withoutRows).outputResolved, original)
+        case other =>
+          fail(s"expected ReplaceData: $other")
+      }
+    }
+    // a delta operation whose row ID is the metadata column `_partition`, as the table has no
+    // data column to be one; the column-update split fixture accepts such a row ID for any command
+    val deltaTable = relation(
+      supportsDeltas = true,
+      schema = StructType(Nil),
+      extraProperties = Map("column-update-split-row-id" -> "_partition"))
+    deleteOnlyCommands(deltaTable).foreach { original =>
+      assert(original.analyze.isInstanceOf[WriteDelta], original)
+    }
+  }
+
+  test("SPARK-63100: only a column update limits the row projection to inserted rows") {
+    val pk = AttributeReference("pk", IntegerType, nullable = false)()
+    val salary = AttributeReference("salary", IntegerType)()
+    val dep = AttributeReference("dep", StringType)()
+    val read = LocalRelation(pk, salary, dep)
+    val output = AttributeReference(OPERATION_COLUMN, IntegerType, nullable = false)() +:
+      read.output.map(_.newInstance())
+    // `pk` is null only in the inserted row and `salary` only in the updated row, so the
+    // nullability of each projection shows which rows it reads
+    val update = Seq(Literal(UPDATE_OPERATION), pk, Literal(null, IntegerType), dep)
+    val insert = Seq(Literal(INSERT_OPERATION), Literal(null, IntegerType), Literal(7), dep)
+    val inserted = Some(Seq("pk" -> true, "salary" -> false, "dep" -> true))
+    val updated = Some(Seq("pk" -> false, "salary" -> true))
+    val allRows = Some(Seq("pk" -> true, "salary" -> true, "dep" -> true))
+
+    val withInsert = Expand(Seq(update, insert), output, read)
+    assert(ProjectionBuilder.layouts(withInsert, read.output, Some(Seq(pk, salary))) ==
+      Seq.fill(2)((inserted, updated, updated)))
+    val updateOnly = Expand(Seq(update), output, read)
+    assert(ProjectionBuilder.layouts(updateOnly, read.output, Some(Seq(pk, salary))) ==
+      Seq.fill(2)((None, updated, updated)))
+    assert(ProjectionBuilder.layouts(withInsert, read.output, None) ==
+      Seq.fill(2)((allRows, None, allRows)))
+  }
+
+  test("SPARK-63100: a delta DELETE with a data projection is unresolved") {
+    val delete = DeleteFromTable(
+      relation(supportsDeltas = true),
+      EqualTo(Literal(1), Literal(1))).analyze.asInstanceOf[WriteDelta]
+    // a projection whose schema matches every table column, so only the command can reject it
+    val output = delete.table.output
+    val fullRow = ProjectingInternalRow(DataTypeUtils.fromAttributes(output), output.indices)
+
+    assert(delete.outputResolved)
+    Seq(Some(fullRow) -> None, None -> Some(fullRow)).foreach { case (row, update) =>
+      val projections =
+        delete.projections.copy(rowProjection = row, columnUpdateProjection = update)
+      assert(!delete.copy(projections = projections).outputResolved, projections)
     }
   }
 }

@@ -418,8 +418,8 @@ class InMemoryRowLevelOperationTable private[catalog] (
     base ++ updatedCols.filterNot(r => baseNames.contains(r.describe()))
   }
 
-  // A delta-based operation that supports column-level updates: Spark sends only the declared
-  // columns in the row projection instead of the full row schema.
+  // A delta-based operation that supports column-level updates: updated rows carry only the
+  // declared columns, following `columnUpdateSchema()`, instead of the full row schema.
   class DeltaBasedColumnUpdateOperation(
       command: Command,
       declared: Seq[NamedReference],

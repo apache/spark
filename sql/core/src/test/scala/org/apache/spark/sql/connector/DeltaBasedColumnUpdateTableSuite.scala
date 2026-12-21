@@ -544,7 +544,7 @@ class DeltaBasedColumnUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase
 
         val write = optimized.collectFirst { case w: WriteDelta => w }
           .getOrElse(fail("couldn't find WriteDelta in the optimized plan"))
-        assert(write.table.output.map(_.name) == Seq("salary"))
+        checkColumnUpdateProjection(write, "salary")
       }
     }
   }
@@ -644,8 +644,8 @@ class DeltaBasedColumnUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase
     }
   }
 
-  test("column-update split: the write relation and the scan have only the declared and " +
-    "referenced columns") {
+  test("column-update split: the column update has only the declared columns and the scan only " +
+    "the referenced ones") {
     createAndInitTableWithProps(splitReqAttrsTableProps("pk,salary"))
 
     val write = executeAndKeepAnalyzedWrite {

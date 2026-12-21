@@ -108,14 +108,14 @@ class V2CommandTreePatternSuite extends SparkFunSuite {
       Literal.TrueLiteral,
       source,
       v2Relation,
-      ReplaceDataProjections(emptyRow, None),
+      ReplaceDataProjections(Some(emptyRow), None, None),
       V2CommandOutputs.deleteOutput),
     WriteDelta(
       rowLevelRelation,
       Literal.TrueLiteral,
       source,
       v2Relation,
-      WriteDeltaProjections(None, emptyRow, None),
+      WriteDeltaProjections(None, None, emptyRow, None),
       V2CommandOutputs.deleteOutput))
 
   plansWithOutput.foreach { plan =>
@@ -164,7 +164,7 @@ class V2CommandTreePatternSuite extends SparkFunSuite {
       Literal.TrueLiteral,
       source,
       v2Relation,
-      ReplaceDataProjections(emptyRow, None),
+      ReplaceDataProjections(Some(emptyRow), None, None),
       V2CommandOutputs.deleteOutput)
     assert(plan.containsAllPatterns(TreePattern.COMMAND, TreePattern.REPLACE_DATA))
   }
@@ -175,7 +175,7 @@ class V2CommandTreePatternSuite extends SparkFunSuite {
       Literal.TrueLiteral,
       source,
       v2Relation,
-      WriteDeltaProjections(None, emptyRow, None),
+      WriteDeltaProjections(None, None, emptyRow, None),
       V2CommandOutputs.deleteOutput)
     assert(plan.containsAllPatterns(TreePattern.COMMAND, TreePattern.WRITE_DELTA))
   }

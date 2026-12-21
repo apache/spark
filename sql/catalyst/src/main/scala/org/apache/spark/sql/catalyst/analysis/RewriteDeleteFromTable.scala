@@ -92,7 +92,8 @@ object RewriteDeleteFromTable extends RewriteRowLevelCommand {
     // build a plan to replace read groups in the table
     val writeRelation = relation.copy(table = operationTable)
     val query = addOperationColumn(COPY_OPERATION, remainingRowsPlan)
-    val projections = buildReplaceDataProjections(query, relation.output, metadataAttrs)
+    val projections = buildReplaceDataProjections(
+      query, relation.output, metadataAttrs, columnUpdateAttrs = None)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
     ReplaceData(writeRelation, cond, query, relation, projections, output, groupFilterCond)
   }
@@ -123,7 +124,8 @@ object RewriteDeleteFromTable extends RewriteRowLevelCommand {
 
     // build a plan to write deletes to the table
     val writeRelation = relation.copy(table = operationTable)
-    val projections = buildWriteDeltaProjections(project, Nil, rowIdAttrs, metadataAttrs)
+    val projections = buildWriteDeltaProjections(
+      project, Nil, rowIdAttrs, metadataAttrs, columnUpdateAttrs = None)
     WriteDelta(writeRelation, cond, project, relation, projections, output)
   }
 }

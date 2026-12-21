@@ -21,5 +21,24 @@ import org.apache.spark.sql.catalyst.ProjectingInternalRow
 
 /** The projections through which a row-level write reads its query columns by ordinal. */
 trait RowLevelWriteProjections {
+  /**
+   * The projection of rows that carry every data column: inserted rows if there is a column update
+   * projection, and every row with data otherwise.
+   */
+  def rowProjection: Option[ProjectingInternalRow]
+
+  /**
+   * The projection of updated, copied, and reinserted rows to the columns the connector declares.
+   */
+  def columnUpdateProjection: Option[ProjectingInternalRow]
+
+  /** Whether updated, copied, and reinserted rows follow the column update layout. */
+  def hasColumnUpdate: Boolean = columnUpdateProjection.isDefined
+
+  /** The projection of updated, copied, and reinserted rows. */
+  def updatedRowProjection: Option[ProjectingInternalRow] = {
+    columnUpdateProjection.orElse(rowProjection)
+  }
+
   def all: Seq[ProjectingInternalRow]
 }

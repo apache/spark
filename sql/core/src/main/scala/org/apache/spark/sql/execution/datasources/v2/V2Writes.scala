@@ -27,10 +27,10 @@ import org.apache.spark.sql.catalyst.expressions.{PredicateHelper, V2ExpressionU
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertOnlyMerge, LocalRelation, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceData, RowLevelWrite, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
-import org.apache.spark.sql.catalyst.util.WriteDeltaProjections
+import org.apache.spark.sql.catalyst.util.{RowLevelWriteProjections, WriteDeltaProjections}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.write.{DeltaWriteBuilder, LogicalWriteInfoImpl, RequiresDistributionAndOrdering, SupportsColumnUpdates, SupportsDynamicOverwrite, SupportsOverwriteV2, SupportsTruncate, Write, WriteBuilder}
+import org.apache.spark.sql.connector.write.{DeltaWriteBuilder, LogicalWriteInfoImpl, RequiresDistributionAndOrdering, SupportsDynamicOverwrite, SupportsOverwriteV2, SupportsTruncate, Write, WriteBuilder}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.streaming.sources.{MicroBatchWrite, WriteToMicroBatchDataSource}
@@ -113,76 +113,61 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       WriteToDataSourceV2(Some(r), microBatchWrite, newQuery, customMetrics)
 
     case rd @ ReplaceData(r: DataSourceV2Relation, _, query, _, projections, _, _, None) =>
-      val narrowRows = hasNarrowRows(rd)
-      validateWriteRelation(rd, narrowRows)
-      val (rowSchema, columnUpdateSchema) =
-        writeSchemas(projections.rowProjection.schema, narrowRows)
+      validateColumnUpdateLayout(rd)
+      val (rowSchema, columnUpdateSchema) = dataSchemas(projections)
       val metadataSchema = projections.metadataProjection.map(_.schema)
       val writeOptions = mergeOptions(Map.empty, r.options.asCaseSensitiveMap.asScala.toMap)
       val writeBuilder = newWriteBuilder(r.table, writeOptions, rowSchema, metadataSchema,
         columnUpdateSchema)
       val write = writeBuilder.build()
-      validateColumnUpdateWrite(rd, write, narrowRows)
+      validateColumnUpdateWrite(rd, write)
       val newQuery = DistributionAndOrderingUtils.prepareQuery(write, query, r.funCatalog)
       rd.copy(write = Some(write), query = newQuery)
 
     case wd @ WriteDelta(r: DataSourceV2Relation, _, query, _, projections, _, _, None) =>
-      val narrowRows = hasNarrowRows(wd)
-      validateWriteRelation(wd, narrowRows)
+      validateColumnUpdateLayout(wd)
       val writeOptions = mergeOptions(Map.empty, r.options.asCaseSensitiveMap.asScala.toMap)
-      val deltaWriteBuilder = newDeltaWriteBuilder(r.table, writeOptions, projections, narrowRows)
+      val deltaWriteBuilder = newDeltaWriteBuilder(r.table, writeOptions, projections)
       val deltaWrite = deltaWriteBuilder.build()
-      validateColumnUpdateWrite(wd, deltaWrite, narrowRows)
+      validateColumnUpdateWrite(wd, deltaWrite)
       val newQuery = DistributionAndOrderingUtils.prepareQuery(deltaWrite, query, r.funCatalog)
       wd.copy(write = Some(deltaWrite), query = newQuery)
   }
 
   /**
-   * Whether a row-level write delivers narrow rows for updated, copied, and reinserted records:
-   * an UPDATE whose operation mixes in `SupportsColumnUpdates` and declares at least one column.
-   * This must match the writes whose write relation RewriteUpdateTable narrows, even when the
-   * declared columns cover the whole table.
+   * Checks that the column update layout of a write matches the current operation: the layout
+   * `RewriteRowLevelCommand.resolveColumnUpdateAttrs` gives for an UPDATE, and full rows for any
+   * other write. A rule that replaces the operation after the rewrite can break this, as can an
+   * operation whose `requiredDataAttributes()` changes between calls, and the connector would
+   * then decode the rows with the wrong layout.
    */
-  private[v2] def hasNarrowRows(write: RowLevelWrite): Boolean = write.operation match {
-    case op: SupportsColumnUpdates => op.command == UPDATE && op.requiredDataAttributes.nonEmpty
-    case _ => false
-  }
-
-  /**
-   * Checks that the data columns of the write relation match the current operation: the declared
-   * columns, in declared order, for a write that delivers narrow rows, and the data columns of the
-   * original relation for any other write. A rule that replaces the operation after the rewrite can
-   * break this, as can an operation whose `requiredDataAttributes()` changes between calls, and
-   * the connector would then decode the rows with the wrong layout.
-   */
-  private def validateWriteRelation(rowLevelWrite: RowLevelWrite, narrowRows: Boolean): Unit = {
-    val writeNames = RowLevelWrite.dataColumnNames(rowLevelWrite.table)
-    val expectedNames = rowLevelWrite.operation match {
-      case op: SupportsColumnUpdates if narrowRows =>
-        RewriteRowLevelCommand.resolveRequiredDataAttrs(rowLevelWrite.originalTable, op)
-          .map(_.name)
-      case _ =>
-        RowLevelWrite.dataColumnNames(rowLevelWrite.originalTable)
+  private def validateColumnUpdateLayout(rowLevelWrite: RowLevelWrite): Unit = {
+    val layout = rowLevelWrite.projections.columnUpdateProjection.map(_.schema.fieldNames.toSeq)
+    val operation = rowLevelWrite.operation
+    val expected = if (operation.command == UPDATE) {
+      RewriteRowLevelCommand.resolveColumnUpdateAttrs(rowLevelWrite.originalTable, operation)
+        .map(_.map(_.name))
+    } else {
+      None
     }
-    if (writeNames != expectedNames) {
+    if (layout != expected) {
+      def describe(names: Option[Seq[String]]): String = names
+        .map(columns => s"column updates of ${columns.mkString("[", ", ", "]")}")
+        .getOrElse("full rows")
       throw SparkException.internalError(
-        s"The write relation of operation ${rowLevelWrite.operation.getClass.getName} has " +
-          s"data columns ${writeNames.mkString("[", ", ", "]")}, but the operation expects " +
-          s"${expectedNames.mkString("[", ", ", "]")}.")
+        s"The write of operation ${operation.getClass.getName} delivers " +
+          s"${describe(layout)}, but the operation expects ${describe(expected)}.")
     }
   }
 
   /**
-   * Checks that the distribution and ordering of a write that delivers narrow rows reference only
-   * columns passed to the write. Other columns stay in the query only until column pruning removes
-   * them, so they are rejected here whether or not pruning ran.
+   * Checks that the distribution and ordering of a write with a column update projection reference
+   * only columns passed to the write. Other columns stay in the query only until column pruning
+   * removes them, so they are rejected here whether or not pruning ran.
    */
-  private def validateColumnUpdateWrite(
-      rowLevelWrite: RowLevelWrite,
-      write: Write,
-      narrowRows: Boolean): Unit = {
+  private def validateColumnUpdateWrite(rowLevelWrite: RowLevelWrite, write: Write): Unit = {
     write match {
-      case w: RequiresDistributionAndOrdering if narrowRows =>
+      case w: RequiresDistributionAndOrdering if rowLevelWrite.projections.hasColumnUpdate =>
         val distribution =
           DistributionAndOrderingUtils.distributionExpressions(w.requiredDistribution)
         val unread = V2ExpressionUtils.unresolvableReferences(
@@ -197,14 +182,13 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
   }
 
   /**
-   * Returns the `schema()` and `columnUpdateSchema()` of the write. Narrow rows are reported as
-   * `columnUpdateSchema()`, and `schema()` covers only newly inserted rows, which is empty as only
-   * UPDATE is narrowed and it inserts no new rows.
+   * Returns the `schema()` and `columnUpdateSchema()` of a row-level write. `schema()` is empty
+   * without a row projection, as for a delta DELETE or a column update that inserts no rows.
    */
-  private def writeSchemas(
-      rowSchema: StructType,
-      narrowRows: Boolean): (StructType, Option[StructType]) = {
-    if (narrowRows) (StructType(Nil), Some(rowSchema)) else (rowSchema, None)
+  private def dataSchemas(
+      projections: RowLevelWriteProjections): (StructType, Option[StructType]) = {
+    val rowSchema = projections.rowProjection.map(_.schema).getOrElse(StructType(Nil))
+    (rowSchema, projections.columnUpdateProjection.map(_.schema))
   }
 
   private def mergeOptions(
@@ -263,11 +247,9 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       table: Table,
       writeOptions: Map[String, String],
       projections: WriteDeltaProjections,
-      narrowRows: Boolean,
       queryId: String = UUID.randomUUID().toString): DeltaWriteBuilder = {
 
-    val (rowSchema, columnUpdateSchema) = writeSchemas(
-      projections.rowProjection.map(_.schema).getOrElse(StructType(Nil)), narrowRows)
+    val (rowSchema, columnUpdateSchema) = dataSchemas(projections)
     val rowIdSchema = Some(projections.rowIdProjection.schema)
     val metadataSchema = projections.metadataProjection.map(_.schema)
 

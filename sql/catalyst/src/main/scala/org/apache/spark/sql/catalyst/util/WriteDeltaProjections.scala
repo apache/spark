@@ -21,15 +21,17 @@ import org.apache.spark.sql.catalyst.ProjectingInternalRow
 
 case class WriteDeltaProjections(
     rowProjection: Option[ProjectingInternalRow],
+    columnUpdateProjection: Option[ProjectingInternalRow],
     rowIdProjection: ProjectingInternalRow,
     metadataProjection: Option[ProjectingInternalRow]) extends RowLevelWriteProjections {
 
   override def all: Seq[ProjectingInternalRow] =
-    rowProjection.toSeq ++ (rowIdProjection +: metadataProjection.toSeq)
+    rowProjection.toSeq ++ columnUpdateProjection ++ (rowIdProjection +: metadataProjection.toSeq)
 
   def remapOrdinals(ordinalMap: Int => Int): WriteDeltaProjections = {
     WriteDeltaProjections(
       rowProjection.map(_.remapOrdinals(ordinalMap)),
+      columnUpdateProjection.map(_.remapOrdinals(ordinalMap)),
       rowIdProjection.remapOrdinals(ordinalMap),
       metadataProjection.map(_.remapOrdinals(ordinalMap)))
   }
