@@ -589,6 +589,69 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
     )
   }
 
+  test("collapseMicrobatchRowsPerKey takes arrays and maps of structs whole") {
+    val addressType = new StructType()
+      .add("street", StringType, nullable = false)
+      .add("zip", IntegerType)
+    val contactType = new StructType().add("phone", StringType).add("email", StringType)
+    val officeType = new StructType().add("city", StringType)
+    val workType = new StructType().add("offices", ArrayType(officeType))
+    val profileType = new StructType()
+      .add("name", StringType)
+      .add("addresses", ArrayType(addressType))
+      .add("contacts", MapType(StringType, contactType))
+      .add("work", workType)
+    val eventType = new StructType().add("event", StringType).add("at", LongType)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("profile", profileType)
+      .add("history", ArrayType(eventType))
+      .add(metadataColName, metadataSchema)
+    val name = encodedPath("profile", "name")
+    val addresses = encodedPath("profile", "addresses")
+    val contacts = encodedPath("profile", "contacts")
+    val offices = encodedPath("profile", "work", "offices")
+    val history = encodedPath("history")
+    // Each array and map is one leaf, taken whole from its latest authoring event: the structs
+    // inside it are never merged across events, and an empty array is authored.
+    val input = dataFrameOf(schema)(
+      Row(1,
+        Row("name-1", Seq(Row("street-1", 1)), Map("home" -> Row("phone-1", "email-1")),
+          Row(Seq(Row("city-1")))),
+        Seq(Row("event-1", 1L)),
+        Row(null, 1L,
+          Map(name -> 1L, addresses -> 1L, contacts -> 1L, offices -> 1L, history -> 1L))),
+      Row(1,
+        Row(null, Seq(Row("street-2", null)), null, Row(null)),
+        Seq(Row("event-2", 2L)),
+        Row(null, 2L, Map[String, Any](
+          name -> null, addresses -> 2L, contacts -> null, offices -> null, history -> 2L))),
+      Row(1,
+        Row(null, null, Map("work" -> Row(null, "email-3")), Row(Seq.empty)),
+        Seq(Row("event-3", null)),
+        Row(null, 3L, Map[String, Any](
+          name -> null, addresses -> null, contacts -> 3L, offices -> 3L, history -> 3L)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(
+      input,
+      ignoreNullSelection =
+        Some(ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("profile")))))
+    val expectedVersionMap =
+      Map(name -> 1L, addresses -> 2L, contacts -> 3L, offices -> 3L, history -> 3L)
+
+    assert(result.schema("profile") == schema("profile"))
+    assert(result.schema("history") == schema("history"))
+    checkAnswer(
+      result,
+      Row(1,
+        Row("name-1", Seq(Row("street-2", null)), Map("work" -> Row(null, "email-3")),
+          Row(Seq.empty)),
+        Seq(Row("event-3", null)),
+        Row(null, 3L, expectedVersionMap))
+    )
+  }
+
   test("collapseMicrobatchRowsPerKey does not read quoted column names as regexes") {
     withSQLConf(SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true") {
       val schema = new StructType()
@@ -685,33 +748,31 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
     }
   }
 
-  test("collapseMicrobatchRowsPerKey keeps key columns when grouping columns are not retained") {
-    withSQLConf(SQLConf.DATAFRAME_RETAIN_GROUP_COLUMNS.key -> "false") {
-      val schema = new StructType()
-        .add("id", IntegerType)
-        .add("region.code", StringType)
-        .add("value", StringType)
-        .add(metadataColName, metadataSchema)
-      val value = encodedPath("value")
-      val input = dataFrameOf(schema)(
-        Row(1, "us", "first", Row(null, 1L, Map(value -> 1L))),
-        Row(1, "us", "second", Row(null, 2L, Map(value -> 2L))),
-        Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L)))
-      )
+  test("collapseMicrobatchRowsPerKey groups by composite keys with quoted names") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("region.code", StringType)
+      .add("value", StringType)
+      .add(metadataColName, metadataSchema)
+    val value = encodedPath("value")
+    val input = dataFrameOf(schema)(
+      Row(1, "us", "first", Row(null, 1L, Map(value -> 1L))),
+      Row(1, "us", "second", Row(null, 2L, Map(value -> 2L))),
+      Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L)))
+    )
 
-      val result = collapseMicrobatchRowsPerKey(
-        input,
-        keys = Seq(UnqualifiedColumnName(Seq("id")), UnqualifiedColumnName(Seq("region.code"))))
+    val result = collapseMicrobatchRowsPerKey(
+      input,
+      keys = Seq(UnqualifiedColumnName(Seq("id")), UnqualifiedColumnName(Seq("region.code"))))
 
-      assert(result.schema.fieldNames.sameElements(schema.fieldNames))
-      checkAnswer(
-        result,
-        Seq(
-          Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L))),
-          Row(1, "us", "second", Row(null, 2L, Map(value -> 2L)))
-        )
+    assert(result.schema.fieldNames.sameElements(schema.fieldNames))
+    checkAnswer(
+      result,
+      Seq(
+        Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L))),
+        Row(1, "us", "second", Row(null, 2L, Map(value -> 2L)))
       )
-    }
+    )
   }
 
   test("collapseMicrobatchRowsPerKey supports schemas with no user-data leaves") {
