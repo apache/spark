@@ -1162,6 +1162,16 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     )
   }
 
+  test("str_to_map keeps invalid UTF-8 bytes in the keys and values") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    // The pair and key-value delimiters split the input as the split function does.
+    checkEvaluation(
+      new StringToMap($"s".string.at(0)),
+      Map(fromHex("6BE9") -> fromHex("76"), fromHex("6B") -> fromHex("E8")),
+      create_row(fromHex("6BE93A762C6B3AE8")))
+  }
+
   test("SPARK-22693: CreateNamedStruct should not use global variables") {
     val ctx = new CodegenContext
     CreateNamedStruct(Seq("a", "x", "b", 2.0)).genCode(ctx)
