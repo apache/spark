@@ -901,6 +901,16 @@ object SQLConf {
       .booleanConf
       .createWithDefaultFunction(() => Utils.isTesting)
 
+  val VECTOR_TYPE_ENABLED =
+    buildConf("spark.sql.vectorType.enabled")
+      .internal()
+      .doc("Enables VECTOR in SQL type declarations, casts, type conversions, and data source " +
+        "and table schemas. This setting does not affect reading a valid schema from JSON.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val FILE_TYPE_ENABLED =
     buildConf("spark.sql.fileType.enabled")
       .internal()
@@ -3457,6 +3467,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED =
+    buildConf("spark.sql.dataframeCache.showPlanOnce.enabled")
+      .internal()
+      .doc("When true, a plan string, e.g. of explain or of the plan description in the SQL UI, " +
+        "shows a cached plan read more than once in full only at its first read, and each " +
+        "later read as a single line referring back to it. Otherwise the cached plan is shown " +
+        "in full at every read, which makes the plan string grow exponentially when caches " +
+        "nest and each one reads the previous one more than once.")
+      .version("4.0.7")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val DROP_TABLE_VIEW_ENABLED =
     buildConf("spark.sql.dropTableOnView.enabled")
       .doc("When true, DROP TABLE command will work on VIEW as well.")
@@ -4904,8 +4927,11 @@ object SQLConf {
         "NULL, as in batch joins: the row is not stored, and an outer join outputs it at once, " +
         "padded with NULLs, when it comes from a side the join preserves. Null-safe equality " +
         "still matches NULLs. When false, only a NULL in the watermarked key is skipped, and " +
-        "NULLs in the other equality keys match each other, as before Spark 4.5. The value is " +
-        "not recorded in the checkpoint, as the state layout does not depend on it.")
+        "NULLs in the other equality keys match each other, as before Spark 4.5, except that a " +
+        "left input that a new checkpoint evicts by the right input's watermarked key at " +
+        "another position also skips a NULL in its side of that key, see " +
+        "spark.sql.streaming.join.legacy.evictBothInputsBySharedKey. The value is not recorded " +
+        "in the checkpoint, as the state layout does not depend on it.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -4923,8 +4949,9 @@ object SQLConf {
         "with a fractional part, such as a time, to an integral type, or to a DECIMAL with " +
         "fewer fractional digits than its input; and by 2^-23 of a bound on the values " +
         "rounded, about twice the largest of them, for each cast to FLOAT and each FLOAT " +
-        "addition or subtraction. The checkpoint pins the value across restarts. Checkpoints " +
-        "written without this setting restore true.")
+        "addition or subtraction. When true, a join also never evicts the state of an input " +
+        "without a watermark of its own, as in Spark 4.4 and earlier. The checkpoint pins the " +
+        "value across restarts. Checkpoints written without this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -4959,8 +4986,10 @@ object SQLConf {
         "global watermark, an input has a cutoff only when a conjunct that, written as " +
         "leftTime > ..., adds that column gives it one, and an outer join without a watermark " +
         "in the join keys fails when an input whose unmatched rows it emits, a full outer " +
-        "join's included, has an event time but no such cutoff. The checkpoint pins the value " +
-        "across restarts. Checkpoints written without this setting restore true.")
+        "join's included, has an event time but no such cutoff. When true, a join also never " +
+        "evicts the state of an input without a watermark of its own, as in Spark 4.4 and " +
+        "earlier. The checkpoint pins the value across restarts. Checkpoints written without " +
+        "this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -4996,9 +5025,11 @@ object SQLConf {
         "families instead of four stores and is only supported with RocksDB. Version 4 optimizes " +
         "watermark-based eviction, also using a single state store with virtual " +
         "column families and only supported with RocksDB. With version 4, an input that the join " +
-        "evicts by a TIMESTAMP column other than its event time, or by a column cast to " +
-        "TIMESTAMP, is evicted by a scan of its whole state in every micro-batch. NOTE: version " +
-        "1 is DEPRECATED and should not be explicitly set by users.")
+        "evicts by a TIMESTAMP column other than its event time, by a column cast to " +
+        "TIMESTAMP, or an input without a watermark of its own, is evicted by a scan of its " +
+        "whole state in every micro-batch, and so is a left input that a new checkpoint evicts " +
+        "by the right input's watermarked key at another position. NOTE: version 1 is " +
+        "DEPRECATED and should not be explicitly set by users.")
       .version("3.0.0")
       .intConf
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
@@ -5064,21 +5095,24 @@ object SQLConf {
       .doc("When true, a streaming query in which an operator that drops late rows follows a " +
         "stream-stream join, and the operator's event time can come from an input of the join " +
         "that has a watermark but no state cutoff on that event time, only logs a warning " +
-        "instead of failing. Such an input is either never evicted or evicted by another of " +
-        "its TIMESTAMP columns, or by one of its columns cast to TIMESTAMP, that the join " +
-        "condition bounds, so that its state keeps rows of any event time: the join keys have " +
-        "no watermark, and either no range condition bounds its event time by the other " +
-        "input's watermark or its event time is only inside a struct, array or map column. " +
-        "Such a query can drop joined rows " +
-        "as late. Whatever this conf's value, an input evicted by a watermarked join key is " +
-        "not checked: when that key is the input's event-time column plus one constant that " +
-        "moves it forward, the join's output watermark accounts for the shift, and other keys " +
-        "are not checked yet. For a checkpoint that keeps the join reporting the watermark " +
-        "itself for such a key, the check logs a warning that says to start the query from a " +
-        "new checkpoint location. The checkpoint " +
-        "records the session value, false by default, and pins it across restarts. A checkpoint " +
-        "written before this conf existed restores true, so that a query restarted from it " +
-        "keeps running.")
+        "instead of failing. The join keys of such an input have no watermark, and one of the " +
+        "following holds: the join never evicts the input, as no range condition gives it a " +
+        "cutoff from the other input's watermark; the join evicts the input only by another " +
+        "column, or by a column cast to TIMESTAMP, which the condition bounds, so its state " +
+        "keeps rows of any event time; or the " +
+        "input's event time is only inside a struct, array or map column, which eviction does " +
+        "not use. Such a query can drop joined rows as late. Whatever this conf's value, an " +
+        "input evicted by a watermarked join key is not checked: when that key is the input's " +
+        "event-time column plus one constant that moves it forward, the join's output watermark " +
+        "accounts for the shift, and other keys are not checked yet, except a left input that a " +
+        "new checkpoint evicts by the right input's watermarked key at another position, which " +
+        "this conf also lowers to a warning. For a checkpoint that keeps the join reporting the " +
+        "watermark itself for a key that is the input's event-time column plus one constant " +
+        "that moves it forward, the check logs a warning that says to start the query from a " +
+        "new checkpoint location. The checkpoint records " +
+        "the session value, false by default, and pins it across restarts. A checkpoint written " +
+        "before this conf existed restores true, so that a query restarted from it keeps " +
+        "running.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -5094,6 +5128,29 @@ object SQLConf {
         "checkpoint written before this conf existed restores true, so that a query restarted " +
         "from it keeps the eviction of its earlier version in every micro-batch, including one " +
         "that it runs again after a failure, until the query starts from a new checkpoint.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val STREAMING_JOIN_LEGACY_EVICT_BOTH_INPUTS_BY_SHARED_KEY =
+    buildConf("spark.sql.streaming.join.legacy.evictBothInputsBySharedKey")
+      .internal()
+      .doc("When true, a stream-stream join with a watermark in its equality keys evicts the " +
+        "state of both inputs by the same equality key, the first that carries a watermark in " +
+        "the left keys, else in the right keys, as Spark 4.4 and earlier do. When the right key " +
+        "of that equality is neither the right input's watermarked column nor that column " +
+        "shifted forward, while another right key is that column, the left input is then " +
+        "evicted by a key that the right input's later rows are not late-filtered on, so the " +
+        "join can lose matches. When false, the left input keeps the shared key when the right " +
+        "key there is the right input's watermarked column or that column shifted forward, as " +
+        "eviction by it then loses no match, and otherwise moves to the first right key that is " +
+        "that column. Without a key reference that carries a watermark, no key is shared, and " +
+        "the left input keeps the earlier eviction, by a range condition or none. A new " +
+        "checkpoint records false. " +
+        "A checkpoint written before this conf existed restores true, so that a query restarted " +
+        "from it keeps the eviction of its earlier version in every micro-batch, until the " +
+        "query starts from a new checkpoint.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -5522,6 +5579,18 @@ object SQLConf {
         "configs that change how the text reads, and a DDL does not reject a condition that " +
         "reads differently under those default values.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val VIEW_SCHEMA_MODE_CHANGE_RECAPTURES_CONTEXT =
+    buildConf("spark.sql.legacy.viewSchemaModeChange.recaptureContext")
+      .internal()
+      .doc("When true, ALTER VIEW ... WITH SCHEMA on a view in the session catalog replaces " +
+        "the view's stored default catalog, namespace and SQL configs with the current " +
+        "session's. When false, it keeps the stored ones. Views in other catalogs are not " +
+        "affected.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
@@ -9824,6 +9893,23 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES =
+    buildConf("spark.sql.legacy.orderByAndHavingSubqueryOuterReferences")
+      .internal()
+      .doc("When true (legacy behavior), a correlated subquery in ORDER BY over an aggregation " +
+        "resolves names only against the SELECT list, and a subquery in HAVING stops resolving " +
+        "a name that is ambiguous among the columns of the FROM clause, so either can resolve " +
+        "such a name to a session or SQL script variable. When false (the default), both " +
+        "resolve a name against the columns of the FROM clause first and then against the " +
+        "SELECT list, but with ROLLUP, CUBE, or GROUPING SETS a subquery in HAVING can still " +
+        "resolve a name that does not resolve against the FROM clause to a session or SQL " +
+        "script variable of that name before the SELECT list, for example when the HAVING " +
+        "condition calls no function.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STABLE_DERIVED_COLUMN_ALIAS_ENABLED =
     buildConf("spark.sql.stableDerivedColumnAlias.enabled")
       .internal()
@@ -10144,6 +10230,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION =
+    buildConf("spark.sql.legacy.keepInputColumnCoercionOnReResolution")
+      .internal()
+      .doc("When set to true, a name in HAVING, ORDER BY or a filter over an aggregate that is " +
+        "first resolved to a column of the aggregate's input, and then re-resolved to a SELECT " +
+        "alias, an outer column or a session variable because the column is neither grouped nor " +
+        "aggregated, keeps the type coercion and the field, element or key extractions done for " +
+        "the input column's type. When false, they are done again for the type of the " +
+        "expression it is re-resolved to, except where the analyzer keeps the previous " +
+        "analysis, for example for some expressions holding a parameter marker that the " +
+        "analyzer rather than the parser binds.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_EVAL_CURRENT_TIME = buildConf("spark.sql.legacy.earlyEvalCurrentTime")
     .internal()
     .doc("When set to true, evaluation and constant folding will happen for now() and " +
@@ -10182,6 +10284,18 @@ object SQLConf {
       .doc("When true, the local sort for a non-root LIMIT/OFFSET is not inserted when a " +
         "generator or a Python UDTF sits between the sort and the limit, so the limit may keep " +
         "arbitrary rows.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_SORTED_INPUT =
+    buildConf("spark.sql.legacy.orderingAwareLimitOffset.ignoreSortedInputWithoutGlobalSort")
+      .internal()
+      .doc("When true, the local sort for a non-root LIMIT/OFFSET is inserted only for a " +
+        "global sort below the limit, and not for other sorted inputs, such as the scan of a " +
+        "cached global sort or a range partitioned input whose partitions are sorted by the " +
+        "range partitioning columns first, so the limit may keep arbitrary rows of them.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -11104,6 +11218,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def geospatialEnabled: Boolean = getConf(GEOSPATIAL_ENABLED)
 
   def timestampNanosTypesEnabled: Boolean = getConf(TIMESTAMP_NANOS_TYPES_ENABLED)
+
+  override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
 
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
 
