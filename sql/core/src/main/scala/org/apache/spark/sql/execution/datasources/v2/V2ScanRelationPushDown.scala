@@ -520,7 +520,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       filters: Seq[Expression],
       sHolder: ScanBuilderHolder,
       builder: SupportsPushDownVariantExtractions): LogicalPlan = {
-    val variants = new VariantInRelation
+    val variants = new VariantInRelation(forDataSourceV2 = true)
 
     // Extract schema attributes from scan builder holder
     val schemaAttributes = sHolder.output

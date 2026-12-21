@@ -24284,6 +24284,7 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
     -----
     Affected by these public SQL configurations:
 
+    * ``spark.sql.mapKeyDedupPolicy``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
 
@@ -24342,6 +24343,7 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
     -----
     Affected by these public SQL configurations:
 
+    * ``spark.sql.mapKeyDedupPolicy``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
 
