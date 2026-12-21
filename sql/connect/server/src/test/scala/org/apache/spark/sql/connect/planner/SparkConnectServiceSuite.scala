@@ -55,6 +55,7 @@ import org.apache.spark.sql.connect.dsl.expressions._
 import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
+import org.apache.spark.sql.connect.service.SharedSparkConnectSession
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog, InMemoryPartitionTableCatalog}
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
@@ -70,15 +71,10 @@ import org.apache.spark.util.Utils
  */
 class SparkConnectServiceSuite
     extends SharedSparkSession
+    with SharedSparkConnectSession
     with MockitoSugar
     with Logging
     with SparkConnectPlanTest {
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
-  }
 
   private def sparkSessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
   private def DEFAULT_UUID = UUID.fromString("89ea6117-1f45-4c03-ae27-f47c6aded093")
