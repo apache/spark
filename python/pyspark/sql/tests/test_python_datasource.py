@@ -92,7 +92,9 @@ class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
     def test_file_ref_arrow_conversion(self):
         from pyspark.sql.conversion import ArrowTableToRowsConversion
         from pyspark.sql.pandas.types import from_arrow_schema
-        from pyspark.sql.worker.plan_data_source_read import RowsToArrowConverter
+
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker.plan_data_source_read import RowsToArrowConverter
 
         ref = FileRef("file:///example.pdf", 2, 4, "application/pdf", "etag")
         schema = StructType([StructField("file", FileType.external())])
@@ -1901,12 +1903,21 @@ class BasePythonDataSourceTestsMixin:
         file_types = {"external": FileType.external(), "inline": FileType()}
 
         class FileRefReader(DataSourceReader):
-            def __init__(self, ref):
+            def __init__(self, ref, schema, use_arrow):
                 self.ref = ref
+                self.schema = schema
+                self.use_arrow = use_arrow
 
             def read(self, partition):
-                yield (self.ref,)
-                yield (None,)
+                rows = [(self.ref,), (None,)]
+                if self.use_arrow:
+                    from pyspark.sql.conversion import LocalDataToArrowConversion
+
+                    yield from LocalDataToArrowConversion.convert(
+                        rows, self.schema, use_large_var_types=False
+                    ).to_batches()
+                else:
+                    yield from rows
 
         class FileRefWriter(DataSourceWriter):
             def __init__(self, path):
@@ -1929,7 +1940,9 @@ class BasePythonDataSourceTestsMixin:
                 return StructType([StructField("file", file_types[self.options["kind"]])])
 
             def reader(self, schema):
-                return FileRefReader(refs[self.options["kind"]])
+                return FileRefReader(
+                    refs[self.options["kind"]], schema, self.options.get("arrow") == "true"
+                )
 
             def writer(self, schema, overwrite):
                 return FileRefWriter(self.options["path"])
@@ -1937,14 +1950,24 @@ class BasePythonDataSourceTestsMixin:
         self.spark.dataSource.register(FileRefSource)
         with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
             for kind, ref in refs.items():
+                expected = [Row(file=ref), Row(file=None)]
                 with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
                     frame = self.spark.read.format("file_ref_source").option("kind", kind).load()
-                    expected = [Row(file=ref), Row(file=None)]
                     self.assertEqual(frame.schema["file"].dataType, file_types[kind])
                     self.assertEqual(frame.collect(), expected)
                     frame.coalesce(1).write.format("file_ref_source").mode("append").save(directory)
                     with open(os.path.join(directory, "0.pkl"), "rb") as output:
                         self.assertEqual(pickle.load(output), expected)
+
+                with self.subTest(kind=kind, arrow=True):
+                    frame = (
+                        self.spark.read.format("file_ref_source")
+                        .option("kind", kind)
+                        .option("arrow", "true")
+                        .load()
+                    )
+                    self.assertEqual(frame.schema["file"].dataType, file_types[kind])
+                    self.assertEqual(frame.collect(), expected)
 
     def test_custom_json_data_source_read(self):
         data_source = self._get_test_json_data_source()

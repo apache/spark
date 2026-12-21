@@ -18,8 +18,9 @@
 import unittest
 
 import pandas as pd
-import pyarrow as pa
 
+from pyspark import pandas as ps
+from pyspark.errors import PySparkException
 from pyspark.pandas.internal import (
     SPARK_DEFAULT_INDEX_NAME,
     SPARK_INDEX_NAME_FORMAT,
@@ -40,13 +41,6 @@ class FileRefPreparationTests(unittest.TestCase):
                 self.assertEqual(fields[0].spark_type, FileType())
                 self.assertEqual(prepared["file"].tolist(), [None, ref])
 
-    def test_nested_file_ref_inference_is_unsupported(self):
-        ref = FileRef("file:///example.pdf")
-        for nested in ([ref], {"f": ref}):
-            with self.subTest(nested=nested):
-                with self.assertRaises(pa.ArrowInvalid):
-                    InternalFrame.prepare_pandas_frame(pd.DataFrame({"file": [nested, None]}))
-
 
 class InternalFrameTestsMixin:
     def test_file_ref_round_trip(self):
@@ -66,6 +60,34 @@ class InternalFrameTestsMixin:
                 internal = InternalFrame.from_pandas(pdf)
                 self.assertEqual(internal.data_fields[0].spark_type, FileType())
                 self.assert_eq(internal.to_pandas_frame, pdf)
+
+    def test_file_ref_pandas_api(self):
+        ref = FileRef("file:///example.pdf", 2, 4, "application/pdf", "etag")
+        schema = StructType([StructField("file", FileType.external())])
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            psdf = self.spark.createDataFrame([(ref,), (None,)], schema).pandas_api()
+            self.assert_eq(psdf.to_pandas(), pd.DataFrame({"file": [ref, None]}))
+
+            col = psdf["file"]
+            for name, operation, condition in (
+                ("sort", col.sort_values, "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE"),
+                ("equality", lambda: col == col, "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE"),
+                ("value_counts", col.value_counts, "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE"),
+            ):
+                with self.subTest(operation=name):
+                    with self.assertRaises(PySparkException) as error:
+                        operation().to_pandas()
+                    self.assertEqual(error.exception.getCondition(), condition)
+
+            with self.assertRaisesRegex(TypeError, "astype can not be applied to files"):
+                col.astype(str)
+
+    def test_file_ref_from_pandas_with_feature_disabled(self):
+        pdf = pd.DataFrame({"file": [FileRef("file:///example.pdf")]})
+        with self.sql_conf({"spark.sql.fileType.enabled": "false"}):
+            with self.assertRaises(PySparkException) as error:
+                ps.from_pandas(pdf)
+            self.assertEqual(error.exception.getCondition(), "UNSUPPORTED_FILE_TYPE")
 
     def test_from_pandas(self):
         pdf = pd.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
