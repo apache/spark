@@ -21,6 +21,7 @@ import java.util.Locale
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Column
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.classic.{DataFrame, Dataset, ExpressionUtils}
@@ -170,15 +171,32 @@ object StatFunctions extends Logging {
       StatFunctions.getClass,
       StringType,
       "crossTabulatePivotValue",
-      Seq(ExpressionUtils.expression(col(col2).cast("string")))))
+      Seq(ExpressionUtils.expression(castToString(df, col2)))))
     df.groupBy(
       when(isnull(col(col1)), "null")
-        .otherwise(col(col1).cast("string"))
+        .otherwise(castToString(df, col1))
         .as(s"${col1}_$col2")
     ).pivot(
       when(isnull(col(col2)), "null")
         .otherwise(pivotValue)
     ).count().na.fill(0L)
+  }
+
+  /**
+   * The cast of a column of `df` to STRING, for an operation that casts a caller's column itself.
+   * `Column.cast` tags its cast as written by the user, and a cast of a FILE that a user writes
+   * reads the file. So the cast of a FILE column is built without that tag: it fails at analysis,
+   * as a cast of a FILE to STRING that no user wrote, before any file is read.
+   */
+  private def castToString(df: DataFrame, name: String): Column = {
+    val isFile = df.queryExecution.analyzed
+      .resolveQuoted(name, df.sparkSession.sessionState.analyzer.resolver)
+      .exists(_.dataType.isInstanceOf[FileType])
+    if (isFile) {
+      ExpressionUtils.column(Cast(ExpressionUtils.expression(col(name)), StringType))
+    } else {
+      col(name).cast("string")
+    }
   }
 
   /**

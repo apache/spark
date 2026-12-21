@@ -788,6 +788,11 @@ private[parquet] class ParquetRowConverter(
     private[this] val currentArray = ArrayBuffer.empty[Any]
 
     private[this] val elementConverter: Converter = {
+      ParquetSchemaConverter.checkConversionRequirement(
+        parquetSchema.getFieldCount == 1 &&
+          parquetSchema.getType(0).isRepetition(Type.Repetition.REPEATED),
+        s"Invalid list type $parquetSchema")
+
       val repeatedType = parquetSchema.getType(0)
       val elementType = catalystSchema.elementType
 

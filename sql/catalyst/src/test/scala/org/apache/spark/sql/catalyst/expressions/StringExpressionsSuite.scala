@@ -345,7 +345,35 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Substring(bytes, -2147483647, Int.MinValue), Array.empty[Byte])
     checkEvaluation(Substring(bytes, Int.MinValue, 2), Array.empty[Byte])
     checkEvaluation(Substring(bytes, 1, Int.MaxValue), Array[Byte](1, 2, 3, 4))
-    checkEvaluation(Substring(bytes, Int.MinValue, Int.MaxValue), Array[Byte](1, 2, 3))
+    checkEvaluation(Substring(bytes, Int.MinValue, Int.MaxValue), Array[Byte](1, 2, 3, 4))
+  }
+
+  test("SPARK-62933: substring without a length from Int.MinValue keeps the last element") {
+    val str = "AB-1234"
+    val s = $"a".string.at(0)
+    val row = create_row(str)
+    val bytes = Literal(Array[Byte](1, 2, 3, 4))
+    // The no-length form, and the explicit (Int.MinValue, Int.MaxValue) pair it stands for, run
+    // to the end of the input. Both used to drop the last character or byte.
+    checkEvaluation(new Substring(s, Literal(Int.MinValue)), str, row)
+    checkEvaluation(new Substring(Literal(str), Literal(Int.MinValue)), str)
+    // scalastyle:off nonascii
+    checkEvaluation(new Substring(Literal("caf\u00e9"), Literal(Int.MinValue)), "caf\u00e9")
+    // scalastyle:on nonascii
+    checkEvaluation(new Substring(Literal(""), Literal(Int.MinValue)), "")
+    checkEvaluation(new Substring(bytes, Literal(Int.MinValue)), Array[Byte](1, 2, 3, 4))
+    checkEvaluation(new Substring(Literal(Array.empty[Byte]), Literal(Int.MinValue)),
+      Array.empty[Byte])
+    checkEvaluation(Substring(s, $"b".int.at(1), $"c".int.at(2)), str,
+      create_row(str, Int.MinValue, Int.MaxValue))
+    // Neighbouring positions and lengths keep their results.
+    checkEvaluation(new Substring(s, Literal(Int.MinValue + 1)), str, row)
+    checkEvaluation(Substring(s, Literal(Int.MinValue), Literal(Int.MaxValue - 1)), "AB-12", row)
+    checkEvaluation(new Substring(s, Literal(-3)), "234", row)
+    checkEvaluation(new Substring(bytes, Literal(Int.MinValue + 1)), Array[Byte](1, 2, 3, 4))
+    checkEvaluation(Substring(bytes, Literal(Int.MinValue), Literal(Int.MaxValue - 1)),
+      Array[Byte](1, 2))
+    checkEvaluation(new Substring(bytes, Literal(-2)), Array[Byte](3, 4))
   }
 
   test("string substring_index function") {
@@ -933,16 +961,13 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Literal.create(Int.MinValue, IntegerType), Literal.create(1, IntegerType)), "_Spark SQL")
     checkEvaluation(new Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType)), "_Spark SQL")
-    // SPARK-58713: with a zero length the tail starts at `Int.MinValue` itself. `substringSQL`
-    // only treats an end offset of exactly `Int.MaxValue` as the rest of the input, so without
-    // clamping the tail position this dropped the last character and disagreed with the binary
-    // overload below.
+    // SPARK-58713: with a zero length the tail starts at `Int.MinValue` itself. This used to
+    // drop the last character and disagree with the binary overload below.
     checkEvaluation(Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType), Literal.create(0, IntegerType)), "_Spark SQL")
     checkEvaluation(Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue + 1, IntegerType), Literal.create(0, IntegerType)), "_Spark SQL")
-    // The tail position is clamped in characters, so a multi-byte input keeps every character,
-    // and an empty input has no tail to keep.
+    // A multi-byte input keeps every character, and an empty input has no tail to keep.
     // scalastyle:off nonascii
     checkEvaluation(Overlay(Literal("caf\u00e9 SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType), Literal.create(0, IntegerType)), "_caf\u00e9 SQL")
