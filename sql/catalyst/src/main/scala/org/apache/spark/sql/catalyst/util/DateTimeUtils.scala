@@ -1561,7 +1561,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
 
     if (bucketMicros / MICROS_PER_DAY != 0) {
       // Multi-day: calendar-day arithmetic makes boundaries drift off the linear grid as offset
-      // shifts accumulate between origin and ts. A DST shift (e.g. Pacific/Los_Angeles) is 1h, so
+      // shifts accumulate between origin and ts. A DST shift (e.g. America/Los_Angeles) is 1h, so
       // the estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a
       // full bucket, so it can be off by more than one. Step the index until the bucket contains
       // ts: the first loop walks down while the start is past ts, the second walks up while the
@@ -1611,7 +1611,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
       timeBucketFromIndexDTInterval(bucketMicros, kk, originMicros, zoneId)
 
     // Calendar-day arithmetic makes boundaries drift off the linear grid as offset shifts
-    // accumulate between origin and ts. A DST shift (e.g. Pacific/Los_Angeles) is 1h, so the
+    // accumulate between origin and ts. A DST shift (e.g. America/Los_Angeles) is 1h, so the
     // estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a full
     // bucket, so it can be off by more than one. Step the index until the bucket contains ts: the
     // first loop walks down while the start is past ts, the second walks up while the next start

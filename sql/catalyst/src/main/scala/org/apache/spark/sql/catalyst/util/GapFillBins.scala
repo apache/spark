@@ -67,8 +67,11 @@ class GapFillBins(
     !isDate && maxGap.exists(_ >= MICROS_PER_DAY) && !zone.getRules.isFixedOffset
   // Whether the bin starts are exact time apart: DATE bins, bins under a day, or a zone whose
   // offset never changes. Then a bin start is the one before plus the width, which needs no
-  // ALIGN TO, so a bin start next to a time far from ALIGN TO is found while the bin number times
-  // the width does not fit in a long.
+  // ALIGN TO, so with bins under a day a bin start after a time far from ALIGN TO is found while
+  // its bin number times the width does not fit in a long. With TIMESTAMP or TIMESTAMP_NTZ bins of
+  // a day or more, `binOf` also computes the start of the next bin from its number, as the search
+  // of TIME_BUCKET does, so ALIGN TO plus that number times the width must fit in a long, or
+  // DATETIME_OVERFLOW is raised.
   private val exactBins = isDate || binWidth < MICROS_PER_DAY || zone.getRules.isFixedOffset
 
   /** Returns the number and the start of the bin that holds `time`. */

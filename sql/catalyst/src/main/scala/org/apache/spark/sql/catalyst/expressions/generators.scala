@@ -373,10 +373,11 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * the bin of a time does not fit in a long, or when a bin start that it outputs is outside the
  * years 1 to 9999. With TIMESTAMP or TIMESTAMP_NTZ bins of a day or more, the search for the bin
  * of a time also computes the start of the next bin, so that start must fit in a long too.
+ * On an exact grid of such bins, that start is ALIGN TO plus the next bin number times the width.
  * Otherwise a next bin start too large for a long only ends the added rows, and so does a next
  * bin number too large for a long on a grid whose bins are not exact time apart. On an exact grid
- * (DATE bins, bins under a day, or a zone whose offset never changes) a bin start is the one
- * before plus the width, so its number is not computed.
+ * (DATE bins, bins under a day, or a zone whose offset never changes) each later bin start is the
+ * one before plus the width, so the numbers of later bins are not computed.
  */
 case class GapFillRows(
     neighbors: Expression,
