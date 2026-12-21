@@ -174,6 +174,17 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
     }
   }
 
+  private val hiveOrcNames = Seq(
+    "org.apache.spark.sql.hive.orc",
+    "org.apache.spark.sql.hive.orc.DefaultSource",
+    "org.apache.spark.sql.hive.orc.OrcFileFormat")
+
+  private val nativeOrcNames = Seq(
+    "org.apache.spark.sql.execution.datasources.orc",
+    "org.apache.spark.sql.execution.datasources.orc.DefaultSource",
+    "org.apache.spark.sql.execution.datasources.orc.OrcFileFormat",
+    "org.apache.spark.sql.execution.datasources.v2.orc.OrcDataSourceV2")
+
   test("SPARK-44677: Log the deprecation of the Hive ORC data source names") {
     val deprecation = "together with the Hive ORC implementation that it selects"
     val loggerName = DataSource.getClass.getName.stripSuffix("$")
@@ -190,10 +201,7 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
       spark.range(1).write.orc(path)
-      Seq(
-        "org.apache.spark.sql.hive.orc",
-        "org.apache.spark.sql.hive.orc.DefaultSource",
-        "org.apache.spark.sql.hive.orc.OrcFileFormat").foreach { provider =>
+      hiveOrcNames.foreach { provider =>
         val logged = warnings {
           checkAnswer(spark.read.format(provider).load(path), Row(0L))
         }
@@ -221,13 +229,28 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
   }
 
   test("SPARK-44677: saveAsTable appends with orc to a table of a Hive ORC data source name") {
+    Seq("native", "hive").foreach { impl =>
+      withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> impl) {
+        for {
+          tableProvider <- hiveOrcNames
+          provider <- Seq("orc", "ORC") ++ nativeOrcNames
+        } {
+          withClue(s"impl=$impl, tableProvider=$tableProvider, provider=$provider ") {
+            withTable("t") {
+              sql(s"CREATE TABLE t (id BIGINT) USING $tableProvider")
+              spark.range(2).write.format(provider).mode("append").saveAsTable("t")
+              checkAnswer(spark.table("t"), Seq(Row(0L), Row(1L)))
+              val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
+              assert(table.provider.contains(tableProvider))
+            }
+          }
+        }
+      }
+    }
+
     withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "native") {
       withTable("t") {
         sql("CREATE TABLE t (id BIGINT) USING org.apache.spark.sql.hive.orc")
-        spark.range(2).write.format("orc").mode("append").saveAsTable("t")
-        checkAnswer(spark.table("t"), Seq(Row(0L), Row(1L)))
-        val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
-        assert(table.provider.contains("org.apache.spark.sql.hive.orc"))
         checkError(
           exception = intercept[AnalysisException] {
             spark.range(2).write.format("parquet").mode("append").saveAsTable("t")
@@ -258,14 +281,9 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
     // A table created with `orc` under `spark.sql.orc.impl=hive` has the Hive ORC format, but only
     // a table created with a Hive ORC data source name accepts native ORC appends.
     withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
-      val nativeOrc = "org.apache.spark.sql.execution.datasources.orc"
-      Seq(
-        nativeOrc,
-        s"$nativeOrc.DefaultSource",
-        s"$nativeOrc.OrcFileFormat",
-        "org.apache.spark.sql.execution.datasources.v2.orc.OrcDataSourceV2").foreach { provider =>
-        withTable("t") {
-          sql("CREATE TABLE t (id BIGINT) USING orc")
+      withTable("t") {
+        sql("CREATE TABLE t (id BIGINT) USING orc")
+        nativeOrcNames.foreach { provider =>
           checkError(
             exception = intercept[AnalysisException] {
               spark.range(2).write.format(provider).mode("append").saveAsTable("t")
@@ -308,12 +326,7 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
         // The writer can be reused for a table of the native ORC format.
         writeAndCheck("orc", "t1", "t2")
       }
-      val nativeOrc = "org.apache.spark.sql.execution.datasources.orc"
-      Seq(
-        nativeOrc,
-        s"$nativeOrc.DefaultSource",
-        s"$nativeOrc.OrcFileFormat",
-        "org.apache.spark.sql.execution.datasources.v2.orc.OrcDataSourceV2").foreach { provider =>
+      ("ORC" +: nativeOrcNames).foreach { provider =>
         withTable("t") {
           sql("CREATE TABLE t (value BIGINT) USING org.apache.spark.sql.hive.orc")
           writeAndCheck(provider, "t")
@@ -333,6 +346,23 @@ class HiveOrcQuerySuite extends OrcQueryTest with TestHiveSingleton {
             "tableName" -> "`spark_catalog`.`default`.`t`",
             "specifiedFormat" -> "'org.apache.spark.sql.hive.orc'",
             "existingFormat" -> "'orc'"))
+      }
+    }
+    withSQLConf(SQLConf.ORC_IMPLEMENTATION.key -> "hive") {
+      withTable("t") {
+        sql("CREATE TABLE t (value BIGINT) USING orc")
+        nativeOrcNames.foreach { provider =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              MemoryStream[Long](spark).toDF().writeStream.format(provider).toTable("t")
+            },
+            condition = "TABLE_FORMAT_MISMATCH",
+            sqlState = "42KD7",
+            parameters = Map(
+              "tableName" -> "`spark_catalog`.`default`.`t`",
+              "specifiedFormat" -> s"'$provider'",
+              "existingFormat" -> "'orc'"))
+        }
       }
     }
   }
