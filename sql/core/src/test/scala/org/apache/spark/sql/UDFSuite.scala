@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{QueryExecution, SimpleMode, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.{FileSourceScanExec, QueryExecution, SimpleMode, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.aggregate.{ScalaAggregator, ScalaUDAF}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.{CreateDataSourceTableAsSelectCommand, ExplainCommand}
@@ -1385,10 +1385,17 @@ class UDFSuite extends SharedSparkSession {
               }
               // The filter stays above the projection, which evaluates `u` once per row.
               check(scan.select($"id", f($"id").as("u")).where($"u" >= 0), 9, 10)
-              // With another column, which the filter does not read. `id > 2` is pushed below the
-              // projection, which evaluates `u` for its 7 rows.
-              check(scan.select($"id", f($"id").as("u"), ($"id" + 1).as("v"))
+              // With another column that cannot fail, which the filter does not read. `id > 2` is
+              // pushed below the projection, which evaluates `u` for its 7 rows.
+              check(scan.select($"id", f($"id").as("u"), $"id".cast("string").as("v"))
                 .where($"id" > 2 && $"u" >= 5), 4, 7)
+              // But not with one that can fail, e.g. `id + 1` in ANSI mode, which the projection
+              // would compute for the rows that the filter removes without whole-stage codegen:
+              // the filter is in-lined, 7 calls in the filter and 4 in the projection.
+              withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+                check(scan.select($"id", f($"id").as("u"), ($"id" + 1).as("v"))
+                  .where($"id" > 2 && $"u" >= 5), 4, 11)
+              }
               // The filter does not evaluate `u` on the rows where `when(id > 5, id)` is NULL,
               // so it is in-lined, and `g` is not called on id 3, on which it fails: 4 calls in
               // the filter and 4 in the projection.
@@ -1446,8 +1453,8 @@ class UDFSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62394: A filter kept above a projection computes another UDF column of it on " +
-      "every row without whole-stage codegen") {
+  test("SPARK-62394: No IsNotNull check is inferred where keeping the filter above the " +
+      "projection would give up what in-lining it gains") {
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       val calls = spark.sparkContext.longAccumulator("calls")
       val f = udf { (i: Long) =>
@@ -1462,23 +1469,42 @@ class UDFSuite extends SharedSparkSession {
       withTempPath { dir =>
         val path = dir.getCanonicalPath
         spark.range(0, 10, 1, 1).write.parquet(path)
+        // Another UDF column: kept above the projection, the filter would let the projection
+        // compute `u` on every row without whole-stage codegen, so `g` would fail on id 3. The
+        // filter is in-lined instead: 10 calls of `f` in the filter and 3 in the projection.
         def query: DataFrame = spark.read.parquet(path)
           .select(f($"id").as("v"), g($"id").as("u")).where($"v" > 5 && $"u" > 0)
-        // With whole-stage codegen, the filter computes `u` only on the rows that `v > 5` keeps,
-        // and `f` is called once per row.
-        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
-          calls.reset()
-          assert(query.collect().length == 3)
-          assert(calls.value == 10)
+        for (codegen <- Seq("true", "false")) {
+          withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+            calls.reset()
+            assert(query.collect().length == 3, s"codegen=$codegen")
+            assert(calls.value == 13, s"codegen=$codegen")
+          }
         }
-        // Without it, the projection computes `u` on every row, as in 4.3.0, so `g` fails on id 3,
-        // a known difference from the in-lined filter (see the PR description of SPARK-62394);
-        // a fix for it would invert this assertion.
-        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
-          val e = intercept[Exception](query.collect())
-          assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
-            .exists(c => String.valueOf(c.getMessage).contains("id = 3")), e)
-        }
+      }
+      // A UDF over partition columns only: in-lined, the filter prunes partitions.
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 40, 1, 1).select($"id".as("a"), ($"id" % 4).as("p"))
+          .write.partitionBy("p").parquet(path)
+        val df = spark.read.parquet(path).select($"a", f($"p").as("u")).where($"u" > 1)
+        assert(df.collect().length == 10)
+        val scans = df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
+        assert(scans.length == 1 && scans.head.partitionFilters.nonEmpty, df.queryExecution)
+      }
+      // A nested column: in-lined, the filter lets nested schema pruning read only `s.y`.
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 10, 1, 1)
+          .select($"id", struct($"id".as("x"), ($"id" * 2).as("y")).as("s"))
+          .write.parquet(path)
+        val df = spark.read.parquet(path).select(f($"id").as("u"), $"s").where($"u" > 2)
+          .select($"u", $"s.y")
+        assert(df.collect().length == 6)
+        val scans = df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
+        assert(scans.length == 1 &&
+          scans.head.requiredSchema.simpleString == "struct<id:bigint,s:struct<y:bigint>>",
+          df.queryExecution)
       }
     }
   }

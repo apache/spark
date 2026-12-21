@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, HiveTableRelation}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
@@ -617,13 +619,12 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
   test("SPARK-62394: an inferred IsNotNull check over a column that can fail goes just before " +
     "the first conjunct at which the conjuncts so far imply it, if the first conjunct on the " +
     "column evaluates it on every row") {
-    // `i` can fail as the UDF does, and is expensive, and `c` can fail as the cast does.
+    // `i` can fail as the UDF does, and is expensive. The projection computes nothing else.
     def udf(e: Expression): Expression =
       ScalaUDF((s: String) => s.length, IntegerType, e :: Nil, Nil)
     val projected = LocalRelation($"s".string, $"k".int, $"m".int)
-      .select($"k", $"m", udf($"s").as("i"),
-        Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("c"))
-    val Seq(k, m, i, c) = projected.analyze.output
+      .select($"k", $"m", udf($"s").as("i"))
+    val Seq(k, m, i) = projected.analyze.output
     def conjunctsOver(
         plan: LogicalPlan, condition: Expression, inOrder: Boolean): Seq[Expression] = {
       withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
@@ -638,8 +639,11 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
     for (inOrder <- Seq(false, true)) {
       withClue(s"inOrder=$inOrder: ") {
         // After the conjuncts before the first one on `i`, which drop rows first.
-        assert(conjuncts(k > 0 && k + 1 > 0 && i === k, inOrder) ===
-          Seq(IsNotNull(k), k > 0, k + 1 > 0, IsNotNull(i), i === k).map(_.canonicalized))
+        assert(conjuncts(k > 0 && m > 0 && i === k, inOrder) === (if (inOrder) {
+          Seq(IsNotNull(k), k > 0, IsNotNull(m), m > 0, IsNotNull(i), i === k)
+        } else {
+          Seq(IsNotNull(k), IsNotNull(m), k > 0, m > 0, IsNotNull(i), i === k)
+        }).map(_.canonicalized))
         // `i <=> k` reads `i` first, on every row, but only `i > 1` implies `isnotnull(i)`.
         assert(conjuncts(EqualNullSafe(i, k) && k > 0 && i > 1, inOrder) === (if (inOrder) {
           Seq(EqualNullSafe(i, k), IsNotNull(k), k > 0, IsNotNull(i), i > 1)
@@ -735,7 +739,53 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         assert(conjuncts(i > 1, inOrder) === Seq(IsNotNull(i), i > 1).map(_.canonicalized))
         // None over `c`, which is cheap, so a later rule could push the check below the
         // projection without the conjunct that reads `c`.
-        assert(conjuncts(c > 1, inOrder) === Seq(c > 1).map(_.canonicalized))
+        val cheap = LocalRelation($"s".string)
+          .select(Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("c"))
+        val c = cheap.analyze.output.head
+        assert(conjunctsOver(cheap, c > 1, inOrder) === Seq(c > 1).map(_.canonicalized))
+        // Nor over `i` if the projection computes another column that can fail or is
+        // expensive, which it would compute for the rows that the filter removes without
+        // whole-stage codegen, or a nested column, which nested schema pruning could not prune
+        // above the filter. A cheap column that cannot fail, or one passed through, is fine.
+        def withOther(other: NamedExpression): (LogicalPlan, Attribute) = {
+          val plan = LocalRelation($"s".string, $"k".int, $"st".struct($"x".int))
+            .select($"k", udf($"s").as("i"), other)
+          (plan, plan.analyze.output(1))
+        }
+        Seq(Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("o"), udf($"s").as("o"),
+            ($"k" + 1).as("o"), $"st", $"st".as("o")).foreach {
+          other =>
+            val (plan, j) = withOther(other)
+            assert(!conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized),
+              other)
+        }
+        Seq(IsNull($"k").as("o"), $"k".as("o"), Cast($"k", LongType).as("o")).foreach { other =>
+          val (plan, j) = withOther(other)
+          assert(conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized), other)
+        }
+        // Nor if a conjunct before the first one on `i` stays above the projection, as it is
+        // expensive or can fail: without whole-stage codegen, the projection would compute `i`
+        // for the rows that conjunct removes.
+        Seq(udf($"k".cast(StringType)) > 0, Divide(Literal(10), k) > 0).foreach { c =>
+          assert(!conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)
+        }
+        // Nor over partition columns only: in-lined below the projection, the filter prunes
+        // partitions.
+        val table = CatalogTable(
+          identifier = TableIdentifier("t", Some("db")),
+          tableType = CatalogTableType.MANAGED,
+          storage = CatalogStorageFormat.empty,
+          schema = new StructType().add("d", StringType).add("p", StringType),
+          partitionColumnNames = Seq("p"))
+        val hive = HiveTableRelation(table, Seq(AttributeReference("d", StringType)()),
+          Seq(AttributeReference("p", StringType)()))
+        Seq(hive.partitionCols.head -> false, hive.dataCols.head -> true).foreach {
+          case (col, inferred) =>
+            val plan = hive.select(udf(col).as("i"))
+            val j = plan.analyze.output.head
+            assert(conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized) ===
+              inferred, col)
+        }
         // Nor over `i` if the filter is not right above the projection that computes it, or with
         // `avoidDoubleFilterEval` off, which in-lines the filter anyway.
         Seq(projected.sample(0.0, 0.5, withReplacement = false, 1L), projected.orderBy(k.asc),
