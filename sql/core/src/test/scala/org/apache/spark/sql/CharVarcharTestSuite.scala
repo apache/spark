@@ -5217,6 +5217,67 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
+  test("SPARK-62940: REFRESH TABLE and UNCACHE TABLE under other CHAR/VARCHAR typing rebuild and " +
+    "remove a CACHE TABLE entry that reads a V1 table only inside a subquery") {
+    val cachedQuery = "SELECT id FROM u WHERE id IN (SELECT id FROM t)"
+    def isRelationOfT(plan: LogicalPlan): Boolean = plan match {
+      case r: LogicalRelation => r.catalogTable.exists(_.identifier.table == "t")
+      case _ => false
+    }
+    val tables = Seq(
+      // A table that keeps its file index under other typing, read under the read-side padding
+      // projection.
+      CachedCharTable("id INT, c CHAR(5)", Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"),
+        "(1, 'ab')", "SELECT id FROM t", Seq(Row(1)), _.selectExpr("2 AS id", "'zz' AS c"),
+        Seq(Row(1), Row(2))),
+      // A CHAR partition column, whose partitions the catalog tracks, so that the table is
+      // resolved again under other typing, with another file index.
+      cachedCharTables(2))
+    val commands = Seq[(String, () => Unit)](
+      "REFRESH TABLE" -> (() => sql("REFRESH TABLE t")),
+      "UNCACHE TABLE" -> (() => sql("UNCACHE TABLE t")),
+      "spark.catalog.uncacheTable" -> (() => spark.catalog.uncacheTable("t")))
+    for (table <- tables; (name, command) <- commands) {
+      val clue = s"$name of t(${table.columns})"
+      val refresh = name == "REFRESH TABLE"
+      withTable("t", "u") {
+        withTempView("x") {
+          withSQLConf((charAsString ++ table.confs): _*) {
+            sql(table.create(format))
+            sql(s"INSERT INTO t VALUES ${table.values}")
+            // `u` holds every id of `t`, also after the file is added, so `x` reads the rows that
+            // `table.query` reads.
+            sql(s"CREATE TABLE u(id INT) USING $format")
+            sql("INSERT INTO u VALUES (1), (2)")
+            sql(s"CACHE TABLE x AS $cachedQuery")
+            val entry = spark.sharedState.cacheManager.lookupCachedData(spark.table("x"))
+            assert(entry.isDefined, clue)
+            // The entry reads `t` only inside a subquery.
+            assert(!entry.get.plan.exists(isRelationOfT), clue)
+            assert(entry.get.plan.exists(_.subqueries.exists(_.exists(isRelationOfT))), clue)
+            checkAnswer(spark.table("x"), table.rows)
+          }
+          withSQLConf((preserveCharType ++ table.confs): _*) {
+            // Under other typing, the query does not match the entry by plan.
+            assert(!readsCachedData(cachedQuery), clue)
+            if (refresh) addFileOutsideSpark(table)
+            command()
+          }
+          withSQLConf((charAsString ++ table.confs): _*) {
+            if (refresh) {
+              assert(spark.sharedState.cacheManager.numCachedEntries === 1, clue)
+              assert(readsCachedData("SELECT * FROM x"), clue)
+              checkAnswer(spark.table("x"), table.rowsWithAdded)
+            } else {
+              assert(spark.sharedState.cacheManager.numCachedEntries === 0, clue)
+              assert(!spark.catalog.isCached("x"), clue)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-62940: the legacy DROP TABLE under any CHAR/VARCHAR typing removes the CACHE TABLE " +
     "entry of a V1 table") {
     val legacy = SQLConf.LEGACY_USE_V1_COMMAND.key -> "true"

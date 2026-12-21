@@ -677,7 +677,7 @@ class RelationResolution(
   private def adaptCachedRelation(
       cached: LogicalPlan,
       planId: Option[Long],
-      columnTypes: DataSourceV2Relation => Option[Table] = _ => None): LogicalPlan = {
+      columnTypes: DataSourceV2Relation => Option[Table]): LogicalPlan = {
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
         val newRelation = multi match {
@@ -1010,10 +1010,12 @@ class RelationResolution(
    * other typing than the one the table was pinned under, such as one in a persisted view body,
    * must get the types of a fresh read. The load for each typing is recorded once per query. A
    * [[V1Table]] or DSv2 table pinned under first-class typing shows which columns are declared
-   * CHAR/VARCHAR, so it is typed as STRING without a load. Under first-class typing, a STRING
-   * column with CHAR/VARCHAR metadata of a table pinned under STRING typing may be either a
-   * CHAR/VARCHAR column typed by the session or a column that the catalog schema stores so, which
-   * only a load under that typing tells apart, and a table pinned while
+   * CHAR/VARCHAR, so it is typed as STRING without a load, except a [[DelegatingTable]] with
+   * CHAR/VARCHAR columns: its v1 read takes its types from the columns as its catalog reports
+   * them, so it is loaded again for a reference under STRING typing. Under first-class typing, a
+   * STRING column with CHAR/VARCHAR metadata of a table pinned under STRING typing may be either
+   * a CHAR/VARCHAR column typed by the session or a column that the catalog schema stores so,
+   * which only a load under that typing tells apart, and a table pinned while
    * spark.sql.legacy.charVarcharAsString was on, or from a CACHE TABLE entry that may have been
    * made so, may report a CHAR/VARCHAR column as plain STRING, so it is loaded again too.
    */
