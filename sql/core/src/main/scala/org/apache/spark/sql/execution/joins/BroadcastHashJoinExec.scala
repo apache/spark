@@ -28,10 +28,8 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, PartitioningCollection, UnspecifiedDistribution}
-import org.apache.spark.sql.catalyst.trees.TreePattern.COALESCE
 import org.apache.spark.sql.execution.{CodegenSupport, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetrics
-import org.apache.spark.sql.types.DataType
 
 /**
  * Performs an inner hash join of two child relations.  When the output RDD of this operator is
@@ -124,8 +122,7 @@ case class BroadcastHashJoinExec private(
         }.take(conf.broadcastHashJoinOutputPartitioningExpandLimit)
           // Keep the original and count rejected substitutions toward the limit.
           .collect {
-            case candidate: Partitioning if (candidate eq p) || isValidSubstitution(candidate) =>
-              candidate
+            case candidate: Partitioning if (candidate eq p) || candidate.resolved => candidate
           }
           // A strict List avoids stack overflow from nested LazyLists and supports `p :: Nil`.
           .toList
@@ -257,18 +254,6 @@ case class BroadcastHashJoinExec private(
   override protected def withNewChildrenInternal(
       newLeft: SparkPlan, newRight: SparkPlan): BroadcastHashJoinExec =
     copy(left = newLeft, right = newRight)
-
-  private def isValidSubstitution(candidate: Expression): Boolean = {
-    if (!candidate.resolved) return false
-    if (!candidate.containsPattern(COALESCE)) return true
-
-    // A checkpoint can reanalyze the partitioning with case-sensitive field names.
-    !candidate.exists {
-      case Coalesce(first +: rest) =>
-        rest.exists(e => !DataType.equalsIgnoreNullability(first.dataType, e.dataType))
-      case _ => false
-    }
-  }
 }
 
 object BroadcastHashJoinExec extends JoinSelectionHelper {

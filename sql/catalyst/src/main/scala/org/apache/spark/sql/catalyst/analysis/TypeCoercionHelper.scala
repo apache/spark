@@ -248,7 +248,17 @@ abstract class TypeCoercionHelper {
   protected def findTypeForComplex(
       t1: DataType,
       t2: DataType,
-      findTypeFunc: (DataType, DataType) => Option[DataType]): Option[DataType] = (t1, t2) match {
+      findTypeFunc: (DataType, DataType) => Option[DataType]): Option[DataType] = {
+
+    findTypeForComplex(t1, t2, findTypeFunc, SQLConf.get.resolver)
+  }
+
+  private[analysis] def findTypeForComplex(
+      t1: DataType,
+      t2: DataType,
+      findTypeFunc: (DataType, DataType) => Option[DataType],
+      fieldResolver: => Resolver): Option[DataType] = (t1, t2) match {
+
     case (ArrayType(et1, containsNull1), ArrayType(et2, containsNull2)) =>
       findTypeFunc(et1, et2).map { et =>
         ArrayType(
@@ -273,7 +283,7 @@ abstract class TypeCoercionHelper {
           }
         }
     case (StructType(fields1), StructType(fields2)) if fields1.length == fields2.length =>
-      val resolver = SQLConf.get.resolver
+      val resolver = fieldResolver
       fields1.zip(fields2).foldLeft(Option(new StructType())) {
         case (Some(struct), (field1, field2)) if resolver(field1.name, field2.name) =>
           findTypeFunc(field1.dataType, field2.dataType).map { dt =>

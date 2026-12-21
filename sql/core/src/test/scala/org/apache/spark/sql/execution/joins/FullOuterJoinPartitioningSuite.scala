@@ -446,32 +446,40 @@ class FullOuterJoinPartitioningSuite
     }
   }
 
-  test("SPARK-63130: broadcast expansion skips incompatible struct fields in FULL OUTER keys") {
+  test("SPARK-63130: broadcast expansion and checkpoint use their own case sensitivity") {
     withSQLConf(broadcastExpansionConfs: _*) {
       val left = spark.range(0, 2, 1, 2).selectExpr("named_struct('a', id) AS lk")
       val right = spark.range(1, 3, 1, 2).selectExpr("named_struct('a', id) AS rk")
       // Cache so the inner join's null filter cannot eliminate the full outer join.
       val joined = left.join(right, col("lk") === col("rk"), "full_outer").cache()
       try {
-        Seq("b", "A").foreach { field =>
-          withClue(s"Build-side struct field '$field'") {
-            val dim = spark.range(0, 2).selectExpr(s"named_struct('$field', id) AS dk")
-            val df = joined.join(dim.hint("broadcast"), col("lk") === col("dk"))
-              .select("dk", "rk")
-            // Analyze case-sensitively to avoid casting A to a, then expand before checkpointing.
-            val partitioning = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-              df.queryExecution.executedPlan.outputPartitioning
-            }
-            checkAnswer(df.localCheckpoint(), Seq(Row(Row(0L), null), Row(Row(1L), Row(1L))))
-            val plan = df.queryExecution.executedPlan
-            val broadcasts = collect(plan) { case j: BroadcastHashJoinExec => j }
-            assert(broadcasts.size == 1, plan)
-            val join = broadcasts.head
-            val streamed = join.left.outputPartitioning
-            assert(members(streamed).size == 2)
-            assert(join.outputPartitioning == streamed)
-            // Only substituting dk for lk would make the partitioning survive this projection.
-            assert(partitioning == UnknownPartitioning(numShufflePartitions), plan)
+        def projectBuildKey(field: String): DataFrame = {
+          val dim = spark.range(0, 2).selectExpr(s"named_struct('$field', id) AS dk")
+          joined.join(dim.hint("broadcast"), col("lk") === col("dk")).select("dk", "rk")
+        }
+
+        // Analyze case-sensitively to avoid casting A to a. Only a substitution of dk for lk
+        // can survive the projection.
+        val incompatible = projectBuildKey("b")
+        val caseOnly = projectBuildKey("A")
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          val plan = incompatible.queryExecution.executedPlan
+          val broadcasts = collect(plan) { case j: BroadcastHashJoinExec => j }
+          assert(broadcasts.size == 1, plan)
+          val join = broadcasts.head
+          val streamed = join.left.outputPartitioning
+          assert(members(streamed).size == 2)
+          assert(join.outputPartitioning == streamed)
+          assert(plan.outputPartitioning == UnknownPartitioning(numShufflePartitions), plan)
+          assert(members(caseOnly.queryExecution.executedPlan.outputPartitioning).size == 2)
+        }
+
+        Seq(incompatible, caseOnly).foreach { df =>
+          withClue(df.schema) {
+            val checkpointed = df.localCheckpoint()
+            assert(checkpointed.queryExecution.executedPlan.outputPartitioning ==
+              UnknownPartitioning(numShufflePartitions))
+            checkAnswer(checkpointed, Seq(Row(Row(0L), null), Row(Row(1L), Row(1L))))
           }
         }
       } finally {
