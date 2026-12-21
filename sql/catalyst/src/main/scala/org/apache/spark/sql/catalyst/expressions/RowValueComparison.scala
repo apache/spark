@@ -439,6 +439,9 @@ object RowValueComparison {
    * row is NULL there, as the row is. Otherwise it equals its read, and it stays in place, where
    * the rules that need to see a constant do: the padding of a CHAR column compared with it, and
    * the rewrite of a special datetime string such as 'today'.
+   *
+   * TODO: under ROLLUP, CUBE and GROUPING SETS, a special datetime string that is a constant field
+   * of a grouped row is read from the grouping expression and cast at run time, not rewritten.
    */
   def readGroupedRows(
       e: Expression,
@@ -468,9 +471,9 @@ object RowValueComparison {
 
   /**
    * `rows` with the fields of each row that is one of `groupedRows` read from it, or None when
-   * none is. A constant field is read only with `groupingSets` (see [[readGroupedRows]]), and a
-   * row has nothing to read when every field it would read is constant. A field that is read no
-   * longer matches a grouping expression, so the row is read once.
+   * none is. A constant field is read only with `groupingSets` (see [[readGroupedRows]]), so
+   * without it a row of constant fields has nothing to read and is left as it is. A field that is
+   * read no longer matches a grouping expression, so the row is read once.
    */
   private def readFields(
       rows: Seq[Seq[Expression]],

@@ -6722,8 +6722,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             sql("SELECT (a, b) IS NULL, count(*) " +
               "FROM row_value_groups GROUP BY GROUPING SETS (((a, b)))"),
             Seq(Row(false, 1), Row(false, 1)))
-          // A constant field is read from the grouping too, once, also beside a nondeterministic
-          // field, so that the row is NULL in a super-aggregate row, as the struct is.
+          // A row of constants that the aggregate groups by is left as it is, also beside a
+          // nondeterministic field. Under ROLLUP and CUBE its constant fields are read from the
+          // grouping, so that the row is NULL in a super-aggregate row, as the struct is.
           checkAnswer(
             sql("SELECT (rand(0), 1) < (1, 2), count(*) FROM row_value_groups GROUP BY (1, 2)"),
             Row(true, 2))
