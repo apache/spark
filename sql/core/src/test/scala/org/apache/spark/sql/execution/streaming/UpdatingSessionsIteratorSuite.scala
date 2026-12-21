@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.streaming
 
+import java.lang.Double.doubleToRawLongBits
 import java.util.Properties
 
 import org.apache.spark._
@@ -48,6 +49,12 @@ class UpdatingSessionsIteratorSuite extends SharedSparkSession {
   private val sessionAttribute = rowAttributes.filter(attr => attr.name == "session").head
 
   private val noKeySessionAttribute = noKeyRowAttributes.filter(attr => attr.name == "session").head
+
+  private val equalKeyAttributes = toAttributes(new StructType()
+    .add("key1", StringType("UTF8_LCASE"))
+    .add("key2", DoubleType)
+    .add("session", sessionAttribute.dataType)
+    .add("value", LongType))
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -332,6 +339,52 @@ class UpdatingSessionsIteratorSuite extends SharedSparkSession {
       parameters = Map("message" -> "The iterator is already corrupted."))
   }
 
+  test("merge sessions for equal keys with different bytes and preserve each row's keys") {
+    val rows = List(
+      createEqualKeyRow("a", 0.0, 100, 110, 10),
+      createEqualKeyRow("A", -0.0, 105, 115, 20),
+      createEqualKeyRow("a", -0.0, 130, 140, 30),
+      createEqualKeyRow("A", 0.0, 135, 145, 40),
+      createEqualKeyRow("b", 0.0, 100, 110, 50))
+
+    val iterator = new UpdatingSessionsIterator(rows.iterator, equalKeyAttributes.take(3),
+      equalKeyAttributes(2), equalKeyAttributes, inMemoryThreshold, spillThreshold,
+      spillSizeThreshold)
+
+    val sessions = List((100L, 115L), (100L, 115L), (130L, 145L), (130L, 145L), (100L, 110L))
+    rows.zip(sessions).foreach { case (row, (start, end)) =>
+      assert(iterator.hasNext)
+      val retRow = iterator.next()
+      assert(retRow.getString(0) === row.getString(0))
+      assert(doubleToRawLongBits(retRow.getDouble(1)) === doubleToRawLongBits(row.getDouble(1)))
+      assert(retRow.getStruct(2, 2).getLong(0) === start)
+      assert(retRow.getStruct(2, 2).getLong(1) === end)
+      assert(retRow.getLong(3) === row.getLong(3))
+    }
+    assert(iterator.hasNext === false)
+  }
+
+  test("throws exception if an earlier key reappears with different bytes") {
+    val rows = List(
+      createEqualKeyRow("a", 0.0, 100, 110, 10),
+      createEqualKeyRow("b", 0.0, 100, 110, 20),
+      createEqualKeyRow("A", -0.0, 113, 123, 30))
+
+    val iterator = new UpdatingSessionsIterator(rows.iterator, equalKeyAttributes.take(3),
+      equalKeyAttributes(2), equalKeyAttributes, inMemoryThreshold, spillThreshold,
+      spillSizeThreshold)
+
+    assert(iterator.hasNext)
+    assert(iterator.next().getLong(3) === 10L)
+    assert(iterator.hasNext)
+    checkError(
+      exception = intercept[SparkException] {
+        iterator.next()
+      },
+      condition = "INTERNAL_ERROR",
+      parameters = Map("message" -> "The iterator must be sorted by key and session start!"))
+  }
+
   test("no key") {
     val row1 = createNoKeyRow(100, 110, 10, 1.1)
     val row2 = createNoKeyRow(100, 110, 20, 1.2)
@@ -383,6 +436,17 @@ class UpdatingSessionsIteratorSuite extends SharedSparkSession {
 
     val rowProjection = GenerateUnsafeProjection.generate(rowAttributes, rowAttributes)
     rowProjection(genericRow)
+  }
+
+  private def createEqualKeyRow(
+      key1: String,
+      key2: Double,
+      sessionStart: Long,
+      sessionEnd: Long,
+      value: Long): UnsafeRow = {
+    val rowProjection = GenerateUnsafeProjection.generate(equalKeyAttributes, equalKeyAttributes)
+    rowProjection(InternalRow(UTF8String.fromString(key1), key2,
+      InternalRow(sessionStart, sessionEnd), value))
   }
 
   private def doubleEquals(value1: Double, value2: Double): Boolean = {

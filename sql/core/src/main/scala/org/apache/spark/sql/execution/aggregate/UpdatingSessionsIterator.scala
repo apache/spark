@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.execution.aggregate
 
-import scala.collection.mutable
-
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
@@ -50,14 +48,17 @@ class UpdatingSessionsIterator(
     groupingExpressions.diff(Seq(sessionExpression))
   private[this] val groupingWithoutSessionProjection: UnsafeProjection =
     UnsafeProjection.create(groupingWithoutSession, inputSchema)
+  private val keyOrdering =
+    RowOrdering.createNaturalAscendingOrdering(groupingWithoutSession.map(_.dataType))
 
-  private val valuesExpressions: Seq[Attribute] = inputSchema.diff(groupingExpressions)
+  private val valuesExpressions: Seq[Attribute] =
+    inputSchema.filterNot(_.exprId == sessionExpression.exprId)
 
   private[this] val sessionProjection: UnsafeProjection =
     UnsafeProjection.create(Seq(sessionExpression), inputSchema)
 
   // Below three variables hold the information for "current session".
-  private var currentKeys: InternalRow = _
+  private var currentKeys: UnsafeRow = _
   private var currentSession: UnsafeRow = _
   private var rowsForCurrentSession: ExternalAppendOnlyUnsafeRowArray = _
 
@@ -69,8 +70,6 @@ class UpdatingSessionsIterator(
 
   // Mark this to raise error on any operations after the iterator figures out the error.
   private var errorOnIterator: Boolean = false
-
-  private val processedKeys: mutable.HashSet[InternalRow] = new mutable.HashSet[InternalRow]()
 
   override def hasNext: Boolean = {
     assertIteratorNotCorrupted()
@@ -109,20 +108,17 @@ class UpdatingSessionsIterator(
 
       if (currentKeys == null) {
         startNewSession(row, keys, sessionStruct)
-      } else if (keys != currentKeys) {
-        closeCurrentSession(keyChanged = true)
-        processedKeys.add(currentKeys)
-        startNewSession(row, keys, sessionStruct)
-        exitCondition = true
       } else {
-        if (sessionStart < getSessionStart(currentSession)) {
+        val keyComparison = if (keys == currentKeys) 0 else keyOrdering.compare(keys, currentKeys)
+        if (keyComparison < 0 ||
+            (keyComparison == 0 && sessionStart < getSessionStart(currentSession))) {
           handleBrokenPreconditionForSort()
-        } else if (sessionStart <= getSessionEnd(currentSession)) {
+        } else if (keyComparison == 0 && sessionStart <= getSessionEnd(currentSession)) {
           // expanding session length if needed
           expandEndOfCurrentSession(sessionEnd)
           rowsForCurrentSession.add(row.asInstanceOf[UnsafeRow])
         } else {
-          closeCurrentSession(keyChanged = false)
+          closeCurrentSession()
           startNewSession(row, keys, sessionStruct)
           exitCondition = true
         }
@@ -131,7 +127,7 @@ class UpdatingSessionsIterator(
 
     if (!iter.hasNext) {
       // no further row: closing session
-      closeCurrentSession(keyChanged = false)
+      closeCurrentSession()
     }
 
     // here returnRowsIter should be able to provide at least one row
@@ -144,10 +140,6 @@ class UpdatingSessionsIterator(
       currentRow: InternalRow,
       groupingKey: UnsafeRow,
       sessionStruct: UnsafeRow): Unit = {
-    if (processedKeys.contains(groupingKey)) {
-      handleBrokenPreconditionForSort()
-    }
-
     currentKeys = groupingKey.copy()
     currentSession = sessionStruct.copy()
 
@@ -185,28 +177,19 @@ class UpdatingSessionsIterator(
   }
 
   private val join = new JoinedRow
-  private val join2 = new JoinedRow
 
   private val valueProj = GenerateUnsafeProjection.generate(valuesExpressions, inputSchema)
   private val restoreProj = GenerateUnsafeProjection.generate(inputSchema,
-    groupingWithoutSession.map(_.toAttribute) ++ Seq(sessionExpression.toAttribute) ++
-      valuesExpressions.map(_.toAttribute))
+    sessionExpression.toAttribute +: valuesExpressions)
 
-  private def generateGroupingKey(): InternalRow = {
-    val newRow = new SpecificInternalRow(Seq(sessionExpression.toAttribute).toStructType)
-    newRow.update(0, currentSession)
-    join(currentKeys, newRow)
-  }
-
-  private def closeCurrentSession(keyChanged: Boolean): Unit = {
+  private def closeCurrentSession(): Unit = {
     returnRows = rowsForCurrentSession
     rowsForCurrentSession = null
 
-    val groupingKey = generateGroupingKey().copy()
-
+    val sessionRow = InternalRow(currentSession)
     val currentRowsIter = returnRows.generateIterator().map { internalRow =>
       val valueRow = valueProj(internalRow)
-      restoreProj(join2(groupingKey, valueRow)).copy()
+      restoreProj(join(sessionRow, valueRow)).copy()
     }
 
     if (returnRowsIter != null && returnRowsIter.hasNext) {
@@ -214,8 +197,6 @@ class UpdatingSessionsIterator(
     } else {
       returnRowsIter = currentRowsIter
     }
-
-    if (keyChanged) processedKeys.add(currentKeys)
 
     currentKeys = null
     currentSession = null
