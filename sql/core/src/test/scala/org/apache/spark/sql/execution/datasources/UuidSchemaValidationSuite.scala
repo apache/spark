@@ -130,7 +130,9 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-62609: file writes check UUID partition columns before deleting existing data") {
-    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.PARTITION_OVERWRITE_MODE.key -> "static") {
       withTempPath { dir =>
         withTable("t") {
           spark.range(3).write.parquet(dir.getCanonicalPath)
