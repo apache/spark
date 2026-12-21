@@ -426,14 +426,24 @@ object RowValueComparison {
   /**
    * `e` with each row value comparison and null test in it built again over the fields of a
    * grouping expression, wherever one of its rows is a row in `groupingExpressions`, such as
-   * `(a, b)` under `GROUP BY (a, b)` or `GROUP BY struct(a, b)`: each field of that row becomes a
-   * [[GroupedRowField]] that reads the field from the grouping expression. An aggregate can return
+   * `(a, b)` under `GROUP BY (a, b)` or `GROUP BY struct(a, b)`: each field of that row, a constant
+   * one only as below, becomes a [[GroupedRowField]] that reads the field from the grouping
+   * expression. An aggregate can return
    * that read, as it could the struct comparison of the row, so the comparison is valid in the
    * aggregate and is still made field by field. Its other row, and every other column, keeps its
    * fields, so an aggregate that does not group by them still fails analysis. The inputs of
    * aggregate functions, which may read any column, are left as they are.
+   *
+   * A constant field is read only when `groupingSets` is set, for ROLLUP, CUBE and GROUPING SETS,
+   * which make the grouping expression NULL in a super-aggregate row, so that every field of the
+   * row is NULL there, as the row is. Otherwise it equals its read, and it stays in place, where
+   * the rules that need to see a constant do: the padding of a CHAR column compared with it, and
+   * the rewrite of a special datetime string such as 'today'.
    */
-  def readGroupedRows(e: Expression, groupingExpressions: Seq[Expression]): Expression = {
+  def readGroupedRows(
+      e: Expression,
+      groupingExpressions: Seq[Expression],
+      groupingSets: Boolean): Expression = {
     val groupedRows = groupingExpressions.map {
       case a: Alias => a.child
       case other => other
@@ -445,9 +455,10 @@ object RowValueComparison {
       case _ if !e.containsPattern(ROW_VALUE_PREDICATE) => e
       case _ => e.mapChildren(read) match {
         case p: RowValuePredicate =>
-          readFields(p.rows, groupedRows).map(fieldsPredicate(p.symbol, _)).getOrElse(p)
+          readFields(p.rows, groupedRows, groupingSets).map(fieldsPredicate(p.symbol, _))
+            .getOrElse(p)
         case c: RowValueComparison =>
-          readFields(Seq(c.left, c.right), groupedRows)
+          readFields(Seq(c.left, c.right), groupedRows, groupingSets)
             .map(rows => RowValueComparison(c.symbol, rows.head, rows(1))).getOrElse(c)
         case other => other
       }
@@ -457,21 +468,24 @@ object RowValueComparison {
 
   /**
    * `rows` with the fields of each row that is one of `groupedRows` read from it, or None when
-   * none is. A constant field is read too, so that where ROLLUP, CUBE or GROUPING SETS make the
-   * grouping expression NULL, every field of the row is NULL, as the row is. A field that is read
-   * no longer matches a grouping expression, so the row is read once.
+   * none is. A constant field is read only with `groupingSets` (see [[readGroupedRows]]), and a
+   * row has nothing to read when every field it would read is constant. A field that is read no
+   * longer matches a grouping expression, so the row is read once.
    */
   private def readFields(
       rows: Seq[Seq[Expression]],
-      groupedRows: Seq[CreateNamedStruct]): Option[Seq[Seq[Expression]]] = {
+      groupedRows: Seq[CreateNamedStruct],
+      groupingSets: Boolean): Option[Seq[Seq[Expression]]] = {
+    def reads(field: Expression): Boolean = groupingSets || !field.foldable
     val read = rows.map { row =>
       groupedRows.find { grouped =>
         val groupedFields = fields(grouped)
-        groupedFields.length == row.length &&
+        groupedFields.length == row.length && row.exists(reads) &&
           groupedFields.zip(row).forall { case (g, f) => g.semanticEquals(f) }
       }.map { grouped =>
-        row.zipWithIndex.map { case (field, i) =>
-          GroupedRowField(field, GetStructField(grouped, i))
+        row.zipWithIndex.map {
+          case (field, i) if reads(field) => GroupedRowField(field, GetStructField(grouped, i))
+          case (field, _) => field
         }
       }
     }

@@ -1179,7 +1179,8 @@ class Analyzer(
       // the grouping is resolved only after `ResolveRowValuePredicates` ran.
       val aggregationExprsNoAlias = aggregationExprs.map { e =>
         trimNonTopLevelAliases(
-          ResolveRowValuePredicates.readGroupedRows(e, groupByExprs).asInstanceOf[NamedExpression])
+          ResolveRowValuePredicates.readGroupedRows(e, groupByExprs, groupingSets = true)
+            .asInstanceOf[NamedExpression])
       }
 
       if (groupByExprs.size > GroupingID.dataType.defaultSize * 8) {
@@ -1244,7 +1245,8 @@ class Analyzer(
       // Try resolving the condition of the filter as though it is in the aggregate clause
       val (extraAggExprs, Seq(resolvedHavingCond)) =
         ResolveAggregateFunctions.resolveExprsWithAggregate(
-          Seq(ResolveRowValuePredicates.readGroupedRows(cond, groupByExprs)), aggForResolving)
+          Seq(ResolveRowValuePredicates.readGroupedRows(cond, groupByExprs, groupingSets = true)),
+          aggForResolving)
 
       // Push the aggregate expressions into the aggregate (if any).
       val newChild = constructAggregate(h, selectedGroupByExprs, groupByExprs,

@@ -6604,10 +6604,19 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
           checkAnswer(sql(equal), Row(false))
         }
-        // Also when an aggregate groups by the row and the field is read from it.
+        // Also when an aggregate groups by the row and the field is read from it, and when the
+        // grouped row holds the constant, which ROLLUP, CUBE and GROUPING SETS read from it too.
         checkAnswer(
           sql("SELECT (c, 1) = ('a', 1), ('a', 1) = (c, 1) FROM row_value_char GROUP BY (c, 1)"),
           Row(true, true))
+        checkAnswer(
+          sql("SELECT ('a', 1) = (c, 1), ('a', 1) <> (c, 1), count(*) FROM row_value_char " +
+            "GROUP BY ('a', 1), c"),
+          Row(true, false, 1))
+        checkAnswer(
+          sql("SELECT ('a', 1) = (c, 1), count(*) FROM row_value_char " +
+            "GROUP BY GROUPING SETS ((('a', 1), c))"),
+          Row(true, 1))
       }
     }
   }
@@ -6622,6 +6631,11 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           rowValuesReadOnce("SELECT (rand(0) * 0, current_date()) <= (0D, 'today'), " +
             "(rand(0) * 0, current_date()) > (0D, 'today')", comparisons = 2),
           Row(true, false))
+        // Also as a constant field of a row that an aggregate groups by.
+        checkAnswer(
+          sql("SELECT (id, 'today') = (id, current_date()), count(*) FROM range(2) " +
+            "GROUP BY (id, 'today'), id"),
+          Seq(Row(true, 1), Row(true, 1)))
       }
     }
   }

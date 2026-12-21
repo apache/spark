@@ -61,9 +61,14 @@ object ResolveRowValuePredicates extends Rule[LogicalPlan] {
   /**
    * `e` with every row value comparison and null test of a row in `groupingExpressions` reading it
    * from them, and each [[RowValuePredicate]] replaced with the predicate of its fields.
+   * `groupingSets` says that the expressions are those of ROLLUP, CUBE or GROUPING SETS (see
+   * [[RowValueComparison.readGroupedRows]]).
    */
-  def readGroupedRows(e: Expression, groupingExpressions: Seq[Expression]): Expression =
-    replace(RowValueComparison.readGroupedRows(e, groupingExpressions))
+  def readGroupedRows(
+      e: Expression,
+      groupingExpressions: Seq[Expression],
+      groupingSets: Boolean): Expression =
+    replace(RowValueComparison.readGroupedRows(e, groupingExpressions, groupingSets))
 
   /**
    * `e` with each internal row value function whose fields are resolved built, as
@@ -84,17 +89,15 @@ object ResolveRowValuePredicates extends Rule[LogicalPlan] {
 
   /**
    * `e`, an expression `aggregate` resolves, through [[readGroupedRows]] once the grouping of
-   * `aggregate` is resolved, and as it is before then.
+   * `aggregate`, or of its ROLLUP, CUBE or GROUPING SETS, is resolved, and as it is before then.
    */
   private def readOrWait(e: Expression, aggregate: Aggregate): Expression =
-    groupingOf(aggregate).map(readGroupedRows(e, _)).getOrElse(e)
-
-  /** The expressions `aggregate` groups by once they are resolved, those of ROLLUP and the like. */
-  private def groupingOf(aggregate: Aggregate): Option[Seq[Expression]] =
     aggregate.groupingExpressions match {
-      case GroupingAnalytics(_, groupByExpressions) => Some(groupByExpressions)
-      case grouping if grouping.forall(_.resolved) => Some(grouping)
-      case _ => None
+      case GroupingAnalytics(_, groupByExpressions) =>
+        readGroupedRows(e, groupByExpressions, groupingSets = true)
+      case grouping if grouping.forall(_.resolved) =>
+        readGroupedRows(e, grouping, groupingSets = false)
+      case _ => e
     }
 
   /** The aggregate an ORDER BY is resolved against, as in `ResolveAggregateFunctions`. */

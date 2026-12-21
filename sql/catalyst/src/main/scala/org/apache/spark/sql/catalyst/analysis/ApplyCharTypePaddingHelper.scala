@@ -55,11 +55,15 @@ object ApplyCharTypePaddingHelper {
     }
   }
 
-  /** The column that a field of a row value an aggregate groups by reads. */
-  private object GroupedRowFieldColumn {
-    def unapply(e: Expression): Option[Attribute] = e match {
+  /**
+   * The column or the constant that a field of a row value an aggregate groups by stands for,
+   * which ROLLUP, CUBE and GROUPING SETS read from the grouping expression too.
+   */
+  private object GroupedRowFieldOperand {
+    def unapply(e: Expression): Option[Expression] = e match {
       case GroupedRowField(a: Attribute, _) => Some(a)
       case GroupedRowField(TempResolvedColumn(a: Attribute, _, _), _) => Some(a)
+      case GroupedRowField(constant, _) if constant.foldable => Some(constant)
       case _ => None
     }
   }
@@ -118,20 +122,21 @@ object ApplyCharTypePaddingHelper {
           }
           .getOrElse(b)
 
-      // A field of a row value that an aggregate groups by, which reads its column from the
-      // grouping expression (see `GroupedRowField`), is padded as a comparison of the column is.
+      // A field of a row value that an aggregate groups by, which reads its column or constant
+      // from the grouping expression (see `GroupedRowField`), is padded as a comparison of the
+      // column or constant is.
       case b @ BinaryComparison(left, right)
-          if Seq(left, right).exists(GroupedRowFieldColumn.unapply(_).isDefined) =>
-        val columns = Seq(left, right).map {
-          case GroupedRowFieldColumn(column) => column
+          if Seq(left, right).exists(GroupedRowFieldOperand.unapply(_).isDefined) =>
+        val operands = Seq(left, right).map {
+          case GroupedRowFieldOperand(operand) => operand
           case other => other
         }
-        val unpadded = b.withNewChildren(columns)
+        val unpadded = b.withNewChildren(operands)
         singleNodePaddingForStringComparison(unpadded, padCharCol) match {
           case padded: BinaryComparison if !padded.fastEquals(unpadded) =>
             padded.withNewChildren(padded.children.zip(Seq(left, right)).map {
-              case (child, field @ GroupedRowFieldColumn(column)) =>
-                child.transformUp { case a: Attribute if a.semanticEquals(column) => field }
+              case (child, field @ GroupedRowFieldOperand(operand)) =>
+                child.transformUp { case e if e.semanticEquals(operand) => field }
               case (child, _) => child
             })
           case _ => b
