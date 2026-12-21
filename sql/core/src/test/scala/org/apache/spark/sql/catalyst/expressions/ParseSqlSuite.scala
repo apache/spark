@@ -152,11 +152,24 @@ class ParseSqlSuite extends SparkFunSuite with ExpressionEvalHelper with SQLHelp
     }
   }
 
-  test("parse_sql does not report the parameter markers of a CREATE PROCEDURE body") {
+  test("parse_sql classifies DROP PROCEDURE with an IDENTIFIER() name") {
     withSQLConf(
         SQLConf.PARSE_SQL_ENABLED.key -> "true",
         SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
         SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+      val drop = evalStatement("DROP PROCEDURE IDENTIFIER('p' || '1')")
+      assert(drop \ "parse_success" === JBool(true))
+      assert(drop \ "statement_identifier" === JString("DROP ROUTINE"))
+      assert(drop \ "statement_code" === JInt(30))
+    }
+  }
+
+  test("parse_sql does not report the parameter markers of a CREATE PROCEDURE body") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
       // A script reports the markers it needs.
       val script = evalStatement("BEGIN SELECT :v; END")
       assert(script \ "parameter_markers" ===

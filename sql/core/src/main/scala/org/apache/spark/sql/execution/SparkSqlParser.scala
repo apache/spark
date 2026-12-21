@@ -1112,12 +1112,14 @@ class SparkSqlAstBuilder extends AstBuilder {
 
   override def visitProcedureParam(ctx: ProcedureParamContext): StructField = withOrigin(ctx) {
     val name = getIdentifierText(ctx.paramName)
-    val mode = Option(ctx.procedureParamMode())
-    if (mode.exists(m => m.OUT() != null || m.INOUT() != null) &&
+    val modeCtx = Option(ctx.procedureParamMode())
+    // The keyword is stored as written; normalize it so that every reader sees IN, OUT or INOUT.
+    val mode = modeCtx.map(_.getText.toUpperCase(Locale.ROOT))
+    if (modeCtx.exists(m => m.OUT() != null || m.INOUT() != null) &&
         ctx.defaultExpression() != null) {
       throw new ParseException(
         errorClass = "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT",
-        messageParameters = Map("parameterName" -> name, "parameterMode" -> mode.get.getText),
+        messageParameters = Map("parameterName" -> name, "parameterMode" -> mode.get),
         ctx)
     }
     val default = Option(ctx.defaultExpression()).map(visitDefaultExpression)
@@ -1131,15 +1133,14 @@ class SparkSqlAstBuilder extends AstBuilder {
         ctx)
     }
     val metadata = new MetadataBuilder
-    Option(ctx.commentSpec()).map(visitCommentSpec).foreach {
-      metadata.putString(StoredProcedureArg.COMMENT, _)
-    }
     default.map(_.originalSQL).foreach {
       metadata.putString(StoredProcedureArg.DEFAULT, _)
     }
-    mode.map(_.getText).foreach(metadata.putString(StoredProcedureArg.MODE, _))
+    mode.foreach(metadata.putString(StoredProcedureArg.MODE, _))
     blockBang(ctx.errorCapturingNot())
-    StructField(name, typedVisit[DataType](ctx.dataType()), ctx.NULL() == null, metadata.build())
+    val field =
+      StructField(name, typedVisit[DataType](ctx.dataType()), ctx.NULL() == null, metadata.build())
+    Option(ctx.commentSpec()).map(visitCommentSpec).map(field.withComment).getOrElse(field)
   }
 
   /** Create a logical plan for a SQL stored procedure. */
@@ -1193,7 +1194,7 @@ class SparkSqlAstBuilder extends AstBuilder {
   /** SQL stored procedures are an opt-in feature: reject their statements while it is off. */
   private def checkSqlStoredProcedureEnabled(): Unit = {
     if (!conf.getConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED)) {
-      throw SqlScriptingErrors.sqlStoredProcedureNotEnabled(CurrentOrigin.get)
+      throw SqlScriptingErrors.sqlStoredProcedureNotSupported(CurrentOrigin.get)
     }
   }
 

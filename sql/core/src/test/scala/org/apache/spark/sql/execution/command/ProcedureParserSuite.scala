@@ -144,12 +144,12 @@ class ProcedureParserSuite extends AnalysisTest {
     assert(fields.map(_.name).toSeq == Seq("a", "b b", "c", "d"))
     assert(fields.map(_.dataType).toSeq == Seq(IntegerType, StringType, DoubleType, IntegerType))
     assert(fields.forall(field => !field.nullable))
-    assert(fields(0).metadata.getString(StoredProcedureArg.MODE).equalsIgnoreCase("IN"))
-    assert(fields(0).metadata.getString(StoredProcedureArg.DEFAULT) == "1 + 2")
-    assert(fields(1).metadata.getString(StoredProcedureArg.MODE).equalsIgnoreCase("OUT"))
-    assert(fields(1).metadata.getString(StoredProcedureArg.COMMENT) == "out param")
-    assert(fields(2).metadata.getString(StoredProcedureArg.MODE).equalsIgnoreCase("INOUT"))
-    assert(fields(2).metadata.getString(StoredProcedureArg.COMMENT) == "inout param")
+    assert(fields(0).metadata.getString(StoredProcedureArg.MODE) == "IN")
+    assert(fields(0).getDefault().contains("1 + 2"))
+    assert(fields(1).metadata.getString(StoredProcedureArg.MODE) == "OUT")
+    assert(fields(1).getComment().contains("out param"))
+    assert(fields(2).metadata.getString(StoredProcedureArg.MODE) == "INOUT")
+    assert(fields(2).getComment().contains("inout param"))
     assert(!fields(3).metadata.contains(StoredProcedureArg.MODE))
   }
 
@@ -165,6 +165,26 @@ class ProcedureParserSuite extends AnalysisTest {
         case None => assert(!field.metadata.contains(StoredProcedureArg.MODE))
       }
     }
+  }
+
+  test("procedure parameter modes are stored in upper case") {
+    val fields = parseProcedure(
+      "CREATE PROCEDURE p(in a INT, Out b INT, inout c INT, d INT) BEGIN SELECT 1; END")
+      .paramSchema.get.fields
+    assert(fields.take(3).map(_.metadata.getString(StoredProcedureArg.MODE)).toSeq ==
+      Seq("IN", "OUT", "INOUT"))
+    assert(!fields(3).metadata.contains(StoredProcedureArg.MODE))
+  }
+
+  test("parameter metadata uses the keys of the other StructFields") {
+    val field = parseProcedure(
+      "CREATE PROCEDURE p(IN a INT DEFAULT 1 + 2 COMMENT 'c') BEGIN SELECT 1; END")
+      .paramSchema.get.head
+    assert(Seq("mode", "default", "comment").forall(field.metadata.contains))
+    assert(field.metadata.getString("mode") == "IN")
+    assert(field.getDefault().contains("1 + 2"))
+    assert(field.getComment().contains("c"))
+    assert(field.metadata.getString(StoredProcedureArg.DEFAULT) == "1 + 2")
   }
 
   test("NOT NULL IN parameters cannot declare a NULL literal default") {
@@ -187,11 +207,21 @@ class ProcedureParserSuite extends AnalysisTest {
       assert(error.getCondition == "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT")
       assert(error.getMessageParameters.get("parameterName") == "a b")
       assert(error.getMessageParameters.get("parameterMode") == mode)
-      val expected = s"The parameter a b is defined with parameter mode $mode.  " +
-        "OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not " +
-        "support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the " +
+      val expected = s"The parameter a b is defined with parameter mode $mode. " +
+        "OUT and INOUT parameters cannot be omitted when invoking a routine and therefore do " +
+        "not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the " +
         "parameter mode to IN."
       assert(error.getMessage.contains(expected))
+    }
+  }
+
+  test("the parameter mode in the OUT and INOUT default error is upper case") {
+    Seq("out" -> "OUT", "Inout" -> "INOUT").foreach { case (written, mode) =>
+      val error = intercept[ParseException] {
+        parsePlan(s"CREATE PROCEDURE p($written a INT DEFAULT 1) BEGIN SELECT 1; END")
+      }
+      assert(error.getCondition == "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT")
+      assert(error.getMessageParameters.get("parameterMode") == mode)
     }
   }
 
@@ -219,9 +249,11 @@ class ProcedureParserSuite extends AnalysisTest {
         val error = intercept[SqlScriptingException] {
           parser.parsePlan(statement)
         }
-        assert(error.getCondition == "PROCEDURE_NOT_SUPPORTED", statement)
-        assert(error.getMessageParameters.get("sqlStoredProcedureEnabled") ==
-          "\"spark.sql.sqlStoredProcedure.enabled\"", statement)
+        assert(error.getCondition == "UNSUPPORTED_FEATURE.SQL_STORED_PROCEDURE", statement)
+        assert(error.getSqlState == "0A000", statement)
+        assert(error.getMessageParameters.isEmpty, statement)
+        // The message does not advertise the internal configuration.
+        assert(!error.getMessage.contains(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key), statement)
       }
     }
   }
@@ -255,13 +287,22 @@ class ProcedureParserSuite extends AnalysisTest {
       "SQL stored procedure with SQL SECURITY DEFINER is not supported")
   }
 
+  test("DEFAULT COLLATION characteristic") {
+    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      val plan = parseProcedure(
+        "CREATE PROCEDURE p() DEFAULT COLLATION UTF8_LCASE BEGIN SELECT 1; END")
+      assert(plan.collation.contains("UTF8_LCASE"))
+    }
+  }
+
   test("duplicate procedure characteristics") {
     Seq(
       "LANGUAGE SQL LANGUAGE SQL" -> "LANGUAGE",
       "DETERMINISTIC NOT DETERMINISTIC" -> "DETERMINISTIC",
       "CONTAINS SQL READS SQL DATA" -> "SQL DATA ACCESS",
       "COMMENT 'a' COMMENT 'b'" -> "COMMENT",
-      "SQL SECURITY INVOKER SQL SECURITY DEFINER" -> "SECURITY RIGHTS"
+      "SQL SECURITY INVOKER SQL SECURITY DEFINER" -> "SECURITY RIGHTS",
+      "DEFAULT COLLATION UTF8_LCASE DEFAULT COLLATION UNICODE" -> "DEFAULT COLLATION"
     ).foreach { case (clauses, name) =>
       intercept(s"CREATE PROCEDURE p() $clauses BEGIN SELECT 1; END",
         s"Found duplicate clauses: $name")
@@ -281,6 +322,14 @@ class ProcedureParserSuite extends AnalysisTest {
     val qualified = parseDropProcedure("DROP PROCEDURE a.b.p")
     assert(qualified.child == UnresolvedIdentifier(Seq("a", "b", "p")))
     assert(parseDropProcedure("DROP PROCEDURE IF EXISTS p").ifExists)
+  }
+
+  test("DROP PROCEDURE with an IDENTIFIER() name stays a DropProcedure") {
+    val plan = parseDropProcedure("DROP PROCEDURE IDENTIFIER('p' || '1')")
+    assert(plan.child.isInstanceOf[PlanWithUnresolvedIdentifier])
+    // A literal name is resolved by the parser.
+    assert(parseDropProcedure("DROP PROCEDURE IDENTIFIER('s.p')").child ==
+      UnresolvedIdentifier(Seq("s", "p")))
   }
 
   test("LEAVE and ITERATE cannot use a label outside the procedure body") {
@@ -352,7 +401,8 @@ class ProcedureParserSuite extends AnalysisTest {
   test("parameter markers in the procedure body are substituted in the default mode") {
     withSQLConf(
         SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
-        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
       val named = parser.parsePlanWithParameters(
         "CREATE PROCEDURE p() BEGIN SELECT :v; END",
         NamedParameterContext(Map("v" -> Literal(7)))).asInstanceOf[CreateProcedure]

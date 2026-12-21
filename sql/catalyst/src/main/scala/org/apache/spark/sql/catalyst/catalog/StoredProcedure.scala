@@ -17,9 +17,13 @@
 
 package org.apache.spark.sql.catalyst.catalog
 
-/** Metadata keys for a stored procedure parameter's StructField. */
+import org.apache.spark.sql.types.StructType
+
+/**
+ * Metadata keys for a stored procedure parameter's StructField. The default expression and the
+ * comment use the keys of every other StructField, see `StructField.withComment`.
+ */
 object StoredProcedureArg {
   val MODE = "mode"
-  val DEFAULT = "default"
-  val COMMENT = "comment"
+  val DEFAULT = StructType.SQL_FUNCTION_DEFAULT_METADATA_KEY
 }
