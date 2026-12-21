@@ -25,11 +25,13 @@ import scala.collection.mutable
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, JavaTypeInference, ScalaReflection}
-import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
+import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCheckResult, TypeCoercion}
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectSet, CollectUnion}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, TypeUtils, UuidUtils}
+import org.apache.spark.sql.errors.DataTypeErrors.{toSQLId, toSQLType}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
@@ -333,6 +335,86 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
             assert(assignment.checkInputDataTypes().isFailure)
           }
       }
+    }
+  }
+
+  test("text serializers that cannot render UUID yet reject it at analysis") {
+    val tz = Some("UTC")
+    val struct = new StructType().add("id", UuidType)
+    val nested = new StructType().add("s", struct)
+    val array = new StructType().add("ids", ArrayType(UuidType))
+    val mapKey = new StructType().add("m", MapType(UuidType, IntegerType))
+    val structKey = new StructType().add("m", MapType(struct, IntegerType))
+    def unsupportedInput(fn: String, dt: DataType): TypeCheckResult =
+      DataTypeMismatch(
+        errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+        messageParameters = Map("functionName" -> toSQLId(fn), "dataType" -> toSQLType(dt)))
+    def cannotConvertToJson(name: String, dt: DataType): TypeCheckResult =
+      DataTypeMismatch(
+        errorSubClass = "CANNOT_CONVERT_TO_JSON",
+        messageParameters = Map("name" -> toSQLId(name), "type" -> toSQLType(dt)))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      Seq(struct, nested, array, mapKey, structKey).foreach { dt =>
+        val input = Literal.create(null, dt)
+        assert(StructsToCsv(Map.empty, input, tz).checkInputDataTypes() ==
+          unsupportedInput("to_csv", dt))
+        assert(StructsToXml(Map.empty, input, tz).checkInputDataTypes() ==
+          unsupportedInput("to_xml", dt))
+        assert(FormatString(Literal("%s"), input).checkInputDataTypes() ==
+          unsupportedInput("format_string", dt))
+      }
+      // An attribute field of to_xml is rejected like any other UUID field.
+      val attr = new StructType().add("_attr", UuidType)
+      assert(StructsToXml(Map.empty, Literal.create(null, attr), tz).checkInputDataTypes() ==
+        unsupportedInput("to_xml", attr))
+      // A top-level UUID argument of format_string and printf.
+      assert(FormatString(Literal("%s"), Literal(values.head)).checkInputDataTypes() ==
+        unsupportedInput("format_string", UuidType))
+      assert(FormatString(Literal("%s %s"), Literal(1), Literal(values.head))
+        .checkInputDataTypes() == unsupportedInput("format_string", UuidType))
+
+      def toJson(dt: DataType): TypeCheckResult =
+        StructsToJson(Map.empty, Literal.create(null, dt), tz).checkInputDataTypes()
+      assert(toJson(struct) == cannotConvertToJson("id", UuidType))
+      assert(toJson(nested) == cannotConvertToJson("id", UuidType))
+      assert(toJson(array) == cannotConvertToJson("ids", UuidType))
+      assert(toJson(ArrayType(UuidType)) == cannotConvertToJson("to_json", UuidType))
+      assert(toJson(mapKey) == cannotConvertToJson("m", MapType(UuidType, IntegerType)))
+      assert(toJson(structKey) == cannotConvertToJson("m", MapType(struct, IntegerType)))
+      assert(toJson(MapType(UuidType, IntegerType)) ==
+        cannotConvertToJson("to_json", MapType(UuidType, IntegerType)))
+    }
+  }
+
+  test("text serializers keep BINARY inputs and UUIDs cast to STRING") {
+    val tz = Some("UTC")
+    val value = values(2)
+    val text = value.toString
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val asString = Cast(Literal(value), StringType)
+      val bytes = Literal(Array[Byte](1, 2))
+      val binary = CreateNamedStruct(Seq(
+        Literal("b"), bytes,
+        Literal("m"), CreateMap(Seq(bytes, Literal(1)))))
+      Seq[Expression](
+        StructsToCsv(Map.empty, CreateNamedStruct(Seq(Literal("b"), bytes)), tz),
+        StructsToJson(Map.empty, binary, tz),
+        StructsToXml(Map.empty, binary, tz),
+        FormatString(Literal("%s"), bytes)).foreach { e =>
+        assert(e.checkInputDataTypes().isSuccess, e)
+      }
+      checkEvaluation(StructsToJson(Map.empty, binary, tz), """{"b":"AQI=","m":{"AQI=":1}}""")
+
+      val cast = CreateNamedStruct(Seq(
+        Literal("id"), asString,
+        Literal("m"), CreateMap(Seq(asString, Literal(1)))))
+      checkEvaluation(
+        StructsToCsv(Map.empty, CreateNamedStruct(Seq(Literal("id"), asString)), tz), text)
+      checkEvaluation(StructsToJson(Map.empty, cast, tz), s"""{"id":"$text","m":{"$text":1}}""")
+      checkEvaluation(
+        StructsToXml(Map.empty, CreateNamedStruct(Seq(Literal("_id"), asString)), tz),
+        s"""<ROW id="$text"/>""")
+      checkEvaluation(FormatString(Literal("%s"), asString), text)
     }
   }
 

@@ -21,6 +21,7 @@ import java.util.UUID
 
 import scala.jdk.CollectionConverters._
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders
 import org.apache.spark.sql.execution.HiveResult
 import org.apache.spark.sql.internal.SQLConf
@@ -106,6 +107,24 @@ class UuidDatasetSuite extends QueryTest with SharedSparkSession {
         }
         checkAnswer(df.selectExpr("cast(id as string)"), Row(value.toString))
       }
+    }
+  }
+
+  test("Dataset.toJSON fails for a UUID map key instead of naming it by a byte array") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val df = Seq(value).toDF("id")
+      val e = intercept[SparkRuntimeException] {
+        df.select(functions.map($"id", functions.lit(1)).as("m")).toJSON.collect()
+      }
+      // The same conversion error the JSON writer raises for a UUID value. Its `value` parameter
+      // is the byte array's identity, so only the condition and the type are checked.
+      assert(e.getCondition == "_LEGACY_ERROR_TEMP_2026", e)
+      assert(e.getMessageParameters.get("dataType") == UuidType.toString, e)
+      // BINARY keys and UUIDs cast to STRING keep their names.
+      assert(df.select(functions.map($"id".cast("string"), functions.lit(1)).as("m"))
+        .toJSON.collect().toSeq == Seq(s"""{"m":{"$value":1}}"""))
+      assert(df.select(functions.map(functions.lit(Array[Byte](1, 2)), functions.lit(1)).as("m"))
+        .toJSON.collect().toSeq == Seq("""{"m":{"AQI=":1}}"""))
     }
   }
 }
