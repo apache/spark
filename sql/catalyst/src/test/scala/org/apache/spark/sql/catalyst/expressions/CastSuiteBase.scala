@@ -701,7 +701,9 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       DecimalType(15, 0) -> DoubleType,
       BinaryType -> StringType,
       DayTimeIntervalType(HOUR, SECOND) -> DayTimeIntervalType(DAY, SECOND),
-      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(SECOND))
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(SECOND),
+      YearMonthIntervalType(YEAR) -> YearMonthIntervalType(YEAR, MONTH),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(MONTH))
     oneToOne.foreach { case (from, to) =>
       assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
     }
@@ -729,6 +731,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       DateType -> TimestampNTZType,
       TimestampType -> TimestampNTZType,
       DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(DAY),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(YEAR),
       ArrayType(DoubleType) -> ArrayType(IntegerType),
       new StructType().add("a", IntegerType).add("b", DoubleType) ->
         new StructType().add("a", LongType).add("b", IntegerType))

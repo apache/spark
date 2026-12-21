@@ -927,6 +927,9 @@ object Cast extends QueryErrorsBase {
       // A day-time interval ending in SECOND keeps the microseconds as they are.
       case (_: DayTimeIntervalType, to: DayTimeIntervalType)
           if to.endField == DayTimeIntervalType.SECOND => false
+      // A year-month interval ending in MONTH keeps the months as they are.
+      case (_: YearMonthIntervalType, to: YearMonthIntervalType)
+          if to.endField == YearMonthIntervalType.MONTH => false
       // A double has 15 significant decimal digits, so decimals of at most 15 digits convert to
       // distinct doubles. A negative scale, which `spark.sql.legacy.allowNegativeScaleOfDecimal`
       // allows, can exceed the DOUBLE range, where distinct decimals become Infinity.
