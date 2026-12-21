@@ -20,12 +20,18 @@ package org.apache.spark.unsafe.types;
 import javax.annotation.Nonnull;
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.function.Function;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import com.esotericsoftware.kryo.Kryo;
@@ -1812,12 +1818,196 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     if (limit == 0) {
       limit = -1;
     }
-    String[] splits = toString().split(delimiter, limit);
-    UTF8String[] res = new UTF8String[splits.length];
-    for (int i = 0; i < res.length; i++) {
-      res[i] = fromString(splits[i]);
+    byte[] bytes = getBytes();
+    String decoded = new String(bytes, StandardCharsets.UTF_8);
+    // The UTF-8 decoder writes U+FFFD for each ill-formed subsequence, so a decoded string
+    // without it comes from valid UTF-8; isValid is only needed to tell an encoded U+FFFD from
+    // ill-formed input.
+    if (decoded.indexOf(0xFFFD) < 0 || isValid()) {
+      String[] splits = decoded.split(delimiter, limit);
+      UTF8String[] res = new UTF8String[splits.length];
+      for (int i = 0; i < res.length; i++) {
+        res[i] = fromString(splits[i]);
+      }
+      return res;
     }
-    return res;
+    return splitKeepingBytes(bytes, decoded, delimiter, limit);
+  }
+
+  /**
+   * Splits {@code decoded}, which is {@code new String(bytes, UTF_8)} of a string that is not
+   * valid UTF-8, into the same pieces as {@code decoded.split(delimiter, limit)} for a nonzero
+   * {@code limit}, but cuts each piece from {@code bytes}, so that the ill-formed subsequences
+   * in it keep their original bytes.
+   */
+  private static UTF8String[] splitKeepingBytes(
+      byte[] bytes, String decoded, String delimiter, int limit) {
+    Matcher matcher = Pattern.compile(delimiter).matcher(decoded);
+    // The loop of Pattern.split, which String.split runs, on the char ranges of the pieces,
+    // except that it stops after the last piece for a positive limit. The char-to-byte offset
+    // map is built when the first piece is cut, so a split that finds no delimiter, or that
+    // returns the whole input for limit 1, builds none. index stays 0 until a piece is cut.
+    int[] byteOffsets = null;
+    List<UTF8String> pieces = new ArrayList<>();
+    int index = 0;
+    while (matcher.find()) {
+      if (limit < 0 || pieces.size() < limit - 1) {
+        if (index == 0 && matcher.start() == 0 && matcher.end() == 0) {
+          // No leading empty piece for a zero-width match at the start.
+          continue;
+        }
+        if (byteOffsets == null) {
+          byteOffsets = decodedCharByteOffsets(decoded, bytes);
+        }
+        pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, matcher.start()));
+        index = matcher.end();
+      } else if (pieces.size() == limit - 1) {
+        // The last piece, which holds the rest of the input. No later match changes the pieces.
+        if (index == 0) {
+          // No piece was cut, so limit is 1 and the only piece is the whole input.
+          pieces.add(fromBytes(bytes));
+        } else {
+          pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, decoded.length()));
+        }
+        index = matcher.end();
+        break;
+      }
+    }
+    if (index == 0) {
+      // No match.
+      return new UTF8String[] { fromBytes(bytes) };
+    }
+    if (limit < 0 || pieces.size() < limit) {
+      pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, decoded.length()));
+    }
+    return pieces.toArray(new UTF8String[0]);
+  }
+
+  /**
+   * Maps each char index of {@code decoded}, which must be {@code new String(bytes, UTF_8)},
+   * and its length to the offset in {@code bytes} where the encoding of that char starts. Both
+   * chars of a surrogate pair map to the start of its 4-byte sequence. The decoder replaces each
+   * ill-formed subsequence of 1 to 3 bytes with one U+FFFD, so a U+FFFD that is not encoded as
+   * EF BF BD in {@code bytes} is measured with the decoder itself.
+   */
+  public static int[] decodedCharByteOffsets(String decoded, byte[] bytes) {
+    return decodedCharByteOffsets(decoded, bytes, decoded.length());
+  }
+
+  /**
+   * Maps the char indexes of {@code decoded} from 0 to {@code endChar} as
+   * {@link #decodedCharByteOffsets(String, byte[])} does, for a caller that reads no offset past
+   * {@code endChar}: the returned array has {@code endChar + 1} entries, and no ill-formed
+   * subsequence from char {@code endChar} on is measured.
+   */
+  public static int[] decodedCharByteOffsets(String decoded, byte[] bytes, int endChar) {
+    // The decoder and its buffers, created for the first ill-formed subsequence and reused by
+    // every later one.
+    CharsetDecoder decoder = null;
+    ByteBuffer input = null;
+    CharBuffer output = null;
+    int[] offsets = new int[endChar + 1];
+    int charIndex = 0;
+    int byteIndex = 0;
+    while (charIndex < endChar) {
+      offsets[charIndex] = byteIndex;
+      char c = decoded.charAt(charIndex);
+      if (Character.isHighSurrogate(c)) {
+        // A surrogate pair, decoded from a 4-byte sequence. When endChar falls between its two
+        // chars, this sets the last entry.
+        offsets[charIndex + 1] = byteIndex;
+        charIndex += 2;
+        byteIndex += 4;
+      } else {
+        if (c < 0x80) {
+          byteIndex += 1;
+        } else if (c < 0x800) {
+          byteIndex += 2;
+        } else if (c != 0xFFFD || isEncodedReplacementCharacter(bytes, byteIndex)) {
+          byteIndex += 3;
+        } else {
+          if (decoder == null) {
+            decoder = StandardCharsets.UTF_8.newDecoder();
+            input = ByteBuffer.wrap(bytes);
+            output = CharBuffer.allocate(2);
+          }
+          byteIndex += malformedInputLength(decoder, input, output, byteIndex);
+        }
+        charIndex += 1;
+      }
+    }
+    if (charIndex == endChar) {
+      offsets[endChar] = byteIndex;
+    }
+    return offsets;
+  }
+
+  /**
+   * Returns the chars from {@code start} to {@code end} of {@code decoded} as the bytes they
+   * were decoded from, given {@code decoded}, {@code bytes} and {@code byteOffsets} as for
+   * {@link #decodedCharByteOffsets}, mapped at least up to {@code end}, so that an ill-formed
+   * subsequence keeps its original bytes instead of becoming EF BF BD. A char at either end of
+   * the range whose surrogate pair the range splits is encoded as '?', as
+   * {@code String.getBytes(UTF_8)} encodes a lone surrogate.
+   */
+  public static UTF8String fromDecodedRange(
+      String decoded, byte[] bytes, int[] byteOffsets, int start, int end) {
+    if (start >= end) {
+      return EMPTY_UTF8;
+    }
+    boolean startsInsidePair = isInsideSurrogatePair(decoded, start);
+    boolean endsInsidePair = isInsideSurrogatePair(decoded, end);
+    if (!startsInsidePair && !endsInsidePair) {
+      return fromBytes(bytes, byteOffsets[start], byteOffsets[end] - byteOffsets[start]);
+    }
+    int from = byteOffsets[startsInsidePair ? start + 1 : start];
+    int to = byteOffsets[endsInsidePair ? end - 1 : end];
+    byte[] result =
+      new byte[(startsInsidePair ? 1 : 0) + (to - from) + (endsInsidePair ? 1 : 0)];
+    int position = 0;
+    if (startsInsidePair) {
+      result[position++] = '?';
+    }
+    System.arraycopy(bytes, from, result, position, to - from);
+    if (endsInsidePair) {
+      result[result.length - 1] = '?';
+    }
+    return fromBytes(result);
+  }
+
+  private static boolean isInsideSurrogatePair(String decoded, int index) {
+    return index > 0 && index < decoded.length() &&
+      Character.isHighSurrogate(decoded.charAt(index - 1)) &&
+      Character.isLowSurrogate(decoded.charAt(index));
+  }
+
+  private static boolean isEncodedReplacementCharacter(byte[] bytes, int offset) {
+    return offset + 2 < bytes.length && bytes[offset] == (byte) 0xEF &&
+      bytes[offset + 1] == (byte) 0xBF && bytes[offset + 2] == (byte) 0xBD;
+  }
+
+  /**
+   * The length of the malformed input at {@code offset} in {@code bytes}, which the UTF-8
+   * decoder replaces with one U+FFFD. {@code new String(bytes, UTF_8)} replaces exactly the
+   * malformed input that the charset's decoder reports, which is not always the maximal subpart
+   * of Table 3-7 of the Unicode Standard (e.g. ED A0 at the end of the input is one malformed
+   * input), so this asks the decoder instead of following the table. The decoder decides within
+   * 4 bytes. {@code input} wraps the whole of {@code bytes} and {@code output} holds 2 chars;
+   * this sets their position and limit, so the caller reuses both across calls.
+   */
+  private static int malformedInputLength(
+      CharsetDecoder decoder, ByteBuffer input, CharBuffer output, int offset) {
+    decoder.reset();
+    input.limit(Math.min(offset + 4, input.capacity()));
+    input.position(offset);
+    output.clear();
+    CoderResult result = decoder.decode(input, output, true);
+    if (!result.isMalformed()) {
+      throw new IllegalStateException(
+        "Expected malformed UTF-8 input at offset " + offset + ", but the decoder returned " +
+          result + ".");
+    }
+    return result.length();
   }
 
   public UTF8String replace(UTF8String search, UTF8String replace) {
@@ -1847,7 +2037,14 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   public UTF8String translate(Map<String, String> dict) {
-    String srcStr = this.toString();
+    byte[] bytes = getBytes();
+    String srcStr = new String(bytes, StandardCharsets.UTF_8);
+    // The UTF-8 decoder writes U+FFFD for each ill-formed subsequence, so a decoded string
+    // without it comes from valid UTF-8; isValid is only needed to tell an encoded U+FFFD from
+    // ill-formed input.
+    if (srcStr.indexOf(0xFFFD) >= 0 && !isValid()) {
+      return translateKeepingBytes(bytes, srcStr, dict);
+    }
 
     StringBuilder sb = new StringBuilder();
     int charCount = 0;
@@ -1864,6 +2061,37 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       }
     }
     return fromString(sb.toString());
+  }
+
+  /**
+   * Translates {@code srcStr}, which is {@code new String(bytes, UTF_8)} of a string that is not
+   * valid UTF-8, as {@link #translate(Map)} does, but copies each code point that {@code dict}
+   * does not map from {@code bytes}, so that the ill-formed subsequences keep their original
+   * bytes instead of becoming EF BF BD. A code point that {@code dict} maps is written as its
+   * translation.
+   */
+  private static UTF8String translateKeepingBytes(
+      byte[] bytes, String srcStr, Map<String, String> dict) {
+    int[] byteOffsets = decodedCharByteOffsets(srcStr, bytes);
+    UTF8StringBuilder result = new UTF8StringBuilder(bytes.length);
+    // The first char not yet written. The chars from it to the current code point are copied
+    // from bytes when a mapped code point or the end of the input is reached.
+    int copyStart = 0;
+    int charCount = 0;
+    for (int k = 0; k < srcStr.length(); k += charCount) {
+      int codePoint = srcStr.codePointAt(k);
+      charCount = Character.charCount(codePoint);
+      String translated = dict.get(srcStr.substring(k, k + charCount));
+      if (translated != null) {
+        result.appendBytes(bytes, BYTE_ARRAY_OFFSET + byteOffsets[copyStart],
+          byteOffsets[k] - byteOffsets[copyStart]);
+        result.append(translated);
+        copyStart = k + charCount;
+      }
+    }
+    result.appendBytes(bytes, BYTE_ARRAY_OFFSET + byteOffsets[copyStart],
+      byteOffsets[srcStr.length()] - byteOffsets[copyStart]);
+    return result.build();
   }
 
   /**
