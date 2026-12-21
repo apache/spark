@@ -2554,11 +2554,15 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // are not nested, so that the `Project` cannot fail on, or spend much on, the rows the filter
     // removes, and nested schema pruning still applies; the column does not read only partition
     // columns, over which the in-lined filter prunes partitions; and every conjunct that does not
-    // read the column goes below the `Project` with `PushPredicateThroughNonJoin`, which pushes
-    // the ones before the first conjunct on an expensive column and the ones after it that cannot
-    // throw, so that the in-lined filter would not take them into a scan where they prune
-    // partitions or are pushed to the source. No conjunct may hold a subquery, which can stop
-    // that rule from pushing any of them.
+    // read the column goes below the deterministic `Project` with `PushPredicateThroughNonJoin`,
+    // which pushes the ones before the first conjunct on an expensive column (it runs before this
+    // rule, so those are already below unless it is excluded) and the ones after it that are not
+    // `throwable` (ANSI arithmetic errors do not count), so that the in-lined filter would not take
+    // them into a scan where they prune partitions or are pushed to the source. No conjunct may
+    // hold a subquery, which can stop that rule from pushing any of them. With
+    // `spark.sql.legacy.inferFailableFiltersFromConstraints`, a filter that this rule infers
+    // above, e.g. from a join, can be `throwable` and be combined with this one later, so no
+    // `isnotnull` is added.
     case filter @ Filter(condition, child) =>
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter
@@ -2570,7 +2574,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       // reads it, and so an `isnotnull` over it, above `child`, if the other columns allow it (see
       // above).
       lazy val heldColumn: Option[Attribute] = child match {
-        case Project(projectList, _) if conf.avoidDoubleFilterEval =>
+        case Project(projectList, _)
+            if conf.avoidDoubleFilterEval && !conf.legacyInferFailableFiltersFromConstraints =>
           val (expensive, others) = projectList.partition {
             case a: Alias => PushPredicateThroughNonJoin.isExpensive(a.child)
             case _ => false
@@ -2590,12 +2595,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
           }
         case _ => None
       }
+      lazy val noSubquery = !conjuncts.exists(SubqueryExpression.hasSubquery)
       val inOrder = overFailable.filter {
         case IsNotNull(e) => e.references.forall { a =>
           val reader = conjuncts.indexWhere(_.references.contains(a))
           heldColumn.exists(_.semanticEquals(a)) && reader >= 0 &&
-            evaluatesOnEveryRow(conjuncts(reader), a) &&
-            !conjuncts.exists(SubqueryExpression.hasSubquery) &&
+            evaluatesOnEveryRow(conjuncts(reader), a) && noSubquery &&
             conjuncts.drop(reader).forall(c => c.references.contains(a) || !c.throwable)
         }
         case _ => false

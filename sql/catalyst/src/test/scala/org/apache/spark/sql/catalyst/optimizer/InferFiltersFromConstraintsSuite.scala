@@ -773,10 +773,19 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         assert(conjuncts(i > 1 && k > 0, inOrder).contains(IsNotNull(i).canonicalized))
         assert(conjuncts(i > 1 && If(i > 0, Literal(true), throws), inOrder)
           .contains(IsNotNull(i).canonicalized))
+        // Nor are ANSI arithmetic errors `throwable`, and one before it is pushed anyway.
+        Seq(i > 1 && Divide(Literal(10), k) > 0, throws && i > 1).foreach { c =>
+          assert(conjuncts(c, inOrder).contains(IsNotNull(i).canonicalized), c)
+        }
         // But not if one after it that does not read `i` can throw: it stays above the projection,
         // while the in-lined filter would take it into a scan below, where it could prune
         // partitions. Nor with a subquery, with which that rule may push none of them.
         assert(!conjuncts(i > 1 && throws, inOrder).contains(IsNotNull(i).canonicalized))
+        // Nor with the legacy flag, with which a filter inferred above, e.g. from a join, may
+        // throw and be combined with this one.
+        withSQLConf(SQLConf.LEGACY_INFER_FAILABLE_FILTERS_FROM_CONSTRAINTS.key -> "true") {
+          assert(!conjuncts(i > 1, inOrder).contains(IsNotNull(i).canonicalized))
+        }
         val subquery = Exists(LocalRelation($"z".int).where($"z" > 0))
         assert(!conjuncts(subquery && i > 1, inOrder).contains(IsNotNull(i).canonicalized))
         // Nor over partition columns only: in-lined below the projection, the filter prunes
