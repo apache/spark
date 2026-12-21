@@ -467,6 +467,11 @@ object DataType {
       assertValidTypeForCharVarcharCollations(fieldPath, "struct", charVarcharCollationsMap)
       StructType(fields.map(parseStructField))
 
+    case JSortedObject(("fields", JArray(fields)), ("type", JString("object"))) =>
+      assertValidTypeForCollations(fieldPath, "object", collationsMap)
+      assertValidTypeForCharVarcharCollations(fieldPath, "object", charVarcharCollationsMap)
+      SqlObjectType(fields.map(parseStructField).toArray)
+
     // Scala/Java UDT
     case JSortedObject(
           ("class", JString(udtClass)),
@@ -505,6 +510,24 @@ object DataType {
           ("type", JString("udt"))) =>
       assertValidTypeForCharVarcharCollations(fieldPath, "udt", charVarcharCollationsMap)
       new PythonUserDefinedType(parseDataType(v), pyClass, serialized)
+
+    case JSortedObject(
+          ("dimension", JInt(dimension)),
+          ("elementType", t: JValue),
+          ("type", JString("vector"))) =>
+      if (!dimension.isValidInt) {
+        throw DataTypeErrors.invalidVectorDimensionError(dimension.toString)
+      }
+      assertValidTypeForCollations(fieldPath, "vector", collationsMap)
+      assertValidTypeForCharVarcharCollations(fieldPath, "vector", charVarcharCollationsMap)
+      val elementType = parseDataType(
+        t,
+        appendFieldToPath(fieldPath, "element"),
+        collationsMap,
+        charVarcharCollationsMap,
+        remainingCharVarcharPaths,
+        inStructField)
+      VectorDataType(elementType, dimension.toInt)
 
     case other =>
       throw new SparkIllegalArgumentException(

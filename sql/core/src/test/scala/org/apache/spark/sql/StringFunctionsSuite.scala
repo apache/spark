@@ -221,6 +221,28 @@ class StringFunctionsSuite extends SharedSparkSession {
       Row("300", "100") :: Row("400", "100") :: Row("400-400", "100") :: Nil)
   }
 
+  test("regexp_replace keeps invalid UTF-8 bytes outside the matches") {
+    // Two distinct values whose results differ only in invalid UTF-8 bytes outside the matches.
+    checkAnswer(
+      sql("""
+        |SELECT count(DISTINCT regexp_replace(s, '\\s+', ' '))
+        |FROM VALUES
+        |  (CAST(X'4A6F73E9202050E972657A' AS STRING)),
+        |  (CAST(X'4A6F73E82050E872657A' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row(2))
+    checkAnswer(
+      sql("SELECT hex(regexp_replace(CAST(X'4A6F73E9' AS STRING), 'x', 'y'))"),
+      Row("4A6F73E9"))
+    // regexp_replace returns the same bytes as replace.
+    checkAnswer(
+      sql("""
+        |SELECT hex(replace(s, '-', ' ')), hex(regexp_replace(s, '[-]', ' '))
+        |FROM VALUES (CAST(X'E92DE8' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row("E920E8", "E920E8"))
+  }
+
   test("non-matching optional group") {
     val df = Seq(Tuple1("aaaac")).toDF("s")
 
@@ -365,6 +387,34 @@ class StringFunctionsSuite extends SharedSparkSession {
   test("string substring function using columns") {
     val df = Seq(("Spark", 2, 3)).toDF("a", "b", "c")
     checkAnswer(df.select(substring($"a", $"b", $"c")), Row("par"))
+  }
+
+  test("SPARK-62933: substring without a length from -2147483648 returns the whole input") {
+    val df = Seq(("abc", Array[Byte](1, 2, 3)), ("", Array.empty[Byte])).toDF("a", "b")
+    checkAnswer(
+      df.selectExpr("substring(a, -2147483648)", "substring(b, -2147483648)"),
+      Seq(Row("abc", Array[Byte](1, 2, 3)), Row("", Array.empty[Byte])))
+    checkAnswer(df.select(substring($"a", Int.MinValue, Int.MaxValue)), Seq(Row("abc"), Row("")))
+    checkAnswer(sql("SELECT substring('abc', -2147483648), hex(substring(X'010203', -2147483648))"),
+      Row("abc", "010203"))
+    // A neighbouring position is unaffected.
+    checkAnswer(df.selectExpr("substring(a, -2147483647)"), Seq(Row("abc"), Row("")))
+  }
+
+  test("SPARK-62933: substring of a string ending in a truncated multi-byte sequence") {
+    // The cast wraps the bytes without validating them, so the last character of each value
+    // is a lead byte that claims more bytes than remain.
+    checkAnswer(
+      sql("SELECT hex(substring(CAST(X'41E0' AS STRING), -2147483648)), " +
+        "hex(substring(CAST(X'41F0' AS STRING), 1, 5))"),
+      Row("41E0", "41F0"))
+    val df = Seq(Array[Byte](0x41, 0xE0.toByte)).toDF("a")
+    checkAnswer(
+      df.selectExpr(
+        "hex(substring(CAST(a AS STRING), -2147483648))",
+        "hex(substring(CAST(a AS STRING), -2147483647))",
+        "hex(substring(CAST(a AS STRING), 2))"),
+      Row("41E0", "41E0", "E0"))
   }
 
   test("string encode/decode function") {

@@ -15520,6 +15520,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */
@@ -15548,6 +15549,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */
@@ -15575,6 +15577,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */
@@ -15603,6 +15606,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */

@@ -765,7 +765,8 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("VariantCastArgs builds each scalar cast once") {
-    val args = VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC)
+    val args = VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC,
+      allowDuplicateMapKeys = false)
     val cast = args.scalarCast(LongType, IntegerType)
     assert(cast.isDefined)
     assert(args.scalarCast(LongType, IntegerType) eq cast)
@@ -774,7 +775,8 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // The cache is not serialized, and a deserialized copy builds its own casts.
     val serializer = new JavaSerializer(new SparkConf()).newInstance()
     assert(serializer.serialize(args) ==
-      serializer.serialize(VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC)))
+      serializer.serialize(VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC,
+        allowDuplicateMapKeys = false)))
     val copy = serializer.deserialize[VariantCastArgs](serializer.serialize(args))
     assert(copy == args)
     assert(copy.scalarCast(LongType, IntegerType).get.eval(InternalRow(1L)) == 1)
@@ -1142,6 +1144,51 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       ArrayType(IntegerType),
       Array(null, null, 1)
     )
+  }
+
+  test("SPARK-62948: casts from variant to a map with collated keys apply the dedup policy") {
+    val lcaseMap = MapType(StringType("UTF8_LCASE"), IntegerType)
+    // The fields of a variant object are sorted by name, so 'A' comes before 'a', which UTF8_LCASE
+    // compares equal to it.
+    val v = Literal(parseJson("""{"a": 1, "A": 2}"""))
+    // Built for each config, as an expression reads the configs once.
+    def strict(input: Expression, dataType: DataType): Seq[Expression] = Seq(
+      Cast(input, dataType, evalMode = EvalMode.ANSI),
+      Cast(input, dataType, evalMode = EvalMode.LEGACY),
+      VariantGet(input, Literal("$"), dataType, failOnError = true))
+    def nonStrict(input: Expression, dataType: DataType): Seq[Expression] = Seq(
+      Cast(input, dataType, evalMode = EvalMode.TRY),
+      VariantGet(input, Literal("$"), dataType, failOnError = false))
+    def all(input: Expression, dataType: DataType): Seq[Expression] =
+      strict(input, dataType) ++ nonStrict(input, dataType)
+
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      strict(v, lcaseMap).foreach { expr =>
+        checkErrorInExpression[SparkRuntimeException](
+          expr,
+          "DUPLICATED_MAP_KEY",
+          Map("key" -> "a", "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+      }
+      nonStrict(v, lcaseMap).foreach(checkEvaluation(_, null))
+      // A map nested in an array becomes NULL in its own element.
+      val array = Literal(parseJson("""[{"a": 1, "A": 2}, {"b": 3}]"""))
+      nonStrict(array, ArrayType(lcaseMap)).foreach(
+        checkEvaluation(_, Array(null, Map("b" -> 3))))
+      // Field names that stay distinct under the collation keep every entry, and so do keys whose
+      // collation has binary equality.
+      all(Literal(parseJson("""{"a": 1, "b": 2}""")), lcaseMap).foreach(
+        checkEvaluation(_, Map("a" -> 1, "b" -> 2)))
+      all(v, MapType(StringType, IntegerType)).foreach(checkEvaluation(_, Map("A" -> 2, "a" -> 1)))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      // The first key is kept, with the last value.
+      all(v, lcaseMap).foreach(checkEvaluation(_, Map("A" -> 1)))
+    }
+    withSQLConf(
+      SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+      SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+      all(v, lcaseMap).foreach(checkEvaluation(_, Map("A" -> 2, "a" -> 1)))
+    }
   }
 
   test("nested variant to string uses the session time zone") {
