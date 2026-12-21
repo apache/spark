@@ -159,7 +159,9 @@ class SparkConnectPlanner private (
    *   The relation to transform.
    * @param cachePlan
    *   Set to true for a performance optimization, if the plan is likely to be reused, e.g. built
-   *   upon by further dataset transformation. The default is false.
+   *   upon by further dataset transformation. The default is false. A plan that is not analyzed
+   *   yet is only cached once it is analyzed: call `SessionHolder.cacheAnalyzedPlan` with the
+   *   analyzed plan.
    * @return
    *   The resolved logical plan.
    */

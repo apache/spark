@@ -33,7 +33,9 @@ import org.scalatest.time.SpanSugar._
 import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
-import org.apache.spark.sql.IntegratedUDFTestUtils
+import org.apache.spark.sql.{AnalysisException, IntegratedUDFTestUtils}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.config.Connect
@@ -497,6 +499,21 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       .build()
   }
 
+  // Transforms and analyzes `rel`, then caches the analyzed plan, as the Analyze and Execute
+  // handlers do.
+  private def analyze(
+      sessionHolder: SessionHolder,
+      planner: SparkConnectPlanner,
+      rel: proto.Relation): LogicalPlan = {
+    val df =
+      Dataset.ofRows(sessionHolder.session, planner.transformRelation(rel, cachePlan = true))
+    sessionHolder.cacheAnalyzedPlan(rel, df.queryExecution.analyzed)
+    df.queryExecution.analyzed
+  }
+
+  private def cachedPlan(sessionHolder: SessionHolder, rel: proto.Relation): Option[LogicalPlan] =
+    Option(sessionHolder.getPlanCache.get.getIfPresent(rel))
+
   private def assertPlanCache(
       sessionHolder: SessionHolder,
       optionExpectedCachedRelations: Option[Set[proto.Relation]]) = {
@@ -539,24 +556,28 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       planner.transformRelation(random1, cachePlan = false)
       assertPlanCache(sessionHolder, Some(Set()))
 
-      // Put a random entry in cache.
+      // A plan that is not analyzed yet is not cached when it is transformed.
       planner.transformRelation(random1, cachePlan = true)
+      assertPlanCache(sessionHolder, Some(Set()))
+
+      // Put a random entry in cache.
+      analyze(sessionHolder, planner, random1)
       assertPlanCache(sessionHolder, Some(Set(random1)))
 
       // Put another random entry in cache.
-      planner.transformRelation(random2, cachePlan = true)
+      analyze(sessionHolder, planner, random2)
       assertPlanCache(sessionHolder, Some(Set(random1, random2)))
 
       // Analyze query1. We only cache the root relation, and the random1 is evicted.
-      planner.transformRelation(query1, cachePlan = true)
+      analyze(sessionHolder, planner, query1)
       assertPlanCache(sessionHolder, Some(Set(random2, query1)))
 
       // Put another random entry in cache.
-      planner.transformRelation(random3, cachePlan = true)
+      analyze(sessionHolder, planner, random3)
       assertPlanCache(sessionHolder, Some(Set(query1, random3)))
 
       // Analyze query2. As query1 is accessed during the process, it should be in the cache.
-      planner.transformRelation(query2, cachePlan = true)
+      analyze(sessionHolder, planner, query2)
       assertPlanCache(sessionHolder, Some(Set(query1, query2)))
     } finally {
       // Set back to default value.
@@ -578,7 +599,7 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       assertPlanCache(sessionHolder, None)
 
       // Even if we specify "cachePlan = true", the cache is still None.
-      planner.transformRelation(query, cachePlan = true)
+      analyze(sessionHolder, planner, query)
       assertPlanCache(sessionHolder, None)
     } finally {
       // Set back to default value.
@@ -601,7 +622,7 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       assertPlanCache(sessionHolder, Some(Set()))
 
       // Even if we specify "cachePlan = true", the cache is still empty.
-      planner.transformRelation(query, cachePlan = true)
+      analyze(sessionHolder, planner, query)
       assertPlanCache(sessionHolder, Some(Set()))
     } finally {
       sessionHolder.session.conf.set(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED, true)
@@ -774,11 +795,67 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     sessionHolder.session.conf
       .set(Connect.CONNECT_ALWAYS_CACHE_DATA_SOURCE_READS_ENABLED, enabled)
     planner.transformRelation(dataSourceReadJoin, cachePlan = true)
-    val expected = if (enabled) {
-      Set(dataSourceReadJoin, dataSourceRead)
-    } else {
-      Set(dataSourceReadJoin)
-    }
+    // The join is not analyzed yet, so it is not cached when it is transformed. The data source
+    // read is, even though it is not the root.
+    val expected: Set[proto.Relation] = if (enabled) Set(dataSourceRead) else Set.empty
     assertPlanCache(sessionHolder, Some(expected))
+  }
+
+  test("SPARK-50903: Cache the plan once it is analyzed") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val planner = new SparkConnectPlanner(sessionHolder)
+    val rel = buildRelation("select id from range(3)")
+
+    val analyzed = analyze(sessionHolder, planner, rel)
+    assert(cachedPlan(sessionHolder, rel).exists(_ eq analyzed))
+    assert(analyzed.analyzed)
+    assert(analyzed.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(rel.getCommon.getPlanId))
+
+    // Later requests for the relation reuse the analyzed plan instead of analyzing it again.
+    val plan = planner.transformRelation(rel, cachePlan = true)
+    assert(plan eq analyzed)
+    assert(Dataset.ofRows(spark, plan).queryExecution.analyzed eq analyzed)
+    assert(Dataset.ofRows(spark, plan).collect().map(_.getLong(0)).toSeq == Seq(0L, 1L, 2L))
+
+    // So do requests for a relation built on it.
+    val limit = proto.Relation
+      .newBuilder()
+      .setLimit(proto.Limit.newBuilder().setLimit(2).setInput(rel))
+      .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()).build())
+      .build()
+    val limitPlan = planner.transformRelation(limit, cachePlan = true)
+    assert(limitPlan.find(_ eq analyzed).isDefined)
+    assert(Dataset.ofRows(spark, limitPlan).count() == 2)
+  }
+
+  test("SPARK-50903: Keep the first analyzed plan") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val planner = new SparkConnectPlanner(sessionHolder)
+    val rel = buildRelation("select 1")
+
+    val first = analyze(sessionHolder, planner, rel)
+    val other = Dataset
+      .ofRows(spark, planner.transformRelation(buildRelation("select 1")))
+      .queryExecution
+      .analyzed
+    sessionHolder.cacheAnalyzedPlan(rel, other)
+    assert(cachedPlan(sessionHolder, rel).exists(_ eq first))
+  }
+
+  test("SPARK-50903: Do not cache a plan that fails analysis or runs a command") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val planner = new SparkConnectPlanner(sessionHolder)
+
+    val missingTable = buildRelation("select * from spark_50903_missing_table")
+    intercept[AnalysisException](analyze(sessionHolder, planner, missingTable))
+    assert(cachedPlan(sessionHolder, missingTable).isEmpty)
+
+    val command = buildRelation("create or replace temporary view spark_50903_v as select 1")
+    try {
+      analyze(sessionHolder, planner, command)
+      assert(cachedPlan(sessionHolder, command).isEmpty)
+    } finally {
+      spark.catalog.dropTempView("spark_50903_v")
+    }
   }
 }
