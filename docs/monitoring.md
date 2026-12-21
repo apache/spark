@@ -1504,6 +1504,8 @@ These metrics are exposed by Spark executors.
   - deserializeCpuTime.count
   - deserializeTime.count
   - diskBytesSpilled.count
+  - diskSpillWriteTime.count: Cumulative time in nanoseconds spent writing JVM spill files
+    counted in `diskBytesSpilled.count`. Excludes spills reported by Python workers.
   - filesystem.file.largeRead_ops
   - filesystem.file.read_bytes
   - filesystem.file.read_ops
