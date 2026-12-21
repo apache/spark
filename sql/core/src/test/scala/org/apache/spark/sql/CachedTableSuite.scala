@@ -18,10 +18,11 @@
 package org.apache.spark.sql
 
 import java.io.{File, FilenameFilter}
+import java.lang.management.ManagementFactory
 import java.nio.file.{Files, Paths}
 import java.time.{Duration, LocalDateTime, LocalTime, Period}
 import java.util
-import java.util.concurrent.TimeoutException
+import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.collection.mutable.HashSet
@@ -52,7 +53,7 @@ import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.distributions.Distribution
 import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
 import org.apache.spark.sql.execution.{ColumnarToRowExec, ExecSubqueryExpression, RDDScanExec, SparkPlan, SparkPlanInfo, SparkStrategy}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper, AQEPropagateEmptyRelation}
 import org.apache.spark.sql.execution.columnar._
 import org.apache.spark.sql.execution.command.CommandUtils
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, V2TableRefreshUtil}
@@ -71,6 +72,29 @@ import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.{AccumulatorContext, ThreadUtils, Utils}
 
 private case class BigData(s: String)
+
+/**
+ * Lets a test hold a cache build inside its job until the test releases it. Tasks run in the
+ * driver JVM in these tests, so a UDF reaches this object without serializing the latches.
+ */
+private object BlockingCacheBuild {
+  @volatile var fail = false
+  @volatile var started = new CountDownLatch(1)
+  @volatile var release = new CountDownLatch(1)
+
+  def reset(): Unit = {
+    fail = true
+    started = new CountDownLatch(1)
+    release = new CountDownLatch(1)
+  }
+
+  /** While `fail` is set, waits for the release and then fails the task. */
+  def check(): Unit = if (fail) {
+    started.countDown()
+    release.await(2, TimeUnit.MINUTES)
+    throw new Exception("blocked cache build failed")
+  }
+}
 
 class UnversionedCacheTableCatalog extends InMemoryCatalog {
   // Both CREATE and ALTER must produce unversioned tables.
@@ -2048,6 +2072,87 @@ class CachedTableSuite extends SharedSparkSession
           }
         }
       }
+    }
+  }
+
+  /** Waits until some thread is blocked on entering the monitor of `lock`. */
+  private def waitUntilBlockedOn(lock: AnyRef): Unit = {
+    val lockId = System.identityHashCode(lock)
+    eventually(timeout(1.minute), interval(10.milliseconds)) {
+      val threads = ManagementFactory.getThreadMXBean.dumpAllThreads(false, false)
+      assert(threads.exists { t =>
+        t.getThreadState == Thread.State.BLOCKED &&
+          Option(t.getLockInfo).exists(_.getIdentityHashCode == lockId)
+      })
+    }
+  }
+
+  /**
+   * Caches an adaptive plan whose build blocks in its job until the test releases it and then
+   * fails, and runs `f` with the plan and its cache builder.
+   */
+  private def withBlockingAdaptiveCache(f: (DataFrame, CachedRDDBuilder) => Unit): Unit = {
+    val func: Long => Boolean = (i: Long) => {
+      BlockingCacheBuild.check()
+      i % 2 == 0
+    }
+    withUserDefinedFunction("blocking_func" -> true) {
+      spark.udf.register("blocking_func", func)
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+        val df1 = spark.range(1024).select($"id".as("key1"))
+        val df2 = spark.range(2048).select($"id".as("key2"))
+        val failing =
+          df1.filter(expr("blocking_func(key1)")).hint("MERGE").join(df2, $"key1" === $"key2")
+        failing.cache()
+        BlockingCacheBuild.reset()
+        try {
+          val builder = spark.sharedState.cacheManager.lookupCachedData(failing).get
+            .cachedRepresentation.cacheBuilder
+          assert(builder.cachedPlan.isInstanceOf[AdaptiveSparkPlanExec])
+          f(failing, builder)
+        } finally {
+          BlockingCacheBuild.fail = false
+          BlockingCacheBuild.release.countDown()
+          spark.catalog.clearCache()
+        }
+      }
+    }
+  }
+
+  test("SPARK-63023: clearCache does not deadlock with a failing adaptive cache build") {
+    withBlockingAdaptiveCache { (failing, builder) =>
+      val build = Future(failing.collect())(ExecutionContext.global)
+      assert(BlockingCacheBuild.started.await(1, TimeUnit.MINUTES))
+      // The build holds the builder's lock while its job runs, so clearing the cache waits for
+      // that lock.
+      val clear = Future(spark.catalog.clearCache())(ExecutionContext.global)
+      waitUntilBlockedOn(builder)
+      // The failed build re-caches the plan, which needs the cache manager's lock.
+      BlockingCacheBuild.release.countDown()
+      val error = intercept[Throwable](ThreadUtils.awaitResult(build, 2.minutes))
+      assert(!error.isInstanceOf[TimeoutException], "the failed cache build hung")
+      ThreadUtils.awaitResult(clear, 2.minutes)
+    }
+  }
+
+  test("SPARK-63023: a failing adaptive cache build does not deadlock with a dependent's build") {
+    withBlockingAdaptiveCache { (failing, builder) =>
+      val dependent = failing.groupBy($"key1").count()
+      dependent.cache()
+      val build = Future(failing.collect())(ExecutionContext.global)
+      assert(BlockingCacheBuild.started.await(1, TimeUnit.MINUTES))
+      // The dependent's build holds the dependent's lock and waits for the lock of the cache it
+      // reads.
+      val dependentBuild = Future(dependent.collect())(ExecutionContext.global)
+      waitUntilBlockedOn(builder)
+      // The failed build re-caches the dependent, which needs the dependent's lock.
+      BlockingCacheBuild.release.countDown()
+      Seq(build, dependentBuild).foreach { f =>
+        val error = intercept[Throwable](ThreadUtils.awaitResult(f, 2.minutes))
+        assert(!error.isInstanceOf[TimeoutException], "a cache build hung")
+      }
+      BlockingCacheBuild.fail = false
+      assert(dependent.count() === 512)
     }
   }
 

@@ -307,11 +307,34 @@ case class CachedRDDBuilder(
       serializer.supportsColumnarInput(cachedPlan.output)
   }
 
-  def cachedColumnBuffers: RDD[CachedBatch] = synchronized {
-    if (_cachedColumnBuffers == null) {
-      _cachedColumnBuffers = buildBuffers()
+  def cachedColumnBuffers: RDD[CachedBatch] = {
+    val buffers = synchronized {
+      if (_cachedColumnBuffers == null) {
+        buildBuffers().map { built =>
+          _cachedColumnBuffers = built
+          built
+        }
+      } else {
+        scala.util.Right(_cachedColumnBuffers)
+      }
     }
-    _cachedColumnBuffers
+    buffers match {
+      case scala.util.Right(built) => built
+      case scala.util.Left(e) =>
+        // SPARK-49982: during RDD execution, AQE will execute all stages except ResultStage. If any
+        // failure happen, the failure will be cached and the next SQL cache caller will hit the
+        // negative cache. Therefore we need to recache the plan.
+        // This runs after this builder's lock is released: re-caching takes the cache manager's
+        // lock and the locks of the dependents, and a dependent's build holds its own lock while
+        // it waits for this builder's lock. It may still run on the thread of a subquery that a
+        // dependent's build is waiting for. Re-caching a dependent that reads this plan only
+        // inside a subquery would wait for that dependent's lock and deadlock. Such a dependent
+        // is re-planned when its own adaptive build fails; a non-adaptive one is not re-planned
+        // by this path.
+        val session = cachedPlan.session
+        session.sharedState.cacheManager.recacheByPlanOutsideSubqueries(session, logicalPlan)
+        throw e
+    }
   }
 
   def clearCache(blocking: Boolean = false): Unit = synchronized {
@@ -374,7 +397,11 @@ case class CachedRDDBuilder(
     partitionStats.id
   }
 
-  private def buildBuffers(): RDD[CachedBatch] = {
+  /**
+   * Builds the buffers, or returns the failure of an adaptive plan's execution, which the caller
+   * handles after it releases this builder's lock.
+   */
+  private def buildBuffers(): Either[Throwable, RDD[CachedBatch]] = {
     def buildInputRDD[T](input: => RDD[T]): RDD[T] = {
       if (fileSourceOptions.isEmpty) {
         input
@@ -407,8 +434,8 @@ case class CachedRDDBuilder(
       }
     }
 
-    val cb = try {
-      if (supportsColumnarInput) {
+    val cb: Either[Throwable, RDD[CachedBatch]] = try {
+      scala.util.Right(if (supportsColumnarInput) {
         serializer.convertColumnarBatchToCachedBatch(
           buildInputRDD(cachedPlan.executeColumnar()),
           cachedPlan.output,
@@ -420,21 +447,14 @@ case class CachedRDDBuilder(
           cachedPlan.output,
           storageLevel,
           cachedPlan.conf)
-      }
+      })
     } catch {
-      case e: Throwable if cachedPlan.isInstanceOf[AdaptiveSparkPlanExec] =>
-        // SPARK-49982: during RDD execution, AQE will execute all stages except ResultStage. If any
-        // failure happen, the failure will be cached and the next SQL cache caller will hit the
-        // negative cache. Therefore we need to recache the plan.
-        // This runs under this builder's lock, possibly on the thread of a subquery that a
-        // dependent's build is waiting for. Re-caching a dependent that reads this plan only
-        // inside a subquery would wait for that dependent's lock and deadlock. Such a dependent
-        // is re-planned when its own adaptive build fails; a non-adaptive one is not re-planned
-        // by this path.
-        val session = cachedPlan.session
-        session.sharedState.cacheManager.recacheByPlanOutsideSubqueries(session, logicalPlan)
-        throw e
+      case e: Throwable if cachedPlan.isInstanceOf[AdaptiveSparkPlanExec] => scala.util.Left(e)
     }
+    cb.map(persistBuffers)
+  }
+
+  private def persistBuffers(cb: RDD[CachedBatch]): RDD[CachedBatch] = {
     // Records one successful partition materialization: this partition's (rows, bytes) keyed by its
     // id. Bound to a local so the task closure below captures only the accumulator, not the
     // enclosing CachedRDDBuilder (whose cachedPlan is not serializable).
