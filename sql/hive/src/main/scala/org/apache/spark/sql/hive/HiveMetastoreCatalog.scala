@@ -285,7 +285,10 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
           val fsRelation = HadoopFsRelation(
             location = fileIndex,
             partitionSchema = partitionSchema,
-            dataSchema = updatedTable.dataSchema,
+            // The nested fields are nullable, as in the Hive relation and in the conversion of a
+            // table without partitions. The top-level fields follow convertMetastoreAsNullable.
+            dataSchema = StructType(updatedTable.dataSchema.map(f =>
+              f.copy(dataType = f.dataType.asNullable))),
             bucketSpec = hiveBucketSpec,
             fileFormat = fileFormat,
             options = enableDynamicPartition)(sparkSession = sparkSession)
@@ -327,6 +330,11 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         logicalRelation
       })
     }
+    val convertConfKey = if (fileType == "parquet") {
+      HiveUtils.CONVERT_METASTORE_PARQUET.key
+    } else {
+      HiveUtils.CONVERT_METASTORE_ORC.key
+    }
     // The inferred schema may have different field names as the table schema, we should respect
     // it, but also respect the exprId in table relation output.
     if (result.output.length != relation.output.length) {
@@ -335,7 +343,7 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
         messageParameters = Map(
           "resLen" ->  result.output.length.toString,
           "relLen" -> relation.output.length.toString,
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     if (!result.output.zip(relation.output).forall {
@@ -343,7 +351,7 @@ private[hive] class HiveMetastoreCatalog(sparkSession: SparkSession) extends Log
       throw new AnalysisException(
         errorClass = "_LEGACY_ERROR_TEMP_3097",
         messageParameters = Map(
-          "key" -> HiveUtils.CONVERT_METASTORE_PARQUET.key,
+          "key" -> convertConfKey,
           "ident" -> relation.tableMeta.identifier.toString))
     }
     val newOutput = result.output.zip(relation.output).map {

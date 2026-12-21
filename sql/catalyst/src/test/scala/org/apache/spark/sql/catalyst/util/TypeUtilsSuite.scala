@@ -145,4 +145,80 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
       TypeUtils.failUnsupportedDataType(nested, SQLConf.get)
     }
   }
+
+  test("failIfFileTypeDisabled checks only the FILE type") {
+    val nested = StructType(StructField("f", ArrayType(FileType.external)) :: Nil)
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.TIME_TYPE_ENABLED.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      Seq(FileType.external, FileType(), nested).foreach { dt =>
+        checkError(
+          exception = intercept[org.apache.spark.sql.AnalysisException] {
+            TypeUtils.failIfFileTypeDisabled(dt, SQLConf.get)
+          },
+          condition = "UNSUPPORTED_FILE_TYPE",
+          parameters = Map.empty)
+      }
+      TypeUtils.failIfFileTypeDisabled(TimeType(), SQLConf.get)
+      TypeUtils.failIfFileTypeDisabled(TimestampNTZNanosType(9), SQLConf.get)
+    }
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      TypeUtils.failIfFileTypeDisabled(nested, SQLConf.get)
+    }
+  }
+
+  test("failUnsupportedDataType reports a disabled FILE before a disabled VECTOR") {
+    val vector = VectorDataType(FloatType, 3)
+    // Visit VECTOR first to check that FILE still takes precedence when both are disabled.
+    val both = new StructType()
+      .add("v", MapType(StringType, ArrayType(vector)))
+      .add("f", FileType())
+    val vectorOnly = new StructType().add("i", IntegerType).add("v", ArrayType(vector))
+    def checkVectorDisabled(dt: DataType): Unit = {
+      checkError(
+        exception = intercept[SparkException] {
+          TypeUtils.failUnsupportedDataType(dt, SQLConf.get)
+        },
+        condition = "FEATURE_NOT_ENABLED",
+        sqlState = Some("56038"),
+        parameters = Map(
+          "featureName" -> "VECTOR data type",
+          "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
+          "configValue" -> "true"))
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[org.apache.spark.sql.AnalysisException] {
+          TypeUtils.failUnsupportedDataType(both, SQLConf.get)
+        },
+        condition = "UNSUPPORTED_FILE_TYPE",
+        parameters = Map.empty)
+      checkVectorDisabled(vectorOnly)
+      TypeUtils.failUnsupportedDataType(new StructType().add("i", IntegerType), SQLConf.get)
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkVectorDisabled(both)
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[org.apache.spark.sql.AnalysisException] {
+          TypeUtils.failUnsupportedDataType(both, SQLConf.get)
+        },
+        condition = "UNSUPPORTED_FILE_TYPE",
+        parameters = Map.empty)
+      TypeUtils.failUnsupportedDataType(vectorOnly, SQLConf.get)
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      TypeUtils.failUnsupportedDataType(both, SQLConf.get)
+    }
+  }
 }

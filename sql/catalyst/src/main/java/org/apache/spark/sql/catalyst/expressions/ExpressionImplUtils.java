@@ -210,6 +210,22 @@ public class ExpressionImplUtils {
   }
 
   /**
+   * As {@link #aesDecrypt}, but returns null where the decryption cannot be performed, for
+   * `try_aes_decrypt`. The arguments are evaluated before, so their errors still surface.
+   */
+  public static byte[] tryAesDecrypt(byte[] input,
+                                     byte[] key,
+                                     UTF8String mode,
+                                     UTF8String padding,
+                                     byte[] aad) {
+    try {
+      return aesDecrypt(input, key, mode, padding, aad);
+    } catch (Exception e) {
+      return null;
+    }
+  }
+
+  /**
    * Computes a keyed-hash message authentication code (HMAC) of the given message using the
    * given key and hash algorithm.
    * @param key The secret key.

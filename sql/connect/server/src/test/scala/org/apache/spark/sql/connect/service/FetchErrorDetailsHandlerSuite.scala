@@ -69,17 +69,14 @@ private class FetchErrorDetailsResponseObserver(p: Promise[FetchErrorDetailsResp
   override def onCompleted(): Unit = {}
 }
 
-class FetchErrorDetailsHandlerSuite extends SharedSparkSession with ResourceHelper {
+class FetchErrorDetailsHandlerSuite
+    extends SharedSparkSession
+    with ResourceHelper
+    with SharedSparkConnectSession {
 
   private val userId = "user1"
 
   private val sessionId = UUID.randomUUID().toString
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
-  }
 
   private def fetchErrorDetails(
       userId: String,
@@ -116,49 +113,48 @@ class FetchErrorDetailsHandlerSuite extends SharedSparkSession with ResourceHelp
         .getOrCreateIsolatedSession(userId, sessionId, None)
       sessionHolder.session.conf.set(Connect.CONNECT_ENRICH_ERROR_ENABLED.key, true)
       sessionHolder.session.conf.set(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED.key, false)
-      try {
-        val observer = new StreamObserver[Unit] {
-          override def onNext(value: Unit): Unit = fail("Unexpected response")
-          override def onError(t: Throwable): Unit = throw t
-          override def onCompleted(): Unit = fail("Unexpected completion")
+      val observer = new StreamObserver[Unit] {
+        override def onNext(value: Unit): Unit = fail("Unexpected response")
+        override def onError(t: Throwable): Unit = throw t
+        override def onCompleted(): Unit = fail("Unexpected completion")
+      }
+      val converted = intercept[StatusRuntimeException] {
+        ErrorUtils.handleError("execute", observer, userId, sessionId)(testError)
+      }
+      assert(converted.getStatus.getCode == Status.Code.INTERNAL)
+      val info = StatusProto.fromThrowable(converted).getDetails(0).unpack(classOf[ErrorInfo])
+      assert(info.getReason == testError.getClass.getName)
+      assert(info.getMetadataMap.containsKey("errorId"))
+      val response = fetchErrorDetails(userId, sessionId, info.getMetadataOrThrow("errorId"))
+      val expectedErrors = Seq(testError) ++ Option(testError.getCause)
+      assert(response.getRootErrorIdx == 0)
+      assert(response.getErrorsCount == expectedErrors.size)
+      expectedErrors.zipWithIndex.foreach { case (expected, index) =>
+        val actual = response.getErrors(index)
+        assert(actual.getErrorTypeHierarchy(0) == expected.getClass.getName)
+        assert(
+          actual.getMessage == Option(expected.getMessage)
+            .filter(_.nonEmpty)
+            .getOrElse(expected.getClass.getName))
+        assert(actual.getStackTraceCount == expected.getStackTrace.length)
+        expected.getStackTrace.zipWithIndex.foreach { case (frame, frameIndex) =>
+          val actualFrame = actual.getStackTrace(frameIndex)
+          assert(actualFrame.getDeclaringClass == frame.getClassName)
+          assert(actualFrame.getMethodName == frame.getMethodName)
+          assert(actualFrame.getLineNumber == frame.getLineNumber)
         }
-        val converted = intercept[StatusRuntimeException] {
-          ErrorUtils.handleError("execute", observer, userId, sessionId)(testError)
-        }
-        assert(converted.getStatus.getCode == Status.Code.INTERNAL)
-        val info = StatusProto.fromThrowable(converted).getDetails(0).unpack(classOf[ErrorInfo])
-        assert(info.getReason == testError.getClass.getName)
-        assert(info.getMetadataMap.containsKey("errorId"))
-        val response = fetchErrorDetails(userId, sessionId, info.getMetadataOrThrow("errorId"))
-        val expectedErrors = Seq(testError) ++ Option(testError.getCause)
-        assert(response.getRootErrorIdx == 0)
-        assert(response.getErrorsCount == expectedErrors.size)
-        expectedErrors.zipWithIndex.foreach { case (expected, index) =>
-          val actual = response.getErrors(index)
-          assert(actual.getErrorTypeHierarchy(0) == expected.getClass.getName)
-          assert(
-            actual.getMessage == Option(expected.getMessage)
-              .filter(_.nonEmpty)
-              .getOrElse(expected.getClass.getName))
-          assert(actual.getStackTraceCount == expected.getStackTrace.length)
-          expected.getStackTrace.zipWithIndex.foreach { case (frame, frameIndex) =>
-            val actualFrame = actual.getStackTrace(frameIndex)
-            assert(actualFrame.getDeclaringClass == frame.getClassName)
-            assert(actualFrame.getMethodName == frame.getMethodName)
-            assert(actualFrame.getLineNumber == frame.getLineNumber)
-          }
-          assert(actual.hasCauseIdx == (index + 1 < expectedErrors.size))
-          if (actual.hasCauseIdx) assert(actual.getCauseIdx == index + 1)
-        }
-      } finally {
-        sessionHolder.session.conf.unset(Connect.CONNECT_ENRICH_ERROR_ENABLED.key)
-        sessionHolder.session.conf.unset(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED.key)
+        assert(actual.hasCauseIdx == (index + 1 < expectedErrors.size))
+        if (actual.hasCauseIdx) assert(actual.getCauseIdx == index + 1)
       }
     }
   }
 
+  // SparkConnectFetchErrorDetailsHandler always returns server stack traces (SPARK-45808), so
+  // the response must not depend on this config.
   for (serverStacktraceEnabled <- Seq(false, true)) {
-    test(s"error chain is properly constructed - $serverStacktraceEnabled") {
+    test(
+      "error chain includes server stack traces with " +
+        s"serverStacktrace.enabled=$serverStacktraceEnabled") {
       val testError =
         new Exception("test1", new Exception("test2"))
       val errorId = UUID.randomUUID().toString()
@@ -172,35 +168,29 @@ class FetchErrorDetailsHandlerSuite extends SharedSparkSession with ResourceHelp
         .set(Connect.CONNECT_SERVER_STACKTRACE_ENABLED.key, serverStacktraceEnabled)
       sessionHolder.session.conf
         .set(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED.key, false)
-      try {
-        val response = fetchErrorDetails(userId, sessionId, errorId)
-        assert(response.hasRootErrorIdx)
-        assert(response.getRootErrorIdx == 0)
+      val response = fetchErrorDetails(userId, sessionId, errorId)
+      assert(response.hasRootErrorIdx)
+      assert(response.getRootErrorIdx == 0)
 
-        assert(response.getErrorsCount == 2)
-        assert(response.getErrors(0).getMessage == "test1")
-        assert(response.getErrors(0).getErrorTypeHierarchyCount == 3)
-        assert(response.getErrors(0).getErrorTypeHierarchy(0) == classOf[Exception].getName)
-        assert(response.getErrors(0).getErrorTypeHierarchy(1) == classOf[Throwable].getName)
-        assert(response.getErrors(0).getErrorTypeHierarchy(2) == classOf[Object].getName)
-        assert(response.getErrors(0).hasCauseIdx)
-        assert(response.getErrors(0).getCauseIdx == 1)
+      assert(response.getErrorsCount == 2)
+      assert(response.getErrors(0).getMessage == "test1")
+      assert(response.getErrors(0).getErrorTypeHierarchyCount == 3)
+      assert(response.getErrors(0).getErrorTypeHierarchy(0) == classOf[Exception].getName)
+      assert(response.getErrors(0).getErrorTypeHierarchy(1) == classOf[Throwable].getName)
+      assert(response.getErrors(0).getErrorTypeHierarchy(2) == classOf[Object].getName)
+      assert(response.getErrors(0).hasCauseIdx)
+      assert(response.getErrors(0).getCauseIdx == 1)
 
-        assert(response.getErrors(1).getMessage == "test2")
-        assert(response.getErrors(1).getErrorTypeHierarchyCount == 3)
-        assert(response.getErrors(1).getErrorTypeHierarchy(0) == classOf[Exception].getName)
-        assert(response.getErrors(1).getErrorTypeHierarchy(1) == classOf[Throwable].getName)
-        assert(response.getErrors(1).getErrorTypeHierarchy(2) == classOf[Object].getName)
-        assert(!response.getErrors(1).hasCauseIdx)
-        assert(response.getErrors(0).getStackTraceCount == testError.getStackTrace.length)
-        assert(
-          response.getErrors(1).getStackTraceCount ==
-            testError.getCause.getStackTrace.length)
-
-      } finally {
-        sessionHolder.session.conf.unset(Connect.CONNECT_SERVER_STACKTRACE_ENABLED.key)
-        sessionHolder.session.conf.unset(SQLConf.PYSPARK_JVM_STACKTRACE_ENABLED.key)
-      }
+      assert(response.getErrors(1).getMessage == "test2")
+      assert(response.getErrors(1).getErrorTypeHierarchyCount == 3)
+      assert(response.getErrors(1).getErrorTypeHierarchy(0) == classOf[Exception].getName)
+      assert(response.getErrors(1).getErrorTypeHierarchy(1) == classOf[Throwable].getName)
+      assert(response.getErrors(1).getErrorTypeHierarchy(2) == classOf[Object].getName)
+      assert(!response.getErrors(1).hasCauseIdx)
+      assert(response.getErrors(0).getStackTraceCount == testError.getStackTrace.length)
+      assert(
+        response.getErrors(1).getStackTraceCount ==
+          testError.getCause.getStackTrace.length)
     }
   }
 
