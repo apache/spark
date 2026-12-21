@@ -21,7 +21,8 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.LEFT_SEMI_OR_ANTI_JOIN
+import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_SCAN_RELATION, LEFT_SEMI_OR_ANTI_JOIN}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, StreamingDataSourceV2Relation}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -36,8 +37,10 @@ import org.apache.spark.sql.internal.SQLConf
 object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   with PredicateHelper
   with JoinSelectionHelper {
-  def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
-    _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
+  override def apply(plan: LogicalPlan): LogicalPlan =
+    plan.transformWithPruning(_.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId)(pushDown)
+
+  private val pushDown: PartialFunction[LogicalPlan, LogicalPlan] = {
     // LeftSemi/LeftAnti over Project
     case j @ Join(p @ Project(pList, gChild), rightOp, LeftSemiOrAnti(joinType), joinCond, hint)
         if pList.forall(_.deterministic) &&
@@ -66,7 +69,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
         if agg.aggregateExpressions.forall(_.deterministic) && agg.groupingExpressions.nonEmpty &&
           !agg.aggregateExpressions.exists(ScalarSubquery.hasCorrelatedScalarSubquery) &&
           canPushThroughCondition(agg.children, joinCond, rightOp) &&
-          canPlanAsBroadcastHashJoin(join, conf) =>
+          canPlanAsBroadcastHashJoin(join, conf,
+            allowSizeBasedBroadcast = !hasUnplannedV2Relation(rightOp)) =>
       val aliasMap = getAliasMap(agg)
       val canPushDownPredicate = (predicate: Expression) => {
         val replaced = replaceAlias(predicate, aliasMap)
@@ -113,6 +117,18 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
         if PushPredicateThroughNonJoin.canPushThrough(u) && u.expressions.forall(_.deterministic) =>
       val validAttrs = u.child.outputSet ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(validAttrs), _.reduce(And))
+  }
+
+  private[optimizer] val afterScanPushDown: Rule[LogicalPlan] =
+    SemiAntiJoinPushDownAfterV2Scan(ruleName)(pushDown)
+
+  private def hasUnplannedV2Relation(plan: LogicalPlan): Boolean = {
+    // These joins can only broadcast the right side. V2 relations there cannot report reliable
+    // statistics until scan pushdown, after which the optimizer retries this rule.
+    plan.exists {
+      case _: DataSourceV2Relation | _: StreamingDataSourceV2Relation => true
+      case _ => false
+    }
   }
 
   /**
@@ -253,8 +269,10 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
     }
   }
 
-  def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
-    _.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId) {
+  override def apply(plan: LogicalPlan): LogicalPlan =
+    plan.transformWithPruning(_.containsPattern(LEFT_SEMI_OR_ANTI_JOIN), ruleId)(pushDown)
+
+  private val pushDown: PartialFunction[LogicalPlan, LogicalPlan] = {
     // push LeftSemi/LeftAnti down into the join below
     case j @ Join(AllowedJoin(left), right, LeftSemiOrAnti(joinType), joinCond, parentHint) =>
       val (childJoinType, childLeft, childRight, childCondition, childHint) =
@@ -277,4 +295,25 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
           j
       }
   }
+
+  private[optimizer] val afterScanPushDown: Rule[LogicalPlan] =
+    SemiAntiJoinPushDownAfterV2Scan(ruleName)(pushDown)
+}
+
+private object SemiAntiJoinPushDownAfterV2Scan {
+  def apply(originalRuleName: String)(
+      pushDown: PartialFunction[LogicalPlan, LogicalPlan]): Rule[LogicalPlan] =
+    new Rule[LogicalPlan] {
+      // Apply exclusions of each rule to its early and late passes.
+      override val ruleName: String = originalRuleName
+
+      // The late pass has a different match condition, so it cannot share the early rule's
+      // ineffectiveness cache.
+      override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
+        _.containsAllPatterns(LEFT_SEMI_OR_ANTI_JOIN, DATA_SOURCE_V2_SCAN_RELATION)) {
+        case join @ Join(_, right, LeftSemiOrAnti(_), _, _)
+            if right.containsPattern(DATA_SOURCE_V2_SCAN_RELATION) =>
+          pushDown.applyOrElse(join, identity[LogicalPlan])
+      }
+    }
 }

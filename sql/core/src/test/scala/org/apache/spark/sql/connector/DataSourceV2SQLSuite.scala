@@ -34,7 +34,8 @@ import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableExceptio
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruning, GetStructField}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat, Join}
 import org.apache.spark.sql.catalyst.statsEstimation.StatsEstimationTestBase
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{Column => ColumnV2, _}
@@ -138,6 +139,40 @@ abstract class DataSourceV2SQLSuite
       val tableWithTsPattern = raw"$t\s+TIMESTAMP\s+AS\s+OF\s+$ts"
       val relationPattern = raw".*RelationV2\[[^]]*]\s$tableWithTsPattern$$".r
       checkExplain(s"SELECT * FROM $t TIMESTAMP AS OF '2019-01-29 00:37:58'", relationPattern)
+    }
+  }
+
+  gridTest("SPARK-62806: push semi/anti joins through aggregation on V2 tables")(
+    Seq(LeftSemi, LeftAnti)) { joinType =>
+    val fact = s"${catalogAndNamespace}grouped_fact"
+    val dim = s"${catalogAndNamespace}join_dim"
+    withTable(fact, dim) {
+      sql(s"CREATE TABLE $fact (id INT, amount INT) USING $v2Format")
+      sql(s"CREATE TABLE $dim (id INT) USING $v2Format")
+      sql(s"INSERT INTO $fact VALUES (1, 2), (1, 3), (2, 7), (3, 11)")
+      sql(s"INSERT INTO $dim VALUES (1), (3)")
+
+      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10MB") {
+        val query = sql(
+          s"""SELECT g.id, g.total
+             |FROM (SELECT f.id, sum(f.amount) AS total
+             |      FROM $fact f JOIN range(1, 4) r ON f.id = CAST(r.id AS INT)
+             |      GROUP BY f.id) g
+             |${joinType.sql} JOIN $dim d ON g.id = d.id
+             |""".stripMargin)
+        val optimized = query.queryExecution.optimizedPlan
+        assert(optimized.exists {
+          case join: Join if join.joinType == Inner =>
+            join.children.exists(_.exists {
+              case pushed: Join => pushed.joinType == joinType
+              case _ => false
+            })
+          case _ => false
+        }, s"Expected the semi/anti join below the inner join:\n$optimized")
+
+        val expected = if (joinType == LeftSemi) Seq(Row(1, 5L), Row(3, 11L)) else Seq(Row(2, 7L))
+        checkAnswer(query, expected)
+      }
     }
   }
 
