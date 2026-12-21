@@ -762,6 +762,8 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "FileType" -> Sized(Seq(FileType()), stringFloor),
       // Internal types that no column or expression gives an aggregate.
       "ObjectType" -> NotAnInput,
+      // collect_list and collect_set fail when they serialize a buffer of OBJECT values.
+      // Revisit this decision once OBJECT values can be aggregated.
       "SqlObjectType" -> NotAnInput)
     val discovered = concreteDataTypeClasses()
     assert(discovered.contains("UserDefinedType") && discovered.contains("StringType") &&

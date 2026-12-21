@@ -55,22 +55,23 @@ case class SqlObjectType(fields: Array[StructField]) extends DataType {
   override def defaultSize: Int = fields.map(_.dataType.defaultSize).sum
 
   override def simpleString: String = {
-    val fieldTypes = fields
-      .to(LazyList)
-      .map(field => s"${field.name}:${field.dataType.simpleString}")
     SparkStringUtils.truncatedString(
-      fieldTypes,
+      fields.toSeq,
       "object<",
       ",",
       ">",
-      SqlApiConf.get.maxToStringFields)
+      SqlApiConf.get.maxToStringFields,
+      Some((f: StructField) => s"${f.name}:${f.dataType.simpleString}"))
   }
 
   private[sql] override def simpleString(maxNumberFields: Int): String = {
-    val fieldTypes = fields
-      .to(LazyList)
-      .map(field => s"${field.name}:${field.dataType.simpleString(maxNumberFields)}")
-    SparkStringUtils.truncatedString(fieldTypes, "object<", ",", ">", maxNumberFields)
+    SparkStringUtils.truncatedString(
+      fields.toSeq,
+      "object<",
+      ",",
+      ">",
+      maxNumberFields,
+      Some((f: StructField) => s"${f.name}:${f.dataType.simpleString(maxNumberFields)}"))
   }
 
   override def catalogString: String = {

@@ -82,6 +82,18 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(emptyObject.simpleString === "object<>")
     assert(emptyObject.catalogString === "object<>")
     assert(emptyObject.sql === "OBJECT<>")
+
+    val threeFieldObject = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("b", IntegerType),
+      StructField("c", IntegerType)))
+    withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> "2") {
+      assert(threeFieldObject.simpleString === "object<a:int,b:int,... 1 more fields>")
+      assert(threeFieldObject.catalogString === "object<a:int,b:int,c:int>")
+    }
+    val nestedObject = SqlObjectType(Array(StructField("o", threeFieldObject)))
+    assert(nestedObject.simpleString(2) ===
+      "object<o:object<a:int,b:int,... 1 more fields>>")
   }
 
   test("construct with add") {
@@ -595,6 +607,10 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
   checkDefaultSize(MapType(IntegerType, StringType, true), 24)
   checkDefaultSize(MapType(IntegerType, ArrayType(DoubleType), false), 12)
   checkDefaultSize(structType, 20)
+  checkDefaultSize(
+    SqlObjectType(Array(StructField("a", IntegerType), StructField("b", LongType))),
+    12)
+  checkDefaultSize(SqlObjectType(Array.empty), 0)
   checkDefaultSize(CharType(5), 5)
   checkDefaultSize(CharType(100), 100)
   checkDefaultSize(VarcharType(5), 5)
@@ -1535,6 +1551,45 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       },
       condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
       parameters = Map("jsonType" -> "map")
+    )
+  }
+
+  test("object field has collation metadata") {
+    val json =
+      s"""
+         |{
+         |  "type": "struct",
+         |  "fields": [
+         |    {
+         |      "name": "objField",
+         |      "type": {
+         |        "type": "object",
+         |        "fields": [
+         |          {
+         |            "name": "a",
+         |            "type": "string",
+         |            "nullable": true,
+         |            "metadata": {}
+         |          }
+         |        ]
+         |      },
+         |      "nullable": true,
+         |      "metadata": {
+         |        "${DataType.COLLATIONS_METADATA_KEY}": {
+         |          "objField": "icu.UNICODE"
+         |        }
+         |      }
+         |    }
+         |  ]
+         |}
+         |""".stripMargin
+
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        DataType.fromJson(json)
+      },
+      condition = "INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+      parameters = Map("jsonType" -> "object")
     )
   }
 
