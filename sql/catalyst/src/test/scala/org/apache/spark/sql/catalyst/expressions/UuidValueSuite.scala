@@ -19,17 +19,35 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.util.UUID
 
+import scala.beans.BeanProperty
+import scala.collection.mutable
+
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, JavaTypeInference, ScalaReflection}
 import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
-import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
+import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectSet, CollectUnion}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, TypeUtils, UuidUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
+
+case class UuidHolder(id: UUID)
+
+class UuidBean {
+  @BeanProperty var id: UUID = _
+}
+
+/** A UDT that a program could register for java.util.UUID; it stores the canonical text. */
+class UuidAsStringTestUDT extends UserDefinedType[UUID] {
+  override def sqlType: DataType = StringType
+  override def serialize(obj: UUID): Any = UTF8String.fromString(obj.toString)
+  override def deserialize(datum: Any): UUID = UUID.fromString(datum.toString)
+  override def userClass: Class[UUID] = classOf[UUID]
+}
 
 class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHelper {
   private val values = Seq(
@@ -217,6 +235,66 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
       val fields = inferred.asInstanceOf[StructType].fields
       assert(fields.map(_.name).toSet == Set("leastSignificantBits", "mostSignificantBits"))
       assert(fields.forall(_.dataType == LongType))
+    }
+  }
+
+  // UDTRegistration keeps one process-wide map with no way to remove an entry, so this helper
+  // removes the test's registration through reflection when the body ends. Without it, every
+  // later suite in this JVM would infer the test UDT instead of UuidEncoder for java.util.UUID.
+  private def withUuidUdtRegistered(body: => Unit): Unit = {
+    val userClass = classOf[UUID].getName
+    assert(!UDTRegistration.exists(userClass))
+    UDTRegistration.register(userClass, classOf[UuidAsStringTestUDT].getName)
+    try body finally {
+      val udtMap = UDTRegistration.getClass.getDeclaredMethod("udtMap")
+      udtMap.setAccessible(true)
+      udtMap.invoke(UDTRegistration).asInstanceOf[mutable.Map[String, String]].remove(userClass)
+      assert(!UDTRegistration.exists(userClass))
+    }
+  }
+
+  private def fieldType(dataType: DataType): DataType =
+    dataType.asInstanceOf[StructType]("id").dataType
+
+  test("a UDT registered for java.util.UUID takes precedence over the built-in mapping") {
+    withUuidUdtRegistered {
+      Seq("false", "true").foreach { enabled =>
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+          assert(ScalaReflection.encoderFor[UUID].dataType.isInstanceOf[UuidAsStringTestUDT])
+          assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType)
+            .isInstanceOf[UuidAsStringTestUDT])
+          assert(fieldType(JavaTypeInference.encoderFor(classOf[UuidBean]).dataType)
+            .isInstanceOf[UuidAsStringTestUDT])
+          assert(Literal.create(values(2)).dataType.isInstanceOf[UuidAsStringTestUDT])
+
+          val encoder = ExpressionEncoder[UuidHolder]().resolveAndBind()
+          val serialize = encoder.createSerializer()
+          val deserialize = encoder.createDeserializer()
+          values.foreach { v =>
+            val row = serialize(UuidHolder(v))
+            assert(row.getUTF8String(0).toString == v.toString)
+            assert(deserialize(row) == UuidHolder(v))
+          }
+          assert(deserialize(serialize(UuidHolder(null))) == UuidHolder(null))
+        }
+      }
+    }
+  }
+
+  test("without a registered UDT, UUID inference follows the preview conf") {
+    assert(!UDTRegistration.exists(classOf[UUID].getName))
+    Seq("false", "true").foreach { enabled =>
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+        assert(ScalaReflection.encoderFor[UUID] == AgnosticEncoders.UuidEncoder)
+        assert(fieldType(ScalaReflection.encoderFor[UuidHolder].dataType) == UuidType)
+        val beanField = fieldType(JavaTypeInference.encoderFor(classOf[UuidBean]).dataType)
+        if (enabled.toBoolean) {
+          assert(beanField == UuidType)
+        } else {
+          assert(beanField.asInstanceOf[StructType].fieldNames.toSet ==
+            Set("leastSignificantBits", "mostSignificantBits"))
+        }
+      }
     }
   }
 
