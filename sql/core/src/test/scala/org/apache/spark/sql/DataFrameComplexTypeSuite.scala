@@ -516,10 +516,15 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
 
   test("TRY_CAST of a map whose key cast merges distinct keys into a NOT NULL field") {
     val input = "named_struct('m', map(id + 9007199254740992L, 1, 9007199254740993L, 2))"
-    val e = intercept[AnalysisException] {
-      spark.range(1).selectExpr(s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT> NOT NULL>)")
+    // No slot around the NOT NULL field can hold NULL, so the result takes it.
+    withEachCodegenMode {
+      withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        val df = spark.range(1).selectExpr(
+          s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT> NOT NULL>) AS c")
+        assert(df.schema.head.nullable)
+        checkAnswer(df, Row(null))
+      }
     }
-    assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e)
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       checkAnswer(
         spark.range(1).selectExpr(s"TRY_CAST($input AS STRUCT<m: MAP<DOUBLE, INT>>)"),

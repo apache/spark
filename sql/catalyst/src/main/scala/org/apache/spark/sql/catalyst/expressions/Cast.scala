@@ -222,8 +222,7 @@ object Cast extends QueryErrorsBase {
   // If the target data type is a complex type which can't have Null values, we should guarantee
   // that the casting between the element types won't produce Null results.
   def canTryCast(from: DataType, to: DataType): Boolean =
-    !tryCastPutsFileInNotNullSlot(from, to) && !tryCastMapFailureReachesResult(from, to) &&
-      canTryCastInternal(from, to)
+    !tryCastPutsFileInNotNullSlot(from, to) && canTryCastInternal(from, to)
 
   // Under TRY, a struct without a uri casts to a NULL FILE, so a FILE cast from a struct cannot
   // fill a slot that is not nullable, at any depth. `forceNullable` does not say so, as the other
@@ -252,9 +251,9 @@ object Cast extends QueryErrorsBase {
   // fail on a duplicate map key (see `mayFailOnDuplicateMapKey`) with every slot from it up to the
   // result declared NOT NULL. Under TRY, the failure is caught only where the slot it fills can
   // hold NULL, and otherwise reaches the nearest enclosing value that can, as the comment above
-  // `cast` says. So only such a chain makes the result NULL while `nullable`, which looks at the
-  // outermost map only, says it is not; `canTryCast` rejects it. A map key cannot hold a map.
-  private def tryCastMapFailureReachesResult(from: DataType, to: DataType): Boolean = {
+  // `cast` says. So such a chain makes the result NULL, and the TRY_CAST's `nullable` counts it,
+  // as it does for `tryUpCastCanOverflow`. A map key cannot hold a map.
+  private[sql] def tryCastMapFailureReachesResult(from: DataType, to: DataType): Boolean = {
     def failureReachesSlot(from: DataType, to: DataType): Boolean =
       mayFailOnDuplicateMapKey(from, to) || tryCastMapFailureReachesResult(from, to)
     (from, to) match {
@@ -897,10 +896,9 @@ object Cast extends QueryErrorsBase {
    * one-to-one. For keys that [[ArrayBasedMapBuilder]] can compare, a false positive costs the
    * duplicate-key check on every map the cast builds while
    * `spark.sql.legacy.castMapAllowDuplicateKeys` is false, keeps a cast holding the map cast out of
-   * DSv2 translation, and, through `mayFailOnDuplicateMapKey`, makes a TRY_CAST whose result is
-   * the map nullable and makes `canTryCast` reject a TRY_CAST that puts the map in an array
-   * element, map value or struct field declared NOT NULL when every slot around it up to the
-   * result is declared NOT NULL as well.
+   * DSv2 translation, and, through `mayFailOnDuplicateMapKey`, makes a TRY_CAST nullable whose
+   * result is the map, or holds it in an array element, map value or struct field declared NOT
+   * NULL with every slot around it up to the result declared NOT NULL as well.
    */
   private[sql] def mapKeyCastMayMergeKeys(from: DataType, to: DataType): Boolean =
     (from, to) match {
@@ -917,7 +915,8 @@ object Cast extends QueryErrorsBase {
       // A collation without binary equality makes distinct strings equal, and CHAR/VARCHAR
       // constraints pad or truncate.
       case (_, s: StringType) if !s.supportsBinaryEquality || s.constraint != NoConstraint => true
-      case (_: StringType | BooleanType | _: IntegralType, _: StringType) => false
+      // A BINARY value casts to the same bytes.
+      case (_: StringType | BooleanType | _: IntegralType | BinaryType, _: StringType) => false
       case (fromType: IntegralType, toType: IntegralType) =>
         fromType.defaultSize > toType.defaultSize
       case (ByteType | ShortType, FloatType | DoubleType) => false
@@ -925,6 +924,9 @@ object Cast extends QueryErrorsBase {
       case (fromType @ (_: IntegralType | _: DecimalType), toType: DecimalType) =>
         !toType.isWiderThan(fromType)
       case (BooleanType, _: IntegralType | FloatType | DoubleType) => false
+      // A day-time interval ending in SECOND keeps the microseconds as they are.
+      case (_: DayTimeIntervalType, to: DayTimeIntervalType)
+          if to.endField == DayTimeIntervalType.SECOND => false
       // A double has 15 significant decimal digits, so decimals of at most 15 digits convert to
       // distinct doubles. A negative scale, which `spark.sql.legacy.allowNegativeScaleOfDecimal`
       // allows, can exceed the DOUBLE range, where distinct decimals become Infinity.
@@ -953,8 +955,8 @@ object Cast extends QueryErrorsBase {
    * key, as its keys need deduplication, see `mapKeyCastNeedsDeduplication`. TRY_CAST returns NULL
    * for such a failure, also when the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to
    * MAP<DOUBLE, INT>. A nested map that fails makes NULL the nearest enclosing array element, map
-   * value or struct field that can hold NULL, as `canTryCast` rejects such a map cast when no slot
-   * up to the result can, so this does not look inside `from`. This does not read the configs
+   * value or struct field that can hold NULL, or the result, which `tryCastMapFailureReachesResult`
+   * covers, so this does not look inside `from`. This does not read the configs
    * that make the cast keep duplicate keys or the last entry, as they are read when the cast runs,
    * after nullability is fixed at analysis.
    */
@@ -1263,7 +1265,8 @@ case class Cast(
       // An up-cast that can still overflow, and the TRY cast returns NULL for it.
       case (from, to) if Cast.tryUpCastCanOverflow(from, to) => true
       case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType) ||
-        Cast.mayFailOnDuplicateMapKey(child.dataType, dataType)
+        Cast.mayFailOnDuplicateMapKey(child.dataType, dataType) ||
+        Cast.tryCastMapFailureReachesResult(child.dataType, dataType)
     }
   }
 
