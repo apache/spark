@@ -18,7 +18,8 @@
 package org.apache.spark.types.variant
 
 import java.math.{BigDecimal => JBigDecimal}
-import java.util.UUID
+import java.nio.charset.StandardCharsets
+import java.util.{Arrays, UUID}
 
 import scala.util.Random
 
@@ -140,6 +141,33 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       }
       withClue(s"$left vs $right: ") {
         checkComparison(json(left), json(right), Integer.compare(x, y))
+      }
+    }
+  }
+
+  test("fuzz: compare strings, binary values and UUIDs by unsigned bytes") {
+    val rand = new Random(42)
+    def compareBytes(x: Array[Byte], y: Array[Byte]): Int =
+      Integer.signum(Arrays.compareUnsigned(x, y))
+
+    for (i <- 0 until 300) {
+      withClue(s"iteration $i: ") {
+        val prefix = rand.nextString(rand.nextInt(32))
+        val x = prefix + rand.nextString(rand.nextInt(16))
+        val y = prefix + rand.nextString(rand.nextInt(16))
+        checkComparison(build(_.appendString(x)), build(_.appendString(y)),
+          compareBytes(x.getBytes(StandardCharsets.UTF_8), y.getBytes(StandardCharsets.UTF_8)))
+
+        val bytes = rand.nextBytes(rand.nextInt(32))
+        val a = bytes ++ rand.nextBytes(rand.nextInt(16))
+        val b = bytes ++ rand.nextBytes(rand.nextInt(16))
+        checkComparison(build(_.appendBinary(a)), build(_.appendBinary(b)), compareBytes(a, b))
+
+        val left = new UUID(rand.nextLong(), rand.nextLong())
+        val high = if (rand.nextBoolean()) left.getMostSignificantBits else rand.nextLong()
+        val right = new UUID(high, rand.nextLong())
+        checkComparison(build(_.appendUuid(left)), build(_.appendUuid(right)),
+          Integer.signum(left.toString.compareTo(right.toString)))
       }
     }
   }
