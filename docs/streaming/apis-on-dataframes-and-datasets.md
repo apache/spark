@@ -566,11 +566,13 @@ Spark can apply a condition before the watermark even when the query has it afte
 `withWatermark`, for example so that the source reads less data. This can happen to any
 deterministic condition that does not reference the event-time column: an AND-ed part of a
 filter, a part of a join condition, or a condition that Spark derives itself, such as
-`isnotnull` on the key of an inner join. It does not happen to a condition on the input of an
-outer join whose rows without a match the join returns, such as the left input of a left outer
-join. The watermark then follows only the rows that pass. For example, in
+`isnotnull` on the key of an inner join. The watermark then follows only the rows that pass. For
+example, in
 `words.withWatermark("timestamp", "10 minutes").where("word = 'dog' AND timestamp > '2026-12-01'")`,
-the watermark follows only the rows for `dog`.
+the watermark follows only the rows for `dog`. It does not happen to a part of an outer join's
+condition that reads the input whose rows without a match the join returns, such as the left
+input of a left outer join. A filter on that input, written before the join or as a `where` on its
+columns after the join, is still applied before the watermark.
 
 Such a watermark is never later than one that follows every row, so no additional rows are
 dropped as late, but output and state cleanup can be delayed. Under the default `min` policy
