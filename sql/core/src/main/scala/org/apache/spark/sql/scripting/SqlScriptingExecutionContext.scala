@@ -317,6 +317,8 @@ class SqlScriptingExecutionFrame(
   private[scripting] val scopes: ListBuffer[SqlScriptingExecutionScope] = ListBuffer.empty
   private[scripting] var firstHandlerScopeLabel: Option[String] = None
   private[scripting] var invokedFrom: Option[SqlScriptingExecutionFrame] = None
+  // The handler scope that was active in `invokedFrom` before this handler was found.
+  private[scripting] var invokerHandlerScopeLabel: Option[String] = None
   private[scripting] var setOutputParameters = true
   private[scripting] var scalarCallerVariables: Map[String, VariableReference] = Map.empty
   private[scripting] var leaveStatementInjected = false

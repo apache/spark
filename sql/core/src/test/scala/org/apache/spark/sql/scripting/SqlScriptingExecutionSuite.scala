@@ -553,6 +553,36 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     }
   }
 
+  test("a completed CONTINUE handler restores the handler scope of a running EXIT handler") {
+    // Both casts are raised in the body of the innermost EXIT handler. The CONTINUE handler that
+    // handles the first one completes while that EXIT handler is still running, so the second cast
+    // must again skip the block that declares the EXIT handler and its sibling CONTINUE handler 3.
+    // Each handler appends its own digit to the counter.
+    val sqlScript =
+      """
+        |BEGIN
+        |  DECLARE c INT DEFAULT 0;
+        |  DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT SET c = 10 * c + 1;
+        |  BEGIN
+        |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO BEGIN
+        |      DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT SET c = 10 * c + 2;
+        |      BEGIN
+        |        DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO BEGIN
+        |          SELECT CAST('bad' AS INT);
+        |          SELECT CAST('bad' AS INT);
+        |        END;
+        |        DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT SET c = 10 * c + 3;
+        |        SELECT 1 / 0;
+        |      END;
+        |    END;
+        |    SELECT 1 / 0;
+        |  END;
+        |  SELECT c;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(sqlScript, Seq(Seq(Row(22))))
+  }
+
   test("a completed CONTINUE handler skips the conditional that raised its condition") {
     val conditionals = Seq(
       "IF CAST('bad' AS INT) = 1 THEN SET c = c + 100; END IF;",

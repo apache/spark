@@ -221,10 +221,12 @@ class SqlScriptingExecution(
 
       if (lastFrame.frameType == SqlScriptingFrameType.CONTINUE_HANDLER &&
           context.frames.nonEmpty) {
-        // The handler no longer shadows the handlers of the block that declared it.
+        // Restore the handler scope that was active in the invoker before this handler was found:
+        // a handler of the same frame, which is still running below, keeps hiding its own scopes
+        // from the errors it raises.
         val invoker = lastFrame.invokedFrom.get
         if (invoker.firstHandlerScopeLabel == lastFrame.scopeLabel) {
-          invoker.firstHandlerScopeLabel = None
+          invoker.firstHandlerScopeLabel = lastFrame.invokerHandlerScopeLabel
         }
         // Only the frame directly below the handler raised the handled condition: it resumes after
         // the failed statement, skipping the conditional statement whose condition or query
@@ -291,6 +293,8 @@ class SqlScriptingExecution(
   }
 
   private def handleException(e: SparkThrowable): Unit = {
+    // The lookup replaces the handler scope of the frame whose handler it finds.
+    val handlerScopeLabels = context.frames.map(frame => frame -> frame.firstHandlerScopeLabel)
     context.findHandler(e.getCondition, e.getSqlState) match {
       case Some((handler, invoker)) =>
         val handlerFrame = new SqlScriptingExecutionFrame(
@@ -303,6 +307,8 @@ class SqlScriptingExecution(
           handler.scopeLabel
         )
         handlerFrame.invokedFrom = Some(invoker)
+        handlerFrame.invokerHandlerScopeLabel =
+          handlerScopeLabels.find(_._1 eq invoker).flatMap(_._2)
         context.frames.append(handlerFrame)
         handler.reset()
         handlerFrame.executionPlan.enterScope()
