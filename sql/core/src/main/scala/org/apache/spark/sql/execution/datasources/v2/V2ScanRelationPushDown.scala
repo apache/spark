@@ -141,7 +141,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     val mayEncodeChar = if (holder.builder.isInstanceOf[SupportsPushDownRequiredColumns]) {
       conf.charVarcharFirstClassTypes
     } else {
-      holder.relation.readPolicy.tableFirstClassTypes
+      holder.relation.readPolicy.firstClassTypes
     }
     def requiresSpark(e: Expression): Boolean = e match {
       // Neither padding nor the Row encoder changes whether the column is null.

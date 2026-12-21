@@ -364,7 +364,8 @@ class V2ExpressionBuilder(
         overlay.children
       }
       generateExpressionWithNameByChildren("OVERLAY", children, overlay.dataType, isPredicate)
-    case _: DateAdd => generateExpressionWithName("DATE_ADD", expr, isPredicate)
+    // A null-on-error DateAdd, from try_add, stays in Spark: a source's DATE_ADD may fail instead.
+    case d: DateAdd if !d.nullOnError => generateExpressionWithName("DATE_ADD", expr, isPredicate)
     case _: DateDiff => generateExpressionWithName("DATE_DIFF", expr, isPredicate)
     case _: TruncDate => generateExpressionWithName("TRUNC", expr, isPredicate)
     case Second(child, _) =>
