@@ -228,6 +228,15 @@ trait InsertIntoSQLOnlyTests
       s"Expected numInsertedRows=$numInsertedRows, got ${summary.numInsertedRows()}")
   }
 
+  private def checkInsertOutput(result: DataFrame, numInsertedRows: Long): Unit = {
+    assert(result.schema === StructType(Seq(
+      StructField("num_affected_rows", LongType, nullable = false),
+      StructField("num_inserted_rows", LongType, nullable = false))))
+    checkAnswer(
+      result.select("num_affected_rows", "num_inserted_rows"),
+      Row(numInsertedRows, numInsertedRows))
+  }
+
   protected val v2Format: String
   protected val catalogAndNamespace: String
 
@@ -310,7 +319,8 @@ trait InsertIntoSQLOnlyTests
       val t1 = s"${catalogAndNamespace}tbl"
       withTableAndData(t1) { view =>
         sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format PARTITIONED BY (id)")
-        sql(s"INSERT INTO $t1 PARTITION (id = 23) SELECT data FROM $view")
+        val result = sql(s"INSERT INTO $t1 PARTITION (id = 23) SELECT data FROM $view")
+        checkInsertOutput(result, numInsertedRows = 3)
         checkInsertMetrics(t1, numInsertedRows = 3)
         verifyTable(t1, sql(s"SELECT 23, data FROM $view"))
       }
@@ -354,7 +364,8 @@ trait InsertIntoSQLOnlyTests
           sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format PARTITIONED BY (id)")
           sql(s"INSERT INTO $t1 VALUES (2L, 'dummy'), (4L, 'also-deleted')")
           checkInsertMetrics(t1, numInsertedRows = 2)
-          sql(s"INSERT OVERWRITE TABLE $t1 SELECT * FROM $view")
+          val result = sql(s"INSERT OVERWRITE TABLE $t1 SELECT * FROM $view")
+          checkInsertOutput(result, numInsertedRows = 3)
           verifyTable(t1, Seq(
             (1, "a"),
             (2, "b"),
@@ -369,7 +380,8 @@ trait InsertIntoSQLOnlyTests
         sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format PARTITIONED BY (id)")
         sql(s"INSERT INTO $t1 VALUES (2L, 'dummy'), (4L, 'keep')")
         checkInsertMetrics(t1, numInsertedRows = 2)
-        sql(s"INSERT OVERWRITE TABLE $t1 SELECT * FROM $view")
+        val result = sql(s"INSERT OVERWRITE TABLE $t1 SELECT * FROM $view")
+        checkInsertOutput(result, numInsertedRows = 3)
         verifyTable(t1, Seq(
           (1, "a"),
           (2, "b"),

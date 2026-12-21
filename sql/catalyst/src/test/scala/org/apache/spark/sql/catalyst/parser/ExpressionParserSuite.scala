@@ -623,6 +623,14 @@ class ExpressionParserSuite extends AnalysisTest {
         + CaseWhen(Seq(($"a" > $"b", $"c".expr)), $"d".expr), $"f".expr)), $"g"))
   }
 
+  test("SPARK-62715: simple CASE does not mark a literal operand") {
+    val operand = defaultParser.parseExpression("CASE TRUE WHEN a > 0 THEN 1 END") match {
+      case CaseWhen(Seq((EqualTo(e, _), _)), _) => e
+    }
+    assert(operand eq Literal.TrueLiteral)
+    assert(operand.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND).isEmpty)
+  }
+
   test("dereference") {
     assertEqual("a.b", UnresolvedAttribute("a.b"))
     assertEqual("`select`.b", UnresolvedAttribute("select.b"))
@@ -652,12 +660,45 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("`c`.a[b]", UnresolvedAttribute("c.a").getItem($"b"))
   }
 
-  test("invalid semi-structured extract path") {
-    checkError(
-      exception = parseException("c:['']"),
-      condition = "PARSE_SYNTAX_ERROR",
-      parameters = Map("error" -> "'['']'", "hint" -> ""),
-      queryContext = Array(ExpectedContext("c:['']", 0, 5)))
+  test("semi-structured extract paths") {
+    Seq(false, true).foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+        Seq("['']", """[""]""").foreach { path =>
+          assertEqual(s"c:$path", Alias(SemiStructuredExtract($"c", "$" + path, legacy), "")())
+        }
+        // The legacy mode keeps the names of the JSON path parser, which read `['*']` as a
+        // wildcard and skipped the whitespace before a key.
+        val starAlias = if (legacy) "a" else "*"
+        assertEqual("c:a['*']",
+          Alias(SemiStructuredExtract($"c", "$.a['*']", legacy), starAlias)())
+        assertEqual("c:a['*'][0]",
+          Alias(SemiStructuredExtract($"c", "$.a['*'][0]", legacy), starAlias)())
+        assertEqual("c:a['*']['b']",
+          Alias(SemiStructuredExtract($"c", "$.a['*']['b']", legacy), "b")())
+        if (legacy) {
+          assertEqual("c:['*']", SemiStructuredExtract($"c", "$['*']", legacy))
+        } else {
+          assertEqual("c:['*']", Alias(SemiStructuredExtract($"c", "$['*']", legacy), "*")())
+        }
+        val spaceAlias = if (legacy) "key" else " key"
+        assertEqual("c:[' key']",
+          Alias(SemiStructuredExtract($"c", "$[' key']", legacy), spaceAlias)())
+        val alias = if (legacy) """a\nb""" else "a\nb"
+        assertEqual("""c:['a\nb']""",
+          Alias(SemiStructuredExtract($"c", """$['a\nb']""", legacy), alias)())
+      }
+    }
+  }
+
+  test("invalid semi-structured extract paths") {
+    Seq("[2147483648]", "['a''b']").foreach { field =>
+      val query = s"c:$field"
+      checkError(
+        exception = parseException(query),
+        condition = "PARSE_SYNTAX_ERROR",
+        parameters = Map("error" -> s"'$field'", "hint" -> ""),
+        queryContext = Array(ExpectedContext(query, 0, query.length - 1)))
+    }
   }
 
   test("parenthesis") {
@@ -843,6 +884,51 @@ class ExpressionParserSuite extends AnalysisTest {
         fragment = "GEO '(10,-6)'",
         start = 0,
         stop = 12))
+  }
+
+  test("SPARK-59182: typed literals trim the characters that String.trim removes") {
+    import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
+
+    val localDateTime = LocalDateTime.of(2016, 3, 11, 20, 54)
+    val localDateTimeWithNanos = localDateTime.withNano(123456789)
+    withSQLConf(
+      SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq(
+        ("DATE", "2016-03-11", Literal(Date.valueOf("2016-03-11"))),
+        ("TIME", "20:54:00", Literal(LocalTime.of(20, 54))),
+        ("TIME", "20:54:00.123456789",
+          Literal.create(LocalTime.of(20, 54, 0, 123456789), TimeType(9))),
+        ("TIMESTAMP", "2016-03-11 20:54:00", Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00",
+          Literal(localDateTime.toInstant(ZoneOffset.UTC))),
+        ("TIMESTAMP_LTZ", "2016-03-11 20:54:00.123456789",
+          Literal(
+            instantToNanosVal(localDateTimeWithNanos.toInstant(ZoneOffset.UTC)),
+            TimestampLTZNanosType(9))),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00", Literal(localDateTime)),
+        ("TIMESTAMP_NTZ", "2016-03-11 20:54:00.123456789",
+          Literal(localDateTimeToNanosVal(localDateTimeWithNanos), TimestampNTZNanosType(9))),
+        ("INTERVAL", "1 year 2 month", Literal(Period.of(1, 2, 0))),
+        ("INTERVAL", "1 day 2 hour", Literal.create(Duration.ofHours(26), DT(DT.DAY, DT.HOUR)))
+      ).foreach { case (valueType, value, expected) =>
+        // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
+        assertEqual(valueType + " '\u0001 " + value + "\t'", expected)
+
+        // DEL (U+007F) is not trimmed, so the value is malformed.
+        Seq("\u007F" + value, value + "\u007F").foreach { input =>
+          val sqlText = valueType + " '" + input + "'"
+          checkError(
+            exception = parseException(sqlText),
+            condition = "INVALID_TYPED_LITERAL",
+            sqlState = "42604",
+            parameters = Map(
+              "valueType" -> ("\"" + valueType + "\""),
+              "value" -> ("'" + input + "'")),
+            context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
+        }
+      }
+    }
   }
 
   test("literals") {

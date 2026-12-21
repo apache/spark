@@ -760,6 +760,99 @@ class TaskSetManagerSuite
     assert(manager.successful(taskIndex))
   }
 
+  test("SPARK-59138: task doesn't rerun on executor lost for a reliably-stored shuffle") {
+    sc = new SparkContext("local", "test")
+    sched = new FakeTaskScheduler(sc)
+    val backend = mock(classOf[SchedulerBackend])
+    doNothing().when(backend).reviveOffers()
+    sched.initialize(backend)
+
+    sched.addExecutor("exec0", "host0")
+
+    val mapOutputTracker = sc.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+    mapOutputTracker.registerShuffle(0, 2, 0, isReliablyStored = true)
+
+    val taskSet = FakeTask.createShuffleMapTaskSet(2, 0, 0,
+      Seq(TaskLocation("host0", "exec0")), Seq(TaskLocation("host1", "exec1")))
+    sched.submitTasks(taskSet)
+    val manager = sched.taskSetManagerForAttempt(0, 0).get
+
+    val taskDesc = manager.resourceOffer("exec0", "host0", PROCESS_LOCAL)._1
+    assert(taskDesc.isDefined)
+    val taskIndex = taskDesc.get.index
+    val taskId = taskDesc.get.taskId
+    manager.handleSuccessfulTask(taskId, createTaskResult(taskId.toInt))
+    mapOutputTracker.registerMapOutput(0, taskIndex,
+      MapStatus(BlockManagerId("exec0", "host0", 8848), Array(1024), taskId))
+
+    // Reliably-stored shuffle: losing exec0 must not rerun the map task.
+    manager.executorLost("exec0", "host0", ExecutorDecommission())
+    assert(manager.successful(taskIndex))
+  }
+
+  test("SPARK-59138: task reruns on executor lost for an explicitly unreliable shuffle") {
+    // Global flag on, but this shuffle is explicitly unreliable, so losing exec0 must rerun the
+    // map task.
+    val conf = new SparkConf().set(config.SHUFFLE_IO_PLUGIN_CLASS.key,
+      classOf[TestShuffleDataIOWithReliableStorage].getName)
+      .set(config.LOCALITY_WAIT.key, "0")
+    sc = new SparkContext("local", "test", conf)
+    assert(sc.shuffleDriverComponents.supportsReliableStorage())
+    sched = new FakeTaskScheduler(sc)
+    val backend = mock(classOf[SchedulerBackend])
+    doNothing().when(backend).reviveOffers()
+    sched.initialize(backend)
+
+    var resubmittedTasks = 0
+    val dagScheduler = new FakeDAGScheduler(sc, sched) {
+      override def taskEnded(
+          task: Task[_],
+          reason: TaskEndReason,
+          result: Any,
+          accumUpdates: Seq[AccumulatorV2[_, _]],
+          metricPeaks: Array[Long],
+          taskInfo: TaskInfo): Unit = {
+        super.taskEnded(task, reason, result, accumUpdates, metricPeaks, taskInfo)
+        reason match {
+          case Resubmitted => resubmittedTasks += 1
+          case _ =>
+        }
+      }
+    }
+    sched.dagScheduler.stop()
+    sched.setDAGScheduler(dagScheduler)
+
+    sched.addExecutor("exec0", "host0")
+
+    val mapOutputTracker = sc.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+    mapOutputTracker.registerShuffle(0, 2, 0, isReliablyStored = false)
+
+    val taskSet = FakeTask.createShuffleMapTaskSet(2, 0, 0,
+      Seq(TaskLocation("host0", "exec0")), Seq(TaskLocation("host1", "exec1")))
+    sched.submitTasks(taskSet)
+    val manager = sched.taskSetManagerForAttempt(0, 0).get
+
+    val taskDesc = manager.resourceOffer("exec0", "host0", PROCESS_LOCAL)._1
+    assert(taskDesc.isDefined)
+    val taskIndex = taskDesc.get.index
+    val taskId = taskDesc.get.taskId
+    manager.handleSuccessfulTask(taskId, createTaskResult(taskId.toInt))
+    mapOutputTracker.registerMapOutput(0, taskIndex,
+      MapStatus(BlockManagerId("exec0", "host0", 8848), Array(1024), taskId))
+    assert(manager.successful(taskIndex))
+
+    manager.executorLost("exec0", "host0", ExecutorDecommission())
+    // The map task is un-succeeded, a Resubmitted notification is sent to the DAGScheduler, and the
+    // now-pending task is re-offered on a replacement executor.
+    assert(!manager.successful(taskIndex))
+    assert(resubmittedTasks === 1)
+    sched.addExecutor("exec2", "host2")
+    manager.executorAdded()
+    val replacementDesc = manager.resourceOffer("exec2", "host2", ANY)._1
+    assert(replacementDesc.isDefined)
+    assert(replacementDesc.get.index === taskIndex)
+  }
+
   test("SPARK-32653: Decommissioned host should not be used to calculate locality levels") {
     sc = new SparkContext("local", "test")
     sched = new FakeTaskScheduler(sc)
@@ -3111,6 +3204,18 @@ class TaskSetManagerSuite
   test("pipelined task set counts an executor-loss failure that would normally be uncounted") {
     sc = new SparkContext("local", "test")
     sched = new FakeTaskScheduler(sc, ("exec1", "host1"))
+    var reportedException: Option[Throwable] = None
+    val dagScheduler = new FakeDAGScheduler(sc, sched) {
+      override def taskSetFailed(
+          taskSet: TaskSet,
+          reason: String,
+          exception: Option[Throwable]): Unit = {
+        reportedException = exception
+        super.taskSetFailed(taskSet, reason, exception)
+      }
+    }
+    sched.dagScheduler.stop()
+    sched.setDAGScheduler(dagScheduler)
     val taskSet = pipelinedTaskSet()
     val clock = new ManualClock
     clock.advance(1)
@@ -3120,11 +3225,12 @@ class TaskSetManagerSuite
     assert(offerResult.isDefined)
     // ExecutorLostFailure with exitCausedByApp=false is normally NOT counted toward task failures,
     // so a non-pipelined task set would not abort. For a pipelined task set it counts, so the
-    // single failure aborts the group.
+    // single failure aborts the group with PipelinedGroupLostException.
     manager.handleFailedTask(offerResult.get.taskId, TaskState.FINISHED,
       ExecutorLostFailure("exec1", exitCausedByApp = false, reason = None))
     assert(sched.taskSetsFailed.contains(taskSet.id),
       "a pipelined task set must count executor loss and abort")
+    assert(reportedException.exists(_.isInstanceOf[PipelinedGroupLostException]))
   }
 
   // A kill or a denied commit is not counted for a regular task set, so its task is retried. A
