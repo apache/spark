@@ -17,12 +17,17 @@
 
 package org.apache.spark.sql.catalyst.plans.logical
 
+import java.util.Locale
+
+import scala.collection.mutable
+
 import org.apache.spark.sql.catalyst.{AliasIdentifier, InternalRow, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, AnsiStringPromotionTypeCoercion, AnsiTypeCoercion, MultiInstanceRelation, Resolver, TypeCoercion, TypeCoercionBase, UnresolvedException, UnresolvedUnaryNode, WidenStatefulOpNullability}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TypedImperativeAggregate}
+import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, ShufflePartitionIdPassThrough, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -313,6 +318,11 @@ case class DataFrameDropColumns(dropList: Seq[Expression], child: LogicalPlan) e
  *                             only in the exploded data and not in the original array. before this
  *                             optimization the array got duplicated for each of its elements,
  *                             causing O(n^^2) memory consumption. (see [SPARK-21657])
+ *                             The analyzer sets it for the Generate of GAP FILL, whose generator
+ *                             is `GapFillRows`, so that only the PARTITION BY columns pass
+ *                             through: each row that GAP FILL adds is joined with the passed
+ *                             columns of the input row it is made from. A rule that recomputes it
+ *                             must still pass only the PARTITION BY columns through.
  * @param outer when true, each input row will be output at least once, even if the output of the
  *              given `generator` is empty.
  * @param qualifier Qualifier for the attributes of generator(UDTF)
@@ -506,17 +516,196 @@ object Union {
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
+    val mergeVarchar = mergesVarcharTypes(SQLConf.get)
+    // A declared type parses the same way for every column of one call, so parse it only once.
+    val parsedTypes = mutable.HashMap.empty[String, Option[DataType]]
     childOutputs.transpose.map { attrs =>
       val firstAttr = attrs.head
       val nullable = attrs.exists(_.nullable)
       val newDt = attrs.map(_.dataType).reduce(StructType.unionLikeMerge)
-      if (firstAttr.dataType == newDt) {
+      val merged = if (firstAttr.dataType == newDt) {
         firstAttr.withNullability(nullable)
       } else {
         AttributeReference(firstAttr.name, newDt, nullable, firstAttr.metadata)(
           firstAttr.exprId, firstAttr.qualifier)
       }
+      if (mergeVarchar) mergeVarcharTypes(attrs, merged, parsedTypes) else merged
     }
+  }
+
+  /**
+   * Whether a union merges the declared VARCHAR types of its children. VARCHAR is a STRING whose
+   * declared type is in its metadata only in the default mode. With first-class CHAR/VARCHAR
+   * types the declared types are data types, which the merge leaves alone.
+   */
+  def mergesVarcharTypes(conf: SQLConf): Boolean =
+    !conf.getConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH) &&
+      !conf.charVarcharFirstClassTypes
+
+  /**
+   * The metadata to keep on the cast that union type coercion adds to a child's column, or None.
+   * A cast that changes only nullability keeps the column's values, so it keeps the declared type
+   * and the union keys that the merge reads. Without them a column that needs no other change
+   * would lose its declared type only because another column of the union needs a cast, and the
+   * optimizer, which later removes such a cast, would give the union a different declared type.
+   */
+  def coercionCastMetadata(attr: Attribute, targetType: DataType): Option[Metadata] = {
+    import CharVarcharUtils._
+    val keys = Seq(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, UNION_FIRST_SELECT_TYPE_METADATA_KEY,
+      UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+    if (mergesVarcharTypes(SQLConf.get) &&
+        attr.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
+        DataType.equalsIgnoreNullability(attr.dataType, targetType)) {
+      val builder = new MetadataBuilder()
+      keys.filter(attr.metadata.contains).foreach { key =>
+        if (key == UNION_VARCHAR_NOT_WIDENED_METADATA_KEY) {
+          builder.putBoolean(key, attr.metadata.getBoolean(key))
+        } else {
+          builder.putString(key, attr.metadata.getString(key))
+        }
+      }
+      Some(builder.build())
+    } else {
+      None
+    }
+  }
+
+  /**
+   * The output of a union takes the metadata of its first child, which holds the declared type
+   * of a CHAR or VARCHAR column. When every SELECT of the union declares a VARCHAR type, and the
+   * declared types differ only in VARCHAR lengths, this gives the output the widest length at
+   * each position. Otherwise, for example when a SELECT returns a STRING, a CHAR or a NULL
+   * literal, the output keeps the first SELECT's declared type, as before.
+   *
+   * SQL and Spark Connect build `a UNION ALL b UNION ALL c` as nested unions, while classic
+   * `Dataset.union` and CombineUnions build one union, so the result must not depend on the
+   * nesting. A union's output carries two internal keys for an enclosing union: the first
+   * SELECT's declared type when the merge widened it, which an enclosing union that cannot widen
+   * restores, and a mark when the merge could not widen, which makes an enclosing union keep the
+   * first SELECT's declared type too.
+   *
+   * TODO: Tables and views created from a union store only its declared type, so a
+   * union over them widens it even when it came from a union that could not widen. A Data
+   * Source V2 write of a widened union always checks the lengths, so such a union cannot store
+   * longer values, see V2WriteCommand.areCompatible.
+   */
+  private def mergeVarcharTypes(
+      attrs: Seq[Attribute],
+      merged: Attribute,
+      parsedTypes: mutable.Map[String, Option[DataType]]): Attribute = {
+    import CharVarcharUtils._
+    // The union keys are set only together with a declared type, so a column without any
+    // declared type, the common case, has nothing to merge.
+    if (!attrs.exists(_.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))) {
+      return merged
+    }
+    val declared = attrs.map(a => getRawTypeString(a.metadata))
+    val distinct = declared.distinct
+    val notWidened = attrs.exists(_.metadata.contains(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY))
+    if (!notWidened && distinct.size == 1) {
+      // The same declared type in every child: the first child's metadata is right.
+      return merged
+    }
+    val first = attrs.head.metadata
+    val firstSelect = if (first.contains(UNION_FIRST_SELECT_TYPE_METADATA_KEY)) {
+      Some(first.getString(UNION_FIRST_SELECT_TYPE_METADATA_KEY))
+    } else {
+      declared.head
+    }
+    def hasVarchar(t: String): Boolean = t.toLowerCase(Locale.ROOT).contains("varchar")
+    val widest = if (notWidened || !distinct.forall(_.exists(hasVarchar))) {
+      None
+    } else {
+      widestVarcharType(distinct.flatten, merged.dataType, parsedTypes)
+    }
+    val builder = new MetadataBuilder().withMetadata(first)
+      .remove(UNION_FIRST_SELECT_TYPE_METADATA_KEY)
+      .remove(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+    (widest, firstSelect) match {
+      case (Some(w), Some(t)) if w.catalogString != t =>
+        builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, w.catalogString)
+          .putString(UNION_FIRST_SELECT_TYPE_METADATA_KEY, t)
+      case (_, Some(t)) =>
+        builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, t)
+        if (widest.isEmpty && hasVarchar(t)) {
+          builder.putBoolean(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY, true)
+        }
+      case (_, None) =>
+        builder.remove(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)
+    }
+    val metadata = builder.build()
+    if (metadata == merged.metadata) merged else merged.withMetadata(metadata)
+  }
+
+  // A top-level VARCHAR without a collation, as catalogString writes it.
+  private val PLAIN_VARCHAR = "varchar\\((\\d+)\\)".r
+
+  /**
+   * The widest of the given distinct declared types, in the order of the children, or None if
+   * they cannot be widened to one type. Plain top-level VARCHAR types, the common case, need no
+   * parsing, because the union's output is computed again for each union node that analysis and
+   * optimization create, and on every read when spark.sql.lazySetOperatorOutput.enabled is false;
+   * other types are parsed once per merge call. The widest type must be the union output's data
+   * type once CHAR/VARCHAR are replaced with STRING, which also rejects a type that the parser
+   * reads differently in this session, such as a TIMESTAMP field under
+   * spark.sql.timestampType=TIMESTAMP_NTZ.
+   *
+   * TODO: Declared types other than plain VARCHAR are parsed again for each union node that
+   * analysis and optimization create, which slows the analysis of long union chains over nested
+   * or collated VARCHAR types. Merging declared strings that differ only in their VARCHAR lengths
+   * without the parser, or caching parsed types by the string and the settings the type parser
+   * reads, such as spark.sql.timestampType, would avoid it.
+   */
+  private def widestVarcharType(
+      declared: Seq[String],
+      outputType: DataType,
+      parsedTypes: mutable.Map[String, Option[DataType]]): Option[DataType] = {
+    val plainLengths = declared.collect { case PLAIN_VARCHAR(n) => n.toInt }
+    val widest = if (plainLengths.length == declared.length) {
+      Some(VarcharType(plainLengths.max))
+    } else {
+      val parsed = declared.map { t =>
+        parsedTypes.getOrElseUpdate(t, try {
+          Some(CatalystSqlParser.parseDataType(t))
+        } catch {
+          // catalogString leaves struct field names unquoted, so names with special characters
+          // (for example `a.b`) cannot be parsed back.
+          case _: ParseException => None
+        })
+      }
+      parsed.reduce { (a, b) =>
+        for (x <- a; y <- b; wider <- widerVarcharType(x, y)) yield wider
+      }
+    }
+    widest.filter { wider =>
+      DataType.equalsIgnoreNullability(
+        CharVarcharUtils.replaceCharVarcharWithString(wider), outputType)
+    }
+  }
+
+  /**
+   * The type with the widest VARCHAR length of two declared types, or None. At each VARCHAR
+   * position it takes the larger length when both types have the same effective collation there.
+   * It pairs struct fields by position and keeps the first type's field names, combines the
+   * nullability of array elements, map values and struct fields, and returns None when any other
+   * part differs.
+   */
+  private def widerVarcharType(a: DataType, b: DataType): Option[DataType] = (a, b) match {
+    case (x: VarcharType, y: VarcharType) if x.collationId == y.collationId =>
+      Some(if (x.length >= y.length) x else x.copy(length = y.length))
+    case (ArrayType(e1, n1), ArrayType(e2, n2)) =>
+      widerVarcharType(e1, e2).map(ArrayType(_, n1 || n2))
+    case (MapType(k1, v1, n1), MapType(k2, v2, n2)) =>
+      for (k <- widerVarcharType(k1, k2); v <- widerVarcharType(v1, v2))
+        yield MapType(k, v, n1 || n2)
+    case (StructType(f1), StructType(f2)) if f1.length == f2.length =>
+      val fields = f1.zip(f2).map { case (x, y) =>
+        widerVarcharType(x.dataType, y.dataType).map(dt =>
+          x.copy(dataType = dt, nullable = x.nullable || y.nullable))
+      }
+      if (fields.forall(_.isDefined)) Some(StructType(fields.flatten)) else None
+    case _ if a == b => Some(a)
+    case _ => None
   }
 }
 
@@ -2342,8 +2531,55 @@ abstract class RepartitionOperation extends UnaryNode {
   def numPartitions: Int
   override final def maxRows: Option[Long] = child.maxRows
   override def output: Seq[Attribute] = child.output
-  final override val nodePatterns: Seq[TreePattern] = Seq(REPARTITION_OPERATION)
+  final override val nodePatterns: Seq[TreePattern] =
+    Seq(REPARTITION_OPERATION) ++ nodePatternsInternal()
+
+  // Subclasses can override this function to provide more TreePatterns.
+  def nodePatternsInternal(): Seq[TreePattern] = Seq()
+
   def partitioning: Partitioning
+}
+
+/**
+ * Generator for unique Repartition IDs within a query, used to correlate the references of a
+ * plan-reuse repartition so they can be materialized once and shared (see
+ * [[PlanReusableRepartition]]).
+ */
+object RepartitionIdGenerator {
+  private val curId = new java.util.concurrent.atomic.AtomicLong(1)
+  def newRepartitionId: Long = curId.getAndIncrement()
+}
+
+/**
+ * A trait for repartition operations that support plan reuse. A repartition marked for plan reuse
+ * carries a nonzero id that every copy of the same shared body keeps, used to guarantee exchange
+ * reuse across references. [[RepartitionByExpression]] is the only implementation, and
+ * `ReplaceCTERefWithRepartition` assigns ids only for `forceSkipInline` CTE definitions whose body
+ * the lowered plan holds two or more copies of, for definitions whose deterministic body equals
+ * such a sealed body, and for definitions, deterministic or not, that the body of such a sealed,
+ * unpinned forced definition only selects and that the plan also reads outside that body (see
+ * `ReplaceCTERefWithRepartition` for when the last two are not sealed);
+ * `ReplaceRepartitionWithCTEReuse` then seals those copies into `CTEReuseRelation` nodes, planned
+ * as `CTEReuseExchange`.
+ */
+trait PlanReusableRepartition extends RepartitionOperation {
+  /**
+   * Identifier of the shared body this repartition belongs to, used for plan reuse: every copy of
+   * one body (for example every reference of one CTE definition) carries the same id.
+   * A value of 0 indicates this repartition is not used for plan reuse.
+   */
+  def repartitionId: Long
+
+  /**
+   * Whether this repartition is used for plan reuse (today only for sealed CTE definitions).
+   * True when repartitionId is non-zero.
+   */
+  def isForPlanReuse: Boolean = repartitionId != 0L
+
+  /**
+   * Creates a copy of this repartition with a new id.
+   */
+  def withRepartitionId(newId: Long): PlanReusableRepartition
 }
 
 /**
@@ -2419,8 +2655,9 @@ case class RepartitionByExpression(
     partitionExpressions: Seq[Expression],
     child: LogicalPlan,
     optNumPartitions: Option[Int],
-    optAdvisoryPartitionSize: Option[Long] = None)
-  extends RepartitionOperation with HasPartitionExpressions {
+    optAdvisoryPartitionSize: Option[Long] = None,
+    id: Long = 0)
+  extends RepartitionOperation with HasPartitionExpressions with PlanReusableRepartition {
 
   require(optNumPartitions.isEmpty || optAdvisoryPartitionSize.isEmpty)
 
@@ -2433,6 +2670,24 @@ case class RepartitionByExpression(
   }
 
   override def shuffle: Boolean = true
+
+  // Implement PlanReusableRepartition by delegating to `id`.
+  override def repartitionId: Long = id
+
+  // PLAN_REUSE_REPARTITION lets the CTE reuse rules skip a plan with no plan-reuse repartition.
+  override def nodePatternsInternal(): Seq[TreePattern] =
+    if (id != 0L) Seq(PLAN_REUSE_REPARTITION) else Seq()
+
+  override def withRepartitionId(newId: Long): RepartitionByExpression = this.copy(id = newId)
+
+  // The plan-reuse `id` is an internal correlation field consumed by
+  // ReplaceRepartitionWithCTEReuse. It is left out of the string arguments so that a repartition
+  // without a plan-reuse id, which is every repartition outside a sealed CTE, renders as before,
+  // and plan strings such as EXPLAIN output and golden files are unaffected by the new field. A
+  // sealed CTE's plans still print its plan-reuse id, as the cteId of CTEReuseRelation and
+  // CTEReuseExchange and in the LOCAL_SHUFFLE_FOR_CTE shuffle origin, so their plan strings vary
+  // across runs.
+  override def stringArgs: Iterator[Any] = super.stringArgs.toArray.dropRight(1).iterator
 
   override protected def withNewChildInternal(newChild: LogicalPlan): RepartitionByExpression =
     copy(child = newChild)
@@ -2712,6 +2967,15 @@ object LateralJoin {
  * @param requiresSortMergeAsOfJoin Execution strategy selected during analysis.
  * @param orderExpression Fallback distance; sort-merge joins do not compute one.
  * @param evalContext Arithmetic settings captured when the join is constructed.
+ * @param fromDataFrameUsingColumns Whether the batch path of a DataFrame join on column names
+ *                                  built this join, so the [[Project]] above it returns one
+ *                                  column per name. A DataFrame join on column names with a
+ *                                  streaming side, or built with
+ *                                  spark.sql.legacy.asOfJoin.keepBothUsingColumns, is not
+ *                                  marked, and `AsOfJoin.keepBothUsingColumns` clears the mark
+ *                                  of each join it restores. The canonical form leaves the mark
+ *                                  out, so it is read on the analyzed plan, before a cache
+ *                                  replaces any part of it.
  */
 case class AsOfJoin(
     left: LogicalPlan,
@@ -2730,13 +2994,29 @@ case class AsOfJoin(
     requiresSortMergeAsOfJoin: Boolean = false,
     allowExactMatches: Boolean = true,
     orderExpression: Option[Expression] = None,
-    evalContext: NumericEvalContext = NumericEvalContext.fromSQLConf(SQLConf.get))
+    evalContext: NumericEvalContext = NumericEvalContext.fromSQLConf(SQLConf.get),
+    fromDataFrameUsingColumns: Boolean = false)
     extends BinaryNode {
 
   require(Seq(Inner, LeftOuter).contains(joinType),
     s"Unsupported as-of join type $joinType")
 
   override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
+
+  // The mark changes neither the rows nor the columns of the join, so it does not keep a SQL ASOF
+  // JOIN USING and the same DataFrame join on column names from sharing a cache. Once the match
+  // condition is materialized, `asOfCondition` says whether exact matches count, so the canonical
+  // form leaves out `allowExactMatches` as well; a SQL join keeps it true even for `>` and `<`.
+  // With the sort-merge as-of join off, the batch DataFrame join takes another execution
+  // strategy, so the two still do not share one.
+  override protected def doCanonicalize(): LogicalPlan = {
+    val join = super.doCanonicalize().asInstanceOf[AsOfJoin]
+    val materialized = join.matchLeftOperand.isEmpty && join.matchOperator.isEmpty &&
+      join.matchRightOperand.isEmpty
+    join.copy(
+      fromDataFrameUsingColumns = false,
+      allowExactMatches = materialized || join.allowExactMatches)
+  }
 
   override def output: Seq[Attribute] =
     AsOfJoin.computeOutput(joinType, left.output, right.output)
@@ -2814,6 +3094,244 @@ object AsOfJoin extends PredicateHelper {
     val residual = residuals.reduceOption(And)
     (leftKeys.toSeq, rightKeys.toSeq, residual)
   }
+
+  /**
+   * Gives each DataFrame join on column names the output it had before Spark 4.4: the key column
+   * of both sides. It removes the [[Project]] above the join that returns one column per name, so
+   * the operators above see the whole join output. A streaming query does this when its
+   * checkpoint was written with that output, so the state of its operators keeps its schema.
+   * The plan keeps its own output, so a sink still gets the columns of the DataFrame. Returns why
+   * instead when it cannot do this safely, and then the plan must stay as it is.
+   *
+   * The operators above a join get both key columns only up to the first one with its own column
+   * list, such as a select, withColumn, drop, withColumnRenamed, toDF, selectExpr or a regular
+   * join on column names, since that list has one column per name. A step that names a key of
+   * the right side through its DataFrame, such as a filter on `quotes("sym")` or a join condition
+   * with it, does not stop them: the analyzer adds that key to the Project with one column per
+   * name and puts a Project above the step that drops it again, and this removes that Project
+   * too when no other Project is between the step and the join. A stream-stream join above
+   * the join can still store one key column: as the plan keeps its own output, the optimizer
+   * prunes the key columns given back that nothing above that join reads. When one join of the
+   * plan is under a union, INTERSECT, EXCEPT or CTE, no join of the plan gets both key columns
+   * back. A plan without a DataFrame join on column names is returned as it is.
+   */
+  def keepBothUsingColumns(plan: LogicalPlan): Either[String, LogicalPlan] =
+    restoreUsingJoins(plan, None)
+
+  /**
+   * Like `keepBothUsingColumns(plan)`, but gives both key columns back only to the joins that
+   * give back one of `keyColumns`, as [[keyColumnsGivenBack]] finds them, and to the joins above
+   * those, whose Project with one column per name would otherwise drop the columns given back
+   * below it. It also gives both key columns back to a join whose hidden right key is dropped by
+   * the same Project as a key of a restored join, such as the Project the analyzer puts above one
+   * filter that names hidden right keys of two joins through their DataFrames, since that
+   * Project is removed only when all of its joins are restored; a cache entry built from the
+   * DataFrame of such a join then no longer matches it either. Every other join keeps its Project
+   * with one column per name and its mark, so a cache entry of the same join still matches it.
+   * The checks that keep the plan as it is still look at every join of the plan.
+   */
+  def keepBothUsingColumns(
+      plan: LogicalPlan,
+      keyColumns: AttributeSet): Either[String, LogicalPlan] =
+    restoreUsingJoins(plan, Some(keyColumns))
+
+  // TODO(SPARK-62246): when two steps name the same key of the right side through its DataFrame,
+  // one above the other, such as two filters on quotes("sym"), the analyzer also adds that key to
+  // the Project it put above the lower step, which then looks like a select of the user, so the
+  // key stays hidden and such a query still keeps one key column.
+  private def restoreUsingJoins(
+      plan: LogicalPlan,
+      keyColumns: Option[AttributeSet]): Either[String, LogicalPlan] = {
+    // The Project only moves columns and drops keys of the right side, so every reference above
+    // stays valid, and the operators above get just those keys back. It keeps a key when a
+    // parent selects it.
+    def isUsingProject(p: Project, join: AsOfJoin): Boolean = {
+      p.projectList.forall(e => e.isInstanceOf[Attribute] && p.child.outputSet.contains(e)) &&
+        droppedColumns(p).forall(rightKeys(join).contains)
+    }
+    // A union, INTERSECT, EXCEPT and a CTE reference match columns by position, so new columns
+    // below them can move values to other columns.
+    def underPositionalMatch(p: LogicalPlan, under: Boolean): Boolean = p match {
+      case j: AsOfJoin if j.fromDataFrameUsingColumns && under => true
+      case _ =>
+        val childrenUnder = under || (p match {
+          case _: Union | _: SetOperation | _: CTERelationDef => true
+          case _ => false
+        })
+        p.children.exists(underPositionalMatch(_, childrenUnder))
+    }
+    val joins = markedJoins(plan)
+    lazy val projects = usingProjects(plan)
+    if (joins.isEmpty) {
+      scala.util.Right(plan)
+    } else if (underPositionalMatch(plan, under = false)) {
+      scala.util.Left(
+        "a join is under a union, INTERSECT, EXCEPT or CTE, which match columns by position")
+    } else if (!projects.forall { case (p, j) => isUsingProject(p, j) }) {
+      scala.util.Left("a Project above a join drops more than the keys of the right side")
+    } else if (!joins.forall(j => projects.exists(_._2 eq j))) {
+      scala.util.Left("a join has no Project with one column per name above it")
+    } else {
+      // Judged on the analyzed plan, before any Project is removed: a select of the user that
+      // drops nothing here would drop a key column given back once the Project below it is gone.
+      val oneKey = oneKeyProjects(projects)
+      val hiding = keyHidingProjects(plan, oneKey)
+      def isRestored(restore: Seq[AsOfJoin], j: AsOfJoin): Boolean = restore.exists(_ eq j)
+      val toRestore = keyColumns match {
+        case None => joins
+        case Some(keys) =>
+          // A join above a restored one lists the columns that the join below had with one
+          // column per name, and a Project that hides keys of several joins is removed only when
+          // all of them are restored, so both are restored too.
+          @scala.annotation.tailrec
+          def close(restore: Seq[AsOfJoin]): Seq[AsOfJoin] = {
+            val more = joins.filter { j =>
+              !isRestored(restore, j) && (
+                restore.exists(r => j.children.exists(_.exists(_ eq r))) ||
+                  hiding.exists { case (_, hidden) =>
+                    hidden.exists(_ eq j) && hidden.exists(isRestored(restore, _))
+                  })
+            }
+            if (more.isEmpty) restore else close(restore ++ more)
+          }
+          close(joins.filter(j => keysGivenBack(j, projects, hiding).exists(keys.contains)))
+      }
+      val toRemove = oneKey.collect { case (p, j) if isRestored(toRestore, j) => p } ++
+        hiding.collect { case (p, hidden) if hidden.forall(isRestored(toRestore, _)) => p }
+      def restore(p: LogicalPlan): LogicalPlan = p match {
+        case proj: Project if toRemove.exists(_ eq proj) => restore(proj.child)
+        case j: AsOfJoin if isRestored(toRestore, j) =>
+          val unmarked = j.copy(
+            left = restore(j.left), right = restore(j.right), fromDataFrameUsingColumns = false)
+          unmarked.copyTagsFrom(j)
+          unmarked
+        case _ => p.withNewChildren(p.children.map(restore))
+      }
+      val restored = restore(plan)
+      // A sink, such as foreachBatch, reads the rows with the schema of the DataFrame.
+      if (!restored.resolved) {
+        scala.util.Left("the plan does not resolve with both key columns")
+      } else if (restored.output.map(_.exprId) == plan.output.map(_.exprId)) {
+        scala.util.Right(restored)
+      } else if (plan.output.forall(restored.outputSet.contains)) {
+        scala.util.Right(Project(plan.output, restored))
+      } else {
+        scala.util.Left("the plan loses columns with both key columns")
+      }
+    }
+  }
+
+  /**
+   * The key columns of the right side that `keepBothUsingColumns` gives back to the operators
+   * above the joins of `plan`: the columns that the [[Project]] with one column per name above
+   * each join drops, and the keys of the right side that it lists only because a step above
+   * names them through the DataFrame of the right side, where the Project that the analyzer put
+   * above that step drops them again. They keep their attributes in the plan that it returns.
+   */
+  def keyColumnsGivenBack(plan: LogicalPlan): AttributeSet = {
+    val joins = markedJoins(plan)
+    if (joins.isEmpty) {
+      AttributeSet.empty
+    } else {
+      val projects = usingProjects(plan)
+      val hiding = keyHidingProjects(plan, oneKeyProjects(projects))
+      joins.map(keysGivenBack(_, projects, hiding)).foldLeft(AttributeSet.empty)(_ ++ _)
+    }
+  }
+
+  // The keys of the right side of `join` that its Projects with one column per name drop, or
+  // that a Project of `hiding` drops above them.
+  private def keysGivenBack(
+      join: AsOfJoin,
+      projects: Seq[(Project, AsOfJoin)],
+      hiding: Seq[(Project, Seq[AsOfJoin])]): AttributeSet = {
+    val keys = rightKeys(join)
+    AttributeSet(projects.collect { case (p, j) if j eq join => droppedColumns(p) }.flatten) ++
+      AttributeSet(hiding.collect {
+        case (p, hidden) if hidden.exists(_ eq join) =>
+          p.child.output.filter(a => keys.contains(a) && !p.outputSet.contains(a))
+      }.flatten)
+  }
+
+  // The keys of the right side of a join on column names.
+  private def rightKeys(join: AsOfJoin): AttributeSet =
+    join.condition.map(_.references.intersect(join.right.outputSet)).getOrElse(AttributeSet.empty)
+
+  // Each Project above a DataFrame join on column names that returns one column per name, with
+  // the join: the Project with one column per name, and the Projects between it and the join
+  // that return all of their input but metadata columns.
+  private def usingProjects(plan: LogicalPlan): Seq[(Project, AsOfJoin)] = plan.collect {
+    case p @ Project(_, child) if usingJoin(child).isDefined => (p, usingJoin(child).get)
+  }
+
+  // Of `projects`, the Project with one column per name above each join: the one that no other
+  // Project of the same join has below it.
+  private def oneKeyProjects(projects: Seq[(Project, AsOfJoin)]): Seq[(Project, AsOfJoin)] =
+    projects.filterNot { case (p, j) =>
+      projects.exists { case (q, k) => (k eq j) && !(q eq p) && q.child.exists(_ eq p) }
+    }
+
+  // The Projects that the analyzer puts above a step, such as a filter or a join condition, that
+  // names a hidden key of the right side of a join through the DataFrame of that side. It then
+  // adds the key to the Project with one column per name of the join, and the Project above the
+  // step drops it again. Such a Project lists only columns of its input and drops at least one,
+  // each a key of the right side of a join whose Project with one column per name it reaches
+  // through nodes that are not Projects and return every column of their input, as a filter, a
+  // sort, a window or a join that keeps both sides does. Returns each with the joins whose keys
+  // it drops. A select of the user lists the key, or lies between such a step and the join.
+  private def keyHidingProjects(
+      plan: LogicalPlan,
+      oneKey: Seq[(Project, AsOfJoin)]): Seq[(Project, Seq[AsOfJoin])] = {
+    def reached(p: LogicalPlan): Seq[AsOfJoin] = oneKey.find(_._1 eq p) match {
+      // A join passes on the columns of a join below it.
+      case Some((_, j)) => j +: j.children.flatMap(reached)
+      case None => p match {
+        case _: Project => Nil
+        case _ if AttributeSet(p.children.flatMap(_.output)).subsetOf(p.outputSet) =>
+          p.children.flatMap(reached)
+        case _ => Nil
+      }
+    }
+    plan.collect {
+      case p: Project if !oneKey.exists(_._1 eq p) &&
+          p.projectList.forall(e => e.isInstanceOf[Attribute] && p.child.outputSet.contains(e)) =>
+        val dropped = p.child.output.filterNot(p.outputSet.contains)
+        lazy val joins = reached(p.child)
+        lazy val hidden = joins.filter(j => dropped.exists(rightKeys(j).contains))
+        if (dropped.nonEmpty && dropped.forall(a => joins.exists(rightKeys(_).contains(a)))) {
+          Some((p, hidden))
+        } else {
+          None
+        }
+    }.flatten
+  }
+
+  // The DataFrame joins on column names of `plan` that still return one column per name.
+  private def markedJoins(plan: LogicalPlan): Seq[AsOfJoin] = {
+    if (plan.containsPattern(AS_OF_JOIN)) {
+      plan.collect { case j: AsOfJoin if j.fromDataFrameUsingColumns => j }
+    } else {
+      Nil
+    }
+  }
+
+  // The DataFrame join on column names that returns one column per name and that `p` is, also
+  // when `p` is a Project above it that returns all of its input but metadata columns. The
+  // analyzer puts one between the join and the Project with one column per name when a key of
+  // the join is a metadata column, and the single-pass analyzer can put one there too.
+  @scala.annotation.tailrec
+  private def usingJoin(p: LogicalPlan): Option[AsOfJoin] = p match {
+    case j: AsOfJoin if j.fromDataFrameUsingColumns => Some(j)
+    case Project(projectList, child) if projectList.forall(_.isInstanceOf[Attribute]) &&
+        projectList.map(_.toAttribute).filterNot(_.isMetadataCol).map(_.exprId) ==
+          child.output.filterNot(_.isMetadataCol).map(_.exprId) =>
+      usingJoin(child)
+    case _ => None
+  }
+
+  // The columns of its input but metadata columns that a Project drops.
+  private def droppedColumns(p: Project): Seq[Attribute] =
+    p.child.output.filterNot(a => a.isMetadataCol || p.outputSet.contains(a))
 
   /**
    * Computes the output attributes of an [[AsOfJoin]] given its join type and child outputs.

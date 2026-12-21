@@ -102,4 +102,25 @@ class SameResultSuite extends SparkFunSuite {
     assertSameResult(existenceJoin(a === a2), existenceJoin(a === a2))
     assertSameResult(existenceJoin(a === a2), existenceJoin(a > a2), result = false)
   }
+
+  // Before analysis only allowExactMatches says whether exact matches count, so the canonical form
+  // must keep it. Analysis clears the match operands, so only the joins compared unanalyzed fail
+  // if the canonical form drops the field before analysis.
+  test("SPARK-62650: as-of joins with and without exact matches") {
+    val a = testRelation.output.head
+    val a2 = testRelation2.output.head
+    def asOfJoin(allowExactMatches: Boolean, direction: String): LogicalPlan =
+      AsOfJoin(testRelation, testRelation2, a, a2, None, Inner, tolerance = None,
+        allowExactMatches = allowExactMatches, direction = AsOfJoinDirection(direction))
+    for (direction <- Seq("backward", "forward", "nearest")) {
+      withClue(s"$direction: ") {
+        assertSameResult(asOfJoin(true, direction), asOfJoin(true, direction))
+        assertSameResult(asOfJoin(false, direction), asOfJoin(false, direction))
+        assertSameResult(asOfJoin(true, direction), asOfJoin(false, direction), result = false)
+        assert(asOfJoin(true, direction).sameResult(asOfJoin(true, direction)))
+        assert(asOfJoin(false, direction).sameResult(asOfJoin(false, direction)))
+        assert(!asOfJoin(true, direction).sameResult(asOfJoin(false, direction)))
+      }
+    }
+  }
 }

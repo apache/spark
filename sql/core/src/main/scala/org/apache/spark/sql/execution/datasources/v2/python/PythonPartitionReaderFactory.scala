@@ -37,7 +37,7 @@ class PythonPartitionReaderFactory(
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     new PartitionReader[InternalRow] {
 
-      private[this] val metrics: Map[String, SQLMetric] = PythonCustomMetric.pythonMetrics
+      private[this] val metrics: Map[String, SQLMetric] = PythonCustomMetric.newPythonMetrics()
 
       private val outputIter = {
         val evaluatorFactory = source.createMapInBatchEvaluatorFactory(

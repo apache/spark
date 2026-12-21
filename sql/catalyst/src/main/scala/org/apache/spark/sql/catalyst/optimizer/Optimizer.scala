@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -40,6 +41,7 @@ import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.Utils
@@ -234,6 +236,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
       ReplaceExceptWithFilter,
       ReplaceExceptWithAntiJoin,
       ReplaceDistinctWithAggregate),
+    // "Replace Operators" turns Intersect and Except into joins on null-safe equalities. Those
+    // equalities are canonicalized here, before operator optimization can fold or evaluate them.
+    Batch("Insert Variant Canonicalization after Replace Operators", Once,
+      InsertVariantCanonicalizationInExpressions),
     Batch("Aggregate", fixedPoint,
       RemoveLiteralFromGroupExpressions,
       RemoveRepetitionFromGroupExpressions),
@@ -299,9 +305,20 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators),
+    // This batch must run after "Replace Operators", "Distinct Aggregate Rewrite" and
+    // "RewriteSubquery". They turn Distinct, Deduplicate and set operations into Aggregates,
+    // split distinct aggregates into an Expand with two Aggregates, and turn subqueries into
+    // joins, with the Aggregates and equalities of their domain joins. Here every grouping key,
+    // partitioning key and join equality exists in its final form.
+    Batch("Insert Variant Canonicalization", Once,
+      InsertVariantCanonicalizationInExpressions,
+      InsertVariantCanonicalizationInAggregate,
+      InsertVariantCanonicalizationInKeys),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
-    Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression)))
+    Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression),
+    // After the batches above, so that their rules all see the CASE as it was written.
+    Batch("Memoize simple CASE operand", Once, MemoizeSimpleCaseOperand)))
 
     // remove any batches with no rules. this may happen when subclasses do not add optional rules.
     batches.filter(_.rules.nonEmpty)
@@ -333,6 +350,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RewriteExceptAll.ruleName,
       RewriteIntersectAll.ruleName,
       ReplaceDistinctWithAggregate.ruleName,
+      InsertVariantCanonicalizationInExpressions.ruleName,
+      InsertVariantCanonicalizationInAggregate.ruleName,
+      InsertVariantCanonicalizationInKeys.ruleName,
       PullupCorrelatedPredicates.ruleName,
       RewriteCorrelatedScalarSubquery.ruleName,
       RewritePredicateSubquery.ruleName,
@@ -373,7 +393,15 @@ abstract class Optimizer(catalogManager: CatalogManager)
       SpecialDatetimeValues,
       RewriteAsOfJoin,
       RewriteNearestByJoin,
+      // Canonicalize the Variant comparisons a query writes before a later rule, such as
+      // EvalInlineTables, ConvertToLocalRelation or ConstantFolding, can evaluate them. Analysis
+      // has already evaluated the constant expressions of an inline table, so a comparison in
+      // them is not canonicalized. The exception is a table that holds a CURRENT_LIKE expression
+      // and no expression that only the running query can evaluate: EvalInlineTables evaluates
+      // it, after this rule.
+      InsertVariantCanonicalizationInExpressions,
       EvalInlineTables,
+      EvalGapFillCurrentTimeValues,
       ReplaceTranspose,
       RewriteCollationJoin
     )
@@ -685,19 +713,15 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
           name == attr.name =>
 
       val metadata = a.metadata
-      var attrMetadata = attr.metadata
+      val attrMetadata = attr.metadata
       if (metadata == attrMetadata) {
         // The alias is truly redundant, remove it.
         attr
-      } else if (attr.metadata.contains(AUTO_GENERATED_ALIAS)) {
-        attrMetadata = attr.metadata.withKeyRemoved(AUTO_GENERATED_ALIAS)
-        if (metadata == attrMetadata) {
-          // The AUTO_GENERATED_ALIAS is not propagating to a view, so it is ok to remove it.
-          // With that key removed, the alias is now redundant, remove it.
-          attr.withMetadata(metadata)
-        } else {
-          a
-        }
+      } else if (attrMetadata.contains(AUTO_GENERATED_ALIAS) &&
+          metadata == attrMetadata.withKeyRemoved(AUTO_GENERATED_ALIAS)) {
+        // The AUTO_GENERATED_ALIAS is not propagating to a view, so it is ok to remove it.
+        // With that key removed, the alias is now redundant, remove it.
+        attr.withMetadata(metadata)
       } else {
         a
       }
@@ -706,13 +730,62 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
   }
 
   /**
+   * A protected branch keeps every alias. An ObjectType alias is still removed when
+   * `removeRedundantAlias` can remove it, i.e. when its attribute and its own exprId are not part
+   * of an excluded output, so an ObjectType projection does not reach execution.
+   */
+  private def protectedClean(e: Expression, excluded: AttributeSet): Expression = e match {
+    case a @ Alias(attr: Attribute, _) if attr.dataType.isInstanceOf[ObjectType] =>
+      removeRedundantAlias(a, excluded)
+    case other => other
+  }
+
+  /**
+   * Whether `plan`'s top node re-aliases an attribute that the same node also outputs, i.e. a
+   * branch that is walked in protected mode. Only the top node is examined, so a re-aliasing
+   * `Project` below a barrier, below a `Sort` or below any other node is not detected and gets no
+   * protection. Removability is not checked either, so this can be true for an alias that
+   * `removeRedundantAlias` always keeps.
+   *
+   * The `Window` arm can only match a hand-built plan: the analyzer puts only
+   * `Alias(window: WindowExpression, _)` into `windowExpressions`, and `Window.output` already
+   * contains the child's attributes. It is kept to mirror the nodes `removeRedundantAlias` cleans.
+   */
+  private def hasDuplicateTopAlias(plan: LogicalPlan): Boolean = {
+    def aliasesOutputAttribute(
+        exprs: Seq[NamedExpression],
+        outputSet: AttributeSet): Boolean = exprs.exists {
+      case Alias(attr: Attribute, _) => outputSet.contains(attr)
+      case _ => false
+    }
+    plan match {
+      case p: Project => aliasesOutputAttribute(p.projectList, p.outputSet)
+      case a: Aggregate => aliasesOutputAttribute(a.aggregateExpressions, a.outputSet)
+      case w: Window => aliasesOutputAttribute(w.windowExpressions, w.outputSet)
+      case _ => false
+    }
+  }
+
+  /**
    * Remove redundant alias expression from a LogicalPlan and its subtree.
    * A set of excludes is used to prevent the removal of:
    * - seemingly redundant aliases used to deduplicate the input for a (self) join,
    * - top-level subquery attributes and
    * - attributes of a Union's first child
+   *
+   * `protectOutput` says that this node and every branch of every [[Union]] below it keep all
+   * of their aliases, except an ObjectType alias that `removeRedundantAlias` can remove, so that
+   * a subtree stays identical to the same subtree in another branch and its exchanges still
+   * canonicalize. Two kinds of branch set it:
+   * - a branch whose top node re-aliases an attribute it also outputs,
+   * - a later branch that holds a nested [[Union]] and whose stripped output repeats an `ExprId`.
+   * Every [[Union]] below such a branch passes the flag to all of its branches, so the flag only
+   * makes two subtrees identical when both of them are protected.
    */
-  private def removeRedundantAliases(plan: LogicalPlan, excluded: AttributeSet): LogicalPlan = {
+  private def removeRedundantAliases(
+      plan: LogicalPlan,
+      excluded: AttributeSet,
+      protectOutput: Boolean = false): LogicalPlan = {
     if (!plan.containsPattern(ALIAS)) {
       return plan
     }
@@ -720,15 +793,17 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
       // We want to keep the same output attributes for subqueries. This means we cannot remove
       // the aliases that produce these attributes
       case Subquery(child, correlated) =>
-        Subquery(removeRedundantAliases(child, excluded ++ child.outputSet), correlated)
+        Subquery(removeRedundantAliases(child, excluded ++ child.outputSet, protectOutput),
+          correlated)
 
       // A join has to be treated differently, because the left and the right side of the join are
       // not allowed to use the same attributes. We use an exclude list to prevent us from creating
       // a situation in which this happens; the rule will only remove an alias if its child
       // attribute is not on the black list.
       case Join(left, right, joinType, condition, hint) =>
-        val newLeft = removeRedundantAliases(left, excluded ++ right.outputSet)
-        val newRight = removeRedundantAliases(right, excluded ++ newLeft.outputSet)
+        val newLeft = removeRedundantAliases(left, excluded ++ right.outputSet, protectOutput)
+        val newRight =
+          removeRedundantAliases(right, excluded ++ newLeft.outputSet, protectOutput)
         val mapping = AttributeMap(
           createAttributeMapping(left, newLeft) ++
           createAttributeMapping(right, newRight))
@@ -738,27 +813,57 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
         Join(newLeft, newRight, joinType, newCondition, hint)
 
       case u: Union =>
+        // The first branch that is not protected gets the first child's exclusions. A protected
+        // branch does not consume the flag.
         var first = true
-        plan.mapChildren { child =>
-          if (!conf.unionIsResolvedWhenDuplicatesPerChildResolved || shouldRemoveAliasesUnderUnion(
+        u.withNewChildren(u.children.map { child =>
+          if (!child.containsPattern(ALIAS)) {
+            first = false
             child
-          )) {
-            if (first) {
-              first = false
-              // `Union` inherits its first child's outputs. We don't remove those aliases from the
-              // first child's tree that prevent aliased attributes to appear multiple times in the
-              // `Union`'s output. A parent projection node on the top of an `Union` with
-              // non-unique output attributes could return incorrect result.
-              removeRedundantAliases(child, excluded ++ child.outputSet)
-            } else {
-              // We don't need to exclude those attributes that `Union` inherits from its first
-              // child.
-              removeRedundantAliases(child, excluded -- u.children.head.outputSet)
-            }
+          } else if (protectOutput || (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
+              hasDuplicateTopAlias(child))) {
+            // An enclosing protected branch, or a branch whose top node re-aliases an attribute
+            // it also outputs. Keep every alias, so the branch stays identical to its copies in
+            // other branches; only the ObjectType alias is removed below.
+            removeRedundantAliases(child, excluded ++ child.outputSet, protectOutput = true)
+          } else if (first) {
+            first = false
+            // `Union` inherits its first child's outputs. We don't remove those aliases from the
+            // first child's tree that prevent aliased attributes to appear multiple times in the
+            // `Union`'s output. A parent projection node on the top of an `Union` with
+            // non-unique output attributes could return incorrect result.
+            removeRedundantAliases(child, excluded ++ child.outputSet, protectOutput)
           } else {
-            child
+            // We don't need to exclude those attributes that `Union` inherits from its first
+            // child.
+            val branchExcluded = excluded -- u.children.head.outputSet
+            val newChild = removeRedundantAliases(child, branchExcluded, protectOutput)
+            if (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
+                child.outputSet.size == child.output.size &&
+                newChild.outputSet.size < newChild.output.size) {
+              // Stripping repeated an ExprId in the branch output, which would make the `Union`
+              // unresolved. Walk the branch once more with its whole output protected; the
+              // output is then distinct.
+              //
+              // A nested Union makes that walk recursive: its own colliding later branch is
+              // repaired by walking its subtree again. A Union's width is linear (each later
+              // branch is walked once), but every nesting level can double the walks, so keeping
+              // only the output aliases costs O(width * 2^depth). Protected mode keeps every
+              // alias in the subtree, so nested Unions are visited once and the cost stays
+              // O(width * depth^2). Use it only when the branch contains a nested Union;
+              // otherwise the output-only repair is linear in width and keeps the plan smaller.
+              if (child.exists(_.isInstanceOf[Union])) {
+                removeRedundantAliases(
+                  child, excluded ++ child.outputSet, protectOutput = true)
+              } else {
+                removeRedundantAliases(
+                  child, branchExcluded ++ child.outputSet, protectOutput)
+              }
+            } else {
+              newChild
+            }
           }
-        }
+        })
 
       case _ =>
         val subQueryAttributes = if (conf.getConf(SQLConf
@@ -776,7 +881,8 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
         // Remove redundant aliases in the subtree(s).
         val currentNextAttrPairs = mutable.Buffer.empty[(Attribute, Attribute)]
         val newNode = plan.mapChildren { child =>
-          val newChild = removeRedundantAliases(child, excluded ++ subQueryAttributes)
+          val newChild =
+            removeRedundantAliases(child, excluded ++ subQueryAttributes, protectOutput)
           currentNextAttrPairs ++= createAttributeMapping(child, newChild)
           newChild
         }
@@ -786,6 +892,8 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
         // Create a an expression cleaning function for nodes that can actually produce redundant
         // aliases, use identity otherwise.
         val clean: Expression => Expression = plan match {
+          case _: Project | _: Aggregate | _: Window if protectOutput =>
+            protectedClean(_, excluded)
           case _: Project => removeRedundantAlias(_, excluded)
           case _: Aggregate => removeRedundantAlias(_, excluded)
           case _: Window => removeRedundantAlias(_, excluded)
@@ -798,44 +906,6 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
             case a: Attribute => mapping.get(a).map(_.withName(a.name)).getOrElse(a)
           })
         }
-    }
-  }
-
-  /**
-   * In case a [[Project]], [[Aggregate]] or [[Window]] is a child of [[Union]], we don't remove an
-   * [[Alias]] in case it is on top of an [[Attribute]] which exists in the output set of the
-   * operator. This is needed because otherwise, we end up having an operator with duplicates in
-   * its output. When that happens, [[Union]] is not resolved, and we fail (but we shouldn't).
-   * In this example:
-   *
-   * {{{ SELECT col1 FROM values(1) WHERE 100 IN (SELECT col1 UNION SELECT col1); }}}
-   *
-   * Without `shouldRemoveAliasesUnderUnion` check, we would remove the [[Alias]] introduced in
-   * [[DeduplicateRelations]] rule (in a [[Project]] tagged as
-   * `PROJECT_FOR_EXPRESSION_ID_DEDUPLICATION`), the result is unresolved [[Union]] which causes the
-   * failure. With the check, [[Alias]] stays, and we resolve the plan properly.
-   */
-  private def shouldRemoveAliasesUnderUnion(operator: LogicalPlan): Boolean = {
-    operator match {
-      case project: Project =>
-        project.projectList.forall {
-          case Alias(attribute: Attribute, _) =>
-            !project.outputSet.contains(attribute)
-          case _ => true
-        }
-      case aggregate: Aggregate =>
-        aggregate.aggregateExpressions.forall {
-          case Alias(attribute: Attribute, _) =>
-            !aggregate.outputSet.contains(attribute)
-          case _ => true
-        }
-      case window: Window =>
-        window.windowExpressions.forall {
-          case Alias(attribute: Attribute, _) =>
-            !window.outputSet.contains(attribute)
-          case _ => true
-        }
-      case other => true
     }
   }
 
@@ -1658,8 +1728,21 @@ object ColumnPruning extends Rule[LogicalPlan] {
     case e @ MergeRows(_, _, _, _, _, _, _, child) if !child.outputSet.subsetOf(e.references) =>
       e.copy(child = prunedChild(child, e.references))
 
-    // prune unrequired references
-    case p @ Project(_, g: Generate) if p.references != g.outputSet =>
+    // prune unused columns from the query of ReplaceData/WriteDelta whose write relation's data
+    // column names differ from the table's, which a column update can cause; a column update that
+    // declares every data column in table order keeps its query, like a full-width write
+    case w: RowLevelWrite
+      if RowLevelWrite.dataColumnNames(w.table) != RowLevelWrite.dataColumnNames(w.originalTable) &&
+        !w.query.outputSet.subsetOf(w.references) =>
+      w.withPrunedQuery(prunedChild(w.query, w.references))
+
+    // prune unrequired references. This also prunes a child column that neither the Project nor
+    // the generator reads when the Project reads the whole Generate output, as after
+    // FoldablePropagation frees a generator input. The generic Project case below would keep the
+    // old pass-through positions for the pruned child.
+    case p @ Project(_, g: Generate) if p.references != g.outputSet ||
+        g.child.output.exists(column =>
+          !p.references.contains(column) && !g.generator.references.contains(column)) =>
       val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
       val newChild = prunedChild(g.child, requiredAttrs)
       val unrequired = g.generator.references -- p.references
@@ -2207,7 +2290,7 @@ object CollapseRepartition extends Rule[LogicalPlan] {
     // Case 2: When a RepartitionByExpression has a child of global Sort, Repartition or
     // RepartitionByExpression we can remove the child.
     case r @ RepartitionByExpression(
-        _, child @ (Sort(_, true, _, _) | _: RepartitionOperation), _, _) =>
+        _, child @ (Sort(_, true, _, _) | _: RepartitionOperation), _, _, _) =>
       r.withNewChildren(child.children)
     // Case 3: When a RebalancePartitions has a child of local or global Sort, Repartition or
     // RepartitionByExpression we can remove the child.
@@ -2227,7 +2310,7 @@ object CollapseRepartition extends Rule[LogicalPlan] {
 object OptimizeRepartition extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(REPARTITION_OPERATION), ruleId) {
-    case r @ RepartitionByExpression(partitionExpressions, _, numPartitions, _)
+    case r @ RepartitionByExpression(partitionExpressions, _, numPartitions, _, _)
       if partitionExpressions.nonEmpty && partitionExpressions.forall(_.foldable) &&
         numPartitions.isEmpty =>
       r.copy(optNumPartitions = Some(1))
@@ -2977,6 +3060,15 @@ object PruneFilters extends Rule[LogicalPlan] with PredicateHelper {
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
     case Filter(Literal(false, BooleanType), child) if shouldApply(child) =>
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
+    // Unwrap literals only in filter conditions to preserve typed inferred scan metadata.
+    // Simplify and prune immediately, since this rule also runs in Once batches.
+    case f @ Filter(fc, _) if fc.containsPattern(INFERRED_FILTER) && fc.exists {
+        case InferredFilter(_: Literal, _) => true
+        case _ => false
+      } =>
+      val unwrapped = fc.transform { case InferredFilter(l: Literal, _) => l }
+      val simplified = unwrapped.transformUp(BooleanSimplification.actualExprTransformer)
+      apply(f.copy(condition = simplified))
     // If any deterministic condition is guaranteed to be true given the constraints on the child's
     // output, remove the condition
     case f @ Filter(fc, p: LogicalPlan) =>
@@ -3015,10 +3107,6 @@ object PushDownPredicates extends Rule[LogicalPlan] {
  * 2) the predicate is deterministic and the operator will not change any of rows.
  * 3) We don't add double evaluation OR double evaluation would be cheap OR we're configured to.
  *
- * Note: if a new push-through case is added here, or the translation applied to pushed
- * conditions changes (e.g. how aliases are substituted), also update
- * `removePushedDownFilter` in [[PushdownPredicatesAndPruneColumnsForCTEDef]], which mirrors
- * this rule's cases to locate and remove filters previously pushed into CTE definitions.
  */
 object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelper {
   def apply(plan: LogicalPlan): LogicalPlan = plan transform applyLocally
@@ -3245,8 +3333,7 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // final plan outputs. Streaming aggregates keep the previous behavior, with conjuncts pushed
   // below them unnormalized: rules can still replace them with a Project of the raw keys (see
   // NormalizeFloatingNumbers.readsNormalizedKeys), and keeping a conjunct above one could separate
-  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator. The CTE
-  // rule PushdownPredicatesAndPruneColumnsForCTEDef uses this too, to find the filters it pushed.
+  // two aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
   private[optimizer] def pushBelowAggregate(
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {
@@ -3257,6 +3344,19 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       aggregate.groupingExpressions
         .filter(e => NormalizeFloatingNumbers.needNormalize(e.dataType))
         .map(trimAliases)
+    }
+    val variantKeys = if (aggregate.isStreaming || !conf.insertVariantCanonicalizationEnabled) {
+      Nil
+    } else {
+      val candidates = aggregate.groupingExpressions
+        .filter(InsertVariantCanonicalization.variantTypeExistsRecursively)
+        .map(trimAliases)
+      if (candidates.isEmpty) {
+        Nil
+      } else {
+        val known = InsertVariantCanonicalization.canonicalizedOutputAttributes(aggregate.child)
+        candidates.filterNot(InsertVariantCanonicalization.isCanonicalized(_, known))
+      }
     }
     val mayChangeKeyForm = NormalizeFloatingNumbers.mayChangeKeyForm(aggregate)
     // (condition, condition with aliases expanded, pushed form or None if it cannot be pushed)
@@ -3269,7 +3369,9 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       } else {
         replaced
       }
-      val canPush = pushable && (!mayChangeKeyForm || normalized.fastEquals(replaced))
+      val canPush = pushable &&
+        (!mayChangeKeyForm || normalized.fastEquals(replaced)) &&
+        (variantKeys.isEmpty || !readsRawVariantKey(replaced, variantKeys))
       (cond, replaced, if (canPush) Some(normalized) else None)
     }
     // The aliases are expanded in the pushed conjunct, so a conjunct over a throwable alias is
@@ -3278,6 +3380,20 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       canPush = _._3.isDefined,
       throwable = { case (_, replaced, _) => replaced.throwable })
     (pushDown.map(_._3.get), stayUp.map(_._1))
+  }
+
+  // Returns true if `e` reads a Variant grouping key outside of its canonicalized form or a
+  // null check. Pushing such a conjunct below the aggregate would evaluate it on the raw bytes
+  // before grouping merges equal Variants into one canonical value.
+  private def readsRawVariantKey(e: Expression, variantKeys: Seq[Expression]): Boolean = e match {
+    case _: CanonicalizeVariant | _: KnownVariantCanonicalized
+        if variantKeys.exists(k =>
+          InsertVariantCanonicalization.canonicalizeVariantsRecursively(k)
+            .semanticEquals(e)) => false
+    case IsNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case IsNotNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case _ if variantKeys.exists(_.semanticEquals(e)) => true
+    case _ => e.children.exists(readsRawVariantKey(_, variantKeys))
   }
 
   // Rewrites `e` so that it gives the same result on the raw values of `grouping` as `e` gives on
@@ -3933,8 +4049,11 @@ object DecimalAggregates extends Rule[LogicalPlan] {
 object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LOCAL_RELATION), ruleId) {
+    // An expression that reads a file is evaluated by the tasks, never while planning, as it is
+    // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
-        if !projectList.exists(hasUnevaluableExpr) =>
+        if !projectList.exists(hasUnevaluableExpr) &&
+          !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>
       val freshProjectList = projectList.map(
         _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
       val projection = new InterpretedMutableProjection(freshProjectList, output)
@@ -3949,7 +4068,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
-        if !hasUnevaluableExpr(condition) =>
+        if !hasUnevaluableExpr(condition) && !condition.containsPattern(LOAD_FILE_CONTENT) =>
       val freshCondition = condition.freshCopyIfContainsStatefulExpression()
       val predicate = Predicate.create(freshCondition, output)
       predicate.initialize(0)

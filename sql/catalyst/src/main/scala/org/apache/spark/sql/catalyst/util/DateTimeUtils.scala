@@ -240,6 +240,32 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * Adds a number of days to a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateAddDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.addExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateAddDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
+   * Subtracts a number of days from a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateSubtractDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateSubtractDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
    * Adds an year-month interval to a date represented as days since 1970-01-01.
    * @return a date value, expressed in days since 1970-01-01.
    */
@@ -973,6 +999,39 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * Returns the number of days from `startDay` to `endDay`, both expressed as days since
+   * 1970-01-01.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the number
+   *         of days does not fit in an `Int`.
+   */
+  def daysBetween(endDay: Int, startDay: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(endDay, startDay)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
+  }
+
+  /**
+   * Subtracts two dates expressed as days since 1970-01-01, and returns the difference in
+   * microseconds, as a day-time interval stores it.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the
+   *         difference does not fit in a `Long` number of microseconds.
+   */
+  def subtractDatesToMicros(endDay: Int, startDay: Int, context: QueryContext): Long = {
+    try {
+      // The difference of two Ints always fits in a Long.
+      Math.multiplyExact(endDay.toLong - startDay, MICROS_PER_DAY)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
+  }
+
+  /**
    * Subtracts two time values expressed as nanoseconds since 00:00:00, and returns
    * the difference in microseconds.
    *
@@ -1348,6 +1407,18 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * As [[makeTimestampNTZ]], but returns null where the timestamp overflows, for
+   * `try_make_timestamp_ntz`.
+   */
+  def makeTimestampNTZOrNull(days: Int, nanos: Long): java.lang.Long = {
+    try {
+      makeTimestampNTZ(days, nanos)
+    } catch {
+      case NonFatal(_) => null
+    }
+  }
+
+  /**
    * Makes a nanosecond-precision timestamp without time zone from a date and a local time,
    * flooring the combined value to the target `precision` in [7, 9] (see
    * [[localDateTimeToTimestampNanos]]).
@@ -1452,6 +1523,23 @@ object DateTimeUtils extends SparkDateTimeUtils {
     } else {
       throw QueryExecutionErrors.timeAddIntervalOverflowError(
         time, timePrecision, interval, intervalEndField)
+    }
+  }
+
+  /**
+   * As [[timeAddInterval]], but returns null where the result is out of the valid time range,
+   * for `try_add` and `try_subtract`.
+   */
+  def timeAddIntervalOrNull(
+      time: Long,
+      timePrecision: Int,
+      interval: Long,
+      intervalEndField: Byte,
+      targetPrecision: Int): java.lang.Long = {
+    try {
+      timeAddInterval(time, timePrecision, interval, intervalEndField, targetPrecision)
+    } catch {
+      case NonFatal(_) => null
     }
   }
 
