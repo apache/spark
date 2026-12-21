@@ -162,8 +162,10 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
 
   test("compare strings by UTF-8 bytes across short and long encodings") {
     def string(s: String): Variant = build(_.appendString(s))
+    // scalastyle:off nonascii
     checkOrder(string("a" * 63), string("a" * 64), string("b"),
       string("\uE000"), string("\uD800\uDC00"))
+    // scalastyle:on nonascii
   }
 
   test("compare arrays by element and objects by key then value") {
@@ -214,10 +216,12 @@ class VariantCompareSuite extends AnyFunSuite { // scalastyle:ignore funsuite
       Seq(current, legacy)
     }
 
+    // scalastyle:off nonascii
     val last = "\uD800\uDC00"
     val lower = encodings(json(s"""{"a":null,"\uE000":false,"$last":true}"""))
     val higherValue = encodings(json(s"""{"a":null,"\uE000":true,"$last":false}"""))
     val higherKey = encodings(json(s"""{"a":null,"\uE001":false,"$last":true}"""))
+    // scalastyle:on nonascii
     for (x <- lower; y <- higherValue; z <- higherKey) {
       checkOrder(x, y, z)
     }

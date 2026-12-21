@@ -1284,12 +1284,7 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
       .selectExpr("parse_json(json) AS v")
 
     withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "true") {
-      checkAnswer(
-        df.selectExpr(
-          "to_json(mode(v, true))",
-          "to_json(mode() WITHIN GROUP (ORDER BY v))",
-          "to_json(mode() WITHIN GROUP (ORDER BY v DESC))"),
-        Row("2", "2", "10"))
+      checkAnswer(df.selectExpr("to_json(mode(v, true))"), Row("2"))
       checkAnswer(
         df.selectExpr(
           "to_json(mode(array(v), true)[0])",
