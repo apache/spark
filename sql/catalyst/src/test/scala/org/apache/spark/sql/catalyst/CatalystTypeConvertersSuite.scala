@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   GenericInternalRow,
   InterpretedSafeProjection,
   UnsafeArrayData}
+import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeConstants, DateTimeUtils, GenericArrayData, IntervalUtils, STUtils}
 import org.apache.spark.sql.internal.SQLConf
@@ -83,17 +84,20 @@ class CatalystTypeConvertersSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("interpreted safe projection copies STRUCT and OBJECT layouts") {
+  test("interpreted safe projection converts unsafe STRUCT and OBJECT layouts to safe rows") {
     val fields = Array(StructField("i", IntegerType))
 
-    Seq(StructType(fields), SqlObjectType(fields)).foreach { dataType =>
-      val nested = new GenericInternalRow(Array[Any](1))
-      val input = new GenericInternalRow(Array[Any](nested))
-      val projection = InterpretedSafeProjection.createProjection(
+    Seq[DataType](StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val unsafeProj = GenerateUnsafeProjection.generate(
         Seq(BoundReference(0, dataType, nullable = false)))
-      val result = projection(input).getStruct(0, fields.length)
+      val safeProj = InterpretedSafeProjection.createProjection(
+        Seq(BoundReference(0, dataType, nullable = false)))
 
-      nested.setInt(0, 2)
+      val unsafeInput = unsafeProj(InternalRow(InternalRow(1)))
+      val result = safeProj(unsafeInput).getStruct(0, fields.length)
+      unsafeProj(InternalRow(InternalRow(2)))
+
+      assert(result.isInstanceOf[GenericInternalRow])
       assert(result.getInt(0) === 1)
     }
   }

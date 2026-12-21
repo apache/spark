@@ -23,6 +23,10 @@ import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.EncoderUtils
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.objects.{
+  CatalystToExternalMap,
+  MapObjects,
+  UnresolvedCatalystToExternalMap}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -455,5 +459,48 @@ class GeneratedProjectionSuite extends SparkFunSuite with ExpressionEvalHelper {
         }
       }
     }
+  }
+
+  test("SPARK-62153: getValueFromVector and object expressions handle SqlObjectType") {
+    val objType = SqlObjectType(Array(StructField("i", IntegerType, nullable = false)))
+    assert(CodeGenerator.getValueFromVector("vector", objType, "rowId") ===
+      "vector.getStruct(rowId)")
+
+    val arrayType = ArrayType(objType, containsNull = false)
+    val mapObjects = MapObjects(
+      e => e,
+      BoundReference(0, arrayType, nullable = false),
+      objType,
+      elementNullable = false,
+      customCollectionCls = Some(classOf[java.util.ArrayList[_]]))
+    val unsafeArrayProj = GenerateUnsafeProjection.generate(
+      Seq(BoundReference(0, arrayType, nullable = false)))
+    val arrayProj = GenerateSafeProjection.generate(Seq(mapObjects))
+
+    val firstArray = unsafeArrayProj(
+      InternalRow(new GenericArrayData(Array[Any](InternalRow(1)))))
+    val copiedList = arrayProj(firstArray).get(0, mapObjects.dataType)
+      .asInstanceOf[java.util.List[InternalRow]]
+    unsafeArrayProj(InternalRow(new GenericArrayData(Array[Any](InternalRow(2)))))
+    assert(copiedList.get(0).getInt(0) === 1)
+
+    val mapType = MapType(IntegerType, objType, valueContainsNull = false)
+    val toMap = CatalystToExternalMap(UnresolvedCatalystToExternalMap(
+      BoundReference(0, mapType, nullable = false),
+      k => k,
+      v => v,
+      classOf[scala.collection.immutable.Map[_, _]]))
+    val unsafeMapProj = GenerateUnsafeProjection.generate(
+      Seq(BoundReference(0, mapType, nullable = false)))
+    val mapProj = GenerateSafeProjection.generate(Seq(toMap))
+
+    val firstMap = unsafeMapProj(InternalRow(new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](1)),
+      new GenericArrayData(Array[Any](InternalRow(10))))))
+    val copiedMap = mapProj(firstMap).get(0, toMap.dataType).asInstanceOf[Map[Int, InternalRow]]
+    unsafeMapProj(InternalRow(new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](1)),
+      new GenericArrayData(Array[Any](InternalRow(20))))))
+    assert(copiedMap(1).getInt(0) === 10)
   }
 }

@@ -3031,10 +3031,9 @@ object CodeGenerator extends Logging {
     // takes two args (ordinal, numFields). Resolve framework types so struct-backed types
     // hit the StructType path.
     val resolved = TypeOps(sqlDataType).flatMap(_.rowRepresentationType).getOrElse(sqlDataType)
-    if (resolved.isInstanceOf[StructType]) {
-      s"$vector.getStruct($rowId)"
-    } else {
-      getValue(vector, sqlDataType, rowId)
+    resolved match {
+      case StructLike(_) => s"$vector.getStruct($rowId)"
+      case _ => getValue(vector, sqlDataType, rowId)
     }
   }
 

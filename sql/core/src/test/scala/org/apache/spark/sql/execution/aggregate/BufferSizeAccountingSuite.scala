@@ -606,7 +606,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     case MapType(keyType, valueType, _) => new ArrayBasedMapData(
       new GenericArrayData(Array(valueOf(keyType, i))),
       new GenericArrayData(Array(valueOf(valueType, i))))
-    case StructType(fields) => new GenericInternalRow(fields.indices.map(j =>
+    case StructLike(fields) => new GenericInternalRow(fields.indices.map(j =>
       valueOf(fields(j).dataType, fields.length * i + j)).toArray)
     case udt: UserDefinedType[_] => valueOf(udt.sqlType, i)
     case _: FileType => valueOf(FileType.asStruct, i)
@@ -758,15 +758,15 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "StructType" -> Sized(Seq(StructType(Seq(StructField("s", StringType),
         StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
         primitiveFloor),
+      "SqlObjectType" -> Sized(Seq(SqlObjectType(Array(StructField("s", StringType),
+        StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
+        primitiveFloor),
       // A struct of its fields.
       "FileType" -> Sized(Seq(FileType()), stringFloor),
       // VECTOR currently has a schema descriptor but no runtime value representation.
       "VectorDataType" -> NotAnInput,
       // Internal types that no column or expression gives an aggregate.
-      "ObjectType" -> NotAnInput,
-      // collect_list and collect_set fail when they serialize a buffer of OBJECT values.
-      // Revisit this decision once OBJECT values can be aggregated.
-      "SqlObjectType" -> NotAnInput)
+      "ObjectType" -> NotAnInput)
     val discovered = concreteDataTypeClasses()
     assert(discovered.contains("UserDefinedType") && discovered.contains("StringType") &&
       discovered.contains("DecimalType"), discovered)
