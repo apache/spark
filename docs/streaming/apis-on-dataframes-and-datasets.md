@@ -1925,7 +1925,7 @@ Some of them are as follows.
   the watermark. For example, `mapGroupsWithState` without a timeout followed by
   `groupBy("k").count()` in Update mode counts a key once for each trigger in which the function
   emits a row for it, so a key with data in three triggers is counted 1, 2 and then 3, without an
-  error. The other places in this guide refer to this condition.
+  error.
   - A stateful operator is not supported after a streaming aggregation, SQL `SELECT DISTINCT` or
     SQL `UNION` (without `ALL`) in Update or Complete output mode. These operators emit rows again
     in later triggers, which the downstream operator takes as new rows.
@@ -2280,8 +2280,8 @@ Here is the compatibility matrix.
       <td colspan="2" style="vertical-align: middle;">Queries with <code>joins</code></td>
       <td style="vertical-align: middle;">Append, Update</td>
       <td style="vertical-align: middle;">
-        Stream-stream outer joins support only Append mode, and Complete mode is not supported
-        without an aggregation. See the
+        Stream-stream joins do not support Complete mode, and stream-stream outer joins support only
+        Append mode. A stream-static join supports Complete mode only with an aggregation. See the
         <a href="#support-matrix-for-joins-in-streaming-queries">support matrix in the Join Operations section</a>
          for more details on what types of joins are supported.
       </td>
