@@ -458,7 +458,9 @@ class RelationResolution(
         // A cached v2 view with CHAR/VARCHAR columns keeps its raw CatalogTable in `v2ViewCache`
         // so a later reference resolving under other first-class CHAR/VARCHAR settings or another
         // value of `spark.sql.legacy.keepCharVarcharTypesInV2Views` gets its own typing without
-        // reloading the view from its catalog.
+        // reloading the view from its catalog. The plan of a v2 view without CHAR/VARCHAR columns
+        // does not depend on the CHAR/VARCHAR typing, so it is cached under `key`, which has no
+        // typing, for the references under every typing.
         val cached = if (writePrivileges == null) {
           v2ViewCache.get(key).map { entry =>
             if (u.isStreaming) {
@@ -474,7 +476,7 @@ class RelationResolution(
                 createDataSourceV1Scan(ident, typed, finalOptions, isStreaming = false)
               }
             }
-          }.orElse(relationCache.get(relationKey))
+          }.orElse(relationCache.get(relationKey)).orElse(relationCache.get(key))
         } else {
           None
         }
@@ -565,7 +567,9 @@ class RelationResolution(
               val aliasedRelation = SubqueryAlias(nameParts, typedRelation)
               pinCachedTable(tableKey, cached.table, t)
               relationCache.update(relationKey, aliasedRelation)
-              adaptCachedRelation(aliasedRelation, planId)
+              // This reference takes the column types of `t` too, as the later references that
+              // find the relation stored here do: a read in the scan builds it from the table.
+              adaptCachedRelation(aliasedRelation, planId, _ => Some(t))
             }
 
             sharedRelationCacheMatch.orElse {
@@ -584,7 +588,11 @@ class RelationResolution(
               if (pinnedTable.isEmpty) {
                 table.foreach(pinTable(tableKey, _))
               }
-              loaded.foreach(relationCache.update(relationKey, _))
+              val loadedKey = relation match {
+                case Some(v: View) if !CharVarcharUtils.hasCharVarchar(v.schema) => key
+                case _ => relationKey
+              }
+              loaded.foreach(relationCache.update(loadedKey, _))
               loaded.map(cloneWithPlanId(_, planId))
             }
           }
@@ -974,10 +982,10 @@ class RelationResolution(
 
   /**
    * The load of the table of `r`, a relation of the per-query relation cache, under the current
-   * CHAR/VARCHAR typing: the one this query recorded, or else, when the table is pinned, as by a
-   * temp view's table reference that records no typing, the one `typedPinnedTable` gives. The
-   * cached relation may read a table pinned under other CHAR/VARCHAR typing, whose column types it
-   * then takes from that load.
+   * CHAR/VARCHAR typing: the one this query recorded, or else, when the cached relation was stored
+   * by a temp view's table reference that found the table already pinned and recorded no typing,
+   * the one `typedPinnedTable` gives. The cached relation may read a table pinned under other
+   * CHAR/VARCHAR typing, whose column types it then takes from that load.
    */
   private def recordedColumnTypes(
       catalog: CatalogPlugin,

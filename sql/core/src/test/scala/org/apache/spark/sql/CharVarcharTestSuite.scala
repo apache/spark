@@ -43,10 +43,11 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.{
-  RangeInputPartition, SchemaRequiredDataSource, SimpleBatchTable, SimpleScanBuilder
+  RangeInputPartition, SchemaRequiredDataSource, SimpleBatchTable, SimpleScanBuilder,
+  V2InMemoryRelationCatalog
 }
 import org.apache.spark.sql.connector.catalog.{
-  CatalogManager, CatalogV2Util, InMemoryPartitionTableCatalog,
+  CatalogManager, CatalogV2Util, Identifier, InMemoryPartitionTableCatalog,
   InMemoryRowLevelOperationTableCatalog, InMemoryTable, Table, TableProvider
 }
 import org.apache.spark.sql.connector.expressions.Transform
@@ -5750,8 +5751,9 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     }
   }
 
-  test("SPARK-62940: a DSv2 table whose catalog schema keeps CHAR as STRING is read as STRING " +
-    "through a CACHE TABLE entry made under other CHAR/VARCHAR typing") {
+  test("SPARK-62940: a DSv2 table whose catalog schema keeps CHAR as STRING, cached with CACHE " +
+    "TABLE under other CHAR/VARCHAR typing, reads like a never-cached copy, and as STRING " +
+    "without scan-side reads") {
     // The catalog schema stores c as STRING with its CHAR(5) declaration, as a table created from
     // the DataFrame schema of a CHAR table does, and the table reports that schema as its columns.
     val annotated = new MetadataBuilder()
@@ -5785,6 +5787,34 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           if (!inScan) {
             assert(sql(s"SELECT c FROM $t").schema.map(_.dataType) === Seq(StringType))
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62940: a v2 view without CHAR/VARCHAR columns is loaded once in a query that " +
+    "references it under two CHAR/VARCHAR typings") {
+    val catalogName = "view_typing_relcat"
+    withSQLConf(s"spark.sql.catalog.$catalogName" -> classOf[V2InMemoryRelationCatalog].getName) {
+      val view = s"$catalogName.ns.v"
+      withView(view, "spark_catalog.default.pv") {
+        withSQLConf(charAsString: _*) {
+          sql(s"CREATE VIEW $view AS SELECT 1 AS x")
+        }
+        withSQLConf(standardSemantics: _*) {
+          sql(s"CREATE VIEW spark_catalog.default.pv AS SELECT x FROM $view")
+        }
+        // The persisted view body is analyzed under standard semantics, saved with the view.
+        val saved = spark.sessionState.catalog
+          .getTableMetadata(TableIdentifier("pv", Some("default"))).viewSQLConfigs
+        assert(saved.get(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).contains("true"), saved)
+        val catalog = spark.sessionState.catalogManager.catalog(catalogName)
+          .asInstanceOf[V2InMemoryRelationCatalog]
+        withSQLConf(charAsString: _*) {
+          catalog.resetLoadRelationCalls()
+          val df = sql(s"SELECT a.x FROM $view a JOIN spark_catalog.default.pv b ON a.x = b.x")
+          assert(catalog.loadRelationCalls === Seq(Identifier.of(Array("ns"), "v")))
+          checkAnswer(df, Row(1))
         }
       }
     }

@@ -26,7 +26,6 @@ import org.apache.hadoop.fs.{FileSystem, Path}
 
 import org.apache.spark.internal.{Logging, MessageWithContext}
 import org.apache.spark.internal.LogKeys._
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
   RelationCacheIneligible, Resolver}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
@@ -454,15 +453,16 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   }
 
   // Whether a plan node is a LogicalRelation or HiveTableRelation of the catalog table that
-  // `relation` reads.
+  // `relation` reads. Tables are compared by their full name: the identifier of a table of a
+  // multi-level namespace keeps only the last namespace segment.
   private def readsCatalogTable(relation: LogicalPlan): LogicalPlan => Boolean = {
-    def tableOf(node: LogicalPlan): Option[TableIdentifier] = node match {
-      case LogicalRelationWithTable(_, Some(table)) => Some(table.identifier)
-      case h: HiveTableRelation => Some(h.tableMeta.identifier)
+    def tableOf(node: LogicalPlan): Option[Seq[String]] = node match {
+      case LogicalRelationWithTable(_, Some(table)) => Some(table.fullIdent)
+      case h: HiveTableRelation => Some(h.tableMeta.fullIdent)
       case _ => None
     }
     tableOf(relation) match {
-      case Some(identifier) => node => tableOf(node).contains(identifier)
+      case Some(name) => node => tableOf(node).contains(name)
       case None => _ => false
     }
   }

@@ -1074,6 +1074,28 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
               assert(outcome(joined) === outcome("SELECT tc FROM spark_catalog.default.v"), clue)
             }
           }
+          // With reads in the scan, each reference of a query to the cached table, the one the
+          // CACHE TABLE hit serves included, types c as a read under the current configs does:
+          // as STRING with its CHAR(5) declaration, which the scan pads.
+          withSQLConf(typing(standardSemantics = false, legacy = false): _*) {
+            withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true") {
+              val selfJoin = sql(s"SELECT a.c, b.c FROM $table a JOIN $table b ON a.id = b.id")
+              val relations = selfJoin.queryExecution.analyzed.collect {
+                case r: DataSourceV2Relation => r
+              }
+              assert(relations.size == 2, relations)
+              relations.foreach { r =>
+                // The reference reads the table of the CACHE TABLE entry, whose c is plain STRING.
+                val stored = r.table.columns.asSchema("c")
+                assert(stored.dataType === StringType)
+                assert(CharVarcharUtils.getRawTypeString(stored.metadata).isEmpty)
+                val c = r.output.find(_.name == "c").get
+                assert(c.dataType === StringType, relations)
+                assert(CharVarcharUtils.getRawTypeString(c.metadata).contains("char(5)"), relations)
+              }
+              checkAnswer(selfJoin, Row("ab   ", "ab   "))
+            }
+          }
         } finally {
           sql(s"UNCACHE TABLE IF EXISTS $table")
         }

@@ -322,7 +322,11 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       // other CHAR/VARCHAR typing is replaced by one with the types of a fresh build. It no longer
       // matches a CACHE TABLE entry made under the earlier typing, so the table is read from its
       // source rather than the cached data while the typing configs differ from the values it was
-      // cached with. A derived relation replaces the cached one only without a time-to-live of
+      // cached with. Once the configs return, the entry matches again only when the relation read
+      // then equals the one it holds: a derived relation does, and so does one resolved again
+      // that compares by value, while one resolved again that compares by reference, such as a
+      // file relation over a MetadataLogFileIndex, no longer matches until the table is cached
+      // again. A derived relation replaces the cached one only without a time-to-live of
       // the cache, whose expiry a write would restart, and only if the entry is still the one
       // read here: otherwise each read under the other typing derives it again.
       case stale: LogicalRelation if hasStaleCharVarcharTypes(stale, table, fields) =>

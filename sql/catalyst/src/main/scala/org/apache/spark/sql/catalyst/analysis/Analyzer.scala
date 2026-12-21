@@ -131,7 +131,9 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param relationCache A mapping from (qualified table name, time travel spec, options,
  *                      CHAR/VARCHAR first-class setting) to resolved relations. This can ensure
  *                      that the table is resolved only once if a table is used multiple times in a
- *                      query with the same options and CHAR/VARCHAR typing.
+ *                      query with the same options and CHAR/VARCHAR typing. A v2 view without
+ *                      CHAR/VARCHAR columns is keyed without the setting and shared by the
+ *                      references under every typing.
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
  *                   different read-specific options. A reference under other CHAR/VARCHAR typing

@@ -220,6 +220,48 @@ class DataSourceV2MetadataTableSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-62940: table commands reach only the CACHE TABLE entries of the DelegatingTable " +
+    "they name, also of another one with the same last namespace segment and name") {
+    withTempPath { path =>
+      val base = path.getCanonicalPath
+      def name(ns: String): String = s"table_catalog.`$base`.$ns.b.test_ns_json"
+      Seq("a", "x").foreach(ns => Seq(ns).toDF("s").write.json(s"$base/$ns/b"))
+      val (first, second) = (name("a"), name("x"))
+      val cacheManager = spark.sharedState.cacheManager
+      // The session catalog caches the relations of both tables under one name, so each table is
+      // read in its own session.
+      val other = spark.newSession()
+      try {
+        sql(s"CACHE TABLE $first")
+        other.sql(s"CACHE TABLE $second")
+        checkAnswer(spark.table(first), Row("a"))
+        checkAnswer(other.table(second), Row("x"))
+        // The v1 identifiers of the two tables are the same.
+        val identifiers = Seq(spark.table(first), other.table(second)).map {
+          _.queryExecution.analyzed.collectFirst {
+            case LogicalRelationWithTable(_, Some(table)) => table.identifier
+          }.get
+        }
+        assert(identifiers.distinct.size == 1, identifiers)
+
+        sql(s"UNCACHE TABLE $first")
+        assert(!spark.catalog.isCached(first))
+        assert(other.catalog.isCached(second))
+
+        sql(s"CACHE TABLE $first")
+        val firstEntry = cacheManager.lookupCachedData(spark.table(first)).get
+        val secondEntry = cacheManager.lookupCachedData(other.table(second)).get
+        spark.catalog.refreshTable(first)
+        // The refresh rebuilds the entry of the table it names only.
+        assert(cacheManager.lookupCachedData(spark.table(first)).exists(_ ne firstEntry))
+        assert(cacheManager.lookupCachedData(other.table(second)).exists(_ eq secondEntry))
+        checkAnswer(other.table(second), Row("x"))
+      } finally {
+        cacheManager.clearCache()
+      }
+    }
+  }
 }
 
 /**
@@ -253,6 +295,16 @@ class TestingDataSourceTableCatalog extends TableCatalog {
         .withSchema(new StructType().add("id", IntegerType).add("c", CharType(5)))
         .withProvider("json")
         .withLocation(ident.namespace().head)
+        .withTableType(TableSummary.EXTERNAL_TABLE_TYPE)
+        .build()
+      new DelegatingTable(info, ident.toString)
+    case "test_ns_json" =>
+      // The location spells the whole namespace, so tables whose namespaces share their last
+      // segment read different data.
+      val info = new TableInfo.Builder()
+        .withSchema(new StructType().add("s", StringType))
+        .withProvider("json")
+        .withLocation(ident.namespace().mkString("/"))
         .withTableType(TableSummary.EXTERNAL_TABLE_TYPE)
         .build()
       new DelegatingTable(info, ident.toString)

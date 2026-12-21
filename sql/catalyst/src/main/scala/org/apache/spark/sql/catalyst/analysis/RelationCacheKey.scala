@@ -29,7 +29,8 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * `charVarcharFirstClassTypes` is set for a key of the relation cache: a persisted view body is
  * analyzed with the configs saved with the view, and its relations must type CHAR/VARCHAR as those
  * configs do, not as the caller that cached them. The v2 view cache leaves it unset, as its entry
- * types the view for each setting.
+ * types the view for each setting, and so does the relation cache for a v2 view without
+ * CHAR/VARCHAR columns, whose plan does not depend on the setting.
  */
 private[sql] case class RelationCacheKey(
     nameParts: Seq[String],
