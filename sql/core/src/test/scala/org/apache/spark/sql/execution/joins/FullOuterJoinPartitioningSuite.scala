@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEShuffleReadExec}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.functions.{coalesce, col}
+import org.apache.spark.sql.functions.{coalesce, col, expr}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
@@ -38,6 +38,11 @@ class FullOuterJoinPartitioningSuite
     SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
     SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
     SQLConf.SHUFFLE_PARTITIONS.key -> numShufflePartitions.toString)
+
+  private val broadcastExpansionConfs = baseConfs ++ Seq(
+    SQLConf.CASE_SENSITIVE.key -> "true",
+    SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false",
+    SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8")
 
   private val usingGroupBy =
     "SELECT k, count(*), sum(va), sum(vb) FROM a FULL OUTER JOIN b USING (k) GROUP BY k"
@@ -426,7 +431,7 @@ class FullOuterJoinPartitioningSuite
     }
   }
 
-  test("FULL OUTER hash partitioning and ordering skip incompatible struct field names") {
+  test("SPARK-63130: FULL OUTER drops partitioning and ordering for mismatched field names") {
     withSQLConf(baseConfs :+ (SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false"): _*) {
       val left = spark.range(0, 2, 1, 2).selectExpr("named_struct('a', id) AS lk")
       val right = spark.range(1, 3, 1, 2).selectExpr("named_struct('b', id) AS rk")
@@ -441,34 +446,63 @@ class FullOuterJoinPartitioningSuite
     }
   }
 
-  test("broadcast expansion skips incompatible struct fields in a full outer join key") {
-    withSQLConf(baseConfs ++ Seq(
-        SQLConf.CASE_SENSITIVE.key -> "true",
-        SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false",
-        SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8"): _*) {
+  test("SPARK-63130: broadcast expansion skips incompatible struct fields in FULL OUTER keys") {
+    withSQLConf(broadcastExpansionConfs: _*) {
       val left = spark.range(0, 2, 1, 2).selectExpr("named_struct('a', id) AS lk")
       val right = spark.range(1, 3, 1, 2).selectExpr("named_struct('a', id) AS rk")
       // Cache so the inner join's null filter cannot eliminate the full outer join.
       val joined = left.join(right, col("lk") === col("rk"), "full_outer").cache()
       try {
         Seq("b", "A").foreach { field =>
-          val dim = spark.range(0, 2).selectExpr(s"named_struct('$field', id) AS dk")
-          val df = joined.join(dim.hint("broadcast"), col("lk") === col("dk")).select("dk", "rk")
-          // Analyze case-sensitively to avoid casting A to a, then expand before checkpointing.
-          val partitioning = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-            df.queryExecution.executedPlan.outputPartitioning
+          withClue(s"Build-side struct field '$field'") {
+            val dim = spark.range(0, 2).selectExpr(s"named_struct('$field', id) AS dk")
+            val df = joined.join(dim.hint("broadcast"), col("lk") === col("dk"))
+              .select("dk", "rk")
+            // Analyze case-sensitively to avoid casting A to a, then expand before checkpointing.
+            val partitioning = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+              df.queryExecution.executedPlan.outputPartitioning
+            }
+            checkAnswer(df.localCheckpoint(), Seq(Row(Row(0L), null), Row(Row(1L), Row(1L))))
+            val plan = df.queryExecution.executedPlan
+            val broadcasts = collect(plan) { case j: BroadcastHashJoinExec => j }
+            assert(broadcasts.size == 1, plan)
+            val join = broadcasts.head
+            val streamed = join.left.outputPartitioning
+            assert(members(streamed).size == 2)
+            assert(join.outputPartitioning == streamed)
+            // Only substituting dk for lk would make the partitioning survive this projection.
+            assert(partitioning == UnknownPartitioning(numShufflePartitions), plan)
           }
-          checkAnswer(df.localCheckpoint(), Seq(Row(Row(0L), null), Row(Row(1L), Row(1L))))
-          val plan = df.queryExecution.executedPlan
-          val broadcasts = collect(plan) { case j: BroadcastHashJoinExec => j }
-          assert(broadcasts.size == 1, plan)
-          val join = broadcasts.head
-          val streamed = join.left.outputPartitioning
-          assert(members(streamed).size == 2)
-          assert(join.outputPartitioning == streamed)
-          // Only substituting dk for lk would make the partitioning survive this projection.
-          assert(partitioning == UnknownPartitioning(numShufflePartitions), plan)
         }
+      } finally {
+        joined.unpersist()
+      }
+    }
+  }
+
+  test("SPARK-63130: checkpoint rechecks nested expressions in broadcast partitioning") {
+    withSQLConf(broadcastExpansionConfs: _*) {
+      val left = spark.range(0, 3, 1, 2).selectExpr(
+        "id", "named_struct('a', id) AS lk", "named_struct('a', id + 1) AS alt")
+      val right = spark.range(1, 4, 1, 2).selectExpr("id AS rk")
+      val key = expr("id + hash(array(lk, alt))")
+      val joined = left.join(right, key === col("rk"), "full_outer").cache()
+      try {
+        val dim = spark.range(0, 2).selectExpr("named_struct('A', id) AS dk")
+        val df = joined.join(dim.hint("broadcast"), col("lk") === col("dk"))
+          .select("id", "alt", "dk", "rk")
+        // Only the substitution array(dk, alt) survives projection. Its elements agree
+        // case-insensitively, while the outer Coalesce sees two BIGINTs in either mode.
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          val plan = df.queryExecution.executedPlan
+          assert(members(plan.outputPartitioning).size == 2, plan)
+        }
+
+        val checkpointed = df.localCheckpoint()
+        assert(checkpointed.queryExecution.executedPlan.outputPartitioning ==
+          UnknownPartitioning(numShufflePartitions))
+        checkAnswer(checkpointed, Seq(
+          Row(0L, Row(1L), Row(0L), null), Row(1L, Row(2L), Row(1L), null)))
       } finally {
         joined.unpersist()
       }
