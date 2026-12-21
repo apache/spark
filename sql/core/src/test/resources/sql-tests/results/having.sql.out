@@ -1051,6 +1051,68 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.analyzer.singlePassResolver.enabledTentatively	false
+
+
+-- !query
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`v`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 116,
+    "stopIndex" : 121,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`status`",
+    "proposal" : "`v`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 127,
+    "stopIndex" : 132,
+    "fragment" : "status"
+  } ]
+}
+
+
+-- !query
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1
 -- !query schema
 struct<>
@@ -1318,6 +1380,16 @@ struct<store_id:int>
 
 -- !query
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id
+-- !query schema
+struct<store_id:int>
+-- !query output
+1
+2
+3
+
+
+-- !query
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id
 -- !query schema
 struct<store_id:int>
 -- !query output

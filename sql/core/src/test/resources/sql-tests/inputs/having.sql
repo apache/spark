@@ -170,6 +170,13 @@ SELECT store_id, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY s
 SELECT store_id, explode(array(1)) AS e FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;
 SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING count(*) > 0 ORDER BY status, o.store_id;
+-- A correlated subquery in such an ORDER BY, whose `status` is not a column of the subquery. The
+-- single-pass resolver still resolves such a name to the variable, so these test the fixed-point
+-- analyzer.
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id;
+SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id;
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
 -- A lateral column alias or a SQL function call puts a Project over the aggregation.
 SELECT store_id AS s, s + 1 AS t FROM hav_orders GROUP BY store_id ORDER BY status, 1;
 SELECT store_id AS s, s + 1 AS t, rank() OVER (ORDER BY store_id) AS r FROM hav_orders GROUP BY store_id ORDER BY status, r;
@@ -197,6 +204,7 @@ SELECT s.store_id FROM hav_stores s WHERE s.store_id IN (SELECT store_id FROM ha
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING status = 'open';
 SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0 ORDER BY status, store_id;
 SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
+SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id ORDER BY (SELECT max(u.v) FROM VALUES (1) AS u(v) WHERE status = 'open'), store_id;
 SELECT /*+ REPARTITION(2) */ store_id FROM hav_orders GROUP BY store_id ORDER BY status, store_id;
 SELECT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id HAVING status = 'open';
 SELECT DISTINCT o.store_id FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id GROUP BY o.store_id ORDER BY status, o.store_id;

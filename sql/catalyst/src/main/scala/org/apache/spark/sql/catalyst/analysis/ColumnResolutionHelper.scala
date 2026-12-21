@@ -76,7 +76,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
             case a @ Aggregate(groupExprs, aggExprs, child, _) =>
               if (missingAttrs.forall(attr => groupExprs.exists(_.semanticEquals(attr)))) {
                 // All the missing attributes are grouping expressions, valid case.
-                (newExprs, ColumnResolutionHelper.keepPivotRelation(
+                (newExprs, ColumnResolutionHelper.keepAggregationMarks(
                   a, a.copy(aggregateExpressions = aggExprs ++ missingAttrs, child = newChild)))
               } else {
                 // Need to add non-grouping attributes, invalid case.
@@ -352,10 +352,30 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       }
     }
 
+    // The aggregation of the query block of a Sort that reaches it through operators other than
+    // one Filter, such as SELECT DISTINCT, whose input a name of a subquery in the ordering does
+    // not resolve against (see `ColumnResolutionHelper.outerReferenceSources`).
+    lazy val queryBlockAggregation = outerPlan.get match {
+      case sort: Sort if ColumnResolutionHelper.aggregateOfOuterPlan(sort).isEmpty &&
+          !conf.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES) =>
+        ColumnResolutionHelper.aggregateOfQueryBlock(sort)
+      case _ => None
+    }
+
+    // Marks `u`, a name of a subquery in the ordering that does not resolve against the outer
+    // plan, as the same name written directly in the ordering is marked (see
+    // `markUnreferenceableAggregateInputColumns`) when it names an input column of the
+    // aggregation of the Sort's query block that ORDER BY cannot reference, so that
+    // `resolveVariables` keeps it unresolved.
+    def markUnreferenceableQueryBlockColumn(u: UnresolvedAttribute): Expression =
+      queryBlockAggregation
+        .map(markUnreferenceableAggregationInputColumns(Seq(u), _).head)
+        .getOrElse(u)
+
     e.transformWithPruning(
       _.containsAnyPattern(UNRESOLVED_ATTRIBUTE, TEMP_RESOLVED_COLUMN)) {
       case u: UnresolvedAttribute if !skip(u) =>
-        resolve(u.nameParts).getOrElse(u)
+        resolve(u.nameParts).getOrElse(markUnreferenceableQueryBlockColumn(u))
       case t: TempResolvedColumn if t.hasTried =>
         resolveAggregateInputColumnByFallback(t, resolve(t.nameParts), aggregateOwnsTriedColumns)
     }
@@ -448,7 +468,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   }
 
   /**
-   * Returns `attribute`, which resolving against `input`, the input of an aggregation, failed with
+   * Marks `attribute`, whose resolution against `input`, the input of an aggregation, failed with
    * `error`. When `error` is an `AMBIGUOUS_REFERENCE` and the name matches output columns of
    * `input`, this returns it as a `TempResolvedColumn` that `hasTried` over one of those columns
    * (see `markTriedAggregateInputColumn`), the mark of an input column that is neither grouped
@@ -1173,7 +1193,8 @@ object ColumnResolutionHelper {
    * that query block builds, such as for a lateral column alias, a SQL function call, a window
    * function, a generator or a HAVING with an aggregate function missing from the SELECT list.
    * A Project between another Sort, such as a DataFrame `orderBy`, and an Aggregate can be a
-   * DataFrame `select`, which ends the query block of the Aggregate.
+   * DataFrame `select`, which ends the query block of the Aggregate, unless the analysis of a
+   * HAVING or a filter built it (`AGGREGATE_FILTER_PROJECT`).
    */
   val QUERY_BLOCK_ORDER_BY: TreeNodeTag[Unit] = TreeNodeTag[Unit]("queryBlockOrderBy")
 
@@ -1190,12 +1211,45 @@ object ColumnResolutionHelper {
     TreeNodeTag[Unit]("queryBlockOrderByOverHints")
 
   /**
+   * Marks the Project that the analysis of a HAVING, or of a Filter directly on an Aggregate such
+   * as a DataFrame `filter`, builds when the condition uses an aggregate function that the
+   * Aggregate does not output: the Aggregate computes that function too, and the Project over the
+   * Filter keeps only the output of the original Aggregate (see
+   * `ResolveAggregateFunctions.resolveOperatorWithAggregate` and `ResolveGroupingAnalytics`). The
+   * Project is part of the HAVING or filter, not a DataFrame `select`, so `aggregateOfQueryBlock`
+   * passes it for every Sort, as it passes the Filter. A rule that rebuilds or replaces the
+   * Project keeps the mark with `keepAggregationMarks`.
+   */
+  val AGGREGATE_FILTER_PROJECT: TreeNodeTag[Unit] = TreeNodeTag[Unit]("aggregateFilterProject")
+
+  /** Whether `plan` is marked with `AGGREGATE_FILTER_PROJECT`. */
+  def isAggregateFilterProject(plan: LogicalPlan): Boolean =
+    plan.getTagValue(AGGREGATE_FILTER_PROJECT).isDefined
+
+  /**
+   * Returns `result`, which the analysis of `filter`, a HAVING or a Filter directly on an
+   * Aggregate, builds in its place, and marks it with `AGGREGATE_FILTER_PROJECT` if it is a
+   * Project over a Filter or a HAVING. `resolveOperators` copies the tags of `filter`, such as a
+   * plan id, only to a result that has no tags, so they are copied before the mark.
+   */
+  def markAggregateFilterProject(filter: LogicalPlan, result: LogicalPlan): LogicalPlan = {
+    result match {
+      case project @ Project(_, _: Filter | _: UnresolvedHaving) =>
+        project.copyTagsFrom(filter)
+        project.setTagValue(AGGREGATE_FILTER_PROJECT, ())
+      case _ =>
+    }
+    result
+  }
+
+  /**
    * Marks the plan that the SQL parser builds for a PIVOT clause, such as one in a FROM clause.
    * A PIVOT is a relation of its query block, and the Aggregates that its analysis builds (see
    * `PivotTransformer`) are not the query block's. The rule `ResolvePivot` keeps the mark on the
    * plan it returns, because `resolveOperators` copies the tags of a rule's input to its result.
    * A rule that rebuilds or replaces the root of that plan in another way, such as to add a
-   * missing attribute or to rewrite a SQL function call, keeps the mark with `keepPivotRelation`.
+   * missing attribute or to rewrite a SQL function call, keeps the mark with
+   * `keepAggregationMarks`.
    * A pivot that the DataFrame or Spark Connect API builds is not marked, so a filter or sort on
    * it is one on an aggregation (see `DATAFRAME_PIVOT`).
    */
@@ -1212,7 +1266,7 @@ object ColumnResolutionHelper {
    * sort on the pivot is one on that Aggregate. With the mark, a filter or sort on the
    * Project is one on the aggregation that the Project and its two Aggregates build (see
    * `dataFramePivotAggregation`). A rule that rebuilds or replaces the Project keeps the mark
-   * with `keepPivotRelation`, as for `PIVOT_RELATION`.
+   * with `keepAggregationMarks`, as for `PIVOT_RELATION`.
    */
   val DATAFRAME_PIVOT: TreeNodeTag[Unit] = TreeNodeTag[Unit]("dataFramePivot")
 
@@ -1220,11 +1274,12 @@ object ColumnResolutionHelper {
   def isDataFramePivot(plan: LogicalPlan): Boolean = plan.getTagValue(DATAFRAME_PIVOT).isDefined
 
   /**
-   * Returns `newPlan`, which replaces `plan`, marked with `PIVOT_RELATION` and `DATAFRAME_PIVOT`
-   * if `plan` is. A case-class copy of a plan does not keep its tags.
+   * Returns `newPlan`, which replaces `plan`, marked with each of `PIVOT_RELATION`,
+   * `DATAFRAME_PIVOT` and `AGGREGATE_FILTER_PROJECT` that `plan` is marked with. A case-class copy
+   * of a plan does not keep its tags.
    */
-  def keepPivotRelation[T <: LogicalPlan](plan: LogicalPlan, newPlan: T): T = {
-    Seq(PIVOT_RELATION, DATAFRAME_PIVOT).foreach { mark =>
+  def keepAggregationMarks[T <: LogicalPlan](plan: LogicalPlan, newPlan: T): T = {
+    Seq(PIVOT_RELATION, DATAFRAME_PIVOT, AGGREGATE_FILTER_PROJECT).foreach { mark =>
       if (plan.getTagValue(mark).isDefined) {
         newPlan.setTagValue(mark, ())
       }
@@ -1248,22 +1303,25 @@ object ColumnResolutionHelper {
    */
   def dataFramePivotAggregation(plan: LogicalPlan): Option[QueryBlockAggregation] = plan match {
     case project @ Project(_, second: Aggregate) if isDataFramePivot(project) =>
-      val first = second.child match {
+      // `ResolveSQLFunctions` puts Projects over the first Aggregate to rewrite a SQL function
+      // call of the pivot: one when the call is inside an aggregate function, and two when it
+      // wraps one.
+      def firstAggregate(plan: LogicalPlan): Option[Aggregate] = plan match {
         case first: Aggregate => Some(first)
-        // `ResolveSQLFunctions` puts a Project over the first Aggregate to rewrite a SQL function
-        // call around an aggregate function of the pivot.
-        case Project(_, first: Aggregate) => Some(first)
+        case Project(_, child) => firstAggregate(child)
         case _ => None
       }
-      first.map(first => QueryBlockAggregation(first.child, second.groupingExpressions))
+      firstAggregate(second.child)
+        .map(first => QueryBlockAggregation(first.child, second.groupingExpressions))
     case _ => None
   }
 
   /**
    * Returns the aggregation of the query block of `sort`, if the Sort reaches it only through
    * operators that the query block adds above its aggregation: any Filter, such as a HAVING or
-   * QUALIFY filter or a DataFrame `filter`, SELECT DISTINCT, a Window, a Generate and, for an
-   * ORDER BY of the SQL query block (`QUERY_BLOCK_ORDER_BY`), a Project. The aggregation is an
+   * QUALIFY filter or a DataFrame `filter`, the Project that the analysis of a HAVING or a filter
+   * builds over it (`AGGREGATE_FILTER_PROJECT`), SELECT DISTINCT, a Window, a Generate and, for an
+   * ORDER BY of the SQL query block (`QUERY_BLOCK_ORDER_BY`), any Project. The aggregation is an
    * Aggregate or a DataFrame pivot (`DATAFRAME_PIVOT`). For an ORDER BY of the SQL query block
    * directly on the hints of its SELECT clause (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`), it first
    * passes the repartitions that these hints build. Any other operator, such as a DataFrame
@@ -1278,7 +1336,8 @@ object ColumnResolutionHelper {
 
   /**
    * See `aggregateOfQueryBlock(Sort)`. `throughProjects` is whether every Project below `plan`
-   * belongs to the query block of the aggregation, and `throughHintRepartitions` is whether the
+   * belongs to the query block of the aggregation, not only one marked with
+   * `AGGREGATE_FILTER_PROJECT`, and `throughHintRepartitions` is whether the
    * chain of repartitions at the top of `plan` is the one that the hints of a SELECT clause build
    * (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`).
    */
@@ -1297,7 +1356,8 @@ object ColumnResolutionHelper {
       case aggregate: Aggregate =>
         Some(QueryBlockAggregation(aggregate.child, aggregate.groupingExpressions))
       case pivot if isDataFramePivot(pivot) => dataFramePivotAggregation(pivot)
-      case Project(_, child) if throughProjects => find(child)
+      case project @ Project(_, child) if throughProjects || isAggregateFilterProject(project) =>
+        find(child)
       case Filter(_, child) => find(child)
       case Distinct(child) => find(child)
       case window: Window => find(window.child)
@@ -1328,7 +1388,14 @@ object ColumnResolutionHelper {
    * expressions and aggregate functions, so it resolves a name against the input of the aggregate
    * first, and then against the children of `outerPlan`; `ResolveAggregateFunctions` pushes them
    * down to the aggregate later, as it does for the columns that the `UnresolvedHaving` branch of
-   * `ResolveReferences` and `ResolveReferencesInSort` resolve with `resolveColWithAgg`. With
+   * `ResolveReferences` and `ResolveReferencesInSort` resolve with `resolveColWithAgg`. A
+   * subquery in an ORDER BY that reaches the aggregation of its query block through other
+   * operators, such as SELECT DISTINCT (see `aggregateOfQueryBlock`), resolves a name only against
+   * the children of `outerPlan`, and `resolveOuterRef` keeps a name that does not resolve there
+   * unresolved if it is an input column of the aggregation that is neither grouped nor
+   * aggregated, or one that is ambiguous among these input columns, as for the same name written
+   * directly in the ORDER BY, unless
+   * `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true. With
    * `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` set, a subquery in ORDER BY
    * resolves names only against the children of `outerPlan`, as before Spark 4.5.
    */
