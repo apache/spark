@@ -1065,8 +1065,8 @@ case class KeyedPartitioning(
    * Not the same question as `KeyedShuffleSpec.keyPositions`, and the two must not be merged. That
    * one answers, per expression, which cluster key the expression is a function *of*. That is
    * what `KeyedShuffleSpec.createPartitioning` needs, since it rebuilds the expression over the
-   * other side's clustering with `rebuiltOver(te, rebuildKey(clustering, positionSet))`, over the
-   * first key at those positions that reads a column. Handing it
+   * other side's clustering with `rebuiltOver(te, rebuildKey(clustering, positionSet))`, over a
+   * key at those positions that is not a `Literal`, see `rebuildKey`. Handing it
    * the second form above would rebuild a `years(ts)` clustered on `years(ts)` as
    * `years(years(ts))`; a transform argument is not the column to rebuild over either.
    * The two agree where an expression's single reference is a cluster key. The identity form and
@@ -2965,12 +2965,13 @@ case class KeyedShuffleSpec(
   }
 
   /**
-   * A transform position is rebuilt over one of the other child's keys there, which has to read a
-   * column: a key that reads none, e.g. the literal of an as-of join's `ON i.id = 1` or a scalar
-   * subquery, would read as one of the transform's literal parameters, or leave the transform
-   * without a column. So the position is rebuilt over a key that reads a column
-   * ([[rebuildKey]]), and where it has none this layout does not serve, and both sides take a
-   * hash shuffle, as with `spark.sql.sources.v2.bucketing.shuffle.enabled` off.
+   * A transform position is rebuilt over one of the other child's keys there ([[rebuildKey]]),
+   * which must not be a `Literal`: the literal of an as-of join's `ON i.id = 1` would read as one
+   * of the transform's literal parameters, and leave the transform without a column. Where every
+   * key at the position is a literal, this layout does not serve, and both sides take a hash
+   * shuffle, as with `spark.sql.sources.v2.bucketing.shuffle.enabled` off. A key that reads no
+   * column without being a `Literal`, e.g. a scalar subquery, is a column argument, and is
+   * rebuilt over as master does.
    */
   override def canCreatePartitioningOver(clustering: Seq[Expression]): Boolean =
     partitioning.expressions.zip(keyPositions).forall {
@@ -2978,10 +2979,18 @@ case class KeyedShuffleSpec(
       case _ => true
     }
 
-  /** The first of `clustering`'s keys at `positions` that reads a column, to rebuild over. */
+  /**
+   * The key at `positions` of `clustering` to rebuild a transform over: the first that reads a
+   * column, or else the first deterministic one that is not a `Literal`, e.g. a scalar subquery,
+   * which `TransformExpression.columnSlots` reads as a column argument. A key that reads a column
+   * is preferred, so that a shuffled side is not laid out on a constant where it has one.
+   */
   private def rebuildKey(clustering: Seq[Expression], positions: mutable.BitSet)
-      : Option[Expression] =
-    positions.iterator.map(clustering).find(_.references.nonEmpty)
+      : Option[Expression] = {
+    val keys = positions.toSeq.map(clustering)
+    keys.find(_.references.nonEmpty).orElse(
+      keys.find(k => k.deterministic && !k.isInstanceOf[Literal]))
+  }
 
   /**
    * `transform`, whose arguments other than its literal parameters are bare columns, with each
@@ -3195,9 +3204,9 @@ case class KeyedShuffleSpec(
         // another type than the column, which the check below requires to be stored as it is,
         // goes to the function by storage, see `storedKey`. A join's key has the column's type,
         // so its transform stays equal to the layout's, which e.g. `UnionExec` compares.
-        // `canCreatePartitioningOver` admitted this clustering, so some key here reads a column.
+        // `canCreatePartitioningOver` admitted this clustering, so some key here is not a literal.
         val key = rebuildKey(clustering, positionSet).getOrElse(throw SparkException.internalError(
-          s"No key that reads a column to rebuild $te over in $clustering"))
+          s"No key that is not a literal to rebuild $te over in $clustering"))
         rebuiltOver(te, key).copy(storedKey = !DataType.equalsStructurally(
           key.dataType, te.references.head.dataType, ignoreNullability = true))
       // An identity position takes a key that reads a column too, where it has one, so that a

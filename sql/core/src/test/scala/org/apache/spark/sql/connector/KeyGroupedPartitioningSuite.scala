@@ -3025,10 +3025,46 @@ class KeyGroupedPartitioningSuite
         val reversed = asOf("i.id = 1 AND i.id = p.item_id")
         checkAnswer(reversed, Seq(Row(1, "aa", 42.0), Row(1, "ab", 42.0), Row(2, "bb", null)))
         assert(shuffles(reversed) == 1, "purchases is shuffled onto the bucket layout")
-        // A key that reads no column without being a literal, a scalar subquery, is refused too.
+        // A key that reads no column without being a literal, a scalar subquery, is a column
+        // argument, so `purchases` is shuffled onto `bucket(8, <subquery>)`, as on master.
         val subquery = asOf(s"i.id = (SELECT min(item_id) FROM testcat.ns.$purchases)")
         checkAnswer(subquery, Seq(Row(1, "aa", 42.0), Row(1, "ab", 19.5), Row(2, "bb", null)))
-        assert(shuffles(subquery) == 2, "both sides take a hash shuffle")
+        assert(shuffles(subquery) == 1, "purchases is shuffled onto the bucket layout")
+      }
+    }
+  }
+
+  test("SPARK-50593: a scalar subquery as-of key shuffles a side onto a transform layout") {
+    // The subquery reads no column, but it is not a literal, so it is the column argument of the
+    // transform rebuilt over it, and only `rr` is shuffled, onto `ll`'s layout, as on master.
+    // `flip_low_bit(id)` takes no literal parameter, so its rebuilt form has none at all.
+    withFunction(FlipLowBitFunction) {
+      val cols = Array(Column.create("id", LongType), Column.create("ts", TimestampType))
+      createTable("ll", cols,
+        Array(Expressions.apply("flip_low_bit", Expressions.column("id"))))
+      sql("INSERT INTO testcat.ns.ll VALUES " +
+        "(0, timestamp'2020-01-02 00:00:00'), (1, timestamp'2020-01-03 00:00:00')")
+      createTable("rr", cols, Array.empty)
+      sql("INSERT INTO testcat.ns.rr VALUES " +
+        "(0, timestamp'2020-01-01 00:00:00'), (5, timestamp'2020-01-05 00:00:00')")
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val df = sql(
+            """SELECT l.id, r.id FROM testcat.ns.ll l
+              |LEFT ASOF JOIN testcat.ns.rr r
+              |  MATCH_CONDITION (l.ts >= r.ts)
+              |  ON l.id = (SELECT min(id) FROM testcat.ns.rr)""".stripMargin)
+          checkAnswer(df, Seq(Row(0L, 0L), Row(1L, null)))
+          val shuffles = collect(stripAQEPlan(df.queryExecution.executedPlan)) {
+            case s: ShuffleExchangeLike => s
+          }
+          assert(shuffles.size == 1, s"AQE $aqe: rr is shuffled onto ll's layout:\n" +
+            df.queryExecution.executedPlan)
+        }
       }
     }
   }
