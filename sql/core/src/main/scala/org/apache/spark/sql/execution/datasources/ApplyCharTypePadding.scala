@@ -169,7 +169,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           raw
         }
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
-          attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
+          attr => CharVarcharUtils.getRawType(attr.dataType, attr.metadata).map { raw =>
             CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
               r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
@@ -218,7 +218,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
     relation.charVarcharReadMode match {
       case Some(mode) =>
         val projectList = relation.output.map { attr =>
-          CharVarcharUtils.getRawType(attr.metadata).map { rawType =>
+          CharVarcharUtils.getRawType(attr.dataType, attr.metadata).map { rawType =>
             CharVarcharUtils.addPaddingForScan(
               attr, rawType, mode, CharVarcharUtils.hasCharVarchar(attr.dataType),
               CharVarcharUtils.trustsNestedNotNull(conf)) match {
@@ -287,7 +287,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
 
   private def padRawTypedColumns(condition: Expression): Expression = condition.transform {
     // the padded value refers to the attribute without the raw type and is not padded again
-    case attr: AttributeReference if CharVarcharUtils.getRawType(attr.metadata).isDefined =>
+    case attr: AttributeReference if hasRawType(attr) =>
       CharVarcharUtils.addPaddingForScan(attr).transform {
         case a: AttributeReference => CharVarcharUtils.cleanAttrMetadata(a)
       }
@@ -345,7 +345,7 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   }
 
   private def hasRawType(expr: NamedExpression): Boolean = {
-    CharVarcharUtils.getRawType(expr.metadata).isDefined
+    CharVarcharUtils.getRawTypeString(expr.metadata).isDefined
   }
 
   private def padColumns(cond: Expression, paddings: AttributeMap[Expression]): Expression = {

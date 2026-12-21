@@ -453,6 +453,22 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
       Row(3) :: Row(5) :: Nil)
   }
 
+  gridTest("delete checks a nested CHAR with a quoted field name after padding")(
+      Seq(false, true)) { inScan =>
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.CHAR_AS_VARCHAR.key -> "false") {
+        createTable("pk INT NOT NULL, s STRUCT<`a.b`: CHAR(5)>, dep STRING")
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+          append("pk INT NOT NULL, s STRUCT<`a.b`: STRING>, dep STRING",
+            """{ "pk": 1, "s": {"a.b": "ab"}, "dep": "hr" }
+              |{ "pk": 2, "s": {"a.b": "xy"}, "dep": "hr" }""".stripMargin)
+        }
+        sql(s"DELETE FROM $tableNameAsString WHERE s.`a.b` = 'ab   '")
+        checkAnswer(sql(s"SELECT pk FROM $tableNameAsString"), Row(2))
+      }
+    }
+  }
+
   test("SPARK-61462: delete with a correlated subquery on a CHAR column") {
     withTempView("deleted") {
       createTable("pk INT NOT NULL, c CHAR(3), dep STRING")
