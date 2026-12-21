@@ -480,7 +480,8 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * equal, i.e. one that [[keepsEqualValues]] rejects, e.g. in `CAST(x * y AS STRING)` for
    * `x = 0.0`, as [[replaceConstants]] keeps it there. [[replaceConstants]], run first, folds such
    * an operator where it reaches it and all of its attributes get a constant, as it does for a
-   * column that can not fail, e.g. `CAST(x AS STRING)` (see its `foldOnly`).
+   * column that can not fail, only if it gives the same value with either sign of the zero, e.g.
+   * `pow(x, 2)` but not `CAST(x AS STRING)` (see its `foldOnly`).
    */
   private def replaceConstantsInPlace(
       condition: Expression,
@@ -650,7 +651,9 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
    * of the projection below that can fail (see [[FailableColumns]]) counts as one that can not
    * fail here, and [[moveEqualitiesFirst]] can then move the equalities ahead of a conjunct over
    * it. The constants of `foldOnly`, which [[replaceConstantsInPlace]] puts in elsewhere
-   * afterwards, go only into such a whole expression that folds.
+   * afterwards, go only into such a whole expression that folds. Such an expression is folded only
+   * if a row that passes the equalities with a zero of the other sign, e.g. -0.0 for `x = 0.0`,
+   * gives it the same value (see [[foldWithConstants]]).
    */
   private def replaceConstants(
       condition: Expression,
@@ -669,8 +672,7 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
         case _: And | _: Or | _: Coalesce | _: In => replaceOperands(e, replace)
         case _ if ExprUtils.isTotalOperator(e) => e.mapChildren(replace)
         case _ if e.references.nonEmpty && e.references.forall(canFold) =>
-          fold(e.transform { case a: AttributeReference if canFold(a) => foldConstants(a) })
-            .getOrElse(e)
+          foldWithConstants(e, canFold, foldConstants).getOrElse(e)
         case _ => e
       }
       b.mapChildren(replace)
@@ -690,6 +692,60 @@ object ConstantPropagation extends Rule[LogicalPlan] with PredicateHelper {
     }
     replaceInConjuncts(condition)
   }
+
+  /**
+   * Returns the literal that `e` folds to with the constants of `constants` for the attributes that
+   * `canReplace` accepts, which are all that it reads, or None if it fails to fold. A zero of a
+   * FLOAT or a DOUBLE equals the zero of the other sign, which a row can hold too, so where `e`
+   * reads such a constant under an operator that can tell them apart (see [[keepsEqualValues]]),
+   * it folds only if it folds to an equal literal with either sign of each such zero, e.g.
+   * `pow(x, 2)` but not `CAST(x AS STRING)` for `x = 0.0`, and not with a constant of another type
+   * with a FLOAT or a DOUBLE in it (see [[hasSignedZero]]), or with more than
+   * [[MAX_SIGNED_ZEROS]] zeros.
+   */
+  private def foldWithConstants(
+      e: Expression,
+      canReplace: Attribute => Boolean,
+      constants: AttributeMap[Literal]): Option[Literal] = {
+    def foldWith(constant: Attribute => Literal) =
+      fold(e.transform { case a: AttributeReference if canReplace(a) => constant(a) })
+    val signed =
+      AttributeSet(e.references.filter(a => canReplace(a) && hasSignedZero(constants(a))))
+    def readsSigned(x: Expression): Boolean = x match {
+      case _: AttributeReference => false
+      case _ => !keepsEqualValues(x) && x.references.exists(signed.contains) ||
+        x.children.exists(readsSigned)
+    }
+    val folded = foldWith(constants(_))
+    if (signed.isEmpty || !readsSigned(e)) {
+      folded
+    } else {
+      val zeros = signed.toSeq
+      val negated = zeros.map(a => otherZero(constants(a)))
+      if (zeros.length > MAX_SIGNED_ZEROS || negated.exists(_.isEmpty)) {
+        None
+      } else {
+        // Each other combination of the signs of the zeros.
+        val others = (1 until (1 << zeros.length)).iterator.map { flips =>
+          val flipped = AttributeMap(zeros.indices.collect {
+            case i if (flips >> i & 1) == 1 => zeros(i) -> negated(i).get
+          })
+          foldWith(a => flipped.getOrElse(a, constants(a)))
+        }
+        folded.filter(l => others.forall(_.contains(l)))
+      }
+    }
+  }
+
+  /** The zero of the other sign, if `l` is a zero of a FLOAT or a DOUBLE. */
+  private def otherZero(l: Literal): Option[Literal] = (l.value, l.dataType) match {
+    case (d: Double, DoubleType) if d == 0.0 => Some(Literal(-d))
+    case (f: Float, FloatType) if f == 0.0f => Some(Literal(-f))
+    case _ => None
+  }
+
+  /** The most zeros of a FLOAT or a DOUBLE that [[foldWithConstants]] tries both signs of. */
+  private val MAX_SIGNED_ZEROS = 4
 
   /**
    * Rewrites the operands of `e`, which short-circuits, with `f`. An operand decides whether the

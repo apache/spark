@@ -3301,6 +3301,28 @@ class DataFrameSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-63132: ConstantPropagation keeps a row with -0.0 that an equality to 0.0 passes") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      // Not a local relation, which `ConvertToLocalRelation` filters before the rule runs, nor a
+      // file source, whose statistics can tell -0.0 from 0.0.
+      def rdd(rows: Seq[Row], dataType: DataType): DataFrame = spark.createDataFrame(
+        sparkContext.parallelize(rows, 1), new StructType().add("x", dataType))
+      val doubles = rdd(Seq(Row(-0.0), Row(0.0), Row(1.0)), DoubleType)
+      val floats = rdd(Seq(Row(-0.0f), Row(0.0f), Row(1.0f)), FloatType)
+      Seq(
+        (doubles, "0.0D", "-0.0D"),
+        (floats, "CAST(0.0D AS FLOAT)", "CAST(-0.0D AS FLOAT)")
+      ).foreach { case (df, zero, negativeZero) =>
+        def check(condition: String, expected: String): Unit =
+          checkAnswer(df.where(condition).selectExpr("CAST(x AS STRING)"), Row(expected))
+        check(s"x = $zero AND CAST(x AS STRING) = '-0.0'", "-0.0")
+        check(s"x = $negativeZero AND CAST(x AS STRING) = '0.0'", "0.0")
+        check(s"x = $zero AND pow(x, -1) < 0", "-0.0")
+        check(s"x = $zero AND pow(x, 2) = 0 AND CAST(x AS STRING) = '0.0'", "0.0")
+      }
+    }
+  }
+
   test("SPARK-61437: ConstantPropagation over a column of the projection below that can fail " +
     "keeps the rows of the written condition") {
     withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
@@ -3335,25 +3357,26 @@ class DataFrameSuite extends SharedSparkSession
         Seq(Row("-0.0", true)))
       check(doubles, d, $"d" === 0.0 && pow($"d", $"y") < 0, Seq(Row("-0.00", true)))
       // `d` is also kept in an operand that guards another one, where `replaceConstants` does not
-      // go, but not where the constant of another column that can fail makes the one after it an
+      // go, and also where the constant of another column that can fail makes the one after it an
       // operand that can not fail, also once the filter is pushed below the projection.
       check(Seq(("-0.0", 100.0), ("0.0", 100.0)).toDF("s", "y"), d,
         ($"d".cast("string") === "-0.0" || lit(10) / $"y" > 1) && $"d" === 0.0,
         Seq(Row("-0.0", true)))
       Seq(false, true).foreach { pushed =>
-        check(Seq(("0.0", "1", 1.0), ("x", "1", 1.0)).toDF("s", "t", "y"),
+        check(Seq(("0.0", "1", 1.0), ("-0.0", "1", 1.0)).toDF("s", "t", "y"),
           d :+ $"t".cast("int").as("i"),
           ($"d".cast("string") === "-0.0" || lit(10) / $"i" > 100) && $"d" === 0.0 && $"i" === 1,
-          Seq.empty, pushed)
+          Seq(Row("-0.0", true)), pushed)
       }
-      // But not where `replaceConstants` reaches such an operator and `d` is the only column
-      // under it, as it folds it then, nor under arithmetic, which gives the same value, or
-      // fails, with either zero, so that `d` is not computed on the row ("x", 1.0) or
-      // ("x", -1.0).
+      // But not where `replaceConstants` reaches such an operator, `d` is the only column under
+      // it and it gives the same value with either zero, as it folds it then, nor under
+      // arithmetic, which gives the same value, or fails, with either zero, so that `d` is not
+      // computed on the row ("x", 1.0).
       val notNumber = Seq(("0.0", 1.0), ("x", 1.0)).toDF("s", "y")
       check(notNumber, d, $"y" > 0 && pow($"d", 2) > 100 && $"d" === 0.0, Seq.empty)
       check(notNumber, d, lit(10.0) / ($"d" - $"y") > 0 && $"d" === 0.0, Seq.empty)
-      check(Seq(("0.0", 1.0), ("x", -1.0)).toDF("s", "y"), d,
+      // Where it gives another value with -0.0, it is not folded.
+      check(Seq(("0.0", 1.0), ("-0.0", 1.0)).toDF("s", "y"), d,
         $"d".cast("string") === "0.0" && $"y" > 0 && $"d" === 0.0, Seq(Row("0.0", true)))
       // Nor for any other value, which is equal only to itself, as on 4.3.0.
       check(notNumber, d, ($"d" * $"y").cast("string") === "1.0" && $"d" === 2.0, Seq.empty)
