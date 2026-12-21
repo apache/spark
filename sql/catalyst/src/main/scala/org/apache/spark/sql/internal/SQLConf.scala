@@ -3467,6 +3467,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED =
+    buildConf("spark.sql.dataframeCache.showPlanOnce.enabled")
+      .internal()
+      .doc("When true, a plan string, e.g. of explain or of the plan description in the SQL UI, " +
+        "shows a cached plan read more than once in full only at its first read, and each " +
+        "later read as a single line referring back to it. Otherwise the cached plan is shown " +
+        "in full at every read, which makes the plan string grow exponentially when caches " +
+        "nest and each one reads the previous one more than once.")
+      .version("4.0.7")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val DROP_TABLE_VIEW_ENABLED =
     buildConf("spark.sql.dropTableOnView.enabled")
       .doc("When true, DROP TABLE command will work on VIEW as well.")
@@ -10212,6 +10225,22 @@ object SQLConf {
         "from [min, max) toward zero. This never returns a positive max or a negative min and " +
         "returns zero twice as often as other values when the range spans zero. When false, " +
         "each integer in the closed range [min, max] is equally likely.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION =
+    buildConf("spark.sql.legacy.keepInputColumnCoercionOnReResolution")
+      .internal()
+      .doc("When set to true, a name in HAVING, ORDER BY or a filter over an aggregate that is " +
+        "first resolved to a column of the aggregate's input, and then re-resolved to a SELECT " +
+        "alias, an outer column or a session variable because the column is neither grouped nor " +
+        "aggregated, keeps the type coercion and the field, element or key extractions done for " +
+        "the input column's type. When false, they are done again for the type of the " +
+        "expression it is re-resolved to, except where the analyzer keeps the previous " +
+        "analysis, for example for some expressions holding a parameter marker that the " +
+        "analyzer rather than the parser binds.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
