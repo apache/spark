@@ -2553,13 +2553,14 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // the column is the only expensive one of the `Project`, and its other columns cannot fail and
     // are not nested, so that the `Project` cannot fail on, or spend much on, the rows the filter
     // removes, and nested schema pruning still applies; the column does not read only partition
-    // columns, over which the in-lined filter prunes partitions; and every conjunct that does not
-    // read the column goes below the deterministic `Project` with `PushPredicateThroughNonJoin`,
-    // which pushes the ones before the first conjunct on an expensive column (it runs before this
-    // rule, so those are already below unless it is excluded) and the ones after it that are not
-    // `throwable` (ANSI arithmetic errors do not count), so that the in-lined filter would not take
-    // them into a scan where they prune partitions or are pushed to the source. No conjunct may
-    // hold a subquery, which can stop that rule from pushing any of them. With
+    // or file metadata columns, over which the in-lined filter prunes partitions or files; and
+    // every conjunct that does not read the column goes below the deterministic `Project` with
+    // `PushPredicateThroughNonJoin`, which pushes the ones before the first conjunct on an
+    // expensive column (it runs before this rule, so those are already below unless it is
+    // excluded) and the ones after it that are not `throwable` (ANSI arithmetic errors do not
+    // count), so that the in-lined filter would not take them into a scan where they prune
+    // partitions or are pushed to the source. No conjunct may hold a subquery, which can stop that
+    // rule from pushing any of them. With
     // `spark.sql.legacy.inferFailableFiltersFromConstraints`, a filter that this rule infers
     // above, e.g. from a join, can be `throwable` and be combined with this one later, so no
     // `isnotnull` is added.
@@ -2584,12 +2585,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
             case a: Alias => ExprUtils.canEvaluateUnconditionally(a.child)
             case _ => true
           } && !others.exists(_.dataType.existsRecursively(_.isInstanceOf[StructType]))
-          val partitionAttrs = child.collectLeaves().collect {
-            case r: ExposesPartitionColumns => r.partitionAttributes
+          val pruningAttrs = child.collectLeaves().collect {
+            case r: ExposesPruningColumns => r.pruningAttributes
           }.foldLeft(AttributeSet.empty)(_ ++ _)
           expensive match {
             case Seq(e) if othersAllow &&
-                !(partitionAttrs.nonEmpty && e.references.subsetOf(partitionAttrs)) =>
+                !(pruningAttrs.nonEmpty && e.references.subsetOf(pruningAttrs)) =>
               Some(e.toAttribute)
             case _ => None
           }

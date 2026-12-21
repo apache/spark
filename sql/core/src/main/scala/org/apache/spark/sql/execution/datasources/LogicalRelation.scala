@@ -18,9 +18,9 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NormalizeableRelation}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference, AttributeSet}
+import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference, AttributeSet, FileSourceMetadataAttribute}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, ExposesPartitionColumns, LeafNode, LogicalPlan, Statistics, StreamSourceAwareLogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, ExposesPruningColumns, LeafNode, LogicalPlan, Statistics, StreamSourceAwareLogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadMode, CharVarcharUtils}
@@ -51,12 +51,15 @@ case class LogicalRelation(
   with StreamSourceAwareLogicalPlan
   with MultiInstanceRelation
   with ExposesMetadataColumns
-  with ExposesPartitionColumns
+  with ExposesPruningColumns
   with NormalizeableRelation {
 
-  override def partitionAttributes: AttributeSet = relation match {
+  override def pruningAttributes: AttributeSet = relation match {
     case fs: HadoopFsRelation =>
-      AttributeSet(output.filter(a => fs.partitionSchema.names.exists(conf.resolver(_, a.name))))
+      AttributeSet(output.filter { a =>
+        fs.partitionSchema.names.exists(conf.resolver(_, a.name)) ||
+          FileSourceMetadataAttribute.isValid(a.metadata)
+      })
     case _ => AttributeSet.empty
   }
 

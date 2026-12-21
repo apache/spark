@@ -1189,7 +1189,7 @@ case class HiveTableRelation(
     // Part of the plan identity: the same table can be read with different CHAR/VARCHAR modes.
     charVarcharReadMode: Option[CharVarcharReadMode] = None)
   extends LeafNode with MultiInstanceRelation with NormalizeableRelation
-  with ExposesPartitionColumns {
+  with ExposesPruningColumns {
   assert(tableMeta.identifier.database.isDefined,
     "Table identifier " + tableMeta.identifier.quotedString + " is missing database name. " +
     "HiveTableRelation requires a fully qualified table identifier with database.")
@@ -1201,7 +1201,7 @@ case class HiveTableRelation(
 
   def isPartitioned: Boolean = partitionCols.nonEmpty
 
-  override def partitionAttributes: AttributeSet = AttributeSet(partitionCols)
+  override def pruningAttributes: AttributeSet = AttributeSet(partitionCols)
 
   override val nodePatterns: Seq[TreePattern] =
     if (charVarcharReadMode.isDefined) Seq(HIVE_SCAN_WITH_READ_MODE) else Nil

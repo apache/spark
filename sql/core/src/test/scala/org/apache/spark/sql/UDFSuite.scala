@@ -1492,6 +1492,18 @@ class UDFSuite extends SharedSparkSession {
         val scans = df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
         assert(scans.length == 1 && scans.head.partitionFilters.nonEmpty, df.queryExecution)
       }
+      // A UDF over a file metadata column: in-lined, the filter prunes files.
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 40, 1, 4).write.parquet(path)
+        val name = spark.read.parquet(path).select($"_metadata.file_name").head().getString(0)
+        val h = udf((s: String) => s)
+        val df = spark.read.parquet(path).select($"id", h($"_metadata.file_name").as("u"))
+          .where($"u" === name)
+        assert(df.collect().length == 10)
+        val scans = df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
+        assert(scans.length == 1 && scans.head.metrics("numFiles").value == 1, df.queryExecution)
+      }
       // A nested column: in-lined, the filter lets nested schema pruning read only `s.y`.
       withTempPath { dir =>
         val path = dir.getCanonicalPath
