@@ -29,7 +29,6 @@ import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectSet, CollectUnion}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData, TypeUtils, UuidUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -342,11 +341,29 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
       Seq[() => Any](
         () => ExpressionEncoder[UUID](),
         () => Literal(values.head),
-        () => TypeOps(UuidType).get.toCatalyst(values.head)).foreach { action =>
+        () => Literal.create(values.head, UuidType),
+        () => CatalystTypeConverters.convertToCatalyst(values.head),
+        () => CatalystTypeConverters.convertToCatalyst(Seq(values.head)),
+        () => CatalystTypeConverters.createToCatalystConverter(UuidType),
+        () => CatalystTypeConverters.createToCatalystConverter(ArrayType(UuidType))
+      ).foreach { action =>
         checkError(
           exception = intercept[AnalysisException](action()),
           condition = "UNSUPPORTED_UUID_TYPE",
           parameters = Map.empty)
+      }
+    }
+  }
+
+  test("UUID converters check the preview conf when created, not per value") {
+    val toCatalyst = withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      CatalystTypeConverters.createToCatalystConverter(UuidType)
+    }
+    // Like TIME and FILE, a converter built while the type is enabled reads no configuration
+    // when it converts a value.
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      values.foreach { v =>
+        assert(toCatalyst(v).asInstanceOf[Array[Byte]].sameElements(UuidUtils.toBytes(v)))
       }
     }
   }
