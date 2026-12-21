@@ -1258,10 +1258,17 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case r: NamedRelation =>
         r.name
       case p @ Project(projectList, child) if p.output.map(_.name) == child.output.map(_.name) &&
-          projectList.forall {
-            case _: Attribute => true
-            case Alias(CharVarcharUtils.ReadSidePaddingOrCheck(a: Attribute, _, _), name) =>
+          projectList.zip(child.output).forall {
+            case (_: Attribute, _) => true
+            case (Alias(CharVarcharUtils.ReadSidePaddingOrCheck(a: Attribute, _, _), name), _) =>
               a.name == name
+            case (alias: Alias, attr)
+                if alias.references.contains(attr) &&
+                  CharVarcharUtils.getRawTypeString(alias.metadata).isDefined =>
+              // For nested CHAR, rebuild the read-side expression using the original type
+              // retained on the alias. A view can also transform a column and keep its name.
+              val expected = CharVarcharUtils.addPaddingForScan(attr.withMetadata(alias.metadata))
+              alias.child.semanticEquals(expected)
             case _ => false
           } =>
         extractTableNameForError(child)

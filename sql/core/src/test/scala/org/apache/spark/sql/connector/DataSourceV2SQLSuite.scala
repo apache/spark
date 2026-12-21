@@ -3197,6 +3197,43 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-63064: UPDATE and MERGE INTO TABLE: nested CHAR columns") {
+    withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
+      withTable("tbl") {
+        sql(
+          """CREATE TABLE tbl (id BIGINT, s STRUCT<f: CHAR(3)>, a ARRAY<CHAR(3)>,
+            |  m MAP<STRING, CHAR(3)>) USING parquet""".stripMargin)
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("UPDATE tbl SET id = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`tbl`",
+            "operation" -> "UPDATE TABLE"))
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("MERGE INTO tbl USING source ON tbl.id = source.id WHEN MATCHED THEN DELETE")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`tbl`",
+            "operation" -> "MERGE INTO TABLE"))
+        withTempView("v") {
+          sql("CREATE TEMP VIEW v AS SELECT id, s, transform(a, x -> upper(x)) AS a, m FROM tbl")
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException] {
+              sql("UPDATE v SET id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map("tableName" -> "`unknown`", "operation" -> "UPDATE TABLE"))
+        }
+      }
+    }
+  }
+
   test("SPARK-62892: UPDATE TABLE: view renaming a column of a table with a CHAR column") {
     withTable("tbl") {
       withTempView("v") {
