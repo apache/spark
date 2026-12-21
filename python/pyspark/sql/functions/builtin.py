@@ -3022,7 +3022,7 @@ def cos(col: "ColumnOrName") -> Column:
     Returns
     -------
     :class:`~pyspark.sql.Column`
-        cosine of the angle, as if computed by `java.lang.StrictMath.cos()`.
+        cosine of the angle, as if computed by `java.lang.Math.cos()`.
         Returns a column that evaluates to a double.
 
     See Also
@@ -3833,7 +3833,7 @@ def sin(col: "ColumnOrName") -> Column:
     Returns
     -------
     :class:`~pyspark.sql.Column`
-        sine of the angle, as if computed by `java.lang.StrictMath.sin()`
+        sine of the angle, as if computed by `java.lang.Math.sin()`
         Returns a column that evaluates to a double.
 
     See Also
@@ -3950,7 +3950,7 @@ def tan(col: "ColumnOrName") -> Column:
     Returns
     -------
     :class:`~pyspark.sql.Column`
-        tangent of the given value, as if computed by `java.lang.StrictMath.tan()`
+        tangent of the given value, as if computed by `java.lang.Math.tan()`
         Returns a column that evaluates to a double.
 
     See Also
@@ -4011,7 +4011,7 @@ def tanh(col: "ColumnOrName") -> Column:
     -------
     :class:`~pyspark.sql.Column`
         hyperbolic tangent of the given value
-        as if computed by `java.lang.StrictMath.tanh()`
+        as if computed by `java.lang.Math.tanh()`
         Returns a column that evaluates to a double.
 
     See Also

@@ -209,15 +209,17 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("sin") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Sin(_), StrictMath.sin)
+    withMathImplementations { strict =>
+      testUnary(Sin(_),
+        (x: Double) => if (strict) StrictMath.sin(x) else Math.sin(x))
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Sin(e), DoubleType)
     }
   }
 
   test("csc") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      def f: (Double) => Double = (x: Double) => 1 / StrictMath.sin(x)
+    withMathImplementations { strict =>
+      val sin = (x: Double) => if (strict) StrictMath.sin(x) else Math.sin(x)
+      def f: (Double) => Double = (x: Double) => 1 / sin(x)
       testUnary(Csc(_), f)
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Csc(e), DoubleType)
       val nullLit = Literal.create(null, NullType)
@@ -225,9 +227,9 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       val intLit = Literal.create(1, IntegerType)
       checkEvaluation(checkDataTypeAndCast(Csc(nullLit)), null, EmptyRow)
       checkEvaluation(checkDataTypeAndCast(Csc(intNullLit)), null, EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Csc(intLit)), 1 / StrictMath.sin(1), EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Csc(-intLit)), 1 / StrictMath.sin(-1), EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Csc(0)), 1 / StrictMath.sin(0), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Csc(intLit)), 1 / sin(1), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Csc(-intLit)), 1 / sin(-1), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Csc(0)), 1 / sin(0), EmptyRow)
     }
   }
 
@@ -259,8 +261,8 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       }
       Math.copySign(w, x)
     }
-    testUnary(Asinh(_), asinhRef)
-    checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Asinh(e), DoubleType)
+    testUnary(Asinh, asinhRef)
+    checkConsistencyBetweenInterpretedAndCodegen(Asinh, DoubleType)
 
     checkEvaluation(Asinh(Double.NegativeInfinity), Double.NegativeInfinity)
 
@@ -271,15 +273,17 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("cos") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Cos(_), StrictMath.cos)
+    withMathImplementations { strict =>
+      testUnary(Cos(_),
+        (x: Double) => if (strict) StrictMath.cos(x) else Math.cos(x))
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Cos(e), DoubleType)
     }
   }
 
   test("sec") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      def f: (Double) => Double = (x: Double) => 1 / StrictMath.cos(x)
+    withMathImplementations { strict =>
+      val cos = (x: Double) => if (strict) StrictMath.cos(x) else Math.cos(x)
+      def f: (Double) => Double = (x: Double) => 1 / cos(x)
       testUnary(Sec(_), f)
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Sec(e), DoubleType)
       val nullLit = Literal.create(null, NullType)
@@ -287,9 +291,9 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       val intLit = Literal.create(1, IntegerType)
       checkEvaluation(checkDataTypeAndCast(Sec(nullLit)), null, EmptyRow)
       checkEvaluation(checkDataTypeAndCast(Sec(intNullLit)), null, EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Sec(intLit)), 1 / StrictMath.cos(1), EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Sec(-intLit)), 1 / StrictMath.cos(-1), EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Sec(0)), 1 / StrictMath.cos(0), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Sec(intLit)), 1 / cos(1), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Sec(-intLit)), 1 / cos(-1), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Sec(0)), 1 / cos(0), EmptyRow)
     }
   }
 
@@ -321,9 +325,9 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         StrictMath.log1p(t + math.sqrt(2.0 * t + t * t))
       }
     }
-    testUnary(Acosh(_), acoshRef, (10 to 20).map(_ * 0.1))
-    testUnary(Acosh(_), acoshRef, (-20 to 9).map(_ * 0.1), expectNaN = true)
-    checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Acosh(e), DoubleType)
+    testUnary(Acosh, acoshRef, (10 to 20).map(_ * 0.1))
+    testUnary(Acosh, acoshRef, (-20 to 9).map(_ * 0.1), expectNaN = true)
+    checkConsistencyBetweenInterpretedAndCodegen(Acosh, DoubleType)
 
     val nullLit = Literal.create(null, NullType)
     val doubleNullLit = Literal.create(null, DoubleType)
@@ -332,15 +336,17 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("tan") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Tan(_), StrictMath.tan)
+    withMathImplementations { strict =>
+      testUnary(Tan(_),
+        (x: Double) => if (strict) StrictMath.tan(x) else Math.tan(x))
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Tan(e), DoubleType)
     }
   }
 
   test("cot") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      def f: (Double) => Double = (x: Double) => 1 / StrictMath.tan(x)
+    withMathImplementations { strict =>
+      val tan = (x: Double) => if (strict) StrictMath.tan(x) else Math.tan(x)
+      def f: (Double) => Double = (x: Double) => 1 / tan(x)
       testUnary(Cot(_), f)
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Cot(e), DoubleType)
       val nullLit = Literal.create(null, NullType)
@@ -348,9 +354,9 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       val intLit = Literal.create(1, IntegerType)
       checkEvaluation(checkDataTypeAndCast(Cot(nullLit)), null, EmptyRow)
       checkEvaluation(checkDataTypeAndCast(Cot(intNullLit)), null, EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Cot(intLit)), 1 / StrictMath.tan(1), EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Cot(-intLit)), 1 / StrictMath.tan(-1), EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Cot(0)), 1 / StrictMath.tan(0), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Cot(intLit)), 1 / tan(1), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Cot(-intLit)), 1 / tan(-1), EmptyRow)
+      checkEvaluation(checkDataTypeAndCast(Cot(0)), 1 / tan(0), EmptyRow)
     }
   }
 
@@ -360,23 +366,22 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("tanh") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Tanh(_), StrictMath.tanh)
+    withMathImplementations { strict =>
+      testUnary(Tanh(_),
+        (x: Double) => if (strict) StrictMath.tanh(x) else Math.tanh(x))
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Tanh(e), DoubleType)
     }
   }
 
   test("atanh") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      // SPARK-28519: more accurate express for 1/2 * ln((1 + x) / (1 - x))
-      testUnary(Atanh(_), (x: Double) => 0.5 * (StrictMath.log1p(x) - StrictMath.log1p(-x)))
-      checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Atanh(e), DoubleType)
+    // SPARK-28519: more accurate express for 1/2 * ln((1 + x) / (1 - x))
+    testUnary(Atanh, (x: Double) => 0.5 * (StrictMath.log1p(x) - StrictMath.log1p(-x)))
+    checkConsistencyBetweenInterpretedAndCodegen(Atanh, DoubleType)
 
-      val nullLit = Literal.create(null, NullType)
-      val doubleNullLit = Literal.create(null, DoubleType)
-      checkEvaluation(checkDataTypeAndCast(Atanh(nullLit)), null, EmptyRow)
-      checkEvaluation(checkDataTypeAndCast(Atanh(doubleNullLit)), null, EmptyRow)
-    }
+    val nullLit = Literal.create(null, NullType)
+    val doubleNullLit = Literal.create(null, DoubleType)
+    checkEvaluation(checkDataTypeAndCast(Atanh(nullLit)), null, EmptyRow)
+    checkEvaluation(checkDataTypeAndCast(Atanh(doubleNullLit)), null, EmptyRow)
   }
 
   test("toDegrees") {
@@ -390,19 +395,21 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("cbrt") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Cbrt(_), StrictMath.cbrt)
+    withMathImplementations { strict =>
+      testUnary(Cbrt(_),
+        (x: Double) => if (strict) StrictMath.cbrt(x) else Math.cbrt(x))
       checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Cbrt(e), DoubleType)
     }
   }
 
-  test("SPARK-62895: sin, cos, tan, tanh and cbrt return the java.lang.StrictMath result") {
-    val conf = SQLConf.MATH_USE_STRICT_MATH.key
-    // On x86-64 java.lang.Math returns the neighbouring double for each of these inputs, from
-    // the JVM's hardware-specific intrinsics, and on aarch64 it differs for others. The
-    // expected values are literals so that the result is the same on every platform.
-    withSQLConf(conf -> "true") {
+  test("SPARK-62895: STRICT returns the java.lang.StrictMath result of sin, cos and others") {
+    // The expected values are literals, so that the result is the same on every platform. The
+    // java.lang.Math result of sin(0.48) and csc(0.403) differs on aarch64 and on x86-64 with
+    // JDK 21 to 27, and that of cos(0.1) on x86-64. tanh(0.7) and cbrt(0.22) differ only on
+    // x86-64 with JDK 24 or later, where the JVM has intrinsics for them.
+    withMathImplementation("STRICT") {
       checkEvaluation(Sin(Literal(0.48)), 0.46177917554148284)
+      checkEvaluation(Csc(Literal(0.403)), 2.5498510623072983)
       checkEvaluation(Cos(Literal(0.1)), 0.9950041652780257)
       checkEvaluation(Tan(Literal(0.08)), 0.08017110470807257)
       checkEvaluation(Tanh(Literal(0.7)), 0.6043677771171636)
@@ -410,101 +417,115 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("SPARK-62895: spark.sql.math.useStrictMath selects Math or StrictMath") {
-    val conf = SQLConf.MATH_USE_STRICT_MATH.key
-    // The inputs include values for which java.lang.Math differs from java.lang.StrictMath on
-    // x86-64 with JDK 25. The expected values are computed with the class under test, so the
-    // test also passes where the two agree; the generated code check below does not depend on
-    // the platform at all.
-    val ln2 = (m: Double => Double) => (x: Double) => m(x) / m(2)
-    // The fdlibm formulas of asinh and acosh for |x| in (2^-28, 2^28), where the two branches
-    // below and above 2 call log1p and log.
-    def asinhF(log: Double => Double, log1p: Double => Double)(x: Double): Double =
-      if (x > 2.0) log(2.0 * x + 1.0 / (Math.sqrt(x * x + 1.0) + x))
-      else log1p(x + x * x / (1.0 + Math.sqrt(1.0 + x * x)))
-    def acoshF(log: Double => Double, log1p: Double => Double)(x: Double): Double =
-      if (x > 2.0) log(2.0 * x - 1.0 / (x + Math.sqrt(x * x - 1.0)))
-      else log1p((x - 1.0) + Math.sqrt(2.0 * (x - 1.0) + (x - 1.0) * (x - 1.0)))
-    val unary: Seq[(String, Expression => Expression, String, Double => Double, Double => Double,
-        Seq[Double])] = Seq(
-      ("sin", Sin(_), "sin", Math.sin, StrictMath.sin, Seq(0.48)),
-      ("cos", Cos(_), "cos", Math.cos, StrictMath.cos, Seq(0.1)),
-      ("tan", Tan(_), "tan", Math.tan, StrictMath.tan, Seq(0.08)),
-      ("tanh", Tanh(_), "tanh", Math.tanh, StrictMath.tanh, Seq(0.7)),
-      ("cbrt", Cbrt(_), "cbrt", Math.cbrt, StrictMath.cbrt, Seq(0.22)),
-      ("sec", Sec(_), "cos", x => 1 / Math.cos(x), x => 1 / StrictMath.cos(x), Seq(0.1)),
-      ("csc", Csc(_), "sin", x => 1 / Math.sin(x), x => 1 / StrictMath.sin(x), Seq(0.48)),
-      ("cot", Cot(_), "tan", x => 1 / Math.tan(x), x => 1 / StrictMath.tan(x), Seq(0.08)),
-      ("exp", Exp(_), "exp", Math.exp, StrictMath.exp, Seq(0.271, 0.341, 0.371)),
-      ("expm1", Expm1(_), "expm1", Math.expm1, StrictMath.expm1, Seq(0.271, 0.5)),
-      ("log", Log(_), "log", Math.log, StrictMath.log, Seq(0.171, 0.231)),
-      ("log2", Log2(_), "log", ln2(Math.log), ln2(StrictMath.log), Seq(0.171, 0.231, 3.0)),
-      ("log10", Log10(_), "log10", Math.log10, StrictMath.log10, Seq(0.131, 0.261)),
-      ("log1p", Log1p(_), "log1p", Math.log1p, StrictMath.log1p, Seq(0.131, 0.5)),
-      ("atanh", Atanh(_), "log1p",
-        x => 0.5 * (Math.log1p(x) - Math.log1p(-x)),
-        x => 0.5 * (StrictMath.log1p(x) - StrictMath.log1p(-x)), Seq(0.131, 0.5)),
-      // asinh and acosh call ExpressionImplUtils, which takes the flag as an argument.
-      ("asinh", Asinh(_), "asinh", asinhF(Math.log, Math.log1p), asinhF(StrictMath.log,
-        StrictMath.log1p), Seq(0.5, 1.5, 3.0, 20.0)),
-      ("acosh", Acosh(_), "acosh", acoshF(Math.log, Math.log1p), acoshF(StrictMath.log,
-        StrictMath.log1p), Seq(1.5, 1.9, 3.0, 20.0)))
-    val binary: Seq[(String, (Expression, Expression) => Expression, String,
-        (Double, Double) => Double, (Double, Double) => Double, Seq[(Double, Double)])] = Seq(
-      ("pow", Pow(_, _), "pow", Math.pow, StrictMath.pow, Seq((0.6233, 0.579), (0.637, 0.61))),
-      ("log", Logarithm(_, _), "log",
-        (b, x) => Math.log(x) / Math.log(b), (b, x) => StrictMath.log(x) / StrictMath.log(b),
-        Seq((0.6233, 0.579), (0.5137, 0.331))))
-    Seq(true, false).foreach { strict =>
-      withSQLConf(conf -> strict.toString) {
-        val cls = if (strict) "java.lang.StrictMath" else "java.lang.Math"
-        val other = if (strict) "java.lang.Math." else "java.lang.StrictMath."
-        def checkCode(name: String, e: Expression, fn: String): Unit = {
-          val code = e.genCode(new CodegenContext).code.toString
-          assert(code.contains(s"$cls.$fn("), s"$name: $code should call $cls.$fn")
-          assert(!code.contains(other), s"$name: $code should not call $other")
-        }
-        unary.foreach { case (name, build, fn, math, strictMath, inputs) =>
-          inputs.foreach { x =>
-            checkEvaluation(build(Literal(x)), if (strict) strictMath(x) else math(x))
-          }
-          if (fn == "asinh" || fn == "acosh") {
+  test("SPARK-62895: LEGACY calls java.lang.Math for sin, cos and the others") {
+    withMathImplementation("LEGACY") {
+      checkEvaluation(Sin(Literal(0.48)), Math.sin(0.48))
+      checkEvaluation(Csc(Literal(0.403)), 1 / Math.sin(0.403))
+      checkEvaluation(Cos(Literal(0.1)), Math.cos(0.1))
+      checkEvaluation(Tan(Literal(0.08)), Math.tan(0.08))
+      checkEvaluation(Tanh(Literal(0.7)), Math.tanh(0.7))
+      checkEvaluation(Cbrt(Literal(0.22)), Math.cbrt(0.22))
+    }
+  }
+
+  test("SPARK-62895: the generated code of sin, cos and the others names the class") {
+    val builders: Seq[(String, Expression => Expression, String)] = Seq(
+      ("sin", Sin(_), "sin"), ("cos", Cos(_), "cos"), ("tan", Tan(_), "tan"),
+      ("tanh", Tanh(_), "tanh"), ("cbrt", Cbrt(_), "cbrt"), ("sec", Sec(_), "cos"),
+      ("csc", Csc(_), "sin"), ("cot", Cot(_), "tan"))
+    Seq("LEGACY" -> ("java.lang.Math.", "java.lang.StrictMath."),
+      "STRICT" -> ("java.lang.StrictMath.", "java.lang.Math.")).foreach {
+      case (impl, (used, unused)) =>
+        withMathImplementation(impl) {
+          builders.foreach { case (name, build, fn) =>
             val code = build(Literal(0.1)).genCode(new CodegenContext).code.toString
-            assert(code.contains(s"$fn(") && code.contains(s", $strict)"), code)
-          } else {
-            checkCode(name, build(Literal(0.1)), fn)
+            assert(code.contains(s"$used$fn("), s"$impl $name: $code should call $used$fn")
+            assert(!code.contains(unused), s"$impl $name: $code should not call $unused")
           }
         }
-        binary.foreach { case (name, build, fn, math, strictMath, inputs) =>
-          inputs.foreach { case (x, y) =>
-            checkEvaluation(build(Literal(x), Literal(y)),
-              if (strict) strictMath(x, y) else math(x, y))
+    }
+  }
+
+  test("SPARK-62895: exp, log, pow and the others call StrictMath with both values") {
+    // exp(0.271), ln(3.0), log10(0.131) and pow(0.6233, 0.579) differ between Math and
+    // StrictMath on x86-64, and asinh(2.02) does as well. The expected values are those of
+    // StrictMath, which these functions called before Spark 4.5 and still call.
+    def asinhRef(x: Double): Double =
+      Math.copySign(StrictMath.log(2.0 * x + 1.0 / (Math.sqrt(x * x + 1.0) + x)), x)
+    Seq("LEGACY", "STRICT").foreach { impl =>
+      withMathImplementation(impl) {
+        checkEvaluation(Exp(Literal(0.271)), 1.3112750703845881)
+        checkEvaluation(Log(Literal(3.0)), 1.0986122886681096)
+        checkEvaluation(Log10(Literal(0.131)), StrictMath.log10(0.131))
+        checkEvaluation(Pow(Literal(0.6233), Literal(0.579)), 0.7605532674534079)
+        checkEvaluation(Logarithm(Literal(0.6233), Literal(0.579)),
+          StrictMath.log(0.579) / StrictMath.log(0.6233))
+        checkEvaluation(Asinh(Literal(2.02)), asinhRef(2.02))
+        Seq[Expression](Exp(Literal(0.1)), Expm1(Literal(0.1)), Log(Literal(0.1)),
+          Log2(Literal(0.1)), Log10(Literal(0.1)), Log1p(Literal(0.1)), Atanh(Literal(0.1)),
+          Asinh(Literal(0.1)), Acosh(Literal(1.5)), Pow(Literal(2.0), Literal(0.1)),
+          Logarithm(Literal(2.0), Literal(0.1))).foreach { e =>
+          val code = e.genCode(new CodegenContext).code.toString
+          assert(!code.contains("java.lang.Math.log") && !code.contains("java.lang.Math.exp") &&
+            !code.contains("java.lang.Math.pow"), s"$impl: $code")
+          // The generated code of asinh and acosh calls ExpressionImplUtils instead.
+          if (!e.isInstanceOf[Asinh] && !e.isInstanceOf[Acosh]) {
+            assert(code.contains("java.lang.StrictMath."), s"$impl: $code")
           }
-          checkCode(name, build(Literal(0.5), Literal(0.1)), fn)
         }
-        // The one-argument natural logarithm of Logarithm takes the same switch.
-        checkCode("ln", new Logarithm(Literal(0.1)), "log")
       }
     }
   }
 
-  test("SPARK-62895: StrictMath functions fix the config when they are created") {
-    val conf = SQLConf.MATH_USE_STRICT_MATH.key
-    val fixed = withSQLConf(conf -> "false") {
-      Seq(Cos(Literal(0.1)), Exp(Literal(0.1)), Log(Literal(0.1)), Pow(Literal(2.0), Literal(0.1)),
-        Logarithm(Literal(2.0), Literal(0.1)), new Cos(Literal(0.1)))
+  test("SPARK-62895: sin, cos and the others fix the config when they are created") {
+    val fixed = withMathImplementation("STRICT") {
+      Seq[Expression](Sin(Literal(0.1)), Cos(Literal(0.1)), Tan(Literal(0.1)),
+        Tanh(Literal(0.1)), Cbrt(Literal(0.1)), Sec(Literal(0.1)), Csc(Literal(0.1)),
+        Cot(Literal(0.1)), new Cos(Literal(0.1)))
     }
-    withSQLConf(conf -> "true") {
+    withMathImplementation("LEGACY") {
       fixed.foreach { e =>
-        val rebuilt = e.withNewChildren(e.children)
-        assert(!rebuilt.asInstanceOf[StrictMathFunction].useStrictMath, e.toString)
+        assert(e.asInstanceOf[StrictMathFunction].useStrictMath, e.toString)
+        // A rebuilt copy takes different children, so that the copy is not the same object.
+        val rebuilt = e.withNewChildren(e.children.map(_ => Literal(0.5)))
+        assert(!(rebuilt eq e), e.toString)
+        assert(rebuilt.asInstanceOf[StrictMathFunction].useStrictMath, e.toString)
         // The flag does not show in the string form or the SQL text.
-        assert(!e.toString.contains("false"), e.toString)
+        assert(!e.toString.contains("true"), e.toString)
       }
-      assert(Cos(Literal(0.1)).useStrictMath)
-      assert(Cos(Literal(0.1)).sql == fixed.head.sql)
-      assert(Cos(Literal(0.1)).toString == fixed.head.toString)
-      assert(Pow(Literal(2.0), Literal(0.1)).sql == fixed(3).sql)
+      assert(!Cos(Literal(0.1)).useStrictMath)
+      assert(Cos(Literal(0.1)).sql == fixed(1).sql)
+      assert(Cos(Literal(0.1)).toString == fixed(1).toString)
+    }
+  }
+
+  test("SPARK-62895: the config accepts LEGACY and STRICT only") {
+    val key = SQLConf.MATH_IMPLEMENTATION.key
+    assert(SQLConf.get.getConf(SQLConf.MATH_IMPLEMENTATION) == SQLConf.MathImplementation.LEGACY)
+    withSQLConf(key -> "strict") {
+      assert(SQLConf.get.getConf(SQLConf.MATH_IMPLEMENTATION) ==
+        SQLConf.MathImplementation.STRICT)
+    }
+    intercept[IllegalArgumentException] {
+      new SQLConf().setConfString(key, "FAST")
+    }
+  }
+
+  /** Runs `f` with `spark.sql.math.implementation` set to `impl`. */
+  private def withMathImplementation[T](impl: String)(f: => T): T = {
+    withSQLConf(SQLConf.MATH_IMPLEMENTATION.key -> impl)(f)
+  }
+
+  /**
+   * Runs `f` with `spark.sql.math.implementation` set to LEGACY, where sin, cos and the others call
+   * java.lang.Math, and then to STRICT, where they call java.lang.StrictMath. The argument tells
+   * whether it is STRICT.
+   */
+  private def withMathImplementations(f: Boolean => Unit): Unit = {
+    Seq(false, true).foreach { strict =>
+      withMathImplementation(if (strict) "STRICT" else "LEGACY") {
+        f(strict)
+      }
     }
   }
 
@@ -732,17 +753,13 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("exp") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Exp(_), StrictMath.exp)
-      checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Exp(e), DoubleType)
-    }
+    testUnary(Exp, StrictMath.exp)
+    checkConsistencyBetweenInterpretedAndCodegen(Exp, DoubleType)
   }
 
   test("expm1") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Expm1(_), StrictMath.expm1)
-      checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Expm1(e), DoubleType)
-    }
+    testUnary(Expm1, StrictMath.expm1)
+    checkConsistencyBetweenInterpretedAndCodegen(Expm1, DoubleType)
   }
 
   test("signum") {
@@ -751,27 +768,21 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("log") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Log(_), StrictMath.log, (1 to 20).map(_ * 0.1))
-      testUnary(Log(_), StrictMath.log, (-5 to 0).map(_ * 0.1), expectNull = true)
-      checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Log(e), DoubleType)
-    }
+    testUnary(Log, StrictMath.log, (1 to 20).map(_ * 0.1))
+    testUnary(Log, StrictMath.log, (-5 to 0).map(_ * 0.1), expectNull = true)
+    checkConsistencyBetweenInterpretedAndCodegen(Log, DoubleType)
   }
 
   test("log10") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Log10(_), StrictMath.log10, (1 to 20).map(_ * 0.1))
-      testUnary(Log10(_), StrictMath.log10, (-5 to 0).map(_ * 0.1), expectNull = true)
-      checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Log10(e), DoubleType)
-    }
+    testUnary(Log10, StrictMath.log10, (1 to 20).map(_ * 0.1))
+    testUnary(Log10, StrictMath.log10, (-5 to 0).map(_ * 0.1), expectNull = true)
+    checkConsistencyBetweenInterpretedAndCodegen(Log10, DoubleType)
   }
 
   test("log1p") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testUnary(Log1p(_), StrictMath.log1p, (0 to 20).map(_ * 0.1))
-      testUnary(Log1p(_), StrictMath.log1p, (-10 to -1).map(_ * 1.0), expectNull = true)
-      checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Log1p(e), DoubleType)
-    }
+    testUnary(Log1p, StrictMath.log1p, (0 to 20).map(_ * 0.1))
+    testUnary(Log1p, StrictMath.log1p, (-10 to -1).map(_ * 1.0), expectNull = true)
+    checkConsistencyBetweenInterpretedAndCodegen(Log1p, DoubleType)
   }
 
   test("bin") {
@@ -797,12 +808,10 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("log2") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      def f: (Double) => Double = (x: Double) => StrictMath.log(x) / StrictMath.log(2)
-      testUnary(Log2(_), f, (1 to 20).map(_ * 0.1))
-      testUnary(Log2(_), f, (-5 to 0).map(_ * 1.0), expectNull = true)
-      checkConsistencyBetweenInterpretedAndCodegen((e: Expression) => Log2(e), DoubleType)
-    }
+    def f: (Double) => Double = (x: Double) => StrictMath.log(x) / StrictMath.log(2)
+    testUnary(Log2, f, (1 to 20).map(_ * 0.1))
+    testUnary(Log2, f, (-5 to 0).map(_ * 1.0), expectNull = true)
+    checkConsistencyBetweenInterpretedAndCodegen(Log2, DoubleType)
   }
 
   test("sqrt") {
@@ -816,13 +825,9 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("pow") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      testBinary(Pow(_, _), StrictMath.pow, (-5 to 5).map(v => (v * 1.0, v * 1.0)))
-      testBinary(Pow(_, _), StrictMath.pow,
-        Seq((-1.0, 0.9), (-2.2, 1.7), (-2.2, -1.7)), expectNaN = true)
-      checkConsistencyBetweenInterpretedAndCodegen(
-        (l: Expression, r: Expression) => Pow(l, r), DoubleType, DoubleType)
-    }
+    testBinary(Pow, StrictMath.pow, (-5 to 5).map(v => (v * 1.0, v * 1.0)))
+    testBinary(Pow, StrictMath.pow, Seq((-1.0, 0.9), (-2.2, 1.7), (-2.2, -1.7)), expectNaN = true)
+    checkConsistencyBetweenInterpretedAndCodegen(Pow, DoubleType, DoubleType)
   }
 
   test("shift left") {
@@ -950,38 +955,35 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("binary log") {
-    withSQLConf(SQLConf.MATH_USE_STRICT_MATH.key -> "true") {
-      val f = (c1: Double, c2: Double) => StrictMath.log(c2) / StrictMath.log(c1)
-      val domain = (1 to 20).map(v => (v * 0.1, v * 0.2))
+    val f = (c1: Double, c2: Double) => StrictMath.log(c2) / StrictMath.log(c1)
+    val domain = (1 to 20).map(v => (v * 0.1, v * 0.2))
 
-      domain.foreach { case (v1, v2) =>
-        checkEvaluation(Logarithm(Literal(v1), Literal(v2)), f(v1 + 0.0, v2 + 0.0), EmptyRow)
-        checkEvaluation(Logarithm(Literal(v2), Literal(v1)), f(v2 + 0.0, v1 + 0.0), EmptyRow)
-        checkEvaluation(new Logarithm(Literal(v1)), f(math.E, v1 + 0.0), EmptyRow)
-      }
-
-      // null input should yield null output
-      checkEvaluation(
-        Logarithm(Literal.create(null, DoubleType), Literal(1.0)),
-        null,
-        create_row(null))
-      checkEvaluation(
-        Logarithm(Literal(1.0), Literal.create(null, DoubleType)),
-        null,
-        create_row(null))
-
-      // negative input should yield null output
-      checkEvaluation(
-        Logarithm(Literal(-1.0), Literal(1.0)),
-        null,
-        create_row(null))
-      checkEvaluation(
-        Logarithm(Literal(1.0), Literal(-1.0)),
-        null,
-        create_row(null))
-      checkConsistencyBetweenInterpretedAndCodegen(
-        (l: Expression, r: Expression) => Logarithm(l, r), DoubleType, DoubleType)
+    domain.foreach { case (v1, v2) =>
+      checkEvaluation(Logarithm(Literal(v1), Literal(v2)), f(v1 + 0.0, v2 + 0.0), EmptyRow)
+      checkEvaluation(Logarithm(Literal(v2), Literal(v1)), f(v2 + 0.0, v1 + 0.0), EmptyRow)
+      checkEvaluation(new Logarithm(Literal(v1)), f(math.E, v1 + 0.0), EmptyRow)
     }
+
+    // null input should yield null output
+    checkEvaluation(
+      Logarithm(Literal.create(null, DoubleType), Literal(1.0)),
+      null,
+      create_row(null))
+    checkEvaluation(
+      Logarithm(Literal(1.0), Literal.create(null, DoubleType)),
+      null,
+      create_row(null))
+
+    // negative input should yield null output
+    checkEvaluation(
+      Logarithm(Literal(-1.0), Literal(1.0)),
+      null,
+      create_row(null))
+    checkEvaluation(
+      Logarithm(Literal(1.0), Literal(-1.0)),
+      null,
+      create_row(null))
+    checkConsistencyBetweenInterpretedAndCodegen(Logarithm, DoubleType, DoubleType)
   }
 
   test("truncate") {

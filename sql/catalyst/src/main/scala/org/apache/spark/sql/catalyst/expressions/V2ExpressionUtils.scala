@@ -454,12 +454,12 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
         } else {
           None
         }
-      case "LOG" => convertBinaryExpr(expr, Logarithm(_, _))
-      case "LOG10" => convertUnaryExpr(expr, Log10(_))
-      case "LOG2" => convertUnaryExpr(expr, Log2(_))
-      case "LN" => convertUnaryExpr(expr, Log(_))
-      case "EXP" => convertUnaryExpr(expr, Exp(_))
-      case "POWER" => convertBinaryExpr(expr, Pow(_, _))
+      case "LOG" => convertBinaryExpr(expr, Logarithm)
+      case "LOG10" => convertUnaryExpr(expr, Log10)
+      case "LOG2" => convertUnaryExpr(expr, Log2)
+      case "LN" => convertUnaryExpr(expr, Log)
+      case "EXP" => convertUnaryExpr(expr, Exp)
+      case "POWER" => convertBinaryExpr(expr, Pow)
       case "SQRT" => convertUnaryExpr(expr, Sqrt)
       case "FLOOR" => convertUnaryExpr(expr, Floor(_))
       case "CEIL" => convertUnaryExpr(expr, Ceil(_))
@@ -486,11 +486,11 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       case "TANH" => convertUnaryExpr(expr, Tanh(_))
       case "COT" => convertUnaryExpr(expr, Cot(_))
       case "ASIN" => convertUnaryExpr(expr, Asin)
-      case "ASINH" => convertUnaryExpr(expr, Asinh(_))
+      case "ASINH" => convertUnaryExpr(expr, Asinh)
       case "ACOS" => convertUnaryExpr(expr, Acos)
-      case "ACOSH" => convertUnaryExpr(expr, Acosh(_))
+      case "ACOSH" => convertUnaryExpr(expr, Acosh)
       case "ATAN" => convertUnaryExpr(expr, Atan)
-      case "ATANH" => convertUnaryExpr(expr, Atanh(_))
+      case "ATANH" => convertUnaryExpr(expr, Atanh)
       case "ATAN2" => convertBinaryExpr(expr, Atan2)
       case _ => None
     }

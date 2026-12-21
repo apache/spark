@@ -434,14 +434,6 @@ public class ExpressionImplUtils {
    * single call rather than an inline five-branch if/else.
    */
   public static double asinh(double x) {
-    return asinh(x, true);
-  }
-
-  /**
-   * Same as {@link #asinh(double)}, with {@code java.lang.StrictMath} when {@code strict} is
-   * true and {@code java.lang.Math} otherwise (config {@code spark.sql.math.useStrictMath}).
-   */
-  public static double asinh(double x, boolean strict) {
     double ax = Math.abs(x);
     double w;
     if (Double.isInfinite(ax) || Double.isNaN(ax)) {
@@ -449,12 +441,12 @@ public class ExpressionImplUtils {
     } else if (ax < 1.0 / (1 << 28)) {
       w = ax;
     } else if (ax > (1 << 28)) {
-      w = log(ax, strict) + log(2.0, strict);
+      w = StrictMath.log(ax) + StrictMath.log(2.0);
     } else if (ax > 2.0) {
-      w = log(2.0 * ax + 1.0 / (Math.sqrt(x * x + 1.0) + ax), strict);
+      w = StrictMath.log(2.0 * ax + 1.0 / (Math.sqrt(x * x + 1.0) + ax));
     } else {
       double t = x * x;
-      w = log1p(ax + t / (1.0 + Math.sqrt(1.0 + t)), strict);
+      w = StrictMath.log1p(ax + t / (1.0 + Math.sqrt(1.0 + t)));
     }
     return Math.copySign(w, x);
   }
@@ -466,34 +458,18 @@ public class ExpressionImplUtils {
    * rather than an inline five-branch if/else.
    */
   public static double acosh(double x) {
-    return acosh(x, true);
-  }
-
-  /**
-   * Same as {@link #acosh(double)}, with {@code java.lang.StrictMath} when {@code strict} is
-   * true and {@code java.lang.Math} otherwise (config {@code spark.sql.math.useStrictMath}).
-   */
-  public static double acosh(double x, boolean strict) {
     if (x < 1.0) {
       return Double.NaN;
     } else if (x >= (1 << 28)) {
-      return log(x, strict) + log(2.0, strict);
+      return StrictMath.log(x) + StrictMath.log(2.0);
     } else if (x == 1.0) {
       return 0.0;
     } else if (x > 2.0) {
-      return log(2.0 * x - 1.0 / (x + Math.sqrt(x * x - 1.0)), strict);
+      return StrictMath.log(2.0 * x - 1.0 / (x + Math.sqrt(x * x - 1.0)));
     } else {
       double t = x - 1.0;
-      return log1p(t + Math.sqrt(2.0 * t + t * t), strict);
+      return StrictMath.log1p(t + Math.sqrt(2.0 * t + t * t));
     }
-  }
-
-  private static double log(double x, boolean strict) {
-    return strict ? StrictMath.log(x) : Math.log(x);
-  }
-
-  private static double log1p(double x, boolean strict) {
-    return strict ? StrictMath.log1p(x) : Math.log1p(x);
   }
 
   /**

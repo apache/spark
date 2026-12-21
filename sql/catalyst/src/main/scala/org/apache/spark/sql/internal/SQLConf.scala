@@ -10205,23 +10205,32 @@ object SQLConf {
     .booleanConf
     .createWithDefault(false)
 
-  val MATH_USE_STRICT_MATH =
-    buildConf("spark.sql.math.useStrictMath")
+  object MathImplementation extends Enumeration {
+    val LEGACY, STRICT = Value
+  }
+
+  val MATH_IMPLEMENTATION =
+    buildConf("spark.sql.math.implementation")
       .internal()
-      .doc("When true, the math functions that compute through java.lang.StrictMath (sin, cos, " +
-        "tan, cot, sec, csc, tanh, cbrt, exp, expm1, log, ln, log2, log10, log1p, asinh, " +
-        "acosh, atanh, pow and the two-argument log) return the same bits on every platform for " +
-        "a given JDK. " +
-        "When false, they use java.lang.Math, which is faster because the JVM can replace it " +
-        "with platform-specific intrinsics, but its results can differ in the last bit between " +
-        "CPU architectures and JDK versions. The choice is about reproducibility versus speed, " +
-        "not accuracy: both implementations are within about 1 ulp of the exact result. A " +
+      .doc("The Java class that computes the math functions that have a java.lang.StrictMath " +
+        "variant. LEGACY keeps the behavior of Spark 4.4: sin, cos, tan, cot, sec, csc, tanh " +
+        "and cbrt call java.lang.Math, and exp, expm1, log, ln, log2, log10, log1p, the " +
+        "two-argument log, power, asinh, acosh and atanh call java.lang.StrictMath. " +
+        "STRICT makes all of them call java.lang.StrictMath, so that their results are the " +
+        "same on every platform for a given JDK. The other functions, such as sinh, cosh, asin, " +
+        "acos, atan, atan2 and hypot, call java.lang.Math in both modes. The JVM can replace " +
+        "java.lang.Math with intrinsics, which are faster where the JVM has them but whose " +
+        "results can differ in the last bits between CPU architectures and JDK versions. " +
+        "STRICT can make a query " +
+        "that spends its time in sin, cos or tan run 1.2 to 3.5 times slower, and on JDK 25 " +
+        "java.lang.StrictMath allocates a small array on each call of these functions. A " +
         "function reads this config when its expression is created, so the interpreted " +
-        "function and the generated code agree.")
+        "function and the generated code agree, and an expression stored with a table, such " +
+        "as a generation expression or a CHECK constraint, always uses the default.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
-      .booleanConf
-      .createWithDefault(true)
+      .enumConf(MathImplementation)
+      .createWithDefault(MathImplementation.LEGACY)
 
   val LEGACY_UNIFORM_INTEGRAL_TRUNCATE =
     buildConf("spark.sql.legacy.uniformIntegralTruncate")

@@ -87,9 +87,9 @@ abstract class UnaryMathExpression(val f: Double => Double, name: String)
 }
 
 /**
- * Mixin for math functions that call java.lang.StrictMath, or java.lang.Math when
- * `spark.sql.math.useStrictMath` is false. The flag is read when the expression is created, so the
- * interpreted function and the generated code agree.
+ * Mixin for the math functions that call java.lang.Math, or java.lang.StrictMath when the config
+ * `spark.sql.math.implementation` is `STRICT`. The config is read when the expression is created,
+ * so the interpreted function and the generated code agree.
  */
 trait StrictMathFunction { self: Expression =>
   def useStrictMath: Boolean
@@ -97,11 +97,12 @@ trait StrictMathFunction { self: Expression =>
 }
 
 object StrictMathFunction {
-  def useStrictMathDefault: Boolean = SQLConf.get.getConf(SQLConf.MATH_USE_STRICT_MATH)
+  def useStrictMathDefault: Boolean =
+    SQLConf.get.getConf(SQLConf.MATH_IMPLEMENTATION) == SQLConf.MathImplementation.STRICT
 }
 
 abstract class UnaryLogExpression(f: Double => Double, name: String)
-    extends UnaryMathExpression(f, name) with StrictMathFunction {
+    extends UnaryMathExpression(f, name) {
 
   override def contextIndependentFoldable: Boolean = child.contextIndependentFoldable
 
@@ -121,7 +122,7 @@ abstract class UnaryLogExpression(f: Double => Double, name: String)
         if ($c <= $yAsymptote) {
           ${ev.isNull} = true;
         } else {
-          ${ev.value} = $mathClass.${funcName}($c);
+          ${ev.value} = java.lang.StrictMath.${funcName}($c);
         }
       """
     )
@@ -270,8 +271,8 @@ case class Atan(child: Expression) extends UnaryMathExpression(math.atan, "ATAN"
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the cube root of `expr`, as if computed by
-      `java.lang.StrictMath._FUNC_`.
+    _FUNC_(expr) - Returns the cube root of `expr`, as if computed by `java.lang.Math._FUNC_`,
+      or by `java.lang.StrictMath._FUNC_` when `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -406,8 +407,8 @@ case class RoundCeil(child: Expression, scale: Expression)
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the cosine of `expr`, as if computed by
-      `java.lang.StrictMath._FUNC_`.
+    _FUNC_(expr) - Returns the cosine of `expr`, as if computed by `java.lang.Math._FUNC_`,
+      or by `java.lang.StrictMath._FUNC_` when `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -433,8 +434,8 @@ case class Cos(child: Expression, useStrictMath: Boolean = StrictMathFunction.us
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the secant of `expr`, as if computed by
-      `1/java.lang.StrictMath.cos`.
+    _FUNC_(expr) - Returns the secant of `expr`, as if computed by `1/java.lang.Math.cos`,
+      or by `1/java.lang.StrictMath.cos` when `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -498,16 +499,12 @@ case class Cosh(child: Expression) extends UnaryMathExpression(math.cosh, "COSH"
   """,
   since = "3.0.0",
   group = "math_funcs")
-case class Acosh(child: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
+case class Acosh(child: Expression)
   // fdlibm e_acosh.c algorithm, shared with codegen via ExpressionImplUtils.acosh.
-  extends UnaryMathExpression(
-    (x: Double) => ExpressionImplUtils.acosh(x, useStrictMath), "ACOSH")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+  extends UnaryMathExpression((x: Double) => ExpressionImplUtils.acosh(x), "ACOSH") {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val utils = classOf[ExpressionImplUtils].getName
-    defineCodeGen(ctx, ev, c => s"$utils.acosh($c, $useStrictMath)")
+    defineCodeGen(ctx, ev, c => s"$utils.acosh($c)")
   }
   override protected def withNewChildInternal(newChild: Expression): Acosh = copy(child = newChild)
 }
@@ -607,12 +604,9 @@ case class Conv(
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Exp(child: Expression, useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends UnaryMathExpression(if (useStrictMath) StrictMath.exp else Math.exp, "EXP")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+case class Exp(child: Expression) extends UnaryMathExpression(StrictMath.exp, "EXP") {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, c => s"$mathClass.exp($c)")
+    defineCodeGen(ctx, ev, c => s"java.lang.StrictMath.exp($c)")
   }
   override protected def withNewChildInternal(newChild: Expression): Exp = copy(child = newChild)
 }
@@ -631,13 +625,9 @@ case class Exp(child: Expression, useStrictMath: Boolean = StrictMathFunction.us
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Expm1(child: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends UnaryMathExpression(if (useStrictMath) StrictMath.expm1 else Math.expm1, "EXPM1")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+case class Expm1(child: Expression) extends UnaryMathExpression(StrictMath.expm1, "EXPM1") {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, c => s"$mathClass.expm1($c)")
+    defineCodeGen(ctx, ev, c => s"java.lang.StrictMath.expm1($c)")
   }
   override protected def withNewChildInternal(newChild: Expression): Expm1 = copy(child = newChild)
 }
@@ -1001,10 +991,7 @@ case class Lcm(
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Log(child: Expression, useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends UnaryLogExpression(if (useStrictMath) StrictMath.log else Math.log, "LOG")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+case class Log(child: Expression) extends UnaryLogExpression(StrictMath.log, "LOG") {
   override def prettyName: String = getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("ln")
   override protected def withNewChildInternal(newChild: Expression): Log = copy(child = newChild)
 }
@@ -1023,19 +1010,15 @@ case class Log(child: Expression, useStrictMath: Boolean = StrictMathFunction.us
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Log2(child: Expression, useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends UnaryLogExpression(
-    if (useStrictMath) (x: Double) => StrictMath.log(x) / StrictMath.log(2)
-    else (x: Double) => Math.log(x) / Math.log(2), "LOG2")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+case class Log2(child: Expression)
+  extends UnaryLogExpression((x: Double) => StrictMath.log(x) / StrictMath.log(2), "LOG2") {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     nullSafeCodeGen(ctx, ev, c =>
       s"""
         if ($c <= $yAsymptote) {
           ${ev.isNull} = true;
         } else {
-          ${ev.value} = $mathClass.log($c) / $mathClass.log(2);
+          ${ev.value} = java.lang.StrictMath.log($c) / java.lang.StrictMath.log(2);
         }
       """
     )
@@ -1057,11 +1040,7 @@ case class Log2(child: Expression, useStrictMath: Boolean = StrictMathFunction.u
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Log10(child: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends UnaryLogExpression(if (useStrictMath) StrictMath.log10 else Math.log10, "LOG10")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+case class Log10(child: Expression) extends UnaryLogExpression(StrictMath.log10, "LOG10") {
   override protected def withNewChildInternal(newChild: Expression): Log10 = copy(child = newChild)
 }
 
@@ -1079,11 +1058,7 @@ case class Log10(child: Expression,
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Log1p(child: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends UnaryLogExpression(if (useStrictMath) StrictMath.log1p else Math.log1p, "LOG1P")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+case class Log1p(child: Expression) extends UnaryLogExpression(StrictMath.log1p, "LOG1P") {
   protected override val yAsymptote: Double = -1.0
   override protected def withNewChildInternal(newChild: Expression): Log1p = copy(child = newChild)
 }
@@ -1143,7 +1118,8 @@ case class Signum(child: Expression) extends UnaryMathExpression(math.signum, "S
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the sine of `expr`, as if computed by `java.lang.StrictMath._FUNC_`.
+    _FUNC_(expr) - Returns the sine of `expr`, as if computed by `java.lang.Math._FUNC_`,
+      or by `java.lang.StrictMath._FUNC_` when `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -1169,8 +1145,8 @@ case class Sin(child: Expression, useStrictMath: Boolean = StrictMathFunction.us
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the cosecant of `expr`, as if computed by
-      `1/java.lang.StrictMath.sin`.
+    _FUNC_(expr) - Returns the cosecant of `expr`, as if computed by `1/java.lang.Math.sin`,
+      or by `1/java.lang.StrictMath.sin` when `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -1231,16 +1207,12 @@ case class Sinh(child: Expression) extends UnaryMathExpression(math.sinh, "SINH"
   """,
   since = "3.0.0",
   group = "math_funcs")
-case class Asinh(child: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
+case class Asinh(child: Expression)
   // fdlibm s_asinh.c algorithm, shared with codegen via ExpressionImplUtils.asinh.
-  extends UnaryMathExpression(
-    (x: Double) => ExpressionImplUtils.asinh(x, useStrictMath), "ASINH")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+  extends UnaryMathExpression((x: Double) => ExpressionImplUtils.asinh(x), "ASINH") {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val utils = classOf[ExpressionImplUtils].getName
-    defineCodeGen(ctx, ev, c => s"$utils.asinh($c, $useStrictMath)")
+    defineCodeGen(ctx, ev, c => s"$utils.asinh($c)")
   }
   override protected def withNewChildInternal(newChild: Expression): Asinh = copy(child = newChild)
 }
@@ -1265,8 +1237,8 @@ case class Sqrt(child: Expression) extends UnaryMathExpression(math.sqrt, "SQRT"
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the tangent of `expr`, as if computed by
-      `java.lang.StrictMath._FUNC_`.
+    _FUNC_(expr) - Returns the tangent of `expr`, as if computed by `java.lang.Math._FUNC_`,
+      or by `java.lang.StrictMath._FUNC_` when `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -1292,8 +1264,8 @@ case class Tan(child: Expression, useStrictMath: Boolean = StrictMathFunction.us
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the cotangent of `expr`, as if computed by
-      `1/java.lang.StrictMath.tan`.
+    _FUNC_(expr) - Returns the cotangent of `expr`, as if computed by `1/java.lang.Math.tan`,
+      or by `1/java.lang.StrictMath.tan` when `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -1321,7 +1293,8 @@ case class Cot(child: Expression, useStrictMath: Boolean = StrictMathFunction.us
 @ExpressionDescription(
   usage = """
     _FUNC_(expr) - Returns the hyperbolic tangent of `expr`, as if computed by
-      `java.lang.StrictMath._FUNC_`.
+      `java.lang.Math._FUNC_`, or by `java.lang.StrictMath._FUNC_` when
+      `spark.sql.math.implementation` is `STRICT`.
   """,
   arguments = """
     Arguments:
@@ -1363,16 +1336,13 @@ case class Tanh(child: Expression, useStrictMath: Boolean = StrictMathFunction.u
   """,
   since = "3.0.0",
   group = "math_funcs")
-case class Atanh(child: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
+case class Atanh(child: Expression)
   // SPARK-28519: more accurate express for 1/2 * ln((1 + x) / (1 - x))
-  extends UnaryMathExpression(
-    if (useStrictMath) (x: Double) => 0.5 * (StrictMath.log1p(x) - StrictMath.log1p(-x))
-    else (x: Double) => 0.5 * (Math.log1p(x) - Math.log1p(-x)), "ATANH")
-  with StrictMathFunction {
-  def this(child: Expression) = this(child, StrictMathFunction.useStrictMathDefault)
+  extends UnaryMathExpression((x: Double) =>
+    0.5 * (StrictMath.log1p(x) - StrictMath.log1p(-x)), "ATANH") {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, c => s"0.5 * ($mathClass.log1p($c) - $mathClass.log1p(- $c))")
+    defineCodeGen(ctx, ev,
+      c => s"0.5 * (java.lang.StrictMath.log1p($c) - java.lang.StrictMath.log1p(- $c))")
   }
   override protected def withNewChildInternal(newChild: Expression): Atanh = copy(child = newChild)
 }
@@ -1709,16 +1679,10 @@ case class Atan2(left: Expression, right: Expression)
   """,
   since = "1.4.0",
   group = "math_funcs")
-case class Pow(
-    left: Expression,
-    right: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends BinaryMathExpression(if (useStrictMath) StrictMath.pow else Math.pow, "POWER")
-  with StrictMathFunction {
-  def this(left: Expression, right: Expression) =
-    this(left, right, StrictMathFunction.useStrictMathDefault)
+case class Pow(left: Expression, right: Expression)
+  extends BinaryMathExpression(StrictMath.pow, "POWER") {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, (c1, c2) => s"$mathClass.pow($c1, $c2)")
+    defineCodeGen(ctx, ev, (c1, c2) => s"java.lang.StrictMath.pow($c1, $c2)")
   }
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): Expression = copy(left = newLeft, right = newRight)
@@ -1915,17 +1879,8 @@ case class Hypot(left: Expression, right: Expression)
   """,
   since = "1.5.0",
   group = "math_funcs")
-case class Logarithm(
-    left: Expression,
-    right: Expression,
-    useStrictMath: Boolean = StrictMathFunction.useStrictMathDefault)
-  extends BinaryMathExpression(
-    if (useStrictMath) (c1: Double, c2: Double) => StrictMath.log(c2) / StrictMath.log(c1)
-    else (c1: Double, c2: Double) => Math.log(c2) / Math.log(c1), "LOG")
-  with StrictMathFunction {
-
-  def this(left: Expression, right: Expression) =
-    this(left, right, StrictMathFunction.useStrictMathDefault)
+case class Logarithm(left: Expression, right: Expression)
+  extends BinaryMathExpression((c1, c2) => StrictMath.log(c2) / StrictMath.log(c1), "LOG") {
 
   /**
    * Natural log, i.e. using e as the base.
@@ -1940,13 +1895,7 @@ case class Logarithm(
     val dLeft = input1.asInstanceOf[Double]
     val dRight = input2.asInstanceOf[Double]
     // Unlike Hive, we support Log base in (0.0, 1.0]
-    if (dLeft <= 0.0 || dRight <= 0.0) {
-      null
-    } else if (useStrictMath) {
-      StrictMath.log(dRight) / StrictMath.log(dLeft)
-    } else {
-      Math.log(dRight) / Math.log(dLeft)
-    }
+    if (dLeft <= 0.0 || dRight <= 0.0) null else StrictMath.log(dRight) / StrictMath.log(dLeft)
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
@@ -1956,7 +1905,7 @@ case class Logarithm(
           if ($c2 <= 0.0) {
             ${ev.isNull} = true;
           } else {
-            ${ev.value} = $mathClass.log($c2);
+            ${ev.value} = java.lang.StrictMath.log($c2);
           }
         """)
     } else {
@@ -1965,7 +1914,7 @@ case class Logarithm(
           if ($c1 <= 0.0 || $c2 <= 0.0) {
             ${ev.isNull} = true;
           } else {
-            ${ev.value} = $mathClass.log($c2) / $mathClass.log($c1);
+            ${ev.value} = java.lang.StrictMath.log($c2) / java.lang.StrictMath.log($c1);
           }
         """)
     }
