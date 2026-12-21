@@ -170,6 +170,12 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  private[sql] def checkVectorMapKeysIfEnabled(schema: StructType, conf: SQLConf): Unit = {
+    if (conf.isVectorTypeEnabled) {
+      checkVectorMapKeys(schema)
+    }
+  }
+
   private def checkVectorMapKeys(dataType: DataType): Unit = dataType match {
     case map: MapType =>
       VectorDataType.checkMapKey(map.keyType, toSQLType(map))

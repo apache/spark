@@ -706,32 +706,14 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("VECTOR DDL rejects a VECTOR anywhere in a map key, not in a map value") {
+  test("parsing a MAP type descriptor does not validate the key") {
     val vector = VectorDataType(FloatType, 3)
     withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
-      val valid = MapType(ArrayType(FloatType), new StructType().add("key", ArrayType(vector)))
-      assert(DataType.fromDDL(valid.sql) === valid)
-      val invalidKeys = Seq(vector, ArrayType(vector), new StructType().add("v", ArrayType(vector)),
-        MapType(StringType, vector))
-      invalidKeys.foreach { keyType =>
+      val keys = Seq(vector, ArrayType(vector), new StructType().add("v", ArrayType(vector)),
+        MapType(StringType, IntegerType), VariantType, ArrayType(FloatType))
+      keys.foreach { keyType =>
         val map = MapType(keyType, IntegerType)
-        val params = Map(
-          "sqlExpr" -> DataTypeErrors.toSQLType(map),
-          "keyType" -> DataTypeErrors.toSQLType(keyType))
-        checkError(
-          exception = intercept[ParseException](DataType.fromDDL(map.sql)),
-          condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
-          sqlState = "42K09",
-          parameters = params)
-        val ddl = s"CREATE TABLE points (s STRUCT<m: MAP<INT, ARRAY<${map.sql}>>>) USING parquet"
-        val start = ddl.indexOf(map.sql)
-        checkError(
-          exception = intercept[ParseException](CatalystSqlParser.parsePlan(ddl)),
-          condition = "DATATYPE_MISMATCH.INVALID_MAP_KEY_TYPE",
-          sqlState = "42K09",
-          parameters = params,
-          context = ExpectedContext(fragment = map.sql, start = start,
-            stop = start + map.sql.length - 1))
+        assert(DataType.fromDDL(map.sql) === map)
       }
     }
   }
