@@ -1313,13 +1313,13 @@ class Analyzer(
       case p: Pivot if !p.childrenResolved || !p.aggregates.forall(_.resolved)
         || (p.groupByExprsOpt.isDefined && !p.groupByExprsOpt.get.forall(_.resolved))
         || !p.pivotColumn.resolved || !p.pivotValues.forall(_.resolved) => p
-      case Pivot(groupByExprsOpt, pivotColumn, pivotValues, aggregates, child) =>
+      case p @ Pivot(groupByExprsOpt, pivotColumn, pivotValues, aggregates, child) =>
         if (!RowOrdering.isOrderable(pivotColumn.dataType)) {
           throw QueryCompilationErrors.unorderablePivotColError(pivotColumn)
         }
         // Check all aggregate expressions.
         aggregates.foreach(checkValidAggregateExpression)
-        PivotTransformer(
+        val pivoted = PivotTransformer(
           child = child,
           pivotValues = pivotValues,
           pivotColumn = pivotColumn,
@@ -1329,6 +1329,17 @@ class Analyzer(
           newAlias = (child, name) =>
             Alias(child, name.get)()
         )
+        pivoted match {
+          // A Project over two Aggregates, which a filter or sort on the pivot treats as one
+          // aggregation (see `ColumnResolutionHelper.DATAFRAME_PIVOT`). `resolveOperators` copies
+          // the tags of `p`, such as a plan id, only to a result that has no tags, so they are
+          // copied before the mark.
+          case project: Project if !ColumnResolutionHelper.isPivotRelation(p) =>
+            project.copyTagsFrom(p)
+            project.setTagValue(ColumnResolutionHelper.DATAFRAME_PIVOT, ())
+          case _ =>
+        }
+        pivoted
     }
 
     // Support any aggregate expression that can appear in an Aggregate plan except Pandas UDF.
@@ -2156,11 +2167,13 @@ class Analyzer(
         val (newCond, newChild) = resolveExprsAndAddMissingAttrs(Seq(resolvedWithAgg), child)
         // Missing columns should be resolved right after basic column resolution.
         // See the doc of `ResolveReferences`. A WHERE directly on the Aggregate of a PIVOT
-        // relation is not a HAVING, because that Aggregate is not the query block's.
+        // relation is not a HAVING, because that Aggregate is not the query block's. A filter
+        // directly on a DataFrame pivot that is a Project over two Aggregates is on the
+        // aggregation of the pivot, as one on a DataFrame pivot that is one Aggregate is.
         val resolvedFinal = if (ColumnResolutionHelper.isPivotRelation(child)) {
           resolveColsLastResortOverPivotRelation(newCond.head)
         } else {
-          resolveColsLastResort(newCond.head)
+          resolveColsLastResort(markUnreferenceableDataFramePivotInputColumns(newCond.head, child))
         }
         if (child.output == newChild.output) {
           f.copy(condition = resolvedFinal)

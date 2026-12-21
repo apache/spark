@@ -24,12 +24,14 @@ import org.apache.spark.{SparkArithmeticException, SparkConf, SparkNumberFormatE
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, CreateNamedStruct, EqualTo,
-  EvalOnlyWhen, Expression, ExprId, GetStructField, GreaterThanOrEqual, Literal, NamedExpression,
-  OuterReference, PlanExpression, Rand, SortOrder, SubqueryExpression, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference,
+  CreateNamedStruct, EqualTo, EvalOnlyWhen, Expression, ExprId, GetStructField, GreaterThanOrEqual,
+  Literal, NamedExpression, OuterReference, PlanExpression, Rand, SortOrder, SubqueryExpression,
+  VariableReference}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
-import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, RebalancePartitions, RepartitionOperation, Sort, Union}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalRelation, LogicalPlan, Project, RebalancePartitions, RepartitionOperation, Sort, Union}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecution}
 import org.apache.spark.sql.execution.datasources.FileScanRDD
@@ -37,7 +39,7 @@ import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
 
 class SubquerySuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
@@ -4372,6 +4374,224 @@ class SubquerySuite extends SharedSparkSession
       } finally {
         sql("DROP TEMPORARY VARIABLE IF EXISTS region")
       }
+    }
+  }
+
+  test("SPARK-62934: a filter or orderBy on a DataFrame pivot does not resolve a column of the " +
+    "pivot input to a variable, whether the pivot is one Aggregate or two") {
+    import org.apache.spark.sql.functions.{col, max, sum}
+    // The single-pass resolver resolves the names of the pivot input from the hidden output of
+    // the pivot, so this pins the fixed-point analyzer.
+    def withAnalyzerConf(legacy: Boolean)(f: => Unit): Unit = withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key ->
+        legacy.toString)(f)
+    def sumPivot: DataFrame = spark.table("hav_sales").groupBy("year")
+      .pivot("region", Seq("east", "west")).agg(sum("amount"))
+    def maxPivot: DataFrame = spark.table("hav_sales_names").groupBy("year")
+      .pivot("region", Seq("east", "west")).agg(max("name"))
+    withTempView("hav_sales", "hav_sales_names") {
+      sql("CREATE TEMPORARY VIEW hav_sales AS SELECT * FROM VALUES " +
+        "(2024, 'east', 10), (2024, 'west', 20), (2025, 'east', 30) AS t(year, region, amount)")
+      sql("CREATE TEMPORARY VIEW hav_sales_names AS SELECT * FROM VALUES " +
+        "(2024, 'east', 'a'), (2024, 'west', 'b'), (2025, 'east', 'c') AS t(year, region, name)")
+      sql("DECLARE OR REPLACE VARIABLE region STRING DEFAULT 'east'")
+      sql("DECLARE OR REPLACE VARIABLE amount INT DEFAULT 10")
+      sql("DECLARE OR REPLACE VARIABLE name STRING DEFAULT 'a'")
+      try {
+        withAnalyzerConf(legacy = false) {
+          // `sum` of an INT makes the pivot a Project over two Aggregates, and `max` of a STRING
+          // makes it one Aggregate.
+          def aggregates(df: DataFrame): Seq[Aggregate] =
+            df.queryExecution.analyzed.collect { case a: Aggregate => a }
+          assert(sumPivot.queryExecution.analyzed.isInstanceOf[Project] &&
+            aggregates(sumPivot).size == 2, sumPivot.queryExecution.analyzed)
+          assert(maxPivot.queryExecution.analyzed.isInstanceOf[Aggregate] &&
+            aggregates(maxPivot).size == 1, maxPivot.queryExecution.analyzed)
+
+          def checkUnresolved(df: => DataFrame, name: String, clue: String): Unit = {
+            val e = intercept[AnalysisException](df)
+            assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", clue)
+            assert(e.getMessageParameters.get("objectName") == s"`$name`", clue)
+          }
+          // Calls made directly on the pivot or after filters on it, given the name of a column.
+          val calls: Seq[(String, (DataFrame, String) => DataFrame)] = Seq(
+            "orderBy" -> ((df, c) => df.orderBy(col("year"), col(c))),
+            "filter" -> ((df, c) => df.filter(col(c) === "east")),
+            "filter.orderBy" -> ((df, c) => df.filter(col("year") > 0).orderBy(col(c))),
+            "filter.filter.orderBy" ->
+              ((df, c) => df.filter(col("year") > 0).filter(col("year") > 0).orderBy(col(c))))
+          Seq("sum" -> (() => sumPivot), "max" -> (() => maxPivot)).foreach {
+            case (aggregate, pivot) =>
+              calls.foreach { case (label, call) =>
+                checkUnresolved(call(pivot(), "region"), "region", s"$aggregate pivot $label")
+              }
+          }
+          // A column that only the aggregate function of the pivot reads.
+          checkUnresolved(sumPivot.filter(col("amount") === 10), "amount", "sum pivot amount")
+          checkUnresolved(maxPivot.filter(col("name") === "a"), "name", "max pivot name")
+
+          // The grouping and output columns of the pivot still resolve.
+          checkAnswer(sumPivot.filter(col("year") > 2024), Row(2025, 30, null))
+          checkAnswer(sumPivot.filter(col("east") > 10), Row(2025, 30, null))
+          checkAnswer(sumPivot.orderBy(col("east").desc),
+            Seq(Row(2025, 30, null), Row(2024, 10, 20)))
+          checkAnswer(sumPivot.filter(col("year") > 0).orderBy(col("west")),
+            Seq(Row(2025, 30, null), Row(2024, 10, 20)))
+        }
+
+        // With the legacy conf, the pivot column resolves to the variable, as before.
+        withAnalyzerConf(legacy = true) {
+          def hasVariableReference(df: DataFrame): Boolean =
+            df.queryExecution.analyzed.exists(
+              _.expressions.exists(_.exists(_.isInstanceOf[VariableReference])))
+          val sumRows = Seq(Row(2024, 10, 20), Row(2025, 30, null))
+          val maxRows = Seq(Row(2024, "a", "b"), Row(2025, "c", null))
+          Seq(
+            sumPivot.filter(col("region") === "east") -> sumRows,
+            sumPivot.orderBy(col("year"), col("region")) -> sumRows,
+            sumPivot.filter(col("year") > 0).orderBy(col("year"), col("region")) -> sumRows,
+            maxPivot.filter(col("region") === "east") -> maxRows,
+            maxPivot.orderBy(col("year"), col("region")) -> maxRows
+          ).zipWithIndex.foreach { case ((df, expected), i) =>
+            assert(hasVariableReference(df), s"call $i\n${df.queryExecution.analyzed}")
+            checkAnswer(df, expected)
+          }
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS region")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS amount")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS name")
+      }
+    }
+  }
+
+  test("SPARK-62934: a Spark Connect column reference over an aggregation resolves only by its " +
+    "plan id, not by name to a column of the aggregation") {
+    // The single-pass resolver resolves plan ids with a registry of its own, so this pins the
+    // fixed-point analyzer.
+    def withAnalyzerConf(legacy: Boolean, strict: Boolean = true)(f: => Unit): Unit =
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.STRICT_DATAFRAME_COLUMN_RESOLUTION.key -> strict.toString,
+        SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key ->
+          legacy.toString)(f)
+    // Unresolved plans as the Spark Connect planner builds them: each DataFrame, and each column
+    // reference made from one, such as `a["status"]`, carries the plan id of that DataFrame.
+    def withPlanId[T <: LogicalPlan](plan: T, planId: Long): T = {
+      plan.setTagValue(LogicalPlan.PLAN_ID_TAG, planId)
+      plan
+    }
+    def column(name: String, planId: Long): UnresolvedAttribute = {
+      val attribute = UnresolvedAttribute(name)
+      attribute.setTagValue(LogicalPlan.PLAN_ID_TAG, planId)
+      attribute
+    }
+    def relation(planId: Long, rows: Seq[Row], columns: (String, DataType)*): LocalRelation =
+      withPlanId(LocalRelation.fromExternalRows(
+        columns.map { case (name, dataType) => AttributeReference(name, dataType)() }, rows),
+        planId)
+    def sortBy(name: String, planId: Long, child: LogicalPlan, sortPlanId: Long): Sort =
+      withPlanId(Sort(Seq(SortOrder(column(name, planId), Ascending)), global = true, child),
+        sortPlanId)
+    def analyze(plan: LogicalPlan): DataFrame = classic.Dataset.ofRows(spark, plan)
+
+    // a.join(b, a["id"] == b["id"]), where `a` (plan id 1) and `b` (plan id 2) both have `status`.
+    def join: Join = withPlanId(Join(
+      relation(1, Seq(Row(1, "open"), Row(2, "closed")),
+        "id" -> IntegerType, "status" -> StringType),
+      relation(2, Seq(Row(1, "shipped"), Row(2, "open")),
+        "id" -> IntegerType, "status" -> StringType),
+      Inner,
+      Some(EqualTo(column("id", 1), column("id", 2))),
+      JoinHint.NONE), 3)
+    // .groupBy(b["status"]).count(), so `a["status"]` names an input column of the aggregation
+    // that is ambiguous by name, and the grouping column `b.status` has that name too.
+    def grouped: Aggregate = withPlanId(Aggregate(
+      Seq(column("status", 2)),
+      Seq(column("status", 2), Alias(Count(Literal(1)).toAggregateExpression(), "count")()),
+      join), 4)
+    def filterOnA(child: LogicalPlan): Filter =
+      withPlanId(Filter(EqualTo(column("status", 1), Literal("open")), child), 5)
+    val ambiguous: Seq[(String, () => LogicalPlan)] = Seq(
+      "filter" -> (() => filterOnA(grouped)),
+      "orderBy" -> (() => sortBy("status", 1, grouped, 6)),
+      "filter.orderBy" -> (() => sortBy("status", 1,
+        withPlanId(Filter(GreaterThanOrEqual(column("count", 4), Literal(1L)), grouped), 7), 8)))
+
+    // c.groupBy(c["k"]).agg(sum(c["amount"]).alias("amount")), `filters` filters on `k` and then
+    // orderBy(c["amount"]), where `c` has plan id 10 and its `amount` is not grouped.
+    def amounts: LocalRelation = relation(10, Seq(Row(1, 10), Row(1, 20), Row(2, 5)),
+      "k" -> IntegerType, "amount" -> IntegerType)
+    def overAlias(filters: Int): LogicalPlan = {
+      val aggregate = withPlanId(Aggregate(
+        Seq(column("k", 10)),
+        Seq(column("k", 10),
+          Alias(Sum(column("amount", 10)).toAggregateExpression(), "amount")()),
+        amounts), 11)
+      val filtered = (1 to filters).foldLeft[LogicalPlan](aggregate) { (child, i) =>
+        withPlanId(Filter(GreaterThanOrEqual(column("k", 10 + i), Literal(1)), child), 11 + i)
+      }
+      sortBy("amount", 10, filtered, 20)
+    }
+
+    def checkDataFrameColumnError(plan: LogicalPlan, name: String, clue: String): Unit = {
+      val e = intercept[AnalysisException](analyze(plan))
+      assert(e.getCondition == "CANNOT_RESOLVE_DATAFRAME_COLUMN", clue)
+      assert(e.getMessageParameters.get("name") == "\"" + name + "\"", clue)
+    }
+
+    withAnalyzerConf(legacy = false) {
+      // The plan ids resolve these references below the aggregation.
+      checkAnswer(analyze(filterOnA(join)), Row(1, "open", 1, "shipped"))
+      checkAnswer(analyze(sortBy("amount", 10, amounts, 21)),
+        Seq(Row(2, 5), Row(1, 10), Row(1, 20)))
+
+      ambiguous.foreach { case (label, plan) =>
+        checkDataFrameColumnError(plan(), "status", label)
+      }
+      checkDataFrameColumnError(overAlias(2), "amount", "orderBy after two filters")
+      // As before, a reference to an ungrouped column in an orderBy directly on the aggregation,
+      // or on one filter over it, sorts by the same-named aggregate alias.
+      Seq(0, 1).foreach { filters =>
+        checkAnswer(analyze(overAlias(filters)), Seq(Row(2, 5), Row(1, 30)))
+      }
+    }
+    withAnalyzerConf(legacy = true) {
+      ambiguous.foreach { case (label, plan) =>
+        checkDataFrameColumnError(plan(), "status", s"$label (legacy)")
+      }
+    }
+
+    sql("DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open'")
+    try {
+      withAnalyzerConf(legacy = false) {
+        ambiguous.foreach { case (label, plan) =>
+          checkDataFrameColumnError(plan(), "status", s"$label (variable)")
+        }
+      }
+      // With the legacy conf, the reference resolves to the variable, as before.
+      withAnalyzerConf(legacy = true) {
+        ambiguous.foreach { case (label, plan) =>
+          val df = analyze(plan())
+          assert(df.queryExecution.analyzed.exists(
+            _.expressions.exists(_.exists(_.isInstanceOf[VariableReference]))),
+            s"$label\n${df.queryExecution.analyzed}")
+          // The order by the variable, a constant, is not deterministic.
+          assert(df.collect().toSet == Set(Row("open", 1), Row("shipped", 1)), label)
+        }
+      }
+    } finally {
+      sql("DROP TEMPORARY VARIABLE IF EXISTS status")
+    }
+
+    // Without strict DataFrame column resolution, the reference resolves by name, as before.
+    withAnalyzerConf(legacy = false, strict = false) {
+      checkAnswer(analyze(filterOnA(grouped)), Row("open", 1))
     }
   }
 }
