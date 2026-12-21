@@ -2544,15 +2544,18 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // that conjunct, e.g. below a projection or into the input of an outer join. The `isnotnull`
     // always goes just before the first conjunct at which the conjuncts so far imply it, whatever
     // the configuration, which is never before the first conjunct that reads the column, as a
-    // constraint of `child` is not added. With whole-stage codegen, the filter above the `Project`
-    // then computes the column for every row that reaches that conjunct (without it, the `Project`
-    // computes it on every row it gets), while a filter in-lined below it computes the column only
-    // where that conjunct evaluates it, so the `isnotnull` is added only if that conjunct evaluates
-    // the column on every row it is evaluated on (see `evaluatesOnEveryRow`). As in 4.3.0, also
-    // with whole-stage codegen, the `Project` kept below the filter still evaluates its common
-    // subexpressions on every row it gets, and the filter computes a column that a later conjunct
-    // reads before that conjunct, also one it reads only in a branch, so a query that succeeds when
-    // the filter is in-lined may fail.
+    // constraint of `child` is not added. The filter kept above the `Project` computes the column
+    // for every row that reaches that conjunct (without whole-stage codegen, the `Project`
+    // computes all its columns on every row it gets), while a filter in-lined below it computes
+    // the column only where that conjunct evaluates it. So the `isnotnull` is added only where
+    // keeping the filter above the `Project` gives up nothing that in-lining it gains: that
+    // conjunct evaluates the column on every row it is evaluated on (see `evaluatesOnEveryRow`);
+    // the conjuncts before it go below the `Project`, as they are cheap, cannot fail and read only
+    // columns it passes through; the column is the only expensive one of the `Project`, and its
+    // other columns cannot fail and are not nested, so that the `Project` cannot fail on, or
+    // spend much on, the rows the filter removes, and nested schema pruning still applies; and
+    // the column does not read only partition columns, over which the in-lined filter prunes
+    // partitions.
     case filter @ Filter(condition, child) =>
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter
@@ -2560,12 +2563,9 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
       val conjuncts = splitConjunctivePredicates(condition)
       val (newFilters, overFailable) = (filter.constraints -- (child.constraints ++ conjuncts))
         .toSeq.filter(canAdd).partition(c => !c.references.exists(failable.contains))
-      // The columns of `child` that make `PushPredicateThroughNonJoin` keep a conjunct that reads
-      // them, and so an `isnotnull` over them, above `child`.
-      // PROTOTYPE (C): only where keeping the filter above `child` gives back nothing that
-      // in-lining it gains: (G1) the other columns `child` computes are cheap and cannot fail,
-      // (G3) no other column is nested, and (G2) the conjuncts before the first one on the
-      // column go below `child`.
+      // The only column of `child` that makes `PushPredicateThroughNonJoin` keep a conjunct that
+      // reads it, and so an `isnotnull` over it, above `child`, if the other columns allow it (see
+      // above), and the columns `child` passes through.
       lazy val (expensiveAliases, passThrough) = child match {
         case Project(projectList, _) if conf.avoidDoubleFilterEval =>
           val (expensive, others) = projectList.partition {
@@ -2577,7 +2577,6 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
             case _ => true
           } && !others.exists(_.dataType.existsRecursively(_.isInstanceOf[StructType]))
           val attrs = AttributeSet(others.collect { case a: Attribute => a })
-          // (G4) Not over partition columns only: in-lined, the filter prunes partitions.
           val partitionAttrs = child.collectLeaves().collect {
             case r: ExposesPartitionColumns => r.partitionAttributes
           }.foldLeft(AttributeSet.empty)(_ ++ _)
