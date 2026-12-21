@@ -74,7 +74,7 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
   override def resolve(unresolvedProject: Project): LogicalPlan = {
     scopes.pushScope()
 
-    var hiddenAggregateScope: Option[NameScope] = None
+    var hiddenAggregateScope: Option[(NameScope, Aggregate)] = None
     val (resolvedOperator, resolvedProjectList) = try {
       val resolvedChild = operatorResolver.resolve(unresolvedProject.child)
       val childHasRecursiveSelfReference = cteRegistry.currentScope.hasRecursiveSelfReference
@@ -123,9 +123,9 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
       } else {
         // A [[Project]] that does not become an [[Aggregate]] hides the [[Aggregate]] below it from
         // a [[Sort]] above, like in the fixed-point Analyzer.
-        if (ColumnResolutionHelper.isAggregateFilterProject(unresolvedProject) &&
-            queryBlockScopes.current.getBaseAggregate.isDefined) {
-          hiddenAggregateScope = Some(scopes.current)
+        if (ColumnResolutionHelper.isAggregateFilterProject(unresolvedProject)) {
+          hiddenAggregateScope =
+            queryBlockScopes.current.getBaseAggregate.map(aggregate => (scopes.current, aggregate))
         }
         queryBlockScopes.current.clearAggregateState()
         val resolvedProject =
@@ -140,7 +140,9 @@ class ProjectResolver(operatorResolver: Resolver, expressionResolver: Expression
     scopes.overwriteOutputAndExtendHiddenOutput(
       output = resolvedProjectList.expressions.map(namedExpression => namedExpression.toAttribute)
     )
-    hiddenAggregateScope.foreach(scopes.current.setHiddenAggregateScope)
+    hiddenAggregateScope.foreach { case (scope, aggregate) =>
+      scopes.current.setHiddenAggregateScope(scope, aggregate)
+    }
 
     resolvedOperator
   }

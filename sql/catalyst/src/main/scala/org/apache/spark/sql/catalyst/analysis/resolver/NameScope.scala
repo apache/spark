@@ -40,6 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeSeq,
+  AttributeSet,
   Expression,
   ExprId,
   ExtractValue,
@@ -833,15 +834,22 @@ class NameScope(
    * builds over it (`ColumnResolutionHelper.AGGREGATE_FILTER_PROJECT`). Such an operator hides
    * the input columns of the [[Aggregate]], but a [[Sort]] or a [[Filter]] above it on the same
    * aggregation must still keep an ungrouped or ambiguous input column from resolving to an outer
-   * column or a variable (see [[isUnresolvableAggregateInputReference]]). [[overwrite]] does not
-   * carry it over.
+   * column or a variable (see [[isUnresolvableAggregateInputReference]]). It is kept with the
+   * input columns of the [[Aggregate]] (see [[getHiddenAggregateInput]]). [[overwrite]] does not
+   * carry them over.
    */
   private var hiddenAggregateScope: Option[NameScope] = None
 
+  /** The output of the child of the [[Aggregate]] of [[getHiddenAggregateScope]]. */
+  private var hiddenAggregateInput: Option[AttributeSet] = None
+
   def getHiddenAggregateScope: Option[NameScope] = hiddenAggregateScope
 
-  def setHiddenAggregateScope(scope: NameScope): Unit = {
+  def getHiddenAggregateInput: Option[AttributeSet] = hiddenAggregateInput
+
+  def setHiddenAggregateScope(scope: NameScope, aggregate: Aggregate): Unit = {
     hiddenAggregateScope = Some(scope)
+    hiddenAggregateInput = Some(aggregate.child.outputSet)
   }
 
   /**
@@ -850,15 +858,20 @@ class NameScope(
    * neither grouped nor under an aggregate function, or one that is ambiguous among these input
    * columns. Such a name must stay unresolved rather than resolve to an outer column or a variable.
    * The caller checks that the name is in a clause where this applies
-   * ([[NameResolutionParameters.inAggregateInputOwningClause]]).
+   * ([[NameResolutionParameters.inAggregateInputOwningClause]]). `aggregateInput` is the output of
+   * the child of that [[Aggregate]], if it is known: the hidden output can also hold columns that
+   * a [[Project]] below the [[Aggregate]], such as a DataFrame `select`, dropped, which are not
+   * input columns of the [[Aggregate]], as in the fixed-point Analyzer.
    */
   def isUnresolvableAggregateInputReference(
       multipartName: Seq[String],
-      parameters: NameResolutionParameters): Boolean = {
+      parameters: NameResolutionParameters,
+      aggregateInput: Option[AttributeSet]): Boolean = {
     val hiddenCandidates =
       getCandidatesForResolution(multipartName, canReferenceAggregatedAccessOnlyAttributes = true)
         ._1
         .filter(attribute => !outputById.containsKey(attribute.exprId))
+        .filter(attribute => aggregateInput.forall(_.contains(attribute)))
     val isUngrouped = !parameters.canReferenceAggregatedAccessOnlyAttributes &&
       hiddenCandidates.exists(_.aggregatedAccessOnly)
     val isAmbiguous = hiddenCandidates.map(_.exprId).distinct.size > 1
@@ -1712,9 +1725,14 @@ class NameScopeStack(
       multipartName: Seq[String],
       parameters: NameResolutionParameters): Boolean = {
     !conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE) &&
-      parameters.inAggregateInputOwningClause() &&
-      current.getHiddenAggregateScope.getOrElse(current)
-        .isUnresolvableAggregateInputReference(multipartName, parameters)
+      parameters.inAggregateInputOwningClause() && {
+        val (scope, aggregateInput) = current.getHiddenAggregateScope match {
+          case Some(hiddenScope) => (hiddenScope, current.getHiddenAggregateInput)
+          case None =>
+            (current, current.queryBlockScope.getBaseAggregate.map(_.child.outputSet))
+        }
+        scope.isUnresolvableAggregateInputReference(multipartName, parameters, aggregateInput)
+      }
   }
 
   /**

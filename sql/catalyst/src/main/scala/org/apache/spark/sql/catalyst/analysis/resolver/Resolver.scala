@@ -776,12 +776,14 @@ class Resolver(
     OperatorWithUncomparableTypeValidator.validate(resolvedDistinct, scopes.current.output)
 
     val aggregateScope =
-      Some(scopes.current).filter(_ => queryBlockScopes.current.getBaseAggregate.isDefined)
+      queryBlockScopes.current.getBaseAggregate.map(aggregate => (scopes.current, aggregate))
     scopes.overwriteCurrent(
       hiddenOutput = Some(scopes.current.output),
       availableAliases = Some(new HashMap[ExprId, Alias])
     )
-    aggregateScope.foreach(scopes.current.setHiddenAggregateScope)
+    aggregateScope.foreach { case (scope, aggregate) =>
+      scopes.current.setHiddenAggregateScope(scope, aggregate)
+    }
     queryBlockScopes.current.clearAggregateState()
     resolvedDistinct
   }

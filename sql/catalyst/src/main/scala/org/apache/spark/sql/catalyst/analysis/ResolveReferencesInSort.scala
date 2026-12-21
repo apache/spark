@@ -102,8 +102,13 @@ class ResolveReferencesInSort(val catalogManager: CatalogManager)
     } else {
       // Add missing attributes and then project them away.
       val newSort = sort.copy(order = resolvedFinal, child = newChild)
-      // The rule copies the tags of `sort`, such as `QUERY_BLOCK_ORDER_BY`, to the Project only.
-      newSort.copyTagsFrom(sort)
+      // The rule copies the tags of `sort` to the Project only. Keep the query-block tags on the
+      // inner Sort as well, but not others, such as a Spark Connect plan id, which would then
+      // mark two operators.
+      Seq(
+        ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY,
+        ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS
+      ).foreach(tag => sort.getTagValue(tag).foreach(newSort.setTagValue(tag, _)))
       Project(sort.child.output, newSort)
     }
   }

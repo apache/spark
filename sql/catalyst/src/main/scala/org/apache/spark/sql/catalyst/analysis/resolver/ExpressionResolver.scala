@@ -1259,11 +1259,16 @@ class ExpressionResolver(
    * SELECT DISTINCT, and a [[Sort]] over a DISTRIBUTE BY, any other repartition or a pipe
    * operator, keep that fallback.
    *
+   * A [[Filter]] directly on the [[Aggregate]] of a SQL PIVOT relation
+   * ([[ColumnResolutionHelper.PIVOT_RELATION]]) is not on the query block's aggregation, so it
+   * keeps that fallback, as in the fixed-point Analyzer.
+   *
    * TODO: A name in a subquery of an ORDER BY that reaches the aggregation through other
    * operators, such as SELECT DISTINCT or the [[Project]] of a HAVING with an aggregate function
-   * missing from the SELECT list, still resolves to a same-named variable here, because this
-   * check applies to the clauses of the query block itself, not to those of a subquery in them,
-   * while the fixed-point Analyzer keeps it unresolved (see
+   * missing from the SELECT list, or of a [[Filter]] on an aggregation that is not a HAVING, such
+   * as a DataFrame `filter`, still resolves to a same-named variable here, because this check
+   * applies to the clauses of the query block itself, not to those of a subquery in them, while
+   * the fixed-point Analyzer keeps it unresolved (see
    * [[ColumnResolutionHelper.outerReferenceSources]]).
    */
   private def isAggregateInputOwningClause: Boolean = {
@@ -1271,7 +1276,7 @@ class ExpressionResolver(
       scopes.current.getHiddenAggregateScope.isDefined
     traversals.current.parentOperator match {
       case _ if isHavingContext() => queryBlockScopes.current.getBaseAggregate.isDefined
-      case Filter(_, _: Aggregate) => true
+      case Filter(_, aggregate: Aggregate) => !ColumnResolutionHelper.isPivotRelation(aggregate)
       case filter: Filter =>
         hasAggregate && ColumnResolutionHelper.aggregateOfFilter(filter.child).isDefined
       case Sort(_, _, _: Distinct, _) => true

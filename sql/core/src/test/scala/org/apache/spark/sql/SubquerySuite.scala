@@ -4785,8 +4785,8 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-62934: a Spark Connect column reference over an aggregation resolves only by its " +
-    "plan id, not by name to a column of the aggregation") {
+  test("SPARK-62934: a Spark Connect reference to an ambiguous aggregation input column, or " +
+    "to an ungrouped one through more than one filter, resolves only by its plan id") {
     // The single-pass resolver resolves plan ids with a registry of its own, so this pins the
     // fixed-point analyzer.
     def withAnalyzerConf(legacy: Boolean, strict: Boolean = true)(f: => Unit): Unit =
@@ -4909,6 +4909,144 @@ class SubquerySuite extends SharedSparkSession
     // Without strict DataFrame column resolution, the reference resolves by name, as before.
     withAnalyzerConf(legacy = false, strict = false) {
       checkAnswer(analyze(filterOnA(grouped)), Row("open", 1))
+    }
+  }
+
+  test("SPARK-62934: a subquery in a DataFrame filter on an aggregation does not resolve an " +
+    "ungrouped column to a variable") {
+    import org.apache.spark.sql.functions.col
+    // The single-pass resolver still resolves such a name to the variable (see the TODO in
+    // `ExpressionResolver.isAggregateInputOwningClause`), so this pins the fixed-point analyzer.
+    def withAnalyzerConf(legacy: Boolean, legacySubquery: Boolean)(f: => Unit): Unit =
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key ->
+          legacy.toString,
+        SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES.key ->
+          legacySubquery.toString)(f)
+    withTempView("hav_orders", "hav_u", "hav_k") {
+      sql("CREATE TEMPORARY VIEW hav_orders AS SELECT * " +
+        "FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped') " +
+        "AS t(order_id, store_id, status)")
+      sql("CREATE TEMPORARY VIEW hav_u AS SELECT * FROM VALUES ('open') AS t(x)")
+      sql("CREATE TEMPORARY VIEW hav_k AS SELECT * FROM VALUES (2) AS t(k)")
+      sql("DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open'")
+      try {
+        def grouped: DataFrame = spark.table("hav_orders").groupBy("store_id").count()
+        def withSubquery(df: DataFrame): DataFrame =
+          df.filter("EXISTS (SELECT 1 FROM hav_u WHERE hav_u.x = status)")
+        withAnalyzerConf(legacy = false, legacySubquery = false) {
+          Seq(grouped, grouped.filter(col("count") > 0)).foreach { df =>
+            val e = intercept[AnalysisException](withSubquery(df))
+            assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", e.getMessage)
+            assert(e.getMessageParameters.get("objectName") == "`status`", e.getMessage)
+          }
+          // A grouping column still resolves to the outer column.
+          checkAnswer(
+            grouped.filter("EXISTS (SELECT 1 FROM hav_k WHERE hav_k.k = store_id)"),
+            Row(2, 1L))
+        }
+        Seq((true, false), (false, true)).foreach { case (legacy, legacySubquery) =>
+          withAnalyzerConf(legacy, legacySubquery) {
+            assert(withSubquery(grouped).collect().map(_.getInt(0)).sorted.toSeq == Seq(1, 2, 3))
+          }
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS status")
+      }
+    }
+  }
+
+  test("SPARK-62934: a column that a select below an aggregation drops still resolves to a " +
+    "variable in both analyzers, and so does a pivot input column in a filter on a SQL PIVOT") {
+    import org.apache.spark.sql.functions.col
+    def withAnalyzerConf(singlePass: Boolean)(f: => Unit): Unit = withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      // Without the single-pass resolver, compare both analyzers in a dual run.
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> (!singlePass).toString,
+      SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key -> "false")(f)
+    def hasVariableReference(df: DataFrame): Boolean =
+      df.queryExecution.analyzed.exists(
+        _.expressions.exists(_.exists(_.isInstanceOf[VariableReference])))
+    withTempView("hav_orders", "hav_sales_names") {
+      sql("CREATE TEMPORARY VIEW hav_orders AS SELECT * " +
+        "FROM VALUES (10, 1, 'shipped'), (11, 1, 'open'), (12, 2, 'open'), (13, 3, 'shipped') " +
+        "AS t(order_id, store_id, status)")
+      sql("CREATE TEMPORARY VIEW hav_sales_names AS SELECT * FROM VALUES " +
+        "(2024, 'east', 'a'), (2024, 'west', 'b'), (2025, 'east', 'c') AS t(year, region, name)")
+      sql("DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open'")
+      sql("DECLARE OR REPLACE VARIABLE region STRING DEFAULT 'east'")
+      try {
+        Seq(false, true).foreach { singlePass =>
+          withAnalyzerConf(singlePass) {
+            val clue = s"single-pass: $singlePass"
+            def dropped: DataFrame =
+              spark.table("hav_orders").select("store_id").groupBy("store_id").count()
+            Seq(dropped.orderBy(col("status"), col("store_id")),
+                dropped.filter(col("status") === "open")).foreach { df =>
+              assert(hasVariableReference(df), s"$clue: ${df.queryExecution.analyzed}")
+              // The single-pass resolver does not support the deserializer that collect adds.
+              if (!singlePass) {
+                assert(df.collect().map(_.getInt(0)).sorted.toSeq == Seq(1, 2, 3), clue)
+              }
+            }
+            // The same name is still rejected when the aggregation's input has it.
+            val e = intercept[AnalysisException](
+              spark.table("hav_orders").groupBy("store_id").count()
+                .filter(col("status") === "open"))
+            assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", clue)
+            // `max` of a STRING makes the PIVOT one Aggregate, which is not the query block's.
+            val pivoted = sql("FROM hav_sales_names PIVOT (max(name) FOR region IN " +
+              "('east' AS east, 'west' AS west))").filter(col("region") === "east")
+            assert(hasVariableReference(pivoted), s"$clue: ${pivoted.queryExecution.analyzed}")
+            if (!singlePass) {
+              checkAnswer(pivoted, Seq(Row(2024, "a", "b"), Row(2025, "c", null)))
+            }
+          }
+        }
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS status")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS region")
+      }
+    }
+  }
+
+  test("SPARK-62934: the Sort that ORDER BY resolution wraps in a Project does not copy the " +
+    "Spark Connect plan id of the original Sort") {
+    def withPlanId[T <: LogicalPlan](plan: T, planId: Long): T = {
+      plan.setTagValue(LogicalPlan.PLAN_ID_TAG, planId)
+      plan
+    }
+    val relation = withPlanId(LocalRelation.fromExternalRows(
+      Seq(AttributeReference("a", IntegerType)(), AttributeReference("b", IntegerType)()),
+      Seq(Row(1, 2), Row(2, 1))), 1)
+    val project = withPlanId(Project(Seq(UnresolvedAttribute("a")), relation), 2)
+    val sort = withPlanId(
+      Sort(Seq(SortOrder(UnresolvedAttribute("b"), Ascending)), global = true, project), 3)
+    val analyzed = withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      classic.Dataset.ofRows(spark, sort).queryExecution.analyzed
+    }
+    val withPlanId3 = analyzed.collect {
+      case p if p.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(3L) => p
+    }
+    assert(withPlanId3.size == 1 && withPlanId3.head.isInstanceOf[Project], analyzed)
+    // A reference by that plan id through an operator above resolves in the single-pass resolver.
+    val a = UnresolvedAttribute("a")
+    a.setTagValue(LogicalPlan.PLAN_ID_TAG, 3L)
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      val reanalyzed = classic.Dataset
+        .ofRows(spark, Project(Seq(a), Filter(Literal(true), analyzed)))
+        .queryExecution.analyzed
+      assert(reanalyzed.output.map(_.name) == Seq("a"), reanalyzed)
     }
   }
 }

@@ -352,19 +352,26 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       }
     }
 
-    // The aggregation of the query block of a Sort that reaches it through operators other than
-    // one Filter, such as SELECT DISTINCT, whose input a name of a subquery in the ordering does
-    // not resolve against (see `ColumnResolutionHelper.outerReferenceSources`). It is None, so
-    // that such a name resolves as before Spark 4.5, for example to a same-named session
-    // variable, while `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` is set;
+    // The aggregation whose input a name of a subquery does not resolve against (see
+    // `ColumnResolutionHelper.outerReferenceSources`), while the same name written directly in
+    // the operator is marked: that of the query block of a Sort that reaches it through operators
+    // other than one Filter, such as SELECT DISTINCT, and that of a Filter on an aggregation, such
+    // as a DataFrame `filter`. It is None, so that such a name resolves as before Spark 4.5, for
+    // example to a same-named session variable, while
+    // `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` is set;
     // `markUnreferenceableAggregationInputColumns` marks nothing while
     // `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true.
-    lazy val queryBlockAggregation = outerPlan.get match {
-      case sort: Sort if ColumnResolutionHelper.aggregateOfOuterPlan(sort).isEmpty &&
-          !conf.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES) =>
-        ColumnResolutionHelper.aggregateOfQueryBlock(sort)
-      case _ => None
-    }
+    lazy val queryBlockAggregation =
+      if (conf.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES)) {
+        None
+      } else {
+        outerPlan.get match {
+          case sort: Sort if ColumnResolutionHelper.aggregateOfOuterPlan(sort).isEmpty =>
+            ColumnResolutionHelper.aggregateOfQueryBlock(sort)
+          case filter: Filter => ColumnResolutionHelper.aggregateOfFilter(filter.child)
+          case _ => None
+        }
+      }
 
     // Marks `u`, a name of a subquery in the ordering that does not resolve against the outer
     // plan, as the same name written directly in the ordering is marked (see
@@ -1449,11 +1456,12 @@ object ColumnResolutionHelper {
    * down to the aggregate later, as it does for the columns that the `UnresolvedHaving` branch of
    * `ResolveReferences` and `ResolveReferencesInSort` resolve with `resolveColWithAgg`. A
    * subquery in an ORDER BY that reaches the aggregation of its query block through other
-   * operators, such as SELECT DISTINCT (see `aggregateOfQueryBlock`), resolves a name only against
-   * the children of `outerPlan`, and `resolveOuterRef` keeps a name that does not resolve there
-   * unresolved if it is an input column of the aggregation that is neither grouped nor
-   * aggregated, or one that is ambiguous among these input columns, as for the same name written
-   * directly in the ORDER BY, unless
+   * operators, such as SELECT DISTINCT (see `aggregateOfQueryBlock`), or in a Filter on an
+   * aggregation that is not a HAVING, such as a DataFrame `filter` (see `aggregateOfFilter`),
+   * resolves a name only against the children of `outerPlan`, and `resolveOuterRef` keeps a name
+   * that does not resolve there unresolved if it is an input column of the aggregation that is
+   * neither grouped nor aggregated, or one that is ambiguous among these input columns, as for the
+   * same name written directly in the ORDER BY or the filter, unless
    * `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true or
    * `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` is set. Under the latter, a
    * subquery in ORDER BY resolves names only against the children of `outerPlan`, and such a name

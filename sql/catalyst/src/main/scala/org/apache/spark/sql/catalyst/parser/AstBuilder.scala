@@ -1695,6 +1695,9 @@ class AstBuilder extends DataTypeAstBuilder
       withRepartitionByExpression(ctx, expressionList(distributeBy), query)
     } else if (order.isEmpty && !sort.isEmpty && !distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.sortByDistributeByClause
+      // TODO: This Sort, and the one of CLUSTER BY below, get no query-block tag, so an
+      //   ungrouped or ambiguous input column of the query block's aggregation named there still
+      //   resolves to a same-named outer column, SQL function parameter or session variable.
       Sort(
         sort.asScala.map(visitSortItemAndReplaceOrdinals).toSeq,
         global = false,
@@ -1702,6 +1705,7 @@ class AstBuilder extends DataTypeAstBuilder
     } else if (order.isEmpty && sort.isEmpty && distributeBy.isEmpty && !clusterBy.isEmpty) {
       clause = PipeOperators.clusterByClause
       val expressions = expressionList(clusterBy)
+      // TODO: See the SORT BY with DISTRIBUTE BY branch above.
       Sort(
         expressions.map(SortOrder(_, Ascending)),
         global = false,

@@ -400,14 +400,18 @@ object SQLConf {
       .internal()
       .version("4.5.0")
       .doc(
-        "When true, a column in HAVING, or in ORDER BY or SORT BY over an aggregation, that " +
+        "When true, a column in HAVING, or in ORDER BY or SORT BY over an aggregation, or in a " +
+        "DataFrame or Spark Connect filter, where, orderBy or sort call on an aggregation, that " +
         "names an input column of the aggregation that is neither grouped nor aggregated, or " +
         "that is ambiguous among these input columns, is resolved to a same-named outer query " +
         "column, SQL function parameter or SQL variable if there is one. When false, the column " +
         "fails to resolve with UNRESOLVED_COLUMN, as the innermost query that defines the name " +
         "owns it. A Spark Connect column reference taken from a DataFrame, such as " +
         "df[\"status\"], fails with CANNOT_RESOLVE_DATAFRAME_COLUMN instead while " +
-        "spark.sql.analyzer.strictDataFrameColumnResolution is true.")
+        "spark.sql.analyzer.strictDataFrameColumnResolution is true. Either way, such a name " +
+        "keeps the previous resolution in DISTRIBUTE BY, in CLUSTER BY, in SORT BY together " +
+        "with DISTRIBUTE BY, in a pipe |> ORDER BY and in an ORDER BY or SORT BY after pipe " +
+        "steps, and in a WHERE, ORDER BY or SORT BY over a PIVOT in the FROM clause.")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
