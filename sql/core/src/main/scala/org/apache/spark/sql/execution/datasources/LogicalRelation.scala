@@ -57,7 +57,7 @@ case class LogicalRelation(
   override def pruningAttributes: AttributeSet = relation match {
     case fs: HadoopFsRelation =>
       AttributeSet(output.filter { a =>
-        fs.partitionSchema.names.exists(conf.resolver(_, a.name)) ||
+        fs.partitionSchema.names.contains(a.name) ||
           FileSourceMetadataAttribute.isValid(a.metadata)
       })
     case _ => AttributeSet.empty
