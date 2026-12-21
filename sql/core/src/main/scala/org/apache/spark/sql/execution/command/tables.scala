@@ -869,7 +869,7 @@ case class DescribeColumnCommand(
       None
     }
 
-    val dataType = CharVarcharUtils.getRawType(field.metadata)
+    val dataType = CharVarcharUtils.getRawType(field.dataType, field.metadata)
       .getOrElse(field.dataType).catalogString
     val buffer = ArrayBuffer[Row](
       Row("col_name", field.name),
