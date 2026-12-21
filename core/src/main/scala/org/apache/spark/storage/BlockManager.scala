@@ -2030,7 +2030,7 @@ private[spark] class BlockManager(
             diskData.dispose()
             val status = getCurrentBlockStatus(blockId, blockInfo)
             if (blockInfo.tellMaster) {
-              reportBlockStatus(blockId, status)
+              reportBlockStatus(blockId, status, checksum = blockInfo.checksum)
             }
             addUpdatedBlockStatusToTaskMetrics(blockId, status)
             Some(memoryStore.getBytes(blockId).get)
@@ -2074,7 +2074,7 @@ private[spark] class BlockManager(
               // The put() succeeded, so we report a block status change and read the values back:
               val status = getCurrentBlockStatus(blockId, blockInfo)
               if (blockInfo.tellMaster) {
-                reportBlockStatus(blockId, status)
+                reportBlockStatus(blockId, status, checksum = blockInfo.checksum)
               }
               addUpdatedBlockStatusToTaskMetrics(blockId, status)
               memoryStore.getValues(blockId).get
