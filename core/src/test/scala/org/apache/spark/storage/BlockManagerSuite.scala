@@ -1614,6 +1614,29 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(updatedBlocks7.head._2.storageLevel == StorageLevel.NONE)
     assert(!store.diskStore.contains("list2"), "list2 was in disk store")
     assert(!store.memoryStore.contains("list2"), "list2 was in memory store")
+
+    // SPARK-29319: MEMORY_AND_DISK_SER must report status also. list6 is stored in memory, kicked
+    // out after loading list8, and brought back into memory from disk
+    store.putIterator(
+      "list6", list.iterator, StorageLevel.MEMORY_AND_DISK_SER)
+    store.putIterator(
+      "list7", list.iterator, StorageLevel.MEMORY_ONLY)
+    store.putIterator(
+      "list8", list.iterator, StorageLevel.MEMORY_ONLY)
+    val updatedBlocks8 = getUpdatedBlocks {
+      store.getLocalValues("list6").foreach(_.data.toArray)
+    }
+    assert(updatedBlocks8.size === 2)
+    updatedBlocks8.foreach { case (id, status) =>
+      id match {
+        case TestBlockId("list6") =>
+          assert(status.storageLevel === StorageLevel.MEMORY_AND_DISK_SER)
+        case TestBlockId("list7") =>
+          assert(status.storageLevel === StorageLevel.NONE)
+        case _ =>
+          fail("Updated block is neither list6 nor list7")
+      }
+    }
   }
 
   test("query block statuses") {

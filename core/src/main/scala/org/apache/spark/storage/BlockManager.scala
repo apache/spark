@@ -2028,6 +2028,11 @@ private[spark] class BlockManager(
           })
           if (putSucceeded) {
             diskData.dispose()
+            val status = getCurrentBlockStatus(blockId, blockInfo)
+            if (blockInfo.tellMaster) {
+              reportBlockStatus(blockId, status)
+            }
+            addUpdatedBlockStatusToTaskMetrics(blockId, status)
             Some(memoryStore.getBytes(blockId).get)
           } else {
             None
