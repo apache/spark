@@ -36,9 +36,10 @@ import org.apache.spark.sql.types.{IntegerType, StructType}
 import org.apache.spark.tags.StreamingSQLTest
 
 /**
- * SPARK-63113: a streaming Union keeps its equal children that hold stateful operators. In a
- * micro-batch in which the sources of two such children have no data they are equal plans, and
- * removing one would change the stateful operators from one micro-batch to the next. Each case
+ * SPARK-63113: the plan that replaces a source without data in a micro-batch names the source, so
+ * that stateful children of a streaming Union over different sources are not equal plans in a
+ * micro-batch in which their sources have no data, and RemoveNoopUnion does not remove one of
+ * them: it would change the stateful operators from one micro-batch to the next. Each case
  * compares the rows of the streaming query with the batch answer of the same query, and counts the
  * stateful operators and joins in each micro-batch.
  */
@@ -172,104 +173,137 @@ class StreamingUnionStatefulChildrenSuite extends StreamTest {
     override def stop(): Unit = {}
   }
 
-  test("a source whose batch plan differs between micro-batches keeps the union children") {
-    // The union of a deduplicated source with itself and another source, under a dedup. The
-    // source builds its batch plan with a sample or a non-deterministic filter, but has an empty
-    // relation in a micro-batch without data. The query decides to keep the equal children once,
-    // from its analyzed plan, in which the source is a leaf: a decision made in each micro-batch
-    // would keep them only in the micro-batches without data, and change the stateful operators.
-    Seq[(String, DataFrame => DataFrame)](
-      ("sample", _.sample(withReplacement = false, 0.9999, seed = 42L)),
-      ("non-deterministic filter", _.filter(rand() >= 0))).foreach { case (name, wrap) =>
-      // The rows of a run with the rule of Spark 4.3, which removes equal children.
-      val runs = Seq("true", "false").map { keep =>
-        var result: (Seq[Int], Seq[Int], Option[String]) = null
-        withSQLConf(SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key -> keep) {
-          withTempDir { checkpoint =>
-            val source = new WrappedSource(spark, wrap)
-            val other = new WrappedSource(spark, identity)
-            val deduplicated = Dataset.ofRows(spark, StreamingExecutionRelation(source, spark))
-              .dropDuplicates("k")
-            val otherDeduplicated = Dataset.ofRows(spark,
-              StreamingExecutionRelation(other, spark)).dropDuplicates("k")
-            val table = s"flip_${name.hashCode.abs}_$keep"
-            val query = deduplicated.union(deduplicated).union(otherDeduplicated)
-              .dropDuplicates("k").writeStream.format("memory").queryName(table)
-              .option("checkpointLocation", checkpoint.getCanonicalPath).outputMode("append")
-              .start()
-            val operators = ArrayBuffer[Int]()
-            try {
-              Seq(Seq(1, 2), Nil, Seq(3), Nil, Seq(4)).foreach { keys =>
-                source.add(keys: _*)
-                other.add(100 + operators.size)
-                query.processAllAvailable()
-                operators += query.asInstanceOf[StreamingQueryWrapper].streamingQuery
-                  .lastExecution.executedPlan.collect { case s: StateStoreWriter => s }.size
-              }
-              assert(query.exception.isEmpty, query.exception)
-            } finally {
-              query.stop()
-            }
-            result = (spark.table(table).collect().map(_.getInt(0)).sorted.toSeq,
-              operators.toSeq,
-              recorded(checkpoint, SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key))
-          }
-        }
-        result
-      }
-      val Seq((keptRows, keptOperators, _), (removedRows, removedOperators, _)) = runs
-      // The same rows as with the rule of Spark 4.3, and the same stateful operators in every
-      // micro-batch, with the equal children kept (4) or removed (3).
-      assert(keptRows === removedRows, name)
-      assert(keptRows.size >= 8, (name, keptRows))
-      assert(keptOperators.forall(_ == 4), (name, keptOperators))
-      assert(removedOperators.forall(_ == 3), (name, removedOperators))
-    }
-  }
-
-  test("a new query decides the union children once, and keeps the decision across a restart") {
-    val key = SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN.key
-    // a and b are deduplicated, and equal plans in a micro-batch in which neither has data; c
-    // drives such micro-batches. With the same seed, the non-deterministic filter is in both.
-    def query(randomChildren: Boolean)(in: Inputs): DataFrame = {
-      def child(name: String) = {
-        val source = if (randomChildren) in(name).filter(rand(1L) >= 0) else in(name)
-        source.dropDuplicates("k", "t1")
-      }
-      child("a-").union(child("b-")).union(in("c")).dropDuplicates("k")
-        .select($"k", $"t1".cast("long"), $"t2".cast("long"))
-    }
-    val all = Seq(Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)),
-      c = Seq((3, 100L, 100L))))
-    val onlyC = Seq(Batch(c = Seq((4, 110L, 110L))), Batch(c = Seq((5, 120L, 120L))))
-    val noB = Seq(Batch(a = Seq((6, 130L, 130L)), c = Seq((7, 130L, 130L))))
-    // A safe query records true and keeps both children when neither has data, also after a
-    // restart that adds a non-deterministic filter. A query with the filter records false, and
-    // keeps that after a restart without it.
-    Seq((false, true, "true", onlyC), (true, false, "false", noB)).foreach {
-      case (randomFirst, randomSecond, recordedValue, secondBatches) =>
-        withTempDir { dir =>
-          val streams = Streams()
-          val runs = Seq((randomFirst, all), (randomSecond, secondBatches)).map {
-            case (random, batches) =>
-              var result: Run = null
-              withBaseConfs() {
-                result = run(query(random), streams, batches, Some(dir.getCanonicalPath))
-              }
-              assert(recorded(dir, key).contains(recordedValue), (randomFirst, recordedValue))
-              result
-          }
-          assert(runs.flatMap(_.statefulPerBatch).forall(_ == 3),
-            (randomFirst, runs.map(_.statefulPerBatch)))
-        }
-    }
-  }
+  private val key = SQLConf.REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN.key
 
   private def recorded(checkpoint: File, key: String): Option[String] = {
     val offsetLog = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
     offsetLog.getLatest().get._2.metadataOpt.get.conf.get(key)
   }
 
+  // Runs a query that unions the deduplicated `sources`, under a deduplication, and returns the
+  // rows, and the stateful operators in each micro-batch. A micro-batch adds the keys that it
+  // lists, to the source of the hundred that each key is in. With `dedupSelf`, the first source
+  // is in the union twice.
+  private def runSources(
+      sources: Seq[WrappedSource],
+      queryName: String,
+      micro: Seq[Seq[Int]],
+      confs: Seq[(String, String)] = Nil,
+      checkpoint: Option[File] = None,
+      dedupSelf: Boolean = false): (Seq[Int], Seq[Int]) = {
+    var result: (Seq[Int], Seq[Int]) = null
+    withSQLConf(confs: _*) {
+      val children = sources.map { source =>
+        Dataset.ofRows(spark, StreamingExecutionRelation(source, spark)).dropDuplicates("k")
+      }
+      val unioned = if (dedupSelf) children.head +: children else children
+      val writer = unioned.reduce(_ union _).dropDuplicates("k").writeStream.format("memory")
+        .queryName(queryName).outputMode("append")
+      val query = checkpoint.map(c => writer.option("checkpointLocation", c.getCanonicalPath))
+        .getOrElse(writer).start()
+      val operators = ArrayBuffer[Int]()
+      try {
+        micro.foreach { added =>
+          added.foreach { k => sources(k / 100).add(k) }
+          query.processAllAvailable()
+          operators += query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+            .lastExecution.executedPlan.collect { case s: StateStoreWriter => s }.size
+        }
+        assert(query.exception.isEmpty, query.exception)
+      } finally {
+        query.stop()
+      }
+      result = (spark.table(queryName).collect().map(_.getInt(0)).sorted.toSeq, operators.toSeq)
+    }
+    result
+  }
+
+  // Keys 0 to 99 go to the first source, 100 to 199 to the second, and 200 to 299 to the third.
+  private val sourceMicroBatches = Seq(Seq(1, 101, 201), Seq(202), Seq(2, 203), Seq(204))
+
+  test("v1 sources without data in a micro-batch keep their deduplications") {
+    // a and b have no data in the second and the fourth micro-batch, and c drives them.
+    def sources: Seq[WrappedSource] = Seq.fill(3)(new WrappedSource(spark, identity))
+    val (rows, operators) = runSources(sources, "v1_sources", sourceMicroBatches)
+    // Three deduplications of the inputs and one of the union in every micro-batch.
+    assert(operators.forall(_ == 4), operators)
+    assert(rows === Seq(1, 2, 101, 201, 202, 203, 204).sorted)
+  }
+
+  test("copies of one source are still merged, with a sample or a non-deterministic filter") {
+    // The union of a deduplicated source with itself and another source, under a deduplication.
+    // The copies are equal plans in every micro-batch, also when the source is a sample or a
+    // non-deterministic filter in the micro-batches in which it has data, so the query keeps one
+    // copy, as before.
+    Seq[(String, DataFrame => DataFrame)](
+      ("plain", identity),
+      ("sample", _.sample(withReplacement = false, 0.9999, seed = 42L)),
+      ("non-deterministic filter", _.filter(rand() >= 0))).foreach { case (name, wrap) =>
+      val first = new WrappedSource(spark, wrap)
+      val second = new WrappedSource(spark, identity)
+      val (rows, operators) = runSources(Seq(first, second), s"copies_${name.hashCode.abs}",
+        Seq(Seq(1, 101), Seq(102), Seq(2, 103), Seq(104)), dedupSelf = true)
+      // One deduplication of the first source, one of the second, and one of the union.
+      assert(operators.forall(_ == 3), (name, operators))
+      assert(rows.size >= 6, (name, rows))
+    }
+  }
+
+  test("a non-deterministic stateless input does not change the stateful operators") {
+    // c is stateless. A non-deterministic filter or column on it must not change what the query
+    // does with the equal plans of a and b, which have no data in a micro-batch in which only c
+    // does.
+    Seq[(String, DataFrame => DataFrame)](
+      ("filter", _.filter(rand() >= 0)),
+      ("uuid column", _.withColumn("u", expr("uuid()")).drop("u"))).foreach {
+      case (name, nonDeterministic) =>
+        val dedups = (in: Inputs) => in("a-").dropDuplicates("k", "t1")
+          .union(in("b-").dropDuplicates("k", "t1")).union(nonDeterministic(in("c")))
+          .dropDuplicates("k").select($"k", $"t1".cast("long"), $"t2".cast("long"))
+        val batches = Seq(
+          Batch(a = Seq((1, 100L, 100L)), b = Seq((2, 100L, 100L)), c = Seq((3, 100L, 100L))),
+          Batch(c = Seq((4, 110L, 110L))),
+          Batch(c = Seq((5, 120L, 120L))),
+          Batch(a = Seq((6, 130L, 130L)), b = Seq((7, 130L, 130L)), c = Seq((8, 130L, 130L))))
+        val result = newQuery(dedups, batches)
+        assert(result.statefulPerBatch.forall(_ == 3), (name, result.statefulPerBatch))
+        assert(visible(result.rows) === batchAnswer(dedups, batches), name)
+    }
+  }
+
+  test("a new query records the conf, and a checkpoint without it keeps the earlier plan") {
+    // a and b are deduplicated, and equal plans before the change in a micro-batch in which
+    // neither has data; c drives such micro-batches.
+    val dedups = (in: Inputs) => in("a-").dropDuplicates("k", "t1")
+      .union(in("b-").dropDuplicates("k", "t1")).union(in("c")).dropDuplicates("k")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val onlyC = Seq(Batch(c = Seq((4, 110L, 110L))), Batch(c = Seq((5, 120L, 120L))))
+    // A new query records false, and keeps both deduplications when neither source has data.
+    withTempDir { dir =>
+      withBaseConfs() {
+        val result = run(dedups, Streams(), onlyC, Some(dir.getCanonicalPath))
+        assert(result.statefulPerBatch.forall(_ == 3), result.statefulPerBatch)
+      }
+      assert(recorded(dir, key).contains("false"))
+    }
+    // A checkpoint written before the change has no entry, and reads it as true: the micro-batches
+    // without data of a and b still remove one deduplication, as when it was written.
+    withTempDir { dir =>
+      val streams = Streams()
+      withBaseConfs(key -> "true") {
+        val written = run(dedups, streams, onlyC.take(1), Some(dir.getCanonicalPath))
+        assert(written.statefulPerBatch.forall(_ == 2), written.statefulPerBatch)
+      }
+      assert(recorded(dir, key).contains("true"))
+      removeConfFromOffsetLog(dir, key, "true")
+      assert(recorded(dir, key).isEmpty)
+      withBaseConfs() {
+        val restarted = run(dedups, streams, onlyC.drop(1), Some(dir.getCanonicalPath))
+        assert(restarted.statefulPerBatch.forall(_ == 2), restarted.statefulPerBatch)
+      }
+      assert(recorded(dir, key).contains("true"))
+    }
+  }
 
   // b and c declare no watermark, and have no data in the second and third micro-batches, so
   // their stateful children of the Union are equal plans there.

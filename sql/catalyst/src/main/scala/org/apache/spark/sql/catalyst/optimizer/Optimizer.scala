@@ -966,53 +966,15 @@ object RemoveNoopUnion extends Rule[LogicalPlan] {
     case _ => plan
   }
 
-  /**
-   * Whether `e` gives the same value in every copy of a plan within a micro-batch: it is
-   * deterministic, apart from the current time and date, which a streaming query reads as the
-   * timestamp of the micro-batch (`CurrentBatchTimestamp`).
-   */
-  private def sameInEveryCopy(e: Expression): Boolean = e.transform {
-    case t: CurrentBatchTimestamp => Literal.create(null, t.dataType)
-  }.deterministic
-
-  /**
-   * Whether a streaming Union in `plan` has a child that can give different rows in each copy: a
-   * sample, a limit, or an expression that is not deterministic, apart from the current time and
-   * date, which every copy reads as the timestamp of the micro-batch. Keeping an equal child of
-   * such a Union gives other rows than removing it. `plan` is the analyzed plan of a streaming
-   * query, in which a source is a leaf.
-   */
-  def hasStreamingUnionChildWithDifferentCopies(plan: LogicalPlan): Boolean = plan.exists {
-    case u: Union if u.isStreaming => u.children.exists(_.exists {
-      case _: Sample | _: GlobalLimit | _: LocalLimit => true
-      case p => !p.expressions.forall(sameInEveryCopy)
-    })
-    case _ => false
-  }
-
   private def simplifyUnion(u: Union): LogicalPlan = {
     val uniqueChildren = mutable.ArrayBuffer.empty[LogicalPlan]
     val uniqueChildrenKey = mutable.HashSet.empty[LogicalPlan]
-    // A child of a streaming Union that holds a stateful operator owns its own state. Two such
-    // children can be equal in a micro-batch in which their sources have no data, and removing
-    // one would change the stateful operators from one micro-batch to the next (SPARK-63113).
-    // A new query keeps them, unless a streaming Union of its analyzed plan has a child that can
-    // give different rows in each copy (see [[hasStreamingUnionChildWithDifferentCopies]]). The
-    // query decides that once, when it first starts, and this rule only follows the conf: the
-    // plan of a micro-batch holds the batch plan of each source, which can differ from one
-    // micro-batch to the next. A checkpoint written before keeps the earlier rule.
-    val keepsStatefulChildren = u.isStreaming &&
-      conf.getConf(SQLConf.KEEP_STATEFUL_STREAMING_UNION_CHILDREN)
 
     u.children.foreach { c =>
-      if (keepsStatefulChildren && c.exists(_.isStateful)) {
+      val key = removeAliasOnlyProject(c).canonicalized
+      if (!uniqueChildrenKey.contains(key)) {
         uniqueChildren += c
-      } else {
-        val key = removeAliasOnlyProject(c).canonicalized
-        if (!uniqueChildrenKey.contains(key)) {
-          uniqueChildren += c
-          uniqueChildrenKey += key
-        }
+        uniqueChildrenKey += key
       }
     }
     if (uniqueChildren.size == 1) {
