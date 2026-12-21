@@ -773,7 +773,8 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         assert(conjuncts(i > 1 && k > 0, inOrder).contains(IsNotNull(i).canonicalized))
         assert(conjuncts(i > 1 && If(i > 0, Literal(true), throws), inOrder)
           .contains(IsNotNull(i).canonicalized))
-        // Nor are ANSI arithmetic errors `throwable`, and one before it is pushed anyway.
+        // ANSI arithmetic errors are not `throwable` either, and a `throwable` conjunct before the
+        // one on `i` is pushed anyway.
         Seq(i > 1 && Divide(Literal(10), k) > 0, throws && i > 1).foreach { c =>
           assert(conjuncts(c, inOrder).contains(IsNotNull(i).canonicalized), c)
         }

@@ -2553,17 +2553,16 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // the column is the only expensive one of the `Project`, and its other columns cannot fail and
     // are not nested, so that the `Project` cannot fail on, or spend much on, the rows the filter
     // removes, and nested schema pruning still applies; the column does not read only partition
-    // or file metadata columns, over which the in-lined filter prunes partitions or files; and
-    // every conjunct that does not read the column goes below the deterministic `Project` with
-    // `PushPredicateThroughNonJoin`, which pushes the ones before the first conjunct on an
-    // expensive column (it runs before this rule, so those are already below unless it is
-    // excluded) and the ones after it that are not `throwable` (ANSI arithmetic errors do not
-    // count), so that the in-lined filter would not take them into a scan where they prune
-    // partitions or are pushed to the source. No conjunct may hold a subquery, which can stop that
-    // rule from pushing any of them. With
-    // `spark.sql.legacy.inferFailableFiltersFromConstraints`, a filter that this rule infers
-    // above, e.g. from a join, can be `throwable` and be combined with this one later, so no
-    // `isnotnull` is added.
+    // or file metadata columns, over which the in-lined filter can prune partitions or files; and
+    // every conjunct that does not read the column goes below the `Project` with
+    // `PushPredicateThroughNonJoin` (a non-deterministic `Project` is not in-lined either), which
+    // pushes the ones before the first conjunct on an expensive column (it runs before this rule,
+    // so those are already below unless it is excluded) and the ones after it that are not
+    // `throwable` (ANSI arithmetic errors do not count), so that the in-lined filter would not
+    // take them into a scan where they prune partitions or are pushed to the source. No conjunct may hold a subquery, which can stop that
+    // rule from pushing any of them. Nor is any added with
+    // `spark.sql.legacy.inferFailableFiltersFromConstraints`, with which a filter that this rule
+    // infers above, e.g. from a join, can be `throwable` and be combined with this one later.
     case filter @ Filter(condition, child) =>
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter

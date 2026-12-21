@@ -639,9 +639,9 @@ object LogicalPlanIntegrity {
 }
 
 /**
- * A relation that knows which of its output columns a filter can prune partitions or files by
- * without reading data, i.e. partition columns and file metadata columns, so that a rule can tell
- * whether a filter that reads only them can prune.
+ * A relation that knows the output columns by which a filter can prune partitions or files before
+ * reading them (not column pruning), e.g. partition columns and file metadata columns, so that a
+ * rule can tell whether a filter that reads only them can prune.
  */
 private[sql] trait ExposesPruningColumns extends LeafNode {
   def pruningAttributes: AttributeSet

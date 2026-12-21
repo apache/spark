@@ -30,9 +30,9 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.api.java._
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, OuterScopes}
-import org.apache.spark.sql.catalyst.expressions.{Literal, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.{IsNotNull, Literal, ScalaUDF}
 import org.apache.spark.sql.catalyst.expressions.Cast._
-import org.apache.spark.sql.catalyst.plans.logical.Project
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, QueryExecution, SimpleMode, WholeStageCodegenExec}
@@ -1503,6 +1503,13 @@ class UDFSuite extends SharedSparkSession {
         assert(df.collect().length == 10)
         val scans = df.queryExecution.executedPlan.collect { case s: FileSourceScanExec => s }
         assert(scans.length == 1 && scans.head.metrics("numFiles").value == 1, df.queryExecution)
+        // But over a data column too, it is kept above the projection, which cannot prune files.
+        val mixed = spark.read.parquet(path)
+          .select($"id", h(concat($"_metadata.file_name", $"id".cast("string"))).as("u"))
+          .where($"u" === name + "3")
+        assert(mixed.queryExecution.optimizedPlan.collectFirst {
+          case Filter(c, _: Project) => c.exists(_.isInstanceOf[IsNotNull])
+        }.contains(true), mixed.queryExecution)
       }
       // A nested column: in-lined, the filter lets nested schema pruning read only `s.y`.
       withTempPath { dir =>
