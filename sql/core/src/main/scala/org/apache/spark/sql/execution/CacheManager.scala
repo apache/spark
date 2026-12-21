@@ -392,6 +392,82 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   }
 
   /**
+   * Like [[recacheByPlan]] for `relation`, a [[LogicalRelation]] or [[HiveTableRelation]] of a
+   * catalog table whose file index, if it has one, the caller has refreshed, and also re-caches
+   * the entries that read a relation of the same catalog table: a relation analyzed with other
+   * CHAR/VARCHAR typing does not match by plan, though it reads the same data.
+   */
+  private[sql] def recacheByTableRelation(spark: SparkSession, relation: LogicalPlan): Unit = {
+    val readsRelation = readsTableRelation(spark, relation)
+    val readsTable = readsCatalogTable(relation)
+    // A selected entry may read the table through a file index other than the one of `relation`,
+    // such as an entry made under other CHAR/VARCHAR typing, whose relation was resolved again
+    // since, or in another session. The rebuilt entry reuses the indexes of its plan, so each file
+    // index of a relation of the table in a selected entry is refreshed first, once per call: the
+    // condition runs for every entry before any is rebuilt. As in `recacheByPath`, indexes are
+    // compared by reference.
+    val refreshedIndexes =
+      Collections.newSetFromMap(new IdentityHashMap[FileIndex, java.lang.Boolean])
+    relation match {
+      case LogicalRelationWithTable(fs: HadoopFsRelation, _) => refreshedIndexes.add(fs.location)
+      case _ =>
+    }
+    recacheByCondition(spark, { cd =>
+      val selected = readsRelation(cd.plan)
+      if (selected) {
+        (cd.plan +: subqueryPlans(cd.plan)).foreach(_.foreach {
+          case r @ LogicalRelationWithTable(fs: HadoopFsRelation, _) if readsTable(r) =>
+            if (refreshedIndexes.add(fs.location)) fs.location.refresh()
+          case _ =>
+        })
+      }
+      selected
+    })
+  }
+
+  /**
+   * Like [[uncacheQuery]] with `cascade` for `relation`, a [[LogicalRelation]] or
+   * [[HiveTableRelation]] of a catalog table, and also un-caches the entries that read a relation
+   * of the same catalog table, which [[recacheByTableRelation]] re-caches.
+   */
+  private[sql] def uncacheByTableRelation(
+      spark: SparkSession,
+      relation: LogicalPlan,
+      blocking: Boolean = false): Unit = {
+    val readsRelation = readsTableRelation(spark, relation)
+    // With `cascade`, no remaining entry is re-compiled, so `refersToRemoved` is not used.
+    uncacheByEntryCondition(spark, readsRelation, readsRelation, cascade = true, blocking)
+  }
+
+  // Whether a cache entry's plan contains `relation` by plan, as invalidation by plan with
+  // `cascade` finds it, or reads a relation of the same catalog table.
+  private def readsTableRelation(
+      spark: SparkSession,
+      relation: LogicalPlan): LogicalPlan => Boolean = {
+    val normalized = QueryExecution.normalize(spark, relation)
+    val matches = matchesAcrossReadModes(normalized) { (entryPlan, target) =>
+      existsWithSubqueries(entryPlan)(_.sameResult(target))
+    }
+    val readsTable = readsCatalogTable(relation)
+    plan => matches(plan) || existsWithSubqueries(plan)(readsTable)
+  }
+
+  // Whether a plan node is a LogicalRelation or HiveTableRelation of the catalog table that
+  // `relation` reads. Tables are compared by their full name: the identifier of a table of a
+  // multi-level namespace keeps only the last namespace segment.
+  private def readsCatalogTable(relation: LogicalPlan): LogicalPlan => Boolean = {
+    def tableOf(node: LogicalPlan): Option[Seq[String]] = node match {
+      case LogicalRelationWithTable(_, Some(table)) => Some(table.fullIdent)
+      case h: HiveTableRelation => Some(h.tableMeta.fullIdent)
+      case _ => None
+    }
+    tableOf(relation) match {
+      case Some(name) => node => tableOf(node).contains(name)
+      case None => _ => false
+    }
+  }
+
+  /**
    * Like [[recacheByPlan]], but only re-caches the entries that refer to the given plan outside
    * subquery expressions.
    */
