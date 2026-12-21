@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateMutableProjection}
 import org.apache.spark.sql.catalyst.optimizer.SimpleTestOptimizer
 import org.apache.spark.sql.catalyst.plans.logical.{OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.util.{StoredExpressionText, V2ExpressionBuilder}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -496,6 +497,38 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       assert(!Cos(Literal(0.1)).useStrictMath)
       assert(Cos(Literal(0.1)).sql == fixed(1).sql)
       assert(Cos(Literal(0.1)).toString == fixed(1).toString)
+    }
+  }
+
+  test("SPARK-62895: a stored expression is built with the default of the config") {
+    withMathImplementation("STRICT") {
+      assert(Sin(Literal(0.1)).useStrictMath)
+      val session = SQLConf.get
+      assert(StoredExpressionText.fixedConf(session).getConf(SQLConf.MATH_IMPLEMENTATION) ==
+        SQLConf.MathImplementation.LEGACY)
+      val stored = StoredExpressionText.withPinnedMathImplementation {
+        Seq[StrictMathFunction](
+          Sin(Literal(0.1)), Cos(Literal(0.1)), Tan(Literal(0.1)), Cbrt(Literal(0.1)))
+      }
+      assert(stored.forall(!_.useStrictMath), stored.toString)
+      // The pin is for the conversion only, and the session keeps its value.
+      assert(session.getConf(SQLConf.MATH_IMPLEMENTATION) == SQLConf.MathImplementation.STRICT)
+    }
+  }
+
+  test("SPARK-62895: STRICT keeps sin, cos, tan, cot, tanh and cbrt from a data source") {
+    val x = AttributeReference("x", DoubleType)()
+    val builders: Seq[Expression => Expression] =
+      Seq(Sin(_), Cos(_), Tan(_), Cot(_), Tanh(_), Cbrt(_))
+    def pushed(build: Expression => Expression): Boolean =
+      new V2ExpressionBuilder(build(x), isPredicate = false).build().isDefined
+    withMathImplementation("LEGACY") {
+      assert(builders.forall(pushed))
+    }
+    withMathImplementation("STRICT") {
+      assert(!builders.exists(pushed))
+      // The functions that are StrictMath with both values are still pushed down.
+      assert(pushed(Exp(_)) && pushed(Log(_)))
     }
   }
 

@@ -10225,8 +10225,12 @@ object SQLConf {
         "that spends its time in sin, cos or tan run 1.2 to 3.5 times slower, and on JDK 25 " +
         "java.lang.StrictMath allocates a small array on each call of these functions. A " +
         "function reads this config when its expression is created, so the interpreted " +
-        "function and the generated code agree, and an expression stored with a table, such " +
-        "as a generation expression or a CHECK constraint, always uses the default.")
+        "function and the generated code agree. A generation expression or a CHECK " +
+        "constraint stored with a table uses the default, whatever a writing session sets, " +
+        "unless spark.sql.legacy.useCurrentConfigsForGeneratedColumn or " +
+        "spark.sql.legacy.useCurrentConfigsForCheckConstraint reads it under the session. " +
+        "With STRICT, a data source does not receive sin, cos, tan, cot, tanh and cbrt in a " +
+        "pushed-down expression.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .enumConf(MathImplementation)

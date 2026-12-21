@@ -247,13 +247,21 @@ class V2ExpressionBuilder(
     case _: Floor => generateExpressionWithName("FLOOR", expr, isPredicate)
     case _: Ceil => generateExpressionWithName("CEIL", expr, isPredicate)
     case _: Round => generateExpressionWithName("ROUND", expr, isPredicate)
-    case _: Sin => generateExpressionWithName("SIN", expr, isPredicate)
+    // With spark.sql.math.implementation=STRICT, sin, cos, tan, cot, tanh and cbrt are not pushed
+    // down, because a data source computes them with its own library, whose results can differ
+    // from those of java.lang.StrictMath.
+    case f: Sin if !f.useStrictMath =>
+      generateExpressionWithName("SIN", expr, isPredicate)
     case _: Sinh => generateExpressionWithName("SINH", expr, isPredicate)
-    case _: Cos => generateExpressionWithName("COS", expr, isPredicate)
+    case f: Cos if !f.useStrictMath =>
+      generateExpressionWithName("COS", expr, isPredicate)
     case _: Cosh => generateExpressionWithName("COSH", expr, isPredicate)
-    case _: Tan => generateExpressionWithName("TAN", expr, isPredicate)
-    case _: Tanh => generateExpressionWithName("TANH", expr, isPredicate)
-    case _: Cot => generateExpressionWithName("COT", expr, isPredicate)
+    case f: Tan if !f.useStrictMath =>
+      generateExpressionWithName("TAN", expr, isPredicate)
+    case f: Tanh if !f.useStrictMath =>
+      generateExpressionWithName("TANH", expr, isPredicate)
+    case f: Cot if !f.useStrictMath =>
+      generateExpressionWithName("COT", expr, isPredicate)
     case _: Asin => generateExpressionWithName("ASIN", expr, isPredicate)
     case _: Asinh => generateExpressionWithName("ASINH", expr, isPredicate)
     case _: Acos => generateExpressionWithName("ACOS", expr, isPredicate)
@@ -261,7 +269,8 @@ class V2ExpressionBuilder(
     case _: Atan => generateExpressionWithName("ATAN", expr, isPredicate)
     case _: Atanh => generateExpressionWithName("ATANH", expr, isPredicate)
     case _: Atan2 => generateExpressionWithName("ATAN2", expr, isPredicate)
-    case _: Cbrt => generateExpressionWithName("CBRT", expr, isPredicate)
+    case f: Cbrt if !f.useStrictMath =>
+      generateExpressionWithName("CBRT", expr, isPredicate)
     case _: ToDegrees => generateExpressionWithName("DEGREES", expr, isPredicate)
     case _: ToRadians => generateExpressionWithName("RADIANS", expr, isPredicate)
     case _: Signum => generateExpressionWithName("SIGN", expr, isPredicate)
