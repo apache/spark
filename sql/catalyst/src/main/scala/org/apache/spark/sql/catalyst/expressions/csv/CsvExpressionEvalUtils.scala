@@ -71,23 +71,18 @@ case class CsvToStructsEvaluator(
       nullableSchema,
       parsedOptions.columnNameOfCorruptRecord)
 
-    val nullableRequiredSchema = requiredSchema.map(_.asNullable).getOrElse(nullableSchema)
-
     val actualSchema =
       StructType(nullableSchema.filterNot(_.name == parsedOptions.columnNameOfCorruptRecord))
     val actualRequiredSchema =
-      StructType(nullableRequiredSchema
+      StructType(requiredSchema.map(_.asNullable).getOrElse(nullableSchema)
         .filterNot(_.name == parsedOptions.columnNameOfCorruptRecord))
     val rawParser = new UnivocityParser(actualSchema,
       actualRequiredSchema,
       parsedOptions)
-
-    // The raw parser emits rows of the required schema, so they must not be placed by the full
-    // schema. Without pruning both schemas are the same.
     new FailureSafeParser[String](
       input => rawParser.parse(input),
       mode,
-      nullableRequiredSchema,
+      requiredSchema.map(_.asNullable).getOrElse(nullableSchema),
       parsedOptions.columnNameOfCorruptRecord)
   }
 
