@@ -144,16 +144,19 @@ svg path.linked {
 }
 
 #plan-viz-graph svg {
+  display: block;
+  background-color: var(--bs-body-bg);
+}
+
+#plan-viz-content:not([data-viz-mode="classic"]) #plan-viz-graph svg {
   width: 100%;
   height: 70vh;
   max-height: 70vh;
-  display: block;
   cursor: grab;
-  background-color: var(--bs-body-bg);
   user-select: none;
 }
 
-#plan-viz-graph svg.grabbing {
+#plan-viz-content:not([data-viz-mode="classic"]) #plan-viz-graph svg.grabbing {
   cursor: grabbing;
 }
 
@@ -262,4 +265,30 @@ svg g.cluster.search-dimmed {
 }
 .plan-viz-zoom-hint.visible {
   opacity: 1;
+}
+
+/* Classic plan visualization mode: hide compact-only UI, keep theme CSS variables. */
+#plan-viz-content[data-viz-mode="classic"] .plan-viz-zoom-toolbar {
+  display: none !important;
+}
+
+#plan-viz-content[data-viz-mode="classic"] #plan-viz-graph {
+  overflow-x: auto;
+}
+
+#plan-viz-content[data-viz-mode="classic"] svg g.node {
+  cursor: pointer;
+}
+
+#plan-viz-content[data-viz-mode="classic"] svg g.node g.label {
+  line-height: 1.35;
+}
+
+#plan-viz-content[data-viz-mode="classic"] svg g.cluster > g.label {
+  font-size: 0.85rem;
+  font-style: normal;
+}
+
+#plan-viz-content[data-viz-mode="classic"] svg g.cluster text :first-child {
+  font-size: 1em;
 }
