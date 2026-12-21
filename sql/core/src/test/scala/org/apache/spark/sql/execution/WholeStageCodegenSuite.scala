@@ -35,11 +35,11 @@ import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.rdd.{MapPartitionsWithEvaluatorRDD, RDD}
 import org.apache.spark.sql.{DataFrame, Dataset, Row, SaveMode}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, TransformExpression, Unnest, With}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, CaseWhen, Cast, CodegenObjectFactoryMode, Expression, IsNotNull, Literal, TransformExpression, Unnest, With}
 import org.apache.spark.sql.catalyst.expressions.codegen.{ByteCodeStats, CodeAndComment, CodegenContext, CodeGenerator, ExprCode, ExprValue, GlobalValue, JavaCode, WholeStageSplit, WholeStageSplitKey}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSingle}
-import org.apache.spark.sql.catalyst.plans.logical.{Generate, MergeRows, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Generate, MergeRows, Project}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Keep, Update}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic
@@ -4633,7 +4633,8 @@ class WholeStageCodegenSuite extends SharedSparkSession
       // whole-stage codegen off, the condition is evaluated by a generated predicate with
       // subexpression elimination. In the second query the CASE WHEN is itself common, to the
       // first and the last conjuncts, and its state would evaluate `y + 1` first, so `y + 1` is
-      // not eliminated.
+      // not eliminated. Its ELSE is not foldable, so `PushFoldableIntoBranches` does not push
+      // the comparisons into the branches, and the optimized condition holds it twice.
       withNullConjunctConfs(
           SQLConf.ANSI_ENABLED.key -> "true",
           SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
@@ -4642,10 +4643,13 @@ class WholeStageCodegenSuite extends SharedSparkSession
           sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
             "y + 1 > 0 AND y + 1 > -1"),
           Row(1))
-        checkAnswer(
-          sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) > 0 AND " +
-            "y + 1 > 0 AND y + 1 > -1 AND (CASE WHEN a > 0 THEN y + 1 ELSE 0 END) < 100"),
-          Row(1))
+        val df = sql("SELECT a FROM t WHERE (CASE WHEN a > 0 THEN y + 1 ELSE -y END) > 0 AND " +
+          "y + 1 > 0 AND y + 1 > -1 AND (CASE WHEN a > 0 THEN y + 1 ELSE -y END) < 100")
+        val caseWhens = df.queryExecution.optimizedPlan.collect { case f: Filter =>
+          f.condition.collect { case c: CaseWhen => c.canonicalized }
+        }.flatten
+        assert(caseWhens.size === 2 && caseWhens.distinct.size === 1, caseWhens)
+        checkAnswer(df, Row(1))
       }
     }
   }
