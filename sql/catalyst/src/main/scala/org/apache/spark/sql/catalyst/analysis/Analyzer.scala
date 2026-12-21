@@ -2192,11 +2192,13 @@ class Analyzer(
         // See the doc of `ResolveReferences`. A WHERE directly on the Aggregate of a PIVOT
         // relation is not a HAVING, because that Aggregate is not the query block's. A filter
         // directly on a DataFrame pivot that is a Project over two Aggregates is on the
-        // aggregation of the pivot, as one on a DataFrame pivot that is one Aggregate is.
+        // aggregation of the pivot, as one on a DataFrame pivot that is one Aggregate is, and so
+        // is a filter that reaches an aggregation through other filters, such as a DataFrame
+        // `filter` after another `filter` on it (see `ColumnResolutionHelper.aggregateOfFilter`).
         val resolvedFinal = if (ColumnResolutionHelper.isPivotRelation(child)) {
           resolveColsLastResortOverPivotRelation(newCond.head)
         } else {
-          resolveColsLastResort(markUnreferenceableDataFramePivotInputColumns(newCond.head, child))
+          resolveColsLastResort(markUnreferenceableFilterInputColumns(newCond.head, child))
         }
         if (child.output == newChild.output) {
           f.copy(condition = resolvedFinal)
@@ -3320,16 +3322,31 @@ class Analyzer(
         } else {
           bottomProject
         }
-        ColumnResolutionHelper.keepAggregationMarks(
-          a, if (topProjectList.nonEmpty) Project(topProjectList, newAgg) else newAgg)
+        val result = if (topProjectList.nonEmpty) {
+          val project = Project(topProjectList, newAgg)
+          // The Project computes the output of the aggregation, so a filter or sort on it is one
+          // on the Aggregate (see `ColumnResolutionHelper.SQL_FUNCTION_AGGREGATE_PROJECT`).
+          if (newAgg.isInstanceOf[Aggregate]) {
+            project.setTagValue(ColumnResolutionHelper.SQL_FUNCTION_AGGREGATE_PROJECT, ())
+          }
+          project
+        } else {
+          newAgg
+        }
+        ColumnResolutionHelper.keepAggregationMarks(a, result)
 
       case p: Project if p.resolved && hasSQLFunctionExpression(p.expressions) =>
         val newChild = rewrite(p.child)
         val projectList = ArrayBuffer.empty[NamedExpression]
         val newPList = p.projectList.map(rewriteSQLFunctions(_, projectList))
         if (newPList != newChild.output) {
-          ColumnResolutionHelper.keepAggregationMarks(
-            p, p.copy(newPList, Project(newChild.output ++ projectList, newChild)))
+          val inputProject = Project(newChild.output ++ projectList, newChild)
+          // The Project of the inputs of the SQL function calls of an aggregation's output is
+          // part of that aggregation too.
+          if (ColumnResolutionHelper.isSQLFunctionAggregateProject(p)) {
+            inputProject.setTagValue(ColumnResolutionHelper.SQL_FUNCTION_AGGREGATE_PROJECT, ())
+          }
+          ColumnResolutionHelper.keepAggregationMarks(p, p.copy(newPList, inputProject))
         } else {
           assert(projectList.isEmpty)
           ColumnResolutionHelper.keepAggregationMarks(p, p.copy(child = newChild))

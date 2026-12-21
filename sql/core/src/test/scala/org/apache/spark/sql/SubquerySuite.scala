@@ -23,7 +23,7 @@ import scala.reflect.ClassTag
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedFunction}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedAlias, UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeReference,
   CreateNamedStruct, EqualTo, EvalOnlyWhen, Expression, ExprId, GetStructField, GreaterThan,
   GreaterThanOrEqual, Literal, NamedExpression, OuterReference, PlanExpression, Rand, SortOrder,
@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, A
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Count, Sum}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, LocalRelation, LogicalPlan, Project, RebalancePartitions, RepartitionOperation, Sort, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Generate, Join, JoinHint, LocalRelation, LogicalPlan, Project, RebalancePartitions, RepartitionOperation, Sort, Union}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecution}
 import org.apache.spark.sql.execution.datasources.FileScanRDD
@@ -3984,7 +3984,7 @@ class SubquerySuite extends SharedSparkSession
       sql("DECLARE OR REPLACE VARIABLE status STRING DEFAULT 'open'")
       sql("DECLARE OR REPLACE VARIABLE colname STRING DEFAULT 'status'")
       try {
-        import org.apache.spark.sql.functions.{array, col, explode, lit}
+        import org.apache.spark.sql.functions.{array, col, explode, expr, lit}
         val join = "FROM hav_orders o JOIN hav_shipments sh ON sh.order_id = o.order_id " +
           "GROUP BY o.store_id"
         // With the legacy conf, each of these returns stores 1, 2 and 3, filtered on or sorted by
@@ -4022,19 +4022,45 @@ class SubquerySuite extends SharedSparkSession
             "ORDER BY status, store_id")
         def grouped: DataFrame = spark.table("hav_orders").groupBy("store_id").count()
         val distinctQuery = "SELECT DISTINCT store_id FROM hav_orders GROUP BY store_id"
-        // DataFrame calls made directly on an aggregation, or on a filter over a SQL SELECT
-        // DISTINCT with GROUP BY, given the name of the column. The last one is the unresolved
-        // plan of the same calls over the parsed query, which a Spark Connect client sends.
+        val havingQuery = "SELECT store_id FROM hav_orders GROUP BY store_id HAVING count(*) > 0"
+        // `ResolveSQLFunctions` puts Projects over the Aggregate to call the SQL function.
+        def sqlFunctionAggregation: DataFrame =
+          spark.table("hav_orders").groupBy("store_id").agg(expr("hav_plus_one(store_id)"))
+        // The deprecated `Dataset.explode` builds a Generate directly over the aggregation.
+        @scala.annotation.nowarn("cat=deprecation")
+        def explodedAggregation: DataFrame =
+          grouped.explode(col("count")) { row: Row => Seq(Tuple1(row.getLong(0))) }
+        // DataFrame calls made directly on an aggregation, including one whose output calls a SQL
+        // function, on filters over an aggregation, or on a filter over a SQL SELECT DISTINCT with
+        // GROUP BY, given the name of the column. The calls with `ofRows` are the unresolved plans
+        // of such calls, which a Spark Connect client sends.
         val rejectedDataFrames: Seq[String => DataFrame] = Seq(
           name => grouped.filter(col(name) === "open"),
           name => grouped.orderBy(col(name), col("store_id")),
+          name => grouped.filter(col("count") > 0).filter(col(name) === "open"),
+          name => spark.sql(havingQuery).filter(col(name) === "open"),
+          name => sqlFunctionAggregation.filter(col(name) === "open"),
+          name => sqlFunctionAggregation.orderBy(col(name), col("store_id")),
           name => spark.sql(distinctQuery).filter(col("store_id") > 0).orderBy(col(name)),
           name => classic.Dataset.ofRows(spark, Sort(
             Seq(SortOrder(UnresolvedAttribute(name), Ascending)),
             global = true,
             Filter(
               GreaterThanOrEqual(UnresolvedAttribute("store_id"), Literal(1)),
-              spark.sessionState.sqlParser.parsePlan(distinctQuery)))))
+              spark.sessionState.sqlParser.parsePlan(distinctQuery)))),
+          name => classic.Dataset.ofRows(spark, Filter(
+            EqualTo(UnresolvedAttribute(name), Literal("open")),
+            Filter(GreaterThan(UnresolvedAttribute("count"), Literal(0L)),
+              grouped.queryExecution.logical))),
+          name => classic.Dataset.ofRows(spark, Filter(
+            EqualTo(UnresolvedAttribute(name), Literal("open")),
+            Aggregate(
+              Seq(UnresolvedAttribute("store_id")),
+              Seq(UnresolvedAttribute("store_id"),
+                UnresolvedAlias(UnresolvedFunction(
+                  "hav_plus_one", Seq(UnresolvedAttribute("store_id")), isDistinct = false))),
+              UnresolvedRelation(Seq("hav_orders"))))))
+        val pipeAggregation = "FROM hav_orders |> AGGREGATE count(*) AS c GROUP BY store_id"
         // These resolve `status` to the variable, as before.
         val resolvedQueries = Seq(
           "SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY status",
@@ -4043,7 +4069,14 @@ class SubquerySuite extends SharedSparkSession
           "SELECT store_id FROM hav_orders GROUP BY store_id |> ORDER BY status, store_id",
           // The repartition of a DISTRIBUTE BY, unlike that of a hint, ends the query block.
           "(SELECT store_id FROM hav_orders GROUP BY store_id DISTRIBUTE BY store_id) " +
-            "ORDER BY status, store_id")
+            "ORDER BY status, store_id",
+          // A pipe step after a pipe AGGREGATE ends its query block, also before an ORDER BY or
+          // SORT BY written after the pipe operators.
+          s"$pipeAggregation |> EXTEND c + 1 AS d ORDER BY status, store_id",
+          s"$pipeAggregation |> EXTEND c + 1 AS d SORT BY status, store_id",
+          s"$pipeAggregation |> SET c = c + 1 ORDER BY status, store_id",
+          s"$pipeAggregation |> SELECT store_id, c ORDER BY status, store_id",
+          s"($pipeAggregation |> EXTEND c + 1 AS d) ORDER BY status, store_id")
         def resolvedDataFrames(singlePassResolverEnabled: Boolean): Seq[DataFrame] = Seq(
           grouped.repartition(col("status")).select("store_id"),
           grouped.repartition(2).orderBy(col("status"), col("store_id")).select("store_id"),
@@ -4055,11 +4088,19 @@ class SubquerySuite extends SharedSparkSession
             .orderBy(col("status"), col("store_id")),
           spark.sql(distinctQuery).select("store_id").orderBy(col("status"))
         ) ++ (if (singlePassResolverEnabled) {
-          // The single-pass resolver does not support a generator in a DataFrame select yet.
+          // The single-pass resolver does not support a generator in a DataFrame select, the
+          // deprecated `Dataset.explode` or a SQL function yet.
           Seq.empty
         } else {
           Seq(grouped.select(col("store_id"), explode(array(lit(1))).as("e"))
-            .orderBy(col("status"), col("store_id")).select("store_id"))
+            .orderBy(col("status"), col("store_id")).select("store_id"),
+            // A Generate that the deprecated `Dataset.explode` builds is not part of the query
+            // block of the aggregation, unlike one of a generator in a SQL SELECT list.
+            explodedAggregation.orderBy(col("status"), col("store_id")).select("store_id"),
+            explodedAggregation.filter(col("count") > 0).orderBy(col("status"), col("store_id"))
+              .select("store_id"),
+            explodedAggregation.filter(col("status") === "open").select("store_id"),
+            sqlFunctionAggregation.select("store_id").orderBy(col("status"), col("store_id")))
         })
         def hasVariableReference(df: DataFrame): Boolean =
           df.queryExecution.analyzed.exists(
@@ -4079,6 +4120,17 @@ class SubquerySuite extends SharedSparkSession
             SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
             // The REBALANCE hint builds a repartition only with adaptive execution.
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+            if (!singlePassResolverEnabled) {
+              // The DataFrame calls on these aggregations reach the plans that they are about.
+              assert(explodedAggregation.queryExecution.analyzed match {
+                case Generate(_, _, _, _, _, _: Aggregate) => true
+                case _ => false
+              }, explodedAggregation.queryExecution.analyzed)
+              assert(sqlFunctionAggregation.queryExecution.analyzed match {
+                case Project(_, Project(_, _: Aggregate)) => true
+                case _ => false
+              }, sqlFunctionAggregation.queryExecution.analyzed)
+            }
             def checkRejected(clue: String, error: Exception, withoutVariable: Exception): Unit = {
               // The query fails as if no variable `status` existed. The single-pass resolver does
               // not support some of these queries, such as one that calls a SQL function.
@@ -4159,6 +4211,21 @@ class SubquerySuite extends SharedSparkSession
                 case e: Exception if singlePassResolverEnabled =>
                   val withoutStatus = query.replaceAll("\\bstatus\\b", "store_id")
                   assert(describe(intercept[Exception](sql(withoutStatus))) == describe(e), clue)
+              }
+            }
+            rejectedDataFrames.zipWithIndex.foreach { case (dataFrame, i) =>
+              val clue = s"DataFrame call $i (single-pass: $singlePassResolverEnabled)"
+              try {
+                val df = dataFrame("status")
+                assert(hasVariableReference(df), s"$clue\n${df.queryExecution.analyzed}")
+                if (!singlePassResolverEnabled) {
+                  assert(storeIds(df) == Seq(1, 2, 3), clue)
+                }
+              } catch {
+                // The single-pass resolver does not support some of these calls, with or without
+                // `status`, such as one on an aggregation that calls a SQL function.
+                case e: Exception if singlePassResolverEnabled =>
+                  assert(describe(intercept[Exception](dataFrame("store_id"))) == describe(e), clue)
               }
             }
           }
@@ -4301,15 +4368,18 @@ class SubquerySuite extends SharedSparkSession
   test("SPARK-62934: a DataFrame orderBy after a filter or HAVING that adds an aggregate " +
     "function does not resolve an ungrouped column to a variable") {
     import org.apache.spark.sql.functions.{col, max}
-    // This pins the fixed-point analyzer, whose rules build the Project over such a filter. The
-    // single-pass resolver still resolves `status` to the variable in an orderBy on the result of
-    // such a SQL HAVING.
-    def withAnalyzerConf(legacy: Boolean)(f: => Unit): Unit = withSQLConf(
-      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
-      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
-      SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key ->
-        legacy.toString)(f)
+    // The single-pass resolver does not support a DataFrame filter with an aggregate function
+    // that the aggregation does not output, so the calls on such a filter pin the fixed-point
+    // analyzer. The calls on the result of a SQL HAVING run in both analyzers.
+    def withAnalyzerConf(legacy: Boolean, singlePass: Option[Boolean] = None)(f: => Unit): Unit =
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.contains(true).toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        // Without the single-pass resolver, compare both analyzers in a dual run.
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key ->
+          singlePass.isDefined.toString,
+        SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE.key ->
+          legacy.toString)(f)
     def hasVariableReference(df: DataFrame): Boolean =
       df.queryExecution.analyzed.exists(
         _.expressions.exists(_.exists(_.isInstanceOf[VariableReference])))
@@ -4333,18 +4403,16 @@ class SubquerySuite extends SharedSparkSession
         // `sql` analyzes the query at once, so this is called with the analyzer confs set.
         def havingQueries: Seq[DataFrame] = Seq(having("store_id"), having("ROLLUP(store_id)"))
 
+        def checkHavingProject(df: DataFrame): Unit =
+          assert(df.queryExecution.analyzed match {
+            case Project(_, Filter(_, _: Aggregate)) => true
+            case _ => false
+          }, df.queryExecution.analyzed)
         withAnalyzerConf(legacy = false) {
-          (filtered +: havingQueries).foreach { df =>
-            assert(df.queryExecution.analyzed match {
-              case Project(_, Filter(_, _: Aggregate)) => true
-              case _ => false
-            }, df.queryExecution.analyzed)
-          }
+          checkHavingProject(filtered)
           checkUnresolved(filtered.orderBy(col("status")), "filter")
           checkUnresolved(filtered.filter(col("count") > 0).orderBy(col("status")),
             "filter.filter")
-          checkUnresolved(havingQueries(0).orderBy(col("status")), "HAVING")
-          checkUnresolved(havingQueries(1).orderBy(col("status")), "HAVING over ROLLUP")
           // A select after the filter ends the query block, as before.
           val selected = filtered.select("store_id").orderBy(col("status"))
           assert(hasVariableReference(selected), selected.queryExecution.analyzed)
@@ -4353,9 +4421,37 @@ class SubquerySuite extends SharedSparkSession
           checkAnswer(filtered.orderBy(col("count").desc, col("store_id")),
             Seq(Row(1, 2L), Row(2, 1L), Row(3, 1L)))
         }
+        Seq(false, true).foreach { singlePass =>
+          withAnalyzerConf(legacy = false, singlePass = Some(singlePass)) {
+            val clue = s"(single-pass: $singlePass)"
+            havingQueries.foreach(checkHavingProject)
+            checkUnresolved(havingQueries(0).orderBy(col("status")), s"HAVING $clue")
+            checkUnresolved(havingQueries(0).filter(col("store_id") > 0).orderBy(col("status")),
+              s"HAVING.filter $clue")
+            if (singlePass) {
+              // The single-pass resolver does not support an orderBy on the result of this HAVING
+              // over ROLLUP yet, also by a column that resolves.
+              Seq("status", "store_id").foreach { name =>
+                val e = intercept[AnalysisException](havingQueries(1).orderBy(col(name)))
+                assert(e.getCondition == "UNSUPPORTED_SINGLE_PASS_ANALYZER_FEATURE", name)
+              }
+            } else {
+              checkUnresolved(havingQueries(1).orderBy(col("status")), s"HAVING over ROLLUP $clue")
+            }
+            // A select after the HAVING ends the query block, as before.
+            val selected = havingQueries(0).select("store_id").orderBy(col("status"))
+            assert(hasVariableReference(selected), s"$clue\n${selected.queryExecution.analyzed}")
+            assert(selected.collect().map(_.getInt(0)).sorted.toSeq == Seq(1, 2, 3), clue)
+          }
+        }
         withAnalyzerConf(legacy = true) {
-          Seq(filtered, havingQueries(0)).foreach { df =>
-            val sorted = df.orderBy(col("status"))
+          val sorted = filtered.orderBy(col("status"))
+          assert(hasVariableReference(sorted), sorted.queryExecution.analyzed)
+          assert(sorted.collect().map(_.getInt(0)).sorted.toSeq == Seq(1, 2, 3))
+        }
+        Seq(false, true).foreach { singlePass =>
+          withAnalyzerConf(legacy = true, singlePass = Some(singlePass)) {
+            val sorted = havingQueries(0).orderBy(col("status"))
             assert(hasVariableReference(sorted), sorted.queryExecution.analyzed)
             assert(sorted.collect().map(_.getInt(0)).sorted.toSeq == Seq(1, 2, 3))
           }

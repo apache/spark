@@ -2405,6 +2405,23 @@ Project [hav_thr#x]
 
 
 -- !query
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+  GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+)
+-- !query analysis
+Project [hav_thr#x]
++- Filter NOT exists#x [hav_thr#x]
+   :  +- Project [k#x]
+   :     +- Filter (cast(count(1)#xL as double) >= outer(hav_thr#x))
+   :        +- Aggregate [k#x, (hav_thr#x > 0)], [k#x, count(1) AS count(1)#xL]
+   :           +- SubqueryAlias t
+   :              +- LocalRelation [k#x, hav_thr#x]
+   +- SubqueryAlias o
+      +- LocalRelation [hav_thr#x]
+
+
+-- !query
 DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5
 -- !query analysis
 CreateVariable default(cast(1.5 as double), sql='1.5'), false
@@ -2417,6 +2434,16 @@ GROUP BY k HAVING count(*) >= hav_thr
 -- !query analysis
 Filter (cast(count(1)#xL as double) >= variablereference(system.session.hav_thr=1.5D))
 +- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+-- !query analysis
+Filter (cast(count(1)#xL as double) >= variablereference(system.session.hav_thr=1.5D))
++- Aggregate [k#x, (hav_thr#x > 0)], [k#x, count(1) AS count(1)#xL]
    +- SubqueryAlias t
       +- LocalRelation [k#x, hav_thr#x]
 
@@ -2435,6 +2462,16 @@ SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY count(*) * hav_thr DESC, k
 -- !query analysis
 Sort [(cast(count(1)#xL as double) * variablereference(system.session.hav_thr=0.5D)) DESC NULLS LAST, k#x ASC NULLS FIRST], true
++- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k
+-- !query analysis
+Sort [ifnull((cast(count(1) as double) * variablereference(system.session.hav_thr=0.5D)), 0) DESC NULLS LAST, k#x ASC NULLS FIRST], true
 +- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
    +- SubqueryAlias t
       +- LocalRelation [k#x, hav_thr#x]

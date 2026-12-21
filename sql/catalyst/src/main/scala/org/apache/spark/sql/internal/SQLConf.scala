@@ -405,7 +405,9 @@ object SQLConf {
         "that is ambiguous among these input columns, is resolved to a same-named outer query " +
         "column, SQL function parameter or SQL variable if there is one. When false, the column " +
         "fails to resolve with UNRESOLVED_COLUMN, as the innermost query that defines the name " +
-        "owns it.")
+        "owns it. A Spark Connect column reference taken from a DataFrame, such as " +
+        "df[\"status\"], fails with CANNOT_RESOLVE_DATAFRAME_COLUMN instead while " +
+        "spark.sql.analyzer.strictDataFrameColumnResolution is true.")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)

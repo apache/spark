@@ -2077,6 +2077,17 @@ struct<hav_thr:double>
 
 
 -- !query
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+  GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+)
+-- !query schema
+struct<hav_thr:double>
+-- !query output
+2.5
+
+
+-- !query
 DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5
 -- !query schema
 struct<>
@@ -2094,6 +2105,15 @@ struct<k:int,count(1):bigint>
 
 
 -- !query
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+-- !query schema
+struct<k:int,count(1):bigint>
+-- !query output
+1	2
+
+
+-- !query
 SET VARIABLE hav_thr = 0.5
 -- !query schema
 struct<>
@@ -2104,6 +2124,16 @@ struct<>
 -- !query
 SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY count(*) * hav_thr DESC, k
+-- !query schema
+struct<k:int,count(1):bigint>
+-- !query output
+2	2
+1	1
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k
 -- !query schema
 struct<k:int,count(1):bigint>
 -- !query output

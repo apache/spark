@@ -261,7 +261,9 @@ GROUP BY ROLLUP(k) HAVING m[0] = 4;
 SELECT k + 10 AS k, max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k = 1 AND x = 30;
 SELECT max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k > 0 AND x = 30;
 -- Without grouping sets: a DATE column shadowed by a TIMESTAMP alias, an outer column, a session
--- variable in HAVING, in ORDER BY and in ORDER BY above HAVING, and a scalar and an IN subquery
+-- variable in HAVING, in ORDER BY and in ORDER BY above HAVING, and a scalar and an IN subquery.
+-- The outer-column and session-variable cases now fail with UNRESOLVED_COLUMN unless
+-- spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable is set (see below)
 SELECT k, max(ts) AS d
 FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00'),
             (2, DATE'2024-01-01', TIMESTAMP'2024-01-01 08:00:00') AS t(k, d, ts)
@@ -292,7 +294,9 @@ GROUP BY k HAVING v >= 0.5 AND v < (SELECT max(a) FROM VALUES (10) AS s(a));
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0;
 
 -- The same, when a grouping expression references the column. The single-pass analyzer resolves
--- the name to the column there and rejects these queries.
+-- the name to the column there and rejects these queries. The outer-column and session-variable
+-- cases now fail with UNRESOLVED_COLUMN unless
+-- spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable is set (see below).
 SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
 GROUP BY k, v > 0 HAVING v >= 2.5;
 SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
@@ -323,12 +327,20 @@ SET spark.sql.legacy.resolveUngroupedColumnAsOuterReferenceOrVariable=true;
 SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
   SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr) GROUP BY k HAVING count(*) >= hav_thr
 );
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+  GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+);
 DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5;
 SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k HAVING count(*) >= hav_thr;
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr;
 SET VARIABLE hav_thr = 0.5;
 SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k ORDER BY count(*) * hav_thr DESC, k;
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k;
 SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
 GROUP BY k HAVING count(*) > 0 ORDER BY count(*) * hav_thr DESC, k;
 DROP TEMPORARY VARIABLE hav_thr;

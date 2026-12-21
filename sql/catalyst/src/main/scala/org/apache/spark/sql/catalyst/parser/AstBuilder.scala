@@ -756,10 +756,25 @@ class AstBuilder extends DataTypeAstBuilder
    */
   override def visitQuery(ctx: QueryContext): LogicalPlan = withOrigin(ctx) {
     val query = plan(ctx.queryTerm).optionalMap(ctx.queryOrganization)(
-      withQueryResultClauses(_, _, forPipeOperators = false))
+      withQueryResultClauses(
+        _, _, forPipeOperators = false, afterPipeOperators = isPipeStatement(ctx.queryTerm)))
 
     // Apply CTEs
     query.optionalMap(ctx.ctes)(withCTE)
+  }
+
+  /**
+   * Whether `ctx` is a query term that ends with pipe operators, directly or inside parentheses,
+   * as in `FROM t |> AGGREGATE ... |> EXTEND ...`. An ORDER BY or SORT BY written after it is not
+   * that of a query block (see [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY]]).
+   */
+  private def isPipeStatement(ctx: QueryTermContext): Boolean = ctx match {
+    case _: OperatorPipeStatementContext => true
+    case default: QueryTermDefaultContext => default.queryPrimary match {
+      case subquery: SubqueryContext => isPipeStatement(subquery.query.queryTerm)
+      case _ => false
+    }
+    case _ => false
   }
 
   override def visitDmlStatement(ctx: DmlStatementContext): AnyRef = withOrigin(ctx) {
@@ -1625,12 +1640,18 @@ class AstBuilder extends DataTypeAstBuilder
 
   /**
    * See [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY]] and
-   * [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS]].
+   * [[ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS]]. An ORDER BY or SORT BY written
+   * after pipe operators (`afterPipeOperators`) gets neither tag.
    */
-  private def withQueryBlockOrderByTag(sort: Sort, forPipeOperators: Boolean): Sort = {
-    sort.setTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY, ())
-    if (!forPipeOperators && sort.child.isInstanceOf[UnresolvedHint]) {
-      sort.setTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS, ())
+  private def withQueryBlockOrderByTag(
+      sort: Sort,
+      forPipeOperators: Boolean,
+      afterPipeOperators: Boolean): Sort = {
+    if (!afterPipeOperators) {
+      sort.setTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY, ())
+      if (!forPipeOperators && sort.child.isInstanceOf[UnresolvedHint]) {
+        sort.setTagValue(ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS, ())
+      }
     }
     sort
   }
@@ -1643,11 +1664,15 @@ class AstBuilder extends DataTypeAstBuilder
    * the composability of the pipe operators) or if more than one clause is present (this can be
    * useful when parsing clauses used with pipe operations which only allow one instance of these
    * clauses each).
+   *
+   * 'afterPipeOperators' is whether the clauses follow a query term that ends with pipe
+   * operators, such as `|> EXTEND`, so that an ORDER BY or SORT BY is not that of a query block.
    */
   private def withQueryResultClauses(
       ctx: QueryOrganizationContext,
       query: LogicalPlan,
-      forPipeOperators: Boolean): LogicalPlan = withOrigin(ctx) {
+      forPipeOperators: Boolean,
+      afterPipeOperators: Boolean = false): LogicalPlan = withOrigin(ctx) {
     import ctx._
     var clause = ""
 
@@ -1657,12 +1682,14 @@ class AstBuilder extends DataTypeAstBuilder
       clause = PipeOperators.orderByClause
       withQueryBlockOrderByTag(
         Sort(order.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = true, query),
-        forPipeOperators)
+        forPipeOperators,
+        afterPipeOperators)
     } else if (order.isEmpty && !sort.isEmpty && distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.sortByClause
       withQueryBlockOrderByTag(
         Sort(sort.asScala.map(visitSortItemAndReplaceOrdinals).toSeq, global = false, query),
-        forPipeOperators)
+        forPipeOperators,
+        afterPipeOperators)
     } else if (order.isEmpty && sort.isEmpty && !distributeBy.isEmpty && clusterBy.isEmpty) {
       clause = PipeOperators.distributeByClause
       withRepartitionByExpression(ctx, expressionList(distributeBy), query)

@@ -768,7 +768,7 @@ class Resolver(
    * that upper sibling operators (ORDER BY in particular) do not pick up state from below. The
    * scope of that [[Aggregate]] stays visible to the check that keeps an ungrouped ORDER BY column
    * from resolving to an outer column or a variable (see
-   * [[NameScope.getAggregateScopeBelowDistinct]]).
+   * [[NameScope.getHiddenAggregateScope]]).
    */
   private def resolveDistinct(unresolvedDistinct: Distinct): LogicalPlan = {
     val resolvedDistinct = unresolvedDistinct.copy(child = resolve(unresolvedDistinct.child))
@@ -781,7 +781,7 @@ class Resolver(
       hiddenOutput = Some(scopes.current.output),
       availableAliases = Some(new HashMap[ExprId, Alias])
     )
-    aggregateScope.foreach(scopes.current.setAggregateScopeBelowDistinct)
+    aggregateScope.foreach(scopes.current.setHiddenAggregateScope)
     queryBlockScopes.current.clearAggregateState()
     resolvedDistinct
   }

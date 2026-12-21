@@ -827,18 +827,21 @@ class NameScope(
   }
 
   /**
-   * The scope of the [[Aggregate]] below the SELECT DISTINCT whose output this scope is, if any.
-   * [[Distinct]] hides the input columns of the [[Aggregate]], but ORDER BY above it, directly or
-   * over a [[Filter]], must still keep an ungrouped or ambiguous input column from resolving to an
-   * outer column or a variable (see [[isUnresolvableAggregateInputReference]]). [[overwrite]] does
-   * not carry it over.
+   * The scope of the [[Aggregate]] of the query block that the operator whose output this scope
+   * is hides, if any: a SELECT DISTINCT over the [[Aggregate]], or the [[Project]] that the
+   * analysis of a HAVING or a filter with an aggregate function missing from the [[Aggregate]]
+   * builds over it (`ColumnResolutionHelper.AGGREGATE_FILTER_PROJECT`). Such an operator hides
+   * the input columns of the [[Aggregate]], but a [[Sort]] or a [[Filter]] above it on the same
+   * aggregation must still keep an ungrouped or ambiguous input column from resolving to an outer
+   * column or a variable (see [[isUnresolvableAggregateInputReference]]). [[overwrite]] does not
+   * carry it over.
    */
-  private var aggregateScopeBelowDistinct: Option[NameScope] = None
+  private var hiddenAggregateScope: Option[NameScope] = None
 
-  def getAggregateScopeBelowDistinct: Option[NameScope] = aggregateScopeBelowDistinct
+  def getHiddenAggregateScope: Option[NameScope] = hiddenAggregateScope
 
-  def setAggregateScopeBelowDistinct(scope: NameScope): Unit = {
-    aggregateScopeBelowDistinct = Some(scope)
+  def setHiddenAggregateScope(scope: NameScope): Unit = {
+    hiddenAggregateScope = Some(scope)
   }
 
   /**
@@ -1700,15 +1703,17 @@ class NameScopeStack(
 
   /**
    * Whether `multipartName` must stay unresolved instead of resolving from an outer scope or as a
-   * variable (see [[NameScope.isUnresolvableAggregateInputReference]]). Above a SELECT DISTINCT,
-   * the input columns of the [[Aggregate]] are in the scope below the [[Distinct]].
+   * variable (see [[NameScope.isUnresolvableAggregateInputReference]]). Above a SELECT DISTINCT or
+   * the [[Project]] of a HAVING with an aggregate function missing from the [[Aggregate]], the
+   * input columns of the [[Aggregate]] are in the scope below that operator
+   * ([[NameScope.getHiddenAggregateScope]]).
    */
   private def isUnresolvableAggregateInputReference(
       multipartName: Seq[String],
       parameters: NameResolutionParameters): Boolean = {
-    parameters.inAggregateInputOwningClause &&
-      !conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE) &&
-      current.getAggregateScopeBelowDistinct.getOrElse(current)
+    !conf.getConf(SQLConf.LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE) &&
+      parameters.inAggregateInputOwningClause() &&
+      current.getHiddenAggregateScope.getOrElse(current)
         .isUnresolvableAggregateInputReference(multipartName, parameters)
   }
 

@@ -354,7 +354,11 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
 
     // The aggregation of the query block of a Sort that reaches it through operators other than
     // one Filter, such as SELECT DISTINCT, whose input a name of a subquery in the ordering does
-    // not resolve against (see `ColumnResolutionHelper.outerReferenceSources`).
+    // not resolve against (see `ColumnResolutionHelper.outerReferenceSources`). It is None, so
+    // that such a name resolves as before Spark 4.5, for example to a same-named session
+    // variable, while `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` is set;
+    // `markUnreferenceableAggregationInputColumns` marks nothing while
+    // `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true.
     lazy val queryBlockAggregation = outerPlan.get match {
       case sort: Sort if ColumnResolutionHelper.aggregateOfOuterPlan(sort).isEmpty &&
           !conf.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES) =>
@@ -557,17 +561,23 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   }
 
   /**
-   * Marks each name in `e`, the condition of a Filter directly on `plan`, as
-   * `markUnreferenceableAggregationInputColumns` does, when `plan` is a DataFrame pivot that
-   * `ResolvePivot` builds over two Aggregates (`ColumnResolutionHelper.DATAFRAME_PIVOT`). Such a
-   * filter is then on the aggregation of the pivot.
+   * Marks each name in `e`, the condition of a Filter on `child` that is not a HAVING, as
+   * `markUnreferenceableAggregationInputColumns` does, when the Filter is on an aggregation that
+   * `child` is not itself an Aggregate of (see `ColumnResolutionHelper.aggregateOfFilter`): a
+   * DataFrame pivot that `ResolvePivot` builds over two Aggregates
+   * (`ColumnResolutionHelper.DATAFRAME_PIVOT`), or an aggregation below other filters or below
+   * the Projects that the analysis of a HAVING, a filter or a SQL function call builds over it,
+   * such as for a DataFrame `filter` after another `filter` on an aggregation. For a Filter
+   * directly on an Aggregate, `resolveColWithAgg` and `ResolveAggregateFunctions` mark them.
    */
-  protected def markUnreferenceableDataFramePivotInputColumns(
+  protected def markUnreferenceableFilterInputColumns(
       e: Expression,
-      plan: LogicalPlan): Expression = {
-    ColumnResolutionHelper.dataFramePivotAggregation(plan)
-      .map(markUnreferenceableAggregationInputColumns(Seq(e), _).head)
-      .getOrElse(e)
+      child: LogicalPlan): Expression = child match {
+    case _: Aggregate => e
+    case _ =>
+      ColumnResolutionHelper.aggregateOfFilter(child)
+        .map(markUnreferenceableAggregationInputColumns(Seq(e), _).head)
+        .getOrElse(e)
   }
 
   /**
@@ -1189,12 +1199,16 @@ object ColumnResolutionHelper {
 
   /**
    * Marks a Sort that the SQL parser builds for the ORDER BY or SORT BY of a query block. Every
-   * Project between such a Sort and the Aggregate of its query block is one that the analysis of
-   * that query block builds, such as for a lateral column alias, a SQL function call, a window
-   * function, a generator or a HAVING with an aggregate function missing from the SELECT list.
-   * A Project between another Sort, such as a DataFrame `orderBy`, and an Aggregate can be a
-   * DataFrame `select`, which ends the query block of the Aggregate, unless the analysis of a
-   * HAVING or a filter built it (`AGGREGATE_FILTER_PROJECT`).
+   * Project, Window and Generate between such a Sort and the Aggregate of its query block is one
+   * that the analysis of that query block builds, such as for a lateral column alias, a SQL
+   * function call, a window function, a generator or a HAVING with an aggregate function missing
+   * from the SELECT list. The parser does not mark an ORDER BY or SORT BY written after pipe
+   * operators, as in `FROM t |> AGGREGATE ... |> EXTEND ... ORDER BY ...`: a pipe step such as
+   * `|> EXTEND` builds a Project that ends the query block of the pipe aggregation. A Project, a
+   * Window or a Generate between another Sort, such as a DataFrame `orderBy`, and an Aggregate can
+   * be a DataFrame `select` or `explode`, which ends the query block of the Aggregate, unless the
+   * analysis of a HAVING, a filter or a SQL function call built it (`AGGREGATE_FILTER_PROJECT`,
+   * `SQL_FUNCTION_AGGREGATE_PROJECT`).
    */
   val QUERY_BLOCK_ORDER_BY: TreeNodeTag[Unit] = TreeNodeTag[Unit]("queryBlockOrderBy")
 
@@ -1217,14 +1231,31 @@ object ColumnResolutionHelper {
    * Filter keeps only the output of the original Aggregate (see
    * `ResolveAggregateFunctions.resolveOperatorWithAggregate` and `ResolveGroupingAnalytics`). The
    * Project is part of the HAVING or filter, not a DataFrame `select`, so `aggregateOfQueryBlock`
-   * passes it for every Sort, as it passes the Filter. A rule that rebuilds or replaces the
-   * Project keeps the mark with `keepAggregationMarks`.
+   * passes it for every Sort and Filter, as it passes the Filter. A rule that rebuilds or replaces
+   * the Project keeps the mark with `keepAggregationMarks`. The single-pass resolver marks the
+   * Project that it builds over a HAVING the same way.
    */
   val AGGREGATE_FILTER_PROJECT: TreeNodeTag[Unit] = TreeNodeTag[Unit]("aggregateFilterProject")
 
   /** Whether `plan` is marked with `AGGREGATE_FILTER_PROJECT`. */
   def isAggregateFilterProject(plan: LogicalPlan): Boolean =
     plan.getTagValue(AGGREGATE_FILTER_PROJECT).isDefined
+
+  /**
+   * Marks each Project that `ResolveSQLFunctions` builds over an Aggregate whose output calls a
+   * SQL function outside an aggregate function: the Project over the rewritten Aggregate that
+   * computes the output, and each Project that the rewrite of its SQL function calls puts between
+   * them. These Projects are part of the aggregation, not a DataFrame `select`, so
+   * `aggregateOfQueryBlock` passes them for every Sort and Filter, as it passes a Project marked
+   * with `AGGREGATE_FILTER_PROJECT`. A rule that rebuilds or replaces such a Project keeps the
+   * mark with `keepAggregationMarks`.
+   */
+  val SQL_FUNCTION_AGGREGATE_PROJECT: TreeNodeTag[Unit] =
+    TreeNodeTag[Unit]("sqlFunctionAggregateProject")
+
+  /** Whether `plan` is marked with `SQL_FUNCTION_AGGREGATE_PROJECT`. */
+  def isSQLFunctionAggregateProject(plan: LogicalPlan): Boolean =
+    plan.getTagValue(SQL_FUNCTION_AGGREGATE_PROJECT).isDefined
 
   /**
    * Returns `result`, which the analysis of `filter`, a HAVING or a Filter directly on an
@@ -1275,11 +1306,13 @@ object ColumnResolutionHelper {
 
   /**
    * Returns `newPlan`, which replaces `plan`, marked with each of `PIVOT_RELATION`,
-   * `DATAFRAME_PIVOT` and `AGGREGATE_FILTER_PROJECT` that `plan` is marked with. A case-class copy
-   * of a plan does not keep its tags.
+   * `DATAFRAME_PIVOT`, `AGGREGATE_FILTER_PROJECT` and `SQL_FUNCTION_AGGREGATE_PROJECT` that `plan`
+   * is marked with. A case-class copy of a plan does not keep its tags.
    */
   def keepAggregationMarks[T <: LogicalPlan](plan: LogicalPlan, newPlan: T): T = {
-    Seq(PIVOT_RELATION, DATAFRAME_PIVOT, AGGREGATE_FILTER_PROJECT).foreach { mark =>
+    val marks =
+      Seq(PIVOT_RELATION, DATAFRAME_PIVOT, AGGREGATE_FILTER_PROJECT, SQL_FUNCTION_AGGREGATE_PROJECT)
+    marks.foreach { mark =>
       if (plan.getTagValue(mark).isDefined) {
         newPlan.setTagValue(mark, ())
       }
@@ -1318,33 +1351,58 @@ object ColumnResolutionHelper {
 
   /**
    * Returns the aggregation of the query block of `sort`, if the Sort reaches it only through
-   * operators that the query block adds above its aggregation: any Filter, such as a HAVING or
-   * QUALIFY filter or a DataFrame `filter`, the Project that the analysis of a HAVING or a filter
-   * builds over it (`AGGREGATE_FILTER_PROJECT`), SELECT DISTINCT, a Window, a Generate and, for an
-   * ORDER BY of the SQL query block (`QUERY_BLOCK_ORDER_BY`), any Project. The aggregation is an
-   * Aggregate or a DataFrame pivot (`DATAFRAME_PIVOT`). For an ORDER BY of the SQL query block
-   * directly on the hints of its SELECT clause (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`), it first
-   * passes the repartitions that these hints build. Any other operator, such as a DataFrame
-   * `select`, a DISTRIBUTE BY, any other repartition, a pipe operator, a subquery alias or a
-   * PIVOT in the FROM clause (`PIVOT_RELATION`), ends the query block.
+   * operators that belong to that query block, or None. The aggregation is an Aggregate or a
+   * DataFrame pivot (`DATAFRAME_PIVOT`). Which operators belong to the query block of an
+   * aggregation depends on the clause, and this rule is the one that every check of a HAVING,
+   * filter, ORDER BY or sort on an aggregation follows, in both analyzers:
+   *  - An ORDER BY or SORT BY of a SQL query block (`QUERY_BLOCK_ORDER_BY`) passes any Filter,
+   *    such as a HAVING or QUALIFY filter, any Project, SELECT DISTINCT, a Window and a Generate.
+   *    When it is directly on the hints of its SELECT clause (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`),
+   *    it first passes the repartitions that these hints build.
+   *  - Any other Sort, such as a DataFrame or Spark Connect `orderBy` or `sort`, or an ORDER BY or
+   *    SORT BY written after pipe operators, passes any Filter, SELECT DISTINCT and the Projects
+   *    that the analysis of a HAVING, a filter or a SQL function call builds as part of the
+   *    aggregation (`AGGREGATE_FILTER_PROJECT`, `SQL_FUNCTION_AGGREGATE_PROJECT`).
+   *  - A Filter, such as a DataFrame or Spark Connect `filter` or `where`, passes the same
+   *    operators as such a Sort, except SELECT DISTINCT (see `aggregateOfFilter`).
+   * Any other operator, such as a DataFrame `select` or `explode`, a pipe step such as
+   * `|> EXTEND`, a DISTRIBUTE BY, any other repartition, a pipe operator, a subquery alias or a
+   * PIVOT in the FROM clause (`PIVOT_RELATION`), ends the query block. In the single-pass
+   * resolver, `ExpressionResolver.isAggregateInputOwningClause` follows the same rule.
    */
   def aggregateOfQueryBlock(sort: Sort): Option[QueryBlockAggregation] =
     aggregateOfQueryBlock(
       sort.child,
-      throughProjects = sort.getTagValue(QUERY_BLOCK_ORDER_BY).isDefined,
+      throughSelectListOperators = sort.getTagValue(QUERY_BLOCK_ORDER_BY).isDefined,
       throughHintRepartitions = sort.getTagValue(QUERY_BLOCK_ORDER_BY_OVER_HINTS).isDefined)
 
   /**
-   * See `aggregateOfQueryBlock(Sort)`. `throughProjects` is whether every Project below `plan`
-   * belongs to the query block of the aggregation, not only one marked with
-   * `AGGREGATE_FILTER_PROJECT`, and `throughHintRepartitions` is whether the
-   * chain of repartitions at the top of `plan` is the one that the hints of a SELECT clause build
-   * (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`).
+   * Returns the aggregation that `child`, the child of a Filter that is not a HAVING, reaches
+   * only through Filters and the Projects that the analysis of a HAVING, a filter or a SQL
+   * function call builds as part of the aggregation, or None (see `aggregateOfQueryBlock(Sort)`).
+   * Unlike a Sort, the Filter does not pass SELECT DISTINCT: a filter on the result of a SQL
+   * SELECT DISTINCT is not part of that query block.
+   */
+  def aggregateOfFilter(child: LogicalPlan): Option[QueryBlockAggregation] =
+    aggregateOfQueryBlock(
+      child,
+      throughSelectListOperators = false,
+      throughHintRepartitions = false,
+      throughDistinct = false)
+
+  /**
+   * See `aggregateOfQueryBlock(Sort)`. `throughSelectListOperators` is whether every Project,
+   * Window and Generate below `plan` belongs to the query block of the aggregation, not only a
+   * Project marked with `AGGREGATE_FILTER_PROJECT` or `SQL_FUNCTION_AGGREGATE_PROJECT`,
+   * `throughHintRepartitions` is whether the chain of repartitions at the top of `plan` is the one
+   * that the hints of a SELECT clause build (`QUERY_BLOCK_ORDER_BY_OVER_HINTS`), and
+   * `throughDistinct` is whether SELECT DISTINCT belongs to the query block.
    */
   def aggregateOfQueryBlock(
       plan: LogicalPlan,
-      throughProjects: Boolean,
-      throughHintRepartitions: Boolean): Option[QueryBlockAggregation] = {
+      throughSelectListOperators: Boolean,
+      throughHintRepartitions: Boolean,
+      throughDistinct: Boolean = true): Option[QueryBlockAggregation] = {
     def skipHintRepartitions(plan: LogicalPlan): LogicalPlan = plan match {
       case repartition: Repartition => skipHintRepartitions(repartition.child)
       case repartition: RepartitionByExpression => skipHintRepartitions(repartition.child)
@@ -1356,12 +1414,13 @@ object ColumnResolutionHelper {
       case aggregate: Aggregate =>
         Some(QueryBlockAggregation(aggregate.child, aggregate.groupingExpressions))
       case pivot if isDataFramePivot(pivot) => dataFramePivotAggregation(pivot)
-      case project @ Project(_, child) if throughProjects || isAggregateFilterProject(project) =>
+      case project @ Project(_, child) if throughSelectListOperators ||
+          isAggregateFilterProject(project) || isSQLFunctionAggregateProject(project) =>
         find(child)
       case Filter(_, child) => find(child)
-      case Distinct(child) => find(child)
-      case window: Window => find(window.child)
-      case generate: Generate => find(generate.child)
+      case Distinct(child) if throughDistinct => find(child)
+      case window: Window if throughSelectListOperators => find(window.child)
+      case generate: Generate if throughSelectListOperators => find(generate.child)
       case _ => None
     }
     find(if (throughHintRepartitions) skipHintRepartitions(plan) else plan)
@@ -1395,9 +1454,10 @@ object ColumnResolutionHelper {
    * unresolved if it is an input column of the aggregation that is neither grouped nor
    * aggregated, or one that is ambiguous among these input columns, as for the same name written
    * directly in the ORDER BY, unless
-   * `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true. With
-   * `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` set, a subquery in ORDER BY
-   * resolves names only against the children of `outerPlan`, as before Spark 4.5.
+   * `LEGACY_RESOLVE_UNGROUPED_COLUMN_AS_OUTER_REFERENCE_OR_VARIABLE` is true or
+   * `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` is set. Under the latter, a
+   * subquery in ORDER BY resolves names only against the children of `outerPlan`, and such a name
+   * resolves as before Spark 4.5, for example to a same-named session variable.
    */
   def outerReferenceSources(outerPlan: LogicalPlan): Seq[LogicalPlan] =
     aggregateOfOuterPlan(outerPlan).toSeq :+ outerPlan
