@@ -6523,12 +6523,14 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   test("SPARK-62941: a filter after groupBy coerces a name re-resolved to a session variable") {
-    sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
-    try {
-      val df = sql("SELECT * FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)")
-      checkAnswer(df.groupBy("k").count().filter("count * hav_thr >= 1"), Row(2, 2))
-    } finally {
-      sql("DROP TEMPORARY VARIABLE IF EXISTS hav_thr")
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      sql("DECLARE VARIABLE hav_thr DOUBLE DEFAULT 0.5")
+      try {
+        val df = sql("SELECT * FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)")
+        checkAnswer(df.groupBy("k").count().filter("count * hav_thr >= 1"), Row(2, 2))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS hav_thr")
+      }
     }
   }
 
@@ -6537,7 +6539,8 @@ class DataFrameAggregateSuite extends SharedSparkSession
     // so its plan differs from the single-pass analyzer's.
     withSQLConf(
         SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true",
-        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
       withTempView("tv") {
         sql("SELECT * FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)").createOrReplaceTempView("tv")
         val query = "SELECT k, CAST(k AS DOUBLE) AS v FROM tv GROUP BY k HAVING v >= "
@@ -6580,7 +6583,9 @@ class DataFrameAggregateSuite extends SharedSparkSession
   }
 
   test("SPARK-62941: HAVING re-resolved to an alias on both sides of a self-join") {
-    withSQLConf(SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY") {
+    withSQLConf(
+        SQLConf.LEGACY_CTE_PRECEDENCE_POLICY.key -> "LEGACY",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
       val df = sql(
         """
           |WITH c AS (

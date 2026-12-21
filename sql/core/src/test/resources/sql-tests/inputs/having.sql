@@ -165,6 +165,8 @@ GROUP BY ROLLUP(k) HAVING m[0] = 4;
 -- shadows or leaves it out
 SELECT k + 10 AS k, max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k = 1 AND x = 30;
 SELECT max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k > 0 AND x = 30;
+-- Without grouping sets: a DATE column shadowed by a TIMESTAMP alias, an outer column, a session
+-- variable in HAVING, in ORDER BY and in ORDER BY above HAVING, and a scalar and an IN subquery
 SELECT k, max(ts) AS d
 FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00'),
             (2, DATE'2024-01-01', TIMESTAMP'2024-01-01 08:00:00') AS t(k, d, ts)
