@@ -21,7 +21,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, Resolver, TypeCheckResult, TypeCoercion, TypeCoercionValidation, UnresolvedAttribute, UnresolvedExtractValue}
+import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, ExpressionBuilder, Resolver, TypeCheckResult, TypeCoercion, TypeCoercionValidation, UnresolvedAttribute, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.{FUNC_ALIAS, FunctionBuilder}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
@@ -81,8 +81,10 @@ case class CreateArray(children: Seq[Expression], useStringTypeWhenEmpty: Boolea
   }
 
   override def dataType: ArrayType = {
+    // checkInputDataTypes enforces case sensitivity during analysis. A later change must
+    // not turn a valid struct element into NullType and change how the array is hashed.
     ArrayType(
-      TypeCoercion.findCommonTypeDifferentOnlyInNullFlags(children.map(_.dataType))
+      TypeCoercion.mergeNullability(children.map(_.dataType), caseInsensitiveResolution)
         .getOrElse(defaultElementType),
       containsNull = children.exists(_.nullable))
   }

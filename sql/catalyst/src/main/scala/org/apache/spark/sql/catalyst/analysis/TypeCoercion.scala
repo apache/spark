@@ -321,19 +321,22 @@ object TypeCoercion extends TypeCoercionBase {
    * If the input types are different besides nullable flags, None is returned.
    */
   def findCommonTypeDifferentOnlyInNullFlags(t1: DataType, t2: DataType): Option[DataType] = {
-    if (t1 == t2) {
-      Some(t1)
-    } else {
-      findTypeForComplex(t1, t2, findCommonTypeDifferentOnlyInNullFlags)
-    }
+    mergeNullability(t1, t2, SQLConf.get.resolver)
   }
 
   def findCommonTypeDifferentOnlyInNullFlags(types: Seq[DataType]): Option[DataType] = {
+    mergeNullability(types, SQLConf.get.resolver)
+  }
+
+  private[catalyst] def mergeNullability(
+      types: Seq[DataType],
+      resolver: => Resolver): Option[DataType] = {
+
     if (types.isEmpty) {
       None
     } else {
       types.tail.foldLeft[Option[DataType]](Some(types.head)) {
-        case (Some(t1), t2) => findCommonTypeDifferentOnlyInNullFlags(t1, t2)
+        case (Some(t1), t2) => mergeNullability(t1, t2, resolver)
         case _ => None
       }
     }
@@ -378,6 +381,18 @@ object TypeCoercion extends TypeCoercionBase {
       // Skip nodes who's children have not been resolved yet.
       case e if !e.childrenResolved => e
       case withChildrenResolved => DateTimeOperationsTypeCoercion(withChildrenResolved)
+    }
+  }
+
+  private def mergeNullability(
+      t1: DataType,
+      t2: DataType,
+      resolver: => Resolver): Option[DataType] = {
+
+    if (t1 == t2) {
+      Some(t1)
+    } else {
+      findTypeForComplex(t1, t2, (l, r) => mergeNullability(l, r, resolver), resolver)
     }
   }
 }

@@ -649,6 +649,27 @@ abstract class BroadcastJoinSuiteBase extends QueryTest
     }
   }
 
+  test("SPARK-63130: broadcast partitioning preserves an unrelated case-insensitive coalesce") {
+    withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "2") {
+      val left = spark.range(0, 8, 1, 2).selectExpr(
+        "id AS i",
+        "if(id % 2 = 0, NULL, named_struct('a', id)) AS lk",
+        "named_struct('A', id) AS alt")
+      val right = spark.range(8).selectExpr("id AS j")
+      // Substituting j for i leaves the two differently cased struct fields untouched.
+      val key = coalesce($"lk", $"alt")
+      val grouped = left.repartition(5, key, $"i")
+        .join(broadcast(right), $"i" === $"j")
+        .groupBy(key, $"j").count()
+      val plan = grouped.queryExecution.executedPlan
+      assert(collect(plan) { case j: BroadcastHashJoinExec => j }.size == 1, plan)
+      assert(collect(plan) { case s: ShuffleExchangeExec => s }.size == 1, plan)
+      checkAnswer(grouped, (0L until 8L).map(i => Row(Row(i), i, 1L)))
+    }
+  }
+
   test("SPARK-63130: rejected broadcast partitioning alternatives count toward the limit") {
     val streamedType = new StructType().add("a", LongType)
     val buildType = new StructType().add("b", LongType)

@@ -2002,6 +2002,50 @@ class DatasetSuite extends SharedSparkSession
     cached.unpersist()
   }
 
+  test("SPARK-63130: checkpoint keeps a valid equivalent sort key on either side of a join") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val left = spark.range(0, 4, 1, 2).selectExpr(
+        "id", "named_struct('a', id) AS lk", "named_struct('A', id + 1) AS alt")
+      val right = spark.range(1, 6, 1, 2).selectExpr("id AS rk")
+      val condition = expr("id + pmod(hash(array(lk, alt)), 2) = rk")
+      // The valid key rk can be the primary sort key or an equivalent expression.
+      Seq(left.hint("merge").join(right, condition), right.hint("merge").join(left, condition))
+        .foreach { joined =>
+          val ordering = joined.queryExecution.executedPlan.outputOrdering
+          assert(ordering.size == 1 && ordering.head.children.size == 2)
+          val expected = joined.collect()
+          withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+            val checkpointed = joined.localCheckpoint()
+            val plan = checkpointed.queryExecution.executedPlan
+            val rk = plan.output.find(_.name == "rk").get
+            assert(plan.outputOrdering.map(_.children) == Seq(Seq(rk)), plan)
+            checkAnswer(checkpointed, expected)
+          }
+        }
+    }
+  }
+
+  test("SPARK-63130: checkpoint stops at the first invalid sort key") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val sorted = spark.range(0, 4, 1, 2).selectExpr(
+        "id", "named_struct('a', id) AS lk", "named_struct('A', id + 1) AS alt")
+        .sortWithinPartitions($"id" % 2, expr("hash(array(lk, alt))"), $"id")
+      val ordering = sorted.queryExecution.executedPlan.outputOrdering
+      assert(ordering.size == 3)
+      val expected = sorted.collect()
+
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        val checkpointed = sorted.localCheckpoint()
+        assert(checkpointed.queryExecution.executedPlan.outputOrdering == ordering.take(1))
+        checkAnswer(checkpointed, expected)
+      }
+    }
+  }
+
   test("Dataset().localCheckpoint() lazy with StorageLevel") {
     val df = spark.range(10).repartition($"id" % 2)
     val checkpointedDf = df.localCheckpoint(eager = false, StorageLevel.DISK_ONLY)
