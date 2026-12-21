@@ -32,9 +32,26 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
       // Remove redundant field extraction.
       case GetStructField(createNamedStruct: CreateNamedStruct, ordinal, _) =>
         createNamedStruct.valExprs(ordinal)
-      case GetStructField(u: UpdateFields, ordinal, _)if !u.structExpr.isInstanceOf[UpdateFields] =>
+      // A field of a column or nested field that is known not to be NULL is the field itself,
+      // with the tag moved outward where it still says something, so that nested schema
+      // pruning and data source pushdown see the plain field access. The same holds for a field
+      // of every element of such an array of structs. A struct rebuilt for CHAR/VARCHAR
+      // processing tags its NOT NULL fields this way. The data type and the nullability stay the
+      // same. When a whole struct is rebuilt from such reads, as Dataset.to does for a nullable
+      // struct column, each plain read tests the column's null flag again on every row, which is
+      // kept for the nested schema pruning the plain reads allow.
+      case g @ GetStructField(KnownNotNull(child), ordinal, name)
+          if isColumnOrNestedField(child) =>
+        val extract = GetStructField(child, ordinal, name)
+        if (!g.nullable && extract.nullable) KnownNotNull(extract) else extract
+      case g @ GetArrayStructFields(KnownNotNull(child), _, _, _, _)
+          if isColumnOrNestedField(child) =>
+        val extract = g.copy(child = child)
+        if (!g.nullable && extract.nullable) KnownNotNull(extract) else extract
+      case GetStructField(u: UpdateFields, ordinal, _)
+          if !u.structExpr.isInstanceOf[UpdateFields] =>
         val structExpr = u.structExpr
-        u.newExprs(ordinal) match {
+        u.newExpr(ordinal) match {
           // if the struct itself is null, then any value extracted from it (expr) will be null
           // so we don't need to wrap expr in If(IsNull(struct), Literal(null, expr.dataType), expr)
           case expr: GetStructField if expr.child.semanticEquals(structExpr) => expr
@@ -59,11 +76,20 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
         if (idx >= 0 && idx < elems.size) {
           // valid index
           elems(idx)
+        } else if (ga.failOnError) {
+          // Keep ANSI runtime behavior, which raises on out-of-bounds access.
+          ga
         } else {
           // out of bounds, mimic the runtime behavior and return null
           Literal(null, ga.dataType)
         }
       case GetMapValue(CreateMap(elems, _), key) => CaseKeyWhen(key, elems)
     }
+  }
+
+  private def isColumnOrNestedField(e: Expression): Boolean = e match {
+    case _: Attribute => true
+    case GetStructField(child, _, _) => isColumnOrNestedField(child)
+    case _ => false
   }
 }

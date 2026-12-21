@@ -18,25 +18,31 @@
 package org.apache.spark.sql.execution.streaming
 
 import java.io.File
-import java.util.concurrent.{CountDownLatch, Semaphore, TimeUnit}
+import java.net.SocketTimeoutException
+import java.util.concurrent.{CountDownLatch, ExecutionException, Semaphore, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.collection.mutable.ListBuffer
 
+import org.apache.logging.log4j.Level
 import org.scalatest.BeforeAndAfter
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.TestUtils
+import org.apache.spark.{SparkIllegalArgumentException, TestUtils}
 import org.apache.spark.sql._
+import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.connector.read.streaming
-import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, MemoryStream, StreamExecution}
+import org.apache.spark.sql.execution.streaming.checkpointing.{AsyncCommitLog, AsyncOffsetSeqLog, CommitMetadata, OffsetSeq}
+import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, LongOffset, MemoryStream, StreamExecution, StreamingQueryWrapper}
 import org.apache.spark.sql.execution.streaming.runtime.AsyncProgressTrackingMicroBatchExecution.{ASYNC_PROGRESS_TRACKING_CHECKPOINTING_INTERVAL_MS, ASYNC_PROGRESS_TRACKING_ENABLED, ASYNC_PROGRESS_TRACKING_OVERRIDE_SINK_SUPPORT_CHECK}
+import org.apache.spark.sql.execution.streaming.sources.ForeachUserFuncException
+import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager, FailureInjectionFileSystem}
 import org.apache.spark.sql.functions.{column, window}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamTest, Trigger}
 import org.apache.spark.sql.streaming.util.StreamManualClock
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{ErrorNotifier, ThreadUtils, Utils}
 
 class AsyncProgressTrackingMicroBatchExecutionSuite
   extends StreamTest with BeforeAndAfter with Matchers {
@@ -78,6 +84,76 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
       super.commit(end)
       commits += end
       commitThreads += Thread.currentThread()
+    }
+  }
+
+  class FailingMemoryStream(sparkSession: SparkSession)
+    extends MemoryStreamCapture[Int](id = 0, sparkSession) {
+
+    val commitError = new AtomicReference[Throwable]()
+    val latestOffsetError = new AtomicReference[Throwable]()
+    val blockCommit = new AtomicBoolean(false)
+    val commitBlocked = new CountDownLatch(1)
+    val unblockCommit = new CountDownLatch(1)
+
+    override def latestOffset(
+        startOffset: streaming.Offset,
+        limit: streaming.ReadLimit): streaming.Offset = {
+      Option(latestOffsetError.get).foreach(e => throw e)
+      super.latestOffset(startOffset, limit)
+    }
+
+    override def commit(end: streaming.Offset): Unit = {
+      if (blockCommit.get) {
+        commitBlocked.countDown()
+        assert(unblockCommit.await(1, TimeUnit.MINUTES))
+      }
+      Option(commitError.get).foreach(e => throw e)
+      super.commit(end)
+    }
+  }
+
+  /**
+   * Runs batches 0 and 1 of the query and leaves the source commit of batch 0 queued. The offset
+   * log write of batch 1 queues that commit, so the write is blocked until batch 1 has started,
+   * which would otherwise commit it.
+   */
+  def withQueuedSourceCommit(
+      checkpointDir: File,
+      startQuery: () => StreamingQuery,
+      addData: Int => Unit)(body: StreamingQuery => Unit): Unit = {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
+        classOf[FailureInjectionCheckpointFileManager].getName) {
+      val injectionState = FailureInjectionFileSystem.registerTempPath(checkpointDir.getPath)
+      val semaphore = FailureInjectionFileSystem.createAtomicDelaySemaphore
+      var query: StreamingQuery = null
+      try {
+        query = startQuery()
+        addData(0)
+        query.processAllAvailable()
+        injectionState.delayCreateAtomicRegex = Seq(".*/offsets/1")
+        addData(1)
+        query.processAllAvailable()
+        eventually(timeout(streamingTimeout)) {
+          assert(semaphore.hasQueuedThreads)
+        }
+        injectionState.delayCreateAtomicRegex = Seq.empty
+        semaphore.release()
+        waitPendingOffsetWrites(query.asInstanceOf[StreamingQueryWrapper].streamingQuery)
+        body(query)
+      } finally {
+        injectionState.delayCreateAtomicRegex = Seq.empty
+        // A writer can match the regex before it blocks, so leave a permit for it until the query
+        // stops, and drain it afterwards so that it does not open the shared gate for later tests.
+        semaphore.release()
+        try {
+          Option(query).foreach(_.stop())
+        } finally {
+          semaphore.drainPermits()
+          FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpointDir.getPath)
+        }
+      }
     }
   }
 
@@ -334,6 +410,51 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
         .start()
     }
     e.getMessage should equal("Async progress tracking cannot be used with AvailableNow trigger")
+  }
+
+  test("Fail with streaming sink evolution enabled") {
+    val inputData = new MemoryStream[Int](id = 0, spark)
+    val ds = inputData.toDF()
+
+    // The sink is intentionally left unnamed: the combination is rejected before the execution is
+    // constructed, so the error does not depend on whether name() is set.
+    withSQLConf(SQLConf.ENABLE_STREAMING_SINK_EVOLUTION.key -> "true") {
+      val e = intercept[SparkIllegalArgumentException] {
+        ds.writeStream
+          .format("noop")
+          .option(ASYNC_PROGRESS_TRACKING_ENABLED, true)
+          .start()
+      }
+      checkError(
+        e,
+        condition = "STREAMING_QUERY_EVOLUTION_ERROR.ASYNC_PROGRESS_TRACKING_NOT_SUPPORTED",
+        parameters = Map.empty)
+    }
+  }
+
+  test("Succeed when only one of sink evolution / async progress tracking is enabled") {
+    val inputData = new MemoryStream[Int](id = 0, spark)
+    val ds = inputData.toDF()
+
+    // The guard must be narrow: it fires only when both configs are on. Verify that each config
+    // on its own still starts a query, so a future broadening of the condition is caught here.
+
+    // Async progress tracking on, sink evolution off (default).
+    val asyncOnly = ds.writeStream
+      .format("noop")
+      .option(ASYNC_PROGRESS_TRACKING_ENABLED, true)
+      .start()
+    try assert(asyncOnly.isActive) finally asyncOnly.stop()
+
+    // Sink evolution on, async progress tracking off. The sink must be named when sink evolution
+    // is enabled, otherwise the query is rejected before execution regardless of async tracking.
+    withSQLConf(SQLConf.ENABLE_STREAMING_SINK_EVOLUTION.key -> "true") {
+      val evolutionOnly = ds.writeStream
+        .format("noop")
+        .name("evolution_only_sink")
+        .start()
+      try assert(evolutionOnly.isActive) finally evolutionOnly.stop()
+    }
   }
 
   test("switching between async wal commit enabled and trigger once") {
@@ -749,7 +870,7 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
               val e = intercept[StreamingQueryException] {
                 q.processAllAvailable()
               }
-              e.getCause.getCause.getMessage should include("Permission denied")
+              TestUtils.assertExceptionMsg(e, "Permission denied")
             }
         }
       )
@@ -772,6 +893,273 @@ class AsyncProgressTrackingMicroBatchExecutionSuite
   test("bubble up async commit log write errors 2" +
     ": commit file already exists for a batch") {
     testAsyncWriteErrorsPermissionsIssue("/commits")
+  }
+
+  test("async log writes record first error and gate subsequent writes") {
+    val checkpointLocation = Utils.createTempDir(namePrefix = "streaming.metadata").getCanonicalPath
+    val offsetsDir = new File(checkpointLocation + "/offsets")
+    val commitsDir = checkpointLocation + "/commits"
+    offsetsDir.mkdirs()
+
+    val executor = ThreadUtils.newDaemonSingleThreadExecutor("async-log-write-test")
+    try {
+      val sharedNotifier = new ErrorNotifier()
+      val offsetLog = new AsyncOffsetSeqLog(
+        spark, offsetsDir.getAbsolutePath, executor, offsetCommitIntervalMs = 0,
+        errorNotifier = sharedNotifier)
+      val commitLog = new AsyncCommitLog(
+        spark, commitsDir, executor, errorNotifier = sharedNotifier)
+
+      offsetsDir.setReadOnly()
+      try {
+        val firstFuture = offsetLog.addAsync(0L, OffsetSeq.fill(LongOffset(0)))
+        val firstEx = intercept[ExecutionException] {
+          firstFuture.get(5, TimeUnit.SECONDS)
+        }
+        // In production this is done by the `.exceptionally` chain in
+        // AsyncProgressTrackingMicroBatchExecution.
+        sharedNotifier.markError(firstEx.getCause)
+        val firstError = sharedNotifier.getError().get
+
+        val commitFuture = commitLog.addAsync(0L, CommitMetadata())
+        val commitEx = intercept[ExecutionException] {
+          commitFuture.get(5, TimeUnit.SECONDS)
+        }
+        assert(commitEx.getCause eq firstError)
+        assert(getListOfFiles(commitsDir).isEmpty)
+
+        val secondOffsetFuture = offsetLog.addAsync(1L, OffsetSeq.fill(LongOffset(1)))
+        val secondOffsetEx = intercept[ExecutionException] {
+          secondOffsetFuture.get(5, TimeUnit.SECONDS)
+        }
+        assert(secondOffsetEx.getCause eq firstError)
+        assert(sharedNotifier.getError().contains(firstError))
+      } finally {
+        offsetsDir.setWritable(true)
+      }
+    } finally {
+      executor.shutdownNow()
+    }
+  }
+
+  test("SPARK-60469: stop warns and still terminates when async log writes do not finish") {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
+        classOf[FailureInjectionCheckpointFileManager].getName) {
+      withTempDir { checkpointDir =>
+        val injectionState = FailureInjectionFileSystem.registerTempPath(checkpointDir.getPath)
+        val semaphore = FailureInjectionFileSystem.createAtomicDelaySemaphore
+        try {
+          val inputData = MemoryStream[Int]
+          val query = inputData.toDF().writeStream
+            .format("noop")
+            .option(ASYNC_PROGRESS_TRACKING_ENABLED, true)
+            .option(ASYNC_PROGRESS_TRACKING_CHECKPOINTING_INTERVAL_MS, 0)
+            .option("checkpointLocation", checkpointDir.getAbsolutePath)
+            .start()
+          inputData.addData(0)
+          query.processAllAvailable()
+
+          // Block the async commit log write of batch 1 so that it is still running on stop.
+          injectionState.delayCreateAtomicRegex = Seq(".*/commits/1")
+          inputData.addData(1)
+          query.processAllAvailable()
+          eventually(timeout(streamingTimeout)) {
+            assert(semaphore.hasQueuedThreads)
+          }
+
+          val logAppender = new LogAppender("async progress tracking executor shutdown")
+          logAppender.setThreshold(Level.WARN)
+          try {
+            withLogAppender(logAppender) {
+              // This waits 30 seconds for the blocked write.
+              query.stop()
+            }
+          } finally {
+            // Let the blocked write finish before the checkpoint directory is deleted, and drop
+            // the permit if the write was interrupted instead.
+            injectionState.delayCreateAtomicRegex = Seq.empty
+            semaphore.release()
+            waitPendingOffsetWrites(query.asInstanceOf[StreamingQueryWrapper].streamingQuery)
+            semaphore.drainPermits()
+          }
+          assert(logAppender.loggingEvents.exists(_.getMessage.getFormattedMessage.endsWith(
+            "did not terminate in 30 seconds")))
+          assert(!spark.streams.active.exists(_.id == query.id))
+        } finally {
+          injectionState.delayCreateAtomicRegex = Seq.empty
+          if (semaphore.hasQueuedThreads) {
+            semaphore.release()
+          }
+          FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpointDir.getPath)
+        }
+      }
+    }
+  }
+
+  private def startNoopQuery(df: DataFrame, checkpointDir: File): StreamingQuery =
+    df.writeStream
+      .format("noop")
+      .option(ASYNC_PROGRESS_TRACKING_ENABLED, true)
+      .option(ASYNC_PROGRESS_TRACKING_CHECKPOINTING_INTERVAL_MS, 0)
+      .option("checkpointLocation", checkpointDir.getAbsolutePath)
+      .start()
+
+  test("SPARK-60524: a source commit failure on stop is logged and the query still stops") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        assert(inputData.commits.isEmpty)
+        inputData.commitError.set(new IllegalStateException("source commit failed"))
+        val logAppender = new LogAppender("source commit failure on stop")
+        logAppender.setThreshold(Level.WARN)
+        withLogAppender(logAppender) {
+          query.stop()
+        }
+        query.awaitTermination()
+        assert(query.exception.isEmpty)
+        assert(!query.isActive)
+        assert(!spark.streams.active.exists(_.id == query.id))
+        assert(logAppender.loggingEvents.exists { event =>
+          event.getMessage.getFormattedMessage.contains(
+            "Failed to commit the remaining source offsets") &&
+            event.getThrown.getMessage == "source commit failed"
+        })
+
+        inputData.commitError.set(null)
+        val restartedQuery = startQuery()
+        try {
+          inputData.addData(2)
+          restartedQuery.processAllAvailable()
+        } finally {
+          restartedQuery.stop()
+        }
+        assert(restartedQuery.exception.isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-60524: a source commit failure of a failed query is suppressed") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        inputData.commitError.set(new IllegalStateException("source commit failed"))
+        inputData.latestOffsetError.set(new IllegalStateException("latestOffset failed"))
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause.getMessage == "latestOffset failed")
+        assert(e.cause.getSuppressed.map(_.getMessage).toSeq == Seq("source commit failed"))
+        assert(!spark.streams.active.exists(_.id == query.id))
+      }
+    }
+  }
+
+  test("SPARK-60524: a query failure thrown again by the source commit is reported once") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        val sourceError = new IllegalStateException("offset service unavailable")
+        inputData.commitError.set(sourceError)
+        inputData.latestOffsetError.set(sourceError)
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause eq sourceError)
+        assert(sourceError.getSuppressed.isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-60524: a source commit failure is suppressed on the unwrapped foreach failure") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        val userError = new IllegalStateException("sink write failed")
+        inputData.commitError.set(new IllegalStateException("source commit failed"))
+        // Stands in for a failing ForeachWriter, whose wrapper runStream unwraps for users.
+        inputData.latestOffsetError.set(ForeachUserFuncException(userError))
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause eq userError)
+        assert(userError.getSuppressed.map(_.getMessage).toSeq == Seq("source commit failed"))
+      }
+    }
+  }
+
+  test("SPARK-60524: a fatal source commit error of a failed query reaches the handler") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        val queryThread =
+          query.asInstanceOf[StreamingQueryWrapper].streamingQuery.queryExecutionThread
+        val uncaught = new AtomicReference[Throwable]()
+        queryThread.setUncaughtExceptionHandler((_: Thread, e: Throwable) => uncaught.set(e))
+        val fatalError = new LinkageError("source commit failed")
+        inputData.commitError.set(fatalError)
+        inputData.latestOffsetError.set(new IllegalStateException("latestOffset failed"))
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause eq fatalError)
+        assert(fatalError.getSuppressed.map(_.getMessage).toSeq == Seq("latestOffset failed"))
+        queryThread.join(streamingTimeout.toMillis)
+        assert(uncaught.get eq fatalError)
+        assert(!spark.streams.active.exists(_.id == query.id))
+      }
+    }
+  }
+
+  test("SPARK-60524: a stop during the final source commit keeps the earlier query failure") {
+    withTempDir { checkpointDir =>
+      val inputData = new FailingMemoryStream(spark)
+      val startQuery = () => startNoopQuery(inputData.toDF(), checkpointDir)
+      withQueuedSourceCommit(checkpointDir, startQuery, inputData.addData(_)) { query =>
+        inputData.blockCommit.set(true)
+        // A SocketTimeoutException is an InterruptedIOException, so it looks like a stop.
+        inputData.latestOffsetError.set(new SocketTimeoutException("latestOffset timed out"))
+        assert(inputData.commitBlocked.await(1, TimeUnit.MINUTES))
+        val stopThread = new Thread(() => query.stop())
+        try {
+          stopThread.start()
+          eventually(timeout(streamingTimeout)) {
+            assert(!query.isActive)
+          }
+        } finally {
+          inputData.unblockCommit.countDown()
+        }
+        stopThread.join()
+        val e = intercept[StreamingQueryException](query.awaitTermination())
+        assert(e.cause.getMessage == "latestOffset timed out")
+        assert(!spark.streams.active.exists(_.id == query.id))
+      }
+    }
+  }
+
+  test("SPARK-60524: the remaining source offsets are committed before the sources stop") {
+    withTempDir { srcDir =>
+      withTempDir { tmpDir =>
+        withTempDir { checkpointDir =>
+          // Deleting committed files runs on a thread pool that stopping the source shuts down.
+          val df = spark.readStream
+            .format("text")
+            .option("cleanSource", "delete")
+            .load(srcDir.getCanonicalPath)
+          def addFile(i: Int): Unit = {
+            val file = stringToFile(new File(tmpDir, s"$i.txt"), i.toString)
+            assert(file.renameTo(new File(srcDir, file.getName)))
+          }
+          val startQuery = () => startNoopQuery(df, checkpointDir)
+          withSQLConf(SQLConf.FILE_SOURCE_CLEANER_NUM_THREADS.key -> "1") {
+            withQueuedSourceCommit(checkpointDir, startQuery, addFile) { query =>
+              assert(new File(srcDir, "0.txt").exists())
+              query.stop()
+              assert(query.exception.isEmpty)
+              assert(!spark.streams.active.exists(_.id == query.id))
+              assert(!new File(srcDir, "0.txt").exists())
+            }
+          }
+        }
+      }
+    }
   }
 
   test("commit intervals happy path") {

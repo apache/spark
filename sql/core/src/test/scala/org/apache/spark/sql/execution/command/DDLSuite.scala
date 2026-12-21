@@ -27,6 +27,7 @@ import org.apache.hadoop.fs.permission.{AclEntry, AclStatus}
 import org.apache.spark.{SparkClassNotFoundException, SparkException, SparkFiles, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.internal.config
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row, SaveMode}
+import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.TempTableAlreadyExistsException
 import org.apache.spark.sql.catalyst.catalog._
@@ -172,17 +173,18 @@ class InMemoryCatalogedDDLSuite extends DDLSuite with SharedSparkSession {
 
       Seq(4 -> "d").toDF("i", "j").write.saveAsTable("t1")
 
-      val e = intercept[AnalysisException] {
-        val format = if (spark.sessionState.conf.defaultDataSourceName.equalsIgnoreCase("json")) {
-          "orc"
-        } else {
-          "json"
-        }
-        Seq(5 -> "e").toDF("i", "j").write.mode("append").format(format).saveAsTable("t1")
-      }
-      assert(e.message.contains(
-        s"The format of the existing table $SESSION_CATALOG_NAME.default.t1 is "))
-      assert(e.message.contains("It doesn't match the specified format"))
+      val defaultFormat = spark.sessionState.conf.defaultDataSourceName
+      val format = if (defaultFormat.equalsIgnoreCase("json")) "orc" else "json"
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq(5 -> "e").toDF("i", "j").write.mode("append").format(format).saveAsTable("t1")
+        },
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
+        parameters = Map(
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`t1`",
+          "specifiedFormat" -> s"'$format'",
+          "existingFormat" -> s"'$defaultFormat'"))
     }
   }
 
@@ -196,7 +198,7 @@ class InMemoryCatalogedDDLSuite extends DDLSuite with SharedSparkSession {
         exception = intercept[AnalysisException] {
           sql("CREATE TABLE t LIKE s USING org.apache.spark.sql.hive.orc")
         },
-        condition = "_LEGACY_ERROR_TEMP_1138",
+        condition = "ORC_DATA_SOURCE_REQUIRES_HIVE_SUPPORT",
         parameters = Map.empty
       )
     }
@@ -610,7 +612,7 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
             .option("path", dir1.getCanonicalPath)
             .saveAsTable("path_test")
 
-          checkErrorMatchPVals(
+          checkError(
             exception = intercept[AnalysisException] {
               Seq((3L, "c")).toDF("v1", "v2")
                 .write
@@ -619,12 +621,13 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
                 .option("path", dir2.getCanonicalPath)
                 .saveAsTable("path_test")
             },
-            condition = "_LEGACY_ERROR_TEMP_1160",
+            condition = "TABLE_LOCATION_MISMATCH",
+            sqlState = Some("42KD7"),
             parameters = Map(
-              "identifier" -> s"`$SESSION_CATALOG_NAME`.`default`.`path_test`",
-              "existingTableLoc" -> ".*",
-              "tableDescLoc" -> ".*")
-          )
+              "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`path_test`",
+              "specifiedLocation" -> s"'.*${dir2.getName}/?'",
+              "existingLocation" -> s"'.*${dir1.getName}/?'"),
+            matchPVals = true)
           checkAnswer(
             spark.table("path_test"), Row(1L, "a") :: Nil)
         }
@@ -822,11 +825,11 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
         exception = intercept[AnalysisException] {
           sql("ALTER TABLE tab1 RENAME TO default.tab2")
         },
-        condition = "_LEGACY_ERROR_TEMP_1074",
+        condition = "RENAME_TEMP_VIEW_WITH_DATABASE",
         parameters = Map(
           "oldName" -> "`tab1`",
           "newName" -> "`default`.`tab2`",
-          "db" -> "default")
+          "db" -> "`default`")
       )
 
       val catalog = spark.sessionState.catalog
@@ -851,11 +854,11 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
         exception = intercept[AnalysisException] {
           sql("ALTER TABLE view1 RENAME TO default.tab2")
         },
-        condition = "_LEGACY_ERROR_TEMP_1074",
+        condition = "RENAME_TEMP_VIEW_WITH_DATABASE",
         parameters = Map(
           "oldName" -> "`view1`",
           "newName" -> "`default`.`tab2`",
-          "db" -> "default"))
+          "db" -> "`default`"))
 
       val catalog = spark.sessionState.catalog
       assert(catalog.listTables("default") == Seq(TableIdentifier("view1")))
@@ -1204,6 +1207,12 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
       Row("Class: org.apache.spark.sql.catalyst.expressions.BitwiseXor") ::
         Row(
           """Extended Usage:
+            |    Arguments:
+            |      * expr1 - The first operand of the bitwise exclusive OR.
+            |        An expression that evaluates to an integral.
+            |      * expr2 - The second operand of the bitwise exclusive OR.
+            |        An expression that evaluates to an integral.
+            |  
             |    Examples:
             |      > SELECT 3 ^ 5;
             |       6
@@ -1334,33 +1343,34 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
         exception = intercept[AnalysisException] {
           df.write.mode("append").partitionBy("a").saveAsTable("partitionedTable")
         },
-        condition = "_LEGACY_ERROR_TEMP_1163",
+        condition = "PARTITION_COLUMNS_MISMATCH",
+        sqlState = "42P10",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.partitionedtable",
-          "specifiedPartCols" -> "a",
-          "existingPartCols" -> "a, b")
-      )
+          "tableName" -> "`spark_catalog`.`default`.`partitionedtable`",
+          "specifiedPartitionColumns" -> "`a`",
+          "existingPartitionColumns" -> "`a`, `b`"))
       // Wrong order
       checkError(
         exception = intercept[AnalysisException] {
           df.write.mode("append").partitionBy("b", "a").saveAsTable("partitionedTable")
         },
-        condition = "_LEGACY_ERROR_TEMP_1163",
+        condition = "PARTITION_COLUMNS_MISMATCH",
+        sqlState = "42P10",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.partitionedtable",
-          "specifiedPartCols" -> "b, a",
-          "existingPartCols" -> "a, b")
-      )
+          "tableName" -> "`spark_catalog`.`default`.`partitionedtable`",
+          "specifiedPartitionColumns" -> "`b`, `a`",
+          "existingPartitionColumns" -> "`a`, `b`"))
       // Partition columns not specified
       checkError(
         exception = intercept[AnalysisException] {
           df.write.mode("append").saveAsTable("partitionedTable")
         },
-        condition = "_LEGACY_ERROR_TEMP_1163",
+        condition = "PARTITION_COLUMNS_MISMATCH",
+        sqlState = "42P10",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.partitionedtable",
-          "specifiedPartCols" -> "", "existingPartCols" -> "a, b")
-      )
+          "tableName" -> "`spark_catalog`.`default`.`partitionedtable`",
+          "specifiedPartitionColumns" -> "",
+          "existingPartitionColumns" -> "`a`, `b`"))
       assert(sql("select * from partitionedTable").collect().length == 1)
       // Inserts new data successfully when partition columns are correctly specified in
       // partitionBy(...).
@@ -1392,7 +1402,7 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
     def getCachedTableOptions(
         qualifiedTableName: QualifiedTableName): Map[String, String] = {
       catalog.getCachedTable(qualifiedTableName) match {
-        case LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _) => fsRelation.options
+        case LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _, _) => fsRelation.options
       }
     }
 
@@ -1463,6 +1473,57 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
           }
         }
       }
+    }
+  }
+
+  test("SPARK-58330: self-reference to a v1 table keeps each reference's own dynamic options") {
+    withTable("t") {
+      spark.sql("CREATE TABLE t(a string, b string) USING CSV")
+      spark.sql("INSERT INTO TABLE t VALUES ('a;b', 'c')")
+
+      checkAnswer(
+        sql("SELECT x.a, x.b, y.a, y.b FROM t x CROSS JOIN t WITH ('delimiter' = ';') y"),
+        Row("a;b", "c", "a", "b,c") :: Nil
+      )
+    }
+  }
+
+  test("SPARK-58330: INSERT keeps its own options when selecting from the same v1 table") {
+    withTable("t") {
+      spark.sql("CREATE TABLE t(a string, b string) USING CSV")
+      spark.sql("INSERT INTO TABLE t VALUES ('a;b', 'c')")
+
+      // The target and the source are the same session-catalog table, so they share one
+      // per-query relation-cache entry. The target's write option must not be dropped by the
+      // source reference, and the source's read option must not leak to the target.
+      val Seq(qe) = withQueryExecutionsCaptured(spark) {
+        sql("INSERT INTO t WITH ('sep' = '|') SELECT a, b FROM t WITH ('sep' = ';')")
+      }
+
+      val targetOptions = qe.analyzed.collectFirst {
+        case cmd: InsertIntoHadoopFsRelationCommand => cmd.options
+      }.getOrElse(fail("target InsertIntoHadoopFsRelationCommand not found"))
+      val sourceOptions = qe.analyzed.collect {
+        case LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _, _) => fsRelation.options
+      }.find(_.get("sep").contains(";")).getOrElse(fail("source relation with sep=; not found"))
+      assert(targetOptions.get("sep").contains("|"), "target write option")
+      assert(sourceOptions("sep") === ";", "source read option")
+    }
+  }
+
+  test("SPARK-58330: a CTE referencing the same v1 table keeps its own dynamic options") {
+    withTable("t") {
+      spark.sql("CREATE TABLE t(a string, b string) USING CSV")
+      spark.sql("INSERT INTO TABLE t VALUES ('a;b', 'c')")
+
+      // `t` (no options) and the CTE's inner scan of `t WITH ('delimiter' = ';')` resolve to
+      // the same per-query relation-cache entry; CTE substitution must not let one leak into
+      // the other.
+      checkAnswer(
+        sql("WITH x AS (SELECT a, b FROM t WITH ('delimiter' = ';')) " +
+          "SELECT t.a, t.b, x.a, x.b FROM t CROSS JOIN x"),
+        Row("a;b", "c", "a", "b,c") :: Nil
+      )
     }
   }
 
@@ -2541,6 +2602,36 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
     )
   }
 
+  test("CREATE STREAMING TABLE without subquery cannot be directly executed") {
+    checkError(
+      exception = intercept[SparkUnsupportedOperationException] {
+        sql("CREATE STREAMING TABLE table1")
+      },
+      condition = "UNSUPPORTED_FEATURE.CREATE_PIPELINE_DATASET_QUERY_EXECUTION",
+      sqlState = "0A000",
+      parameters = Map("pipelineDatasetType" -> "STREAMING TABLE")
+    )
+  }
+
+  test("CREATE STREAMING TABLE FLOW AUTO CDC cannot be directly executed") {
+    withTable("cdc_src") {
+      sql("CREATE TABLE cdc_src AS SELECT 1 AS id, 1 AS ts")
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql(
+            """CREATE STREAMING TABLE table1
+              |FLOW AUTO CDC
+              |FROM STREAM(cdc_src)
+              |KEYS (id)
+              |SEQUENCE BY ts""".stripMargin)
+        },
+        condition = "UNSUPPORTED_FEATURE.CREATE_PIPELINE_DATASET_QUERY_EXECUTION",
+        sqlState = "0A000",
+        parameters = Map("pipelineDatasetType" -> "STREAMING TABLE")
+      )
+    }
+  }
+
   test(s"CREATE FLOW statement cannot be directly executed") {
     sql("CREATE TABLE table1 AS SELECT 1")
     sql("CREATE TABLE table2 AS SELECT 2")
@@ -2552,6 +2643,46 @@ abstract class DDLSuite extends QueryTest with DDLSuiteBase {
       sqlState = "0A000",
       parameters = Map.empty
     )
+  }
+
+  test("CREATE FLOW AS AUTO CDC cannot be directly executed") {
+    withTable("cdc_src") {
+      sql("CREATE TABLE cdc_src AS SELECT 1 AS id, 1 AS ts")
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql(
+            """CREATE FLOW f AS AUTO CDC INTO target
+              |FROM STREAM(cdc_src)
+              |KEYS (id)
+              |SEQUENCE BY ts""".stripMargin)
+        },
+        condition = "UNSUPPORTED_FEATURE.CREATE_FLOW_QUERY_EXECUTION",
+        sqlState = "0A000",
+        parameters = Map.empty
+      )
+    }
+  }
+
+  test("SPARK-62033: COMMENT ON TABLE keeps the default collation and " +
+    "ALTER TABLE DEFAULT COLLATION keeps the comment") {
+    // No SQL statement removes a default collation: UNSET TBLPROPERTIES rejects the reserved
+    // `collation` key. V2SessionCatalogTableSuite covers removing it through a table change.
+    // The parser turns `IS NULL` into an empty comment, so that row expects Some("").
+    // (statement, expected comment, expected collation)
+    Seq(
+      ("COMMENT ON TABLE t IS 'new comment'", Some("new comment"), Some("UTF8_LCASE")),
+      ("COMMENT ON TABLE t IS NULL", Some(""), Some("UTF8_LCASE")),
+      ("ALTER TABLE t DEFAULT COLLATION UNICODE", Some("table comment"), Some("UNICODE"))
+    ).foreach { case (statement, expectedComment, expectedCollation) =>
+      withTable("t") {
+        sql("CREATE TABLE t (a STRING) USING parquet COMMENT 'table comment' " +
+          "DEFAULT COLLATION UTF8_LCASE")
+        sql(statement)
+        val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t"))
+        assert(table.comment == expectedComment, statement)
+        assert(table.collation == expectedCollation, statement)
+      }
+    }
   }
 }
 

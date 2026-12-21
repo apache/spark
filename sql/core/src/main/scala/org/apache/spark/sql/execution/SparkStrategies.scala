@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.streaming.{InternalOutputModes, StreamingRelationV2}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{SparkStrategy => Strategy}
@@ -39,8 +40,9 @@ import org.apache.spark.sql.execution.aggregate.AggUtils
 import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, WriteFiles, WriteFilesExec}
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.execution.exchange.{REBALANCE_PARTITIONS_BY_COL, REBALANCE_PARTITIONS_BY_NONE, REPARTITION_BY_COL, REPARTITION_BY_NUM, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, StreamingDataSourceV2ScanRelation}
+import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, LOCAL_SHUFFLE_FOR_CTE, REBALANCE_PARTITIONS_BY_COL, REBALANCE_PARTITIONS_BY_NONE, REPARTITION_BY_COL, REPARTITION_BY_NUM, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.joins.BroadcastRangeJoinExec
 import org.apache.spark.sql.execution.python._
 import org.apache.spark.sql.execution.python.streaming.{FlatMapGroupsInPandasWithStateExec, TransformWithStateInPySparkExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeWatermarkExec, StreamingDeduplicateExec, StreamingDeduplicateWithinWatermarkExec, StreamingGlobalLimitExec, StreamingLocalLimitExec, UpdateEventTimeColumnExec}
@@ -76,7 +78,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
   self: SparkPlanner =>
 
   override def plan(plan: LogicalPlan): Iterator[SparkPlan] = {
-    super.plan(plan).map { p =>
+    super.plan(plan).map { candidate =>
+      val p = RemoveInferredFilters(candidate)
       val logicalPlan = plan match {
         case ReturnAnswer(rootPlan) => rootPlan
         case _ => plan
@@ -102,6 +105,11 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           CollectLimitExec(limit = offset + limit, child = planLater(child), offset = offset)
         case Limit(IntegerLiteral(limit), child) =>
           CollectLimitExec(limit = limit, child = planLater(child))
+        case logical.Offset(IntegerLiteral(0), child) =>
+          // OFFSET 0 is a no-op. It is normally removed by the EliminateOffsets optimizer rule,
+          // but that rule is excludable, so handle it defensively here to avoid constructing a
+          // CollectLimitExec with no limit and a zero offset (which fails its assertion).
+          planLater(child)
         case logical.Offset(IntegerLiteral(offset), child) =>
           CollectLimitExec(child = planLater(child), offset = offset)
         case Tail(IntegerLiteral(limit), child) =>
@@ -166,6 +174,12 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    *     Only supported for equi-joins and the join keys have to be sortable.
    *     Supported for all join types.
    *
+   * - Broadcast range join (BRJ):
+   *     Supports a point-in-range predicate, an interval overlap, or one cross-side inequality.
+   *     Inner may broadcast either side. Left outer, left semi, and left anti
+   *     broadcast the right side. Right outer broadcasts the left side.
+   *     Full outer is not supported.
+   *
    * - Broadcast nested loop join (BNLJ):
    *     Supports both equi-joins and non-equi-joins.
    *     Supports all the join types, but the implementation is optimized for:
@@ -206,8 +220,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
     }
 
     private def checkHintNonEquiJoin(hint: JoinHint): Unit = {
-      if (hintToShuffleHashJoin(hint) || hintToPreferShuffleHashJoin(hint) ||
-          hintToSortMergeJoin(hint)) {
+      if (hintToShuffleHashJoin(hint) || hintToSortMergeJoin(hint)) {
         assert(hint.leftHint.orElse(hint.rightHint).isDefined)
         hintErrorHandler.joinHintNotSupported(hint.leftHint.orElse(hint.rightHint).get,
           "no equi-join keys")
@@ -329,98 +342,104 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         }
 
       case j @ ExtractSingleColumnNullAwareAntiJoin(leftKeys, rightKeys)
-          if canBroadcastBySize(j.right, conf) =>
+          if canPlanAsBroadcastHashJoin(j, conf) =>
         Seq(joins.BroadcastHashJoinExec(leftKeys, rightKeys, LeftAnti, BuildRight,
           None, planLater(j.left), planLater(j.right), isNullAwareAntiJoin = true))
 
-      // If it is not an equi-join, we first look at the join hints w.r.t. the following order:
-      //   1. broadcast hint: pick broadcast nested loop join. If both sides have the broadcast
-      //      hints, choose the smaller side (based on stats) to broadcast for inner and full joins,
-      //      choose the left side for right join, and choose right side for left join.
-      //   2. shuffle replicate NL hint: pick cartesian product if join type is inner like.
+      // If it is not an equi-join, a broadcast hint is considered first:
+      //   1. When range join is enabled and the condition is a range predicate,
+      //      pick a broadcast range join if a hinted build side is one
+      //      BroadcastRangeJoinExec supports. Both sides hinted: an unsupported
+      //      hinted side is dropped first, so an inner join builds the smaller
+      //      side, left outer/semi/anti build the right side, and right outer
+      //      builds the left side. Only when every hinted side is unsupported
+      //      does planning fall through.
+      //   2. Otherwise a broadcast hint picks broadcast nested loop join. Both
+      //      sides hinted: the smaller side for inner and full joins, the left
+      //      side for a right join, and the right side for a left join.
+      //   3. A shuffle replicate NL hint picks cartesian product for an
+      //      inner-like join.
       //
-      // If there is no hint or the hints are not applicable, we follow these rules one by one:
-      //   1. Pick broadcast nested loop join if one side is small enough to broadcast. If only left
-      //      side is broadcast-able and it's left join, or only right side is broadcast-able and
-      //      it's right join, we skip this rule. If both sides are small, broadcasts the smaller
-      //      side for inner and full joins, broadcasts the left side for right join, and broadcasts
-      //      right side for left join.
-      //   2. Pick cartesian product if join type is inner like.
-      //   3. Pick broadcast nested loop join as the final solution. It may OOM but we don't have
-      //      other choice. It broadcasts the smaller side for inner and full joins, broadcasts the
-      //      left side for right join, and broadcasts right side for left join.
-      case logical.Join(left, right, joinType, condition, hint) =>
+      // If there is no hint, or none of those hints apply:
+      //   1. When range join is enabled and a side is small enough to broadcast,
+      //      pick a broadcast range join on a side BroadcastRangeJoinExec
+      //      supports. Both sides small: an inner join builds the smaller side,
+      //      left outer, semi, and anti joins build the right side, and a right
+      //      outer join builds the left side. A last-resort nested-loop build
+      //      side that was never confirmed broadcastable by hint or size is not
+      //      upgraded to a range join.
+      //   2. Pick broadcast nested loop join if one side is small enough to
+      //      broadcast. If only the left side is broadcastable and it is a left
+      //      join, or only the right side is broadcastable and it is a right
+      //      join, skip this rule. Both sides small: the smaller side for inner
+      //      and full joins, the left side for a right join, and the right side
+      //      for a left join.
+      //   3. Pick cartesian product if the join type is inner-like.
+      //   4. Pick broadcast nested loop join as the final solution. It may OOM.
+      //      It broadcasts the smaller side for inner and full joins, the left
+      //      side for a right join, and the right side for a left join.
+      case j @ logical.Join(left, right, joinType, condition, hint) =>
         checkHintNonEquiJoin(hint)
-        val desiredBuildSide = if (joinType.isInstanceOf[InnerLike] || joinType == FullOuter) {
-          getSmallerSide(left, right)
-        } else {
-          // For perf reasons, `BroadcastNestedLoopJoinExec` prefers to broadcast left side if
-          // it's a right join, and broadcast right side if it's a left join.
-          // TODO: revisit it. If left side is much smaller than the right side, it may be better
-          // to broadcast the left side even if it's a left join.
-          if (canBuildBroadcastLeft(joinType)) BuildLeft else BuildRight
+        // Range join needs a side that is actually broadcastable by hint or size.
+        // getNonEquiJoinBuildSide's last resort still returns a build side for
+        // non-inner-like joins when nothing qualifies; BroadcastRangeJoinExec.supports
+        // is only structural, so upgrading that side would plan an unbounded range join.
+        def sideBroadcastQualified(buildSide: BuildSide): Boolean = buildSide match {
+          case BuildLeft =>
+            hintToBroadcastLeft(hint) ||
+              (canBroadcastBySize(left, conf) && !hintToNotBroadcastAndReplicateLeft(hint))
+          case BuildRight =>
+            hintToBroadcastRight(hint) ||
+              (canBroadcastBySize(right, conf) && !hintToNotBroadcastAndReplicateRight(hint))
         }
-
-        def createBroadcastNLJoin(onlyLookingAtHint: Boolean) = {
-          val buildLeft = if (onlyLookingAtHint) {
-            hintToBroadcastLeft(hint)
-          } else {
-            canBroadcastBySize(left, conf) && !hintToNotBroadcastAndReplicateLeft(hint)
-          }
-
-          val buildRight = if (onlyLookingAtHint) {
-            hintToBroadcastRight(hint)
-          } else {
-            canBroadcastBySize(right, conf) && !hintToNotBroadcastAndReplicateRight(hint)
-          }
-
-          val maybeBuildSide = if (buildLeft && buildRight) {
-            Some(desiredBuildSide)
-          } else if (buildLeft) {
-            Some(BuildLeft)
-          } else if (buildRight) {
-            Some(BuildRight)
-          } else {
-            None
-          }
-
-          maybeBuildSide.map { buildSide =>
-            Seq(joins.BroadcastNestedLoopJoinExec(
-              planLater(left), planLater(right), buildSide, joinType, condition))
-          }
-        }
-
-        def createCartesianProduct() = {
-          if (joinType.isInstanceOf[InnerLike] && !hintToNotBroadcastAndReplicate(hint)) {
-            Some(Seq(joins.CartesianProductExec(planLater(left), planLater(right), condition)))
-          } else {
-            None
-          }
-        }
-
-        def createJoinWithoutHint() = {
-          createBroadcastNLJoin(false)
-            .orElse(createCartesianProduct())
-            .getOrElse {
-              // This join could be very slow or OOM
-              // Build the desired side unless the join requires a particular build side
-              // (e.g. NO_BROADCAST_AND_REPLICATION hint)
-              val requiredBuildSide = getBroadcastNestedLoopJoinBuildSide(hint, joinType)
-              val buildSide = requiredBuildSide.getOrElse(desiredBuildSide)
-              Seq(joins.BroadcastNestedLoopJoinExec(
-                planLater(left), planLater(right), buildSide, joinType, condition))
+        getNonEquiJoinBuildSide(j, conf) match {
+          case Some(buildSide) =>
+            val rangeJoinExec = if (conf.broadcastRangeJoinEnabled &&
+              BroadcastRangeJoinExec.supports(joinType, buildSide) &&
+              sideBroadcastQualified(buildSide)) {
+              ExtractRangeJoinKeys.unapply(plan).map { case (leftKeys, rightKeys, rangeJoinKind) =>
+                joins.BroadcastRangeJoinExec(planLater(left), planLater(right),
+                  buildSide, joinType, leftKeys, rightKeys, condition, rangeJoinKind)
+              }
+            } else {
+              None
             }
-        }
 
-        if (hint.isEmpty) {
-          createJoinWithoutHint()
-        } else {
-          createBroadcastNLJoin(true)
-            .orElse { if (hintToShuffleReplicateNL(hint)) createCartesianProduct() else None }
-            .getOrElse(createJoinWithoutHint())
+            Seq(rangeJoinExec.getOrElse {
+              joins.BroadcastNestedLoopJoinExec(planLater(left), planLater(right),
+                buildSide, joinType, condition)
+            })
+          case None =>
+            Seq(joins.CartesianProductExec(planLater(left), planLater(right), condition))
         }
 
       // --- Cases where this strategy does not apply ---------------------------------------------
+      case _ => Nil
+    }
+  }
+
+  /** Plans AS-OF joins whose analyzed node selects the sort-merge operator. */
+  object AsOfJoinSelection extends Strategy {
+    def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+      case j: AsOfJoin if j.requiresSortMergeAsOfJoin =>
+        val (leftKeys, rightKeys, residual) = j.condition match {
+          case Some(cond) => AsOfJoin.extractEquiJoinKeys(cond, j.left, j.right)
+          case None => (Seq.empty[Expression], Seq.empty[Expression], None)
+        }
+
+        joins.SortMergeAsOfJoinExec(
+          leftKeys = leftKeys,
+          rightKeys = rightKeys,
+          leftSortExprs = j.leftSortExprs,
+          rightSortExprs = j.rightSortExprs,
+          asOfCondition = j.asOfCondition,
+          direction = j.direction,
+          joinType = j.joinType,
+          condition = residual,
+          left = planLater(j.left),
+          right = planLater(j.right),
+          codegenEnabled = conf.getConf(SQLConf.ENABLE_SORT_MERGE_AS_OF_JOIN_CODEGEN)
+        ) :: Nil
       case _ => Nil
     }
   }
@@ -459,7 +478,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case PhysicalAggregation(
         namedGroupingExpressions, aggregateExpressions, rewrittenResultExpressions, child) =>
 
-        if (aggregateExpressions.exists(_.aggregateFunction.isInstanceOf[PythonUDAF])) {
+        if (aggregateExpressions.exists(ae =>
+            ae.aggregateFunction.isInstanceOf[PythonUDAF] ||
+            ae.aggregateFunction.isInstanceOf[PythonAggregate])) {
           throw new AnalysisException(
             errorClass = "_LEGACY_ERROR_TEMP_3067",
             messageParameters = Map.empty)
@@ -494,12 +515,27 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           case None =>
             val stateVersion = conf.getConf(SQLConf.STREAMING_AGGREGATION_STATE_FORMAT_VERSION)
 
-            AggUtils.planStreamingAggregation(
-              normalizedGroupingExpressions,
-              aggregateExpressions,
-              rewrittenResultExpressions,
-              stateVersion,
-              planLater(child))
+            // A Real-Time Mode batch runs until its duration elapses rather than until its input
+            // is exhausted, so an aggregation that only emits once the batch ends would hold every
+            // result back for the whole batch. Plan the streamline operator instead, which merges
+            // each input row against state; Update mode can emit an intermediate result per
+            // input.
+            if (SparkStrategies.isRealTimeMode(child) ||
+              conf.getConf(SQLConf.STREAMING_USE_STREAMLINE_AGGREGATOR)) {
+              AggUtils.planStreamlineStreamingAggregation(
+                normalizedGroupingExpressions,
+                aggregateExpressions,
+                rewrittenResultExpressions,
+                stateVersion,
+                planLater(child))
+            } else {
+              AggUtils.planStreamingAggregation(
+                normalizedGroupingExpressions,
+                aggregateExpressions,
+                rewrittenResultExpressions,
+                stateVersion,
+                planLater(child))
+            }
         }
 
       case _ => Nil
@@ -511,10 +547,10 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    */
   object StreamingDeduplicationStrategy extends Strategy {
     override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-      case Deduplicate(keys, child) if child.isStreaming =>
+      case Deduplicate(keys, child, _) if child.isStreaming =>
         StreamingDeduplicateExec(keys, planLater(child)) :: Nil
 
-      case DeduplicateWithinWatermark(keys, child) if child.isStreaming =>
+      case DeduplicateWithinWatermark(keys, child, _) if child.isStreaming =>
         StreamingDeduplicateWithinWatermarkExec(keys, planLater(child)) :: Nil
 
       case _ => Nil
@@ -585,11 +621,18 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
   object Aggregation extends Strategy {
     def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
       case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
-        if !aggExpressions.exists(_.aggregateFunction.isInstanceOf[PythonUDAF]) =>
+        if !aggExpressions.exists(ae => ae.aggregateFunction.isInstanceOf[PythonUDAF] ||
+          ae.aggregateFunction.isInstanceOf[PythonAggregate]) =>
         val (functionsWithDistinct, functionsWithoutDistinct) =
           aggExpressions.partition(_.isDistinct)
+        def evalDistinctChildren(ae: aggregate.AggregateExpression): Seq[Expression] = {
+          ae.aggregateFunction.children.flatMap {
+            case s: SortOrder => s.children
+            case e => Seq(e)
+          }.filterNot(_.foldable)
+        }
         val distinctAggChildSets = functionsWithDistinct.map { ae =>
-          ExpressionSet(ae.aggregateFunction.children.filterNot(_.foldable))
+          ExpressionSet(evalDistinctChildren(ae))
         }.distinct
         if (distinctAggChildSets.length > 1) {
           // This is a sanity check. We should not reach here when we have multiple distinct
@@ -622,13 +665,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
             // to be [COUNT(DISTINCT foo), MAX(DISTINCT foo)], but
             // [COUNT(DISTINCT bar), COUNT(DISTINCT foo)] is disallowed because those two distinct
             // aggregates have different column expressions.
-            val distinctExpressions =
-            functionsWithDistinct.head.aggregateFunction.children
-              .filterNot(_.foldable)
-              .map {
-                case s: SortOrder => s.child
-                case e => e
-              }
+            val distinctExpressions = evalDistinctChildren(functionsWithDistinct.head)
             val normalizedNamedDistinctExpressions = distinctExpressions.map { e =>
               // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here
               // because `distinctExpressions` is not extracted during logical phase.
@@ -664,13 +701,40 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           resultExpressions,
           planLater(child)))
 
+      case PhysicalAggregation(groupingExpressions, aggExpressions, resultExpressions, child)
+          if aggExpressions.forall(_.aggregateFunction.isInstanceOf[PythonAggregate]) =>
+        // Ideally this should be done in `NormalizeFloatingNumbers`, but we do it here because
+        // `groupingExpressions` is not extracted during logical phase. Without this, 0.0/-0.0 (and
+        // distinct NaN bit patterns) would split one logical group across output rows.
+        val normalizedGroupingExpressions = groupingExpressions.map { e =>
+          NormalizeFloatingNumbers.normalize(e) match {
+            case n: NamedExpression => n
+            // Keep the name of the original expression.
+            case other => Alias(other, e.name)(exprId = e.exprId)
+          }
+        }
+        Seq(execution.python.PythonIncrementalAggregateExec.plan(
+          normalizedGroupingExpressions,
+          aggExpressions,
+          resultExpressions,
+          planLater(child)))
+
       case PhysicalAggregation(_, aggExpressions, _, _) =>
-        val groupAggPandasUDFNames = aggExpressions
-          .map(_.aggregateFunction)
-          .filter(_.isInstanceOf[PythonUDAF])
-          .map(_.asInstanceOf[PythonUDAF].name)
-        // If cannot match the two cases above, then it's an error
-        throw QueryCompilationErrors.invalidPandasUDFPlacementError(groupAggPandasUDFNames.distinct)
+        // Reached when Python aggregate UDFs cannot be planned by the two cases above -- e.g. a
+        // grouped-agg pandas/arrow UDF or an incremental Python aggregator is mixed with other
+        // (SQL or differently-typed Python) aggregate functions in the same Aggregate.
+        val aggFunctions = aggExpressions.map(_.aggregateFunction)
+        val incrementalNames = aggFunctions.collect { case p: PythonAggregate => p.name }
+        val pandasUDFNames = aggFunctions.collect { case p: PythonUDAF => p.name }
+        if (incrementalNames.nonEmpty) {
+          // The message for pandas UDFs is misleading for an Arrow-based incremental aggregator, so
+          // report the dedicated, aggregator-neutral error. Name every offending Python aggregate
+          // function -- both the incremental aggregators and any grouped-agg pandas/arrow UDAFs
+          // mixed in -- so the diagnostic is complete rather than dropping the co-offenders.
+          throw QueryCompilationErrors.invalidPythonAggregatePlacementError(
+            (incrementalNames ++ pandasUDFNames).distinct)
+        }
+        throw QueryCompilationErrors.invalidPandasUDFPlacementError(pandasUDFNames.distinct)
 
       case _ => Nil
     }
@@ -793,6 +857,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           eventTimeWatermarkForEviction = None,
           planLater(child),
           isStreaming = true,
+          isRealTimeMode = SparkStrategies.isRealTimeMode(plan),
           hasInitialState,
           initialStateGroupingAttrs,
           initialStateDataAttrs,
@@ -862,10 +927,13 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
    */
   object PythonEvals extends Strategy {
     override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-      case ArrowEvalPython(udfs, output, child, evalType) =>
-        ArrowEvalPythonExec(udfs, output, planLater(child), evalType) :: Nil
-      case BatchEvalPython(udfs, output, child) =>
-        BatchEvalPythonExec(udfs, output, planLater(child)) :: Nil
+      case ArrowEvalPython(
+          udfs, requiredChildOutput, resultAttrs, child, evalType, evalCondition) =>
+        ArrowEvalPythonExec(udfs, requiredChildOutput, resultAttrs, planLater(child), evalType,
+          evalCondition)(conf.arrowPySparkUDFColumnarInputEnabled) :: Nil
+      case BatchEvalPython(udfs, requiredChildOutput, resultAttrs, child, evalCondition) =>
+        BatchEvalPythonExec(udfs, requiredChildOutput, resultAttrs, planLater(child),
+          evalCondition) :: Nil
       case BatchEvalPythonUDTF(udtf, requiredChildOutput, resultAttrs, child) =>
         BatchEvalPythonUDTFExec(udtf, requiredChildOutput, resultAttrs, planLater(child)) :: Nil
       case ArrowEvalPythonUDTF(udtf, requiredChildOutput, resultAttrs, child, evalType) =>
@@ -896,7 +964,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case cmv: CreateMaterializedViewAsSelect =>
         throw QueryCompilationErrors.unsupportedCreatePipelineDatasetQueryExecutionError(
             pipelineDatasetType = "MATERIALIZED VIEW")
-      case cst: CreateStreamingTableAsSelect =>
+      case _: CreateStreamingTableAsSelect | _: CreateStreamingTable |
+          _: CreateStreamingTableAutoCdc =>
         throw QueryCompilationErrors.unsupportedCreatePipelineDatasetQueryExecutionError(
             pipelineDatasetType = "STREAMING TABLE")
       case _ => Nil
@@ -933,29 +1002,16 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case logical.ResolvedHint(child, hints) =>
         throw SparkException.internalError(
           "ResolvedHint operator should have been replaced by join hint in the optimizer")
-      case Deduplicate(_, child) if !child.isStreaming =>
+      case Deduplicate(_, child, _) if !child.isStreaming =>
         throw SparkException.internalError(
           "Deduplicate operator for non streaming data source should have been replaced " +
             "by aggregate in the optimizer")
-
       case logical.DeserializeToObject(deserializer, objAttr, child) =>
         execution.DeserializeToObjectExec(deserializer, objAttr, planLater(child)) :: Nil
       case logical.SerializeFromObject(serializer, child) =>
         execution.SerializeFromObjectExec(serializer, planLater(child)) :: Nil
       case logical.MapPartitions(f, objAttr, child) =>
         execution.MapPartitionsExec(f, objAttr, planLater(child)) :: Nil
-      case logical.MapPartitionsInR(f, p, b, is, os, objAttr, child) =>
-        execution.MapPartitionsExec(
-          execution.r.MapPartitionsRWrapper(f, p, b, is, os), objAttr, planLater(child)) :: Nil
-      case logical.FlatMapGroupsInR(f, p, b, is, os, key, value, grouping, data, objAttr, child) =>
-        execution.FlatMapGroupsInRExec(f, p, b, is, os, key, value, grouping,
-          data, objAttr, planLater(child)) :: Nil
-      case logical.FlatMapGroupsInRWithArrow(f, p, b, is, ot, key, grouping, child) =>
-        execution.FlatMapGroupsInRWithArrowExec(
-          f, p, b, is, ot, key, grouping, planLater(child)) :: Nil
-      case logical.MapPartitionsInRWithArrow(f, p, b, is, ot, child) =>
-        execution.MapPartitionsInRWithArrowExec(
-          f, p, b, is, ot, planLater(child)) :: Nil
       case logical.FlatMapGroupsInPandas(grouping, func, output, child) =>
         execution.python.FlatMapGroupsInPandasExec(grouping, func, output, planLater(child)) :: Nil
       case logical.FlatMapGroupsInArrow(grouping, func, output, child) =>
@@ -972,6 +1028,13 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.python.MapInPandasExec(func, output, planLater(child), isBarrier, profile) :: Nil
       case logical.MapInArrow(func, output, child, isBarrier, profile) =>
         execution.python.MapInArrowExec(func, output, planLater(child), isBarrier, profile) :: Nil
+      case logical.ExecuteExternalUDF(udf, resultAttr, child, evalCondition) =>
+        execution.externalUDF.ExecuteExternalUDFExec(
+          udf, resultAttr, planLater(child), evalCondition) :: Nil
+      case logical.MapPartitionsExternalUDF(
+          functionExpr, isBarrier, profile, child) =>
+        execution.externalUDF.MapPartitionsExternalUDFExec(
+          functionExpr, isBarrier, profile, planLater(child)) :: Nil
       case logical.AttachDistributedSequence(attr, child, cache) =>
         execution.python.AttachDistributedSequenceExec(attr, planLater(child), cache) :: Nil
       case logical.PythonWorkerLogs(jsonAttr) =>
@@ -1024,6 +1087,38 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           f, key, lObj, rObj, lGroup, rGroup, lAttr, rAttr, lOrder, rOrder, oAttr,
           planLater(left), planLater(right)) :: Nil
 
+      case r: logical.CTEReuseRelation =>
+        // Plan the shared subplan eagerly rather than using planLater, because
+        // CTEReuseExchange is a LeafExecNode whose subplan is not visible via
+        // children. QueryPlanner.collectPlaceholders would never find a PlanLater
+        // inside the subplan, leaving it unresolved.
+        //
+        // sharedSubplan is a plan-reuse RepartitionByExpression wrapping the CTE body; the
+        // RepartitionByExpression strategy already stamps it as a ShuffleExchangeExec with a
+        // LOCAL_SHUFFLE_FOR_CTE origin (a reuse boundary via `isCreatedForSubplanReuse` for
+        // EnsureRequirements, the AQE-off unwrap path, and VerifyCTEReuse). Deriving the origin
+        // from the logical node keeps it across AQE re-planning. We use this shuffle directly
+        // instead of adding a separate exchange -- the Repartition serves as the logical plan for
+        // the inner AQE, enabling correct re-optimization (broadcast stages are findable as
+        // descendants, and re-planning preserves the root exchange).
+        //
+        // sharedSubplan is not a child, so the clone that QueryExecution takes before planning
+        // does not copy it: every planning of this reference (the main query, a dynamic-pruning
+        // build side, a nested reference) would see the object the optimized plan holds, and the
+        // inner AQE re-optimizes its logical link on another thread. Plan a private clone instead,
+        // which keeps the canonical form.
+        val subplan = r.sharedSubplan.clone()
+        val physicalSubplan = SparkStrategies.this.plan(subplan).next()
+        val shuffle = physicalSubplan match {
+          case s: ShuffleExchangeExec => s
+          case other =>
+            throw SparkException.internalError(
+              s"Planning CTEReuseRelation(cteId=${r.cteId}) sharedSubplan was expected to " +
+                s"produce a ShuffleExchangeExec, but got ${other.getClass.getSimpleName}:\n" +
+                other.treeString)
+        }
+        CTEReuseExchange(r.cteId, shuffle) :: Nil
+
       case r @ logical.Repartition(numPartitions, shuffle, child) =>
         if (shuffle) {
           ShuffleExchangeExec(r.partitioning, planLater(child), REPARTITION_BY_NUM) :: Nil
@@ -1039,7 +1134,9 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case f: logical.TypedFilter =>
         execution.FilterExec(f.typedCondition(f.deserializer), planLater(f.child)) :: Nil
       case e @ logical.Expand(_, _, child) =>
-        execution.ExpandExec(e.projections, e.output, planLater(child)) :: Nil
+        val useSingleTask = e.getTagValue(
+          datasources.MarkSingleTaskExecution.markTag).getOrElse(false)
+        execution.ExpandExec(e.projections, e.output, planLater(child), useSingleTask) :: Nil
       case logical.Sample(lb, ub, withReplacement, seed, child, sampleMethod) =>
         if (sampleMethod == logical.SampleMethod.System) {
           // V2ScanRelationPushDown is non-excludable and always handles SYSTEM samples
@@ -1049,8 +1146,10 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
             "TABLESAMPLE SYSTEM node was not properly handled by V2ScanRelationPushDown.")
         }
         execution.SampleExec(lb, ub, withReplacement, seed, planLater(child)) :: Nil
-      case logical.LocalRelation(output, data, _, stream) =>
-        LocalTableScanExec(output, data, stream) :: Nil
+      case r @ logical.LocalRelation(output, data, _, stream) =>
+        val useSingleTask = r.getTagValue(
+          datasources.MarkSingleTaskExecution.markTag).getOrElse(false)
+        LocalTableScanExec(output, data, stream, useSingleTask) :: Nil
       case logical.EmptyRelation(l) => EmptyRelationExec(l) :: Nil
       case CommandResult(output, _, plan, data) => CommandResultExec(output, plan, data) :: Nil
       // We should match the combination of limit and offset first, to get the optimal physical
@@ -1066,12 +1165,20 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         execution.LocalLimitExec(limit, planLater(child)) :: Nil
       case logical.GlobalLimit(IntegerLiteral(limit), child) =>
         execution.GlobalLimitExec(limit, planLater(child)) :: Nil
+      case logical.Offset(IntegerLiteral(0), child) =>
+        // OFFSET 0 is a no-op; see the note in SpecialLimits. Excluding EliminateOffsets leaves
+        // the Offset node in place, so avoid building a GlobalLimitExec with no limit and a zero
+        // offset (which fails its assertion).
+        planLater(child) :: Nil
       case logical.Offset(IntegerLiteral(offset), child) =>
         GlobalLimitExec(child = planLater(child), offset = offset) :: Nil
       case union: logical.Union =>
         execution.UnionExec(union.children.map(planLater)) :: Nil
       case u @ logical.UnionLoop(id, anchor, recursion, _, limit, maxDepth) =>
         execution.UnionLoopExec(id, anchor, recursion, u.output, limit, maxDepth) :: Nil
+      case logical.Generate(_: GapFillRows, _, _, _, _, _) =>
+        // TODO(SPARK-62457): remove this case once GapFillRows and GapFillNeighbors can execute.
+        throw new SparkUnsupportedOperationException("UNSUPPORTED_FEATURE.GAP_FILL")
       case g @ logical.Generate(generator, _, outer, _, _, child) =>
         execution.GenerateExec(
           generator, g.requiredChildOutput, outer,
@@ -1081,7 +1188,12 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       case r: logical.Range =>
         execution.RangeExec(r) :: Nil
       case r: logical.RepartitionByExpression =>
-        val shuffleOrigin = if (r.partitionExpressions.isEmpty && r.optNumPartitions.isEmpty) {
+        val shuffleOrigin = if (r.isForPlanReuse) {
+          // A plan-reuse RepartitionByExpression backs guaranteed CTE reuse; deriving the origin
+          // from the logical node here (rather than stamping it post-planning) keeps it across
+          // AQE re-planning, so the shared root shuffle stays a protected reuse boundary.
+          LOCAL_SHUFFLE_FOR_CTE(r.repartitionId)
+        } else if (r.partitionExpressions.isEmpty && r.optNumPartitions.isEmpty) {
           REBALANCE_PARTITIONS_BY_NONE
         } else if (r.optNumPartitions.isEmpty) {
           REPARTITION_BY_COL
@@ -1117,6 +1229,17 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           staticPartitions) :: Nil
       case MultiResult(children) =>
         MultiResultExec(children.map(planLater)) :: Nil
+      case b: logical.BinBy =>
+        execution.BinByExec(
+          binWidthMicros = b.binWidthMicros,
+          originMicros = b.originMicros,
+          rangeStart = b.rangeStart,
+          rangeEnd = b.rangeEnd,
+          distributeColumns = b.distributeColumns,
+          scaledDistributeColumns = b.scaledDistributeColumns,
+          appendedAttributes = b.appendedAttributes,
+          timeZoneId = b.timeZoneId,
+          child = planLater(b.child)) :: Nil
       case _ => Nil
     }
   }
@@ -1130,12 +1253,35 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
       // Check specific types before NamedRelation since they extend it
       case DataSourceV2Relation(_, _, catalog, Some(ident), _, _) =>
         (catalog.map(_.name()).toSeq ++ ident.asMultipartIdentifier).mkString(".")
-      case LogicalRelation(_, _, Some(catalogTable), _, _) =>
-        catalogTable.identifier.unquotedString
+      case LogicalRelation(_, _, Some(catalogTable), _, _, _) =>
+        catalogTable.fullIdent.quoted
       case r: NamedRelation =>
         r.name
+      case p @ Project(projectList, child) if p.output.map(_.name) == child.output.map(_.name) &&
+          projectList.forall {
+            case _: Attribute => true
+            case Alias(CharVarcharUtils.ReadSidePaddingOrCheck(a: Attribute, _, _), name) =>
+              a.name == name
+            case _ => false
+          } =>
+        extractTableNameForError(child)
       case _ =>
         "unknown"
+    }
+  }
+}
+
+object SparkStrategies {
+  /**
+   * Whether this plan reads a streaming source in Real-Time Mode, which is the case when the
+   * relation carries a real-time mode duration -- the same signal that decides whether to plan
+   * a [[org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec]] for it.
+   */
+  private[sql] def isRealTimeMode(plan: LogicalPlan): Boolean = {
+    plan.collectLeaves().exists {
+      case s: StreamingDataSourceV2ScanRelation =>
+        s.relation.realTimeModeDuration.isDefined
+      case _ => false
     }
   }
 }

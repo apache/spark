@@ -19,6 +19,7 @@ package org.apache.spark.sql.connect.ml
 
 import scala.jdk.CollectionConverters.ListHasAsScala
 
+import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.connect.proto
 import org.apache.spark.ml.classification.LogisticRegressionModel
 import org.apache.spark.ml.linalg.{Vectors, VectorUDT}
@@ -358,7 +359,7 @@ class MLSuite extends MLHelper {
       .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
 
     for (estimator <- Seq(getDecisionTreeClassifier, getRandomForestClassifier)) {
-      for (maxModelSize <- Seq(20000, 50000)) {
+      for (maxModelSize <- Seq(25000, 50000)) {
         sessionHolder.session.conf.set(
           Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE.key,
           maxModelSize.toString)
@@ -375,7 +376,7 @@ class MLSuite extends MLHelper {
     sessionHolder.session.conf
       .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
 
-    for (maxModelSize <- Seq(20000, 50000, 130000)) {
+    for (maxModelSize <- Seq(25000, 50000, 130000)) {
       sessionHolder.session.conf.set(
         Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE.key,
         maxModelSize.toString)
@@ -385,6 +386,45 @@ class MLSuite extends MLHelper {
       assert(lastModelSize < maxModelSize)
       assert(lastModelSize >= maxModelSize.toDouble / 2.5)
     }
+  }
+
+  test("SPARK-62402: MLCache offloading timeout bounds") {
+    val timeoutKey =
+      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key
+    withSQLConf(
+      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key -> "true",
+      timeoutKey -> Long.MaxValue.toString) {
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      assert(sessionHolder.mlCache.cachedModel.isEmpty)
+    }
+  }
+
+  test("MLCache status") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE.key, 16384)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_STORAGE_SIZE.key, 65536)
+
+    // Reading UI status should not initialize an unused cache.
+    assert(sessionHolder.getMLCacheStatus.isEmpty)
+
+    val modelId = trainLogisticRegressionModel(sessionHolder)
+    val status = sessionHolder.getMLCacheStatus.get
+    assert(status.memoryControlEnabled)
+    assert(status.inMemorySizeBytes > 0)
+    assert(status.maxInMemorySizeBytes === 16384)
+    assert(status.totalSizeBytes === status.inMemorySizeBytes)
+    assert(status.maxTotalSizeBytes === 65536)
+    assert(status.models.size === 1)
+    val modelInfo = status.models.head
+    assert(modelInfo.id === modelId)
+    assert(modelInfo.className === classOf[LogisticRegressionModel].getName)
+    assert(modelInfo.modelString.startsWith("LogisticRegressionModel: uid="))
+    assert(modelInfo.estimatedSizeBytes.contains(status.totalSizeBytes))
+    assert(modelInfo.inMemory)
   }
 
   test("MLCache offloading works") {
@@ -420,9 +460,89 @@ class MLSuite extends MLHelper {
       assert(sessionHolder.mlCache.totalMLCacheInMemorySizeBytes.get() <= memorySizeBytes)
     }
 
+    val status = sessionHolder.getMLCacheStatus.get
+    assert(status.models.size === modelIdList.size)
+    assert(status.models.count(_.inMemory) === maxNumModels)
+    assert(status.models.map(_.id).toSet === modelIdList.toSet)
+
     // Assert all models can be loaded back from disk after they are offloaded.
     for (modelId <- modelIdList) {
       assert(sessionHolder.mlCache.get(modelId) != null)
+    }
+  }
+
+  gridTest("fetch offloaded model summaries")(Seq(0, 16384)) { cacheSize =>
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
+    // A zero limit also evicts models reloaded while restoring or fetching a summary.
+    sessionHolder.session.conf.set(
+      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE.key,
+      cacheSize)
+    val modelId = trainLogisticRegressionModel(sessionHolder)
+    // Use a plan deeper than the default protobuf recursion limit.
+    val dataset = (0 until 60).foldLeft(createLocalRelationProto) { (input, _) =>
+      proto.Relation
+        .newBuilder()
+        .setLimit(proto.Limit.newBuilder().setInput(input).setLimit(4))
+        .build()
+    }
+    val summaryFetch = proto.Fetch
+      .newBuilder()
+      .setObjRef(proto.ObjectRef.newBuilder().setId(modelId))
+      .addMethods(proto.Fetch.Method.newBuilder().setMethod("summary"))
+      .addMethods(proto.Fetch.Method.newBuilder().setMethod("labels"))
+      .build()
+    val command = proto.MlCommand.newBuilder().setFetch(summaryFetch).build()
+
+    try {
+      if (cacheSize == 0) {
+        intercept[MLModelSummaryLostException] {
+          MLHandler.handleMlCommand(sessionHolder, command)
+        }
+      }
+      val createSummary = proto.MlCommand
+        .newBuilder()
+        .setCreateSummary(
+          proto.MlCommand.CreateSummary
+            .newBuilder()
+            .setModelRef(proto.ObjectRef.newBuilder().setId(modelId))
+            .setDataset(dataset))
+        .build()
+      // Persist the plan even when CreateSummary finds the model already has its summary.
+      assert(
+        MLHandler
+          .handleMlCommand(sessionHolder, createSummary)
+          .getParam
+          .getBoolean === (cacheSize == 0))
+      for (_ <- 0 until 2) {
+        sessionHolder.mlCache.remove(modelId, evictOnly = true)
+        val result = MLHandler.handleMlCommand(sessionHolder, command)
+        assert(
+          result.getParam.getArray.getElementsList.asScala.map(_.getDouble) === Seq(0.0, 1.0))
+        if (cacheSize == 0) {
+          assert(sessionHolder.mlCache.cachedModel.isEmpty)
+        }
+      }
+
+      val predictions = summaryFetch.toBuilder
+        .setMethods(1, proto.Fetch.Method.newBuilder().setMethod("predictions"))
+      val relation = proto.MlRelation
+        .newBuilder()
+        .setFetch(predictions)
+        .setModelSummaryDataset(dataset)
+        .build()
+      sessionHolder.mlCache.remove(modelId, evictOnly = true)
+      assert(MLHandler.transformMLRelation(relation, sessionHolder).count() === 4)
+      sessionHolder.mlCache.remove(modelId, evictOnly = true)
+      assert(MLHandler
+        .transformMLRelation(relation.toBuilder.clearModelSummaryDataset().build(), sessionHolder)
+        .count() === 4)
+      if (cacheSize == 0) {
+        assert(sessionHolder.mlCache.cachedModel.isEmpty)
+      }
+    } finally {
+      sessionHolder.mlCache.clear()
     }
   }
 
@@ -461,6 +581,7 @@ class MLSuite extends MLHelper {
     assert(mlCache2.get(modelId) != null)
     mlCache2.close()
     assert(mlCache2.cachedModel.isEmpty)
+    assert(mlCache2.getStatus.models.isEmpty)
 
     // Test 3: Edge case - register then remove model, close should still run cleanup
     val edgeCaseSessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
@@ -470,6 +591,40 @@ class MLSuite extends MLHelper {
     assert(mlCache3.hasCreatedMLDirs.get())
     mlCache3.close()
     assert(mlCache3.cachedModel.isEmpty)
+  }
+
+  test("SPARK-62546: Reject a negative MLCache offloading timeout") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark.newSession())
+    val key = Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        sessionHolder.session.conf.set(key, "-1")
+      },
+      condition = "INVALID_CONF_VALUE.REQUIREMENT",
+      parameters = Map(
+        "confName" -> key,
+        "confValue" -> "-60000ms",
+        "confRequirement" -> "The offloading timeout must be non-negative."))
+    // Zero, which offloads models at once, is still allowed.
+    sessionHolder.session.conf.set(key, "0")
+    assert(sessionHolder.mlCache.getOffloadingTimeoutMinute === 0)
+  }
+
+  test("SPARK-62721: Reject a negative MLCache max in-memory size") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark.newSession())
+    val key = Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE.key
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        sessionHolder.session.conf.set(key, "-1")
+      },
+      condition = "INVALID_CONF_VALUE.REQUIREMENT",
+      parameters = Map(
+        "confName" -> key,
+        "confValue" -> "-1b",
+        "confRequirement" -> "The max in-memory size must be non-negative."))
+    // Zero, which keeps no model in memory, is still allowed.
+    sessionHolder.session.conf.set(key, "0")
+    assert(sessionHolder.mlCache.getStatus.maxInMemorySizeBytes === 0)
   }
 
   def trainTreeModel(

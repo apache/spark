@@ -20,21 +20,23 @@ import shutil
 import string
 import sys
 import tempfile
-
 import unittest
 from decimal import Decimal
 
-from pyspark.sql.streaming.state import GroupStateTimeout, GroupState
+from pyspark.sql.streaming.state import GroupState, GroupStateTimeout
 from pyspark.sql.types import (
-    LongType,
-    StringType,
-    StructType,
-    StructField,
-    Row,
     DecimalType,
+    FileRef,
+    FileType,
+    LongType,
+    Row,
+    StringType,
+    StructField,
+    StructType,
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import (
+    assertDataFrameEqual,
     eventually,
     have_pandas,
     have_pyarrow,
@@ -94,10 +96,14 @@ class GroupedApplyInPandasWithStateTestsMixin:
             .start()
         )
 
-        self.assertEqual(q.name, "this_query")
-        self.assertTrue(q.isActive)
-        q.processAllAvailable()
-        self.assertTrue(q.exception() is None)
+        try:
+            self.assertEqual(q.name, "this_query")
+            self.assertTrue(q.isActive)
+            q.processAllAvailable()
+            self.assertTrue(q.exception() is None)
+        finally:
+            q.stop()
+            shutil.rmtree(input_path, ignore_errors=True)
 
     def test_apply_in_pandas_with_state_basic(self):
         def func(key, pdf_iter, state):
@@ -194,6 +200,30 @@ class GroupedApplyInPandasWithStateTestsMixin:
             assert set(batch_df.sort("key").collect()) == {Row(key=None, countAsString="1")}
 
         self._test_apply_in_pandas_with_state_basic(func, check_results)
+
+    def test_apply_in_pandas_with_state_output_batch_slicing(self):
+        # The worker packs the data rows (5 per group) and state rows (1 per group) of the groups
+        # in a partition into one output batch. Its data and state counts cover the whole batch,
+        # so it must not be sliced by the configs below.
+        def func(key, pdf_iter, state):
+            state.update((1,))
+            yield pd.DataFrame(
+                {"key": [f"{key[0]}_{i}" for i in range(5)], "countAsString": list("01234")}
+            )
+
+        expected = [
+            Row(key=f"{k}_{i}", countAsString=str(i)) for k in ["hello", "this"] for i in range(5)
+        ]
+
+        def check_results(batch_df, _):
+            assertDataFrameEqual(batch_df, expected)
+
+        for conf in [
+            {"spark.sql.execution.arrow.maxRecordsPerOutputBatch": "3"},
+            {"spark.sql.execution.arrow.maxBytesPerOutputBatch": "3"},
+        ]:
+            with self.subTest(conf=conf), self.sql_conf(conf):
+                self._test_apply_in_pandas_with_state_basic(func, check_results)
 
     def test_apply_in_pandas_with_state_python_worker_random_failure(self):
         input_path = tempfile.mkdtemp()
@@ -336,6 +366,84 @@ class GroupedApplyInPandasWithStateTestsMixin:
             {"spark.sql.execution.pythonUDF.pandas.intToDecimalCoercionEnabled": True}
         ):
             self._test_apply_in_pandas_with_state_basic(func, check_results, output_type)
+
+    def _run_file_query(self, func, output_type, input_has_file):
+        """Runs `func` over two keys and returns the rows of the memory sink, sorted by key."""
+        input_path = tempfile.mkdtemp()
+        with open(input_path + "/text-test.txt", "w") as fw:
+            fw.write("a\nb\n")
+        df = self.spark.readStream.format("text").load(input_path)
+        if input_has_file:
+            df = df.selectExpr(
+                "value AS k",
+                "CAST(named_struct('uri', concat('s3://b/', value), 'offset', CAST(1 AS BIGINT), "
+                "'size', CAST(10 AS BIGINT), 'content_type', 'text/plain', "
+                "'checksum', 'MD5:abc') AS FILE) AS f",
+            )
+        else:
+            df = df.selectExpr("value AS k")
+        name = "file_out_" + str(abs(hash(input_path)))
+        q = (
+            df.groupBy("k")
+            .applyInPandasWithState(
+                func,
+                output_type,
+                StructType([StructField("c", LongType())]),
+                "Update",
+                GroupStateTimeout.NoTimeout,
+            )
+            .writeStream.queryName(name)
+            .format("memory")
+            .outputMode("update")
+            .start()
+        )
+        try:
+            q.processAllAvailable()
+            self.assertIsNone(q.exception())
+            return self.spark.table(name).sort("k").collect()
+        finally:
+            q.stop()
+            shutil.rmtree(input_path, ignore_errors=True)
+
+    def test_apply_in_pandas_with_state_file_in_input(self):
+        def func(key, pdf_iter, state):
+            for pdf in pdf_iter:
+                v = pdf["f"].iloc[0]
+                yield pd.DataFrame({"k": [key[0]], "t": [type(v).__name__], "r": [repr(v)]})
+
+        with self.sql_conf({"spark.sql.fileType.enabled": True}):
+            rows = self._run_file_query(func, "k string, t string, r string", True)
+        expected = [
+            (k, "FileRef", repr(FileRef("s3://b/" + k, 1, 10, "text/plain", "MD5:abc")))
+            for k in ["a", "b"]
+        ]
+        self.assertEqual([tuple(r) for r in rows], expected)
+
+    def test_apply_in_pandas_with_state_file_in_output(self):
+        ref = FileRef("s3://x/y", 0, 5, "t", "MD5:z")
+        as_dict = {
+            "uri": "s3://x/y",
+            "offset": 0,
+            "size": 5,
+            "content_type": "t",
+            "checksum": "MD5:z",
+        }
+        for file_type in [FileType(), FileType.external()]:
+            for value in [ref, as_dict]:
+
+                def func(key, pdf_iter, state, value=value):
+                    for _ in pdf_iter:
+                        pass
+                    yield pd.DataFrame({"k": [key[0]], "f": [value]})
+
+                output_type = StructType(
+                    [StructField("k", StringType()), StructField("f", file_type)]
+                )
+                with self.subTest(file_type=file_type, value=type(value).__name__):
+                    with self.sql_conf({"spark.sql.fileType.enabled": True}):
+                        rows = self._run_file_query(func, output_type, False)
+                    self.assertEqual([tuple(r) for r in rows], [("a", ref), ("b", ref)])
+                    self.assertEqual(rows[0].f.uri, "s3://x/y")
 
 
 class GroupedApplyInPandasWithStateTests(

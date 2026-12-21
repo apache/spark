@@ -26,7 +26,6 @@ import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Random, Success, Try}
 
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
-import org.apache.spark.internal.config.ConfigBindingPolicy
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst._
 import org.apache.spark.sql.catalyst.analysis.resolver.{
@@ -44,26 +43,27 @@ import org.apache.spark.sql.catalyst.optimizer.OptimizeUpdateFields
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.catalyst.trees.AlwaysProcess
+import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, Origin}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, trimTempResolvedColumn}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
-import org.apache.spark.sql.connector.catalog._
+// `View` is excluded to avoid clashing with the logical-plan `View` imported via
+// `org.apache.spark.sql.catalyst.plans.logical._`.
+import org.apache.spark.sql.connector.catalog.{View => _, _}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-import org.apache.spark.sql.connector.catalog.TableChange.{After, ColumnPosition}
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter, UnboundProcedure}
-import org.apache.spark.sql.connector.expressions.{FieldReference, IdentityTransform}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.SQLConf.{PartitionOverwriteMode, StoreAssignmentPolicy}
-import org.apache.spark.sql.internal.connector.V1Function
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
+import org.apache.spark.sql.metricview.logical.MetricViewPlaceholder
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.VersionUtils
 
 /**
  * A trivial [[Analyzer]] with a dummy [[SessionCatalog]] and
@@ -74,7 +74,7 @@ import org.apache.spark.util.ArrayImplicits._
  * functions.
  */
 object SimpleAnalyzer extends Analyzer(
-  new CatalogManager(
+  new DefaultCatalogManager(
     FakeV2SessionCatalog,
     new SessionCatalog(
       new InMemoryCatalog,
@@ -128,9 +128,19 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param nestedViewDepth The nested depth in the view resolution, this enables us to limit the
  *                        depth of nested views.
  * @param maxNestedViewDepth The maximum allowed depth of nested view resolution.
- * @param relationCache A mapping from qualified table names and time travel spec to resolved
- *                      relations. This can ensure that the table is resolved only once if a table
- *                      is used multiple times in a query.
+ * @param relationCache A mapping from (qualified table name, time travel spec, options) to
+ *                      resolved relations. This can ensure that the table is resolved only once if
+ *                      a table is used multiple times in a query with the same options.
+ * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
+ *                   concrete tables. This pins one table state while allowing references to keep
+ *                   different read-specific options.
+ * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
+ *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
+ *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
+ *                    that a later reference under other CHAR/VARCHAR settings is re-typed without
+ *                    loading the view from its catalog again.
+ * @param changelogCache A mapping from (catalog, identifier, changelog context, state options) to
+ *                       changelog metadata. References retain their own scan options.
  * @param referredTempViewNames All the temp view names referred by the current view we are
  *                              resolving. It's used to make sure the relation resolution is
  *                              consistent between view creation and view resolution. For example,
@@ -150,17 +160,80 @@ case class AnalysisContext(
     resolutionPathEntries: Option[Seq[Seq[String]]] = None,
     nestedViewDepth: Int = 0,
     maxNestedViewDepth: Int = -1,
-    relationCache: mutable.Map[(Seq[String], Option[TimeTravelSpec]), LogicalPlan] =
-      mutable.Map.empty,
+    relationCache: mutable.Map[RelationCacheKey, LogicalPlan] = mutable.Map.empty,
+    tableCache: mutable.Map[TableCacheKey, Table] = mutable.Map.empty,
+    v2ViewCache: mutable.Map[RelationCacheKey, CachedV2View] = mutable.Map.empty,
+    changelogCache: mutable.Map[ChangelogCacheKey, ChangelogTable] = mutable.Map.empty,
     referredTempViewNames: Seq[Seq[String]] = Seq.empty,
     // 1. If we are resolving a view, this field will be restored from the view metadata,
     //    by calling `AnalysisContext.withAnalysisContext(viewDesc)`.
     // 2. If we are not resolving a view, this field will be updated everytime the analyzer
     //    lookup a temporary function. And export to the view metadata.
     referredTempFunctionNames: mutable.Set[String] = mutable.Set.empty,
+    // The temporary functions that resolution built in this analysis, including in the SQL
+    // functions it expands but not in views. Unlike `referredTempFunctionNames`, a lookup that only
+    // checks whether a function exists does not add to it. A persistent SQL function rejects them
+    // unless `spark.sql.legacy.allowTempFunctionInPersistedSQLFunction` is set. Insertion order
+    // keeps the name the error reports deterministic.
+    boundTempFunctionNames: mutable.Set[String] = mutable.LinkedHashSet.empty,
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
+    // The temporary variables that the analyzed plan does not mention: those that an IDENTIFIER
+    // clause reads, which `ResolveIdentifierClause` records only in fixed-point analysis, like
+    // `referredTempFunctionNames`, those that a GAP FILL clause value reads, which `ResolveGapFill`
+    // records because the generator holds most clause values as literals, and those whose missing
+    // optional field (`v.missing?`) resolved to NULL, which `VariableResolution` records. A
+    // temporary view, temporary ALTER VIEW, or CACHE TABLE AS SELECT stores the names in its
+    // metadata so they resolve when the stored view text is analyzed again. A persisted
+    // CREATE/ALTER VIEW instead rejects them. `ResolveIdentifierClause` rejects most IDENTIFIER
+    // clause variables while resolving the body, and persisted-view validation rejects the others,
+    // such as a GAP FILL or `v.missing?` variable or an IDENTIFIER nested in a scalar subquery:
+    // `verifyTemporaryObjectsNotExists`, which the v1 runnable commands call while executing and
+    // the v2 commands reach during analysis via `CheckViewReferences`. When
+    // `spark.sql.legacy.allowSessionVariableInPersistedView` is set,
+    // the persisted paths simply discard the set. SQL function creation consumes it the same way
+    // (SPARK-59970): a persistent function rejects the names, or discards them under the legacy
+    // flag, and a temporary function stores them as informational metadata in its
+    // `referredTempVariableNames` property. The single-pass resolver analyzes none of the commands
+    // that consume the set. LinkedHashSet keeps
+    // insertion order so the recorded names (and any error naming them) are deterministic when more
+    // than one variable is read via an IDENTIFIER clause.
+    referredTempVariableNamesUnderIdentifier: mutable.Set[Seq[String]] =
+      mutable.LinkedHashSet.empty,
+    // Whether a SQL function expanded during this analysis shares the accumulator above with the
+    // enclosing object. A view or CACHE TABLE AS SELECT body owns the dependencies of every
+    // function it expands (functions persist no IDENTIFIER-variable metadata of their own that is
+    // consulted on resolution), so they share. A SQL function body being created does not: a
+    // variable that an already existing function reads is that function's dependency, and
+    // attributing it to the new function would reject or record it there. See SPARK-59970.
+    shareIdentifierVariablesWithNestedSQLFunctions: Boolean = true,
     outerPlan: Option[LogicalPlan] = None,
+    // Whether the plan under analysis is the plan of a subquery expression, see `withOuterPlan`.
+    // The analysis of the query around the subquery resolves its optional references (`x?`), see
+    // `ResolveOptionalReferences`. The body of a SQL function that the subquery calls is not such
+    // a plan, also when it resolves names against `outerPlan`.
+    isSubqueryPlan: Boolean = false,
     collation: Option[String] = None,
+    // Whether the plan under analysis defines a view, i.e. stores the text of a query that is
+    // analyzed again when the view is read: CREATE VIEW, ALTER VIEW ... AS, and CACHE TABLE ...
+    // AS SELECT, see `AnalysisContext.definesView`. Optional references (`x?`) resolve the query,
+    // including the bodies of the SQL functions that it calls, the way the stored text will
+    // resolve, so that a definition that cannot be read fails when the view is created. Also set
+    // while the session disables optional references, because a SQL function that the query calls
+    // keeps the setting with which it was created.
+    isViewDefinition: Boolean = false,
+    // Whether the plan under analysis is the body of a persistent SQL function, when it is called
+    // or created. Its optional references (`x?`) do not resolve to the session or SQL script
+    // variables of the caller, and a label of the caller does not qualify them, because a
+    // persistent function cannot depend on temporary objects: such a reference means the same
+    // at every call as when the function was created, as in a persistent view, and a dependency
+    // on a label fails at CREATE FUNCTION. See `VariableResolution.resolveMultipartName` and
+    // `ResolveOptionalReferences`.
+    isPersistentSQLFunctionBody: Boolean = false,
+    // The origins of the optional references (`x?`) of the plan under analysis that this analysis
+    // resolved to NULL, in the order of `OptionalReferences.nullReference`. The contexts of
+    // subqueries share them. A view or SQL function body gets its own, because its optional
+    // references are not a part of the plan that reads it.
+    nullReferenceOrigins: mutable.Buffer[Origin] = mutable.ArrayBuffer.empty,
 
     /**
      * This is a bridge state between this fixed-point [[Analyzer]] and a single-pass [[Resolver]].
@@ -179,6 +252,36 @@ case class AnalysisContext(
 
     def getSinglePassResolverBridgeState: Option[AnalyzerBridgeState] =
       singlePassResolverBridgeState
+
+    /**
+     * Per-pass memo of the SQL resolution search path (SPARK-57758). Function resolution computes
+     * the ordered path once per analysis pass and reuses it for every [[UnresolvedFunction]],
+     * instead of rebuilding and re-iterating it per node -- the cost that, under Spark Connect's
+     * repeated re-analysis of the growing plan, scaled with plan size x analyze calls.
+     *
+     * The memo lives on the context so it shares the context's per-pass lifetime. `SET PATH` /
+     * `USE` / conf changes all produce a fresh context ([[reset]], [[withNewAnalysisContext]], or
+     * the `copy` / construction for a view or SQL-function body), and a body-level field is not
+     * carried over by `copy`, so a new pass automatically starts with an empty memo and the memo is
+     * collected with the context. It is therefore safe without an identity key or weak reference,
+     * but only for values derived from this context's immutable fields (the path derives from
+     * `resolutionPathEntries` / `catalogAndNamespace`); never memoize anything derived from the
+     * mutable fields above (`relationCache`, `referredTempFunctionNames`, ...).
+     *
+     * INVARIANT: keep this a body `var`, never a constructor parameter. `.copy()` (used by
+     * `withAnalysisContext(function)` and `withOuterPlan`) deliberately does not carry a body
+     * field, which is what gives a SQL-function-body / outer-plan context a fresh memo. Promoting
+     * it to a parameter would copy a stale path across that boundary and silently mis-resolve
+     * (SECTION 17f of `FunctionQualificationSuite` is the regression guard).
+     */
+    private var resolutionPathMemo: Seq[Seq[String]] = _
+
+    def memoizedResolutionPath(compute: => Seq[Seq[String]]): Seq[Seq[String]] = {
+      if (resolutionPathMemo == null) {
+        resolutionPathMemo = compute
+      }
+      resolutionPathMemo
+    }
 }
 
 object AnalysisContext {
@@ -216,12 +319,20 @@ object AnalysisContext {
       nestedViewDepth = originContext.nestedViewDepth + 1,
       maxNestedViewDepth = maxNestedViewDepth,
       relationCache = originContext.relationCache,
+      tableCache = originContext.tableCache,
+      v2ViewCache = originContext.v2ViewCache,
+      changelogCache = originContext.changelogCache,
       referredTempViewNames = viewDesc.viewReferredTempViewNames,
       referredTempFunctionNames = mutable.Set(viewDesc.viewReferredTempFunctionNames: _*),
       referredTempVariableNames = viewDesc.viewReferredTempVariableNames,
+      // Reset rather than share: a temporary nested view records its own IDENTIFIER-clause
+      // variables in its own metadata, and a persisted one does not carry them at all, so in
+      // neither case may they be attributed to the object whose creation is driving this analysis.
+      referredTempVariableNamesUnderIdentifier = mutable.LinkedHashSet.empty,
       collation = viewDesc.collation)
+    context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
     set(context)
-    try f finally { set(originContext) }
+    try withoutSuppliedObjects(f) finally { set(originContext) }
   }
 
   def withAnalysisContext[A](function: SQLFunction)(f: => A): A = {
@@ -231,9 +342,54 @@ object AnalysisContext {
       resolutionPathEntries = function.functionStoredResolutionPath
         .map(CatalogManager.deserializePathEntriesOrFail(
           _, "SQL function", function.name.unquotedString)),
-      collation = function.collation)
+      // Unlike `withAnalysisContext(viewDesc)`, do NOT reset this accumulator by default. A SQL
+      // function has no IDENTIFIER-variable metadata of its own that is consulted on resolution, so
+      // a variable its body reads through an IDENTIFIER clause is part of the enclosing object's
+      // definition (e.g. the temporary view or CACHE TABLE AS SELECT that selects the function),
+      // and must be recorded there. Sharing the caller's set records it; a nested view, by
+      // contrast, stores its own and so is reset. The exception is a SQL function body under
+      // creation, which must not inherit the dependencies of the functions it calls; see
+      // `shareIdentifierVariablesWithNestedSQLFunctions`.
+      referredTempVariableNamesUnderIdentifier =
+        if (originContext.shareIdentifierVariablesWithNestedSQLFunctions) {
+          originContext.referredTempVariableNamesUnderIdentifier
+        } else {
+          mutable.LinkedHashSet.empty
+        },
+      // The body of a SQL function is not a part of the query that calls it. If the call is in a
+      // subquery, the body must not resolve its names as outer references of that query, unless
+      // the legacy conf restores that. Either way, the body is not the plan of the subquery.
+      outerPlan = if (
+        SQLConf.get.getConf(SQLConf.LEGACY_SQL_FUNCTION_BODY_RESOLVES_OUTER_REFERENCES)) {
+        originContext.outerPlan
+      } else {
+        None
+      },
+      isSubqueryPlan = false,
+      collation = function.collation,
+      // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
+      isPersistentSQLFunctionBody = function.name.database.nonEmpty,
+      nullReferenceOrigins = mutable.ArrayBuffer.empty)
     set(context)
-    try f finally { set(originContext) }
+    try withoutSuppliedObjects(f) finally { set(originContext) }
+  }
+
+  /**
+   * A stored view or SQL function body reads the objects it was defined over, so the relations
+   * and variables a caller supplies for its statement do not apply inside it.
+   */
+  private def withoutSuppliedObjects[A](f: => A): A = {
+    // With nothing supplied, the empty handles would install the state that is already in place.
+    if (SuppliedRelationRegistry.get().isEmpty && SuppliedVariableRegistry.get().isEmpty &&
+        !SuppliedLocalScopeRegistry.inScript) {
+      f
+    } else {
+      SuppliedRelationRegistry.create(Nil).runWith {
+        SuppliedVariableRegistry.create(Nil).runWith {
+          SuppliedLocalScopeRegistry.create(Nil).runWith(f)
+        }
+      }
+    }
   }
 
   def withNewAnalysisContext[A](f: => A): A = {
@@ -245,7 +401,49 @@ object AnalysisContext {
 
   def withOuterPlan[A](outerPlan: LogicalPlan)(f: => A): A = {
     val originContext = value.get()
-    val context = originContext.copy(isDefault = false, outerPlan = Some(outerPlan))
+    val context =
+      originContext.copy(isDefault = false, outerPlan = Some(outerPlan), isSubqueryPlan = true)
+    set(context)
+    try f finally { set(originContext) }
+  }
+
+  /**
+   * Returns true if `plan` defines a view, see `AnalysisContext.isViewDefinition`: if it has a
+   * [[DefinesView]] command or a plan that builds one, see [[DefinesView.BUILDER_TAG]].
+   */
+  def definesView(plan: LogicalPlan): Boolean =
+    plan.containsAnyPattern(COMMAND, PLAN_WITH_UNRESOLVED_IDENTIFIER) && plan.exists {
+      case _: DefinesView => true
+      case other => other.getTagValue(DefinesView.BUILDER_TAG).isDefined
+    }
+
+  /** Runs `f`, the analysis of a plan that defines a view, with `isViewDefinition` set. */
+  def withViewDefinition[A](f: => A): A = {
+    val originContext = value.get()
+    set(originContext.copy(isViewDefinition = true))
+    try f finally { set(originContext) }
+  }
+
+  /**
+   * Runs `f`, the analysis of the body of a SQL function that is being created, with
+   * `isPersistentSQLFunctionBody` set to `isPersistent`, so that the body resolves its optional
+   * references when it is created as it does when it is called.
+   */
+  def withPersistentSQLFunctionBody[A](isPersistent: Boolean)(f: => A): A = {
+    val originContext = value.get()
+    val context = originContext.copy(isPersistentSQLFunctionBody = isPersistent)
+    context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
+    set(context)
+    try f finally { set(originContext) }
+  }
+
+  /**
+   * Runs `f` with `shareIdentifierVariablesWithNestedSQLFunctions` set to `share`; see that field.
+   */
+  def withSharingIdentifierVariablesWithNestedSQLFunctions[A](share: Boolean)(f: => A): A = {
+    val originContext = value.get()
+    val context = originContext.copy(shareIdentifierVariablesWithNestedSQLFunctions = share)
+    context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
     set(context)
     try f finally { set(originContext) }
   }
@@ -254,46 +452,103 @@ object AnalysisContext {
 object Analyzer {
   // Configs with bindingPolicy SESSION or NOT_APPLICABLE are retained when resolving views and
   // SQL UDFs, so that their values propagate from the active session rather than falling back to
-  // Spark defaults. Note: configs defined in lazily-loaded modules (e.g., sql/hive) will only
-  // be included if their holding Scala object has been initialized before this set is computed.
+  // Spark defaults. Entries from lazily-loaded modules are recognized once registered.
   def retainResolutionConfigsForAnalysis(
       newConf: SQLConf,
       existingConf: SQLConf,
       createSparkVersion: String = ""): Unit = {
-    val retainedConfigKeys = SQLConf.getConfigEntries().asScala
-      .filter(entry =>
-        entry.bindingPolicy.contains(ConfigBindingPolicy.SESSION) ||
-        entry.bindingPolicy.contains(ConfigBindingPolicy.NOT_APPLICABLE))
-      .map(_.key)
-      .toSet
-
-    val retainedConfigs = existingConf.getAllConfs.filter { case (key, _) =>
-      retainedConfigKeys.contains(key) || key.startsWith("spark.sql.catalog.")
-    }
-
-    retainedConfigs.foreach { case (k, v) =>
-      newConf.settings.put(k, v)
+    // The retained configs are memoized on `existingConf` unless
+    // `ANALYZER_MEMOIZE_RETAINED_RESOLUTION_CONFIGS` is off, which recomputes them on every build.
+    if (existingConf.getConf(SQLConf.ANALYZER_MEMOIZE_RETAINED_RESOLUTION_CONFIGS)) {
+      newConf.settings.putAll(existingConf.retainedResolutionConfigs)
+    } else {
+      existingConf.getAllConfs.foreach { case (key, value) =>
+        if (bodyFollowsCaller(key)) {
+          newConf.settings.put(key, value)
+        }
+      }
     }
 
     trySetAnsiValue(newConf, createSparkVersion)
   }
 
   /**
+   * True if `retainResolutionConfigsForAnalysis` overlays the caller's explicitly set value for
+   * `key` onto a view or SQL function body conf, replacing any value saved with the body. These
+   * are the catalog configs and the SQL configs bound SESSION or NOT_APPLICABLE. Keys the caller
+   * has not set keep their saved values, and confs built without that method do not consult this
+   * predicate.
+   */
+  def bodyFollowsCaller(key: String): Boolean = {
+    key.startsWith("spark.sql.catalog.") || SQLConf.isSessionBindingPolicy(key)
+  }
+
+  /**
    * In case ANSI value wasn't persisted for a view or a UDF, we set it to `true` in case Spark
-   * version used to create the view is 4.0.0 or higher. We set it to `false` in case Spark version
-   * is lower than 4.0.0 or if the Spark version wasn't stored (in that case we assume that the
-   * value is `false`)
+   * version used to create the view is 4.0.0 or higher (ANSI SQL mode became the default in
+   * Spark 4.0, see SPARK-44444). We set it to `false` in case Spark version is lower than 4.0.0
+   * or if the Spark version wasn't stored / can't be parsed (in that case we assume that the
+   * value is `false`).
    */
   def trySetAnsiValue(sqlConf: SQLConf, createSparkVersion: String = ""): Unit = {
     if (conf.getConf(SQLConf.ASSUME_ANSI_FALSE_IF_NOT_PERSISTED) &&
       !sqlConf.settings.containsKey(SQLConf.ANSI_ENABLED.key)) {
-      if (createSparkVersion.startsWith("4.")) {
-        sqlConf.settings.put(SQLConf.ANSI_ENABLED.key, "true")
-      } else {
-        sqlConf.settings.put(SQLConf.ANSI_ENABLED.key, "false")
-      }
+      val assumeAnsiEnabled = VersionUtils.majorMinorPatchVersion(createSparkVersion)
+        .exists { case (major, _, _) => major >= 4 }
+      sqlConf.settings.put(SQLConf.ANSI_ENABLED.key, assumeAnsiEnabled.toString)
     }
   }
+
+  /**
+   * Builds the throwaway [[SQLConf]] used to resolve a SQL UDF body, seeded from the function's
+   * stored configs. Call sites share this seeding but differ in how they apply ANSI and session
+   * overrides, so both are parameters:
+   *  - `alwaysSetAnsiValue` calls [[trySetAnsiValue]] unconditionally (the SessionCatalog plan
+   *    builders); when false, ANSI is set only as part of the session overlay below (the
+   *    [[Analyzer#ResolveSQLFunctions]] / [[Analyzer#ResolveSQLTableFunctions]] rules).
+   *  - `applySessionOverrides` overlays the active session's retained resolution configs via
+   *    [[retainResolutionConfigsForAnalysis]], gated on
+   *    [[SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION]].
+   */
+  def buildSQLFunctionConf(
+      function: SQLFunction,
+      applySessionOverrides: Boolean,
+      alwaysSetAnsiValue: Boolean): SQLConf = {
+    val functionConf = new SQLConf()
+    function.getSQLConfigs.foreach { case (k, v) => functionConf.settings.put(k, v) }
+    if (alwaysSetAnsiValue) {
+      trySetAnsiValue(functionConf)
+    }
+    if (applySessionOverrides &&
+        conf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION)) {
+      retainResolutionConfigsForAnalysis(newConf = functionConf, existingConf = conf)
+    }
+    functionConf
+  }
+
+  /**
+   * Replaces references to the aliases in `sqlFunctionInputs` with the aliased input expressions.
+   */
+  def inlineSQLFunctionInputs(
+      expression: Expression,
+      sqlFunctionInputs: Seq[NamedExpression]): Expression =
+    replaceSQLFunctionInputAttributes(expression, buildSQLFunctionInputAliasMap(sqlFunctionInputs))
+
+  /** Maps the attribute of each alias in `sqlFunctionInputs` to the aliased input expression. */
+  def buildSQLFunctionInputAliasMap(
+      sqlFunctionInputs: Seq[NamedExpression]): Map[Attribute, Expression] =
+    sqlFunctionInputs.collect { case alias: Alias => alias.toAttribute -> alias.child }.toMap
+
+  /**
+   * Replaces the attributes in `aliasMap` with the input expressions they map to. The input
+   * expressions cannot reference the alias attributes, so replacements are not traversed again.
+   */
+  def replaceSQLFunctionInputAttributes(
+      expression: Expression,
+      aliasMap: Map[Attribute, Expression]): Expression =
+    expression.transformUpWithPruning(_.containsPattern(ATTRIBUTE_REFERENCE)) {
+      case attribute: Attribute => aliasMap.getOrElse(attribute, attribute)
+    }
 }
 
 /**
@@ -322,10 +577,41 @@ class Analyzer(
 
   // Only for tests.
   def this(catalog: SessionCatalog) = {
-    this(new CatalogManager(FakeV2SessionCatalog, catalog))
+    this(new DefaultCatalogManager(FakeV2SessionCatalog, catalog))
   }
 
   def getRelationResolution: RelationResolution = relationResolution
+
+  /** The first candidate that owns a scalar or table-valued reference, without binding it. */
+  private[sql] def lookupFunctionIdentity(
+      nameParts: Seq[String],
+      tableFunction: Boolean): Option[Seq[String]] =
+    functionResolution.lookupFunctionIdentity(nameParts, tableFunction)
+
+  /** Whether a temporary function owns the unqualified built-in `name` under the SQL path. */
+  private[sql] def unqualifiedFunctionResolvesToTemp(name: String): Boolean =
+    functionResolution.unqualifiedFunctionResolvesToTemp(name)
+
+  /** Resolves only the dynamic identifier of an INSERT so transaction detection can inspect it. */
+  private[sql] def resolveUnresolvedInsert(insert: UnresolvedInsert): LogicalPlan = {
+    runWithSessionConf {
+      val identifierResolvedTarget = insert.table match {
+        case p: PlanWithUnresolvedIdentifier => execute(p)
+        case other => other
+      }
+      withOrigin(insert.origin) {
+        identifierResolvedTarget match {
+          case target: UnresolvedInsertTarget =>
+            insert.toInsertIntoStatement(target.toUnresolvedRelation)
+          case target if !target.fastEquals(insert.table) =>
+            val updated = insert.copy(table = target)
+            updated.copyTagsFrom(insert)
+            updated
+          case _ => insert
+        }
+      }
+    }
+  }
 
   def executeAndCheck(plan: LogicalPlan, tracker: QueryPlanningTracker): LogicalPlan = {
     if (plan.analyzed) {
@@ -388,6 +674,8 @@ class Analyzer(
         self.singlePassResolverExtensions
       override val singlePassMetadataResolverExtensions: Seq[ResolverExtension] =
         self.singlePassMetadataResolverExtensions
+      override def singlePassHintResolutionRules: Seq[Rule[LogicalPlan]] =
+        self.singlePassHintResolutionRules
       override val singlePassPostHocResolutionRules: Seq[Rule[LogicalPlan]] =
         self.singlePassPostHocResolutionRules
       override val singlePassExtendedResolutionChecks: Seq[LogicalPlan => Unit] =
@@ -397,12 +685,112 @@ class Analyzer(
 
   override def execute(plan: LogicalPlan): LogicalPlan = {
     AnalysisContext.withNewAnalysisContext {
-      executeSameContext(plan)
+      val analyzed = if (AnalysisContext.definesView(plan)) {
+        AnalysisContext.withViewDefinition(executeSameContext(plan))
+      } else {
+        executeSameContext(plan)
+      }
+      OptionalReferences.markResolvedNullReference(plan, analyzed)
+      analyzed
     }
   }
 
   private def executeSameContext(plan: LogicalPlan): LogicalPlan =
     runWithSessionConf(super.execute(plan))
+
+  /**
+   * Like [[executeAndCheck]], but also returns the temporary variables recorded via IDENTIFIER
+   * clauses during this analysis (`AnalysisContext.referredTempVariableNamesUnderIdentifier`).
+   *
+   * Those variables are absent from the analyzed plan (the placeholder is replaced by the plan
+   * built from the evaluated name), and the accumulator that holds them is discarded when the
+   * analysis scope exits. A caller that separately validates a freshly analyzed body against
+   * persisted-view rules (metric-view creation) therefore cannot recover them afterwards, so this
+   * entry point reads them inside the owning scope and freezes them into the returned result.
+   *
+   * When single-pass resolution is forced on, this defers to [[executeAndCheck]] so the configured
+   * routing is preserved: the only caller analyzes a metric-view placeholder, which is explicitly
+   * unsupported by the single-pass resolver, and forced mode must surface that incompatibility
+   * rather than silently succeeding through fixed-point analysis (no IDENTIFIER variables are
+   * captured on that path -- the call fails before persisted-view validation is reached).
+   * Otherwise it runs the fixed-point analyzer directly, in a context it owns so the accumulator
+   * stays readable.
+   */
+  def executeAndCheckReferredTempVariablesUnderIdentifier(
+      plan: LogicalPlan,
+      tracker: QueryPlanningTracker): (LogicalPlan, Seq[Seq[String]]) = {
+    if (plan.analyzed) {
+      (plan, Seq.empty)
+    } else if (conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED)) {
+      (executeAndCheck(plan, tracker), Seq.empty)
+    } else {
+      def analyze(): (LogicalPlan, Seq[Seq[String]]) = AnalysisHelper.markInAnalyzer {
+        val analyzed = QueryPlanningTracker.withTracker(tracker) {
+          executeSameContext(plan)
+        }
+        // Read the accumulator before the surrounding context is reset / restored below.
+        val referredTempVariablesUnderIdentifier =
+          AnalysisContext.get.referredTempVariableNamesUnderIdentifier.toSeq
+        checkAnalysis(analyzed)
+        (analyzed, referredTempVariablesUnderIdentifier)
+      }
+      if (AnalysisContext.get.isDefault) {
+        AnalysisContext.reset()
+        try analyze() finally AnalysisContext.reset()
+      } else {
+        AnalysisContext.withNewAnalysisContext {
+          analyze()
+        }
+      }
+    }
+  }
+
+  /**
+   * Analyzes `plan` and returns the temporary functions it refers to, recorded the same way as
+   * for a view's query. Used to reject temporary functions in a metric view's source, which is
+   * resolved in the metric view's own context when it is read. It runs the fixed-point analyzer
+   * without `checkAnalysis`, so call it after `plan` has been analyzed successfully.
+   */
+  private[sql] def referredTempFunctions(plan: LogicalPlan): Seq[String] = {
+    AnalysisContext.withNewAnalysisContext {
+      AnalysisHelper.markInAnalyzer {
+        executeSameContext(plan)
+      }
+      AnalysisContext.get.referredTempFunctionNames.toSeq
+    }
+  }
+
+  /**
+   * Like [[execute]], but also returns the temporary variables recorded via IDENTIFIER clauses
+   * during this analysis (`AnalysisContext.referredTempVariableNamesUnderIdentifier`), and the
+   * temporary functions that function resolution built (`AnalysisContext.boundTempFunctionNames`).
+   *
+   * SQL function creation analyzes the body, inspects it, and only then runs `checkAnalysis`, so
+   * it cannot go through [[executeAndCheckReferredTempVariablesUnderIdentifier]]. It still needs
+   * the recorded variables, which [[execute]] discards with its analysis context: a persistent
+   * function must reject them and a temporary one stores them in its metadata.
+   *
+   * Only the variables read by the body itself are returned. A SQL function that the body calls
+   * is expanded in a context of its own, so a variable it reads through an IDENTIFIER clause stays
+   * that function's dependency rather than becoming one of the function under creation. Temporary
+   * functions, by contrast, include those built while expanding a called function.
+   */
+  def executeWithReferredTempObjects(
+      plan: LogicalPlan,
+      isPersistentSQLFunctionBody: Boolean = false)
+      : (LogicalPlan, Seq[Seq[String]], Seq[String]) = {
+    AnalysisContext.withNewAnalysisContext {
+      AnalysisContext.withSharingIdentifierVariablesWithNestedSQLFunctions(share = false) {
+        AnalysisContext.withPersistentSQLFunctionBody(isPersistentSQLFunctionBody) {
+          val analyzed = executeSameContext(plan)
+          // Read the accumulators before the context is restored on exit.
+          val context = AnalysisContext.get
+          (analyzed, context.referredTempVariableNamesUnderIdentifier.toSeq,
+            context.boundTempFunctionNames.toSeq)
+        }
+      }
+    }
+  }
 
   def resolver: Resolver = conf.resolver
 
@@ -417,6 +805,29 @@ class Analyzer(
       maxIterationsSetting = SQLConf.ANALYZER_MAX_ITERATIONS.key)
 
   /**
+   * Runs the rules of the "Resolution" batch on `plan` until it reaches a fixed point, e.g. after
+   * [[ResolveOptionalReferences]] replaced the optional references it could not resolve.
+   */
+  private def executeResolutionBatch(plan: LogicalPlan): LogicalPlan = {
+    val resolutionRules = batches
+      .find(_.name == "Resolution")
+      .getOrElse(throw SparkException.internalError("The analyzer has no Resolution batch."))
+      .rules
+    val maxIterations = conf.analyzerMaxIterations
+    val resolutionBatchExecutor = new RuleExecutor[LogicalPlan] {
+      override protected def batches: Seq[Batch] = Seq(
+        Batch(
+          "Resolution",
+          FixedPoint(
+            maxIterations,
+            errorOnExceed = true,
+            maxIterationsSetting = SQLConf.ANALYZER_MAX_ITERATIONS.key),
+          resolutionRules: _*))
+    }
+    resolutionBatchExecutor.execute(plan)
+  }
+
+  /**
    * Extensions for the single-pass analyzer.
    *
    * See [[ResolverExtension]] for more info.
@@ -429,6 +840,16 @@ class Analyzer(
    * See [[ResolverExtension]] for more info.
    */
   val singlePassMetadataResolverExtensions: Seq[ResolverExtension] = Nil
+
+  /**
+   * Rules for the "Hints" batch of the single-pass Resolver. They are applied before the relation
+   * metadata is resolved, which is the position the fixed-point "Hints" batch has relative to
+   * `ResolveSQLOnFile`.
+   *
+   * Defaults to [[hintResolutionRules]], so that the two analyzers stay in sync by default.
+   * Override to run a different set of rules under the single-pass Resolver.
+   */
+  def singlePassHintResolutionRules: Seq[Rule[LogicalPlan]] = hintResolutionRules
 
   /**
    * Override to provide rules to do post-hoc resolution. This batch is to run right after the
@@ -492,10 +913,16 @@ class Analyzer(
       new ResolveHints.DisableHints),
     Batch("Hints", fixedPoint,
       Seq(ResolveHints.ResolveJoinStrategyHints,
-        ResolveHints.ResolveCoalesceHints) ++
+        ResolveHints.ResolveCoalesceHints,
+        // Must run after Disable Hints, which removes it when hints are disabled, and before
+        // Remove Unresolved Hints, which would drop it as unrecognized. Its order relative to the
+        // other hint rules does not matter: a strategy hint and this hint on the same relation
+        // resolve to separate nodes either way.
+        ResolveExternalLookupHint) ++
         hintResolutionRules: _*),
     Batch("Simple Sanity Check", Once,
-      LookupFunctions),
+      LookupFunctions,
+      CheckOptionalReferences),
     Batch("Keep Legacy Outputs", Once,
       KeepLegacyOutputs),
     Batch("Unresolve Relations", Once,
@@ -504,8 +931,10 @@ class Analyzer(
 
   override def batches: Seq[Batch] = earlyBatches ++ Seq(
     Batch("Resolution", fixedPoint,
+      ResolveUnresolvedInsert ::
       new ResolveCatalogs(catalogManager) ::
       ResolveInsertInto ::
+      ResolveInsertIntoSuppliedRelation ::
       ResolveRelations ::
       ResolveChangelogTable ::
       ResolvePartitionSpec ::
@@ -526,6 +955,8 @@ class Analyzer(
       ResolveGroupingAnalytics ::
       ResolvePivot ::
       ResolveUnpivot ::
+      ResolveBinBy ::
+      ResolveGapFill ::
       ResolveOrdinalInOrderByAndGroupBy ::
       ExtractGenerator ::
       ResolveGenerate ::
@@ -538,13 +969,14 @@ class Analyzer(
       ResolveSQLTableFunctions ::
       ResolveAliases ::
       ResolveSubquery ::
+      RefreshSubqueriesBeforeTypeCoercion ::
       ResolveSubqueryColumnAliases ::
       ApplyDefaultCollation ::
       ResolveWindowOrder ::
       ResolveWindowFrame ::
       ResolveNaturalAndUsingJoin ::
       ResolveOutputRelation ::
-      new ResolveTableConstraints(catalogManager) ::
+      new ResolveTableConstraints(catalogManager, plan => execute(plan)) ::
       new ResolveSetVariable(catalogManager) ::
       new ResolveFetchCursor(catalogManager) ::
       new ResolveCursors() ::
@@ -562,6 +994,8 @@ class Analyzer(
       ResolveBinaryArithmetic ::
       new ResolveIdentifierClause(earlyBatches) ::
       ResolveUnion ::
+      ResolveDeduplicate ::
+      ResolveZip ::
       FlattenSequentialStreamingUnion ::
       ValidateSequentialStreamingUnion ::
       ResolveRowLevelCommandAssignments ::
@@ -572,11 +1006,19 @@ class Analyzer(
       BindParameters ::
       typeCoercionRules() ++
       Seq(
+        ResolveStockJsonConstructors,
         ResolveWithCTE,
-        ExtractDistributedSequenceID) ++
+        ExtractDistributedSequenceID,
+        ResolveAsOfJoin,
+        ResolveTranspiledPythonUDFOptions) ++
       Seq(ResolveUpdateEventTimeWatermarkColumn) ++
       extendedResolutionRules ++
       Seq(NameStreamingSources) : _*),
+    Batch("Resolve Optional References", fixedPoint,
+      new ResolveOptionalReferences(
+        resolveAgain = executeResolutionBatch,
+        variableResolution =
+          new VariableResolution(catalogManager.tempVariableManager, catalogManager))),
     Batch("Remove TempResolvedColumn", Once, RemoveTempResolvedColumn),
     Batch("Post-Hoc Resolution", Once,
       Seq(ResolveCommandsWithIfExists) ++
@@ -586,11 +1028,12 @@ class Analyzer(
     Batch("Nondeterministic", Once,
       PullOutNondeterministic),
     Batch("ScalaUDF Null Handling", fixedPoint,
-      // `HandleNullInputsForUDF` may wrap the `ScalaUDF` with `If` expression to return null for
-      // null inputs, so the result can be null even if `ScalaUDF#nullable` is false. We need to
-      // run `UpdateAttributeNullability` to update nullability of the UDF output attribute in
-      // downstream operators. After updating attribute nullability, `ScalaUDF`s in downstream
-      // operators may need null handling as well, so we should run these two rules repeatedly.
+      // `HandleNullInputsForUDF` wraps the `ScalaUDF` with `If` expression to return null for null
+      // inputs of primitive parameters. An attribute can become nullable after resolution, e.g. a
+      // resolved column of the null-supplying side of an outer join, so we need to run
+      // `UpdateAttributeNullability` to update nullability of the attributes. After updating
+      // attribute nullability, `ScalaUDF`s reading them may need null handling as well, so we
+      // should run these two rules repeatedly.
       HandleNullInputsForUDF,
       UpdateAttributeNullability),
     Batch("UDF", Once,
@@ -788,8 +1231,27 @@ class Analyzer(
       if (!cond.resolved) return colResolved
 
       // Try resolving the condition of the filter as though it is in the aggregate clause
-      val (extraAggExprs, Seq(resolvedHavingCond)) =
-        ResolveAggregateFunctions.resolveExprsWithAggregate(Seq(cond), aggForResolving)
+      val triedColumns = ResolveAggregateFunctions.newColumnIdentitySet()
+      val (extraAggExprs, Seq(resolvedHavingCond)) = ResolveAggregateFunctions
+        .resolveExprsWithAggregate(Seq(cond), aggForResolving, triedColumns)
+      // If a column that the condition marks as tried can be re-resolved, e.g. to a SELECT alias,
+      // the type coercion and the extractions done for the input column's type must be redone.
+      // Leave such a condition to `ResolveAggregateFunctions`, which goes back to it before type
+      // coercion as for any other HAVING, see `TempResolvedColumn.beforeTypeCoercion`, as for a
+      // condition that is not resolved yet.
+      // TODO: Also go back for a condition that names a grouping column or grouping expression.
+      //   `ResolveAggregateFunctions` resolves such a condition over the expanded aggregate, whose
+      //   grouping expressions are the attributes that the Expand outputs, so it would mark a
+      //   grouping column that the condition wraps as tried and re-resolve it by name against the
+      //   SELECT list, and it resolves a subquery's correlation on a grouping column only after
+      //   the expansion. A `TempResolvedColumn` compares as the column it wraps, and a correlated
+      //   subquery has the outer attributes it references as children.
+      if (!keepInputColumnCoercionOnReResolution &&
+          triedColumns.asScala.exists(ResolveAggregateFunctions.canReResolve(_, aggForResolving)) &&
+          !cond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
+        // Keep the subqueries that the attempt resolved, so that they are not analyzed again.
+        return colResolved.copy(havingCondition = cond)
+      }
 
       // Push the aggregate expressions into the aggregate (if any).
       val newChild = constructAggregate(h, selectedGroupByExprs, groupByExprs,
@@ -834,11 +1296,12 @@ class Analyzer(
       // We should make sure all expressions in condition have been resolved.
       case f @ Filter(cond, child) if hasGroupingFunction(cond) && cond.resolved =>
         val groupingExprs = findGroupingExprs(child)
-        // The unresolved grouping id will be resolved by ResolveReferences
+        // For the grand total this is a resolved Literal(0); otherwise the unresolved
+        // spark_grouping_id attribute is resolved by ResolveReferences.
         val newCond = GroupingAnalyticsTransformer.replaceGroupingFunction(
           expression = cond,
           groupByExpressions = groupingExprs,
-          gid = VirtualColumn.groupingIdAttribute,
+          gid = GroupingAnalyticsTransformer.groupingIdExpression(groupingExprs),
           newAlias = (child, name, qualifier) =>
             Alias(child, name.get)(qualifier = qualifier)
         )
@@ -848,8 +1311,9 @@ class Analyzer(
       case s @ Sort(order, _, child, _)
         if order.exists(hasGroupingFunction) && order.forall(_.resolved) =>
         val groupingExprs = findGroupingExprs(child)
-        val gid = VirtualColumn.groupingIdAttribute
-        // The unresolved grouping id will be resolved by ResolveReferences
+        val gid = GroupingAnalyticsTransformer.groupingIdExpression(groupingExprs)
+        // For the grand total this is a resolved Literal(0); otherwise the unresolved
+        // spark_grouping_id attribute is resolved by ResolveReferences.
         val newOrder = order.map { expression =>
           GroupingAnalyticsTransformer.replaceGroupingFunction(
             expression = expression,
@@ -891,13 +1355,14 @@ class Analyzer(
     // TODO: Support Pandas UDF.
     private def checkValidAggregateExpression(expr: Expression): Unit = expr match {
       case a: AggregateExpression =>
-        if (a.aggregateFunction.isInstanceOf[PythonUDAF]) {
+        if (a.aggregateFunction.isInstanceOf[PythonUDAF] ||
+            a.aggregateFunction.isInstanceOf[PythonAggregate]) {
           throw QueryCompilationErrors.pandasUDFAggregateNotSupportedInPivotError()
         } else {
           // OK and leave the argument check to CheckAnalysis.
         }
       case e: Attribute =>
-        throw QueryCompilationErrors.aggregateExpressionRequiredForPivotError(e.sql)
+        throw QueryCompilationErrors.nonAggregatedColumnInPivotError(e)
       case e => e.children.foreach(checkValidAggregateExpression)
     }
   }
@@ -962,9 +1427,12 @@ class Analyzer(
           if (metaCols.isEmpty) {
             node
           } else {
-            val newNode = node.mapChildren(
-              addMetadataCol(_, metaCols.map(_.exprId).toSet, onlyUniqueAndNecessaryMetadataColumns)
-            )
+            val requiredAttrIds = metaCols.map(_.exprId).toSet
+            val newNode = node.mapChildren {
+              case child if isRowLevelCommandTarget(node, child) => child
+              case child =>
+                addMetadataCol(child, requiredAttrIds, onlyUniqueAndNecessaryMetadataColumns)
+            }
             // We should not change the output schema of the plan. We should project away the extra
             // metadata columns if necessary.
             if (newNode.sameOutput(node)) {
@@ -997,6 +1465,29 @@ class Analyzer(
             plan.children.exists(c => c.metadataOutput.exists(_.exprId == a.exprId))
         case _ => false
       })
+    }
+
+    // DELETE, UPDATE and MERGE on a table that supports row-level operations are rewritten into
+    // plans that read the metadata columns they need (see RewriteRowLevelCommand). The rewrite
+    // takes the output of the target table as the data columns to write, so metadata columns must
+    // not be added to it, even if the command is resolved only in a later iteration. This does not
+    // apply to UPDATE and MERGE on a table that accepts any schema, whose assignments Spark leaves
+    // to the rules injected for that table (see ResolveRowLevelCommandAssignments). Spark still
+    // rewrites such a command once its assignments are aligned, for example a MERGE with only
+    // DELETE actions, which has nothing to align.
+    private def isRowLevelCommandTarget(node: LogicalPlan, child: LogicalPlan): Boolean = {
+      node match {
+        case d: DeleteFromTable =>
+          (d.table eq child) && (EliminateSubqueryAliases(child) match {
+            case ExtractV2Table(_: SupportsRowLevelOperations) => true
+            case _ => false
+          })
+        case u: UpdateTable =>
+          (u.table eq child) && u.rewritable && !u.skipSchemaResolution
+        case m: MergeIntoTable =>
+          (m.targetTable eq child) && m.rewritable && !m.skipSchemaResolution
+        case _ => false
+      }
     }
 
     private def addMetadataCol(
@@ -1047,17 +1538,20 @@ class Analyzer(
       case view: View if !view.child.resolved =>
         ViewResolution
           .resolve(view, options, resolveChild = executeSameContext, checkAnalysis = checkAnalysis)
-      // V2TableReference is a placeholder for DSv2 tables that needs to be resolved to
+      // V2Reference is a placeholder for DSv2 tables or changelogs that must be resolved to
       // DataSourceV2Relation on each view access. Only dataframe temp view may contain it
       // as it stores resolved plans directly.
       case view: View if view.isTempViewStoringAnalyzedPlan =>
         view.copy(child = resolveTableReferencesInTempView(view.child))
       case p @ SubqueryAlias(_, view: View) =>
         p.copy(child = resolveViews(view, options))
+      case mv: MetricViewPlaceholder if !mv.isCreate && !mv.child.resolved =>
+        ViewResolution.resolveMetricView(
+          mv, resolveChild = executeSameContext, checkAnalysis = checkAnalysis)
       case _ => plan
     }
 
-    // Unwrap temp views storing analyzed plans and resolve V2TableReference nodes in the child.
+    // Unwrap temp views storing analyzed plans and resolve V2Reference nodes in the child.
     private def unwrapRelationPlan(plan: LogicalPlan): LogicalPlan = {
       EliminateSubqueryAliases(plan) match {
         case v: View if v.isTempViewStoringAnalyzedPlan => resolveTableReferencesInTempView(v.child)
@@ -1065,43 +1559,23 @@ class Analyzer(
       }
     }
 
-    // Resolve the write target of a V2 write command (batch or streaming).
-    private def resolveWriteTarget(
-        write: LogicalPlan,
-        table: NamedRelation,
-        withNewTable: NamedRelation => LogicalPlan): LogicalPlan = {
-      table match {
-        case u: UnresolvedRelation if !u.isStreaming =>
-          resolveRelation(u).map(unwrapRelationPlan).map {
-            case v: View => throw QueryCompilationErrors.writeIntoViewNotAllowedError(
-              v.desc.identifier, write)
-            case u: UnresolvedCatalogRelation =>
-              throw QueryCompilationErrors.writeIntoV1TableNotAllowedError(
-                u.tableMeta.identifier, write)
-            case r: DataSourceV2Relation => withNewTable(r)
-            case _ =>
-              throw QueryCompilationErrors.writeIntoTempViewNotAllowedError(
-                u.multipartIdentifier.quoted)
-          }.getOrElse(write)
-        case _ => write
-      }
-    }
-
-    // Resolve V2TableReference nodes inside temp view plans. These are created by
-    // V2TableReference.createForTempView. We only need to resolve it when returning
+    // Resolve V2Reference nodes inside temp view plans. These are created by
+    // V2Reference.createForTempView. We only need to resolve it when returning
     // the plan of temp views (in resolveViews and unwrapRelationPlan).
     private def resolveTableReferencesInTempView(plan: LogicalPlan): LogicalPlan = {
       plan.resolveOperatorsUp {
-        case r: V2TableReference =>
-          assert(r.context.isInstanceOf[V2TableReference.TemporaryViewContext],
-            s"""Expected TemporaryViewContext in temp view but got
-               |${r.context.getClass.getSimpleName}""".stripMargin)
+        case r: V2Reference if r.context.isInstanceOf[V2Reference.TemporaryViewContext] =>
           relationResolution.resolveReference(r)
       }
     }
 
-    def apply(plan: LogicalPlan)
-        : LogicalPlan = plan.resolveOperatorsUpWithPruning(AlwaysProcess.fn, ruleId) {
+    def apply(plan: LogicalPlan): LogicalPlan = {
+      SuppliedRelationRegistry.markCatalogTargets(plan)
+      applyRule(plan)
+    }
+
+    private def applyRule(plan: LogicalPlan): LogicalPlan =
+      plan.resolveOperatorsUpWithPruning(AlwaysProcess.fn, ruleId) {
       case i @ InsertIntoStatement(table, _, _, _, _, _, _, _, _) =>
         val relation = table match {
           case u: UnresolvedRelation if !u.isStreaming =>
@@ -1112,23 +1586,48 @@ class Analyzer(
         // Inserting into a file-based temporary view is allowed.
         // (e.g., spark.read.parquet("path").createOrReplaceTempView("t").
         // Thus, we need to look at the raw plan if `relation` is a temporary view.
-        // unwrapRelationPlan also resolves V2TableReference nodes in temp view plans.
+        // unwrapRelationPlan also resolves V2Reference nodes in temp view plans.
         unwrapRelationPlan(relation) match {
+          case v: View if i.replaceCriteriaOpt.exists(_.isReplaceWhere) =>
+            throw QueryCompilationErrors.writeIntoViewNotAllowedError(v.desc.identifier, i)
           case v: View =>
             throw QueryCompilationErrors.insertIntoViewNotAllowedError(v.desc.identifier, table)
           case other => i.copy(table = other)
         }
 
-      case write: StreamingV2WriteCommand =>
-        resolveWriteTarget(write, write.table, write.withNewTable)
+      case write: V2StreamingWriteCommand =>
+        write.table match {
+          case ref: V2Reference =>
+            relationResolution.resolveReference(ref) match {
+              case r: NamedRelation => write.withNewTable(r)
+              case other => throw SparkException.internalError(
+                s"Expected V2Reference write target to resolve to a NamedRelation, " +
+                  s"but got ${other.getClass.getName}")
+            }
+          case _ => write
+        }
 
       case write: V2WriteCommand =>
-        resolveWriteTarget(write, write.table, write.withNewTable)
+        write.table match {
+          case u: UnresolvedRelation if !u.isStreaming =>
+            resolveRelation(u).map(unwrapRelationPlan).map {
+              case v: View => throw QueryCompilationErrors.writeIntoViewNotAllowedError(
+                v.desc.identifier, write)
+              case u: UnresolvedCatalogRelation =>
+                throw QueryCompilationErrors.writeIntoV1TableNotAllowedError(
+                  u.tableMeta.identifier, write)
+              case r: DataSourceV2Relation => write.withNewTable(r)
+              case _ =>
+                throw QueryCompilationErrors.writeIntoTempViewNotAllowedError(
+                  u.multipartIdentifier.quoted)
+            }.getOrElse(write)
+          case _ => write
+        }
 
       case u: UnresolvedRelation =>
         resolveRelation(u).map(resolveViews(_, u.options)).getOrElse(u)
 
-      case r: V2TableReference =>
+      case r: V2Reference =>
         relationResolution.resolveReference(r)
 
       case r @ RelationTimeTravel(u: UnresolvedRelation, timestamp, version)
@@ -1136,23 +1635,25 @@ class Analyzer(
         val timeTravelSpec = TimeTravelSpec.create(timestamp, version, conf.sessionLocalTimeZone)
         resolveRelation(u, timeTravelSpec).getOrElse(r)
 
-      case r @ RelationChanges(u: UnresolvedRelation, changelogInfo) =>
-        relationResolution.resolveChangelog(u, changelogInfo).getOrElse(r)
+      case r @ RelationChanges(u: UnresolvedRelation, ctx) =>
+        relationResolution.resolveChangelog(u, ctx).getOrElse(r)
 
-      case u @ UnresolvedTable(identifier, cmd, suggestAlternative) =>
-        lookupTableOrView(identifier).map {
-          case v: ResolvedPersistentView =>
-            val nameParts = v.catalog.name() +: v.identifier.asMultipartIdentifier
-            throw QueryCompilationErrors.expectTableNotViewError(
-              nameParts, cmd, suggestAlternative, u)
-          case _: ResolvedTempView =>
-            throw QueryCompilationErrors.expectTableNotViewError(
-              identifier, cmd, suggestAlternative, u)
-          case table => table
-        }.getOrElse(u)
+      case u: UnresolvedTable =>
+        relationResolution.lookupTableOrView(u.multipartIdentifier)
+          .map(DdlTargetValidation.validateTable(u, _))
+          .getOrElse(u)
+
+      // The child of `AddCheckConstraint` reads its target to validate the existing data, so the
+      // target is an `UnresolvedRelation` that can resolve to a view, unlike `UnresolvedTable`.
+      case a @ AddCheckConstraint(Filter(_, SubqueryAlias(_, v: View)), _, _) =>
+        throw QueryCompilationErrors.expectTableNotViewError(
+          v.desc.fullIdent, "ALTER TABLE ... ADD CONSTRAINT", suggestAlternative = false, a)
+      case a @ AddCheckConstraint(Filter(_, m: MetricViewPlaceholder), _, _) =>
+        throw QueryCompilationErrors.expectTableNotViewError(
+          m.metadata.fullIdent, "ALTER TABLE ... ADD CONSTRAINT", suggestAlternative = false, a)
 
       case u @ UnresolvedView(identifier, cmd, allowTemp, suggestAlternative) =>
-        lookupTableOrView(identifier, viewOnly = true).map {
+        relationResolution.lookupTableOrView(identifier, viewOnly = true).map {
           case _: ResolvedTempView if !allowTemp =>
             throw QueryCompilationErrors.expectPermanentViewNotTempViewError(
               identifier, cmd, u)
@@ -1163,95 +1664,10 @@ class Analyzer(
           case other => other
         }.getOrElse(u)
 
-      case u @ UnresolvedTableOrView(identifier, cmd, allowTempView, _) =>
-        lookupTableOrView(identifier).map {
-          case _: ResolvedTempView if !allowTempView =>
-            throw QueryCompilationErrors.expectPermanentViewNotTempViewError(
-              identifier, cmd, u)
-          case other => other
-        }.getOrElse(u)
-    }
-
-    /**
-     * Resolves relations to `ResolvedTable` or `Resolved[Temp/Persistent]View`. This is
-     * for resolving DDL and misc commands. UnresolvedView callers reject non-view results
-     * downstream via `expectViewNotTableError`.
-     *
-     * When `viewOnly=true`, non-session catalogs that do not implement [[ViewCatalog]] are
-     * rejected up front with MISSING_CATALOG_ABILITY.VIEWS -- they cannot host views at all,
-     * so surfacing a downstream "view not found" would hide the real reason.
-     *
-     * Lookup order against a non-session catalog:
-     *   1. If the catalog is a [[TableViewCatalog]], [[TableViewCatalog.loadTableOrView]] is called
-     *      once. A returned [[MetadataTable]] wrapping a [[ViewInfo]] is interpreted as a
-     *      view; other results are tables.
-     *   2. Otherwise, [[TableCatalog.loadTable]] is tried (when implemented), then
-     *      [[ViewCatalog.loadView]] as the fallback view-resolution path (when implemented).
-     */
-    private def lookupTableOrView(
-        identifier: Seq[String],
-        viewOnly: Boolean = false): Option[LogicalPlan] = {
-      relationResolution.lookupTempView(identifier).map { tempView =>
-        ResolvedTempView(identifier.asIdentifier, tempView.tableMeta)
-      }.orElse {
-        relationResolution.expandIdentifier(identifier) match {
-          case CatalogAndIdentifier(catalog, ident) =>
-            if (viewOnly && !CatalogV2Util.isSessionCatalog(catalog) &&
-                !catalog.isInstanceOf[ViewCatalog]) {
-              throw QueryCompilationErrors.missingCatalogViewsAbilityError(catalog)
-            }
-            catalog match {
-              case mc: TableViewCatalog =>
-                // Single-RPC perf path: loadTableOrView returns a Table for a table or a
-                // MetadataTable wrapping a ViewInfo for a view. NoSuchTable means
-                // neither exists.
-                try {
-                  Some(mc.loadTableOrView(ident) match {
-                    case t: MetadataTable if t.getTableInfo.isInstanceOf[ViewInfo] =>
-                      ResolvedPersistentView(
-                        catalog, ident, t.getTableInfo.asInstanceOf[ViewInfo])
-                    case table =>
-                      ResolvedTable.create(catalog.asTableCatalog, ident, table)
-                  })
-                } catch {
-                  case _: NoSuchTableException => None
-                }
-              case _ =>
-                // Skip the table-side lookup entirely for view-only catalogs (no
-                // `TableCatalog` mixin): `CatalogV2Util.loadTable` would call `asTableCatalog`
-                // and throw MISSING_CATALOG_ABILITY.TABLES, masking the legitimate view-
-                // resolution path.
-                val tableResolved: Option[LogicalPlan] = if (
-                  CatalogV2Util.isSessionCatalog(catalog) || catalog.isInstanceOf[TableCatalog]
-                ) {
-                  CatalogV2Util.loadTable(catalog, ident).map {
-                    case v1Table: V1Table if CatalogV2Util.isSessionCatalog(catalog) &&
-                      v1Table.v1Table.isViewLike =>
-                      val v1Ident = v1Table.catalogTable.identifier
-                      val v2Ident = Identifier.of(v1Ident.database.toArray, v1Ident.identifier)
-                      ResolvedPersistentView(
-                        catalog, v2Ident, new V1ViewInfo(v1Table.catalogTable))
-                    case table =>
-                      ResolvedTable.create(catalog.asTableCatalog, ident, table)
-                  }
-                } else {
-                  None
-                }
-                tableResolved.orElse {
-                  catalog match {
-                    case vc: ViewCatalog =>
-                      try {
-                        Some(ResolvedPersistentView(catalog, ident, vc.loadView(ident)))
-                      } catch {
-                        case _: NoSuchViewException => None
-                      }
-                    case _ => None
-                  }
-                }
-            }
-          case _ => None
-        }
-      }
+      case u: UnresolvedTableOrView =>
+        relationResolution.lookupTableOrView(u.multipartIdentifier)
+          .map(DdlTargetValidation.validateTableOrView(u, _))
+          .getOrElse(u)
     }
 
     def resolveRelation(
@@ -1274,6 +1690,81 @@ class Analyzer(
     }
   }
 
+  /** Lower an INSERT as soon as its target identifier expression has been evaluated. */
+  object ResolveUnresolvedInsert extends Rule[LogicalPlan] {
+    override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
+      _.containsPattern(UNRESOLVED_INSERT), ruleId) {
+      case insert @ UnresolvedInsert(target: UnresolvedInsertTarget, _, _, _, _, _, _, _, _) =>
+        insert.toInsertIntoStatement(target.toUnresolvedRelation)
+    }
+  }
+
+  /**
+   * Resolve an INSERT whose target is a caller-supplied relation into
+   * [[InsertIntoSuppliedRelation]]. No other rule resolves [[InsertIntoStatement]] for such a
+   * target, so without this rule the statement would stay unresolved.
+   *
+   * The rule is in the Resolution batch, so every query dispatches it in each iteration. With
+   * nothing supplied it returns after one registry read.
+   */
+  object ResolveInsertIntoSuppliedRelation extends ResolveInsertionBase {
+    override def apply(plan: LogicalPlan): LogicalPlan = {
+      if (SuppliedRelationRegistry.get().isEmpty) {
+        plan
+      } else {
+        plan.resolveOperatorsUp {
+          case i: InsertIntoStatement
+              if i.query.resolved && SuppliedRelationRegistry.isSupplied(i.table) =>
+            EliminateSubqueryAliases(i.table) match {
+              case local: LocalRelation => resolveInsert(i, local)
+              case _ => i
+            }
+        }
+      }
+    }
+
+    private def resolveInsert(
+        i: InsertIntoStatement,
+        local: LocalRelation): LogicalPlan = {
+      val name = local.getTagValue(SuppliedRelationRegistry.IDENTITY_TAG).getOrElse(Nil).quoted
+      // The condition stays on the command. ResolveReferences resolves it against the supplied
+      // relation, and CheckAnalysis checks it once it is resolved, as for a DSv2 table.
+      val replaceWhere = i.replaceCriteriaOpt match {
+        case Some(criteria) if criteria.isReplaceOnOrUsing =>
+          throw QueryCompilationErrors.unsupportedInsertReplaceOnOrUsing(name)
+        case Some(InsertReplaceWhere(cond)) => Some(cond)
+        case _ => None
+      }
+      val byName = i.byName || i.userSpecifiedCols.nonEmpty
+      val query =
+        if (i.userSpecifiedCols.nonEmpty) createProjectForByNameQuery(name, i) else i.query
+      val staticPartitions = i.partitionSpec.collect { case (col, Some(value)) =>
+        val attr = local.resolve(Seq(col), this.resolver).getOrElse(
+          throw QueryCompilationErrors.unresolvedAttributeError(
+            "UNRESOLVED_COLUMN", col, local.output.map(_.name), i.origin))
+        attr.name -> Alias(
+          Cast(Literal(value), attr.dataType, Option(conf.sessionLocalTimeZone)), attr.name)()
+      }
+      val withPartitions = if (staticPartitions.isEmpty) {
+        query
+      } else if (byName) {
+        Project(query.output ++ staticPartitions.values, query)
+      } else {
+        val dynamic = query.output.iterator
+        val columns = local.output.flatMap { attr =>
+          staticPartitions.collectFirst {
+            case (col, value) if this.resolver(col, attr.name) => value
+          }.orElse(if (dynamic.hasNext) Some(dynamic.next()) else None)
+        }
+        Project(columns ++ dynamic, query)
+      }
+      val newQuery = TableOutputResolver.resolveOutputColumns(
+        name, local.output, withPartitions, byName, conf,
+        TableOutputResolver.DefaultValueFillMode.FILL)
+      InsertIntoSuppliedRelation(local, newQuery, replaceWhere)
+    }
+  }
+
   /** Handle INSERT INTO for DSv2 */
   object ResolveInsertInto extends ResolveInsertionBase {
     override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
@@ -1281,182 +1772,15 @@ class Analyzer(
       case i: InsertIntoStatement
           if i.table.isInstanceOf[DataSourceV2Relation] &&
             i.query.resolved &&
-            i.replaceCriteriaOpt.isDefined =>
+            i.replaceCriteriaOpt.exists(_.isReplaceOnOrUsing) =>
         throw QueryCompilationErrors.unsupportedInsertReplaceOnOrUsing(
           i.table.asInstanceOf[DataSourceV2Relation].table.name())
 
       case i: InsertIntoStatement
           if i.table.isInstanceOf[DataSourceV2Relation] &&
             i.query.resolved &&
-            i.replaceCriteriaOpt.isEmpty =>
-        val r = i.table.asInstanceOf[DataSourceV2Relation]
-        // ifPartitionNotExists is append with validation, but validation is not supported
-        if (i.ifPartitionNotExists) {
-          throw QueryCompilationErrors.unsupportedIfNotExistsError(r.table.name)
-        }
-
-        // Create a project if this is an INSERT INTO BY NAME query.
-        val projectByName = if (i.userSpecifiedCols.nonEmpty) {
-          Some(createProjectForByNameQuery(r.table.name, i))
-        } else {
-          None
-        }
-        val isByName = projectByName.nonEmpty || i.byName
-
-        val partCols = partitionColumnNames(r.table)
-        validatePartitionSpec(partCols, i.partitionSpec)
-
-        val staticPartitions = i.partitionSpec.filter(_._2.isDefined).transform((_, v) => v.get)
-        val query = addStaticPartitionColumns(r, projectByName.getOrElse(i.query), staticPartitions,
-          isByName)
-
-        if (!i.overwrite) {
-          if (isByName) {
-            AppendData.byName(
-              r,
-              query,
-              withSchemaEvolution = i.withSchemaEvolution)
-          } else {
-            AppendData.byPosition(
-              r,
-              query,
-              withSchemaEvolution = i.withSchemaEvolution)
-          }
-        } else if (conf.partitionOverwriteMode == PartitionOverwriteMode.DYNAMIC) {
-          if (isByName) {
-            OverwritePartitionsDynamic.byName(
-              r,
-              query,
-              withSchemaEvolution = i.withSchemaEvolution)
-          } else {
-            OverwritePartitionsDynamic.byPosition(
-              r,
-              query,
-              withSchemaEvolution = i.withSchemaEvolution)
-          }
-        } else {
-          if (isByName) {
-            OverwriteByExpression.byName(
-              table = r,
-              df = query,
-              deleteExpr = staticDeleteExpression(r, staticPartitions),
-              withSchemaEvolution = i.withSchemaEvolution)
-          } else {
-            OverwriteByExpression.byPosition(
-              table = r,
-              query = query,
-              deleteExpr = staticDeleteExpression(r, staticPartitions),
-              withSchemaEvolution = i.withSchemaEvolution)
-          }
-        }
-    }
-
-    private def partitionColumnNames(table: Table): Seq[String] = {
-      // get partition column names. in v2, partition columns are columns that are stored using an
-      // identity partition transform because the partition values and the column values are
-      // identical. otherwise, partition values are produced by transforming one or more source
-      // columns and cannot be set directly in a query's PARTITION clause.
-      table.partitioning.flatMap {
-        case IdentityTransform(FieldReference(Seq(name))) => Some(name)
-        case _ => None
-      }.toImmutableArraySeq
-    }
-
-    private def validatePartitionSpec(
-        partitionColumnNames: Seq[String],
-        partitionSpec: Map[String, Option[String]]): Unit = {
-      // check that each partition name is a partition column. otherwise, it is not valid
-      partitionSpec.keySet.foreach { partitionName =>
-        partitionColumnNames.find(name => conf.resolver(name, partitionName)) match {
-          case Some(_) =>
-          case None =>
-            throw QueryCompilationErrors.nonPartitionColError(partitionName)
-        }
-      }
-    }
-
-    private def addStaticPartitionColumns(
-        relation: DataSourceV2Relation,
-        query: LogicalPlan,
-        staticPartitions: Map[String, String],
-        isByName: Boolean): LogicalPlan = {
-
-      if (staticPartitions.isEmpty) {
-        query
-
-      } else {
-        // add any static value as a literal column
-        val withStaticPartitionValues = {
-          // for each static name, find the column name it will replace and check for unknowns.
-          val outputNameToStaticName = staticPartitions.keySet.map { staticName =>
-            if (isByName) {
-              // If this is INSERT INTO BY NAME, the query output's names will be the user specified
-              // column names. We need to make sure the static partition column name doesn't appear
-              // there to catch the following ambiguous query:
-              // INSERT OVERWRITE t PARTITION (c='1') (c) VALUES ('2')
-              if (query.output.exists(col => conf.resolver(col.name, staticName))) {
-                throw QueryCompilationErrors.staticPartitionInUserSpecifiedColumnsError(staticName)
-              }
-            }
-            relation.output.find(col => conf.resolver(col.name, staticName)) match {
-              case Some(attr) =>
-                attr.name -> staticName
-              case _ =>
-                throw QueryCompilationErrors.missingStaticPartitionColumn(staticName)
-            }
-          }.toMap
-
-          val queryColumns = query.output.iterator
-
-          // for each output column, add the static value as a literal, or use the next input
-          // column. this does not fail if input columns are exhausted and adds remaining columns
-          // at the end. both cases will be caught by ResolveOutputRelation and will fail the
-          // query with a helpful error message.
-          relation.output.flatMap { col =>
-            outputNameToStaticName.get(col.name).flatMap(staticPartitions.get) match {
-              case Some(staticValue) =>
-                // SPARK-30844: try our best to follow StoreAssignmentPolicy for static partition
-                // values but not completely follow because we can't do static type checking due to
-                // the reason that the parser has erased the type info of static partition values
-                // and converted them to string.
-                val cast = Cast(Literal(staticValue), col.dataType, ansiEnabled = true)
-                cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
-                Some(Alias(cast, col.name)())
-              case _ if queryColumns.hasNext =>
-                Some(queryColumns.next())
-              case _ =>
-                None
-            }
-          } ++ queryColumns
-        }
-
-        Project(withStaticPartitionValues, query)
-      }
-    }
-
-    private def staticDeleteExpression(
-        relation: DataSourceV2Relation,
-        staticPartitions: Map[String, String]): Expression = {
-      if (staticPartitions.isEmpty) {
-        Literal(true)
-      } else {
-        staticPartitions.map { case (name, value) =>
-          relation.output.find(col => conf.resolver(col.name, name)) match {
-            case Some(attr) =>
-              // the delete expression must reference the table's column names, but these attributes
-              // are not available when CheckAnalysis runs because the relation is not a child of
-              // the logical operation. instead, expressions are resolved after
-              // ResolveOutputRelation runs, using the query's column names that will match the
-              // table names at that point. because resolution happens after a future rule, create
-              // an UnresolvedAttribute.
-              EqualNullSafe(
-                UnresolvedAttribute.quoted(attr.name),
-                Cast(Literal(value), attr.dataType))
-            case None =>
-              throw QueryCompilationErrors.missingStaticPartitionColumn(name)
-          }
-        }.reduce(And)
-      }
+            (i.replaceCriteriaOpt.isEmpty || i.replaceCriteriaOpt.exists(_.isReplaceWhere)) =>
+        InsertionResolution.resolveInsertInto(i, createProjectForByNameQuery, conf)
     }
   }
 
@@ -1536,6 +1860,16 @@ class Analyzer(
     }
 
     def doApply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUp {
+      // V2WriteCommand.table is a non-child LogicalPlan slot, so recurse explicitly when it
+      // contains an identifier expression that may refer to a SQL variable.
+      case w: V2WriteCommand
+          if w.table.isInstanceOf[PlanWithUnresolvedIdentifier] &&
+             !w.table.asInstanceOf[PlanWithUnresolvedIdentifier].identifierExpr.resolved =>
+        val p = w.table.asInstanceOf[PlanWithUnresolvedIdentifier]
+        val resolvedExpr = resolveExpressionByPlanChildren(
+          p.identifierExpr, p, includeLastResort = true)
+        w.withNewTable(p.copy(identifierExpr = resolvedExpr))
+
       // Don't wait other rules to resolve the child plans of `InsertIntoStatement` as we need
       // to resolve column "DEFAULT" in the child plans so that they must be unresolved.
       case i: InsertIntoStatement => resolveColumnDefaultInCommandInputQuery(i)
@@ -1656,17 +1990,25 @@ class Analyzer(
         val resolvedBasic = p.projectList.map(resolveExpressionByPlanChildren(_, p))
         // Lateral column alias has higher priority than outer reference.
         val resolvedWithLCA = resolveLateralColumnAlias(resolvedBasic)
-        val resolvedFinal = resolvedWithLCA.map(resolveColsLastResort)
-        p.copy(projectList = resolvedFinal.map(_.asInstanceOf[NamedExpression]))
+        val resolvedFinal = resolveSelectListColsLastResort(resolvedWithLCA)
+        p.copy(projectList =
+          resolvedFinal.map(e => aliasIfOuterReference(e.asInstanceOf[NamedExpression])))
 
       case o: OverwriteByExpression if o.table.resolved =>
         // The delete condition of `OverwriteByExpression` will be passed to the table
         // implementation and should be resolved based on the table schema.
-        o.copy(deleteExpr = resolveExpressionByPlanOutput(o.deleteExpr, o.table))
+        o.copy(deleteExpr = resolveExpressionByPlanOutput(
+          o.deleteExpr, o.table, includeLastResort = true))
+
+      // The REPLACE WHERE condition of an INSERT into a supplied relation is resolved against
+      // the relation's columns, as the delete condition above is against the table's.
+      case i: InsertIntoSuppliedRelation if i.replaceWhere.exists(!_.resolved) =>
+        i.copy(replaceWhere = i.replaceWhere.map(resolveExpressionByPlanOutput(
+          _, i.table, includeLastResort = true)))
 
       case u: UpdateTable => resolveReferencesInUpdate(u)
 
-      case m @ MergeIntoTable(targetTable, sourceTable, _, _, _, _, _)
+      case m @ MergeIntoTable(targetTable, sourceTable, _, _, _, _, _, _)
         if !m.resolved && targetTable.resolved && sourceTable.resolved =>
 
         // Do not throw exception for schema evolution case.
@@ -1682,17 +2024,24 @@ class Analyzer(
             m
 
           case _ =>
+            // Defer outer-reference and variable resolution until schema evolution has produced
+            // the final target schema so newly added target columns retain precedence.
+            val canResolveLastResort = !m.schemaEvolutionEnabled ||
+              (m.schemaEvolutionReady && m.pendingSchemaChanges.isEmpty)
+
             def findAttrInTarget(name: String): Option[Attribute] = {
               targetTable.output.find(targetAttr => conf.resolver(name, targetAttr.name))
             }
             val newMatchedActions = m.matchedActions.map {
               case DeleteAction(deleteCondition) =>
                 val resolvedDeleteCondition = deleteCondition.map(
-                  resolveExpressionByPlanChildren(_, m))
+                  resolveExpressionByPlanChildren(
+                    _, m, includeLastResort = canResolveLastResort))
                 DeleteAction(resolvedDeleteCondition)
               case UpdateAction(updateCondition, assignments, fromStar) =>
                 val resolvedUpdateCondition = updateCondition.map(
-                  resolveExpressionByPlanChildren(_, m))
+                  resolveExpressionByPlanChildren(
+                    _, m, includeLastResort = canResolveLastResort))
                 UpdateAction(
                   resolvedUpdateCondition,
                   // The update value can access columns from both target and source tables.
@@ -1706,7 +2055,7 @@ class Analyzer(
                   // These columns will be added by ResolveSchemaEvolution later.
                   sourceTable.output.map { sourceAttr =>
                     val key = findAttrInTarget(sourceAttr.name).getOrElse(
-                      UnresolvedAttribute(sourceAttr.name))
+                      UnresolvedAttribute.quoted(sourceAttr.name))
                     Assignment(key, sourceAttr)
                   }
                 } else {
@@ -1715,7 +2064,9 @@ class Analyzer(
                   }
                 }
                 UpdateAction(
-                  updateCondition.map(resolveExpressionByPlanChildren(_, m)),
+                  updateCondition.map(
+                    resolveExpressionByPlanChildren(
+                      _, m, includeLastResort = canResolveLastResort)),
                   // For UPDATE *, the value must be from source table.
                   resolveAssignments(assignments, m, MergeResolvePolicy.SOURCE, throws),
                   fromStar = true)
@@ -1726,7 +2077,8 @@ class Analyzer(
                 // The insert action is used when not matched, so its condition and value can only
                 // access columns from the source table.
                 val resolvedInsertCondition = insertCondition.map(
-                  resolveExpressionByPlanOutput(_, m.sourceTable))
+                  resolveExpressionByPlanOutput(
+                    _, m.sourceTable, includeLastResort = canResolveLastResort))
                 InsertAction(
                   resolvedInsertCondition,
                   resolveAssignments(assignments, m, MergeResolvePolicy.SOURCE, throws))
@@ -1734,7 +2086,8 @@ class Analyzer(
                 // The insert action is used when not matched, so its condition and value can only
                 // access columns from the source table.
                 val resolvedInsertCondition = insertCondition.map(
-                  resolveExpressionByPlanOutput(_, m.sourceTable))
+                  resolveExpressionByPlanOutput(
+                    _, m.sourceTable, includeLastResort = canResolveLastResort))
                 // Expand star to top level source columns.  If source has less columns than target,
                 // assignments will be added by ResolveRowLevelCommandAssignments later.
                 val assignments = if (m.schemaEvolutionEnabled) {
@@ -1742,7 +2095,7 @@ class Analyzer(
                   // These columns will be added by ResolveSchemaEvolution later.
                   sourceTable.output.map { sourceAttr =>
                     val key = findAttrInTarget(sourceAttr.name).getOrElse(
-                      UnresolvedAttribute(sourceAttr.name))
+                      UnresolvedAttribute.quoted(sourceAttr.name))
                     Assignment(key, sourceAttr)
                   }
                 } else {
@@ -1758,11 +2111,13 @@ class Analyzer(
             val newNotMatchedBySourceActions = m.notMatchedBySourceActions.map {
               case DeleteAction(deleteCondition) =>
                 val resolvedDeleteCondition = deleteCondition.map(
-                  resolveExpressionByPlanOutput(_, targetTable))
+                  resolveExpressionByPlanOutput(
+                    _, targetTable, includeLastResort = canResolveLastResort))
                 DeleteAction(resolvedDeleteCondition)
               case UpdateAction(updateCondition, assignments, fromStar) =>
                 val resolvedUpdateCondition = updateCondition.map(
-                  resolveExpressionByPlanOutput(_, targetTable))
+                  resolveExpressionByPlanOutput(
+                    _, targetTable, includeLastResort = canResolveLastResort))
                 UpdateAction(
                   resolvedUpdateCondition,
                   // The update value can access columns from the target table only.
@@ -1771,7 +2126,9 @@ class Analyzer(
               case o => o
             }
 
-            val resolvedMergeCondition = resolveExpressionByPlanChildren(m.mergeCondition, m)
+            val resolvedMergeCondition =
+              resolveExpressionByPlanChildren(
+                m.mergeCondition, m, includeLastResort = canResolveLastResort)
             m.copy(mergeCondition = resolvedMergeCondition,
               matchedActions = newMatchedActions,
               notMatchedActions = newNotMatchedActions,
@@ -1794,7 +2151,7 @@ class Analyzer(
       // table `t` even if there is a Project node between the table scan node and Sort node.
       // We also need to propagate the missing attributes from the descendant node to the current
       // node, and project them way at the end via an extra Project.
-      case r @ RepartitionByExpression(partitionExprs, child, _, _)
+      case r @ RepartitionByExpression(partitionExprs, child, _, _, _)
         if !r.resolved || r.missingInput.nonEmpty =>
         val resolvedBasic = partitionExprs.map(resolveExpressionByPlanChildren(_, r))
         val (newPartitionExprs, newChild) = resolveExprsAndAddMissingAttrs(resolvedBasic, child)
@@ -1834,6 +2191,11 @@ class Analyzer(
 
       case d: DataFrameDropColumns if !d.resolved =>
         resolveDataFrameDropColumns(d)
+
+      // A GAP FILL clause column must name a column, not a session variable or a function.
+      case g: UnresolvedGapFill =>
+        GapFillResolution.resolveExpressions(
+          g, resolveExpressionByPlanChildren(_, g, includeLastResort = true))
 
       case q: LogicalPlan =>
         logTrace(s"Attempting to resolve ${q.simpleString(conf.maxToStringFields)}")
@@ -1944,19 +2306,6 @@ class Analyzer(
     }
 
     /**
-     * Wrap an outer-scope star expansion result in [[Alias]] so that the [[OuterReference]]
-     * attribute gets a fresh ExprId in the subquery's scope. This prevents the outer ExprId from
-     * leaking through [[Project.output]] when the expansion goes through a derived table.
-     * Struct star expansion already produces [[Alias]] nodes, so those are left unchanged.
-     */
-    private def aliasIfOuterReference(e: NamedExpression): NamedExpression = e match {
-      case _: Alias => e
-      case outerReference: OuterReference =>
-        Alias(outerReference, toPrettySQL(outerReference.e))()
-      case _ => e
-    }
-
-    /**
      * Returns true if `exprs` contains a [[Star]].
      */
     def containsStar(exprs: Seq[Expression]): Boolean =
@@ -1976,53 +2325,89 @@ class Analyzer(
      * This is used for special syntax transformations (e.g., COUNT(*) -> COUNT(1)) that
      * should only apply to builtin functions, not to user-defined functions.
      *
-     * In legacy mode (sessionOrder="first"), temp functions shadow builtins, so an
-     * unqualified name that matches a temp function should NOT be treated as builtin.
+     * Mirrors function resolution precedence, including SQL PATH shadowing for unqualified names
+     * and `spark.sql.legacy.persistentCatalogFirst` for two-part `builtin.name` references.
      */
-    private def matchesFunctionName(nameParts: Seq[String], expectedName: String): Boolean = {
-      if (!FunctionResolution.isUnqualifiedOrBuiltinFunctionName(nameParts, expectedName)) {
-        return false
-      }
-      if (nameParts.size == 1 && conf.sessionFunctionResolutionOrder == "first") {
-        val v1Catalog = catalogManager.v1SessionCatalog
-        !v1Catalog.isTemporaryFunction(FunctionIdentifier(nameParts.head))
-      } else {
-        true
-      }
-    }
+    private def matchesFunctionName(nameParts: Seq[String], expectedName: String): Boolean =
+      functionResolution.functionNameResolvesToBuiltin(nameParts, expectedName)
 
     /**
      * Expands the matching attribute.*'s in `child`'s output.
      */
     def expandStarExpression(expr: Expression, child: LogicalPlan): Expression = {
+      def expandDirectStars(arguments: Seq[Expression]): Seq[Expression] = {
+        arguments.flatMap {
+          case s: Star => expand(s, child)
+          case o => o :: Nil
+        }
+      }
+
       expr.transformUp {
-        case f0: UnresolvedFunction if !f0.isDistinct &&
-          matchesFunctionName(f0.nameParts, "count") &&
-          isCountStarExpansionAllowed(f0.arguments) =>
-          // Transform COUNT(*) into COUNT(1).
-          // We do not normalize the name to "count"; we keep the original name parts
-          // (e.g. builtin.count, system.builtin.count) so that resolution still sees
-          // the same qualification.
-          f0.copy(arguments = Seq(Literal(1)))
-        case f1: UnresolvedFunction if containsStar(f1.arguments) =>
-          // SPECIAL CASE: We want to block count(tblName.*) because in spark, count(tblName.*) will
-          // be expanded while count(*) will be converted to count(1). They will produce different
-          // results and confuse users if there are any null values. For count(t1.*, t2.*), it is
-          // still allowed, since it's well-defined in spark.
-          if (!conf.allowStarWithSingleTableIdentifierInCount &&
-              matchesFunctionName(f1.nameParts, "count") &&
-              f1.arguments.length == 1) {
-            f1.arguments.foreach {
-              case u: UnresolvedStar if u.isQualifiedByTable(child.output, resolver) =>
-                throw QueryCompilationErrors
-                  .singleTableStarInCountNotAllowedError(u.target.get.mkString("."))
-              case _ => // do nothing
+        case f: UnresolvedFunction if containsStar(f.arguments) =>
+          // Only a direct star (bare `*` or qualified `t.*`) reaches here: a star nested in another
+          // expression (json_array(array(*))) is expanded bottom-up first. For a routed SQL/JSON
+          // call, resolve the owner once and bind a shadow so `ResolveFunctions` cannot later fall
+          // through to the stock built-in after the star is expanded away.
+          functionResolution.selectRoutedSqlJsonDirectStarOwner(f.nameParts) match {
+            case RoutedSqlJsonStarOwner.RejectStockBuiltin =>
+              throw QueryCompilationErrors.invalidStarUsageError(
+                s"expression `${f.prettyName}`", extractStar(f.arguments))
+            case RoutedSqlJsonStarOwner.BindShadowOwner(candidate) =>
+              f.copy(
+                arguments = f.arguments.flatMap {
+                  case s: Star => expand(s, child)
+                  case o => o :: Nil
+                },
+                boundOwner = Some(candidate))
+            case RoutedSqlJsonStarOwner.NoBinding =>
+              // The count owner probe can hit an external functionExists lookup on a
+              // persistent-first PATH, so compute it once (lazily) and reuse it for the count(*)
+              // rewrite and the count(tbl.*) guard, as `FunctionResolverUtils` does.
+              lazy val resolvesToCountBuiltin = matchesFunctionName(f.nameParts, "count")
+              if (!f.isDistinct && isCountStarExpansionAllowed(f.arguments) &&
+                  resolvesToCountBuiltin) {
+                // Transform COUNT(*) into COUNT(1).
+                // We do not normalize the name to "count"; we keep the original name parts
+                // (e.g. builtin.count, system.builtin.count) so that resolution still sees
+                // the same qualification.
+                f.copy(arguments = Seq(Literal(1)))
+              } else {
+                // SPECIAL CASE: block count(tblName.*). In spark count(tblName.*) is expanded while
+                // count(*) is converted to count(1); they produce different results and confuse
+                // users when there are null values. count(t1.*, t2.*) stays allowed (well-defined).
+                if (!conf.allowStarWithSingleTableIdentifierInCount &&
+                    resolvesToCountBuiltin &&
+                    f.arguments.length == 1) {
+                  f.arguments.foreach {
+                    case u: UnresolvedStar if u.isQualifiedByTable(child.output, resolver) =>
+                      throw QueryCompilationErrors
+                        .singleTableStarInCountNotAllowedError(u.target.get.mkString("."))
+                    case _ => // do nothing
+                  }
+                }
+                f.copy(arguments = f.arguments.flatMap {
+                  case s: Star => expand(s, child)
+                  case o => o :: Nil
+                })
+              }
+          }
+        case j: UnresolvedJsonConstructor if containsStar(j.arguments) =>
+          // Decide the owner as for `UnresolvedFunction`: the built-in rejects a direct star, while
+          // a routine owning the call receives the expanded arguments.
+          def rejectStar(): Nothing = throw QueryCompilationErrors.invalidStarUsageError(
+            s"expression `${j.prettyName}`", extractStar(j.arguments))
+          def routed: UnresolvedFunction =
+            UnresolvedFunction(j.prettyName, expandDirectStars(j.arguments), isDistinct = false)
+          if (!j.routeThroughResolution) {
+            rejectStar()
+          } else {
+            functionResolution.selectRoutedSqlJsonDirectStarOwner(Seq(j.prettyName)) match {
+              case RoutedSqlJsonStarOwner.RejectStockBuiltin => rejectStar()
+              case RoutedSqlJsonStarOwner.BindShadowOwner(candidate) =>
+                routed.copy(boundOwner = Some(candidate))
+              case RoutedSqlJsonStarOwner.NoBinding => routed
             }
           }
-          f1.copy(arguments = f1.arguments.flatMap {
-            case s: Star => expand(s, child)
-            case o => o :: Nil
-          })
         case c: CreateNamedStruct if containsStar(c.valExprs) =>
           val newChildren = c.children.grouped(2).flatMap {
             case Seq(k, s : Star) => CreateStruct(expand(s, child)).children
@@ -2143,11 +2528,18 @@ class Analyzer(
   private def resolvePipeAggregateExpressionOrdinal(
       expr: NamedExpression,
       inputs: Seq[Attribute]): NamedExpression = expr match {
-    case UnresolvedPipeAggregateOrdinal(index) =>
+    case ordinal @ UnresolvedPipeAggregateOrdinal(index) =>
       // In this case, the user applied the SQL pipe aggregate operator ("|> AGGREGATE") and used
       // ordinals in its GROUP BY clause. This expression then refers to the i-th attribute of the
-      // child operator (one-based). Here we resolve the ordinal to the corresponding attribute.
-      inputs(index - 1)
+      // child operator (one-based). Here we resolve the ordinal to the corresponding attribute, or
+      // throw GROUP_BY_POS_OUT_OF_RANGE if it is outside the range of the child's attributes.
+      withPosition(ordinal) {
+        if (index > 0 && index <= inputs.size) {
+          inputs(index - 1)
+        } else {
+          throw QueryCompilationErrors.groupByPositionRangeError(index, inputs.size)
+        }
+      }
     case other =>
       other
   }
@@ -2173,7 +2565,7 @@ class Analyzer(
       val externalFunctionNameSet = new mutable.HashSet[Seq[String]]()
 
       plan.resolveExpressionsWithPruning(_.containsAnyPattern(UNRESOLVED_FUNCTION)) {
-        case f @ UnresolvedFunction(nameParts, _, _, _, _, _, _) =>
+        case f @ UnresolvedFunction(nameParts, _, _, _, _, _, _, _) =>
           // For builtin/temp functions, we can do a quick check without catalog lookup
           val quickCheck = if (nameParts.size == 1 ||
               FunctionResolution.sessionNamespaceKind(nameParts).isDefined) {
@@ -2242,24 +2634,17 @@ class Analyzer(
    * Replaces [[UnresolvedFunction]]s with concrete [[Expression]]s.
    * Replaces [[UnresolvedGenerator]]s with concrete [[Expression]]s.
    * Replaces [[UnresolvedTableValuedFunction]]s with concrete [[LogicalPlan]]s.
+   * Replaces [[UnresolvedJsonConstructor]]s with the owning call or the stock built-in.
    */
   object ResolveFunctions extends Rule[LogicalPlan] {
     def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
       _.containsAnyPattern(UNRESOLVED_FUNC, UNRESOLVED_FUNCTION, GENERATOR,
-        UNRESOLVED_TABLE_VALUED_FUNCTION, UNRESOLVED_TVF_ALIASES), ruleId) {
+        UNRESOLVED_TABLE_VALUED_FUNCTION, UNRESOLVED_TVF_ALIASES, UNRESOLVED_JSON_CONSTRUCTOR),
+      ruleId) {
       // Resolve scalar/table functions and get the function metadata for DESCRIBE FUNCTION.
-      case u @ UnresolvedFunctionName(nameParts, _, _) =>
-        functionResolution.lookupBuiltinOrTempFunction(nameParts, None)
-          .orElse(functionResolution.lookupBuiltinOrTempTableFunction(nameParts)).map { info =>
-          ResolvedNonPersistentFunc(nameParts.head, V1Function.metadataOnly(info))
-        }.getOrElse {
-          val CatalogAndIdentifier(catalog, ident) =
-            relationResolution.expandIdentifier(nameParts)
-          val fullName = catalog.name +: ident.namespace :+ ident.name
-          CatalogV2Util.loadFunction(catalog, ident).map { func =>
-            ResolvedPersistentFunc(catalog.asFunctionCatalog, ident, func)
-          }.getOrElse(u.copy(possibleQualifiedName = Some(fullName.toImmutableArraySeq)))
-        }
+      case unresolvedFunctionName: UnresolvedFunctionName =>
+        functionResolution.resolveFunctionName(
+          unresolvedFunctionName, lookupCatalog = Analyzer.this)
 
       // Resolve table-valued function references.
       case u: UnresolvedTableValuedFunction if u.functionArgs.forall(_.resolved) =>
@@ -2358,18 +2743,45 @@ class Analyzer(
 
       case q: LogicalPlan =>
         q.transformExpressionsUpWithPruning(
-          _.containsAnyPattern(UNRESOLVED_FUNCTION, GENERATOR),
+          _.containsAnyPattern(UNRESOLVED_FUNCTION, GENERATOR, UNRESOLVED_JSON_CONSTRUCTOR),
           ruleId) {
-          case u @ UnresolvedFunction(nameParts, arguments, _, _, _, _, _)
-              if functionResolution.hasLambdaAndResolvedArguments(arguments) => withPosition(u) {
-            functionResolution.resolveFunction(u) match {
-              case func: HigherOrderFunction => func
-              case other => other.failAnalysis(
-                errorClass = "INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION",
-                messageParameters = Map(
-                  "class" -> other.getClass.getCanonicalName))
+          case u @ UnresolvedFunction(_, arguments, _, _, _, _, _, _)
+              if functionResolution.hasLambdaAndResolvedArguments(arguments) =>
+            resolveHigherOrderFunction(u)
+
+          // Handle JSON constructors in this same bottom-up pass, so nesting them inside other
+          // calls does not cost extra analyzer iterations.
+          case j: UnresolvedJsonConstructor
+              if functionResolution.routesJsonConstructorToFunction(j) =>
+            // A routine owns the name: resolve like the equivalent flat call.
+            val u = j.toUnresolvedFunction
+            if (functionResolution.hasLambdaAndResolvedArguments(u.arguments)) {
+              resolveHigherOrderFunction(u)
+            } else if (!u.childrenResolved) {
+              u
+            } else {
+              functionResolution.resolveFunction(u)
             }
-          }
+
+          case j: UnresolvedJsonConstructor =>
+            val directStars = j.arguments.collect { case s: Star => s }
+            if (directStars.nonEmpty) {
+              throw QueryCompilationErrors.invalidStarUsageError(
+                s"expression `${j.prettyName}`", directStars)
+            }
+            // The built-in owns it. Switch to the built-in form so the owner is checked only once.
+            val stock = j match {
+              case r: RoutedJsonConstructor => r.toStock
+              case s: StockJsonConstructor => s
+            }
+            stock match {
+              // Set the time zone now, so the parent sees a resolved child in this pass.
+              case s: StockJsonConstructor if s.childrenResolved =>
+                ResolveStockJsonConstructors.materialize(s)
+              // A child may still become a JSON producer (e.g. inside a lambda), so wait. A
+              // built-in JSON_QUERY resolves on its own.
+              case other => other
+            }
 
           case u if !u.childrenResolved => u // Skip until children are resolved.
 
@@ -2406,6 +2818,34 @@ class Analyzer(
           }
         }
     }
+
+    private def resolveHigherOrderFunction(u: UnresolvedFunction): Expression = withPosition(u) {
+      functionResolution.resolveFunction(u) match {
+        case func: HigherOrderFunction => func
+        case other => other.failAnalysis(
+          errorClass = "INVALID_LAMBDA_FUNCTION_CALL.NON_HIGHER_ORDER_FUNCTION",
+          messageParameters = Map(
+            "class" -> other.getClass.getCanonicalName))
+      }
+    }
+  }
+
+  /**
+   * Materializes a [[StockJsonConstructor]] whose children resolved after [[ResolveFunctions]] in
+   * this iteration (e.g. in [[ResolveTimeZone]], [[ResolveSubquery]] or type coercion), so it
+   * resolves in the same iteration as its children. Routed wrappers wait for [[ResolveFunctions]].
+   */
+  object ResolveStockJsonConstructors extends Rule[LogicalPlan] {
+    def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
+      _.containsPattern(UNRESOLVED_JSON_CONSTRUCTOR)) {
+      case q: LogicalPlan =>
+        q.transformExpressionsUpWithPruning(_.containsPattern(UNRESOLVED_JSON_CONSTRUCTOR)) {
+          case s: StockJsonConstructor if s.childrenResolved => materialize(s)
+        }
+    }
+
+    def materialize(s: StockJsonConstructor): Expression =
+      s.toBuiltin.withTimeZone(conf.sessionLocalTimeZone)
   }
 
   /**
@@ -2420,18 +2860,25 @@ class Analyzer(
   }
 
   /**
-   * A rule that binds procedures to the input types and rearranges arguments as needed.
+   * A rule that binds procedures to the input types and rearranges arguments as needed, and
+   * records the bound procedure in a [[ResolvedBoundProcedure]].
    */
   object BindProcedures extends Rule[LogicalPlan] {
     def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
-      case Call(ResolvedProcedure(catalog, ident, unbound: UnboundProcedure), args, execute)
+      case c @ Call(ResolvedProcedure(catalog, ident, procedure), args, _)
           if args.forall(_.resolved) =>
-        val inputType = extractInputType(args)
-        val bound = unbound.bind(inputType)
-        validateParameterModes(bound)
+        val boundProcedure = procedure match {
+          case unbound: UnboundProcedure => unbound.bind(extractInputType(args))
+          case bound: BoundProcedure => bound
+          case other =>
+            throw SparkException.internalError(s"Unsupported procedure: ${other.getClass.getName}")
+        }
+        validateParameterModes(boundProcedure)
         val rearrangedArgs =
-          NamedParametersSupport.defaultRearrange(bound, args, SQLConf.get.resolver)
-        Call(ResolvedProcedure(catalog, ident, bound), rearrangedArgs, execute)
+          NamedParametersSupport.defaultRearrange(boundProcedure, args, SQLConf.get.resolver)
+        c.copy(
+          procedure = ResolvedBoundProcedure(catalog, ident, boundProcedure),
+          args = rearrangedArgs)
     }
 
     private def extractInputType(args: Seq[Expression]): StructType = {
@@ -2516,6 +2963,15 @@ class Analyzer(
         case a: FunctionTableSubqueryArgumentExpression if !a.plan.resolved =>
           resolveSubQuery(a, outer)(
             (plan, outerAttrs) => a.copy(plan = plan, outerAttrs = outerAttrs))
+        // The subquery's plan is already resolved. Replace any V2References without
+        // re-running any analyzer rules.
+        case se: SubqueryExpression
+            if se.plan.resolved &&
+               se.plan.collectFirstWithSubqueries { case _: V2Reference => () }.isDefined =>
+          val newPlan = se.plan.transformWithSubqueries {
+            case r: V2Reference => relationResolution.resolveReference(r)
+          }
+          se.withNewPlan(newPlan)
       }
     }
 
@@ -2538,10 +2994,67 @@ class Analyzer(
         resolveSubQueries(r, r)
       case j: Join if j.childrenResolved && j.duplicateResolved =>
         resolveSubQueries(j, j)
+      case j: AsOfJoin if j.childrenResolved && j.duplicateResolved =>
+        resolveSubQueries(j, j)
       case tvf: UnresolvedTableValuedFunction =>
         resolveSubQueries(tvf, tvf)
+      // An inline table has no output, so its subqueries cannot reference its columns.
+      case t: UnresolvedInlineTable
+          if conf.getConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED) =>
+        resolveSubQueries(t, t)
       case s: SupportsSubquery if s.childrenResolved =>
         resolveSubQueries(s, s)
+    }
+  }
+
+  /**
+   * The expression recorded when `resolveColWithAgg` creates a `TempResolvedColumn`, see
+   * `TempResolvedColumn.beforeTypeCoercion`, can hold a subquery that `ResolveSubquery` resolves
+   * later. This rule carries each subquery that `ResolveSubquery` resolved since then into the
+   * record, keeping each column of the record the same instance, so that going back to the record
+   * doesn't analyze the subquery again. It doesn't change the plan. It must stay directly after
+   * `ResolveSubquery`, as type coercion, such as the `CollationTypeCasts` that
+   * `ApplyDefaultCollation` runs, can rewrite a subquery for the column's type, e.g. the plan of
+   * an IN subquery.
+   */
+  object RefreshSubqueriesBeforeTypeCoercion extends Rule[LogicalPlan] {
+    def apply(plan: LogicalPlan): LogicalPlan = {
+      // A node's pattern bits are the union of its expressions' and children's bits, so only the
+      // subtrees whose bits hold both patterns can hold a record to refresh.
+      def visit(operator: LogicalPlan): Unit = {
+        if (operator.containsAllPatterns(TEMP_RESOLVED_COLUMN, PLAN_EXPRESSION)) {
+          val exprs = operator.expressions.filter(_.containsPattern(TEMP_RESOLVED_COLUMN))
+          if (exprs.exists(_.containsPattern(PLAN_EXPRESSION))) refreshResolvedSubqueries(exprs)
+          operator.children.foreach(visit)
+        }
+      }
+      if (!keepInputColumnCoercionOnReResolution) visit(plan)
+      plan
+    }
+
+    private def refreshResolvedSubqueries(exprs: Seq[Expression]): Unit = {
+      val resolvedSubqueries = exprs.flatMap(_.collect {
+        case s: SubqueryExpression if s.plan.resolved => s.exprId -> s
+      }).toMap
+      if (resolvedSubqueries.nonEmpty) {
+        val refreshed = new util.IdentityHashMap[Expression, Expression]
+        def refresh(host: Expression): Expression =
+          host.transformWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+            case s: SubqueryExpression
+                if !s.plan.resolved && resolvedSubqueries.contains(s.exprId) =>
+              resolvedSubqueries(s.exprId)
+          }
+        exprs.foreach(_.foreach {
+          case t: TempResolvedColumn =>
+            t.beforeTypeCoercion.foreach { b =>
+              val newHost = refreshed.computeIfAbsent(b.host, (h: Expression) => refresh(h))
+              if (!(newHost eq b.host)) {
+                t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(newHost, b.column))
+              }
+            }
+          case _ =>
+        })
+      }
     }
   }
 
@@ -2589,7 +3102,7 @@ class Analyzer(
   object ResolveSQLFunctions extends Rule[LogicalPlan] {
 
     private def hasSQLFunctionExpression(exprs: Seq[Expression]): Boolean = {
-      exprs.exists(_.find(_.isInstanceOf[SQLFunctionExpression]).nonEmpty)
+      exprs.exists(_.exists(_.isInstanceOf[SQLFunctionExpression]))
     }
 
     /**
@@ -2618,11 +3131,10 @@ class Analyzer(
       val plan = v1SessionCatalog.makeSQLFunctionPlan(f.name, f.function, f.inputs)
       val resolved = SQLFunctionContext.withSQLFunction {
         // Resolve the SQL function plan using its context.
-        val newConf = new SQLConf()
-        f.function.getSQLConfigs.foreach { case (k, v) => newConf.settings.put(k, v) }
-        if (conf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION)) {
-          Analyzer.retainResolutionConfigsForAnalysis(newConf = newConf, existingConf = conf)
-        }
+        val newConf = Analyzer.buildSQLFunctionConf(
+          function = f.function,
+          applySessionOverrides = true,
+          alwaysSetAnsiValue = false)
         SQLConf.withExistingConf(newConf) {
           AnalysisContext.withAnalysisContext(f.function) {
             executeSameContext(plan)
@@ -2649,18 +3161,23 @@ class Analyzer(
           // unresolved.
           !f.inputs.exists(_.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) =>
           withPosition(f) {
-            val plan = resolve(f)
-            // Extract the function input project list from the SQL function plan and
-            // inline the SQL function expression.
-            plan match {
-              case Project(body :: Nil, Project(aliases, _: OneRowRelation)) =>
-                val inputs = aliases.map(stripOuterReference)
-                projectList ++= inputs
-                SQLScalarFunction(f.function, inputs.map(_.toAttribute), body)
-              case o =>
-                throw new AnalysisException(
-                  errorClass = "INVALID_SQL_FUNCTION_PLAN_STRUCTURE",
-                  messageParameters = Map("plan" -> o.toString))
+            // Set CurrentOrigin to the SQL function call site so that input-binding
+            // Casts constructed inside makeSQLFunctionPlan capture the call-site
+            // position in their queryContext snapshot (see Cast.initQueryContext).
+            withOrigin(f.origin) {
+              val plan = resolve(f)
+              // Extract the function input project list from the SQL function plan and
+              // inline the SQL function expression.
+              plan match {
+                case Project(body :: Nil, Project(aliases, _: OneRowRelation)) =>
+                  val inputs = aliases.map(stripOuterReference)
+                  projectList ++= inputs
+                  SQLScalarFunction(f.function, inputs.map(_.toAttribute), body)
+                case o =>
+                  throw new AnalysisException(
+                    errorClass = "INVALID_SQL_FUNCTION_PLAN_STRUCTURE",
+                    messageParameters = Map("plan" -> o.toString))
+              }
             }
           }
         case o => o.mapChildren(rewriteSQLFunctions(_, projectList))
@@ -2813,15 +3330,22 @@ class Analyzer(
         if (joinCond != j.condition) {
           // Join condition cannot have non-deterministic expressions. We can safely
           // replace the aliases with the original SQL function input expressions.
-          val aliasMap = projectList.collect { case a: Alias => a.toAttribute -> a.child }.toMap
-          val newJoinCond = joinCond.map(_.transform {
-            case a: Attribute => aliasMap.getOrElse(a, a)
-          })
+          val newJoinCond = joinCond match {
+            case Some(condition) =>
+              Some(Analyzer.inlineSQLFunctionInputs(condition, projectList.toSeq))
+            case None => None
+          }
           j.copy(left = newLeft, right = newRight, condition = newJoinCond)
         } else {
           assert(projectList.isEmpty)
           j.copy(left = newLeft, right = newRight)
         }
+
+      // Defer to a later iteration: once ResolveSQLTableFunctions expands the
+      // table function, the SQLFunctionExpression sits inside the expanded
+      // plan's input-cast Project and is rewritten by a subsequent iteration
+      // of this rule.
+      case f: SQLTableFunction if hasSQLFunctionExpression(f.expressions) => f
 
       case o: LogicalPlan if o.resolved && hasSQLFunctionExpression(o.expressions) =>
         o.transformExpressionsWithPruning(_.containsPattern(SQL_FUNCTION_EXPRESSION)) {
@@ -2917,11 +3441,10 @@ class Analyzer(
       _.containsPattern(SQL_TABLE_FUNCTION)) {
       case SQLTableFunction(name, function, inputs, output) =>
         // Resolve the SQL table function plan using its function context.
-        val newConf = new SQLConf()
-        function.getSQLConfigs.foreach { case (k, v) => newConf.settings.put(k, v) }
-        if (conf.getConf(SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION)) {
-          Analyzer.retainResolutionConfigsForAnalysis(newConf = newConf, existingConf = conf)
-        }
+        val newConf = Analyzer.buildSQLFunctionConf(
+          function = function,
+          applySessionOverrides = true,
+          alwaysSetAnsiValue = false)
         val resolved = SQLConf.withExistingConf(newConf) {
           val plan = v1SessionCatalog.makeSQLTableFunctionPlan(name, function, inputs, output)
           SQLFunctionContext.withSQLFunction {
@@ -3025,21 +3548,27 @@ class Analyzer(
         })
     }
 
+    def newColumnIdentitySet(): util.Set[TempResolvedColumn] =
+      util.Collections.newSetFromMap(
+        new util.IdentityHashMap[TempResolvedColumn, java.lang.Boolean])
+
     /**
      * Resolves the given expressions as if they are in the given Aggregate operator, which means
      * the column can be resolved using `agg.child` and aggregate functions/grouping columns are
      * allowed. It returns a list of named expressions that need to be appended to
-     * `agg.aggregateExpressions`, and the list of resolved expressions.
+     * `agg.aggregateExpressions`, and the list of resolved expressions. It adds the
+     * `TempResolvedColumn`s of `exprs` that it marks as tried to `triedColumns`.
      */
     def resolveExprsWithAggregate(
         exprs: Seq[Expression],
-        agg: Aggregate): (Seq[NamedExpression], Seq[Expression]) = {
+        agg: Aggregate,
+        triedColumns: util.Set[TempResolvedColumn]): (Seq[NamedExpression], Seq[Expression]) = {
       val extraAggExprs = new LinkedHashMap[Expression, NamedExpression]
       val transformed = exprs.map { e =>
         if (!e.resolved) {
           e
         } else {
-          buildAggExprList(e, agg, extraAggExprs)
+          buildAggExprList(e, agg, extraAggExprs, triedColumns)
         }
       }
       (extraAggExprs.values().asScala.toSeq, transformed)
@@ -3048,7 +3577,8 @@ class Analyzer(
     private def buildAggExprList(
         expr: Expression,
         agg: Aggregate,
-        aggExprMap: LinkedHashMap[Expression, NamedExpression]): Expression = {
+        aggExprMap: LinkedHashMap[Expression, NamedExpression],
+        triedColumns: util.Set[TempResolvedColumn]): Expression = {
       // Avoid adding an extra aggregate expression if it's already present in
       // `agg.aggregateExpressions`. Trim inner aliases from aggregate expressions because of
       // expressions like `spark_grouping_id` that can have inner aliases.
@@ -3086,7 +3616,8 @@ class Analyzer(
               // This column is neither inside aggregate functions nor a grouping column. It
               // shouldn't be resolved with `agg.child.output`. Mark it as "hasTried", so that it
               // can be re-resolved later or go back to `UnresolvedAttribute` at the end.
-              withOrigin(t.origin)(t.copy(hasTried = true))
+              triedColumns.add(t)
+              withOrigin(t.origin)(markTried(t))
             } else {
               // This is a nested column, we still have a chance to match grouping expressions with
               // the top-level column. Here we wrap the underlying `Attribute` with
@@ -3094,30 +3625,250 @@ class Analyzer(
               val childWithTempCol = t.child.transformUp {
                 case a: Attribute => TempResolvedColumn(a, Seq(a.name))
               }
-              val newChild = buildAggExprList(childWithTempCol, agg, aggExprMap)
+              // The wrappers are not columns of the expression, so they don't go to
+              // `triedColumns`.
+              val newChild =
+                buildAggExprList(childWithTempCol, agg, aggExprMap, newColumnIdentitySet())
               if (newChild.containsPattern(TEMP_RESOLVED_COLUMN)) {
-                withOrigin(t.origin)(t.copy(hasTried = true))
+                triedColumns.add(t)
+                withOrigin(t.origin)(markTried(t))
               } else {
                 newChild
               }
             }
           case other =>
-            other.withNewChildren(other.children.map(buildAggExprList(_, agg, aggExprMap)))
+            other.withNewChildren(
+              other.children.map(buildAggExprList(_, agg, aggExprMap, triedColumns)))
         }
       }
+    }
+
+    /**
+     * Marks `t` as tried. A case class copy does not keep the tree node tags, such as the optional
+     * name parts of the column, which the re-resolution of the column needs.
+     */
+    private def markTried(t: TempResolvedColumn): TempResolvedColumn = {
+      val tried = t.copy(hasTried = true)
+      tried.copyTagsFrom(t)
+      tried
     }
 
     def resolveOperatorWithAggregate(
         exprs: Seq[Expression],
         agg: Aggregate,
         buildOperator: (Seq[Expression], Aggregate) => LogicalPlan): LogicalPlan = {
-      val (extraAggExprs, resolvedExprs) = resolveExprsWithAggregate(exprs, agg)
-      if (extraAggExprs.isEmpty) {
+      val triedColumns = newColumnIdentitySet()
+      val (extraAggExprs, resolvedExprs) = resolveExprsWithAggregate(exprs, agg, triedColumns)
+      val exprsBeforeTypeCoercion =
+        if (triedColumns.isEmpty || keepInputColumnCoercionOnReResolution) {
+          None
+        } else {
+          markTriedBeforeTypeCoercion(exprs, triedColumns, agg)
+        }
+      if (exprsBeforeTypeCoercion.isDefined) {
+        buildOperator(exprsBeforeTypeCoercion.get, agg)
+      } else if (extraAggExprs.isEmpty) {
         buildOperator(resolvedExprs, agg)
       } else {
         Project(agg.output, buildOperator(resolvedExprs, agg.copy(
           aggregateExpressions = agg.aggregateExpressions ++ extraAggExprs)))
       }
+    }
+
+    /**
+     * Returns `exprs` as they were before type coercion, see
+     * `TempResolvedColumn.beforeTypeCoercion`, with the columns of `triedColumns` marked as tried
+     * and without the collation contexts that collation type coercion cached on the nodes, so
+     * that type coercion runs again after `ResolveReferences` re-resolves them. Returns None if
+     * none of the tried columns can be re-resolved, so the analysis fails on them as before, or if
+     * an expression doesn't have all of them before type coercion, e.g. as some were created later
+     * or while a parameter marker in the expression was not bound yet. The record keeps the
+     * expression IDs of when it was taken, and `DeduplicateRelations` can renew them in between,
+     * e.g. for a subtree on both sides of a join, so going back takes the current IDs from the
+     * copies of the columns and from the current expression, also for the outer references inside
+     * the plans of its subqueries. Returns None too if an expression then still has an attribute
+     * that is not current, or a subquery whose outer references to attributes outside of it don't
+     * match those of the current expression's subquery, so the type coercion for the columns is
+     * kept.
+     */
+    private def markTriedBeforeTypeCoercion(
+        exprs: Seq[Expression],
+        triedColumns: util.Set[TempResolvedColumn],
+        agg: Aggregate): Option[Seq[Expression]] = {
+      val triedPerExpr = exprs.map(_.collect {
+        case t: TempResolvedColumn if triedColumns.contains(t) => t
+      })
+      // This also goes back when the name is re-resolved to an expression of the column's own data
+      // type. That costs one more analyzer iteration when type coercion has already changed the
+      // expression, even though the plan does not change, but type coercion is redone rather than
+      // predicted from data types, so a coercion rule that depends on more than the data type of
+      // the re-resolved expression cannot keep casts made for the column.
+      if (!triedPerExpr.flatten.exists(canReResolve(_, agg))) {
+        None
+      } else {
+        val marked = exprs.zip(triedPerExpr).map {
+          case (e, Nil) => Some(e)
+          case (e, tried) => markTriedBeforeTypeCoercion(e, tried, agg)
+        }
+        if (marked.forall(_.isDefined)) {
+          // The recorded nodes keep the collation contexts that collation type coercion cached on
+          // them, which depend on the columns' types, and the re-resolution copies the tags of a
+          // column to the expression that replaces it. Removing the contexts gives the re-resolved
+          // names the contexts of their own types, as when they are named directly.
+          triedPerExpr.zip(marked).foreach {
+            case (Nil, _) =>
+            case (_, restored) => CollationTypeCoercion.removeCollationContexts(restored.get)
+          }
+          Some(marked.map(_.get))
+        } else {
+          None
+        }
+      }
+    }
+
+    private def markTriedBeforeTypeCoercion(
+        expr: Expression,
+        tried: Seq[TempResolvedColumn],
+        agg: Aggregate): Option[Expression] = {
+      val befores = tried.flatMap(_.beforeTypeCoercion)
+      if (befores.length < tried.length || befores.exists(b => !(b.host eq befores.head.host))) {
+        None
+      } else {
+        val host = befores.head.host
+        val originals = newColumnIdentitySet()
+        befores.foreach(b => originals.add(b.column))
+        withCurrentExprIds(host, expr, originals, agg).map { current =>
+          val markedHost = current.transformWithPruning(_.containsPattern(TEMP_RESOLVED_COLUMN)) {
+            case t: TempResolvedColumn if originals.contains(t) =>
+              withOrigin(t.origin)(markTried(t))
+          }
+          markedHost.foreach {
+            case t: TempResolvedColumn =>
+              t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(markedHost, t))
+            case _ =>
+          }
+          markedHost
+        }
+      }
+    }
+
+    /**
+     * Returns the recorded `host` of the current expression `expr` with the current expression
+     * IDs, which `DeduplicateRelations` can have renewed since the record. A column of `host` that
+     * is not in `tried` is replaced by its copy in `expr`, which differs from it only by rewrites
+     * of the column's child, such as renewed IDs. An attribute `host` references outside the
+     * columns, and that is not current, is replaced by the only attribute of `expr` with the same
+     * name, qualifier and data type that `host` does not reference, also where an outer reference
+     * inside the plan of a subquery of `host` names it. The columns of `tried` are re-resolved by
+     * name, so their IDs do not matter. Returns None if some attribute is still not current, or if
+     * the attributes outside the plan of a subquery that the outer references inside it name, at
+     * every nesting level, are not those that the subquery of `expr` with the same ID names, or
+     * `expr` has no such subquery.
+     */
+    private def withCurrentExprIds(
+        host: Expression,
+        expr: Expression,
+        tried: util.Set[TempResolvedColumn],
+        agg: Aggregate): Option[Expression] = {
+      val copies = new util.IdentityHashMap[TempResolvedColumn, TempResolvedColumn]
+      expr.foreach {
+        case t: TempResolvedColumn =>
+          t.beforeTypeCoercion.foreach { b =>
+            if ((b.host eq host) && !tried.contains(b.column)) copies.put(b.column, t)
+          }
+        case _ =>
+      }
+      def withCopies(e: Expression): Expression = e match {
+        case t: TempResolvedColumn => Option(copies.get(t)).getOrElse(t)
+        case other => other.mapChildren(withCopies)
+      }
+      val withCurrentColumns = withCopies(host)
+
+      // Names that were not resolved when the record was taken are resolved again.
+      def resolvedReferences(e: Expression): Seq[AttributeReference] =
+        e.references.toSeq.collect { case a: AttributeReference => a }
+      val current = agg.outputSet ++ agg.child.outputSet ++ expr.references
+      val stale = resolvedReferences(withCurrentColumns).filterNot(current.contains)
+      val candidates = expr.references -- withCurrentColumns.references
+      val replacements = stale.map { a =>
+        a -> candidates.toSeq.filter { c =>
+          c.name == a.name && c.qualifier == a.qualifier && c.dataType == a.dataType
+        }
+      }
+      if (replacements.exists(_._2.length != 1) ||
+          replacements.map(_._2.head.exprId).distinct.length < replacements.length) {
+        None
+      } else {
+        val attrMap = AttributeMap(replacements.map { case (a, c) => a -> c.head })
+        // The plan of a subquery is not a child of it. Its outer references, at every nesting
+        // level, get the same replacements, as in `QueryPlan.rewriteAttrs`.
+        def withCurrentOuterReferences(plan: LogicalPlan): LogicalPlan =
+          plan.transformDownWithPruning(_.containsPattern(OUTER_REFERENCE)) {
+            case operator =>
+              operator.transformExpressionsWithPruning(_.containsPattern(OUTER_REFERENCE)) {
+                case OuterReference(a: AttributeReference) if attrMap.contains(a) =>
+                  OuterReference(attrMap(a))
+                case s: SubqueryExpression => s.withNewPlan(withCurrentOuterReferences(s.plan))
+              }
+          }
+        // `TempResolvedColumn.references` is empty, so the attributes in columns are not replaced.
+        def withCurrentAttrs(e: Expression): Expression = e match {
+          case t: TempResolvedColumn => t
+          case a: AttributeReference => attrMap.getOrElse(a, a)
+          case s: SubqueryExpression =>
+            val plan = withCurrentOuterReferences(s.plan)
+            val withCurrentPlan = if (plan eq s.plan) s else {
+              val newSubquery = s.withNewPlan(plan)
+              newSubquery.copyTagsFrom(s)
+              newSubquery
+            }
+            withCurrentPlan.mapChildren(withCurrentAttrs)
+          case other => other.mapChildren(withCurrentAttrs)
+        }
+        val result =
+          if (attrMap.isEmpty) withCurrentColumns else withCurrentAttrs(withCurrentColumns)
+        val columnsCurrent = result.collect {
+          case t: TempResolvedColumn if !tried.contains(t) => t
+        }.forall(_.child.references.subsetOf(agg.child.outputSet))
+        // The outer references of each subquery to attributes outside of it must match those of
+        // the current expression's subquery with the same ID.
+        val currentSubqueries = expr.collect { case s: SubqueryExpression => s }.groupBy(_.exprId)
+        val subqueriesCurrent = result.collect { case s: SubqueryExpression => s }.forall { s =>
+          val outerRefs = outerReferences(s.plan)
+          currentSubqueries.get(s.exprId)
+            .exists(_.forall(c => outerReferences(c.plan) == outerRefs))
+        }
+        if (columnsCurrent && subqueriesCurrent &&
+            resolvedReferences(result).forall(current.contains)) {
+          Some(result)
+        } else {
+          None
+        }
+      }
+    }
+
+    // The attributes outside of `plan` that the outer references in it name, at every nesting
+    // level: all those in `plan` itself, and those in the plan of a nested subquery unless an
+    // operator of an enclosing plan within `plan` outputs them.
+    private def outerReferences(plan: LogicalPlan): AttributeSet = {
+      def outerRefs(p: LogicalPlan): Seq[Attribute] =
+        p.flatMap(_.expressions.flatMap(_.collect { case o: OuterReference => o.e.toAttribute }))
+      def nestedOuterRefs(p: LogicalPlan, enclosing: AttributeSet): Seq[Attribute] = {
+        val outputs = p.collect { case op if op.resolved => op.output }.flatten
+        val inner = enclosing ++ AttributeSet(outputs)
+        p.flatMap(_.subqueries).flatMap { nested =>
+          outerRefs(nested).filterNot(inner.contains) ++ nestedOuterRefs(nested, inner)
+        }
+      }
+      AttributeSet(outerRefs(plan) ++ nestedOuterRefs(plan, AttributeSet.empty))
+    }
+
+    // Whether `ResolveReferences` can re-resolve the tried column `t`, e.g. to a SELECT alias, an
+    // outer reference or a session variable, also to an expression of `t`'s own data type, see
+    // `markTriedBeforeTypeCoercion`.
+    def canReResolve(t: TempResolvedColumn, agg: Aggregate): Boolean = {
+      !resolveExpressionByPlanOutput(markTried(t), agg, includeLastResort = true)
+        .containsPattern(TEMP_RESOLVED_COLUMN)
     }
   }
 
@@ -3173,6 +3924,17 @@ class Analyzer(
       case _ => expr
     }
 
+    /**
+     * Returns the expression to report for a nested generator. A SQL pipe operator item keeps its
+     * PipeExpression below the alias, so strip it too to report the same expression as the
+     * equivalent plain SQL query.
+     */
+    private def trimAliasAndPipeExpression(expr: NamedExpression): Expression =
+      trimAlias(expr) match {
+        case PipeExpression(child, _, _) => child
+        case other => other
+      }
+
     private object AliasedGenerator {
       /**
        * Extracts a [[Generator]] expression, any names assigned by aliases to the outputs
@@ -3181,10 +3943,9 @@ class Analyzer(
        * @return (the [[Generator]], seq of output names, outer flag)
        */
       def unapply(e: Expression): Option[(Generator, Seq[String], Boolean)] = e match {
-        case Alias(GeneratorOuter(g: Generator), name) if g.resolved => Some((g, name :: Nil, true))
-        case MultiAlias(GeneratorOuter(g: Generator), names) if g.resolved => Some((g, names, true))
-        case Alias(g: Generator, name) if g.resolved => Some((g, name :: Nil, false))
-        case MultiAlias(g: Generator, names) if g.resolved => Some((g, names, false))
+        case Alias(GeneratorItem(g, None, outer), name) if g.resolved =>
+          Some((g, name :: Nil, outer))
+        case GeneratorItem(g, Some(names), outer) if g.resolved => Some((g, names, outer))
         case _ => None
       }
     }
@@ -3197,11 +3958,13 @@ class Analyzer(
 
       case Project(projectList, _) if projectList.exists(hasNestedGenerator) =>
         val nestedGenerator = projectList.find(hasNestedGenerator).get
-        throw QueryCompilationErrors.nestedGeneratorError(trimAlias(nestedGenerator))
+        throw QueryCompilationErrors.nestedGeneratorError(
+          trimAliasAndPipeExpression(nestedGenerator))
 
       case Aggregate(_, aggList, _, _) if aggList.exists(hasNestedGenerator) =>
         val nestedGenerator = aggList.find(hasNestedGenerator).get
-        throw QueryCompilationErrors.nestedGeneratorError(trimAlias(nestedGenerator))
+        throw QueryCompilationErrors.nestedGeneratorError(
+          trimAliasAndPipeExpression(nestedGenerator))
 
       case Aggregate(_, aggList, _, _) if aggList.count(hasGenerator) > 1 =>
         val generators = aggList.filter(hasGenerator).map(trimAlias)
@@ -3320,7 +4083,15 @@ class Analyzer(
           throw QueryCompilationErrors.nestedGeneratorError(g.generator)
         }
         g.copy(generatorOutput =
-          GeneratorResolution.makeGeneratorOutput(g.generator, g.generatorOutput.map(_.name)))
+          GeneratorResolution.makeGeneratorOutput(
+            g.generator, g.generatorOutput.map {
+              case ua: UnresolvedAttribute =>
+                // LATERAL VIEW parser always emits single-part names via
+                // UnresolvedAttribute.quoted; assert to fail loudly if that ever changes.
+                assert(ua.nameParts.length == 1, s"unexpected multi-part name: ${ua.nameParts}")
+                ua.nameParts.head
+              case a => a.name
+            }))
       }
     }
   }
@@ -3379,7 +4150,9 @@ class Analyzer(
      *          seq of non-window expressions)
      */
     private def extract(
-        expressions: Seq[NamedExpression]): (Seq[NamedExpression], Seq[NamedExpression]) = {
+        expressions: Seq[NamedExpression],
+        groupExpressions: Seq[Expression] = Nil)
+      : (Seq[NamedExpression], Seq[NamedExpression]) = {
       // First, we partition the input expressions to two part. For the first part,
       // every expression in it contain at least one WindowExpression.
       // Expressions in the second part do not have any WindowExpression.
@@ -3452,14 +4225,25 @@ class Analyzer(
             seenWindowAggregates += newAgg
             WindowExpression(newAgg, spec)
 
-          case AggregateExpression(aggFunc, _, _, _, _) if hasWindowFunction(aggFunc.children) =>
-            throw QueryCompilationErrors.windowFunctionInsideAggregateFunctionNotAllowedError()
+          case ae @ AggregateExpression(aggFunc, _, _, _, _)
+              if hasWindowFunction(aggFunc.children) =>
+            throw QueryCompilationErrors.windowFunctionInsideAggregateFunctionNotAllowedError(ae)
 
           // Extracts AggregateExpression. For example, for SUM(x) - Sum(y) OVER (...),
           // we need to extract SUM(x).
           case agg: AggregateExpression if !seenWindowAggregates.contains(agg) =>
             extractedExprMap.getOrElseUpdate(agg.canonicalized,
               Alias(agg, s"_w${extractedExprMap.size}")()).toAttribute
+
+          // Extracts a non-window sub-expression that matches a grouping expression as a whole
+          // (e.g. UPPER(country) when the query groups by UPPER(country)). Without this, the
+          // transform would descend into it and extract its underlying attributes (e.g. country),
+          // which are not part of the GROUP BY clause and would make the child Aggregate invalid
+          // (SPARK-59175). Bare grouping attributes are left to the `Attribute` case below.
+          case e: Expression
+              if !e.isInstanceOf[Attribute] && !e.foldable && !hasWindowFunction(e) &&
+                groupExpressions.exists(_.semanticEquals(e)) =>
+            getOrExtract(e, e)
 
           // Extracts other attributes
           case attr: Attribute => extractExpr(attr)
@@ -3518,8 +4302,14 @@ class Analyzer(
         if (distinctWindowSpec.isEmpty) {
           throw QueryCompilationErrors.expressionWithoutWindowExpressionError(expr)
         } else if (distinctWindowSpec.length > 1) {
-          // newExpressionsWithWindowFunctions only have expressions with a single
-          // WindowExpression. If we reach here, we have a bug.
+          // `extract` pulls window expressions out of the arguments of window and aggregate
+          // functions only, so one nested in another function with its own OVER clause, as in
+          // abs(rank() OVER w1) OVER w2, stays in place. Report that function as CheckAnalysis
+          // would. Any other expression with several window specifications is a bug.
+          expr.foreach {
+            case we: WindowExpression => WindowResolution.checkWindowFunction(we)
+            case _ =>
+          }
           throw QueryCompilationErrors.expressionWithMultiWindowExpressionsError(
             expr, distinctWindowSpec)
         } else {
@@ -3567,7 +4357,7 @@ class Analyzer(
             throw QueryCompilationErrors.lateralColumnAliasInAggWithWindowAndHavingUnsupportedError(
               lcaRef.nameParts)
         })
-        val (windowExpressions, aggregateExpressions) = extract(aggregateExprs)
+        val (windowExpressions, aggregateExpressions) = extract(aggregateExprs, groupingExprs)
         // Create an Aggregate operator to evaluate aggregation functions.
         val withAggregate = Aggregate(groupingExprs, aggregateExpressions, child)
         // Add a Filter operator for conditions in the Having clause.
@@ -3586,7 +4376,7 @@ class Analyzer(
         if hasWindowFunction(aggregateExprs) &&
           a.expressions.forall(_.resolved) &&
           !aggregateExprs.exists(_.containsPattern(LATERAL_COLUMN_ALIAS_REFERENCE)) =>
-        val (windowExpressions, aggregateExpressions) = extract(aggregateExprs)
+        val (windowExpressions, aggregateExpressions) = extract(aggregateExprs, groupingExprs)
         // Create an Aggregate operator to evaluate aggregation functions.
         val withAggregate = Aggregate(groupingExprs, aggregateExpressions, child)
         // Add Window operators.
@@ -3777,25 +4567,16 @@ class Analyzer(
   object ResolveOutputRelation extends Rule[LogicalPlan] {
     override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
       _.containsPattern(COMMAND), ruleId) {
+      // The delete condition is resolved against the table output, which this rule replaces with
+      // one without the CHAR/VARCHAR raw types that the padding of the condition needs.
+      case o: OverwriteByExpression if !o.deleteExpr.resolved => o
       case v2Write: V2WriteCommand
           if v2Write.table.resolved && v2Write.query.resolved && !v2Write.outputResolved &&
             v2Write.pendingSchemaChanges.isEmpty =>
-        validateStoreAssignmentPolicy()
-        TableOutputResolver.suitableForByNameCheck(v2Write.isByName,
-          expected = v2Write.table.output, queryOutput = v2Write.query.output)
-        val projection = TableOutputResolver.resolveOutputColumns(
-          v2Write.table.name, v2Write.table.output, v2Write.query, v2Write.isByName, conf,
-          supportColDefaultValue = true)
-        if (projection != v2Write.query) {
-          val cleanedTable = v2Write.table match {
-            case r: DataSourceV2Relation =>
-              r.copy(output = r.output.map(CharVarcharUtils.cleanAttrMetadata))
-            case other => other
-          }
-          v2Write.withNewQuery(projection).withNewTable(cleanedTable)
-        } else {
-          v2Write
+        if (!v2Write.isOutputSchemaCompatible) {
+          validateStoreAssignmentPolicy()
         }
+        WriteOutputResolution.resolveOutputRelation(v2Write, execute, conf)
     }
   }
 
@@ -3813,8 +4594,6 @@ class Analyzer(
       joinNames: Seq[String],
       condition: Option[Expression],
       hint: JoinHint): LogicalPlan = {
-    import org.apache.spark.sql.catalyst.util._
-
     val (projectList, hiddenList, newCondition) =
       NaturalAndUsingJoinResolution.computeJoinOutputsAndNewCondition(
         left,
@@ -3827,14 +4606,12 @@ class Analyzer(
         (attributeName, keyName) => resolver(attributeName, keyName)
       )
 
-    // use Project to hide duplicated common keys
-    // propagate hidden columns from nested USING/NATURAL JOINs
-    val project = Project(projectList, Join(left, right, joinType, newCondition, hint))
-    project.setTagValue(
-      Project.hiddenOutputTag,
-      hiddenList.map(_.markAsQualifiedAccessOnly()) ++
-        project.child.metadataOutput.filter(_.qualifiedAccessOnly))
-    project
+    val join = Join(left, right, joinType, newCondition, hint)
+    NaturalAndUsingJoinResolution.buildUsingJoinProject(
+      projectList,
+      hiddenList,
+      join,
+      join.metadataOutput)
   }
 
   /**
@@ -3981,127 +4758,21 @@ class Analyzer(
       case cmd: CreateIndex if cmd.table.resolved &&
           cmd.columns.exists(_._1.isInstanceOf[UnresolvedFieldName]) =>
         val table = cmd.table.asInstanceOf[ResolvedTable]
-        cmd.copy(columns = cmd.columns.map {
-          case (u: UnresolvedFieldName, prop) => resolveFieldNames(table, u.name, u) -> prop
-          case other => other
-        })
+        FieldNameAndPositionResolution.resolveCreateIndex(cmd, table, conf)
 
       case a: DropColumns if a.table.resolved && hasUnresolvedFieldName(a) && a.ifExists =>
-        // for DropColumn with IF EXISTS clause, we should resolve and ignore missing column errors
         val table = a.table.asInstanceOf[ResolvedTable]
-        val columnsToDrop = a.columnsToDrop
-        a.copy(columnsToDrop = columnsToDrop.flatMap(c => resolveFieldNamesOpt(table, c.name, c)))
+        FieldNameAndPositionResolution.resolveDropColumnsIfExists(a, table, conf)
 
       case a: AlterTableCommand if a.table.resolved && hasUnresolvedFieldName(a) =>
         val table = a.table.asInstanceOf[ResolvedTable]
-        a.transformExpressions {
-          case u: UnresolvedFieldName => resolveFieldNames(table, u.name, u)
-        }
+        FieldNameAndPositionResolution.resolveAlterTableFieldNames(a, table, conf)
 
-      case a @ AddColumns(r: ResolvedTable, cols) if !a.resolved =>
-        // 'colsToAdd' keeps track of new columns being added. It stores a mapping from a
-        // normalized parent name of fields to field names that belong to the parent.
-        // For example, if we add columns "a.b.c", "a.b.d", and "a.c", 'colsToAdd' will become
-        // Map(Seq("a", "b") -> Seq("c", "d"), Seq("a") -> Seq("c")).
-        val colsToAdd = mutable.Map.empty[Seq[String], Seq[String]]
-        def resolvePosition(
-            col: QualifiedColType,
-            parentSchema: StructType,
-            resolvedParentName: Seq[String]): Option[FieldPosition] = {
-          val fieldsAdded = colsToAdd.getOrElse(resolvedParentName, Nil)
-          val resolvedPosition = col.position.map {
-            case u: UnresolvedFieldPosition => u.position match {
-              case after: After =>
-                val allFields = parentSchema.fieldNames ++ fieldsAdded
-                allFields.find(n => conf.resolver(n, after.column())) match {
-                  case Some(colName) =>
-                    ResolvedFieldPosition(ColumnPosition.after(colName))
-                  case None =>
-                    throw QueryCompilationErrors.referenceColNotFoundForAlterTableChangesError(
-                      col.colName, allFields)
-                }
-              case _ => ResolvedFieldPosition(u.position)
-            }
-            case resolved => resolved
-          }
-          colsToAdd(resolvedParentName) = fieldsAdded :+ col.colName
-          resolvedPosition
-        }
-        val schema = r.table.columns.asSchema
-        val resolvedCols = cols.map { col =>
-          col.path match {
-            case Some(parent: UnresolvedFieldName) =>
-              // Adding a nested field, need to resolve the parent column and position.
-              val resolvedParent = resolveFieldNames(r, parent.name, parent)
-              val parentSchema = resolvedParent.field.dataType match {
-                case s: StructType => s
-                case _ => throw QueryCompilationErrors.invalidFieldName(
-                  col.name, parent.name, parent.origin)
-              }
-              val resolvedPosition = resolvePosition(col, parentSchema, resolvedParent.name)
-              col.copy(path = Some(resolvedParent), position = resolvedPosition)
-            case _ =>
-              // Adding to the root. Just need to resolve position.
-              val resolvedPosition = resolvePosition(col, schema, Nil)
-              col.copy(position = resolvedPosition)
-          }
-        }
-        val resolved = a.copy(columnsToAdd = resolvedCols)
-        resolved.copyTagsFrom(a)
-        resolved
+      case a @ AddColumns(r: ResolvedTable, _) if !a.resolved =>
+        FieldNameAndPositionResolution.resolveAddColumns(a, r, conf)
 
-      case a @ AlterColumns(table: ResolvedTable, specs) =>
-        val resolvedSpecs = specs.map {
-          case s @ AlterColumnSpec(
-              ResolvedFieldName(path, field), dataType, _, _, position, _, _) =>
-            val newDataType = dataType.flatMap { dt =>
-              // Hive style syntax provides the column type, even if it may not have changed.
-              val existing = CharVarcharUtils.getRawType(field.metadata).getOrElse(field.dataType)
-              if (existing == dt) None else Some(dt)
-            }
-            val newPosition = position map {
-              case u @ UnresolvedFieldPosition(after: After) =>
-                // TODO: since the field name is already resolved, it's more efficient if
-                //       `ResolvedFieldName` carries the parent struct and we resolve column
-                //       position based on the parent struct, instead of re-resolving the entire
-                //       column path.
-                val resolved = resolveFieldNames(table, path :+ after.column(), u)
-                ResolvedFieldPosition(ColumnPosition.after(resolved.field.name))
-              case u: UnresolvedFieldPosition => ResolvedFieldPosition(u.position)
-              case other => other
-            }
-            s.copy(newDataType = newDataType, newPosition = newPosition)
-          case spec => spec
-        }
-        val resolved = a.copy(specs = resolvedSpecs)
-        resolved.copyTagsFrom(a)
-        resolved
-    }
-
-    /**
-     * Returns the resolved field name if the field can be resolved, returns None if the column is
-     * not found. An error will be thrown in CheckAnalysis for columns that can't be resolved.
-     */
-    private def resolveFieldNames(
-        table: ResolvedTable,
-        fieldName: Seq[String],
-        context: Expression): ResolvedFieldName = {
-      resolveFieldNamesOpt(table, fieldName, context)
-        .getOrElse {
-          throw QueryCompilationErrors.unresolvedColumnError(fieldName, table.schema.fieldNames,
-            context.origin)
-        }
-    }
-
-    private def resolveFieldNamesOpt(
-        table: ResolvedTable,
-        fieldName: Seq[String],
-        context: Expression): Option[ResolvedFieldName] = {
-      table.schema.findNestedField(
-        fieldName, includeCollections = true, conf.resolver, context.origin
-      ).map {
-        case (path, field) => ResolvedFieldName(path, field)
-      }
+      case a @ AlterColumns(table: ResolvedTable, _, _) =>
+        FieldNameAndPositionResolution.resolveAlterColumns(a, table, conf)
     }
 
     private def hasUnresolvedFieldName(a: AlterTableCommand): Boolean = {
@@ -4228,7 +4899,9 @@ class Analyzer(
         // can resolve against this node's output.
         val resolved = cond.transformUp {
           case u: UnresolvedAttribute =>
-            other.output.resolve(u.nameParts, conf.resolver).getOrElse(u)
+            other.output
+              .resolve(u.nameParts, conf.resolver, OptionalReferences.optionalNamePartIndices(u))
+              .getOrElse(u)
         }
         (resolved, other)
     }
@@ -4263,10 +4936,10 @@ class Analyzer(
               throw QueryCompilationErrors.aggregateInQualifyNotAllowedError(a)
           }
           // Ensure at least one window function in SELECT or QUALIFY condition.
-          if (windowExpressionToAliasMap.size() == 0 && !hasWindowInPlan(child)) {
+          if (windowExpressionToAliasMap.isEmpty && !hasWindowInPlan(child)) {
             throw QueryCompilationErrors.qualifyRequiresWindowFunctionError()
           }
-          if (windowExpressionToAliasMap.size() > 0) {
+          if (!windowExpressionToAliasMap.isEmpty) {
             val projectList =
               windowExpressionToAliasMap.values().asScala.toSeq
             Filter(newCond, Project(newChild.output ++ projectList, newChild))
@@ -4528,13 +5201,19 @@ object UpdateOuterReferences extends Rule[LogicalPlan] {
  */
 object RemoveTempResolvedColumn extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    plan.resolveExpressionsWithPruning(_.containsPattern(TEMP_RESOLVED_COLUMN)) {
-      case t: TempResolvedColumn =>
-        if (t.hasTried) {
-          UnresolvedAttribute(t.nameParts)
-        } else {
-          t.child
-        }
+    if (ResolveOptionalReferences.isUnfinishedSubqueryPlan(plan)) {
+      // HAVING and ORDER BY can still resolve these columns when the subquery plan is resolved
+      // again, after its unresolvable optional references are replaced.
+      plan
+    } else {
+      plan.resolveExpressionsWithPruning(_.containsPattern(TEMP_RESOLVED_COLUMN)) {
+        case t: TempResolvedColumn =>
+          if (t.hasTried) {
+            UnresolvedAttribute(t.nameParts)
+          } else {
+            t.child
+          }
+      }
     }
   }
 }
@@ -4549,7 +5228,50 @@ object ResolveUnresolvedHaving extends Rule[LogicalPlan] {
     plan.resolveOperatorsWithPruning(_.containsPattern(UNRESOLVED_HAVING), ruleId) {
       case u @ UnresolvedHaving(havingCondition, child)
         if havingCondition.resolved && child.resolved =>
-        Filter(condition = havingCondition, child = child)
+        val filter = Filter(condition = havingCondition, child = child)
+        insertFilterBeforeWindow(filter).getOrElse(filter)
+    }
+  }
+
+  /**
+   * Searches through Project and Generate nodes for a Window chain and places HAVING below every
+   * Window in that chain. This restores SQL clause order for plans produced by queries such as:
+   *
+   * {{{
+   * SELECT explode(array(a)), count(*) OVER ()
+   * FROM VALUES (1), (2), (NULL) AS t(a)
+   * GROUP BY a
+   * HAVING a IS NOT NULL
+   * }}}
+   *
+   * Returns None unless the condition can be evaluated below every Window in the chain.
+   */
+  private def insertFilterBeforeWindow(filter: Filter): Option[LogicalPlan] = filter.child match {
+    case project: Project =>
+      insertFilterBeforeWindow(filter.copy(child = project.child))
+        .map(child => project.withNewChildren(Seq(child)))
+    case generate: Generate =>
+      insertFilterBeforeWindow(filter.copy(child = generate.child))
+        .map(child => generate.withNewChildren(Seq(child)))
+    case window: Window =>
+      insertFilterBeforeWindowChain(filter, window)
+    case _ =>
+      None
+  }
+
+  private def insertFilterBeforeWindowChain(
+      filter: Filter,
+      window: Window): Option[LogicalPlan] = {
+    if (!filter.condition.references.subsetOf(window.child.outputSet)) {
+      None
+    } else {
+      val child = window.child match {
+        case childWindow: Window =>
+          insertFilterBeforeWindowChain(filter, childWindow)
+        case child =>
+          Some(filter.copy(child = child))
+      }
+      child.map(child => window.withNewChildren(Seq(child)))
     }
   }
 }

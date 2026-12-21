@@ -27,16 +27,20 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
 import org.apache.spark.sql.catalyst.expressions.BasePredicate
 import org.apache.spark.sql.catalyst.expressions.BindReferences
+import org.apache.spark.sql.catalyst.expressions.CodeGeneratorWithInterpretedFallback
 import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.InterpretedUnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.expressions.Projection
+import org.apache.spark.sql.catalyst.expressions.ShortCircuitPredicate
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
-import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral, GeneratePredicate, JavaCode}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral, GenerateUnsafeProjection, JavaCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Context, Copy, Delete, Discard, Insert, Instruction, Keep, ROW_ID, Split, Update}
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{CodegenSupport, SparkPlan, UnaryExecNode}
-import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
+import org.apache.spark.sql.execution.metric.{SQLLastAttemptMetrics, SQLMetric}
 import org.apache.spark.sql.types.BooleanType
 
 case class MergeRowsExec(
@@ -50,21 +54,21 @@ case class MergeRowsExec(
     child: SparkPlan) extends UnaryExecNode with CodegenSupport {
 
   override lazy val metrics: Map[String, SQLMetric] = Map(
-    "numTargetRowsCopied" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsCopied" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows copied unmodified because they did not match any action"),
-    "numTargetRowsInserted" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsInserted" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows inserted"),
-    "numTargetRowsDeleted" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsDeleted" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows deleted"),
-    "numTargetRowsUpdated" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsUpdated" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows updated"),
-    "numTargetRowsMatchedUpdated" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsMatchedUpdated" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows updated by a matched clause"),
-    "numTargetRowsMatchedDeleted" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsMatchedDeleted" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows deleted by a matched clause"),
-    "numTargetRowsNotMatchedBySourceUpdated" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsNotMatchedBySourceUpdated" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows updated by a not matched by source clause"),
-    "numTargetRowsNotMatchedBySourceDeleted" -> SQLMetrics.createMetric(sparkContext,
+    "numTargetRowsNotMatchedBySourceDeleted" -> SQLLastAttemptMetrics.createMetric(sparkContext,
       "number of target rows deleted by a not matched by source clause"))
 
   @transient override lazy val producedAttributes: AttributeSet = {
@@ -92,7 +96,7 @@ case class MergeRowsExec(
   }
 
   protected override def doExecute(): RDD[InternalRow] = {
-    child.execute().mapPartitions(processPartition)
+    child.execute().mapPartitionsWithIndex(processPartition)
   }
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
@@ -123,7 +127,7 @@ case class MergeRowsExec(
       constructConsumeParameters(ctx, child.output, input)
     val body = generateInstructionExecutionCode(ctx, paramExprs)
 
-    ctx.addNewFunction(funcName,
+    val funcFullName = ctx.addNewFunction(funcName,
       s"""
          |private void $funcName(${params.mkString(", ")})
          |    throws java.io.IOException {
@@ -131,7 +135,7 @@ case class MergeRowsExec(
          |}
        """.stripMargin)
 
-    s"$funcName(${args.mkString(", ")});"
+    s"$funcFullName(${args.mkString(", ")});"
   }
 
   /**
@@ -403,13 +407,16 @@ case class MergeRowsExec(
     }
   }
 
-  private def processPartition(rowIterator: Iterator[InternalRow]): Iterator[InternalRow] = {
+  private def processPartition(
+      partitionIndex: Int,
+      rowIterator: Iterator[InternalRow]): Iterator[InternalRow] = {
     val isSourceRowPresentPred = createPredicate(isSourceRowPresent)
     val isTargetRowPresentPred = createPredicate(isTargetRowPresent)
 
-    val matchedInstructionExecs = planInstructions(matchedInstructions)
-    val notMatchedInstructionExecs = planInstructions(notMatchedInstructions)
-    val notMatchedBySourceInstructionExecs = planInstructions(notMatchedBySourceInstructions)
+    val matchedInstructionExecs = planInstructions(matchedInstructions, partitionIndex)
+    val notMatchedInstructionExecs = planInstructions(notMatchedInstructions, partitionIndex)
+    val notMatchedBySourceInstructionExecs =
+      planInstructions(notMatchedBySourceInstructions, partitionIndex)
 
     val cardinalityValidator = if (checkCardinality) {
       val rowIdOrdinal = child.output.indexWhere(attr => conf.resolver(attr.name, ROW_ID))
@@ -427,24 +434,37 @@ case class MergeRowsExec(
     mergeIterator.filter(_ != null)
   }
 
-  private def createProjection(exprs: Seq[Expression]): UnsafeProjection = {
-    UnsafeProjection.create(exprs, child.output)
+  private def createProjection(exprs: Seq[Expression], partitionIndex: Int): UnsafeProjection = {
+    val bound = BindReferences.bindReferences(exprs, child.output)
+    // Repeated failed constants must stay inside their conditional evaluation guards.
+    val projection = if (bound.exists(_.exists(e => e.foldable && !e.isInstanceOf[Literal]))) {
+      MergeRowsExecActionProjection.createObject(bound)
+    } else {
+      UnsafeProjection.create(bound)
+    }
+    // Expressions like spark_partition_id(), monotonically_increasing_id(), and rand()
+    // need the partition index for their IDs and random seeds.
+    projection.initialize(partitionIndex)
+    projection
   }
 
   private def createPredicate(expr: Expression): BasePredicate = {
-    GeneratePredicate.generate(expr, child.output)
+    ShortCircuitPredicate.create(expr, child.output)
   }
 
-  private def planInstructions(instructions: Seq[Instruction]): Seq[InstructionExec] = {
+  private def planInstructions(
+      instructions: Seq[Instruction],
+      partitionIndex: Int): Seq[InstructionExec] = {
     instructions.map {
       case Keep(context, cond, output) =>
-        KeepExec(context, createPredicate(cond), createProjection(output))
+        KeepExec(context, createPredicate(cond), createProjection(output, partitionIndex))
 
       case Discard(cond) =>
         DiscardExec(createPredicate(cond))
 
       case Split(cond, output, otherOutput) =>
-        SplitExec(createPredicate(cond), createProjection(output), createProjection(otherOutput))
+        SplitExec(createPredicate(cond), createProjection(output, partitionIndex),
+          createProjection(otherOutput, partitionIndex))
 
       case other =>
         throw new AnalysisException(
@@ -518,6 +538,19 @@ case class MergeRowsExec(
       private val notMatchedBySourceInstructions: Seq[InstructionExec])
     extends Iterator[InternalRow] {
 
+    // Resolve each metric at most once per partition, on first use; longMetric(name) is a map
+    // lookup. See SPARK-56933.
+    private lazy val numTargetRowsCopied = longMetric("numTargetRowsCopied")
+    private lazy val numTargetRowsInserted = longMetric("numTargetRowsInserted")
+    private lazy val numTargetRowsDeleted = longMetric("numTargetRowsDeleted")
+    private lazy val numTargetRowsUpdated = longMetric("numTargetRowsUpdated")
+    private lazy val numTargetRowsMatchedUpdated = longMetric("numTargetRowsMatchedUpdated")
+    private lazy val numTargetRowsMatchedDeleted = longMetric("numTargetRowsMatchedDeleted")
+    private lazy val numTargetRowsNotMatchedBySourceUpdated =
+      longMetric("numTargetRowsNotMatchedBySourceUpdated")
+    private lazy val numTargetRowsNotMatchedBySourceDeleted =
+      longMetric("numTargetRowsNotMatchedBySourceDeleted")
+
     var cachedExtraRow: InternalRow = _
 
     override def hasNext: Boolean = cachedExtraRow != null || rowIterator.hasNext
@@ -579,28 +612,40 @@ case class MergeRowsExec(
 
       null
     }
-  }
 
-  // For group based merge, copy is inserted if row matches no other case
-  private def incrementCopyMetric(): Unit = longMetric("numTargetRowsCopied") += 1
+    private def incrementCopyMetric(): Unit = numTargetRowsCopied += 1
 
-  private def incrementInsertMetric(): Unit = longMetric("numTargetRowsInserted") += 1
+    private def incrementInsertMetric(): Unit = numTargetRowsInserted += 1
 
-  private def incrementDeleteMetric(sourcePresent: Boolean): Unit = {
-    longMetric("numTargetRowsDeleted") += 1
-    if (sourcePresent) {
-      longMetric("numTargetRowsMatchedDeleted") += 1
-    } else {
-      longMetric("numTargetRowsNotMatchedBySourceDeleted") += 1
+    private def incrementDeleteMetric(sourcePresent: Boolean): Unit = {
+      numTargetRowsDeleted += 1
+      if (sourcePresent) {
+        numTargetRowsMatchedDeleted += 1
+      } else {
+        numTargetRowsNotMatchedBySourceDeleted += 1
+      }
+    }
+
+    private def incrementUpdateMetric(sourcePresent: Boolean): Unit = {
+      numTargetRowsUpdated += 1
+      if (sourcePresent) {
+        numTargetRowsMatchedUpdated += 1
+      } else {
+        numTargetRowsNotMatchedBySourceUpdated += 1
+      }
     }
   }
+}
 
-  private def incrementUpdateMetric(sourcePresent: Boolean): Unit = {
-    longMetric("numTargetRowsUpdated") += 1
-    if (sourcePresent) {
-      longMetric("numTargetRowsMatchedUpdated") += 1
-    } else {
-      longMetric("numTargetRowsNotMatchedBySourceUpdated") += 1
-    }
+// Keep repeated action values inside their AND/OR guards when generating a projection.
+private object MergeRowsExecActionProjection
+    extends CodeGeneratorWithInterpretedFallback[Seq[Expression], UnsafeProjection] {
+
+  override protected def createCodeGeneratedObject(in: Seq[Expression]): UnsafeProjection = {
+    GenerateUnsafeProjection.generate(in, subexpressionEliminationEnabled = false)
+  }
+
+  override protected def createInterpretedObject(in: Seq[Expression]): UnsafeProjection = {
+    InterpretedUnsafeProjection.createProjection(in)
   }
 }

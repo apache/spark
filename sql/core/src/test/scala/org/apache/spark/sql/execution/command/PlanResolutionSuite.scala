@@ -27,18 +27,19 @@ import org.mockito.invocation.InvocationOnMock
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.{AnalysisException, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, EmptyFunctionRegistry, NoSuchTableException, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedTable, ResolveSessionCatalog, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, AnalysisTest, Analyzer, AsOfVersion, CreateTableHelper, DescribeCommandHelper, EmptyFunctionRegistry, KeepLegacyOutputs, NoSuchTableException, RelationCache, RelationResolution, ResolvedFieldName, ResolvedFieldPosition, ResolvedIdentifier, ResolvedNamespace, ResolvedTable, ResolvedTempView, ResolveSessionCatalog, ShowCommandHelper, TimeTravelSpec, UnresolvedAttribute, UnresolvedFieldPosition, UnresolvedInlineTable, UnresolvedNamespace, UnresolvedPartitionSpec, UnresolvedRelation, UnresolvedSubqueryColumnAliases, UnresolvedTable}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, CatalogTable, CatalogTableType, InMemoryCatalog, SessionCatalog, TempVariableManager}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, EqualTo, Expression, InSubquery, IntegerLiteral, ListQuery, Literal, StringLiteral}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, AlterColumnSpec, AnalysisOnlyCommand, AppendData, Assignment, CreateTable, CreateTableAsSelect, DefaultValueExpression, DeleteAction, DeleteFromTable, DescribeRelation, DescribeTablePartition, DropTable, InsertAction, InsertIntoStatement, LocalRelation, LogicalPlan, MergeIntoTable, OneRowRelation, OverwriteByExpression, OverwritePartitionsDynamic, Project, SetTableLocation, SetTableProperties, ShowTableProperties, SubqueryAlias, UnsetTableProperties, UpdateAction, UpdateTable}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, AlterColumnSpec, AnalysisOnlyCommand, AppendData, Assignment, CreateTable, CreateTableAsSelect, DefaultValueExpression, DeleteAction, DeleteFromTable, DescribeNamespace, DescribeRelation, DescribeTablePartition, DropTable, InsertAction, InsertIntoStatement, LocalRelation, LogicalPlan, MergeIntoTable, OneRowRelation, OverwriteByExpression, OverwritePartitionsDynamic, Project, ReplaceTable, ReplaceTableAsSelect, SetTableLocation, SetTableProperties, ShowColumns, ShowCreateTable, ShowFunctions, ShowPartitions, ShowTablePartition, ShowTableProperties, ShowTables, ShowTablesExtended, ShowViews, SubqueryAlias, TableSpec, UnsetTableProperties, UpdateAction, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.FakeV2Provider
-import org.apache.spark.sql.connector.catalog.{CatalogManager, Column, ColumnDefaultValue, Identifier, SupportsDelete, Table, TableCapability, TableCatalog, TableChange, TableWritePrivilege, V1Table}
+import org.apache.spark.sql.connector.catalog.{CatalogManager, Column, ColumnDefaultValue, Identifier, SupportsDelete, Table, TableCapability, TableCatalog, TableChange, TableContext, TableWritePrivilege, V1Table, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
-import org.apache.spark.sql.connector.expressions.{LiteralValue, Transform}
+import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue, NullOrdering, SortDirection, Transform}
+import org.apache.spark.sql.connector.expressions.LogicalExpressions.{bucket, sort}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -47,6 +48,7 @@ import org.apache.spark.sql.internal.SQLConf.{PARTITION_OVERWRITE_MODE, Partitio
 import org.apache.spark.sql.sources.SimpleScanSource
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BooleanType, CharType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.UTF8String
 
 class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
@@ -140,7 +142,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       .add("point", new StructType().add("x", "int").add("y", "int")))
     when(t.tableType).thenReturn(tableType)
     // Mockito returns false for unstubbed Boolean methods, so analyzer code paths that
-    // dispatch through `CatalogTable.isViewLike` (e.g. `Analyzer.lookupTableOrView`'s v1
+    // dispatch through `CatalogTable.isViewLike` (e.g. `RelationResolution.lookupTableOrView`'s v1
     // session-catalog branch) would misclassify a mocked VIEW fixture as a table. Stub
     // the method to compute from the just-stubbed `tableType` so any view-like type
     // (VIEW today, METRIC_VIEW or future kinds) resolves correctly.
@@ -153,7 +155,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     when(t.comment).thenReturn(None)
     when(t.collation).thenReturn(None)
     if (tableType == CatalogTableType.VIEW) {
-      // Stub the view-only fields that resolution reads through `V1ViewInfo.builderFrom`.
+      // Stub the view-only fields that resolution reads through `V1View.builderFrom`.
       // Mockito returns `null` for unstubbed Object methods, which would NPE the moment
       // builderFrom calls `.getOrElse` / `.asJava` / `.toArray` on a null Option/Seq/Map.
       when(t.viewText).thenReturn(None)
@@ -183,12 +185,16 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       val ident = invocation.getArguments()(0).asInstanceOf[Identifier]
       val version = invocation.getArguments()(1).asInstanceOf[String]
       (ident.name, version) match {
-        case ("tab", "v1") => table
+        case ("tab", "v1" | "v2") => table
         case ("tab", _) => throw new RuntimeException("Unknown version: " + version)
         case _ => throw new NoSuchTableException(Seq(ident.name))
       }
     })
     when(newCatalog.loadTable(any(), any[java.util.Set[TableWritePrivilege]]()))
+      .thenCallRealMethod()
+    // The options-aware overload runs the real default dispatch, which delegates to the
+    // stubbed overloads above.
+    when(newCatalog.loadTable(any(), any[TableContext](), any[CaseInsensitiveStringMap]()))
       .thenCallRealMethod()
     when(newCatalog.name()).thenReturn("testcat")
     newCatalog
@@ -208,6 +214,10 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       }
     })
     when(newCatalog.loadTable(any(), any[java.util.Set[TableWritePrivilege]]()))
+      .thenCallRealMethod()
+    // The options-aware overload runs the real default dispatch, which delegates to the
+    // stubbed overloads above.
+    when(newCatalog.loadTable(any(), any[TableContext](), any[CaseInsensitiveStringMap]()))
       .thenCallRealMethod()
     when(newCatalog.name()).thenReturn(CatalogManager.SESSION_CATALOG_NAME)
     newCatalog
@@ -321,6 +331,33 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       parameters = parameters,
       context = context
     )
+  }
+
+  test("create table preprocessing preserves table metadata while normalizing column names") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val partition = StructField("Part", IntegerType)
+      val value = StructField("Value", IntegerType)
+      val table = CatalogTable(
+        identifier = TableIdentifier("table", Some("default")),
+        tableType = CatalogTableType.EXTERNAL,
+        storage = CatalogStorageFormat.empty.copy(locationUri = Some(new URI("file:/table"))),
+        schema = StructType(Seq(partition, value)),
+        provider = Some("parquet"),
+        partitionColumnNames = Seq("part"),
+        bucketSpec = Some(BucketSpec(4, Seq("VALUE"), Seq("value"))),
+        properties = Map("createdBy" -> "user"),
+        comment = Some("table comment"),
+        createTime = 123L,
+        lastAccessTime = 456L)
+      val create = CreateTableV1(table, SaveMode.Ignore, None)
+
+      val normalized = CreateTableHelper.normalizeCreateTableWithoutQuery(create)
+
+      assert(normalized == create.copy(tableDesc = table.copy(
+        schema = StructType(Seq(value, partition)),
+        partitionColumnNames = Seq("Part"),
+        bucketSpec = Some(BucketSpec(4, Seq("Value"), Seq("Value"))))))
+    }
   }
 
   test("create table - with partitioned by") {
@@ -470,7 +507,8 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       exception = intercept[ParseException] {
         parseAndResolve(v2)
       },
-      condition = "_LEGACY_ERROR_TEMP_0032",
+      condition = "DUPLICATE_TABLE_PATH",
+      sqlState = "42613",
       parameters = Map("pathOne" -> "/tmp/file", "pathTwo" -> "/tmp/file"),
       context = ExpectedContext(
         fragment = v2,
@@ -751,6 +789,381 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     }
   }
 
+  test("SHOW helpers preserve output attributes and legacy schema configuration") {
+    val namespace = ResolvedNamespace(v2SessionCatalog, Seq("db"))
+    val tables = ShowTables(namespace, Some("t*"))
+    val extended = ShowTablesExtended(namespace, "t*")
+    val views = ShowViews(namespace, Some("v*"))
+    val functions = ShowFunctions(namespace, userScope = true, systemScope = false,
+      pattern = Some("f*"))
+
+    for (useV1 <- Seq(false, true); legacy <- Seq(false, true)) {
+      withSQLConf(
+        SQLConf.LEGACY_USE_V1_COMMAND.key -> useV1.toString,
+        SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA.key -> legacy.toString) {
+        val renamedTables = KeepLegacyOutputs.keepLegacyShowTablesOutput(tables)
+        val resolvedTables = ShowCommandHelper.rewrite(renamedTables)
+        val expectedTables = if (useV1) {
+          ShowTablesCommand(Some("db"), Some("t*"), renamedTables.output)
+        } else {
+          renamedTables
+        }
+        comparePlans(resolvedTables, expectedTables)
+        assert(resolvedTables.output.map(_.exprId) == tables.output.map(_.exprId))
+        assert(resolvedTables.output.head.name == (if (legacy) "database" else "namespace"))
+
+        val resolvedExtended = ShowCommandHelper.rewrite(extended)
+        assert(resolvedExtended.output.map(_.exprId) == extended.output.map(_.exprId))
+        assert(resolvedExtended.output.head.name == (if (legacy) "database" else "namespace"))
+        comparePlans(resolvedExtended,
+          ShowTablesCommand(Some("db"), Some("t*"), resolvedExtended.output, isExtended = true))
+        comparePlans(ShowCommandHelper.rewrite(views),
+          ShowViewsCommand("db", Some("v*"), views.output))
+        comparePlans(ShowCommandHelper.rewrite(functions),
+          ShowFunctionsCommand("db", Some("f*"), true, false, functions.output))
+      }
+    }
+  }
+
+  test("table-targeted SHOW helpers preserve Hive and V1 SHOW CREATE TABLE precedence") {
+    val identifier = Identifier.of(Array("db"), "t")
+    for {
+      provider <- Seq(v1Format, "hive")
+      useV1 <- Seq(false, true)
+      asSerde <- Seq(false, true)
+      hiveAsSerde <- Seq(false, true)
+    } {
+      withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin",
+        SQLConf.LEGACY_USE_V1_COMMAND.key -> useV1.toString,
+        SQLConf.HIVE_TABLE_SHOW_CREATE_TABLE_AS_SERDE.key -> hiveAsSerde.toString) {
+        val table = createV1TableMock(identifier, provider)
+        val target = ResolvedTable.create(v2SessionCatalog, identifier, table)
+        val command = ShowCreateTable(target, asSerde)
+        val expected = if (asSerde || (provider == "hive" && hiveAsSerde)) {
+          ShowCreateTableAsSerdeCommand(table.catalogTable.identifier, command.output)
+        } else if (useV1 || provider == "hive") {
+          ShowCreateTableCommand(table.catalogTable.identifier, command.output)
+        } else {
+          command
+        }
+        comparePlans(ShowCommandHelper.rewrite(command), expected)
+        assert(ShowCommandHelper.rewrite(command).output == command.output)
+      }
+    }
+  }
+
+  test("table-targeted SHOW helpers preserve raw partition specs and output attributes") {
+    val identifier = Identifier.of(Array("db"), "t")
+    val table = createV1TableMock(identifier)
+    val target = ResolvedTable.create(v2SessionCatalog, identifier, table)
+    val specification = UnresolvedPartitionSpec(Map("i" -> "01"))
+    Seq(false, true).foreach { legacy =>
+      withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin",
+        SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA.key -> legacy.toString) {
+        val extended = ShowTablePartition(target, specification)
+        val rewritten = ShowCommandHelper.rewrite(extended).asInstanceOf[ShowTablesCommand]
+        assert(rewritten.partitionSpec == Some(specification.spec))
+        assert(rewritten.output.map(_.exprId) == extended.output.map(_.exprId))
+        assert(rewritten.output.head.name == (if (legacy) "database" else "namespace"))
+        comparePlans(rewritten, ShowTablesCommand(
+          Some("db"), Some("t"), rewritten.output, isExtended = true, Some(specification.spec)))
+        Seq(None, Some(specification)).foreach { pattern =>
+          val command = ShowPartitions(target, pattern)
+          val result = ShowCommandHelper.rewrite(command)
+          comparePlans(result, ShowPartitionsCommand(
+            table.catalogTable.identifier, command.output, pattern.map(_.spec)))
+          assert(result.output == command.output)
+        }
+      }
+    }
+  }
+
+  test("table-targeted SHOW helpers preserve temporary-view identifiers") {
+    for (database <- Seq(None, Some("global_temp")); useV1 <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_USE_V1_COMMAND.key -> useV1.toString) {
+        val identifier = Identifier.of(database.toArray, "v")
+        val metadata = createV1TableMock(
+          Identifier.of(Array("db"), "v"), tableType = CatalogTableType.VIEW).catalogTable
+        val target = ResolvedTempView(identifier, metadata)
+        val tableName = TableIdentifier("v", database)
+        Seq(false, true).foreach { asSerde =>
+          val command = ShowCreateTable(target, asSerde)
+          val expected = if (asSerde) {
+            ShowCreateTableAsSerdeCommand(tableName, command.output)
+          } else {
+            ShowCreateTableCommand(tableName, command.output)
+          }
+          comparePlans(ShowCommandHelper.rewrite(command), expected)
+        }
+        val properties = ShowTableProperties(target, Some("key"))
+        comparePlans(ShowCommandHelper.rewrite(properties),
+          ShowTablePropertiesCommand(tableName, Some("key"), properties.output))
+        val columns = ShowColumns(target, database.map(Seq(_)))
+        val expectedTableName = TableIdentifier("v")
+        comparePlans(ShowCommandHelper.rewrite(columns),
+          ShowColumnsCommand(target, database, expectedTableName, columns.output))
+      }
+    }
+  }
+
+  test("table-targeted SHOW helpers preserve keyed legacy output before V1 lowering") {
+    val identifier = Identifier.of(Array("db"), "t")
+    val table = createV1TableMock(identifier)
+    val target = ResolvedTable.create(v2SessionCatalog, identifier, table)
+    for (useV1 <- Seq(false, true); legacy <- Seq(false, true); key <- Seq(None, Some("k"))) {
+      withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin",
+        SQLConf.LEGACY_USE_V1_COMMAND.key -> useV1.toString,
+        SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA.key -> legacy.toString) {
+        val command = ShowTableProperties(target, key)
+        val prepared = KeepLegacyOutputs(command).asInstanceOf[ShowTableProperties]
+        val expectedOutput = if (legacy && key.isDefined) {
+          Seq(command.output.last)
+        } else {
+          command.output
+        }
+        assert(prepared.output == expectedOutput)
+        assert(KeepLegacyOutputs.keepLegacyShowTablePropertiesOutput(command).output ==
+          (if (key.isDefined) Seq(command.output.last) else command.output))
+        val expected = if (useV1) {
+          ShowTablePropertiesCommand(table.catalogTable.identifier, key, expectedOutput)
+        } else {
+          prepared
+        }
+        comparePlans(ShowCommandHelper.rewrite(prepared), expected)
+      }
+    }
+  }
+
+  test("table-targeted SHOW lowering preserves the owning rule's configuration") {
+    val owner = new SQLConf
+    var reads = 0
+    val rule = new ResolveSessionCatalog(catalogManagerWithDefault) {
+      override def conf: SQLConf = {
+        reads += 1
+        owner
+      }
+    }
+    val identifier = Identifier.of(Array("db"), "t")
+    val table = createV1TableMock(identifier)
+    val target = ResolvedTable.create(v2SessionCatalog, identifier, table)
+    Seq(false, true).foreach { enabled =>
+      owner.setConf(SQLConf.LEGACY_USE_V1_COMMAND, enabled)
+      owner.setConf(SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA, enabled)
+      owner.setConf(SQLConf.HIVE_TABLE_SHOW_CREATE_TABLE_AS_SERDE, false)
+      owner.setConf(SQLConf.CASE_SENSITIVE, enabled)
+      withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin",
+        SQLConf.LEGACY_USE_V1_COMMAND.key -> (!enabled).toString,
+        SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA.key -> (!enabled).toString,
+        SQLConf.HIVE_TABLE_SHOW_CREATE_TABLE_AS_SERDE.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> (!enabled).toString) {
+        val create = ShowCreateTable(target, asSerde = false)
+        reads = 0
+        val expected = if (enabled) {
+          ShowCreateTableCommand(table.catalogTable.identifier, create.output)
+        } else {
+          create
+        }
+        comparePlans(rule(create), expected)
+        assert(reads == 2)
+        val extended = ShowTablePartition(target, UnresolvedPartitionSpec(Map("i" -> "1")))
+        reads = 0
+        assert(rule(extended).output.head.name == (if (enabled) "database" else "namespace"))
+        assert(reads == 1)
+        val properties = ShowTableProperties(target, None)
+        reads = 0
+        assert(rule(properties).isInstanceOf[ShowTablePropertiesCommand] == enabled)
+        assert(reads == 1)
+        val columns = ShowColumns(target, Some(Seq("DB")))
+        reads = 0
+        if (enabled) {
+          checkError(
+            exception = intercept[AnalysisException] { rule(columns) },
+            condition = "SHOW_COLUMNS_WITH_CONFLICT_NAMESPACE",
+            parameters = Map("namespaceA" -> "`DB`", "namespaceB" -> "`db`"))
+        } else {
+          comparePlans(rule(columns), ShowColumnsCommand(
+            target, Some("DB"), table.catalogTable.identifier, columns.output))
+        }
+        assert(reads == 1)
+      }
+    }
+  }
+
+  test("table-targeted SHOW helpers defer configuration for V2 and unresolved targets") {
+    val identifier = Identifier.of(Array("db"), "t")
+    val targets = Seq(
+      ResolvedTable.create(v2SessionCatalog, identifier, table),
+      ResolvedTable.create(testCat, identifier, createV1TableMock(identifier)),
+      UnresolvedTable(Seq("t"), "SHOW"))
+    def noConfiguration: SQLConf = fail("unexpected owning-rule configuration lookup")
+    targets.foreach { target =>
+      val commands = Seq(
+        ShowCreateTable(target, asSerde = false),
+        ShowCreateTable(target, asSerde = true),
+        ShowColumns(target, None),
+        ShowTableProperties(target, Some("k")),
+        ShowPartitions(target, None),
+        ShowTablePartition(target, UnresolvedPartitionSpec(Map("i" -> "1"))))
+      commands.foreach { command =>
+        assert(ShowCommandHelper.rewrite(command, noConfiguration) eq command)
+      }
+    }
+  }
+
+  test("SHOW helpers preserve namespace errors even when V1 commands are disabled") {
+    withSQLConf(SQLConf.LEGACY_USE_V1_COMMAND.key -> "false") {
+      Seq(Seq.empty[String], Seq("a", "b")).foreach { namespace =>
+        val target = ResolvedNamespace(v2SessionCatalog, namespace)
+        val commands = Seq(
+          ShowTables(target, None),
+          ShowTablesExtended(target, "*"),
+          ShowViews(target, None),
+          ShowFunctions(target, userScope = true, systemScope = true, pattern = None))
+        commands.foreach { command =>
+          val condition = if (namespace.isEmpty) {
+            "MISSING_DATABASE_FOR_V1_SESSION_CATALOG"
+          } else {
+            "NESTED_DATABASE_UNSUPPORTED_BY_V1_SESSION_CATALOG"
+          }
+          val parameters = if (namespace.isEmpty) Map.empty[String, String] else {
+            Map("namespace" -> "`a`.`b`")
+          }
+          checkError(
+            exception = intercept[AnalysisException] { ShowCommandHelper.rewrite(command) },
+            condition = condition,
+            parameters = parameters)
+        }
+      }
+    }
+  }
+
+  test("SHOW helpers leave V2 and unresolved targets unchanged") {
+    val targets = Seq(UnresolvedNamespace(Seq("db")), ResolvedNamespace(testCat, Seq("db")))
+    targets.foreach { target =>
+      val commands = Seq(
+        ShowTables(target, None),
+        ShowTablesExtended(target, "*"),
+        ShowFunctions(target, userScope = true, systemScope = true, pattern = None))
+      commands.foreach { command => assert(ShowCommandHelper.rewrite(command) eq command) }
+    }
+    val unresolvedViews = ShowViews(targets.head, None)
+    assert(ShowCommandHelper.rewrite(unresolvedViews) eq unresolvedViews)
+    checkError(
+      exception = intercept[AnalysisException] {
+        ShowCommandHelper.rewrite(ShowViews(targets.last, None))
+      },
+      condition = "MISSING_CATALOG_ABILITY.VIEWS",
+      parameters = Map("plugin" -> "testcat"))
+  }
+
+  test("SHOW lowering preserves the owning rule's V1 command configuration") {
+    val owner = new SQLConf
+    var reads = 0
+    val rule = new ResolveSessionCatalog(catalogManagerWithDefault) {
+      override def conf: SQLConf = {
+        reads += 1
+        owner
+      }
+    }
+    val command = ShowTables(ResolvedNamespace(v2SessionCatalog, Seq("db")), Some("t*"))
+    Seq(false, true).foreach { useV1 =>
+      owner.setConf(SQLConf.LEGACY_USE_V1_COMMAND, useV1)
+      withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin",
+        SQLConf.LEGACY_USE_V1_COMMAND.key -> (!useV1).toString) {
+        reads = 0
+        val resolved = rule(command)
+        if (useV1) {
+          comparePlans(resolved, ShowTablesCommand(Some("db"), Some("t*"), command.output))
+        } else {
+          assert(resolved eq command)
+        }
+        assert(resolved.output.map(_.exprId) == command.output.map(_.exprId))
+        assert(reads == 1)
+      }
+    }
+  }
+
+  test("SHOW lowering preserves the owning rule's legacy output configuration") {
+    val owner = new SQLConf
+    var reads = 0
+    val rule = new ResolveSessionCatalog(catalogManagerWithDefault) {
+      override def conf: SQLConf = {
+        reads += 1
+        owner
+      }
+    }
+    val command = ShowTablesExtended(ResolvedNamespace(v2SessionCatalog, Seq("db")), "t*")
+    Seq(false, true).foreach { legacy =>
+      owner.setConf(SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA, legacy)
+      withSQLConf(
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin",
+        SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA.key -> (!legacy).toString) {
+        reads = 0
+        val resolved = rule(command).asInstanceOf[ShowTablesCommand]
+        assert(resolved.isExtended)
+        assert(resolved.output.head.name == (if (legacy) "database" else "namespace"))
+        assert(resolved.output.map(_.exprId) == command.output.map(_.exprId))
+        assert(reads == 1)
+      }
+    }
+  }
+
+  test("SHOW lowering defers the owning rule's configuration until it is needed") {
+    val owner = new SQLConf
+    var reads = 0
+    val rule = new ResolveSessionCatalog(catalogManagerWithDefault) {
+      override def conf: SQLConf = {
+        reads += 1
+        owner
+      }
+    }
+    withSQLConf(SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin") {
+      val targets = Seq(UnresolvedNamespace(Seq("db")), ResolvedNamespace(testCat, Seq("db")))
+      targets.foreach { target =>
+        val commands = Seq(
+          ShowTables(target, None),
+          ShowTablesExtended(target, "*"),
+          ShowFunctions(target, userScope = true, systemScope = true, pattern = None))
+        commands.foreach { command =>
+          reads = 0
+          assert(rule(command) eq command)
+          assert(reads == 0)
+        }
+      }
+      val namespace = ResolvedNamespace(v2SessionCatalog, Seq("db"))
+      val commands = Seq(
+        ShowViews(namespace, None),
+        ShowFunctions(namespace, userScope = true, systemScope = true, pattern = None))
+      commands.foreach { command =>
+        reads = 0
+        rule(command)
+        assert(reads == 0)
+      }
+      Seq(Seq.empty[String], Seq("a", "b")).foreach { name =>
+        val target = ResolvedNamespace(v2SessionCatalog, name)
+        Seq(ShowTables(target, None), ShowTablesExtended(target, "*")).foreach { command =>
+          reads = 0
+          checkError(
+            exception = intercept[AnalysisException] { rule(command) },
+            condition = if (name.isEmpty) {
+              "MISSING_DATABASE_FOR_V1_SESSION_CATALOG"
+            } else {
+              "NESTED_DATABASE_UNSUPPORTED_BY_V1_SESSION_CATALOG"
+            },
+            parameters = if (name.isEmpty) Map.empty[String, String] else {
+              Map("namespace" -> "`a`.`b`")
+            })
+          assert(reads == 0)
+        }
+      }
+    }
+  }
+
   test("drop table") {
     val tableName1 = "db.v1Table"
     val tableIdent1 = ResolvedIdentifier(v2SessionCatalog, Identifier.of(Array("db"), "v1Table"))
@@ -1017,6 +1430,70 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     assert(parsed4.isInstanceOf[DescribeTableCommand])
   }
 
+  gridTest("DESCRIBE lowering preserves command output")(
+      Seq("DESC TABLE v1Table", "DESC TABLE EXTENDED v1Table",
+        "DESC TABLE v1Table PARTITION(a=1)", "DESC TABLE v1Table i",
+        "DESC NAMESPACE default")) { statement =>
+    withSQLConf(
+        SQLConf.LEGACY_USE_V1_COMMAND.key -> "true",
+        SQLConf.LEGACY_KEEP_COMMAND_OUTPUT_SCHEMA.key -> "false",
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin") {
+      val command = parsePlan(statement)
+      val analyzer = new Analyzer(catalogManagerWithoutDefault) {
+        override val extendedResolutionRules: Seq[Rule[LogicalPlan]] = Seq(
+          new ResolveSessionCatalog(this.catalogManager))
+      }
+      val analyzed = analyzer.execute(command)
+      assert(analyzed.isInstanceOf[RunnableCommand])
+      assert(analyzed.output == command.output)
+    }
+  }
+
+  gridTest("DESCRIBE NAMESPACE preserves the owning rule's deferred configuration")(
+      Seq(false, true)) { useV1Command =>
+    withSQLConf(
+        SQLConf.LEGACY_USE_V1_COMMAND.key -> (!useV1Command).toString,
+        SQLConf.V2_SESSION_CATALOG_IMPLEMENTATION.key -> "builtin") {
+      val ownerConf = new SQLConf
+      ownerConf.setConf(SQLConf.LEGACY_USE_V1_COMMAND, useV1Command)
+      var reads = 0
+      val rule = new ResolveSessionCatalog(catalogManagerWithoutDefault) {
+        override def conf: SQLConf = {
+          reads += 1
+          ownerConf
+        }
+      }
+      val command = DescribeNamespace(
+        ResolvedNamespace(v2SessionCatalog, Seq("default")), extended = false)
+      val resolved = rule(command)
+      assert(resolved.isInstanceOf[DescribeDatabaseCommand] == useV1Command)
+      assert(resolved.output == command.output)
+      if (!useV1Command) assert(resolved eq command)
+      assert(reads == 1)
+
+      reads = 0
+      val v2Command = command.copy(namespace = ResolvedNamespace(testCat, Seq("ns")))
+      assert(rule(v2Command) eq v2Command)
+      assert(reads == 0)
+
+      val invalid = command.copy(
+        namespace = ResolvedNamespace(v2SessionCatalog, Seq("db", "nested")))
+      checkError(
+        exception = intercept[AnalysisException](rule(invalid)),
+        condition = "NESTED_DATABASE_UNSUPPORTED_BY_V1_SESSION_CATALOG",
+        parameters = Map("namespace" -> "`db`.`nested`"))
+      assert(reads == 0)
+    }
+  }
+
+  test("DESCRIBE helpers return an unhandled command unchanged") {
+    val relation = parseAndResolve("DESC TABLE testcat.tab").asInstanceOf[DescribeRelation]
+    assert(DescribeCommandHelper.rewriteDescribeRelation(relation) eq relation)
+    val partition = parseAndResolve("DESC TABLE testcat.tab PARTITION(a=1)")
+      .asInstanceOf[DescribeTablePartition]
+    assert(DescribeCommandHelper.rewriteDescribeTablePartition(partition) eq partition)
+  }
+
   test("DELETE FROM") {
     Seq("v2Table", "testcat.tab").foreach { tblName =>
       val sql1 = s"DELETE FROM $tblName"
@@ -1034,14 +1511,14 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       val parsed4 = parseAndResolve(sql4)
 
       parsed1 match {
-        case DeleteFromTable(AsDataSourceV2Relation(_), Literal.TrueLiteral) =>
+        case DeleteFromTable(AsDataSourceV2Relation(_), Literal.TrueLiteral, _) =>
         case _ => fail("Expect DeleteFromTable, but got:\n" + parsed1.treeString)
       }
 
       parsed2 match {
         case DeleteFromTable(
           AsDataSourceV2Relation(_),
-          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert"))) =>
+          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert")), _) =>
           assert(name.name == "name")
         case _ => fail("Expect DeleteFromTable, but got:\n" + parsed2.treeString)
       }
@@ -1049,7 +1526,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       parsed3 match {
         case DeleteFromTable(
           SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
-          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert"))) =>
+          EqualTo(name: UnresolvedAttribute, StringLiteral("Robert")), _) =>
           assert(name.name == "t.name")
         case _ => fail("Expect DeleteFromTable, but got:\n" + parsed3.treeString)
       }
@@ -1057,7 +1534,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       parsed4 match {
         case DeleteFromTable(
             SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
-            InSubquery(values, query)) =>
+            InSubquery(values, query), _) =>
           assert(values.size == 1 && values.head.isInstanceOf[UnresolvedAttribute])
           assert(values.head.asInstanceOf[UnresolvedAttribute].name == "t.name")
           query match {
@@ -1102,7 +1579,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             AsDataSourceV2Relation(_),
             Seq(Assignment(name: UnresolvedAttribute, StringLiteral("Robert")),
               Assignment(age: UnresolvedAttribute, IntegerLiteral(32))),
-            None) =>
+            None, _) =>
           assert(name.name == "name")
           assert(age.name == "age")
 
@@ -1114,7 +1591,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
             Seq(Assignment(name: UnresolvedAttribute, StringLiteral("Robert")),
               Assignment(age: UnresolvedAttribute, IntegerLiteral(32))),
-            None) =>
+            None, _) =>
           assert(name.name == "name")
           assert(age.name == "age")
 
@@ -1126,7 +1603,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
             Seq(Assignment(name: UnresolvedAttribute, StringLiteral("Robert")),
               Assignment(age: UnresolvedAttribute, IntegerLiteral(32))),
-            Some(EqualTo(p: UnresolvedAttribute, IntegerLiteral(1)))) =>
+            Some(EqualTo(p: UnresolvedAttribute, IntegerLiteral(1))), _) =>
           assert(name.name == "name")
           assert(age.name == "age")
           assert(p.name == "p")
@@ -1137,7 +1614,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       parsed4 match {
         case UpdateTable(SubqueryAlias(AliasIdentifier("t", Seq()), AsDataSourceV2Relation(_)),
           Seq(Assignment(key: UnresolvedAttribute, IntegerLiteral(32))),
-          Some(InSubquery(values, query))) =>
+          Some(InSubquery(values, query)), _) =>
           assert(key.name == "t.age")
           assert(values.size == 1 && values.head.isInstanceOf[UnresolvedAttribute])
           assert(values.head.asInstanceOf[UnresolvedAttribute].name == "t.name")
@@ -1159,7 +1636,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
           Seq(
             Assignment(name: UnresolvedAttribute, UnresolvedAttribute(Seq("DEFAULT"))),
             Assignment(age: UnresolvedAttribute, UnresolvedAttribute(Seq("DEFAULT")))),
-          None) =>
+          None, _) =>
           assert(name.name == "name")
           assert(age.name == "age")
 
@@ -1175,7 +1652,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             // that column. This is intended.
             Assignment(i: AttributeReference, Literal(null, IntegerType)),
             Assignment(s: AttributeReference, Literal(null, StringType))),
-          None) =>
+          None, _) =>
           assert(i.name == "i")
           assert(s.name == "s")
 
@@ -1229,7 +1706,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       Seq(
       Assignment(i: AttributeReference, Literal(true, BooleanType)),
       Assignment(s: AttributeReference, Literal(42, IntegerType))),
-      None) =>
+      None, _) =>
         assert(i.name == "i")
         assert(s.name == "s")
 
@@ -1240,7 +1717,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       case UpdateTable(
       _,
       Seq(Assignment(i: AttributeReference, Literal(null, StringType))),
-      None) =>
+      None, _) =>
         assert(i.name == "i")
 
       case _ => fail("Expect UpdateTable, but got:\n" + parsed4.treeString)
@@ -1250,7 +1727,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       case UpdateTable(
       _,
       Seq(Assignment(i: AttributeReference, Literal(null, IntegerType))),
-      None) =>
+      None, _) =>
         assert(i.name == "i")
 
       case _ => fail("Expect UpdateTable, but got:\n" + parsed5.treeString)
@@ -1309,7 +1786,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     val sql1 = "INSERT INTO testcat.defaultvalues VALUES (DEFAULT, DEFAULT)"
     parseAndResolve(sql1) match {
       // The top-most Project just adds aliases.
-      case AppendData(_: DataSourceV2Relation, Project(_, l: LocalRelation), _, _, _, _, _) =>
+      case AppendData(_: DataSourceV2Relation, Project(_, l: LocalRelation), _, _, _, _, _, _) =>
         assert(l.data.length == 1)
         val row = l.data.head
         assert(row.numFields == 2)
@@ -1347,19 +1824,19 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     val overwriteSql = s"INSERT OVERWRITE $tblName(i, s) VALUES (3, 'a')"
     val overwriteParsed = parseAndResolve(overwriteSql)
     insertParsed match {
-      case AppendData(_: DataSourceV2Relation, _, _, isByName, _, _, _) =>
+      case AppendData(_: DataSourceV2Relation, _, _, isByName, _, _, _, _) =>
         assert(isByName)
       case _ => fail("Expected AppendData, but got:\n" + insertParsed.treeString)
     }
     overwriteParsed match {
-      case OverwriteByExpression(_: DataSourceV2Relation, _, _, _, isByName, _, _, _) =>
+      case OverwriteByExpression(_: DataSourceV2Relation, _, _, _, isByName, _, _, _, _) =>
         assert(isByName)
       case _ => fail("Expected OverwriteByExpression, but got:\n" + overwriteParsed.treeString)
     }
     withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
       val dynamicOverwriteParsed = parseAndResolve(overwriteSql)
       dynamicOverwriteParsed match {
-        case OverwritePartitionsDynamic(_: DataSourceV2Relation, _, _, isByName, _, _) =>
+        case OverwritePartitionsDynamic(_: DataSourceV2Relation, _, _, isByName, _, _, _) =>
           assert(isByName)
         case _ =>
           fail("Expected OverwriteByExpression, but got:\n" + dynamicOverwriteParsed.treeString)
@@ -1395,6 +1872,23 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
         "tableName" -> "`tab`",
         "operation" -> "INSERT INTO ... REPLACE ON/USING")
     )
+  }
+
+  test("INSERT INTO REPLACE WHERE with column list") {
+    val parsed = parseAndResolve(
+      """INSERT INTO testcat.tab (i, s)
+        |REPLACE WHERE i = 1
+        |SELECT * FROM v2Table""".stripMargin)
+    parsed match {
+      case overwriteByExpression: OverwriteByExpression =>
+        // ResolveInsertInto resolves the column list into a Project and converts the statement
+        // into a by-name OverwriteByExpression whose delete expression is the REPLACE WHERE
+        // condition, resolved against the target table.
+        assert(overwriteByExpression.isByName)
+        assert(overwriteByExpression.deleteExpr.resolved)
+      case other =>
+        fail(s"Expected OverwriteByExpression, but got: $other")
+    }
   }
 
   test("INSERT INTO REPLACE ON is blocked when feature flag is disabled") {
@@ -1435,6 +1929,25 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       }
       assert(ex.getCondition === "INSERT_REPLACE_USING_BY_NAME_NOT_ENABLED")
     }
+  }
+
+  test("ALTER COLUMN preserves the owning rule's deferred resolver") {
+    var reads = 0
+    val rule = new ResolveSessionCatalog(catalogManagerWithDefault) {
+      override def conf: SQLConf = {
+        reads += 1
+        SQLConf.get
+      }
+    }
+    val identifier = Identifier.of(Array("default"), "t")
+    val v1Table = createV1TableMock(identifier)
+    val target = ResolvedTable.create(v2SessionCatalog, identifier, v1Table)
+    val specification = AlterColumnSpec(
+      ResolvedFieldName(Nil, v1Table.schema("i")), None, None, Some("comment"), None, None)
+    reads = 0
+    val resolved = rule(AlterColumns(target, Seq(specification)))
+    assert(resolved.isInstanceOf[AlterTableChangeColumnCommand])
+    assert(reads == 1)
   }
 
   test("alter table: alter column") {
@@ -1513,7 +2026,9 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
                   None,
                   None,
                   None,
-                  false))) =>
+                  false,
+                  false)),
+                _) =>
               assert(column.name == Seq("i"))
             case _ => fail("expect AlterColumns")
           }
@@ -1528,7 +2043,9 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
                   Some("new comment"),
                   None,
                   None,
-                  false))) =>
+                  false,
+                  false)),
+                _) =>
               assert(column.name == Seq("i"))
             case _ => fail("expect AlterColumns")
           }
@@ -1545,6 +2062,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
                     None,
                     None,
                     None,
+                    false,
                     false),
                   AlterColumnSpec(
                     column2: ResolvedFieldName,
@@ -1553,7 +2071,9 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
                     None,
                     None,
                     Some(DefaultValueExpression(_, _, _)),
-                    false))) =>
+                    false,
+                    false)),
+                _) =>
               assert(column1.name == Seq("i"))
               assert(column2.name == Seq("s"))
             case _ => fail("expect AlterColumns")
@@ -1641,7 +2161,9 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Some(comment),
               None,
               None,
-              false))) =>
+              false,
+              false)),
+            _) =>
           assert(comment == "an index")
         case _ => fail("expect AlterTableAlterColumn with comment change only")
       }
@@ -1656,7 +2178,9 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Some(comment),
               None,
               None,
-              false))) =>
+              false,
+              false)),
+            _) =>
           assert(comment == "an index")
           assert(dataType == LongType)
         case _ => fail("expect AlterTableAlterColumn with type and comment changes")
@@ -1691,13 +2215,13 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       val catalog = if (isSessionCatalog) v2SessionCatalog else testCat
       val tableIdent = if (isSessionCatalog) "v2Table" else "tab"
       parsed match {
-        case AlterColumns(r: ResolvedTable, _) =>
+        case AlterColumns(r: ResolvedTable, _, _) =>
           assert(r.catalog == catalog)
           assert(r.identifier.name() == tableIdent)
         case Project(_, AsDataSourceV2Relation(r)) =>
           assert(r.catalog.contains(catalog))
           assert(r.identifier.exists(_.name() == tableIdent))
-        case AppendData(r: DataSourceV2Relation, _, _, _, _, _, _) =>
+        case AppendData(r: DataSourceV2Relation, _, _, _, _, _, _, _) =>
           assert(r.catalog.contains(catalog))
           assert(r.identifier.exists(_.name() == tableIdent))
         case DescribeRelation(r: ResolvedTable, _, _) =>
@@ -1821,7 +2345,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(DeleteAction(Some(EqualTo(ndl: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(Some(EqualTo(nul: AttributeReference, StringLiteral("update"))),
                   notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns)
             checkNotMatchedClausesResolution(target, source, Some(il), insertAssigns)
@@ -1853,7 +2377,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
           Seq(InsertAction(Some(EqualTo(il: AttributeReference, StringLiteral("insert"))),
           insertAssigns)),
           Seq(),
-          withSchemaEvolution) =>
+          withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns,
               starInUpdate = true)
@@ -1885,7 +2409,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(InsertAction(Some(EqualTo(il: AttributeReference, StringLiteral("insert"))),
                   insertAssigns)),
               Seq(),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns,
               starInUpdate = true)
@@ -1913,7 +2437,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(UpdateAction(None, updateAssigns, _)),
               Seq(InsertAction(None, insertAssigns)),
               Seq(),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, None, None, updateAssigns,
               starInUpdate = true)
@@ -1945,7 +2469,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(InsertAction(None, insertAssigns)),
               Seq(DeleteAction(Some(EqualTo(_: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(None, notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, None, None, updateAssigns)
             checkNotMatchedClausesResolution(target, source, None, insertAssigns)
@@ -1982,7 +2506,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(DeleteAction(Some(EqualTo(ndl: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(Some(EqualTo(nul: AttributeReference, StringLiteral("update"))),
                   notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns)
             checkNotMatchedClausesResolution(target, source, Some(il), insertAssigns)
@@ -2021,7 +2545,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Seq(DeleteAction(Some(EqualTo(ndl: AttributeReference, StringLiteral("delete")))),
                 UpdateAction(Some(EqualTo(nul: AttributeReference, StringLiteral("update"))),
                   notMatchedBySourceUpdateAssigns, _)),
-              withSchemaEvolution) =>
+              withSchemaEvolution, _) =>
             checkMergeConditionResolution(target, source, mergeCondition)
             checkMatchedClausesResolution(target, source, Some(dl), Some(ul), updateAssigns)
             checkNotMatchedClausesResolution(target, source, Some(il), insertAssigns)
@@ -2307,7 +2831,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
               Some(EqualTo(il: AttributeReference, StringLiteral("a"))),
             insertAssigns)),
             Seq(DeleteAction(Some(_)), UpdateAction(None, secondUpdateAssigns, _)),
-            withSchemaEvolution) =>
+            withSchemaEvolution, _) =>
           val ti = target.output.find(_.name == "i").get
           val ts = target.output.find(_.name == "s").get
           val si = source.output.find(_.name == "i").get
@@ -2414,7 +2938,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
             Seq(),
             Seq(),
             notMatchedBySourceActions,
-            withSchemaEvolution) =>
+            withSchemaEvolution, _) =>
           assert(notMatchedBySourceActions.length == 2)
           notMatchedBySourceActions(0) match {
             case DeleteAction(Some(EqualTo(dl: AttributeReference, StringLiteral("b")))) =>
@@ -2572,7 +3096,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
           Seq(DeleteAction(None)),
           Seq(InsertAction(None, insertAssigns)),
           Nil,
-          withSchemaEvolution) =>
+          withSchemaEvolution, _) =>
         // There is only one assignment, the missing col is not filled with default value
         assert(insertAssigns.size == 1)
         // Special case: Spark does not resolve any columns in MERGE if table accepts any schema.
@@ -3095,6 +3619,31 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     }
   }
 
+  gridTest("RTAS preserves the owning rule's deferred default provider")(
+      Seq(false, true)) { explicitProvider =>
+    val owner = new SQLConf
+    owner.setConfString("spark.sql.sources.default", v2Format)
+    var reads = 0
+    val rule = new ResolveSessionCatalog(catalogManagerWithDefault) {
+      override def conf: SQLConf = {
+        reads += 1
+        owner
+      }
+    }
+    val specification = TableSpec(
+      Map.empty, if (explicitProvider) Some(v2Format) else None,
+      Map.empty, None, None, None, None, external = false)
+    val command = ReplaceTableAsSelect(
+      ResolvedIdentifier(v2SessionCatalog, Identifier.of(Array("default"), "t")),
+      Nil, LocalRelation(AttributeReference("i", IntegerType)()), specification, Map.empty,
+      orCreate = false)
+    reads = 0
+    withSQLConf("spark.sql.sources.default" -> "hive") {
+      assert(rule(command) eq command)
+      assert(reads == (if (explicitProvider) 0 else 1))
+    }
+  }
+
   test("RTAS statement with constraints") {
     Seq(
       "CONSTRAINT pk PRIMARY KEY (id)",
@@ -3144,7 +3693,8 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       exception = intercept[ParseException] {
         parsePlan(query)
       },
-      condition = "_LEGACY_ERROR_TEMP_0046",
+      condition = "INVALID_SQL_SYNTAX.CREATE_TEMP_TABLE_WITHOUT_PROVIDER",
+      sqlState = "42000",
       parameters = Map(),
       context = ExpectedContext(fragment = query, start = 0, stop = 48))
   }
@@ -3355,6 +3905,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     AnalysisContext.withNewAnalysisContext {
       val ctx = AnalysisContext.get
       assert(ctx.relationCache.isEmpty)
+      assert(ctx.tableCache.isEmpty)
 
       // create two unresolved relations without time travel
       val unresolved1 = UnresolvedRelation(Seq("testcat", "tab"))
@@ -3370,7 +3921,8 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
 
       // after first resolution, cache should have 1 entry (without time travel)
       assert(ctx.relationCache.size == 1)
-      assert(ctx.relationCache.keys.head._2.isEmpty)
+      assert(ctx.relationCache.keys.head.timeTravelSpec.isEmpty)
+      assert(ctx.tableCache.size == 1)
 
       // create unresolved relation with time travel spec
       val timeTravelSpec = AsOfVersion("v1")
@@ -3385,6 +3937,17 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
 
       // after time travel resolution, cache should have 2 entries (with and without time travel)
       assert(ctx.relationCache.size == 2)
+      assert(ctx.tableCache.size == 2)
+
+      val otherTimeTravelSpec = AsOfVersion("v2")
+      val resolved4 = resolve(
+        UnresolvedRelation(Seq("testcat", "tab")),
+        Some(otherTimeTravelSpec))
+      assert(resolved4.timeTravelSpec.contains(otherTimeTravelSpec))
+
+      // Distinct parsed time-travel specs are distinct state pins even with identical raw options.
+      assert(ctx.relationCache.size == 3)
+      assert(ctx.tableCache.size == 3)
     }
   }
 
@@ -3428,6 +3991,203 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
     }
   }
 
+  test("option-based time travel bypasses the shared relation cache") {
+    AnalysisContext.withNewAnalysisContext {
+      val ident = Identifier.of(Array.empty[String], "tab")
+      val cachedRelation = DataSourceV2Relation.create(table, Some(testCat), Some(ident))
+      var sharedRelationCacheLookups = 0
+      val sharedRelationCache: RelationCache = (_, _, _, _) => {
+        sharedRelationCacheLookups += 1
+        Some(cachedRelation)
+      }
+      val rule = new RelationResolution(catalogManagerWithDefault, sharedRelationCache)
+      val unresolved = UnresolvedRelation(
+        Seq("testcat", "tab"),
+        new CaseInsensitiveStringMap(java.util.Map.of("VeRsIoNaSoF", "v1")))
+
+      val resolved = rule.resolveRelation(unresolved) match {
+        case Some(AsDataSourceV2Relation(relation)) => relation
+        case other => fail(s"failed to resolve as v2 relation: $other")
+      }
+
+      assert(resolved.timeTravelSpec.contains(AsOfVersion("v1")))
+      assert(sharedRelationCacheLookups == 0)
+    }
+  }
+
+  test("shared relation cache reuses table state and preserves the read's full options") {
+    val ident = Identifier.of(Array.empty[String], "tab")
+    val cachedTable = testCat.loadTable(ident)
+
+    // A shared relation cache entry (as if left by an earlier CACHE TABLE) built with a specific
+    // set of options. The `id` tag lets the test tell a cache reuse apart from a fresh load, since
+    // both would otherwise carry the same mock `Table`.
+    def cachedRelationWith(opts: java.util.Map[String, String]): DataSourceV2Relation = {
+      val r = DataSourceV2Relation.create(
+        cachedTable, Some(testCat), Some(ident), new CaseInsensitiveStringMap(opts))
+      r.setTagValue(LogicalPlan.PLAN_ID_TAG, 4242L)
+      r
+    }
+
+    def resolveWith(
+        cacheOpts: java.util.Map[String, String],
+        readOpts: java.util.Map[String, String]): DataSourceV2Relation = {
+      AnalysisContext.withNewAnalysisContext {
+        val sharedRelationCache: RelationCache =
+          (_, _, _, _) => Some(cachedRelationWith(cacheOpts))
+        val rule = new RelationResolution(catalogManagerWithDefault, sharedRelationCache)
+        val unresolved =
+          UnresolvedRelation(Seq("testcat", "tab"), new CaseInsensitiveStringMap(readOpts))
+        rule.resolveRelation(unresolved) match {
+          case Some(AsDataSourceV2Relation(relation)) => relation
+          case other => fail(s"failed to resolve as v2 relation: $other")
+        }
+      }
+    }
+
+    // Same options as the cached entry: the cache is reused (the tagged cached relation flows
+    // through, so the tag survives).
+    val reused = resolveWith(
+      java.util.Map.of("split-size", "5"), java.util.Map.of("split-size", "5"))
+    assert(reused.options.get("split-size") === "5")
+    assert(reused.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(4242L),
+      "matching options should reuse the cached relation")
+
+    // This catalog does not declare any state options, so a different full option bag still
+    // reuses the cached table while the returned relation carries this read's complete options.
+    val reusedWithDifferentOptions = resolveWith(
+      java.util.Map.of("cachedOnly", "stale"), java.util.Map.of("split-size", "5"))
+    assert(reusedWithDifferentOptions.options.get("split-size") === "5")
+    assert(!reusedWithDifferentOptions.options.containsKey("cachedOnly"))
+    assert(reusedWithDifferentOptions.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(4242L),
+      "scan-specific options should not prevent shared table reuse")
+  }
+
+  test("table-state cache consults shared relation cache only while establishing the pin") {
+    def newTable(id: String): Table = {
+      val t = mock(classOf[Table])
+      when(t.id()).thenReturn(id)
+      when(t.name()).thenReturn("tab")
+      when(t.columns()).thenReturn(Array(Column.create("i", IntegerType)))
+      when(t.capabilities()).thenReturn(java.util.Set.of())
+      t
+    }
+
+    def options(splitSize: String): CaseInsensitiveStringMap = {
+      new CaseInsensitiveStringMap(
+        java.util.Map.of("state", "s1", "split-size", splitSize))
+    }
+
+    def run(
+        firstSplitSize: String,
+        secondSplitSize: String,
+        sharedRelationCacheEntry: (
+            TableCatalog,
+            Identifier,
+            Table,
+            Table) => Option[LogicalPlan]): (
+        DataSourceV2Relation,
+        DataSourceV2Relation,
+        Table,
+        Table,
+        Int,
+        Int) = {
+      val currentTable = newTable("table-id")
+      val cachedTable = newTable("table-id")
+      val catalog = mock(classOf[TableCatalog])
+      when(catalog.name()).thenReturn("statecat")
+      var tableStateOptionKeyCalls = 0
+      when(catalog.tableStateOptionKeys()).thenAnswer((_: InvocationOnMock) => {
+        tableStateOptionKeyCalls += 1
+        java.util.Set.of("state")
+      })
+      var loads = 0
+      when(catalog.loadTable(
+        any[Identifier],
+        any[TableContext],
+        any[CaseInsensitiveStringMap])).thenAnswer((_: InvocationOnMock) => {
+        loads += 1
+        currentTable
+      })
+
+      val manager = mock(classOf[CatalogManager])
+      when(manager.catalog(any())).thenReturn(catalog)
+      when(manager.v1SessionCatalog).thenReturn(v1SessionCatalog)
+      val ident = Identifier.of(Array.empty[String], "tab")
+      val sharedRelationCacheCandidate =
+        sharedRelationCacheEntry(catalog, ident, currentTable, cachedTable)
+      var sharedRelationCacheLookups = 0
+      val sharedRelationCache: RelationCache =
+        (_, _, _, _) => {
+          sharedRelationCacheLookups += 1
+          sharedRelationCacheCandidate
+        }
+      val resolver = new RelationResolution(manager, sharedRelationCache)
+
+      def resolveWith(splitSize: String): DataSourceV2Relation = {
+        tableStateOptionKeyCalls = 0
+        val unresolved = UnresolvedRelation(Seq("statecat", "tab"), options(splitSize))
+        val resolved = resolver.resolveRelation(unresolved) match {
+          case Some(AsDataSourceV2Relation(relation)) => relation
+          case other => fail(s"failed to resolve as v2 relation: $other")
+        }
+        assert(
+          tableStateOptionKeyCalls == 1,
+          s"expected one table-state option projection, got: $tableStateOptionKeyCalls")
+        resolved
+      }
+
+      AnalysisContext.withNewAnalysisContext {
+        val first = resolveWith(firstSplitSize)
+        val second = resolveWith(secondSplitSize)
+        assert(AnalysisContext.get.tableCache.size == 1)
+        assert(AnalysisContext.get.relationCache.size == 2)
+        (first, second, currentTable, cachedTable, loads, sharedRelationCacheLookups)
+      }
+    }
+
+    def cachedRelation(
+        catalog: TableCatalog,
+        ident: Identifier,
+        table: Table,
+        splitSize: String,
+        tag: Long): DataSourceV2Relation = {
+      val relation = DataSourceV2Relation.create(
+        table,
+        Some(catalog),
+        Some(ident),
+        options(splitSize))
+      relation.setTagValue(LogicalPlan.PLAN_ID_TAG, tag)
+      relation
+    }
+
+    // Situation A: the state-option cached match establishes the initial pin. The later same-state
+    // lookup reuses that pin without consulting the shared relation cache.
+    val situationA = run("5", "9", { (catalog, ident, _, cachedTable) =>
+      Some(cachedRelation(catalog, ident, cachedTable, "5", 2L))
+    })
+    assert(situationA._1.table eq situationA._4)
+    assert(situationA._2.table eq situationA._4)
+    assert(situationA._1.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(2L))
+    assert(situationA._2.getTagValue(LogicalPlan.PLAN_ID_TAG).isEmpty)
+    assert(situationA._5 == 1)
+    assert(situationA._6 == 1)
+
+    // Situation B: scan-specific options differ on the first reference, but the state options
+    // still match. The shared cache therefore establishes the same pin regardless of reference
+    // order, and each returned relation keeps its own complete options.
+    val situationB = run("9", "5", { (catalog, ident, _, cachedTable) =>
+      Some(cachedRelation(catalog, ident, cachedTable, "5", 6L))
+    })
+    assert(situationB._1.table eq situationB._4)
+    assert(situationB._2.table eq situationB._4)
+    assert(situationB._1.options.get("split-size") == "9")
+    assert(situationB._2.options.get("split-size") == "5")
+    assert(situationB._1.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(6L))
+    assert(situationB._5 == 1)
+    assert(situationB._6 == 1)
+  }
+
   private def resolve(
       unresolvedRelation: UnresolvedRelation,
       timeTravelSpec: Option[TimeTravelSpec] = None,
@@ -3442,6 +4202,45 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
         relation
       case _ =>
         fail(s"failed to resolve $unresolvedRelation as v2 table")
+    }
+  }
+
+  test("SPARK-34586: CREATE/CTAS/REPLACE/RTAS resolve with the declared write distribution " +
+    "and ordering") {
+    val idAsc = sort(FieldReference("id"), SortDirection.ASCENDING, NullOrdering.NULLS_FIRST)
+    val bucketDesc = sort(
+      bucket(8, Array(FieldReference("s"))), SortDirection.DESCENDING, NullOrdering.NULLS_FIRST)
+    Seq(
+      ("CREATE TABLE mydb.table_name (id bigint, description string) USING parquet " +
+        "ORDERED BY id",
+        true, classOf[CreateTable], WriteDistributionMode.RANGE, Seq(idAsc), None),
+      ("CREATE TABLE mydb.table_name (id bigint, description string) USING parquet " +
+        "PARTITIONED BY (bucket(8, description)) DISTRIBUTED BY PARTITION ORDERED BY id",
+        true, classOf[CreateTable], WriteDistributionMode.HASH, Seq(idAsc),
+        Some(Seq(bucket(8, Array(FieldReference("description")))))),
+      ("CREATE TABLE mydb.table_name (id bigint, description string) USING parquet " +
+        "PARTITIONED BY (bucket(8, description)) LOCALLY ORDERED BY (id)",
+        true, classOf[CreateTable], WriteDistributionMode.NONE, Seq(idAsc), None),
+      ("CREATE TABLE testcat.mydb.table_name USING parquet UNORDERED AS SELECT * FROM src",
+        false, classOf[CreateTableAsSelect], WriteDistributionMode.NONE, Seq.empty, None),
+      (s"REPLACE TABLE testcat.tab (i INT, s STRING) USING $v2Format " +
+        "ORDERED BY (bucket(8, s) DESC NULLS FIRST)",
+        false, classOf[ReplaceTable], WriteDistributionMode.RANGE, Seq(bucketDesc), None),
+      (s"REPLACE TABLE testcat.tab USING $v2Format " +
+        "ORDERED BY (bucket(8, s) DESC NULLS FIRST) AS SELECT * FROM src",
+        false, classOf[ReplaceTableAsSelect], WriteDistributionMode.RANGE, Seq(bucketDesc), None)
+    ).foreach { case (sql, withDefault, planClass, mode, ordering, partitioning) =>
+      val (plan, actualMode) = parseAndResolve(sql, withDefault) match {
+        case c: CreateTable => (c, c.writeDistributionMode)
+        case c: CreateTableAsSelect => (c, c.writeDistributionMode)
+        case r: ReplaceTable => (r, r.writeDistributionMode)
+        case r: ReplaceTableAsSelect => (r, r.writeDistributionMode)
+        case other => fail(s"unexpected plan for $sql: $other")
+      }
+      assert(planClass.isInstance(plan), sql)
+      assert(actualMode == mode, sql)
+      assert(plan.writeOrdering == ordering, sql)
+      partitioning.foreach(p => assert(plan.partitioning == p, sql))
     }
   }
 

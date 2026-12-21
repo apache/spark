@@ -16,33 +16,42 @@
  */
 package org.apache.spark.sql.connect.client.arrow
 
+import java.io.{ByteArrayOutputStream, File}
 import java.math.BigInteger
-import java.time.{Duration, Period, ZoneOffset}
+import java.net.URLClassLoader
+import java.time.{Duration, LocalTime, Period, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util
 import java.util.{Collections, Objects}
+import java.util.concurrent.{ConcurrentLinkedQueue, CyclicBarrier}
 
 import scala.beans.BeanProperty
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 import scala.reflect.classTag
+import scala.reflect.runtime.{universe => ru}
 
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
-import org.apache.arrow.vector.VarBinaryVector
+import org.apache.arrow.vector.{BaseVariableWidthViewVector, FieldVector, VarBinaryVector, VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
+import org.apache.arrow.vector.ipc.ArrowStreamWriter
 
 import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.connect.proto
 import org.apache.spark.sql.{Encoders, Row}
 import org.apache.spark.sql.catalyst.{DefinedByConstructorParams, JavaTypeInference, ScalaReflection}
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoder, Codec, OuterScopes}
-import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, NullEncoder, PrimitiveBooleanEncoder, PrimitiveByteEncoder, PrimitiveDoubleEncoder, PrimitiveFloatEncoder, PrimitiveIntEncoder, PrimitiveLongEncoder, PrimitiveShortEncoder, RowEncoder, ScalaDecimalEncoder, StringEncoder, TimestampEncoder, TransformingEncoder, UDTEncoder, YearMonthIntervalEncoder}
-import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder}
+import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, FileRefEncoder, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, NullEncoder, PrimitiveBooleanEncoder, PrimitiveByteEncoder, PrimitiveDoubleEncoder, PrimitiveFloatEncoder, PrimitiveIntEncoder, PrimitiveLongEncoder, PrimitiveShortEncoder, RowEncoder, ScalaDecimalEncoder, StringEncoder, TimestampEncoder, TransformingEncoder, UDTEncoder, YearMonthIntervalEncoder}
+import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder, encoderForResultSchema => toResultRowEncoder}
 import org.apache.spark.sql.catalyst.util.{DateFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
 import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils._
 import org.apache.spark.sql.catalyst.util.SparkIntervalUtils._
 import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
+import org.apache.spark.sql.connect.common.DataTypeProtoConverter
+import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.connect.test.ConnectFunSuite
-import org.apache.spark.sql.types.{ArrayType, DataType, DayTimeIntervalType, Decimal, DecimalType, Geography, Geometry, IntegerType, Metadata, SQLUserDefinedType, StringType, StructType, UserDefinedType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SQLUserDefinedType, StringType, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.sql.util.CloseableIterator
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.{MaybeNull, SparkStringUtils}
@@ -254,6 +263,97 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     }
   }
 
+  test("deserializing string and binary view vectors") {
+    // The client never produces view-encoded batches itself, but it can receive them, so the
+    // readers must handle them. Mix short (inline, <= 12 bytes) and long (stored in a data
+    // buffer) values to exercise both view-storage paths.
+    val values = Seq("a", "a-string-longer-than-twelve-bytes", null)
+
+    def serializeViewVector(vector: BaseVariableWidthViewVector): Array[Byte] = {
+      vector.allocateNew()
+      values.zipWithIndex.foreach {
+        case (null, i) => vector.setNull(i)
+        case (s, i) =>
+          val bytes = s.getBytes("utf8")
+          vector.setSafe(i, bytes, 0, bytes.length)
+      }
+      vector.setValueCount(values.size)
+      val root = new VectorSchemaRoot(Collections.singletonList[FieldVector](vector))
+      try {
+        val out = new ByteArrayOutputStream()
+        val writer = new ArrowStreamWriter(root, null, out)
+        writer.start()
+        writer.writeBatch()
+        writer.end()
+        out.toByteArray
+      } finally {
+        root.close()
+      }
+    }
+
+    withAllocator { allocator =>
+      val strings = ArrowDeserializers.deserializeFromArrow(
+        Iterator.single(serializeViewVector(new ViewVarCharVector("s", allocator))),
+        StringEncoder,
+        allocator,
+        timeZoneId = "UTC")
+      compareIterators(values.iterator, strings)
+      strings.close()
+
+      val binaries = ArrowDeserializers.deserializeFromArrow(
+        Iterator.single(serializeViewVector(new ViewVarBinaryVector("b", allocator))),
+        BinaryEncoder,
+        allocator,
+        timeZoneId = "UTC")
+      compareIterators(
+        values.iterator.map(Option(_).map(_.getBytes("utf8").toSeq)),
+        binaries.map(Option(_).map(_.toSeq)))
+      binaries.close()
+    }
+  }
+
+  test("SPARK-58794, SPARK-59276: char/varchar round trip") {
+    // The client cannot see the server's charVarchar configuration, so a result schema carrying
+    // CHAR/VARCHAR must be decodable regardless of the local one. Values are padded and length
+    // checked by the server, so the client passes them through unchanged.
+    val encoder = toResultRowEncoder(
+      new StructType()
+        .add("c", CharType(4, "UTF8_LCASE"))
+        .add("v", VarcharType(6, "UNICODE_CI"))
+        .add("s", new StructType().add("c", CharType(4)))
+        .add("a", ArrayType(VarcharType(6))))
+    roundTripAndCheckIdentical(encoder) { () =>
+      val maybeNull = MaybeNull(7)
+      Iterator.tabulate(101) { i =>
+        Row(
+          maybeNull("ab  "),
+          maybeNull("cd"),
+          maybeNull(Row("ef  ")),
+          maybeNull(mutable.ArraySeq.make[String](Array("gh"))))
+      }
+    }
+  }
+
+  test("SPARK-60346: TIME(p) round trip keeps the precision") {
+    val nanos = localTimeToNanos(LocalTime.parse("12:00:00.123456789"))
+    (TimeType.MIN_PRECISION to TimeType.MAX_PRECISION).foreach { p =>
+      val schema = new StructType().add("t", TimeType(p)).add("a", ArrayType(TimeType(p)))
+      val encoder = toResultRowEncoder(schema)
+      assert(encoder.schema === schema)
+      val time = nanosToLocalTime(truncateTimeToPrecision(nanos, p))
+      roundTripAndCheckIdentical(encoder) { () =>
+        Iterator.single(Row(time, mutable.ArraySeq.make(Array(time))))
+      }
+    }
+  }
+
+  test("SPARK-59276: local data physical schema does not unwrap UDTs") {
+    val schema = new StructType().add("udt", new UDTNotSupported)
+    val physicalSchema =
+      DataType.replaceCharVarcharWithCollationPreservingString(schema).asInstanceOf[StructType]
+    assert(physicalSchema === schema)
+  }
+
   test("single batch") {
     val inspector = new CountingBatchInspector
     roundTripAndCheckIdentical(singleIntEncoder, inspectBatch = inspector) { () =>
@@ -403,6 +503,166 @@ class ArrowEncoderSuite extends ConnectFunSuite {
                   maybeNull17(
                     new VariantVal(Array[Byte](12, (i + 2).toByte), Array[Byte](1, 0, 0))))))))
     }
+  }
+
+  private def file(i: Int, inline: Array[Byte] = null): FileRef = {
+    if (i % 3 == 0) {
+      new FileRef(s"/data/$i.txt", null, null, null, null)
+    } else {
+      FileRefInternals.create(
+        s"s3://bucket/$i",
+        i.toLong,
+        i * 10L,
+        "text/plain",
+        s"MD5:$i",
+        inline)
+    }
+  }
+
+  test("FILE round trip") {
+    // Top level, with nulls and the inline bytes, which only Spark can set.
+    roundTripAndCheckIdentical(FileRefEncoder()) { () =>
+      val maybeNull = MaybeNull(7)
+      Iterator.tabulate(101)(i => maybeNull(file(i, if (i % 2 == 0) null else Array(i.toByte))))
+    }
+    roundTripAndCheckIdentical(FileRefEncoder(FileTypeMode.EXTERNAL)) { () =>
+      Iterator.tabulate(10)(i => file(i, Array.empty[Byte]))
+    }
+
+    // Row, with both modes.
+    val rowEncoder = toRowEncoder(
+      new StructType().add("f", FileType.external).add("g", FileType()).add("i", IntegerType))
+    roundTripAndCheckIdentical(rowEncoder) { () =>
+      val maybeNull = MaybeNull(5)
+      Iterator.tabulate(100)(i => Row(maybeNull(file(i)), maybeNull(file(i + 1)), i))
+    }
+
+    val nestedEncoder = toRowEncoder(
+      new StructType()
+        .add("s", new StructType().add("i1", "int").add("f1", FileType.external).add("i2", "int"))
+        .add("a", ArrayType(FileType.external))
+        .add("m", MapType(StringType, FileType())))
+    roundTripAndCheckIdentical(nestedEncoder) { () =>
+      val maybeNull5 = MaybeNull(5)
+      val maybeNull7 = MaybeNull(7)
+      val maybeNull13 = MaybeNull(13)
+      val maybeNull17 = MaybeNull(17)
+      Iterator.tabulate(100)(i =>
+        Row(
+          maybeNull5(Row(i, maybeNull7(file(i)), i + 1)),
+          maybeNull7((0 until 10).map(j => maybeNull13(file(i + j, Array(j.toByte))))),
+          maybeNull13(Map(i.toString -> maybeNull17(file(i + 2))))))
+    }
+  }
+
+  test("FILE round trip: case class and bean") {
+    val caseClassEncoder = ScalaReflection.encoderFor[FileData]
+    assert(caseClassEncoder.schema("file").dataType === FileType())
+    roundTripAndCheckIdentical(caseClassEncoder) { () =>
+      val maybeNull = MaybeNull(5)
+      Iterator.tabulate(100)(i => FileData(i, maybeNull(file(i)), Seq(file(i + 1), null)))
+    }
+
+    val beanEncoder = JavaTypeInference.encoderFor[FileBean](classOf[FileBean])
+    roundTripAndCheckIdentical(beanEncoder) { () =>
+      val maybeNull = MaybeNull(5)
+      Iterator.tabulate(100) { i =>
+        val bean = new FileBean
+        bean.setFile(maybeNull(file(i, Array[Byte](1))))
+        bean
+      }
+    }
+  }
+
+  test("FILE round trip: batches and large var types") {
+    val inspector = new CountingBatchInspector
+    roundTripAndCheckIdentical(
+      FileRefEncoder(),
+      maxRecordsPerBatch = 10,
+      inspectBatch = inspector) { () =>
+      Iterator.tabulate(100)(i => file(i, Array[Byte](1)))
+    }
+    assert(inspector.numBatches == 10)
+
+    val bySize = new CountingBatchInspector
+    roundTripAndCheckIdentical(
+      FileRefEncoder(),
+      maxBatchSize = 1024,
+      batchSizeCheckInterval = 1,
+      inspectBatch = bySize) { () =>
+      Iterator.tabulate(1000)(i => file(i, new Array[Byte](100)))
+    }
+    assert(bySize.numBatches > 1)
+
+    Seq(false, true).foreach { large =>
+      val serializerAllocator = newAllocator("serialization")
+      val deserializerAllocator = newAllocator("deserialization")
+      val batches = ArrowSerializer.serialize(
+        Iterator.tabulate(10)(i => file(i, Array[Byte](1))),
+        FileRefEncoder(FileTypeMode.EXTERNAL),
+        serializerAllocator,
+        maxRecordsPerBatch = 4,
+        maxBatchSize = 16 * 1024,
+        timeZoneId = "UTC",
+        largeVarTypes = large)
+      val result = ArrowDeserializers.deserializeFromArrow(
+        batches,
+        FileRefEncoder(FileTypeMode.EXTERNAL),
+        deserializerAllocator,
+        timeZoneId = "UTC")
+      try {
+        compareIterators(Iterator.tabulate(10)(i => file(i, Array[Byte](1))), result)
+      } finally {
+        result.close()
+        batches.close()
+        serializerAllocator.close()
+        deserializerAllocator.close()
+      }
+    }
+  }
+
+  test("FILE: unsupported vectors and literals") {
+    withAllocator { allocator =>
+      // A FILE is not a leaf vector.
+      intercept[RuntimeException] {
+        ArrowSerializer.serializerFor(FileRefEncoder(), new VarBinaryVector("bytes", allocator))
+      }
+      val vector = new VarBinaryVector("bytes", allocator)
+      try {
+        intercept[RuntimeException](
+          ArrowDeserializers.deserializerFor(FileRefEncoder(), vector, "UTC"))
+        intercept[UnsupportedOperationException](
+          ConnectTypeOps(FileType()).get.createArrowVectorReader(vector))
+      } finally {
+        vector.close()
+      }
+    }
+    val ops = ConnectTypeOps(FileType.external).get
+    intercept[UnsupportedOperationException](
+      ops.toLiteralProto(file(1), proto.Expression.Literal.newBuilder()))
+    intercept[UnsupportedOperationException](ops
+      .toLiteralProtoWithType(file(1), FileType.external, proto.Expression.Literal.newBuilder()))
+    intercept[UnsupportedOperationException](
+      ops.getScalaConverter(proto.Expression.Literal.getDefaultInstance))
+  }
+
+  test("FILE proto types") {
+    Seq(
+      FileType() -> proto.DataType.FileTypeMode.FILE_TYPE_MODE_UNKNOWN,
+      FileType.external -> proto.DataType.FileTypeMode.FILE_TYPE_MODE_EXTERNAL).foreach {
+      case (ft, mode) =>
+        val protoType = DataTypeProtoConverter.toConnectProtoType(ft)
+        assert(protoType.getKindCase === proto.DataType.KindCase.FILE)
+        assert(protoType.getFile.getMode === mode)
+        assert(DataTypeProtoConverter.toCatalystType(protoType) === ft)
+        assert(ConnectTypeOps.forEncoder(FileRefEncoder(ft.mode)).get.dataType === ft)
+    }
+    // An unspecified mode is a FILE of unknown mode.
+    val unspecified = proto.DataType
+      .newBuilder()
+      .setFile(proto.DataType.File.newBuilder().build())
+      .build()
+    assert(DataTypeProtoConverter.toCatalystType(unspecified) === FileType())
   }
 
   test("multiple batches - split by record count") {
@@ -1093,7 +1353,7 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     .test(PrimitiveLongEncoder, _.toLong)
     .test(scalaDecimalEncoder(13, 4), identity)
     .test(StringEncoder, _.toString())
-  UpCastTestCase(scalaDecimalEncoder(19), BigDecimal(_))
+  UpCastTestCase(scalaDecimalEncoder(18), BigDecimal(_))
     .test(PrimitiveLongEncoder, _.toLong)
     .test(scalaDecimalEncoder(23, 1), identity)
     .test(StringEncoder, _.toString())
@@ -1125,6 +1385,37 @@ class ArrowEncoderSuite extends ConnectFunSuite {
           DayTimeIntervalType.DEFAULT.startField,
           DayTimeIntervalType.DEFAULT.endField)
       })
+
+  for (micros <- Seq(Long.MinValue, Long.MaxValue, -1L, 0L, 1L, 10000000000000000L)) {
+    test(s"day-time intervals retain full microsecond range: $micros") {
+      val duration = Duration.of(micros, ChronoUnit.MICROS)
+      val values = Seq(duration, null, Duration.ZERO)
+      val result = roundTrip(DayTimeIntervalEncoder, values.iterator)
+      try {
+        assert(result.toSeq == values)
+      } finally {
+        result.close()
+      }
+      val strings =
+        roundTripWithDifferentIOEncoders(DayTimeIntervalEncoder, StringEncoder, values.iterator)
+      try {
+        assert(strings.toSeq == values.map { value =>
+          if (value == null) {
+            null
+          } else {
+            toDayTimeIntervalString(
+              durationToMicros(value),
+              ANSI_STYLE,
+              DayTimeIntervalType.DEFAULT.startField,
+              DayTimeIntervalType.DEFAULT.endField)
+          }
+        })
+      } finally {
+        strings.close()
+      }
+    }
+  }
+
   UpCastTestCase(YearMonthIntervalEncoder, i => Period.ofMonths(i))
     .test(
       StringEncoder,
@@ -1160,9 +1451,90 @@ class ArrowEncoderSuite extends ConnectFunSuite {
       }
     }
   }
+
+  // SPARK-57371: ArrowDeserializers resolves Scala collection companions and Enumeration modules
+  // via runtime reflection, which is not thread-safe (scala/bug#6240): a concurrent
+  // `mirror.classSymbol(cls).companion/.module.asModule` can observe the symbol as `NoSymbol` and
+  // throw `ScalaReflectionException: <none> is not a module`. ArrowDeserializers serializes the
+  // reflection through a single monitor. The race only manifests while a mirror's symbol table is
+  // cold, so each repetition below builds a fresh mirror over a classloader parented at the
+  // platform loader (so `scala.*` is reloaded cold) and drives the real synchronized method from
+  // several threads released at once; without the lock it races red.
+
+  private val collectionCompanionClassNames = Seq(
+    "scala.collection.immutable.List",
+    "scala.collection.immutable.Vector",
+    "scala.collection.immutable.Set",
+    "scala.collection.immutable.Map",
+    "scala.collection.mutable.ArrayBuffer",
+    "scala.collection.mutable.HashMap")
+
+  /** A fresh classloader parented at the platform loader, so `scala.*` is reloaded cold. */
+  private def newColdLoader(): URLClassLoader = {
+    val urls = System
+      .getProperty("java.class.path")
+      .split(File.pathSeparator)
+      .filter(_.nonEmpty)
+      .map(p => new File(p).toURI.toURL)
+    new URLClassLoader(urls, ClassLoader.getPlatformClassLoader)
+  }
+
+  // Drive `resolve` against a fresh cold mirror from 8 threads, 50 times; fail on any error/hang.
+  private def hammerReflection(
+      names: Seq[String],
+      resolve: (ru.Mirror, Class[_]) => Any): Unit = {
+    val errors = new ConcurrentLinkedQueue[Throwable]()
+    for (_ <- 0 until 50) {
+      val loader = newColdLoader()
+      val mirror = ru.runtimeMirror(loader)
+      val classes = names.map(loader.loadClass)
+      val barrier = new CyclicBarrier(8)
+      val threads = (0 until 8).map { _ =>
+        new Thread(() => {
+          barrier.await() // release all threads simultaneously onto the cold mirror
+          classes.foreach { cls =>
+            try resolve(mirror, cls)
+            catch { case e: Throwable => errors.add(e) }
+          }
+        })
+      }
+      threads.foreach(_.start())
+      threads.foreach { t =>
+        t.join(60000)
+        assert(!t.isAlive, "thread did not finish within 60s (possible deadlock)")
+      }
+    }
+    assert(
+      errors.isEmpty,
+      s"reflection raced under concurrent access (${errors.size} error(s)): " +
+        errors.asScala.map(e => s"${e.getClass.getName}: ${e.getMessage}").toSet.mkString("; "))
+  }
+
+  test("SPARK-57371: resolveCompanion is thread-safe under concurrent cold-mirror access") {
+    hammerReflection(
+      collectionCompanionClassNames,
+      (m, c) => ArrowDeserializers.resolveCompanionFromMirror(m, c))
+  }
+
+  test("SPARK-57371: resolveEnum is thread-safe under concurrent cold-mirror access") {
+    hammerReflection(
+      Seq(FooEnum.getClass.getName),
+      (m, c) => ArrowDeserializers.resolveEnumFromMirror(m, c))
+  }
 }
 
 // TODO fix actual Null fields, e.g.: nullable: Null
+case class FileData(id: Int, file: FileRef, files: Seq[FileRef])
+
+class FileBean {
+  @BeanProperty var file: FileRef = _
+  override def equals(other: Any): Boolean = other match {
+    case b: FileBean => file == b.file
+    case _ => false
+  }
+  override def hashCode(): Int = Objects.hashCode(file)
+}
+
 case class NullableData(
     string: String,
     month: java.time.Month,

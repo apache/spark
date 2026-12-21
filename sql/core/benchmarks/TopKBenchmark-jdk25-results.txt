@@ -2,21 +2,21 @@
 Top-K Computation
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Benchmark Top-K:                                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------------------------
-ROW_NUMBER (PARTITION: , WindowGroupLimit: false)                         9396           9596         154          2.2         448.1       1.0X
-ROW_NUMBER (PARTITION: , WindowGroupLimit: true)                          1671           1837         126         12.5          79.7       5.6X
-ROW_NUMBER (PARTITION: PARTITION BY b, WindowGroupLimit: false)          12041          12290         143          1.7         574.2       0.8X
-ROW_NUMBER (PARTITION: PARTITION BY b, WindowGroupLimit: true)            4890           5062         106          4.3         233.2       1.9X
-RANK (PARTITION: , WindowGroupLimit: false)                              10182          10396         163          2.1         485.5       0.9X
-RANK (PARTITION: , WindowGroupLimit: true)                                1899           1932          22         11.0          90.5       4.9X
-RANK (PARTITION: PARTITION BY b, WindowGroupLimit: false)                12703          12982         193          1.7         605.7       0.7X
-RANK (PARTITION: PARTITION BY b, WindowGroupLimit: true)                  4956           5146         113          4.2         236.3       1.9X
-DENSE_RANK (PARTITION: , WindowGroupLimit: false)                        10108          10245         170          2.1         482.0       0.9X
-DENSE_RANK (PARTITION: , WindowGroupLimit: true)                          1908           1927          19         11.0          91.0       4.9X
-DENSE_RANK (PARTITION: PARTITION BY b, WindowGroupLimit: false)          12617          12796         123          1.7         601.6       0.7X
-DENSE_RANK (PARTITION: PARTITION BY b, WindowGroupLimit: true)            4944           5124          98          4.2         235.7       1.9X
+ROW_NUMBER (PARTITION: , WindowGroupLimit: false)                         8590           8860         182          2.4         409.6       1.0X
+ROW_NUMBER (PARTITION: , WindowGroupLimit: true)                          1731           1800          39         12.1          82.5       5.0X
+ROW_NUMBER (PARTITION: PARTITION BY b, WindowGroupLimit: false)          11450          11520          83          1.8         546.0       0.8X
+ROW_NUMBER (PARTITION: PARTITION BY b, WindowGroupLimit: true)            5155           5219          61          4.1         245.8       1.7X
+RANK (PARTITION: , WindowGroupLimit: false)                               9408           9489          57          2.2         448.6       0.9X
+RANK (PARTITION: , WindowGroupLimit: true)                                1956           2102          77         10.7          93.2       4.4X
+RANK (PARTITION: PARTITION BY b, WindowGroupLimit: false)                11675          11914         161          1.8         556.7       0.7X
+RANK (PARTITION: PARTITION BY b, WindowGroupLimit: true)                  5006           5372         253          4.2         238.7       1.7X
+DENSE_RANK (PARTITION: , WindowGroupLimit: false)                         9147           9275          70          2.3         436.2       0.9X
+DENSE_RANK (PARTITION: , WindowGroupLimit: true)                          1927           2052          96         10.9          91.9       4.5X
+DENSE_RANK (PARTITION: PARTITION BY b, WindowGroupLimit: false)          11626          11814         163          1.8         554.4       0.7X
+DENSE_RANK (PARTITION: PARTITION BY b, WindowGroupLimit: true)            4946           5086         129          4.2         235.8       1.7X
 
 

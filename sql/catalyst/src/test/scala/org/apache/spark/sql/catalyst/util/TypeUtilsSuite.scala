@@ -17,11 +17,14 @@
 
 package org.apache.spark.sql.catalyst.util
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
+import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.internal.{DefaultSqlApiConf, SQLConf}
 import org.apache.spark.sql.types._
+import org.apache.spark.util.Utils
 
-class TypeUtilsSuite extends SparkFunSuite {
+class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
 
   private def typeCheckPass(types: Seq[DataType]): Unit = {
     assert(TypeUtils.checkForSameTypeInputExpr(types, "a") == TypeCheckSuccess)
@@ -43,5 +46,179 @@ class TypeUtilsSuite extends SparkFunSuite {
     // Should also work on arrays. See SPARK-14990
     typeCheckPass(ArrayType(StringType, containsNull = true) ::
       ArrayType(StringType, containsNull = false) :: Nil)
+  }
+
+  test("typeWithProperEquals") {
+    // Atomic types have proper equals.
+    assert(TypeUtils.typeWithProperEquals(IntegerType))
+    assert(TypeUtils.typeWithProperEquals(DoubleType))
+    assert(TypeUtils.typeWithProperEquals(BooleanType))
+    assert(TypeUtils.typeWithProperEquals(TimestampType))
+    // UTF8_BINARY strings support binary equality.
+    assert(TypeUtils.typeWithProperEquals(StringType))
+    // Non-UTF8_BINARY (collated) strings do not support binary equality.
+    assert(!TypeUtils.typeWithProperEquals(StringType("UTF8_LCASE")))
+    // Binary type does not have proper equals.
+    assert(!TypeUtils.typeWithProperEquals(BinaryType))
+    // Complex types are not covered.
+    assert(!TypeUtils.typeWithProperEquals(ArrayType(IntegerType)))
+    assert(!TypeUtils.typeWithProperEquals(MapType(StringType, IntegerType)))
+    assert(!TypeUtils.typeWithProperEquals(new StructType().add("a", IntegerType)))
+  }
+
+  test("TIMESTAMP_NANOS_TYPES_ENABLED defaults to Utils.isTesting") {
+    assert(SQLConf.get.timestampNanosTypesEnabled === Utils.isTesting)
+  }
+
+  test("FILE_TYPE_ENABLED defaults to Utils.isTesting, and is off without a SQLConf") {
+    assert(SQLConf.get.isFileTypeEnabled === Utils.isTesting)
+    assert(SQLConf.FILE_TYPE_ENABLED.defaultValue === Some(Utils.isTesting))
+    assert(!DefaultSqlApiConf.isFileTypeEnabled)
+  }
+
+  test("failUnsupportedDataType rejects timestamp nanos types when preview is disabled") {
+    val ntzNanos = TimestampNTZNanosType(9)
+    val ltzNanos = TimestampLTZNanosType(9)
+    val nestedNtzNanos = StructType(StructField("ts", ntzNanos) :: Nil)
+
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      val conf = SQLConf.get
+      val expectedParams = Map(
+        "featureName" -> "Nanosecond-precision timestamp types",
+        "configKey" -> "spark.sql.timestampNanosTypes.enabled",
+        "configValue" -> "true")
+      checkError(
+        intercept[SparkException] {
+          TypeUtils.failUnsupportedDataType(ntzNanos, conf)
+        },
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = expectedParams)
+
+      checkError(
+        intercept[SparkException] {
+          TypeUtils.failUnsupportedDataType(ltzNanos, conf)
+        },
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = expectedParams)
+
+      checkError(
+        intercept[SparkException] {
+          TypeUtils.failUnsupportedDataType(nestedNtzNanos, conf)
+        },
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = expectedParams)
+    }
+  }
+
+  test("failUnsupportedDataType allows timestamp nanos types when preview is enabled") {
+    val ntzNanos = TimestampNTZNanosType(9)
+    val ltzNanos = TimestampLTZNanosType(9)
+    val nestedLtzNanos = ArrayType(ltzNanos)
+
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      TypeUtils.failUnsupportedDataType(ntzNanos, SQLConf.get)
+      TypeUtils.failUnsupportedDataType(ltzNanos, SQLConf.get)
+      TypeUtils.failUnsupportedDataType(nestedLtzNanos, SQLConf.get)
+    }
+  }
+
+  test("failUnsupportedDataType does not reject microsecond timestamp types") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      TypeUtils.failUnsupportedDataType(TimestampType, SQLConf.get)
+      TypeUtils.failUnsupportedDataType(TimestampNTZType, SQLConf.get)
+    }
+  }
+
+  test("failUnsupportedDataType rejects the FILE type when it is disabled") {
+    val nested = StructType(StructField("f", ArrayType(FileType.external)) :: Nil)
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+      Seq(FileType.external, FileType(), nested).foreach { dt =>
+        checkError(
+          exception = intercept[org.apache.spark.sql.AnalysisException] {
+            TypeUtils.failUnsupportedDataType(dt, SQLConf.get)
+          },
+          condition = "UNSUPPORTED_FILE_TYPE",
+          parameters = Map.empty)
+      }
+    }
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      TypeUtils.failUnsupportedDataType(nested, SQLConf.get)
+    }
+  }
+
+  test("failIfFileTypeDisabled checks only the FILE type") {
+    val nested = StructType(StructField("f", ArrayType(FileType.external)) :: Nil)
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.TIME_TYPE_ENABLED.key -> "false",
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      Seq(FileType.external, FileType(), nested).foreach { dt =>
+        checkError(
+          exception = intercept[org.apache.spark.sql.AnalysisException] {
+            TypeUtils.failIfFileTypeDisabled(dt, SQLConf.get)
+          },
+          condition = "UNSUPPORTED_FILE_TYPE",
+          parameters = Map.empty)
+      }
+      TypeUtils.failIfFileTypeDisabled(TimeType(), SQLConf.get)
+      TypeUtils.failIfFileTypeDisabled(TimestampNTZNanosType(9), SQLConf.get)
+    }
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      TypeUtils.failIfFileTypeDisabled(nested, SQLConf.get)
+    }
+  }
+
+  test("failUnsupportedDataType reports a disabled FILE before a disabled VECTOR") {
+    val vector = VectorDataType(FloatType, 3)
+    // Visit VECTOR first to check that FILE still takes precedence when both are disabled.
+    val both = new StructType()
+      .add("v", MapType(StringType, ArrayType(vector)))
+      .add("f", FileType())
+    val vectorOnly = new StructType().add("i", IntegerType).add("v", ArrayType(vector))
+    def checkVectorDisabled(dt: DataType): Unit = {
+      checkError(
+        exception = intercept[SparkException] {
+          TypeUtils.failUnsupportedDataType(dt, SQLConf.get)
+        },
+        condition = "FEATURE_NOT_ENABLED",
+        sqlState = Some("56038"),
+        parameters = Map(
+          "featureName" -> "VECTOR data type",
+          "configKey" -> SQLConf.VECTOR_TYPE_ENABLED.key,
+          "configValue" -> "true"))
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[org.apache.spark.sql.AnalysisException] {
+          TypeUtils.failUnsupportedDataType(both, SQLConf.get)
+        },
+        condition = "UNSUPPORTED_FILE_TYPE",
+        parameters = Map.empty)
+      checkVectorDisabled(vectorOnly)
+      TypeUtils.failUnsupportedDataType(new StructType().add("i", IntegerType), SQLConf.get)
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      checkVectorDisabled(both)
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[org.apache.spark.sql.AnalysisException] {
+          TypeUtils.failUnsupportedDataType(both, SQLConf.get)
+        },
+        condition = "UNSUPPORTED_FILE_TYPE",
+        parameters = Map.empty)
+      TypeUtils.failUnsupportedDataType(vectorOnly, SQLConf.get)
+    }
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      TypeUtils.failUnsupportedDataType(both, SQLConf.get)
+    }
   }
 }

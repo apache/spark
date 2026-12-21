@@ -21,7 +21,7 @@ import java.util
 import scala.jdk.CollectionConverters._
 import scala.reflect.runtime.universe.TypeTag
 
-import org.apache.spark.annotation.{ClassicOnly, DeveloperApi, Stable, Unstable}
+import org.apache.spark.annotation.{ClassicOnly, DeveloperApi, Experimental, Stable, Unstable}
 import org.apache.spark.api.java.JavaRDD
 import org.apache.spark.api.java.function._
 import org.apache.spark.rdd.RDD
@@ -820,6 +820,28 @@ abstract class Dataset[T] extends Serializable {
   def crossJoin(right: Dataset[_]): DataFrame
 
   /**
+   * Combines the columns of this DataFrame with another DataFrame side-by-side, preserving row
+   * alignment between the two inputs.
+   *
+   * Both DataFrames must produce the same canonicalized plan after stripping outer `Project`
+   * chains. In practice this means they derive from a common source through chains of
+   * projection-only operations (`select`, `withColumn`, `withColumnRenamed`, etc.); the chains
+   * may differ between the two sides, but anything below them -- including any `filter`,
+   * `orderBy`, `join`, or aggregation -- must be identical on both sides so the two sides stay
+   * row-aligned. Non-scalar Python UDFs (e.g., `GROUPED_MAP`) are not allowed on either side. An
+   * `AnalysisException` is thrown when the two DataFrames cannot be aligned.
+   *
+   * @param other
+   *   The DataFrame to combine with, which must derive from the same source as this DataFrame.
+   * @return
+   *   A new DataFrame containing the columns of this DataFrame followed by the columns of
+   *   `other`.
+   * @group untypedrel
+   * @since 4.3.0
+   */
+  def zip(other: Dataset[_]): DataFrame
+
+  /**
    * Joins this Dataset returning a `Tuple2` for each pair where `condition` evaluates to true.
    *
    * This is similar to the relation `join` function with one important difference in the result
@@ -911,6 +933,76 @@ abstract class Dataset[T] extends Serializable {
    * @since 4.0.0
    */
   def lateralJoin(right: Dataset[_], joinExprs: Column, joinType: String): DataFrame
+
+  /**
+   * Nearest-by top-K ranking join with another `DataFrame`, using the default `inner` join type.
+   * For each row on the left (query side), returns up to `numResults` rows from `right` (base
+   * side), ranked by `rankingExpression`.
+   *
+   * Equivalent SQL (with `mode = "exact"` and `direction = "similarity"`):
+   * {{{
+   *   left INNER JOIN right EXACT NEAREST numResults BY SIMILARITY rankingExpression
+   * }}}
+   *
+   * The current implementation evaluates the full cross-product of left and right and bounds
+   * memory per left row by `numResults`. Index-backed approximate strategies (transparent to
+   * `approx` mode) are planned for a future release; until then, pre-filter the right side when
+   * it is large. Tie-breaking among rows with equal ranking values is unspecified.
+   *
+   * @param right
+   *   Right (base side) of the join - the candidate pool searched for each row of this Dataset.
+   * @param rankingExpression
+   *   Scalar expression used to rank candidate rows.
+   * @param numResults
+   *   Maximum number of matches per query row. Must be between 1 and 100000.
+   * @param mode
+   *   Search algorithm contract. Must be one of: `approx`, `exact`. `approx` allows the optimizer
+   *   to use indexed or other approximate strategies when available; `exact` forces brute-force
+   *   evaluation and requires the ranking expression to be deterministic.
+   * @param direction
+   *   `"distance"` (smallest value first) or `"similarity"` (largest value first).
+   * @group untypedrel
+   * @since 4.2.0
+   */
+  def nearestByJoin(
+      right: Dataset[_],
+      rankingExpression: Column,
+      numResults: Int,
+      mode: String,
+      direction: String): DataFrame
+
+  /**
+   * Nearest-by top-K ranking join with another `DataFrame`.
+   *
+   * The current implementation evaluates the full cross-product of left and right and bounds
+   * memory per left row by `numResults`. Index-backed approximate strategies (transparent to
+   * `approx` mode) are planned for a future release; until then, pre-filter the right side when
+   * it is large. Tie-breaking among rows with equal ranking values is unspecified.
+   *
+   * @param right
+   *   Right (base side) of the join - the candidate pool searched for each row of this Dataset.
+   * @param rankingExpression
+   *   Scalar expression used to rank candidate rows.
+   * @param numResults
+   *   Maximum number of matches per query row. Must be between 1 and 100000.
+   * @param mode
+   *   Search algorithm contract. Must be one of: `approx`, `exact`. `approx` allows the optimizer
+   *   to use indexed or other approximate strategies when available; `exact` forces brute-force
+   *   evaluation and requires the ranking expression to be deterministic.
+   * @param direction
+   *   `"distance"` (smallest value first) or `"similarity"` (largest value first).
+   * @param joinType
+   *   Type of join to perform. Must be one of: `inner`, `leftouter`.
+   * @group untypedrel
+   * @since 4.2.0
+   */
+  def nearestByJoin(
+      right: Dataset[_],
+      rankingExpression: Column,
+      numResults: Int,
+      mode: String,
+      direction: String,
+      joinType: String): DataFrame
 
   protected def sortInternal(global: Boolean, sortExprs: Seq[Column]): Dataset[T]
 
@@ -1425,7 +1517,7 @@ abstract class Dataset[T] extends Serializable {
    *   ds.groupingSets(Seq(Seq($"department", $"group"), Seq()), $"department", $"group").avg()
    *
    *   // Compute the max age and average salary, group by specific grouping sets.
-   *   ds.groupingSets(Seq($"department", $"gender"), Seq()), $"department", $"group").agg(Map(
+   *   ds.groupingSets(Seq(Seq($"department", $"gender"), Seq()), $"department", $"group").agg(Map(
    *     "salary" -> "avg",
    *     "age" -> "max"
    *   ))
@@ -1531,6 +1623,109 @@ abstract class Dataset[T] extends Serializable {
       encoder: Encoder[K]): KeyValueGroupedDataset[K, T] = {
     groupByKey(ToScalaUDF(func))(encoder)
   }
+
+  /**
+   * Splits timestamp ranges across fixed bins and proportionally scales selected FLOAT or DOUBLE
+   * columns. The result includes all input columns and three appended columns: `bin_start`,
+   * `bin_end`, and `bin_distribute_ratio`.
+   *
+   * The range and distribution arguments must directly reference top-level columns of this
+   * Dataset. Use `select` to project computed, cast, or nested values into columns first.
+   *
+   * The range columns must have the same timestamp type. The bin width must be a positive,
+   * constant day-time interval. Bins align to 1970-01-01 00:00:00, in the session time zone for
+   * TIMESTAMP.
+   *
+   * A NULL range bound produces one row with NULL bin columns and NULL scaled values. A
+   * zero-length range produces one row with an overlap ratio of 1.0. An inverted range raises an
+   * error.
+   *
+   * {{{
+   *   df.binBy(col("start"), col("end"), expr("INTERVAL 5 MINUTES"), Array(col("value")))
+   * }}}
+   *
+   * This operation requires `spark.sql.binByRelationOperator.enabled` to be true.
+   *
+   * @param rangeStart
+   *   Timestamp column for the inclusive range start.
+   * @param rangeEnd
+   *   Timestamp column for the exclusive range end.
+   * @param binWidth
+   *   Positive, constant day-time interval expression.
+   * @param distributeUniform
+   *   Nonempty array of FLOAT or DOUBLE columns to scale.
+   * @group untypedrel
+   * @since 4.4.0
+   */
+  @Experimental
+  def binBy(
+      rangeStart: Column,
+      rangeEnd: Column,
+      binWidth: Column,
+      distributeUniform: Array[Column]): DataFrame
+
+  /**
+   * Splits timestamp ranges across fixed bins with an explicit alignment origin.
+   *
+   * @see
+   *   `org.apache.spark.sql.Dataset.binBy(Column, Column, Column, Array[Column])`
+   * @param rangeStart
+   *   Top-level timestamp column for the inclusive range start.
+   * @param rangeEnd
+   *   Top-level timestamp column for the exclusive range end, with the same type as `rangeStart`.
+   * @param binWidth
+   *   Positive, constant day-time interval expression.
+   * @param distributeUniform
+   *   Nonempty array of top-level FLOAT or DOUBLE columns to scale.
+   * @param alignTo
+   *   Constant alignment origin with the same timestamp type as the range columns, or null for
+   *   the default origin.
+   * @group untypedrel
+   * @since 4.4.0
+   */
+  @Experimental
+  def binBy(
+      rangeStart: Column,
+      rangeEnd: Column,
+      binWidth: Column,
+      distributeUniform: Array[Column],
+      alignTo: Column): DataFrame
+
+  /**
+   * Splits timestamp ranges across fixed bins with optional alignment and output column names.
+   *
+   * @see
+   *   `org.apache.spark.sql.Dataset.binBy(Column, Column, Column, Array[Column])`
+   * @param rangeStart
+   *   Top-level timestamp column for the inclusive range start.
+   * @param rangeEnd
+   *   Top-level timestamp column for the exclusive range end, with the same type as `rangeStart`.
+   * @param binWidth
+   *   Positive, constant day-time interval expression.
+   * @param distributeUniform
+   *   Nonempty array of top-level FLOAT or DOUBLE columns to scale.
+   * @param alignTo
+   *   Constant alignment origin with the same timestamp type as the range columns, or null for
+   *   the default origin.
+   * @param binStartName
+   *   Name for the appended bin-start column, or null for `bin_start`.
+   * @param binEndName
+   *   Name for the appended bin-end column, or null for `bin_end`.
+   * @param binDistributeRatioName
+   *   Name for the appended overlap-ratio column, or null for `bin_distribute_ratio`.
+   * @group untypedrel
+   * @since 4.4.0
+   */
+  @Experimental
+  def binBy(
+      rangeStart: Column,
+      rangeEnd: Column,
+      binWidth: Column,
+      distributeUniform: Array[Column],
+      alignTo: Column,
+      binStartName: String,
+      binEndName: String,
+      binDistributeRatioName: String): DataFrame
 
   /**
    * Unpivot a DataFrame from wide format to long format, optionally leaving identifier columns

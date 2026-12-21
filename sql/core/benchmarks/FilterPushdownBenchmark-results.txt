@@ -2,733 +2,733 @@
 Pushdown for many distinct value case
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 0 string row (value IS NULL):      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                 6323           6381          67          2.5         402.0       1.0X
-Parquet Vectorized (Pushdown)                       305            324          16         51.5          19.4      20.7X
-Native ORC Vectorized                              5285           5329          34          3.0         336.0       1.2X
-Native ORC Vectorized (Pushdown)                    382            392           7         41.2          24.3      16.6X
+Parquet Vectorized                                 6601           6697          84          2.4         419.7       1.0X
+Parquet Vectorized (Pushdown)                       361            375          16         43.6          22.9      18.3X
+Native ORC Vectorized                              5153           5228          84          3.1         327.6       1.3X
+Native ORC Vectorized (Pushdown)                    334            341           5         47.1          21.2      19.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 0 string row ('7864320' < value < '7864320'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                            6996           7016          22          2.2         444.8       1.0X
-Parquet Vectorized (Pushdown)                                  297            305           7         53.0          18.9      23.6X
-Native ORC Vectorized                                         5343           5362          24          2.9         339.7       1.3X
-Native ORC Vectorized (Pushdown)                               381            390          12         41.3          24.2      18.4X
+Parquet Vectorized                                            6617           6644          37          2.4         420.7       1.0X
+Parquet Vectorized (Pushdown)                                  319            327           7         49.3          20.3      20.8X
+Native ORC Vectorized                                         5259           5271           8          3.0         334.3       1.3X
+Native ORC Vectorized (Pushdown)                               304            326          16         51.7          19.4      21.7X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 string row (value = '7864320'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                 6933           6952          23          2.3         440.8       1.0X
-Parquet Vectorized (Pushdown)                       282            287           5         55.7          18.0      24.5X
-Native ORC Vectorized                              5321           5346          17          3.0         338.3       1.3X
-Native ORC Vectorized (Pushdown)                    363            372           6         43.4          23.1      19.1X
+Parquet Vectorized                                 6595           6632          35          2.4         419.3       1.0X
+Parquet Vectorized (Pushdown)                       287            304          12         54.9          18.2      23.0X
+Native ORC Vectorized                              5398           5437          78          2.9         343.2       1.2X
+Native ORC Vectorized (Pushdown)                    302            316          15         52.2          19.2      21.9X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 string row (value <=> '7864320'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                  6947           6956           9          2.3         441.7       1.0X
-Parquet Vectorized (Pushdown)                        276            281           3         57.0          17.5      25.2X
-Native ORC Vectorized                               5302           5326          23          3.0         337.1       1.3X
-Native ORC Vectorized (Pushdown)                     363            370           6         43.3          23.1      19.1X
+Parquet Vectorized                                  6690           6704          15          2.4         425.3       1.0X
+Parquet Vectorized (Pushdown)                        284            303          14         55.4          18.0      23.6X
+Native ORC Vectorized                               5350           5368          11          2.9         340.2       1.3X
+Native ORC Vectorized (Pushdown)                     305            308           2         51.6          19.4      22.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 string row ('7864320' <= value <= '7864320'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                              6954           6970          16          2.3         442.1       1.0X
-Parquet Vectorized (Pushdown)                                    275            283           4         57.1          17.5      25.3X
-Native ORC Vectorized                                           5330           5336           5          3.0         338.9       1.3X
-Native ORC Vectorized (Pushdown)                                 368            378           9         42.7          23.4      18.9X
+Parquet Vectorized                                              6698           6728          47          2.3         425.9       1.0X
+Parquet Vectorized (Pushdown)                                    283            288           4         55.7          18.0      23.7X
+Native ORC Vectorized                                           5352           5366          15          2.9         340.3       1.3X
+Native ORC Vectorized (Pushdown)                                 305            341          44         51.5          19.4      21.9X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select all string rows (value IS NOT NULL):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                  14766          14881          95          1.1         938.8       1.0X
-Parquet Vectorized (Pushdown)                       14920          14962          33          1.1         948.6       1.0X
-Native ORC Vectorized                               13103          13119          16          1.2         833.0       1.1X
-Native ORC Vectorized (Pushdown)                    13246          13289          29          1.2         842.2       1.1X
+Parquet Vectorized                                  14986          15022          31          1.0         952.8       1.0X
+Parquet Vectorized (Pushdown)                       15113          15159          55          1.0         960.9       1.0X
+Native ORC Vectorized                               13597          13686          70          1.2         864.5       1.1X
+Native ORC Vectorized (Pushdown)                    13788          13869          67          1.1         876.6       1.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 0 int row (value IS NULL):         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                 6488           6511          26          2.4         412.5       1.0X
-Parquet Vectorized (Pushdown)                       257            264           4         61.1          16.4      25.2X
-Native ORC Vectorized                              4866           4888          32          3.2         309.4       1.3X
-Native ORC Vectorized (Pushdown)                    351            360           8         44.8          22.3      18.5X
+Parquet Vectorized                                 6426           6449          16          2.4         408.6       1.0X
+Parquet Vectorized (Pushdown)                       265            290          31         59.4          16.8      24.3X
+Native ORC Vectorized                              4740           4791          63          3.3         301.4       1.4X
+Native ORC Vectorized (Pushdown)                    292            300           8         53.9          18.6      22.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 0 int row (7864320 < value < 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                     6547           6565          14          2.4         416.2       1.0X
-Parquet Vectorized (Pushdown)                           264            272           8         59.5          16.8      24.8X
-Native ORC Vectorized                                  4843           4855          13          3.2         307.9       1.4X
-Native ORC Vectorized (Pushdown)                        346            353           6         45.5          22.0      18.9X
+Parquet Vectorized                                     6278           6294          15          2.5         399.1       1.0X
+Parquet Vectorized (Pushdown)                           267            287          22         58.9          17.0      23.5X
+Native ORC Vectorized                                  4746           4772          19          3.3         301.7       1.3X
+Native ORC Vectorized (Pushdown)                        289            299           7         54.4          18.4      21.7X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 int row (value = 7864320):       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                 6543           6551           6          2.4         416.0       1.0X
-Parquet Vectorized (Pushdown)                       260            264           5         60.5          16.5      25.2X
-Native ORC Vectorized                              4862           4876          10          3.2         309.1       1.3X
-Native ORC Vectorized (Pushdown)                    347            356           9         45.3          22.1      18.9X
+Parquet Vectorized                                 6294           6318          25          2.5         400.2       1.0X
+Parquet Vectorized (Pushdown)                       266            274           7         59.1          16.9      23.6X
+Native ORC Vectorized                              4797           4817          17          3.3         305.0       1.3X
+Native ORC Vectorized (Pushdown)                    296            300           6         53.2          18.8      21.3X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 int row (value <=> 7864320):     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                 6561           6572           9          2.4         417.1       1.0X
-Parquet Vectorized (Pushdown)                       258            262           3         60.9          16.4      25.4X
-Native ORC Vectorized                              4888           4903          11          3.2         310.8       1.3X
-Native ORC Vectorized (Pushdown)                    349            352           3         45.1          22.2      18.8X
+Parquet Vectorized                                 6324           6339          27          2.5         402.1       1.0X
+Parquet Vectorized (Pushdown)                       265            269           2         59.3          16.9      23.8X
+Native ORC Vectorized                              4779           4808          26          3.3         303.9       1.3X
+Native ORC Vectorized (Pushdown)                    296            334          45         53.1          18.8      21.4X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 int row (7864320 <= value <= 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                       6583           6610          34          2.4         418.5       1.0X
-Parquet Vectorized (Pushdown)                             258            264           3         60.9          16.4      25.5X
-Native ORC Vectorized                                    4881           4894          10          3.2         310.3       1.3X
-Native ORC Vectorized (Pushdown)                          344            351           4         45.8          21.9      19.2X
+Parquet Vectorized                                       6297           6312          12          2.5         400.3       1.0X
+Parquet Vectorized (Pushdown)                             263            269           4         59.8          16.7      23.9X
+Native ORC Vectorized                                    4796           4840          81          3.3         304.9       1.3X
+Native ORC Vectorized (Pushdown)                          294            300           4         53.4          18.7      21.4X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 int row (7864319 < value < 7864321):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                     6535           6564          20          2.4         415.5       1.0X
-Parquet Vectorized (Pushdown)                           258            261           3         61.1          16.4      25.4X
-Native ORC Vectorized                                  4896           4909          10          3.2         311.3       1.3X
-Native ORC Vectorized (Pushdown)                        345            354          10         45.6          21.9      19.0X
+Parquet Vectorized                                     6322           6335          21          2.5         402.0       1.0X
+Parquet Vectorized (Pushdown)                           264            271           6         59.5          16.8      23.9X
+Native ORC Vectorized                                  4806           4818          15          3.3         305.6       1.3X
+Native ORC Vectorized (Pushdown)                        296            300           3         53.1          18.8      21.4X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% int rows (value < 1572864):    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                 7253           7289          31          2.2         461.2       1.0X
-Parquet Vectorized (Pushdown)                      1575           1586          11         10.0         100.1       4.6X
-Native ORC Vectorized                              5553           5565          15          2.8         353.1       1.3X
-Native ORC Vectorized (Pushdown)                   1474           1481           5         10.7          93.7       4.9X
+Parquet Vectorized                                 7086           7116          20          2.2         450.5       1.0X
+Parquet Vectorized (Pushdown)                      1650           1660           8          9.5         104.9       4.3X
+Native ORC Vectorized                              5550           5592          68          2.8         352.9       1.3X
+Native ORC Vectorized (Pushdown)                   1491           1513          17         10.5          94.8       4.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% int rows (value < 7864320):    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                 9702           9719          16          1.6         616.8       1.0X
-Parquet Vectorized (Pushdown)                      6626           6642          20          2.4         421.3       1.5X
-Native ORC Vectorized                              8006           8030          17          2.0         509.0       1.2X
-Native ORC Vectorized (Pushdown)                   5789           5804          15          2.7         368.0       1.7X
+Parquet Vectorized                                 9951           9968          24          1.6         632.7       1.0X
+Parquet Vectorized (Pushdown)                      6939           6967          28          2.3         441.1       1.4X
+Native ORC Vectorized                              8363           8384          29          1.9         531.7       1.2X
+Native ORC Vectorized (Pushdown)                   6178           6216          65          2.5         392.8       1.6X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% int rows (value < 14155776):   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                12345          12367          15          1.3         784.9       1.0X
-Parquet Vectorized (Pushdown)                     11768          11774           9          1.3         748.2       1.0X
-Native ORC Vectorized                             10575          10609          53          1.5         672.3       1.2X
-Native ORC Vectorized (Pushdown)                  10231          10243          10          1.5         650.5       1.2X
+Parquet Vectorized                                12821          12848          18          1.2         815.2       1.0X
+Parquet Vectorized (Pushdown)                     12288          12318          36          1.3         781.3       1.0X
+Native ORC Vectorized                             11177          11224          41          1.4         710.6       1.1X
+Native ORC Vectorized (Pushdown)                  10851          10881          51          1.4         689.9       1.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select all int rows (value IS NOT NULL):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                12908          12929          18          1.2         820.7       1.0X
-Parquet Vectorized (Pushdown)                     12945          12983          33          1.2         823.0       1.0X
-Native ORC Vectorized                             11159          11175          15          1.4         709.5       1.2X
-Native ORC Vectorized (Pushdown)                  11267          11284          14          1.4         716.3       1.1X
+Parquet Vectorized                                13520          13549          26          1.2         859.6       1.0X
+Parquet Vectorized (Pushdown)                     13597          13634          25          1.2         864.5       1.0X
+Native ORC Vectorized                             11922          11976          61          1.3         758.0       1.1X
+Native ORC Vectorized (Pushdown)                  12025          12160          78          1.3         764.5       1.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select all int rows (value > -1):         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                12839          12863          19          1.2         816.3       1.0X
-Parquet Vectorized (Pushdown)                     12904          12934          24          1.2         820.4       1.0X
-Native ORC Vectorized                             11187          11192           5          1.4         711.3       1.1X
-Native ORC Vectorized (Pushdown)                  11314          11350          23          1.4         719.3       1.1X
+Parquet Vectorized                                13355          13392          45          1.2         849.1       1.0X
+Parquet Vectorized (Pushdown)                     13461          13524          59          1.2         855.8       1.0X
+Native ORC Vectorized                             11744          11801          44          1.3         746.6       1.1X
+Native ORC Vectorized (Pushdown)                  11877          11948          80          1.3         755.1       1.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select all int rows (value != -1):        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                12924          12952          34          1.2         821.7       1.0X
-Parquet Vectorized (Pushdown)                     12979          13030          41          1.2         825.2       1.0X
-Native ORC Vectorized                             11053          11068          16          1.4         702.7       1.2X
-Native ORC Vectorized (Pushdown)                  11187          11208          27          1.4         711.2       1.2X
+Parquet Vectorized                                13528          13549          25          1.2         860.1       1.0X
+Parquet Vectorized (Pushdown)                     13628          13661          28          1.2         866.5       1.0X
+Native ORC Vectorized                             11795          11820          25          1.3         749.9       1.1X
+Native ORC Vectorized (Pushdown)                  11933          11985          78          1.3         758.7       1.1X
 
 
 ================================================================================================
 Pushdown for few distinct value case (use dictionary encoding)
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 0 distinct string row (value IS NULL):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                     5954           5965           9          2.6         378.6       1.0X
-Parquet Vectorized (Pushdown)                           224            228           3         70.2          14.3      26.6X
-Native ORC Vectorized                                  7111           7141          18          2.2         452.1       0.8X
-Native ORC Vectorized (Pushdown)                       1182           1186           4         13.3          75.1       5.0X
+Parquet Vectorized                                     5757           5905         121          2.7         366.0       1.0X
+Parquet Vectorized (Pushdown)                           227            237          14         69.2          14.5      25.3X
+Native ORC Vectorized                                  6517           6584          92          2.4         414.3       0.9X
+Native ORC Vectorized (Pushdown)                        948            950           2         16.6          60.3       6.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 0 distinct string row ('100' < value < '100'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                             6047           6071          17          2.6         384.4       1.0X
-Parquet Vectorized (Pushdown)                                   225            231           5         69.9          14.3      26.9X
-Native ORC Vectorized                                          7319           7346          26          2.1         465.4       0.8X
-Native ORC Vectorized (Pushdown)                               1185           1192          10         13.3          75.3       5.1X
+Parquet Vectorized                                             5827           5839           8          2.7         370.5       1.0X
+Parquet Vectorized (Pushdown)                                   228            237           6         68.9          14.5      25.5X
+Native ORC Vectorized                                          6715           6735          15          2.3         426.9       0.9X
+Native ORC Vectorized (Pushdown)                                946            953           6         16.6          60.2       6.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 distinct string row (value = '100'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                     5966           5981          14          2.6         379.3       1.0X
-Parquet Vectorized (Pushdown)                           272            277           3         57.9          17.3      21.9X
-Native ORC Vectorized                                  7225           7247          29          2.2         459.3       0.8X
-Native ORC Vectorized (Pushdown)                       1213           1221          11         13.0          77.1       4.9X
+Parquet Vectorized                                     5751           5773          37          2.7         365.7       1.0X
+Parquet Vectorized (Pushdown)                           276            287          10         57.0          17.5      20.9X
+Native ORC Vectorized                                  6764           6829          78          2.3         430.0       0.9X
+Native ORC Vectorized (Pushdown)                        998           1001           4         15.8          63.5       5.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 distinct string row (value <=> '100'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                       5990           6005          11          2.6         380.8       1.0X
-Parquet Vectorized (Pushdown)                             273            275           1         57.6          17.4      21.9X
-Native ORC Vectorized                                    7283           7305          28          2.2         463.0       0.8X
-Native ORC Vectorized (Pushdown)                         1226           1241          15         12.8          77.9       4.9X
+Parquet Vectorized                                       5757           5771          14          2.7         366.0       1.0X
+Parquet Vectorized (Pushdown)                             274            280           3         57.3          17.4      21.0X
+Native ORC Vectorized                                    6746           6768          28          2.3         428.9       0.9X
+Native ORC Vectorized (Pushdown)                          986            995           6         15.9          62.7       5.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 distinct string row ('100' <= value <= '100'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                               6043           6058          14          2.6         384.2       1.0X
-Parquet Vectorized (Pushdown)                                     275            280           5         57.1          17.5      21.9X
-Native ORC Vectorized                                            7350           7364           8          2.1         467.3       0.8X
-Native ORC Vectorized (Pushdown)                                 1237           1244           9         12.7          78.7       4.9X
+Parquet Vectorized                                               5817           5852          66          2.7         369.8       1.0X
+Parquet Vectorized (Pushdown)                                     276            280           4         57.0          17.6      21.1X
+Native ORC Vectorized                                            6786           6838          95          2.3         431.4       0.9X
+Native ORC Vectorized (Pushdown)                                  997           1012          16         15.8          63.4       5.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select all distinct string rows (value IS NOT NULL):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                           14685          14717          26          1.1         933.6       1.0X
-Parquet Vectorized (Pushdown)                                14765          14795          28          1.1         938.7       1.0X
-Native ORC Vectorized                                        15494          15549          57          1.0         985.1       0.9X
-Native ORC Vectorized (Pushdown)                             15867          15891          17          1.0        1008.8       0.9X
+Parquet Vectorized                                           14748          14781          47          1.1         937.7       1.0X
+Parquet Vectorized (Pushdown)                                14803          14882          74          1.1         941.1       1.0X
+Native ORC Vectorized                                        15816          15910         125          1.0        1005.6       0.9X
+Native ORC Vectorized (Pushdown)                             16281          16359          73          1.0        1035.1       0.9X
 
 
 ================================================================================================
 Pushdown benchmark for StringStartsWith
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringStartsWith filter: (value like '10%'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                    7191           7229          30          2.2         457.2       1.0X
-Parquet Vectorized (Pushdown)                          932            939           6         16.9          59.3       7.7X
-Native ORC Vectorized                                 5422           5436          14          2.9         344.7       1.3X
-Native ORC Vectorized (Pushdown)                      5570           5597          31          2.8         354.1       1.3X
+Parquet Vectorized                                    7142           7208          49          2.2         454.1       1.0X
+Parquet Vectorized (Pushdown)                          935            975          32         16.8          59.4       7.6X
+Native ORC Vectorized                                 5647           5689          49          2.8         359.0       1.3X
+Native ORC Vectorized (Pushdown)                      5723           5736          14          2.7         363.9       1.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringStartsWith filter: (value like '1000%'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                      7022           7034          10          2.2         446.4       1.0X
-Parquet Vectorized (Pushdown)                            261            267           6         60.4          16.6      26.9X
-Native ORC Vectorized                                   5287           5290           1          3.0         336.2       1.3X
-Native ORC Vectorized (Pushdown)                        5405           5438          34          2.9         343.6       1.3X
+Parquet Vectorized                                      6708           6742          31          2.3         426.5       1.0X
+Parquet Vectorized (Pushdown)                            264            272          10         59.6          16.8      25.4X
+Native ORC Vectorized                                   5414           5421           6          2.9         344.2       1.2X
+Native ORC Vectorized (Pushdown)                        5537           5567          39          2.8         352.1       1.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringStartsWith filter: (value like '786432%'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                        6978           7001          13          2.3         443.6       1.0X
-Parquet Vectorized (Pushdown)                              254            260           5         62.0          16.1      27.5X
-Native ORC Vectorized                                     5274           5283          14          3.0         335.3       1.3X
-Native ORC Vectorized (Pushdown)                          5402           5411          12          2.9         343.5       1.3X
+Parquet Vectorized                                        6705           6720          16          2.3         426.3       1.0X
+Parquet Vectorized (Pushdown)                              258            267           6         61.0          16.4      26.0X
+Native ORC Vectorized                                     5424           5436          16          2.9         344.8       1.2X
+Native ORC Vectorized (Pushdown)                          5525           5577          84          2.8         351.3       1.2X
 
 
 ================================================================================================
 Pushdown benchmark for StringEndsWith
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringEndsWith filter: (value like '%10'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                  5963           5983          25          2.6         379.1       1.0X
-Parquet Vectorized (Pushdown)                        351            354           3         44.9          22.3      17.0X
-Native ORC Vectorized                               7287           7304          13          2.2         463.3       0.8X
-Native ORC Vectorized (Pushdown)                    7667           7687          21          2.1         487.4       0.8X
+Parquet Vectorized                                  6009           6247         274          2.6         382.0       1.0X
+Parquet Vectorized (Pushdown)                        428            545          71         36.8          27.2      14.1X
+Native ORC Vectorized                               6846           6923          97          2.3         435.2       0.9X
+Native ORC Vectorized (Pushdown)                    7222           7239          17          2.2         459.1       0.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringEndsWith filter: (value like '%1000'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                    5925           5947          16          2.7         376.7       1.0X
-Parquet Vectorized (Pushdown)                          256            259           6         61.5          16.3      23.2X
-Native ORC Vectorized                                 7250           7266          22          2.2         460.9       0.8X
-Native ORC Vectorized (Pushdown)                      7607           7626          16          2.1         483.7       0.8X
+Parquet Vectorized                                    5700           5752          66          2.8         362.4       1.0X
+Parquet Vectorized (Pushdown)                          272            307          44         57.9          17.3      21.0X
+Native ORC Vectorized                                 6787           6833          75          2.3         431.5       0.8X
+Native ORC Vectorized (Pushdown)                      7115           7154          23          2.2         452.3       0.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringEndsWith filter: (value like '%786432'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                      5964           5985          18          2.6         379.2       1.0X
-Parquet Vectorized (Pushdown)                            257            258           2         61.3          16.3      23.2X
-Native ORC Vectorized                                   7232           7240           5          2.2         459.8       0.8X
-Native ORC Vectorized (Pushdown)                        7612           7620           5          2.1         483.9       0.8X
+Parquet Vectorized                                      5697           5721          21          2.8         362.2       1.0X
+Parquet Vectorized (Pushdown)                            268            278          11         58.8          17.0      21.3X
+Native ORC Vectorized                                   6796           6862         116          2.3         432.1       0.8X
+Native ORC Vectorized (Pushdown)                        7164           7243         109          2.2         455.5       0.8X
 
 
 ================================================================================================
 Pushdown benchmark for StringContains
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringContains filter: (value like '%10%'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                   6171           6190          19          2.5         392.3       1.0X
-Parquet Vectorized (Pushdown)                         798            804           6         19.7          50.7       7.7X
-Native ORC Vectorized                                7424           7432           9          2.1         472.0       0.8X
-Native ORC Vectorized (Pushdown)                     7858           7870          12          2.0         499.6       0.8X
+Parquet Vectorized                                   6391           6535         137          2.5         406.3       1.0X
+Parquet Vectorized (Pushdown)                         934            968          23         16.8          59.4       6.8X
+Native ORC Vectorized                                7065           7161          93          2.2         449.2       0.9X
+Native ORC Vectorized (Pushdown)                     7332           7393          48          2.1         466.1       0.9X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringContains filter: (value like '%1000%'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                     5959           5978          18          2.6         378.8       1.0X
-Parquet Vectorized (Pushdown)                           263            268           8         59.9          16.7      22.7X
-Native ORC Vectorized                                  7323           7352          27          2.1         465.6       0.8X
-Native ORC Vectorized (Pushdown)                       7670           7718          29          2.1         487.6       0.8X
+Parquet Vectorized                                     5787           5825          38          2.7         367.9       1.0X
+Parquet Vectorized (Pushdown)                           277            305          26         56.7          17.6      20.9X
+Native ORC Vectorized                                  6678           6771          88          2.4         424.6       0.9X
+Native ORC Vectorized (Pushdown)                       7052           7084          23          2.2         448.4       0.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 StringContains filter: (value like '%786432%'):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                       6002           6026          34          2.6         381.6       1.0X
-Parquet Vectorized (Pushdown)                             254            258           3         61.9          16.2      23.6X
-Native ORC Vectorized                                    7184           7197           9          2.2         456.8       0.8X
-Native ORC Vectorized (Pushdown)                         7571           7590          24          2.1         481.4       0.8X
+Parquet Vectorized                                       5742           5786          55          2.7         365.0       1.0X
+Parquet Vectorized (Pushdown)                             265            293          51         59.3          16.9      21.7X
+Native ORC Vectorized                                    6662           6724          83          2.4         423.5       0.9X
+Native ORC Vectorized (Pushdown)                         7078           7094          14          2.2         450.0       0.8X
 
 
 ================================================================================================
 Pushdown benchmark for decimal
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 decimal(9, 2) row (value = 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                     2916           2928          10          5.4         185.4       1.0X
-Parquet Vectorized (Pushdown)                            67             70           3        233.5           4.3      43.3X
-Native ORC Vectorized                                  3422           3442          18          4.6         217.6       0.9X
-Native ORC Vectorized (Pushdown)                         69             72           5        227.7           4.4      42.2X
+Parquet Vectorized                                     2534           2554          17          6.2         161.1       1.0X
+Parquet Vectorized (Pushdown)                            75             92          16        210.6           4.7      33.9X
+Native ORC Vectorized                                  3291           3313          16          4.8         209.2       0.8X
+Native ORC Vectorized (Pushdown)                         64             81          11        245.8           4.1      39.6X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% decimal(9, 2) rows (value < 1572864):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                        4340           4350          12          3.6         275.9       1.0X
-Parquet Vectorized (Pushdown)                             2056           2066           8          7.6         130.7       2.1X
-Native ORC Vectorized                                     4897           4918          27          3.2         311.3       0.9X
-Native ORC Vectorized (Pushdown)                          2174           2206          62          7.2         138.2       2.0X
+Parquet Vectorized                                        4069           4158         100          3.9         258.7       1.0X
+Parquet Vectorized (Pushdown)                             2100           2168          89          7.5         133.5       1.9X
+Native ORC Vectorized                                     4845           4877          34          3.2         308.0       0.8X
+Native ORC Vectorized (Pushdown)                          2179           2198          16          7.2         138.6       1.9X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% decimal(9, 2) rows (value < 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                        9279           9291          20          1.7         589.9       1.0X
-Parquet Vectorized (Pushdown)                             8960           8975          15          1.8         569.6       1.0X
-Native ORC Vectorized                                     9745           9767          23          1.6         619.6       1.0X
-Native ORC Vectorized (Pushdown)                          9291           9303          10          1.7         590.7       1.0X
+Parquet Vectorized                                        9096           9131          33          1.7         578.3       1.0X
+Parquet Vectorized (Pushdown)                             8800           8832          30          1.8         559.5       1.0X
+Native ORC Vectorized                                     9739           9757          14          1.6         619.2       0.9X
+Native ORC Vectorized (Pushdown)                          9295           9337          34          1.7         591.0       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% decimal(9, 2) rows (value < 14155776):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                        10434          10481          46          1.5         663.4       1.0X
-Parquet Vectorized (Pushdown)                             10444          10460          12          1.5         664.0       1.0X
-Native ORC Vectorized                                     10725          10739          22          1.5         681.9       1.0X
-Native ORC Vectorized (Pushdown)                          10770          10775           9          1.5         684.7       1.0X
+Parquet Vectorized                                        10219          10297         144          1.5         649.7       1.0X
+Parquet Vectorized (Pushdown)                             10262          10300          41          1.5         652.5       1.0X
+Native ORC Vectorized                                     11023          11055          45          1.4         700.8       0.9X
+Native ORC Vectorized (Pushdown)                          11076          11106          20          1.4         704.2       0.9X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 decimal(18, 2) row (value = 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                      3098           3129          28          5.1         197.0       1.0X
-Parquet Vectorized (Pushdown)                             66             68           3        239.7           4.2      47.2X
-Native ORC Vectorized                                   3431           3441           8          4.6         218.2       0.9X
-Native ORC Vectorized (Pushdown)                          65             68           4        243.2           4.1      47.9X
+Parquet Vectorized                                      2803           2814          15          5.6         178.2       1.0X
+Parquet Vectorized (Pushdown)                             72             81          11        218.5           4.6      38.9X
+Native ORC Vectorized                                   3325           3338          12          4.7         211.4       0.8X
+Native ORC Vectorized (Pushdown)                          60             66           7        261.1           3.8      46.5X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% decimal(18, 2) rows (value < 1572864):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                         3879           3890           9          4.1         246.6       1.0X
-Parquet Vectorized (Pushdown)                              1110           1114           3         14.2          70.6       3.5X
-Native ORC Vectorized                                      4174           4185          17          3.8         265.4       0.9X
-Native ORC Vectorized (Pushdown)                           1120           1127          16         14.0          71.2       3.5X
+Parquet Vectorized                                         3575           3608          41          4.4         227.3       1.0X
+Parquet Vectorized (Pushdown)                              1132           1161          35         13.9          71.9       3.2X
+Native ORC Vectorized                                      4083           4100          16          3.9         259.6       0.9X
+Native ORC Vectorized (Pushdown)                           1146           1149           2         13.7          72.8       3.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% decimal(18, 2) rows (value < 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                         6790           6805          10          2.3         431.7       1.0X
-Parquet Vectorized (Pushdown)                              5272           5290          20          3.0         335.2       1.3X
-Native ORC Vectorized                                      7097           7123          29          2.2         451.2       1.0X
-Native ORC Vectorized (Pushdown)                           5373           5389          24          2.9         341.6       1.3X
+Parquet Vectorized                                         6662           6713          52          2.4         423.5       1.0X
+Parquet Vectorized (Pushdown)                              5309           5327          16          3.0         337.5       1.3X
+Native ORC Vectorized                                      7150           7170          15          2.2         454.6       0.9X
+Native ORC Vectorized (Pushdown)                           5488           5515          22          2.9         348.9       1.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% decimal(18, 2) rows (value < 14155776):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                          9625           9649          28          1.6         611.9       1.0X
-Parquet Vectorized (Pushdown)                               9339           9351          24          1.7         593.8       1.0X
-Native ORC Vectorized                                       9949           9964          17          1.6         632.5       1.0X
-Native ORC Vectorized (Pushdown)                            9626           9634           5          1.6         612.0       1.0X
+Parquet Vectorized                                          9663           9695          41          1.6         614.3       1.0X
+Parquet Vectorized (Pushdown)                               9423           9441          16          1.7         599.1       1.0X
+Native ORC Vectorized                                      10187          10214          32          1.5         647.7       0.9X
+Native ORC Vectorized (Pushdown)                            9880           9909          21          1.6         628.2       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 decimal(38, 2) row (value = 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                      4293           4313          28          3.7         272.9       1.0X
-Parquet Vectorized (Pushdown)                             72             75           3        218.1           4.6      59.5X
-Native ORC Vectorized                                   3494           3502          12          4.5         222.1       1.2X
-Native ORC Vectorized (Pushdown)                          64             67           3        244.8           4.1      66.8X
+Parquet Vectorized                                      3752           3790          59          4.2         238.5       1.0X
+Parquet Vectorized (Pushdown)                             74             80           9        213.9           4.7      51.0X
+Native ORC Vectorized                                   3301           3312           8          4.8         209.9       1.1X
+Native ORC Vectorized (Pushdown)                          59             61           4        268.0           3.7      63.9X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% decimal(38, 2) rows (value < 1572864):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                         5254           5275          25          3.0         334.0       1.0X
-Parquet Vectorized (Pushdown)                              1446           1455          18         10.9          92.0       3.6X
-Native ORC Vectorized                                      4353           4370          13          3.6         276.8       1.2X
-Native ORC Vectorized (Pushdown)                           1254           1255           1         12.5          79.7       4.2X
+Parquet Vectorized                                         4710           4719          10          3.3         299.5       1.0X
+Parquet Vectorized (Pushdown)                              1394           1397           3         11.3          88.6       3.4X
+Native ORC Vectorized                                      4208           4235          32          3.7         267.5       1.1X
+Native ORC Vectorized (Pushdown)                           1240           1245           5         12.7          78.8       3.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% decimal(38, 2) rows (value < 7864320):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                         9086           9097          11          1.7         577.6       1.0X
-Parquet Vectorized (Pushdown)                              6984           7003          22          2.3         444.0       1.3X
-Native ORC Vectorized                                      7760           7774          29          2.0         493.3       1.2X
-Native ORC Vectorized (Pushdown)                           6007           6008           2          2.6         381.9       1.5X
+Parquet Vectorized                                         8588           8602          19          1.8         546.0       1.0X
+Parquet Vectorized (Pushdown)                              6712           6748          45          2.3         426.7       1.3X
+Native ORC Vectorized                                      7686           7705          18          2.0         488.7       1.1X
+Native ORC Vectorized (Pushdown)                           6023           6043          18          2.6         382.9       1.4X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% decimal(38, 2) rows (value < 14155776):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                         12836          12853          15          1.2         816.1       1.0X
-Parquet Vectorized (Pushdown)                              12445          12457          11          1.3         791.2       1.0X
-Native ORC Vectorized                                      11165          11192          35          1.4         709.9       1.1X
-Native ORC Vectorized (Pushdown)                           10828          10860          31          1.5         688.5       1.2X
+Parquet Vectorized                                         12450          12532          69          1.3         791.5       1.0X
+Parquet Vectorized (Pushdown)                              12007          12030          21          1.3         763.4       1.0X
+Native ORC Vectorized                                      11173          11218          43          1.4         710.4       1.1X
+Native ORC Vectorized (Pushdown)                           10873          10928          52          1.4         691.3       1.1X
 
 
 ================================================================================================
 Pushdown benchmark for InSet -> InFilters
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 5, distribution: 10):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                               6667           6745          51          2.4         423.9       1.0X
-Parquet Vectorized (Pushdown)                                     281            303          19         56.1          17.8      23.8X
-Native ORC Vectorized                                            5061           5107          58          3.1         321.8       1.3X
-Native ORC Vectorized (Pushdown)                                  361            369           7         43.6          22.9      18.5X
+Parquet Vectorized                                               6525           6686         139          2.4         414.8       1.0X
+Parquet Vectorized (Pushdown)                                     324            367          41         48.5          20.6      20.1X
+Native ORC Vectorized                                            4748           4823          70          3.3         301.9       1.4X
+Native ORC Vectorized (Pushdown)                                  323            349          32         48.7          20.5      20.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 5, distribution: 50):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                               6591           6622          32          2.4         419.0       1.0X
-Parquet Vectorized (Pushdown)                                     273            276           3         57.7          17.3      24.2X
-Native ORC Vectorized                                            4964           4974          10          3.2         315.6       1.3X
-Native ORC Vectorized (Pushdown)                                  359            366           8         43.8          22.8      18.3X
+Parquet Vectorized                                               6304           6330          21          2.5         400.8       1.0X
+Parquet Vectorized (Pushdown)                                     294            308          19         53.4          18.7      21.4X
+Native ORC Vectorized                                            4743           4812          76          3.3         301.6       1.3X
+Native ORC Vectorized (Pushdown)                                  300            309           6         52.5          19.1      21.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 5, distribution: 90):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                               6585           6609          21          2.4         418.7       1.0X
-Parquet Vectorized (Pushdown)                                     271            275           2         57.9          17.3      24.3X
-Native ORC Vectorized                                            4963           4977          10          3.2         315.5       1.3X
-Native ORC Vectorized (Pushdown)                                  361            364           2         43.5          23.0      18.2X
+Parquet Vectorized                                               6323           6334          11          2.5         402.0       1.0X
+Parquet Vectorized (Pushdown)                                     285            289           5         55.2          18.1      22.2X
+Native ORC Vectorized                                            4740           4747          11          3.3         301.3       1.3X
+Native ORC Vectorized (Pushdown)                                  301            314          17         52.3          19.1      21.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 10, distribution: 10):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                6594           6608          13          2.4         419.3       1.0X
-Parquet Vectorized (Pushdown)                                      289            293           3         54.4          18.4      22.8X
-Native ORC Vectorized                                             4979           4985           5          3.2         316.6       1.3X
-Native ORC Vectorized (Pushdown)                                   373            380           9         42.2          23.7      17.7X
+Parquet Vectorized                                                6331           6365          50          2.5         402.5       1.0X
+Parquet Vectorized (Pushdown)                                      299            304           5         52.7          19.0      21.2X
+Native ORC Vectorized                                             4746           4774          25          3.3         301.7       1.3X
+Native ORC Vectorized (Pushdown)                                   313            319           6         50.2          19.9      20.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 10, distribution: 50):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                6599           6621          22          2.4         419.6       1.0X
-Parquet Vectorized (Pushdown)                                      291            293           2         54.1          18.5      22.7X
-Native ORC Vectorized                                             4976           5000          20          3.2         316.4       1.3X
-Native ORC Vectorized (Pushdown)                                   373            376           2         42.1          23.7      17.7X
+Parquet Vectorized                                                6342           6364          24          2.5         403.2       1.0X
+Parquet Vectorized (Pushdown)                                      298            305           5         52.8          18.9      21.3X
+Native ORC Vectorized                                             4742           4764          18          3.3         301.5       1.3X
+Native ORC Vectorized (Pushdown)                                   310            322          11         50.7          19.7      20.4X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 10, distribution: 90):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                6517           6561          37          2.4         414.3       1.0X
-Parquet Vectorized (Pushdown)                                      284            288           2         55.4          18.1      22.9X
-Native ORC Vectorized                                             4898           4911           9          3.2         311.4       1.3X
-Native ORC Vectorized (Pushdown)                                   368            371           3         42.7          23.4      17.7X
+Parquet Vectorized                                                6324           6345          12          2.5         402.1       1.0X
+Parquet Vectorized (Pushdown)                                      297            304           4         53.0          18.9      21.3X
+Native ORC Vectorized                                             4725           4777          69          3.3         300.4       1.3X
+Native ORC Vectorized (Pushdown)                                   309            326          17         50.9          19.7      20.5X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 50, distribution: 10):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                6713           6723           8          2.3         426.8       1.0X
-Parquet Vectorized (Pushdown)                                      871            875           4         18.1          55.4       7.7X
-Native ORC Vectorized                                             5103           5116           8          3.1         324.5       1.3X
-Native ORC Vectorized (Pushdown)                                   454            464          17         34.7          28.8      14.8X
+Parquet Vectorized                                                6523           6541          18          2.4         414.7       1.0X
+Parquet Vectorized (Pushdown)                                      862            866           3         18.2          54.8       7.6X
+Native ORC Vectorized                                             4926           4948          23          3.2         313.2       1.3X
+Native ORC Vectorized (Pushdown)                                   414            427           9         38.0          26.3      15.7X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 50, distribution: 50):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                6742           6782          33          2.3         428.7       1.0X
-Parquet Vectorized (Pushdown)                                     3503           3515          17          4.5         222.7       1.9X
-Native ORC Vectorized                                             5093           5106          17          3.1         323.8       1.3X
-Native ORC Vectorized (Pushdown)                                   506            509           2         31.1          32.2      13.3X
+Parquet Vectorized                                                6511           6552          29          2.4         414.0       1.0X
+Parquet Vectorized (Pushdown)                                     3314           3322           6          4.7         210.7       2.0X
+Native ORC Vectorized                                             4981           5027          70          3.2         316.7       1.3X
+Native ORC Vectorized (Pushdown)                                   430            435           4         36.5          27.4      15.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 50, distribution: 90):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                6710           6733          18          2.3         426.6       1.0X
-Parquet Vectorized (Pushdown)                                     5780           5799          18          2.7         367.5       1.2X
-Native ORC Vectorized                                             5093           5103          18          3.1         323.8       1.3X
-Native ORC Vectorized (Pushdown)                                   496            498           1         31.7          31.6      13.5X
+Parquet Vectorized                                                6515           6559          34          2.4         414.2       1.0X
+Parquet Vectorized (Pushdown)                                     5656           5676          21          2.8         359.6       1.2X
+Native ORC Vectorized                                             4973           4987          13          3.2         316.2       1.3X
+Native ORC Vectorized (Pushdown)                                   447            451           2         35.2          28.4      14.6X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 100, distribution: 10):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                 6678           6707          18          2.4         424.6       1.0X
-Parquet Vectorized (Pushdown)                                       885            891           8         17.8          56.3       7.5X
-Native ORC Vectorized                                              5054           5062           8          3.1         321.3       1.3X
-Native ORC Vectorized (Pushdown)                                    558            567           6         28.2          35.5      12.0X
+Parquet Vectorized                                                 6501           6512          12          2.4         413.3       1.0X
+Parquet Vectorized (Pushdown)                                       889            892           3         17.7          56.5       7.3X
+Native ORC Vectorized                                              4899           4948          72          3.2         311.5       1.3X
+Native ORC Vectorized (Pushdown)                                    510            516           7         30.9          32.4      12.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 100, distribution: 50):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                 6692           6710          18          2.4         425.5       1.0X
-Parquet Vectorized (Pushdown)                                      3491           3503           8          4.5         222.0       1.9X
-Native ORC Vectorized                                              5047           5062          23          3.1         320.9       1.3X
-Native ORC Vectorized (Pushdown)                                    644            646           2         24.4          41.0      10.4X
+Parquet Vectorized                                                 6488           6517          29          2.4         412.5       1.0X
+Parquet Vectorized (Pushdown)                                      3397           3423          19          4.6         216.0       1.9X
+Native ORC Vectorized                                              4920           4944          22          3.2         312.8       1.3X
+Native ORC Vectorized (Pushdown)                                    582            588           6         27.0          37.0      11.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 InSet -> InFilters (values count: 100, distribution: 90):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                 6709           6722          13          2.3         426.5       1.0X
-Parquet Vectorized (Pushdown)                                      6028           6041           8          2.6         383.2       1.1X
-Native ORC Vectorized                                              5076           5100          37          3.1         322.7       1.3X
-Native ORC Vectorized (Pushdown)                                    659            667           9         23.9          41.9      10.2X
+Parquet Vectorized                                                 6522           6554          31          2.4         414.7       1.0X
+Parquet Vectorized (Pushdown)                                      5883           5923          49          2.7         374.0       1.1X
+Native ORC Vectorized                                              4919           4936          11          3.2         312.7       1.3X
+Native ORC Vectorized (Pushdown)                                    589            597           8         26.7          37.4      11.1X
 
 
 ================================================================================================
 Pushdown benchmark for tinyint
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 tinyint row (value = CAST(63 AS tinyint)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                           3272           3295          16          4.8         208.0       1.0X
-Parquet Vectorized (Pushdown)                                 108            111           4        146.0           6.8      30.4X
-Native ORC Vectorized                                        2427           2436          10          6.5         154.3       1.3X
-Native ORC Vectorized (Pushdown)                              134            140           4        117.8           8.5      24.5X
+Parquet Vectorized                                           2858           2916          63          5.5         181.7       1.0X
+Parquet Vectorized (Pushdown)                                 112            134          28        140.9           7.1      25.6X
+Native ORC Vectorized                                        2265           2280          14          6.9         144.0       1.3X
+Native ORC Vectorized (Pushdown)                              121            129          15        129.9           7.7      23.6X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% tinyint rows (value < CAST(12 AS tinyint)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                              3849           3858           8          4.1         244.7       1.0X
-Parquet Vectorized (Pushdown)                                   1049           1056           4         15.0          66.7       3.7X
-Native ORC Vectorized                                           2992           3003           6          5.3         190.2       1.3X
-Native ORC Vectorized (Pushdown)                                 945            948           2         16.6          60.1       4.1X
+Parquet Vectorized                                              3512           3567          79          4.5         223.3       1.0X
+Parquet Vectorized (Pushdown)                                   1035           1060          33         15.2          65.8       3.4X
+Native ORC Vectorized                                           2799           2855          74          5.6         178.0       1.3X
+Native ORC Vectorized (Pushdown)                                 892            904          11         17.6          56.7       3.9X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% tinyint rows (value < CAST(63 AS tinyint)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                              6717           6749          23          2.3         427.1       1.0X
-Parquet Vectorized (Pushdown)                                   5148           5159           7          3.1         327.3       1.3X
-Native ORC Vectorized                                           5527           5549          23          2.8         351.4       1.2X
-Native ORC Vectorized (Pushdown)                                4399           4406           5          3.6         279.7       1.5X
+Parquet Vectorized                                              6223           6241          18          2.5         395.6       1.0X
+Parquet Vectorized (Pushdown)                                   4883           4897          15          3.2         310.5       1.3X
+Native ORC Vectorized                                           5269           5290          13          3.0         335.0       1.2X
+Native ORC Vectorized (Pushdown)                                4254           4285          65          3.7         270.5       1.5X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% tinyint rows (value < CAST(114 AS tinyint)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                               9467           9499          25          1.7         601.9       1.0X
-Parquet Vectorized (Pushdown)                                    9182           9207          16          1.7         583.8       1.0X
-Native ORC Vectorized                                            8121           8139          17          1.9         516.3       1.2X
-Native ORC Vectorized (Pushdown)                                 7934           7944           6          2.0         504.4       1.2X
+Parquet Vectorized                                               9151           9179          35          1.7         581.8       1.0X
+Parquet Vectorized (Pushdown)                                    8914           8932          20          1.8         566.8       1.0X
+Native ORC Vectorized                                            7879           7901          17          2.0         500.9       1.2X
+Native ORC Vectorized (Pushdown)                                 7713           7730          14          2.0         490.4       1.2X
 
 
 ================================================================================================
 Pushdown benchmark for Timestamp
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 timestamp stored as INT96 row (value = timestamp_seconds(7864320)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                    3308           3327          15          4.8         210.3       1.0X
-Parquet Vectorized (Pushdown)                                                         3317           3326           5          4.7         210.9       1.0X
-Native ORC Vectorized                                                                 2263           2270           7          7.0         143.9       1.5X
-Native ORC Vectorized (Pushdown)                                                        47             50           5        333.8           3.0      70.2X
+Parquet Vectorized                                                                    3187           3212          17          4.9         202.6       1.0X
+Parquet Vectorized (Pushdown)                                                         3193           3230          65          4.9         203.0       1.0X
+Native ORC Vectorized                                                                 2026           2039          10          7.8         128.8       1.6X
+Native ORC Vectorized (Pushdown)                                                        44             48           5        360.9           2.8      73.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% timestamp stored as INT96 rows (value < timestamp_seconds(1572864)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                       3971           4000          28          4.0         252.5       1.0X
-Parquet Vectorized (Pushdown)                                                            3952           3965          12          4.0         251.2       1.0X
-Native ORC Vectorized                                                                    2879           2886          12          5.5         183.0       1.4X
-Native ORC Vectorized (Pushdown)                                                          877            885          12         17.9          55.8       4.5X
+Parquet Vectorized                                                                       3956           4002          79          4.0         251.5       1.0X
+Parquet Vectorized (Pushdown)                                                            3962           4003          37          4.0         251.9       1.0X
+Native ORC Vectorized                                                                    2713           2728          13          5.8         172.5       1.5X
+Native ORC Vectorized (Pushdown)                                                          916            929          12         17.2          58.3       4.3X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% timestamp stored as INT96 rows (value < timestamp_seconds(7864320)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                       6743           6773          20          2.3         428.7       1.0X
-Parquet Vectorized (Pushdown)                                                            6760           6774          11          2.3         429.8       1.0X
-Native ORC Vectorized                                                                    5319           5336          15          3.0         338.2       1.3X
-Native ORC Vectorized (Pushdown)                                                         4168           4181          16          3.8         265.0       1.6X
+Parquet Vectorized                                                                       7012           7050          52          2.2         445.8       1.0X
+Parquet Vectorized (Pushdown)                                                            7024           7061          62          2.2         446.5       1.0X
+Native ORC Vectorized                                                                    5430           5474          47          2.9         345.2       1.3X
+Native ORC Vectorized (Pushdown)                                                         4407           4424          20          3.6         280.2       1.6X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% timestamp stored as INT96 rows (value < timestamp_seconds(14155776)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                        9500           9592          90          1.7         604.0       1.0X
-Parquet Vectorized (Pushdown)                                                             9443           9463          19          1.7         600.4       1.0X
-Native ORC Vectorized                                                                     7774           7801          31          2.0         494.2       1.2X
-Native ORC Vectorized (Pushdown)                                                          7547           7563          11          2.1         479.8       1.3X
+Parquet Vectorized                                                                       10001          10022          21          1.6         635.8       1.0X
+Parquet Vectorized (Pushdown)                                                            10014          10069         102          1.6         636.6       1.0X
+Native ORC Vectorized                                                                     8262           8277          17          1.9         525.3       1.2X
+Native ORC Vectorized (Pushdown)                                                          8069           8080          10          1.9         513.0       1.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 timestamp stored as TIMESTAMP_MICROS row (value = timestamp_seconds(7864320)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                               3082           3107          20          5.1         195.9       1.0X
-Parquet Vectorized (Pushdown)                                                                      66             70           5        237.2           4.2      46.5X
-Native ORC Vectorized                                                                            2264           2267           4          6.9         144.0       1.4X
-Native ORC Vectorized (Pushdown)                                                                   47             48           3        337.4           3.0      66.1X
+Parquet Vectorized                                                                               2703           2721          24          5.8         171.8       1.0X
+Parquet Vectorized (Pushdown)                                                                      69             85          18        228.1           4.4      39.2X
+Native ORC Vectorized                                                                            2035           2043           9          7.7         129.4       1.3X
+Native ORC Vectorized (Pushdown)                                                                   43             50          10        364.6           2.7      62.7X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% timestamp stored as TIMESTAMP_MICROS rows (value < timestamp_seconds(1572864)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                                  3730           3749          15          4.2         237.1       1.0X
-Parquet Vectorized (Pushdown)                                                                       1036           1039           3         15.2          65.9       3.6X
-Native ORC Vectorized                                                                               2881           2889          15          5.5         183.2       1.3X
-Native ORC Vectorized (Pushdown)                                                                     870            872           1         18.1          55.3       4.3X
+Parquet Vectorized                                                                                  3450           3465          19          4.6         219.4       1.0X
+Parquet Vectorized (Pushdown)                                                                       1107           1109           3         14.2          70.4       3.1X
+Native ORC Vectorized                                                                               2719           2726           7          5.8         172.8       1.3X
+Native ORC Vectorized (Pushdown)                                                                     921            924           3         17.1          58.5       3.7X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% timestamp stored as TIMESTAMP_MICROS rows (value < timestamp_seconds(7864320)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                                  6564           6586          13          2.4         417.3       1.0X
-Parquet Vectorized (Pushdown)                                                                       5022           5038          17          3.1         319.3       1.3X
-Native ORC Vectorized                                                                               5307           5312           6          3.0         337.4       1.2X
-Native ORC Vectorized (Pushdown)                                                                    4163           4168           4          3.8         264.7       1.6X
+Parquet Vectorized                                                                                  6558           6582          22          2.4         417.0       1.0X
+Parquet Vectorized (Pushdown)                                                                       5274           5296          15          3.0         335.3       1.2X
+Native ORC Vectorized                                                                               5443           5467          14          2.9         346.0       1.2X
+Native ORC Vectorized (Pushdown)                                                                    4438           4456          23          3.5         282.1       1.5X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% timestamp stored as TIMESTAMP_MICROS rows (value < timestamp_seconds(14155776)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                                   9239           9294          41          1.7         587.4       1.0X
-Parquet Vectorized (Pushdown)                                                                        8999           9025          34          1.7         572.1       1.0X
-Native ORC Vectorized                                                                                7699           7739          35          2.0         489.5       1.2X
-Native ORC Vectorized (Pushdown)                                                                     7489           7622         245          2.1         476.2       1.2X
+Parquet Vectorized                                                                                   9620           9690          91          1.6         611.6       1.0X
+Parquet Vectorized (Pushdown)                                                                        9396           9421          29          1.7         597.4       1.0X
+Native ORC Vectorized                                                                                8131           8143           7          1.9         516.9       1.2X
+Native ORC Vectorized (Pushdown)                                                                     7937           7968          40          2.0         504.6       1.2X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 timestamp stored as TIMESTAMP_MILLIS row (value = timestamp_seconds(7864320)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                               3105           3116           9          5.1         197.4       1.0X
-Parquet Vectorized (Pushdown)                                                                      65             68           3        241.7           4.1      47.7X
-Native ORC Vectorized                                                                            2258           2263           8          7.0         143.5       1.4X
-Native ORC Vectorized (Pushdown)                                                                   45             48           7        349.7           2.9      69.0X
+Parquet Vectorized                                                                               2699           2711          13          5.8         171.6       1.0X
+Parquet Vectorized (Pushdown)                                                                      69             73           5        226.5           4.4      38.9X
+Native ORC Vectorized                                                                            2024           2035          11          7.8         128.7       1.3X
+Native ORC Vectorized (Pushdown)                                                                   43             48           9        365.0           2.7      62.6X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 10% timestamp stored as TIMESTAMP_MILLIS rows (value < timestamp_seconds(1572864)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                                  3756           3766          18          4.2         238.8       1.0X
-Parquet Vectorized (Pushdown)                                                                       1026           1028           2         15.3          65.3       3.7X
-Native ORC Vectorized                                                                               2856           2860           3          5.5         181.6       1.3X
-Native ORC Vectorized (Pushdown)                                                                     865            867           2         18.2          55.0       4.3X
+Parquet Vectorized                                                                                  3452           3479          41          4.6         219.5       1.0X
+Parquet Vectorized (Pushdown)                                                                       1096           1101           5         14.3          69.7       3.1X
+Native ORC Vectorized                                                                               2723           2728           5          5.8         173.1       1.3X
+Native ORC Vectorized (Pushdown)                                                                     920            926          10         17.1          58.5       3.8X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 50% timestamp stored as TIMESTAMP_MILLIS rows (value < timestamp_seconds(7864320)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                                  6543           6569          25          2.4         416.0       1.0X
-Parquet Vectorized (Pushdown)                                                                       5006           5032          33          3.1         318.3       1.3X
-Native ORC Vectorized                                                                               5306           5363          83          3.0         337.3       1.2X
-Native ORC Vectorized (Pushdown)                                                                    4151           4163           9          3.8         263.9       1.6X
+Parquet Vectorized                                                                                  6566           6596          41          2.4         417.4       1.0X
+Parquet Vectorized (Pushdown)                                                                       5283           5301          18          3.0         335.9       1.2X
+Native ORC Vectorized                                                                               5464           5479          13          2.9         347.4       1.2X
+Native ORC Vectorized (Pushdown)                                                                    4443           4453           8          3.5         282.5       1.5X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 90% timestamp stored as TIMESTAMP_MILLIS rows (value < timestamp_seconds(14155776)):  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                                                                   9263           9305          44          1.7         588.9       1.0X
-Parquet Vectorized (Pushdown)                                                                        8985           9002          12          1.8         571.2       1.0X
-Native ORC Vectorized                                                                                7713           7735          16          2.0         490.4       1.2X
-Native ORC Vectorized (Pushdown)                                                                     7499           7514          18          2.1         476.8       1.2X
+Parquet Vectorized                                                                                   9647           9664          12          1.6         613.4       1.0X
+Parquet Vectorized (Pushdown)                                                                        9434           9472          55          1.7         599.8       1.0X
+Native ORC Vectorized                                                                                8167           8181          15          1.9         519.2       1.2X
+Native ORC Vectorized (Pushdown)                                                                     7975           8001          38          2.0         507.0       1.2X
 
 
 ================================================================================================
 Pushdown benchmark with many filters
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 row with 1 filters:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                   47             49           2          0.0    47406393.0       1.0X
-Parquet Vectorized (Pushdown)                        48             50           2          0.0    48372364.0       1.0X
-Native ORC Vectorized                                45             47           3          0.0    45123855.0       1.1X
-Native ORC Vectorized (Pushdown)                     51             53           3          0.0    50583500.0       0.9X
+Parquet Vectorized                                   55             86          26          0.0    55261500.0       1.0X
+Parquet Vectorized (Pushdown)                        55             60           5          0.0    55077926.0       1.0X
+Native ORC Vectorized                                50             56           9          0.0    49989241.0       1.1X
+Native ORC Vectorized (Pushdown)                     55             60           5          0.0    55411696.0       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 row with 250 filters:            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                  176            183           6          0.0   175931863.0       1.0X
-Parquet Vectorized (Pushdown)                       180            185           4          0.0   180434275.0       1.0X
-Native ORC Vectorized                               175            183           5          0.0   174663272.0       1.0X
-Native ORC Vectorized (Pushdown)                    181            186           5          0.0   181075288.0       1.0X
+Parquet Vectorized                                  203            232          49          0.0   202575906.0       1.0X
+Parquet Vectorized (Pushdown)                       206            220           8          0.0   206400101.0       1.0X
+Native ORC Vectorized                               195            203           6          0.0   195154589.0       1.0X
+Native ORC Vectorized (Pushdown)                    205            209           3          0.0   205413169.0       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Select 1 row with 500 filters:            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parquet Vectorized                                  559            576          14          0.0   559393540.0       1.0X
-Parquet Vectorized (Pushdown)                       570            578          11          0.0   569609036.0       1.0X
-Native ORC Vectorized                               549            565          10          0.0   549423106.0       1.0X
-Native ORC Vectorized (Pushdown)                    562            577          12          0.0   562384270.0       1.0X
+Parquet Vectorized                                  624            632          11          0.0   623773791.0       1.0X
+Parquet Vectorized (Pushdown)                       633            645          10          0.0   632766305.0       1.0X
+Native ORC Vectorized                               624            631           5          0.0   623809373.0       1.0X
+Native ORC Vectorized (Pushdown)                    633            703         121          0.0   632843239.0       1.0X
 
 

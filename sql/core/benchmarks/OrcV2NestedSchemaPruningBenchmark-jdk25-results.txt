@@ -2,52 +2,52 @@
 Nested Schema Pruning Benchmark For ORC v2
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Selection:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Top-level column                                     58             70          11         17.3          57.9       1.0X
-Nested column                                        57             64           7         17.6          56.7       1.0X
-Nested column in array                              165            179           7          6.0         165.3       0.4X
+Top-level column                                     61             71           7         16.4          61.1       1.0X
+Nested column                                        54             65           7         18.7          53.6       1.1X
+Nested column in array                              155            161           5          6.4         155.1       0.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Limiting:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Top-level column                                    262            275          10          3.8         261.5       1.0X
-Nested column                                       257            270          11          3.9         257.5       1.0X
-Nested column in array                              613            632          19          1.6         613.2       0.4X
+Top-level column                                    240            253          13          4.2         240.0       1.0X
+Nested column                                       240            256          11          4.2         240.2       1.0X
+Nested column in array                              543            562          20          1.8         543.3       0.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Repartitioning:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Top-level column                                    231            243          10          4.3         231.0       1.0X
-Nested column                                       238            247           8          4.2         237.5       1.0X
-Nested column in array                              560            571          11          1.8         560.4       0.4X
+Top-level column                                    208            215           7          4.8         208.3       1.0X
+Nested column                                       212            224           9          4.7         211.6       1.0X
+Nested column in array                              478            502          29          2.1         477.8       0.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Repartitioning by exprs:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Top-level column                                    229            240           8          4.4         228.7       1.0X
-Nested column                                       254            265           7          3.9         253.7       0.9X
-Nested column in array                              577            595          11          1.7         577.1       0.4X
+Top-level column                                    206            213           8          4.9         205.7       1.0X
+Nested column                                       231            243           7          4.3         231.5       0.9X
+Nested column in array                              509            517           5          2.0         508.7       0.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Sample:                                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Top-level column                                     67             78          10         14.8          67.4       1.0X
-Nested column                                        69             84          10         14.5          68.9       1.0X
-Nested column in array                              217            231          10          4.6         216.7       0.3X
+Top-level column                                     78             90           7         12.8          78.1       1.0X
+Nested column                                        81             98          15         12.4          80.9       1.0X
+Nested column in array                              213            246          24          4.7         212.5       0.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Sorting:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Top-level column                                    316            332          22          3.2         315.6       1.0X
-Nested column                                       379            391          16          2.6         379.5       0.8X
-Nested column in array                              858            882          20          1.2         858.1       0.4X
+Top-level column                                    292            307          17          3.4         292.3       1.0X
+Nested column                                       345            351           5          2.9         345.0       0.8X
+Nested column in array                              717            731          14          1.4         716.8       0.4X
 
 

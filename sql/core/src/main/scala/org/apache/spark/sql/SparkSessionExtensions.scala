@@ -237,6 +237,13 @@ class SparkSessionExtensions {
    * Inject an analyzer hint resolution rule builder into the [[SparkSession]]. These analyzer
    * rules will be executed as part of the early resolution phase of the analyzer, together with
    * other hint resolution rules.
+   *
+   * The single-pass resolver runs these rules too, before it resolves relation metadata, so rules
+   * that rewrite unresolved relations behave the same under both analyzers. The single-pass
+   * resolver resolves built-in hint names (e.g. `BROADCAST`, `REPARTITION`) itself, after the
+   * injected rules have run, while the fixed-point analyzer resolves them before the injected
+   * rules. A plan with any other hint name is analyzed by the fixed-point analyzer unless the
+   * single-pass resolver is forced on.
    */
   def injectHintResolutionRule(builder: RuleBuilder): Unit = {
     hintResolutionRuleBuilders += builder
@@ -309,6 +316,23 @@ class SparkSessionExtensions {
     optimizerRules += builder
   }
 
+  private[this] val preOperatorOptimizationRuleBuilders = mutable.Buffer.empty[RuleBuilder]
+
+  private[sql] def buildPreOperatorOptimizationRules(
+      session: SparkSession): Seq[Rule[LogicalPlan]] = {
+    preOperatorOptimizationRuleBuilders.map(_.apply(session)).toSeq
+  }
+
+  /**
+   * Inject an optimizer `Rule` builder into the [[SparkSession]]. The injected rules will be
+   * executed in a single pass (Once) before the main operator optimization fixed-point batch.
+   * Use this for rules that need to observe the plan as it enters the operator-optimization
+   * fixed point, before built-in rules like FoldablePropagation or ConstantFolding transform it.
+   */
+  def injectPreOperatorOptimizationRule(builder: RuleBuilder): Unit = {
+    preOperatorOptimizationRuleBuilders += builder
+  }
+
   private[this] val preCBORules = mutable.Buffer.empty[RuleBuilder]
 
   private[sql] def buildPreCBORules(session: SparkSession): Seq[Rule[LogicalPlan]] = {
@@ -338,6 +362,13 @@ class SparkSessionExtensions {
   def injectPlannerStrategy(builder: StrategyBuilder): Unit = {
     plannerStrategyBuilders += builder
   }
+
+  /** Whether an extension can change the plan after its analysis and cache lookup. */
+  private[sql] def hasOptimizerOrPlannerExtensions: Boolean =
+    optimizerRules.nonEmpty || preOperatorOptimizationRuleBuilders.nonEmpty ||
+      preCBORules.nonEmpty || plannerStrategyBuilders.nonEmpty || columnarRuleBuilders.nonEmpty ||
+      runtimeOptimizerRules.nonEmpty || queryPostPlannerStrategyRuleBuilders.nonEmpty ||
+      queryStagePrepRuleBuilders.nonEmpty || queryStageOptimizerRuleBuilders.nonEmpty
 
   private[this] val parserBuilders = mutable.Buffer.empty[ParserBuilder]
 

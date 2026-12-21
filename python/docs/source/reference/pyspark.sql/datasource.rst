@@ -25,21 +25,35 @@ Python Data Source
 .. autosummary::
     :toctree: api/
 
+    DataSource.lookupReader
     DataSource.name
     DataSource.reader
     DataSource.schema
     DataSource.streamReader
     DataSource.writer
+    DataSourceLookupReader.close
+    DataSourceLookupReader.lookup
+    DataSourceLookupReader.maxParameterRowsPerRequest
+    DataSourceLookupReader.pushFilters
+    DataSourceLookupReader.selectLookupPredicates
     DataSourceReader.partitions
     DataSourceReader.pushFilters
+    DataSourceReader.pushLimit
     DataSourceReader.read
     DataSourceRegistration.register
     DataSourceStreamReader.commit
+    DataSourceStreamReader.getDefaultReadLimit
     DataSourceStreamReader.initialOffset
     DataSourceStreamReader.latestOffset
     DataSourceStreamReader.partitions
     DataSourceStreamReader.read
+    DataSourceStreamReader.reportLatestOffset
     DataSourceStreamReader.stop
     DataSourceWriter.abort
+    DataSourceWriter.advisoryPartitionSizeInBytes
     DataSourceWriter.commit
+    DataSourceWriter.distributionStrictlyRequired
+    DataSourceWriter.requiredDistribution
+    DataSourceWriter.requiredNumPartitions
+    DataSourceWriter.requiredOrdering
     DataSourceWriter.write

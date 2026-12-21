@@ -18,14 +18,17 @@ package org.apache.spark.sql.connect.service
 
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
 
 import com.github.luben.zstd.{Zstd, ZstdOutputStreamNoFinalizer}
 import com.google.protobuf.ByteString
 import org.scalatest.concurrent.Eventually
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.connect.proto
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.connect.SparkConnectServerTest
 import org.apache.spark.sql.connect.config.Connect
 
@@ -36,6 +39,32 @@ class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
   // even if the connection got closed, the client would see it as succeeded because the results
   // were all already in the buffer.
   val BIG_ENOUGH_QUERY = "select * from range(1000000)"
+
+  test("ExecutePlan operation ID is available as a Spark local property") {
+    val operationIdFromJob = new AtomicReference[String]()
+    val jobStarted = new CountDownLatch(1)
+    val listener = new SparkListener {
+      override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+        val operationId =
+          jobStart.properties.getProperty(SparkContext.SPARK_CONNECT_OPERATION_ID_PROPERTY)
+        if (operationId != null) {
+          operationIdFromJob.set(operationId)
+          jobStarted.countDown()
+        }
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      withClient { client =>
+        val responses = client.execute(buildPlan("select count(*) from range(10)")).toSeq
+        val operationId = responses.head.getOperationId
+        assert(jobStarted.await(10, TimeUnit.SECONDS))
+        assert(operationIdFromJob.get() == operationId)
+      }
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
 
   test("Execute is sent eagerly to the server upon iterator creation") {
     // This behavior changed with grpc upgrade from 1.56.0 to 1.59.0.
@@ -367,6 +396,31 @@ class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
         error.getMessage.contains(
           "INVALID_PARAMETER_VALUE.INTERRUPT_TYPE_OPERATION_ID_REQUIRES_ID"))
       assert(error.getMessage.contains("operation_id"))
+    }
+  }
+
+  test("SPARK-62641: Client receives the error of a session that cannot apply server configs") {
+    val key = Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS.key
+    val serverConf = spark.sharedState.conf
+    try {
+      // A new session fails to build its SQL configs from the invalid server config, and the
+      // error handler must not fail again when it reads the configs of the session.
+      serverConf.set(key, "-1")
+      withClient(sessionId = UUID.randomUUID().toString) { client =>
+        val error = intercept[SparkIllegalArgumentException] {
+          client.execute(buildPlan("SELECT 1")).toSeq
+        }
+        assert(error.getCause.isInstanceOf[SparkIllegalArgumentException])
+        checkError(
+          exception = error.getCause.asInstanceOf[SparkIllegalArgumentException],
+          condition = "INVALID_CONF_VALUE.REQUIREMENT",
+          parameters = Map(
+            "confName" -> key,
+            "confValue" -> "-60000ms",
+            "confRequirement" -> "The expiration time must be non-negative."))
+      }
+    } finally {
+      serverConf.remove(key)
     }
   }
 

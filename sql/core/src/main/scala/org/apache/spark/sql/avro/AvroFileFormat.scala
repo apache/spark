@@ -22,7 +22,7 @@ import java.io._
 import scala.util.control.NonFatal
 
 import org.apache.avro.{LogicalType, LogicalTypes, Schema}
-import org.apache.avro.file.DataFileReader
+import org.apache.avro.file.{DataFileReader, DataFileStream}
 import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 import org.apache.avro.mapred.FsInput
 import org.apache.hadoop.conf.Configuration
@@ -32,8 +32,8 @@ import org.apache.hadoop.mapreduce.Job
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.{InternalRow, NoopFilters, OrderedFilters}
-import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FileFormat, OutputWriterFactory, PartitionedFile}
+import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow, NoopFilters, OrderedFilters}
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FileFormat, OutputWriterFactory, PartitionedFile, SupportsArchiveFormat}
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources.{DataSourceRegister, Filter}
 import org.apache.spark.sql.types._
@@ -69,7 +69,16 @@ private[sql] class AvroFileFormat extends FileFormat
   override def isSplitable(
       sparkSession: SparkSession,
       options: Map[String, String],
-      path: Path): Boolean = true
+      path: Path): Boolean = {
+    // Runs for every file on the driver, so it skips AvroOptions: building them here would copy
+    // the session's Hadoop conf, and they parse any `avroSchema` or read any `avroSchemaUrl` file.
+    if (SupportsArchiveFormat.isArchivePath(path) &&
+        new FileSourceOptions(options).archiveFormatEnabled) {
+      // An archive is read whole by one reader, entry by entry, so it is never split.
+      return false
+    }
+    true
+  }
 
   override def prepareWrite(
       spark: SparkSession,
@@ -95,6 +104,9 @@ private[sql] class AvroFileFormat extends FileFormat
 
     (file: PartitionedFile) => {
       val conf = broadcastedConf.value.value
+      if (parsedOptions.archiveFormatEnabled && SupportsArchiveFormat.isArchivePath(file.toPath)) {
+        readArchive(file, conf, parsedOptions, dataSchema, requiredSchema, filters)
+      } else {
       val userProvidedSchema = parsedOptions.schema
 
       // TODO Removes this check once `FileFormat` gets a general file filtering interface method.
@@ -148,7 +160,8 @@ private[sql] class AvroFileFormat extends FileFormat
             avroFilters,
             parsedOptions.useStableIdForUnionType,
             parsedOptions.stableIdPrefixForUnionType,
-            parsedOptions.recursiveFieldMaxDepth)
+            parsedOptions.recursiveFieldMaxDepth,
+            dataSchema = Some(dataSchema))
           override val stopPosition = file.start + file.length
 
           override def hasNext: Boolean = hasNextRow
@@ -156,6 +169,79 @@ private[sql] class AvroFileFormat extends FileFormat
         }
       } else {
         Iterator.empty
+      }
+      }
+    }
+  }
+
+  /**
+   * Streams an archive entry by entry, deserializing each entry like a standalone Avro file via a
+   * forward-only [[DataFileStream]] (so the archive is never unpacked to disk and memory stays
+   * bounded). The whole archive is a single split (see `isSplitable`). A fresh datum reader and
+   * deserializer are built per entry, since each entry carries its own writer schema in its header.
+   *
+   * Kept separate from the per-file reader (rather than dispatched inside it) because only this V1
+   * read path supports archives; the V2 data source is intentionally left untouched.
+   */
+  private def readArchive(
+      file: PartitionedFile,
+      conf: Configuration,
+      parsedOptions: AvroOptions,
+      dataSchema: StructType,
+      requiredSchema: StructType,
+      filters: Seq[Filter]): Iterator[InternalRow] = {
+    val userProvidedSchema = parsedOptions.schema
+    // Filters do not depend on the entry, so build them once.
+    val avroFilters = if (SQLConf.get.avroFilterPushDown) {
+      new OrderedFilters(filters, requiredSchema)
+    } else {
+      new NoopFilters
+    }
+    val entryGlob = parsedOptions.archivePathFilterPattern
+    SupportsArchiveFormat.readArchiveEntries(
+        file.toPath, conf, archivePathFilter = entryGlob) { (_, in) =>
+      val datumReader = userProvidedSchema match {
+        case Some(schema) => new GenericDatumReader[GenericRecord](schema)
+        case None => new GenericDatumReader[GenericRecord]()
+      }
+      val stream = new DataFileStream[GenericRecord](in, datumReader)
+      val avroSchema = userProvidedSchema.getOrElse(stream.getSchema)
+      val datetimeRebaseMode = DataSourceUtils.datetimeRebaseSpec(
+        stream.getMetaString, parsedOptions.datetimeRebaseModeInRead)
+      val deserializer = new AvroDeserializer(
+        avroSchema,
+        requiredSchema,
+        parsedOptions.positionalFieldMatching,
+        datetimeRebaseMode,
+        avroFilters,
+        parsedOptions.useStableIdForUnionType,
+        parsedOptions.stableIdPrefixForUnionType,
+        parsedOptions.recursiveFieldMaxDepth,
+        dataSchema = Some(dataSchema))
+      // Deserialize in `hasNext`, since `AvroDeserializer#deserialize` may filter the row out.
+      new Iterator[InternalRow] with Closeable {
+        private var nextRow: Option[InternalRow] = None
+
+        private def advance(): Unit = {
+          while (nextRow.isEmpty && stream.hasNext) {
+            nextRow = deserializer.deserialize(stream.next()).asInstanceOf[Option[InternalRow]]
+          }
+          if (nextRow.isEmpty) close()
+        }
+
+        override def hasNext: Boolean = {
+          advance()
+          nextRow.isDefined
+        }
+
+        override def next(): InternalRow = {
+          advance()
+          val row = nextRow.getOrElse(throw new NoSuchElementException("next on empty iterator"))
+          nextRow = None
+          row
+        }
+
+        override def close(): Unit = stream.close()
       }
     }
   }

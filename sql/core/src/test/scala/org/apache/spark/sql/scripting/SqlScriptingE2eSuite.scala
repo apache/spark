@@ -111,6 +111,16 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
     }
   }
 
+  test("INVALID_BOOLEAN_STATEMENT names the condition as written for a parameterized script") {
+    // The condition is the marker as the user wrote it, not the substituted value `1`.
+    checkError(
+      exception = intercept[SqlScriptingException] {
+        spark.sql("BEGIN IF :p THEN SELECT 1; END IF; END", Map("p" -> 1)).collect()
+      },
+      condition = "INVALID_BOOLEAN_STATEMENT",
+      parameters = Map("invalidStatement" -> ":P"))
+  }
+
   test("Scripting with exit exception handlers") {
     val sqlScript =
       """
@@ -344,6 +354,54 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
         // Each loop iteration's INSERT runs in its own independent transaction.
         assert(catalog.observedTransactions.size === 3)
         assert(catalog.observedTransactions.forall(t => t.currentState === Committed && t.isClosed))
+      }
+    }
+  }
+
+  test("variable in REPLACE WHERE clause of INSERT INTO") {
+    withCatalog("cat") { _ =>
+      withTable("cat.ns1.t") {
+        val sqlScript =
+          """
+            |BEGIN
+            |  DECLARE x STRING DEFAULT 'hr';
+            |  CREATE TABLE cat.ns1.t (pk INT NOT NULL, salary INT, dep STRING)
+            |    PARTITIONED BY (dep);
+            |  INSERT INTO cat.ns1.t VALUES (1, 100, 'hr'), (2, 200, 'software');
+            |  INSERT INTO cat.ns1.t
+            |    REPLACE WHERE dep = x
+            |    VALUES (1, 150, 'hr');
+            |  SELECT * FROM cat.ns1.t ORDER BY pk;
+            |END
+            |""".stripMargin
+
+        verifySqlScriptResult(
+          sqlScript,
+          Seq(Row(1, 150, "hr"), Row(2, 200, "software")))
+      }
+    }
+  }
+
+  test("REPLACE WHERE resolves table columns before SQL scripting variables") {
+    withCatalog("cat") { _ =>
+      withTable("cat.ns1.t") {
+        val sqlScript =
+          """
+            |BEGIN
+            |  DECLARE dep STRING DEFAULT 'software';
+            |  CREATE TABLE cat.ns1.t (pk INT NOT NULL, salary INT, dep STRING)
+            |    PARTITIONED BY (dep);
+            |  INSERT INTO cat.ns1.t VALUES (1, 100, 'hr'), (2, 200, 'software');
+            |  INSERT INTO cat.ns1.t
+            |    REPLACE WHERE dep = 'hr'
+            |    VALUES (1, 150, 'hr');
+            |  SELECT * FROM cat.ns1.t ORDER BY pk;
+            |END
+            |""".stripMargin
+
+        verifySqlScriptResult(
+          sqlScript,
+          Seq(Row(1, 150, "hr"), Row(2, 200, "software")))
       }
     }
   }

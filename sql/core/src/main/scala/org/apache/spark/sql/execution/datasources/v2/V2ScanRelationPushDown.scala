@@ -17,41 +17,52 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import java.util.Locale
+import java.util.{Locale, OptionalLong}
 
 import scala.collection.mutable
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
-import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAMES, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
+import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, EXPR_TERMS, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, Cast, Expression, ExpressionSet, ExprId, IntegerLiteral, Literal, NamedExpression, PredicateHelper, ProjectionOverSchema, SortOrder, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, ExprUtils, GetArrayStructFields, GetStructField, IntegerLiteral, IsNotNull, IsNull, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.optimizer.CollapseProject
+import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject}
 import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, Limit, LimitAndOffset, LocalLimit, LogicalPlan, Offset, OffsetAndLimit, Project, Sample, SampleMethod, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, Limit, LimitAndOffset, LocalLimit, LocalRelation, LogicalPlan, Offset, OffsetAndLimit, Project, Sample, SampleMethod, Sort, Subquery}
+import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{ReadSidePadding, ReadSidePaddingOrCheck}
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownVariantExtractions, V1Scan, VariantExtraction}
-import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantInRelation}
-import org.apache.spark.sql.internal.connector.VariantExtractionImpl
+import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, ScanContext, Statistics => V2Statistics, SupportsPushDownAggregates, SupportsPushDownFilters, SupportsPushDownJoin, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsReportStatistics, V1Scan, VariantExtraction}
+import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, VariantInRelation, VariantMetadata}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters, VariantExtractionImpl}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{DataType, DecimalType, IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, DecimalType, IntegerType, StringType, StructField, StructType, VariantType}
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.Utils
 
 object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   import DataSourceV2Implicits._
 
-  def apply(plan: LogicalPlan): LogicalPlan = {
+  def apply(plan: LogicalPlan): LogicalPlan =
+    applyWithContext(plan, isSubquery = plan.isInstanceOf[Subquery])
+
+  private def applyWithContext(plan: LogicalPlan, isSubquery: Boolean): LogicalPlan = {
     val pushdownRules = Seq[LogicalPlan => LogicalPlan] (
-      createScanBuilder,
+      createScanBuilder(_, isSubquery),
       pushDownSample,
       pushDownFilters,
       pushDownJoin,
       pushDownAggregates,
+      // Apply the fallback after the source has tried the lower aggregation, but before its
+      // required columns are finalized by pruneColumns.
+      collapseGroupedSumOfCount,
       pushDownVariants,
       pushDownLimitAndOffset,
       buildScanWithPushedAggregate,
@@ -64,26 +75,116 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     }
   }
 
-  private def createScanBuilder(plan: LogicalPlan) = plan.transform {
+  /**
+   * Rebuilds a single scan for a Spark-side scan merge (see
+   * `TableCapability.SCAN_MERGING`): runs this rule on a synthetic
+   * `Project(projectList, Filter(conditions, relation))` and returns the resulting
+   * [[DataSourceV2ScanRelation]]. This lets `PlanMerger` fuse two scans of the same table by
+   * expressing what the merged scan should project and filter, while the pushdown lifecycle (filter
+   * translation, column pruning, the iterative PartitionPredicate second pass) stays owned here.
+   * `conditions` are pushed as a single `Filter` directly above the relation; the caller decides
+   * which of them must come back fully enforced.
+   * `isSubquery` describes the destination plan's scope, absent from this synthetic input.
+   */
+  def rebuildScan(
+      relation: DataSourceV2Relation,
+      projectList: Seq[NamedExpression],
+      conditions: Seq[Expression],
+      isSubquery: Boolean): Option[DataSourceV2ScanRelation] = {
+    // A rebuild returns only the scan, not its surrounding projection. It must not turn a
+    // partial or filtered read into a whole-row normalization that PrepareV2ScanRead ruled out.
+    if (relation.charVarcharReadMode.isDefined &&
+        (conditions.nonEmpty || projectList != relation.output ||
+          !PrepareV2ScanRead.supportsSchema(relation.schema))) {
+      return None
+    }
+    val child = conditions.reduceOption(And).map(Filter(_, relation)).getOrElse(relation)
+    applyWithContext(Project(projectList, child), isSubquery).collectFirst {
+      case scan: DataSourceV2ScanRelation
+          if scan.relation.charVarcharReadMode == relation.charVarcharReadMode => scan
+    }
+  }
+
+  private def collapseGroupedSumOfCount(plan: LogicalPlan): LogicalPlan = {
+    val excludedRules = SQLConf.get.optimizerExcludedRules.toSeq.flatMap(Utils.stringToSeq)
+    if (excludedRules.contains(CollapseGroupedSumOfCount.ruleName)) {
+      plan
+    } else {
+      CollapseGroupedSumOfCount(plan)
+    }
+  }
+
+  private def createScanBuilder(
+      plan: LogicalPlan,
+      isSubquery: Boolean): LogicalPlan = plan.transform {
     case r: DataSourceV2Relation =>
-      ScanBuilderHolder(r.output, r, r.table.asReadable.newScanBuilder(r.options))
+      val context = new ScanContext(isSubquery)
+      ScanBuilderHolder(r.output, r, r.table.asReadable.newScanBuilder(context, r.options))
+  }
+
+  // Filtered reads have the ordinary projection, so predicates that Catalyst moved below it
+  // already contain the padding. Screen both the V2 translation and the iterative partition
+  // pass: the latter can evaluate Catalyst expressions that have no V2 translation.
+  private def splitV2ReadFilters(
+      holder: ScanBuilderHolder,
+      condition: Expression,
+      filters: Seq[Expression]): (Seq[Expression], Seq[Expression]) = {
+    if (!holder.builder.isInstanceOf[SupportsPushDownV2Filters] ||
+        holder.builder.isInstanceOf[SupportsPushDownFilters] ||
+        !condition.exists(e => ReadSidePaddingOrCheck.unapply(e).isDefined)) {
+      return (filters, Nil)
+    }
+
+    // A V1 fallback may trim first-class CHAR when encoding its external Rows. Non-pruning
+    // readers use the table input (which may be cached); pruning readers use the reported
+    // schema in the representation in force at pruning.
+    val mayEncodeChar = if (holder.builder.isInstanceOf[SupportsPushDownRequiredColumns]) {
+      conf.charVarcharFirstClassTypes
+    } else {
+      holder.relation.readPolicy.tableFirstClassTypes
+    }
+    def requiresSpark(e: Expression): Boolean = e match {
+      // Neither padding nor the Row encoder changes whether the column is null.
+      case IsNull(ReadSidePadding(_: AttributeReference, _)) |
+          IsNotNull(ReadSidePadding(_: AttributeReference, _)) => false
+      case ReadSidePadding(_: AttributeReference, _) => mayEncodeChar
+      case ReadSidePaddingOrCheck(_, _, _) => true
+      case _ => e.children.exists(requiresSpark)
+    }
+    // A connector can accept any subset. Plain padding is total, unlike length checks and
+    // rebuilding a map. A guard may prune ahead of other total conjuncts, but never across
+    // a possible error. Before an error it must also be two-valued: only FALSE stops AND.
+    def isTotal(e: Expression): Boolean = ExprUtils.canEvaluateUnconditionally(
+      e.transformUp { case ReadSidePadding(child, _) => child })
+    val (prefix, suffix) = filters.span(isTotal)
+    val (eligible, kept) = prefix.partition { f =>
+      (suffix.isEmpty || !f.nullable) && !requiresSpark(f)
+    }
+    (eligible, kept ++ suffix)
   }
 
   private def pushDownFilters(plan: LogicalPlan) = plan.transform {
     // update the scan builder with filter push down and return a new plan with filter pushed
     case Filter(condition, sHolder: ScanBuilderHolder) =>
-      val filters = splitConjunctivePredicates(condition)
-      val normalizedFilters =
-        DataSourceStrategy.normalizeExprs(filters, sHolder.relation.output)
-      val (normalizedFiltersWithSubquery, normalizedFiltersWithoutSubquery) =
-        normalizedFilters.partition(SubqueryExpression.hasSubquery)
+      val normalizedFilters = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
+        // Normalize before splitting to retain grouping and nondeterministic occurrence identity.
+        val normalizedCondition =
+          DataSourceStrategy.normalizeExprs(Seq(condition), sHolder.relation.output).head
+        sHolder.originalFilterCondition = Some(normalizedCondition)
+        splitConjunctivePredicates(normalizedCondition)
+      } else {
+        DataSourceStrategy.normalizeExprs(
+          splitConjunctivePredicates(condition), sHolder.relation.output)
+      }
+      val (eligible, kept) = splitV2ReadFilters(sHolder, condition, normalizedFilters)
+      val (filtersWithSubquery, offers) = eligible.partition(SubqueryExpression.hasSubquery)
 
       // `pushedFilters` will be pushed down and evaluated in the underlying data sources.
       // `postScanFilters` need to be evaluated after the scan.
       // `postScanFilters` and `pushedFilters` can overlap, e.g. the parquet row group filter.
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(sHolder.relation)
-      val (pushedFilters, postScanFiltersWithoutSubquery) = PushDownUtils.pushFilters(
-        sHolder.builder, normalizedFiltersWithoutSubquery, partitionPredicateFields)
+      val (pushedFilters, residuals) = PushDownUtils.pushFilters(
+        sHolder.builder, offers, partitionPredicateFields)
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
           .getOrElse(throw new NoSuchElementException("The left node doesn't have pushedFilters"))
@@ -94,15 +195,39 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         sHolder.pushedPredicates.mkString(", ")
       }
 
-      val postScanFilters = postScanFiltersWithoutSubquery ++ normalizedFiltersWithSubquery
+      // Keep inferred filters off the plan until the other source pushdowns have run. Their
+      // interactions with Spark-side filters vary, but they must not block an otherwise
+      // independent pushdown.
+      val postScanFilters = if (kept.nonEmpty) {
+        // Only the V2 predicate path withholds filters. Its residuals are whole original
+        // conjuncts, so put them back alongside the withheld ones in query order.
+        val remaining = ExpressionSet(residuals ++ kept ++ filtersWithSubquery)
+        normalizedFilters.filter(f => !f.deterministic || remaining.contains(f))
+      } else {
+        residuals ++ filtersWithSubquery
+      }
 
       // Compute the pushed filter expressions: the normalized filters that were fully pushed
-      // down (i.e., not in postScanFilters). These are stored on the scan relation for
-      // potential future use in constraint propagation.
-      val postScanFilterSet = ExpressionSet(postScanFiltersWithoutSubquery)
-      sHolder.pushedFilterExpressions = normalizedFiltersWithoutSubquery
+      // down (i.e., not in postScanFilters). These are stored on the scan relation for potential
+      // future use in constraint propagation, and are read by a Spark-side scan merge (see
+      // TableCapability.SCAN_MERGING) to compare and re-enforce a scan's filters.
+      val postScanFilterSet = ExpressionSet(residuals)
+      sHolder.pushedFilterExpressions = offers
         .filterNot(postScanFilterSet.contains)
         .filter(_.deterministic)
+      val fullyPushedFilterSet = ExpressionSet(sHolder.pushedFilterExpressions)
+      // Collect inferred filters only after an eligible Catalyst callback; V1/V2 interfaces take
+      // precedence when a builder implements multiple filter APIs.
+      val catalystFiltersPushed = offers.exists(_.deterministic) &&
+        pushedFilters.isRight &&
+        sHolder.builder.isInstanceOf[SupportsPushDownCatalystFilters] &&
+        !sHolder.builder.isInstanceOf[SupportsPushDownV2Filters]
+      sHolder.inferredFilterExpressions = if (catalystFiltersPushed) {
+        getInferredFilters(sHolder, offers)
+          .filterNot(filter => fullyPushedFilterSet.contains(filter.child))
+      } else {
+        Nil
+      }
 
       logInfo(
         log"""
@@ -151,11 +276,6 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         rightProjections.forall(_.isInstanceOf[AttributeReference]) &&
         // Cross joins are not supported because they increase the amount of data.
         condition.isDefined &&
-        // Do not push down join if either side has a pushed sample, because
-        // the merged scan builder would silently discard it.
-        // TODO(SPARK-56504): Extend SupportsPushDownJoin to accept pushed
-        //   samples so sources supporting both can handle the composition.
-        leftHolder.pushedSample.isEmpty && rightHolder.pushedSample.isEmpty &&
         lBuilder.isOtherSideCompatibleForJoin(rBuilder) =>
       // Process left and right columns in original order
       val (leftSideRequiredColumnsWithAliases, rightSideRequiredColumnsWithAliases) =
@@ -337,11 +457,30 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     case agg: Aggregate => rewriteAggregate(agg)
   }
 
-  def pushDownVariants(plan: LogicalPlan): LogicalPlan = plan.transformDown {
-    case p@PhysicalOperation(projectList, filters, sHolder @ ScanBuilderHolder(_, _,
-        builder: SupportsPushDownVariantExtractions))
-        if conf.getConf(org.apache.spark.sql.internal.SQLConf.PUSH_VARIANT_INTO_SCAN) =>
-      pushVariantExtractions(p, projectList, filters, sHolder, builder)
+  // Two-visit protocol explanation:
+  // `transformDown` is pre-order and always recurses into children, because
+  // `pushVariantExtractions` returns `originalPlan` unchanged (same object reference).
+  // This means a tree like Project(pl, ScanBuilderHolder) gets visited twice:
+  //   (1) Outer visit: PhysicalOperation collapses Project->ScanBuilderHolder and
+  //       yields the real (projectList, filters, sHolder). This is the authoritative
+  //       visit where column pruning decisions are made.
+  //   (2) Inner leaf visit: PhysicalOperation on a bare ScanBuilderHolder LeafNode
+  //       yields (sHolder.output, Nil, sHolder) -- projectList = full schema output.
+  //       Without a guard, this would add fullVariant for *every* variant column.
+  //
+  // The `pushedVariants.isEmpty` guard prevents the inner visit from re-running once
+  // the outer visit has completed (successfully or not). An empty-mapping sentinel
+  // `Some(new VariantInRelation())` is written by the outer visit when there is
+  // nothing to push; `buildScanWithPushedVariants` requires `mapping.nonEmpty` to
+  // fire, so the sentinel correctly bypasses it while still suppressing the inner visit.
+  def pushDownVariants(plan: LogicalPlan): LogicalPlan = {
+    plan.transformDown {
+      case p@PhysicalOperation(projectList, filters, sHolder @ ScanBuilderHolder(_, _,
+          builder: SupportsPushDownVariantExtractions))
+          if conf.getConf(org.apache.spark.sql.internal.SQLConf.PUSH_VARIANT_INTO_SCAN) &&
+             sHolder.pushedVariants.isEmpty =>
+        pushVariantExtractions(p, projectList, filters, sHolder, builder)
+    }
   }
 
   /**
@@ -397,17 +536,54 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     for ((a, defaultValue) <- schemaAttributes.zip(defaultValues)) {
       variants.addVariantFields(a.exprId, a.dataType, defaultValue, Nil)
     }
-    if (variants.mapping.isEmpty) return originalPlan
+    if (variants.mapping.isEmpty) {
+      // No variant columns in the schema. Mark as attempted so the guard in
+      // pushDownVariants prevents a spurious second visit on the leaf node.
+      sHolder.pushedVariants = Some(new VariantInRelation())
+      return originalPlan
+    }
 
     // Collect requested fields from project list and filters
     projectList.foreach(variants.collectRequestedFields)
     filters.foreach(variants.collectRequestedFields)
 
-    // If no variant columns remain after collection, return original plan
-    if (variants.mapping.forall(_._2.isEmpty)) return originalPlan
+    // Drop a variant whose sole requested field targets VariantType (a whole-variant read: bare
+    // `SELECT v`, 2-arg `variant_get(v, '$.a')`, or a column lifted to feed a variant_get above a
+    // barrier). Shredding it to a lone variant-typed slot saves no I/O and is mishandled: the
+    // reader collapses such a slot to a boolean placeholder while catalyst keeps it VariantType, so
+    // holder.output and readSchema disagree. Leaving it raw avoids that. The predicate matches the
+    // reader's collapse condition by target type, not the exact `fullVariant` value -- the latter
+    // would miss 2-arg variant_get and non-UTC sessions (different path/tz, same broken slot).
+    // When the field coexists with real extractions the struct has >= 2 slots and is not collapsed,
+    // so this is scoped to the sole-field case. Runs before the IsNull/IsNotNull injection so
+    // presence-only references, which legitimately shred to a placeholder, are unaffected.
+    variants.mapping.values.foreach { pathToFields =>
+      pathToFields.filterInPlace { case (_, fields) =>
+        !(fields.size == 1 && fields.head._1.targetType.isInstanceOf[VariantType])
+      }
+    }
+    variants.mapping.filterInPlace { case (_, pathToFields) => pathToFields.nonEmpty }
+
+    // If a variant column is referenced only via IsNull/IsNotNull (e.g. WHERE isnotnull(v)),
+    // collectRequestedFields adds nothing to its field map (the IsNull/IsNotNull branch is a
+    // no-op). Inject a fullVariant entry for each such column so rewriteType generates the
+    // placeholder struct and the extraction is pushed on this (outer) visit. Without this,
+    // the inner leaf visit would fire with sHolder.output as its projectList, causing all
+    // variant columns -- including unreferenced siblings -- to receive fullVariant treatment.
+    val referencedAttrs = AttributeSet((projectList ++ filters).flatMap(_.references))
+    for (a <- sHolder.relation.output) {
+      if (variants.mapping.contains(a.exprId) &&
+          variants.mapping(a.exprId).values.forall(_.isEmpty) &&
+          referencedAttrs.contains(a)) {
+        variants.collectRequestedFields(a)
+      }
+    }
 
     // Build individual VariantExtraction for each field access
     // Track which extraction corresponds to which (attr, field, ordinal)
+    // Cast-error deferral attaches a synthetic companion field to every strict-cast extraction;
+    // record whether any are generated so we can require reader support below.
+    var hasCompanionExtraction = false
     val extractionInfo = schemaAttributes.flatMap { topAttr =>
       val variantFields = variants.mapping.get(topAttr.exprId)
       if (variantFields.isEmpty || variantFields.get.isEmpty) {
@@ -421,7 +597,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
             Seq(topAttr.name) ++
               getColumnName(topAttr.dataType.asInstanceOf[StructType], pathToVariant)
           }
-          fields.toArray.sortBy(_._2).map { case (field, ordinal) =>
+          // Keep data extractions in the same order as `VariantInRelation.rewriteType`, so
+          // companion fields can refer to their paired data field by name.
+          val sorted = fields.toArray.sortBy(_._2)
+          val dataExtractions = sorted.map { case (field, ordinal) =>
             val extraction = new VariantExtractionImpl(
               columnName.toArray,
               field.path.toMetadata,
@@ -429,19 +608,50 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
             )
             (extraction, topAttr, field, ordinal)
           }
+          if (variants.deferCastErrorEnabled) {
+            val companionExtractions = sorted.collect {
+              case (field, ordinal) if variants.shouldWrapCastError(field) =>
+                val extraction = new VariantExtractionImpl(
+                  columnName.toArray,
+                  VariantMetadata.castErrorCompanionMetadata(ordinal.toString),
+                  StringType
+                )
+                (extraction, topAttr, field, ordinal)
+            }
+            if (companionExtractions.nonEmpty) hasCompanionExtraction = true
+            dataExtractions ++ companionExtractions
+          } else {
+            dataExtractions
+          }
         }
       }
     }
 
-    // Call the API to push down variant extractions
-    if (extractionInfo.isEmpty) return originalPlan
+    // No extraction was requested for any variant column. Set the sentinel to suppress
+    // the inner leaf visit and avoid a spurious empty push.
+    if (extractionInfo.isEmpty) {
+      sHolder.pushedVariants = Some(new VariantInRelation())
+      return originalPlan
+    }
+
+    // Companion extractions can only be honored by readers that support cast-error deferral. If
+    // none were generated, the pushdown carries only non-strict accesses (`try_variant_get`, plain
+    // variant reads, casts to variant/string) that are safe regardless of deferral support.
+    if (hasCompanionExtraction && !builder.supportsDeferCastError()) {
+      // Set the sentinel like the other early returns, else the leaf is re-visited (double-visit).
+      sHolder.pushedVariants = Some(new VariantInRelation())
+      return originalPlan
+    }
 
     val extractions: Array[VariantExtraction] = extractionInfo.map(_._1).toArray
     val pushedResults = builder.pushVariantExtractions(extractions)
 
     // Filter to only the accepted extractions
     val acceptedExtractions = extractionInfo.zip(pushedResults).filter(_._2).map(_._1)
-    if (acceptedExtractions.isEmpty) return originalPlan
+    if (acceptedExtractions.isEmpty) {
+      sHolder.pushedVariants = Some(new VariantInRelation())
+      return originalPlan
+    }
 
     // Group accepted extractions by attribute to rebuild the struct schemas
     val extractionsByAttr = acceptedExtractions.groupBy(_._2)
@@ -465,6 +675,31 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     sHolder.pushedVariants = Some(variants)
     sHolder.pushedVariantAttributeMap = attributeMap
     sHolder.output = newOutput
+
+    // Commit the required top-level columns to the builder now, while projectList and
+    // filters are in scope. This mirrors how rewriteAggregate sets holder.output to only
+    // the pushed-down aggregate columns before build() -- both patterns ensure that
+    // buildScanWithPushed* can call build() and zip holder.output with readSchema() directly.
+    //
+    // projectList/filters reference original ExprIds (this function returns originalPlan
+    // unchanged). holder.relation.output carries those original ExprIds, so AttributeSet
+    // matching works directly against it.
+    //
+    // attributeMap maps old ExprId -> new AttributeReference (with a fresh ExprId for rewritten
+    // variant columns). Invert it to map new ExprId -> old ExprId so we can filter holder.output
+    // (which carries new ExprIds) against requiredColumns (which carries old ExprIds).
+    sHolder.builder match {
+      case r: SupportsPushDownRequiredColumns =>
+        val requiredColumns = AttributeSet((projectList ++ filters).flatMap(_.references))
+        val neededRelOutput = sHolder.relation.output.filter(requiredColumns.contains)
+        val newToOldExprId = attributeMap.map { case (oldId, newAttr) => newAttr.exprId -> oldId }
+        val oldExprIdToRelAttr = sHolder.relation.output.map(a => a.exprId -> a).toMap
+        sHolder.output = sHolder.output.filter { a =>
+          oldExprIdToRelAttr.get(newToOldExprId(a.exprId)).exists(requiredColumns.contains)
+        }
+        r.pruneColumns(neededRelOutput.toStructType)
+      case _ => // builder does not support column pruning; holder.output stays full-schema
+    }
 
     // Return the original plan unchanged - transformation happens in buildScanWithPushedVariants
     originalPlan
@@ -528,8 +763,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           aggExprToOutputOrdinal.clear()
           val newAggregates =
             collectAggregates(newResultExpressions, aggExprToOutputOrdinal)
-          val newNormalizedAggExprs = DataSourceStrategy.normalizeExprs(
-            newAggregates, holder.relation.output).asInstanceOf[Seq[AggregateExpression]]
+          val newNormalizedAggExprs =
+            normalizeExpressions(newAggregates, holder).asInstanceOf[Seq[AggregateExpression]]
           val newTranslatedAggOpt = DataSourceStrategy.translateAggregation(
             newNormalizedAggExprs, normalizedGroupingExpr)
           if (newTranslatedAggOpt.isEmpty) {
@@ -702,6 +937,71 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       }
     }
 
+  /**
+   * Whether the plain-scan path ([[pruneColumns]]) carries a pushdown that a Spark-side scan merge
+   * (see `TableCapability.SCAN_MERGING`) cannot reproduce by
+   * rebuilding the scan from a fresh `ScanBuilder` and re-applying the pushed filters and pruned
+   * columns. Used only to decide the plain-scan `mergeableScan` flag (`!hasBlockingPushdown`).
+   *
+   * Scan merging is default-safe: [[DataSourceV2ScanRelation.mergeableScan]] defaults to false and
+   * this is the ONLY site that ever sets it true. Every other scan-relation build path -- the
+   * dedicated aggregate/join/variant rules ([[buildScanWithPushedAggregate]] /
+   * [[buildScanWithPushedJoin]] / [[buildScanWithPushedVariants]]), row-level-operation planning,
+   * and anything added later -- leaves the scan not-mergeable by default, so those sites need no
+   * change here.
+   *
+   * The plain-scan non-reproducible pushdowns are those of [[hasRowSelectingPushdown]], each of
+   * which decides which rows the scan returns, so no merge can reproduce it either.
+   *
+   * Reproducible (re-applied by the merge), so NOT blocking: `output` (column pruning, via
+   * `SupportsPushDownRequiredColumns`) and `pushedPredicates` / `pushedFilterExpressions`
+   * (deterministic filters, re-pushed via `SupportsPushDownV2Filters`). A pushed aggregate, join or
+   * variant never reaches here -- their build rules run first. When a new pushdown capability adds
+   * plain-scan state to [[ScanBuilderHolder]], record it in `getPushedDownOperators` and list it
+   * in [[hasRowSelectingOperators]] when it decides which rows the scan returns, which keeps the
+   * scan not-mergeable too. List it here when a merge cannot reproduce it but it works on each row
+   * by itself.
+   */
+  private def hasBlockingPushdown(holder: ScanBuilderHolder): Boolean =
+    hasRowSelectingPushdown(holder)
+
+  /**
+   * Whether the scan took a pushed operation that decides which rows it returns, rather than one
+   * that works on each row by itself: a pushed LIMIT, OFFSET, table sample or sort order (top-N),
+   * also in a side of a pushed join. It reads the operators that `getPushedDownOperators` records.
+   *
+   * It decides the `onlyRowWisePushdowns` flag of the plain and the variant-extraction scans, see
+   * [[DataSourceV2ScanRelation.onlyRowWisePushdowns]], and blocks merging, see
+   * [[hasBlockingPushdown]]. A pushed aggregate or join never reaches those builds, and their scans
+   * keep the flag's default. The aggregate and the join builds set `repeatableRead` from it
+   * instead, the aggregate build together with [[isDeterministicAggregation]], see
+   * [[DataSourceV2ScanRelation.repeatableRead]]. Limit, offset and top-N pushdowns run before the
+   * aggregate and the join builds, so those builds see a limit, offset or top-N pushed above an
+   * aggregate or join. An operation pushed into a side of a pushed join is kept with that side's
+   * pushed operators, whichever pushdowns run before `pushDownJoin`.
+   */
+  private def hasRowSelectingPushdown(holder: ScanBuilderHolder): Boolean =
+    hasRowSelectingOperators(getPushedDownOperators(holder))
+
+  private def hasRowSelectingOperators(operators: PushedDownOperators): Boolean =
+    operators.limit.isDefined ||
+      operators.offset.isDefined ||
+      operators.sample.isDefined ||
+      operators.sortValues.nonEmpty ||
+      operators.joinedRelationPushedDownOperators.exists(hasRowSelectingOperators)
+
+  // Whether every pushed group-by expression and aggregate function is deterministic.
+  // `V2Aggregator` does not take `BoundFunction.isDeterministic` into its `deterministic`, so it is
+  // checked here.
+  // TODO(SPARK-62133): check only `deterministic` once `V2Aggregator` takes `isDeterministic`.
+  private def isDeterministicAggregation(holder: ScanBuilderHolder): Boolean =
+    holder.pushedAggOutputMap.values.forall { e =>
+      e.deterministic && !e.exists {
+        case v: aggregate.V2Aggregator[_, _] => !v.aggrFunc.isDeterministic
+        case _ => false
+      }
+    }
+
   def buildScanWithPushedAggregate(plan: LogicalPlan): LogicalPlan = plan.transform {
     case holder: ScanBuilderHolder if holder.pushedAggregate.isDefined =>
       // No need to do column pruning because only the aggregate columns are used as
@@ -714,7 +1014,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val wrappedScan = getWrappedScan(scan, holder)
       // Note: holder.pushedFilterExpressions is not propagated here because the output schema
       // changes to aggregate columns. When validConstraints is wired up, this needs revisiting.
-      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, realOutput)
+      // A pushed aggregate cannot be reproduced by rebuilding the scan, so this scan stays
+      // not-mergeable (the default `mergeableScan = false`).
+      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, realOutput,
+        repeatableRead = !hasRowSelectingPushdown(holder) && isDeterministicAggregation(holder))
       val projectList = realOutput.zip(holder.output).map { case (a1, a2) =>
         // The data source may return columns with arbitrary data types and it's safer to cast them
         // to the expected data type.
@@ -733,7 +1036,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       val wrappedScan = getWrappedScan(scan, holder)
       // Note: holder.pushedFilterExpressions is not propagated here because the output schema
       // changes with pushed join. When validConstraints is wired up, this needs revisiting.
-      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, realOutput)
+      // A pushed join cannot be reproduced by rebuilding the scan, so this scan stays not-mergeable
+      // (the default `mergeableScan = false`).
+      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, realOutput,
+        repeatableRead = !hasRowSelectingPushdown(holder))
 
       // When join is pushed down, the real output is going to be, for example,
       // SALARY_01234#0, NAME_ab123#1, DEPT_cd123#2.
@@ -747,30 +1053,33 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
   def buildScanWithPushedVariants(plan: LogicalPlan): LogicalPlan = plan.transform {
     case p@PhysicalOperation(projectList, filters, holder: ScanBuilderHolder)
-        if holder.pushedVariants.isDefined =>
+        if holder.pushedVariants.exists(_.mapping.nonEmpty) =>
       val variants = holder.pushedVariants.get
       val attributeMap = holder.pushedVariantAttributeMap
 
       // Build the scan
       val scan = holder.builder.build()
       val realOutput = toAttributes(scan.readSchema())
+      assert(realOutput.length == holder.output.length,
+        s"The data source returns ${realOutput.length} columns but the plan expected " +
+        s"${holder.output.length}: scan=[${realOutput.map(_.name).mkString(",")}], " +
+        s"plan=[${holder.output.map(_.name).mkString(",")}]")
       val wrappedScan = getWrappedScan(scan, holder)
       // Note: holder.pushedFilterExpressions is not propagated here because the output schema
       // changes with variant extraction. When validConstraints is wired up, this needs revisiting.
-      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, realOutput)
+      // Pushed variant extraction cannot be reproduced by rebuilding the scan, so this scan stays
+      // not-mergeable (the default `mergeableScan = false`).
+      val scanRelation = DataSourceV2ScanRelation(holder.relation, wrappedScan, realOutput,
+        onlyRowWisePushdowns = !hasRowSelectingPushdown(holder))
 
       // Create projection to map real output to expected output (with transformed types)
       val outputProjection = realOutput.zip(holder.output).map { case (realAttr, expectedAttr) =>
         Alias(realAttr, expectedAttr.name)(expectedAttr.exprId)
       }
 
-      // Rewrite filter expressions using the variant transformation
-      val rewrittenFilters = if (filters.nonEmpty) {
-        val rewrittenFilterExprs = filters.map(variants.rewriteExpr(_, attributeMap))
-        Some(rewrittenFilterExprs.reduce(And))
-      } else {
-        None
-      }
+      val filterCondition = getOriginalCondition(holder, filters)
+        .orElse(filters.reduceLeftOption(And))
+      val rewrittenFilters = filterCondition.map(variants.rewriteExpr(_, attributeMap))
 
       // Rewrite project list expressions using the variant transformation
       val rewrittenProjectList = projectList.map { e =>
@@ -789,12 +1098,48 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       Project(rewrittenProjectList, withFilter)
   }
 
+  // Only a whole read in the declared order can own the projection. Local scans materialize all
+  // raw rows, and V1 fallback and columnar scans can copy a raw row before a check, depending on
+  // how their consumers execute. Preserve that boundary, including failures from lazy getters.
+  private def withConfirmedScanRead(scan: DataSourceV2ScanRelation): LogicalPlan = {
+    val relation = scan.relation
+    // A native row-only batch can apply a scalar check in its ordinary output projection.
+    // Do not plan input partitions to classify PARTITION_DEFINED readers, or guess codegen.
+    def nativeRowsOnly: Boolean = scan.scan match {
+      case _: LocalScan | _: V1ScanWrapper => false
+      case s => s.columnarSupportMode() == Scan.ColumnarSupportMode.UNSUPPORTED
+    }
+    def sameLayout: Boolean = {
+      val read = scan.scan.readSchema()
+      scan.output.map(_.exprId) == relation.output.map(_.exprId) &&
+        read.fieldNames.toSeq == relation.output.map(_.name) &&
+        PrepareV2ScanRead.supportsSchema(read)
+    }
+    val scanOwnsRead = relation.readNormalization.forall { norm =>
+      sameLayout && (norm.mode == CharVarcharReadMode.Padding || nativeRowsOnly)
+    }
+    if (scanOwnsRead) return scan
+
+    relation.withReadModeAsProjection match {
+      case Project(values, raw: DataSourceV2Relation) =>
+        val rawById = relation.output.map(_.exprId).zip(raw.output).toMap
+        val input = scan.output.map(a => rawById.get(a.exprId).fold(a) { attr =>
+          attr.withDataType(a.dataType).withNullability(a.nullable)
+        })
+        Project(values, scan.copy(relation = raw, output = input, mergeableScan = false))
+      case _ => scan
+    }
+  }
+
   def pruneColumns(plan: LogicalPlan): LogicalPlan = plan.transform {
     case ScanOperation(project, filtersStayUp, filtersPushDown, sHolder: ScanBuilderHolder) =>
       // column pruning
       val normalizedProjects = DataSourceStrategy
         .normalizeExprs(project, sHolder.output)
         .asInstanceOf[Seq[NamedExpression]]
+      // Do not retain columns solely for inferred filters. Like the best-effort statistics
+      // adjustment for fully pushed filters, only inferred filters that survive pruning are
+      // recorded on the scan below.
       val allFilters = filtersPushDown.reduceOption(And).toSeq ++ filtersStayUp
       val normalizedFilters = DataSourceStrategy.normalizeExprs(allFilters, sHolder.output)
       val (scan, output) = PushDownUtils.pruneColumns(
@@ -805,7 +1150,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
             |Output: ${MDC(RELATION_OUTPUT, output.mkString(", "))}
            """.stripMargin)
 
-      val wrappedScan = getWrappedScan(scan, sHolder)
+      val wrappedScan = getWrappedScan(scan, sHolder,
+        pruned = sHolder.builder.isInstanceOf[SupportsPushDownRequiredColumns])
 
       val projectionOverSchema =
         ProjectionOverSchema(output.toStructType, AttributeSet(output))
@@ -813,33 +1159,80 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         case projectionOverSchema(newExpr) => newExpr
       }
 
-      // Remap pushed filter attributes to the pruned output schema and drop filters
-      // whose references are no longer in the pruned output. Catch FIELD_NOT_FOUND
-      // because ProjectionOverSchema throws when a pushed filter references a nested
-      // struct field that was pruned from the schema.
-      val remappedPushedFilters = sHolder.pushedFilterExpressions.flatMap { filter =>
-        try Some(projectionFunc(filter))
-        catch {
-          case e: SparkIllegalArgumentException if e.getCondition == "FIELD_NOT_FOUND" =>
-            None
+      // Remap inferred filters to the pruned output and drop filters whose references are no
+      // longer available.
+      val remapFilter = remapToOutput(AttributeSet(output), projectionFunc) _
+      val remappedInferredFilters = sHolder.inferredFilterExpressions.flatMap { filter =>
+        remapFilter(filter.child).map { child =>
+          filter.copy(child = child, originalFilters = filter.originalFilters.map { original =>
+            remapFilter(original).getOrElse(original)
+          })
         }
-      }.filter(_.references.subsetOf(AttributeSet(output)))
+      }
+
+      // Record the fully-pushed filter expressions on the scan relation, keeping their references
+      // to the relation's (pre-pruning) output. These include filters on columns that were pruned
+      // out of the scan output -- e.g. an unselected partition column the source still enforces
+      // internally. PlanMerger needs this complete set to compare two scans' filters and to
+      // re-enforce them when it rebuilds a merged scan; remapping to the pruned output (as the
+      // post-scan filters below are) would silently drop pruned-out filter columns and make the
+      // merge unsound. See DataSourceV2ScanRelation.pushedFilters.
       val scanRelation = DataSourceV2ScanRelation(sHolder.relation, wrappedScan, output,
-        pushedFilters = remappedPushedFilters)
+        pushedFilters = sHolder.pushedFilterExpressions,
+        inferredFilters = remappedInferredFilters,
+        // The one site that grants mergeability: a plain scan carrying only reproducible pushdowns
+        // (column pruning + deterministic filters) may be fused. See hasBlockingPushdown.
+        mergeableScan = !hasBlockingPushdown(sHolder),
+        onlyRowWisePushdowns = !hasRowSelectingPushdown(sHolder))
 
-      val finalFilters = normalizedFilters.map(projectionFunc)
+      val originalCondition = getOriginalCondition(sHolder, filtersPushDown).flatMap(remapFilter)
+      // A rejected candidate falls back to the current residuals, including source rewrites.
+      val residualFilters = originalCondition.map { condition =>
+        // Keep each stay-up filter as a separate level above the restored pushed condition.
+        Seq(condition) ++ normalizedFilters.takeRight(filtersStayUp.length).map(projectionFunc)
+      }.getOrElse(normalizedFilters.map(projectionFunc))
+      val residualConjuncts = ExpressionSet(residualFilters.flatMap(splitConjunctivePredicates))
+      val inferredAdjustmentFilters: Seq[Expression] =
+        if (shouldAddPostPushdownAdjustmentFilters(scanRelation)) {
+          ExpressionSet(remappedInferredFilters
+            .filterNot(filter => residualConjuncts.contains(filter.child))).toSeq
+        } else {
+          Nil
+        }
+      val inferredConditions = if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
+        inferredAdjustmentFilters.reduceLeftOption(And).toSeq
+      } else {
+        inferredAdjustmentFilters
+      }
+      val finalFilters = inferredConditions ++ residualFilters
       // bottom-most filters are put in the left of the list.
-      val withFilter = finalFilters.foldLeft[LogicalPlan](scanRelation)((plan, cond) => {
+      val read = withConfirmedScanRead(scanRelation)
+      val withFilter = finalFilters.foldLeft(read) { (plan, cond) =>
         Filter(cond, plan)
-      })
+      }
+      // For scans whose statistics do not reflect fully pushed filters
+      // (reflectsFullyPushedDownFilters() returns false), re-add fully pushed predicates that
+      // survive pruning as adjustment Filters. These are logical Filter nodes above the scan
+      // for predicates it already guarantees, so Spark can account for their effect on statistics.
+      //
+      // If the scan opts out of inferred filter estimation (useInferredFilterEstimation() returns
+      // false), or no inferred filters survive pruning, re-add fully pushed predicates that survive
+      // pruning as adjustment Filters.
+      //
+      // Otherwise, CBO compares each connected group of original and inferred predicates from
+      // the same unadjusted scan statistics and compounds the selected groups with other filters.
+      val withAdjustmentFilters =
+        withPostPushdownAdjustmentFilters(withFilter, scanRelation.outputBoundPushedFilters)
 
-      if (withFilter.output != project) {
+      if (withAdjustmentFilters.output != project) {
         val newProjects = normalizedProjects
           .map(projectionFunc)
           .asInstanceOf[Seq[NamedExpression]]
-        Project(restoreOriginalOutputNames(newProjects, project.map(_.name)), withFilter)
+        Project(
+          restoreOriginalOutputNames(newProjects, project.map(_.name)),
+          withAdjustmentFilters)
       } else {
-        withFilter
+        withAdjustmentFilters
       }
   }
 
@@ -850,10 +1243,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           sample.lowerBound,
           sample.upperBound,
           sample.withReplacement,
-          // TODO(SPARK-56573): The * 1000 limits the seed to only 1000 distinct values.
-          //   Kept here for consistency with SampleExec.resolvedSeed; will be fixed
-          //   across all call sites in SPARK-56573.
-          sample.seed.getOrElse((math.random() * 1000).toLong),
+          Sample.resolveSeed(sample.seed),
           sampleMethod = sample.sampleMethod)
         val pushed = PushDownUtils.pushTableSample(sHolder.builder, tableSample)
         if (pushed) {
@@ -1012,7 +1402,10 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     DataSourceStrategy.normalizeExprs(expressions, output)
   }
 
-  private def getWrappedScan(scan: Scan, sHolder: ScanBuilderHolder): Scan = {
+  private def getWrappedScan(
+      scan: Scan,
+      sHolder: ScanBuilderHolder,
+      pruned: Boolean = false): Scan = {
     scan match {
       case v1: V1Scan =>
         val pushedFilters = sHolder.builder match {
@@ -1021,7 +1414,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           case _ => Array.empty[sources.Filter]
         }
         val pushedDownOperators = getPushedDownOperators(sHolder)
-        V1ScanWrapper(v1, pushedFilters.toImmutableArraySeq, pushedDownOperators)
+        V1ScanWrapper(v1, pushedFilters.toImmutableArraySeq, pushedDownOperators,
+          Option.when(pruned)(conf.charVarcharFirstClassTypes))
       case _ => scan
     }
   }
@@ -1032,6 +1426,191 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       sHolder.pushedLimit, sHolder.pushedOffset, sHolder.sortOrders, sHolder.pushedPredicates,
       sHolder.joinedRelationsPushedDownOperators, optRelationName)
   }
+
+  // Remap a filter to the pruned output, or return None if its columns or nested fields did not
+  // survive pruning.
+  private def remapToOutput(
+      outputSet: AttributeSet,
+      projectionFunc: Expression => Expression)(
+      filter: Expression): Option[Expression] = {
+    try {
+      Some(projectionFunc(filter)).filter(_.references.subsetOf(outputSet))
+    } catch {
+      case e: SparkIllegalArgumentException if e.getCondition == "FIELD_NOT_FOUND" => None
+    }
+  }
+
+  // Restore user order and grouping after removing fully pushed conjuncts.
+  private def getOriginalCondition(
+      sHolder: ScanBuilderHolder,
+      filtersPushDown: Seq[Expression]): Option[Expression] = {
+    if (conf.getConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER)) {
+      sHolder.originalFilterCondition.flatMap { condition =>
+        removeFullyPushedFilters(condition, ExpressionSet(sHolder.pushedFilterExpressions))
+      }.filter { condition =>
+        // Reject the candidate if pushdown rewrote filters or another rule added residuals.
+        val (deterministic, nonDeterministic) =
+          splitConjunctivePredicates(condition).partition(_.deterministic)
+        val (currentDeterministic, currentNonDeterministic) =
+          filtersPushDown.partition(_.deterministic)
+        // Restore written order even when the source returned deterministic residuals out of order.
+        // Non-deterministic occurrences must match by identity and count in pushdown order,
+        // which puts subquery predicates last.
+        val (nonDeterministicWithSubquery, nonDeterministicWithoutSubquery) =
+          nonDeterministic.partition(SubqueryExpression.hasSubquery)
+        ExpressionSet(deterministic) == ExpressionSet(currentDeterministic) &&
+          (nonDeterministicWithoutSubquery ++ nonDeterministicWithSubquery)
+            .corresponds(currentNonDeterministic)(_ eq _)
+      }
+    } else {
+      None
+    }
+  }
+
+  // Remove only AND conjuncts; matching predicates inside OR must remain intact.
+  private def removeFullyPushedFilters(
+      condition: Expression,
+      pushedFilters: ExpressionSet): Option[Expression] = condition match {
+    case And(left, right) =>
+      // Prune branches independently to retain the original grouping of surviving conjuncts.
+      val remainingLeft = removeFullyPushedFilters(left, pushedFilters)
+      val remainingRight = removeFullyPushedFilters(right, pushedFilters)
+      // Collapse an AND only when an entire branch was removed.
+      (remainingLeft, remainingRight) match {
+        case (Some(l), Some(r)) => Some(And(l, r))
+        case _ => remainingLeft.orElse(remainingRight)
+      }
+    case predicate if predicate.deterministic && pushedFilters.contains(predicate) => None
+    case predicate => Some(predicate)
+  }
+
+  private def withPostPushdownAdjustmentFilters(
+      plan: LogicalPlan,
+      pushedFilters: Seq[Expression]): LogicalPlan = {
+    pushedFilters.reduceLeftOption(And) match {
+      case None => plan
+      case Some(pushedCondition) =>
+        def addToScan(plan: LogicalPlan): LogicalPlan = plan match {
+          case Filter(condition, scanRelation: DataSourceV2ScanRelation)
+              if shouldAddPostPushdownAdjustmentFilters(scanRelation) =>
+            Filter(And(condition, pushedCondition), scanRelation)
+          case Filter(condition, child) =>
+            Filter(condition, addToScan(child))
+          case scanRelation: DataSourceV2ScanRelation
+              if shouldAddPostPushdownAdjustmentFilters(scanRelation) =>
+            Filter(pushedCondition, scanRelation)
+          case other => other
+        }
+
+        addToScan(plan)
+    }
+  }
+
+  private def shouldAddPostPushdownAdjustmentFilters(
+      scanRelation: DataSourceV2ScanRelation): Boolean = {
+    !scanRelation.shouldEstimateInferredFilters && (scanRelation.scan match {
+      case s: SupportsReportStatistics => !s.reflectsFullyPushedDownFilters()
+      case _ => false
+    })
+  }
+
+  private def getInferredFilters(
+      sHolder: ScanBuilderHolder,
+      queryFilters: Seq[Expression]): Seq[InferredFilter] = {
+    sHolder.builder match {
+      case r: SupportsPushDownCatalystFilters =>
+        val queryFilterSet = ExpressionSet(
+          queryFilters.filter(_.deterministic).flatMap(splitConjunctivePredicates))
+        r.inferredFilters.flatMap { filter =>
+          val originals = filter.originalFilters.flatMap(splitConjunctivePredicates)
+          if (originals.isEmpty || !originals.forall(queryFilterSet.contains)) {
+            logWarning(log"Ignoring inferred filter ${MDC(EXPR, filter)} " +
+              log"with invalid original filters: " +
+              log"${MDC(EXPR_TERMS, filter.originalFilters.mkString("[", ", ", "]"))}")
+            Nil
+          } else {
+            rebindInferredFilter(filter.child, sHolder.output).toSeq
+              .filter(validateInferredFilter(_, sHolder.output))
+              .flatMap(splitConjunctivePredicates)
+              .map(InferredFilter(_, originals))
+          }
+        }.distinct
+      case _ =>
+        Nil
+    }
+  }
+
+  private def validateInferredFilter(
+      filter: Expression,
+      output: Seq[AttributeReference]): Boolean = {
+    val hasInvalidColumnReference = filter.exists {
+      case _: AttributeReference => false
+      case _: Attribute | _: BoundReference | _: LateralColumnAliasReference |
+          _: OuterReference | _: OuterScopeReference => true
+      case _ => false
+    }
+    val hasUnevaluableExpression = filter.exists {
+      case _: AttributeReference => false
+      case _: Unevaluable | _: RuntimeReplaceable => true
+      case _ => false
+    }
+    val hasValidStructure = filter.deterministic &&
+      !SubqueryExpression.hasSubquery(filter) &&
+      !filter.exists(_.isInstanceOf[UserDefinedExpression]) &&
+      !hasInvalidColumnReference && !hasUnevaluableExpression
+    val filterPlan = Filter(filter, LocalRelation(output))
+    val valid = hasValidStructure && filter.resolved && filter.dataType == BooleanType &&
+      filter.checkInputDataTypes().isSuccess &&
+      PlanHelper.specialExpressionsInUnsupportedOperator(filterPlan).isEmpty
+    if (!valid) {
+      logWarning(log"Ignoring invalid inferred filter reported by the data source: " +
+        log"${MDC(EXPR, filter)}")
+    }
+    valid
+  }
+
+  private def rebindInferredFilter(
+      filter: Expression,
+      output: Seq[AttributeReference]): Option[Expression] = {
+    // Check the source expression before resolving dotted names into field accessors. A stored
+    // ordinal may refer to a different field in the source's schema than in the relation's schema.
+    val hasStoredOrdinal = filter.exists {
+      case _: GetStructField | _: GetArrayStructFields => true
+      case _ => false
+    }
+    if (hasStoredOrdinal) {
+      logWarning(log"Ignoring inferred filter with a source-reported field ordinal: " +
+        log"${MDC(EXPR, filter)}")
+      return None
+    }
+
+    val outputPlan = LocalRelation(output)
+    var unresolvedAttribute: Option[String] = None
+    try {
+      val rebound = filter.transformUp {
+        case attr: AttributeReference =>
+          outputPlan.resolveQuoted(attr.name, conf.resolver) match {
+            case Some(Alias(child, _)) => child
+            case Some(resolved) => resolved.toAttribute
+            case None =>
+              unresolvedAttribute = Some(attr.name)
+              attr
+          }
+      }
+      unresolvedAttribute match {
+        case Some(name) =>
+          logWarning(log"Ignoring inferred filter with an unknown data source column " +
+            log"'${MDC(COLUMN_NAME, name)}': ${MDC(EXPR, filter)}")
+          None
+        case None => Some(rebound)
+      }
+    } catch {
+      case e: AnalysisException =>
+        logWarning(log"Ignoring inferred filter that cannot be resolved: ${MDC(EXPR, filter)}", e)
+        None
+    }
+  }
+
 }
 
 case class ScanBuilderHolder(
@@ -1063,13 +1642,50 @@ case class ScanBuilderHolder(
   var pushedVariants: Option[VariantInRelation] = None
 
   var pushedFilterExpressions: Seq[Expression] = Seq.empty
+
+  var inferredFilterExpressions: Seq[InferredFilter] = Seq.empty
+
+  private[v2] var originalFilterCondition: Option[Expression] = None
 }
 
 // A wrapper for v1 scan to carry the translated filters and the handled ones, along with
-// other pushed down operators. This is required by the physical v1 scan node.
+// other pushed down operators. A pruned external Row scan also needs the type representation
+// in force when pruning bound its reader schema; the analyzed output can differ.
 case class V1ScanWrapper(
     v1Scan: V1Scan,
     handledFilters: Seq[sources.Filter],
-    pushedDownOperators: PushedDownOperators) extends Scan {
+    pushedDownOperators: PushedDownOperators,
+    prunedRowFirstClassTypes: Option[Boolean] = None) extends Scan with SupportsReportStatistics {
   override def readSchema(): StructType = v1Scan.readSchema()
+
+  override def estimateStatistics(): V2Statistics = {
+    v1Scan match {
+      case r: SupportsReportStatistics => r.estimateStatistics()
+      case _ => new V2Statistics {
+        override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+        override def numRows(): OptionalLong = OptionalLong.empty()
+      }
+    }
+  }
+
+  override def estimateSizeInBytes(): OptionalLong = {
+    v1Scan match {
+      case r: SupportsReportStatistics => r.estimateSizeInBytes()
+      case _ => OptionalLong.empty()
+    }
+  }
+
+  override def reflectsFullyPushedDownFilters(): Boolean = {
+    v1Scan match {
+      case r: SupportsReportStatistics => r.reflectsFullyPushedDownFilters()
+      case _ => true
+    }
+  }
+
+  override def useInferredFilterEstimation(): Boolean = {
+    v1Scan match {
+      case r: SupportsReportStatistics => r.useInferredFilterEstimation()
+      case _ => false
+    }
+  }
 }

@@ -1,28 +1,28 @@
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 year month interval one column:               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------
-year month interval one column enable radix           24793          25067         239          4.0         247.9       1.0X
-year month interval one column disable radix          38112          38130          25          2.6         381.1       0.7X
+year month interval one column enable radix           22387          22509         180          4.5         223.9       1.0X
+year month interval one column disable radix          32200          32881        1067          3.1         322.0       0.7X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 year month interval two columns:               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------
-year month interval two columns enable radix           38273          38512         383          2.6         382.7       1.0X
-year month interval two columns disable radix          39048          39138         106          2.6         390.5       1.0X
+year month interval two columns enable radix           34204          34374         266          2.9         342.0       1.0X
+year month interval two columns disable radix          34294          34546         230          2.9         342.9       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 day time interval one columns:               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------
-day time interval one columns enable radix           23545          23935         487          4.2         235.5       1.0X
-day time interval one columns disable radix          37507          38095         535          2.7         375.1       0.6X
+day time interval one columns enable radix           20493          20643         215          4.9         204.9       1.0X
+day time interval one columns disable radix          32966          33454         570          3.0         329.7       0.6X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 day time interval two columns:               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------
-day time interval two columns enable radix           38846          39041         172          2.6         388.5       1.0X
-day time interval two columns disable radix          38010          38103         102          2.6         380.1       1.0X
+day time interval two columns enable radix           33460          33743         314          3.0         334.6       1.0X
+day time interval two columns disable radix          32977          33410         375          3.0         329.8       1.0X
 

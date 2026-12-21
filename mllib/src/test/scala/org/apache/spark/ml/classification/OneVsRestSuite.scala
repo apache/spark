@@ -68,6 +68,27 @@ class OneVsRestSuite extends MLTest with DefaultReadWriteTest {
     ParamsSuite.checkParams(model)
   }
 
+  test("SPARK-58250 and SPARK-58509: OneVsRestModel estimated size") {
+    val trainingData = Seq(
+      (0.0, Vectors.dense(0.0, 0.0)),
+      (0.0, Vectors.dense(0.0, 1.0)),
+      (1.0, Vectors.dense(1.0, 0.0)),
+      (1.0, Vectors.dense(1.0, 1.0)),
+      (2.0, Vectors.dense(2.0, 0.0)),
+      (2.0, Vectors.dense(2.0, 1.0))).toDF("label", "features")
+
+    val classifier = new LogisticRegression().setMaxIter(1)
+    // Initialize the classifier's logger before retaining it in the OneVsRestModel.
+    classifier.fit(trainingData)
+    val model = new OneVsRest()
+      .setClassifier(classifier)
+      .fit(trainingData)
+
+    val maxSize = 32 * 1024
+    assert(model.estimatedSize < maxSize,
+      s"Estimation (${model.estimatedSize}) should not include shared runtime state")
+  }
+
   test("one-vs-rest: default params") {
     val numClasses = 3
     val ova = new OneVsRest()
@@ -75,9 +96,15 @@ class OneVsRestSuite extends MLTest with DefaultReadWriteTest {
     assert(ova.getLabelCol === "label")
     assert(ova.getPredictionCol === "prediction")
     assert(ova.getRawPredictionCol === "rawPrediction")
+    assert(ova.getIntermediateStorageLevel === "MEMORY_AND_DISK")
+    ova.setIntermediateStorageLevel("DISK_ONLY")
+    assert(ova.getIntermediateStorageLevel === "DISK_ONLY")
     val ovaModel = ova.fit(dataset)
 
     MLTestingUtils.checkCopyAndUids(ova, ovaModel)
+    assert(ovaModel.getIntermediateStorageLevel === "DISK_ONLY")
+    ovaModel.setIntermediateStorageLevel("MEMORY_ONLY")
+    assert(ovaModel.getIntermediateStorageLevel === "MEMORY_ONLY")
 
     assert(ovaModel.numClasses === numClasses)
     val transformedDataset = ovaModel.transform(dataset)
@@ -258,12 +285,14 @@ class OneVsRestSuite extends MLTest with DefaultReadWriteTest {
       .setLabelCol("myLabel")
       .setFeaturesCol("myFeature")
       .setPredictionCol("myPrediction")
+      .setIntermediateStorageLevel("DISK_ONLY")
 
     val ova2 = testDefaultReadWrite(ova, testParams = false)
     assert(ova.uid === ova2.uid)
     assert(ova.getFeaturesCol === ova2.getFeaturesCol)
     assert(ova.getLabelCol === ova2.getLabelCol)
     assert(ova.getPredictionCol === ova2.getPredictionCol)
+    assert(ova2.getIntermediateStorageLevel === "DISK_ONLY")
 
     ova2.getClassifier match {
       case lr2: LogisticRegression =>
@@ -308,9 +337,10 @@ class OneVsRestSuite extends MLTest with DefaultReadWriteTest {
     }
 
     val lr = new LogisticRegression().setMaxIter(10).setRegParam(0.01)
-    val ova = new OneVsRest().setClassifier(lr)
+    val ova = new OneVsRest().setClassifier(lr).setIntermediateStorageLevel("DISK_ONLY")
     val ovaModel = ova.fit(dataset)
     val newOvaModel = testDefaultReadWrite(ovaModel, testParams = false)
+    assert(newOvaModel.getIntermediateStorageLevel === "DISK_ONLY")
     checkModelData(ovaModel, newOvaModel)
   }
 

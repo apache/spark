@@ -1,104 +1,104 @@
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Invoke extract for timestamp:             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to timestamp                                   257            279          19         38.9          25.7       1.0X
-YEAR of timestamp                                   562            581          23         17.8          56.2       0.5X
-YEAROFWEEK of timestamp                             630            657          34         15.9          63.0       0.4X
-QUARTER of timestamp                                651            669          20         15.4          65.1       0.4X
-MONTH of timestamp                                  570            593          36         17.6          57.0       0.5X
-WEEK of timestamp                                   895            910          16         11.2          89.5       0.3X
-DAY of timestamp                                    574            588          17         17.4          57.4       0.4X
-DAYOFWEEK of timestamp                              733            748          18         13.6          73.3       0.4X
-DOW of timestamp                                    737            748           9         13.6          73.7       0.3X
-DOW_ISO of timestamp                                687            708          28         14.6          68.7       0.4X
-DAYOFWEEK_ISO of timestamp                          685            712          30         14.6          68.5       0.4X
-DOY of timestamp                                    611            623          15         16.4          61.1       0.4X
-HOUR of timestamp                                   441            452          17         22.7          44.1       0.6X
-MINUTE of timestamp                                 439            449          11         22.8          43.9       0.6X
-SECOND of timestamp                                 555            560           7         18.0          55.5       0.5X
+cast to timestamp                                   232            243          16         43.0          23.2       1.0X
+YEAR of timestamp                                   751            763          12         13.3          75.1       0.3X
+YEAROFWEEK of timestamp                             671            679           6         14.9          67.1       0.3X
+QUARTER of timestamp                                712            718           5         14.0          71.2       0.3X
+MONTH of timestamp                                  616            619           4         16.2          61.6       0.4X
+WEEK of timestamp                                   946            953           6         10.6          94.6       0.2X
+DAY of timestamp                                    618            622           4         16.2          61.8       0.4X
+DAYOFWEEK of timestamp                              745            754           8         13.4          74.5       0.3X
+DOW of timestamp                                    747            749           2         13.4          74.7       0.3X
+DOW_ISO of timestamp                                784            791           6         12.7          78.4       0.3X
+DAYOFWEEK_ISO of timestamp                          790            793           3         12.7          79.0       0.3X
+DOY of timestamp                                    646            658          11         15.5          64.6       0.4X
+HOUR of timestamp                                   439            442           3         22.8          43.9       0.5X
+MINUTE of timestamp                                 440            442           3         22.7          44.0       0.5X
+SECOND of timestamp                                 531            536           5         18.8          53.1       0.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Invoke date_part for timestamp:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to timestamp                                   247            261          17         40.6          24.7       1.0X
-YEAR of timestamp                                   562            575          16         17.8          56.2       0.4X
-YEAROFWEEK of timestamp                             626            645          19         16.0          62.6       0.4X
-QUARTER of timestamp                                647            655          12         15.4          64.7       0.4X
-MONTH of timestamp                                  568            578          12         17.6          56.8       0.4X
-WEEK of timestamp                                   881            886           4         11.3          88.1       0.3X
-DAY of timestamp                                    573            583          11         17.5          57.3       0.4X
-DAYOFWEEK of timestamp                              731            738           6         13.7          73.1       0.3X
-DOW of timestamp                                    733            748          18         13.6          73.3       0.3X
-DOW_ISO of timestamp                                686            692           6         14.6          68.6       0.4X
-DAYOFWEEK_ISO of timestamp                          688            700          14         14.5          68.8       0.4X
-DOY of timestamp                                    607            611           5         16.5          60.7       0.4X
-HOUR of timestamp                                   451            452           1         22.2          45.1       0.5X
-MINUTE of timestamp                                 436            445          15         23.0          43.6       0.6X
-SECOND of timestamp                                 529            536          10         18.9          52.9       0.5X
+cast to timestamp                                   224            229           5         44.6          22.4       1.0X
+YEAR of timestamp                                   602            604           2         16.6          60.2       0.4X
+YEAROFWEEK of timestamp                             653            660           6         15.3          65.3       0.3X
+QUARTER of timestamp                                764            769           5         13.1          76.4       0.3X
+MONTH of timestamp                                  614            617           3         16.3          61.4       0.4X
+WEEK of timestamp                                   938            939           1         10.7          93.8       0.2X
+DAY of timestamp                                    613            614           0         16.3          61.3       0.4X
+DAYOFWEEK of timestamp                              739            744           4         13.5          73.9       0.3X
+DOW of timestamp                                    745            748           3         13.4          74.5       0.3X
+DOW_ISO of timestamp                                780            781           1         12.8          78.0       0.3X
+DAYOFWEEK_ISO of timestamp                          782            789          12         12.8          78.2       0.3X
+DOY of timestamp                                    638            641           3         15.7          63.8       0.4X
+HOUR of timestamp                                   437            438           2         22.9          43.7       0.5X
+MINUTE of timestamp                                 435            440           6         23.0          43.5       0.5X
+SECOND of timestamp                                 527            529           5         19.0          52.7       0.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Invoke extract for date:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to date                                        529            533           5         18.9          52.9       1.0X
-YEAR of date                                        557            560           3         18.0          55.7       1.0X
-YEAROFWEEK of date                                  629            631           4         15.9          62.9       0.8X
-QUARTER of date                                     640            645           5         15.6          64.0       0.8X
-MONTH of date                                       567            581          22         17.6          56.7       0.9X
-WEEK of date                                        882            890          10         11.3          88.2       0.6X
-DAY of date                                         567            574           7         17.6          56.7       0.9X
-DAYOFWEEK of date                                   730            734           3         13.7          73.0       0.7X
-DOW of date                                         730            730           1         13.7          73.0       0.7X
-DOW_ISO of date                                     684            694          15         14.6          68.4       0.8X
-DAYOFWEEK_ISO of date                               683            686           2         14.6          68.3       0.8X
-DOY of date                                         608            610           3         16.4          60.8       0.9X
-HOUR of date                                        969            980          17         10.3          96.9       0.5X
-MINUTE of date                                      972            980          10         10.3          97.2       0.5X
-SECOND of date                                     1063           1064           2          9.4         106.3       0.5X
+cast to date                                        591            595           4         16.9          59.1       1.0X
+YEAR of date                                        596            599           3         16.8          59.6       1.0X
+YEAROFWEEK of date                                  652            655           4         15.3          65.2       0.9X
+QUARTER of date                                     762            766           7         13.1          76.2       0.8X
+MONTH of date                                       610            615           4         16.4          61.0       1.0X
+WEEK of date                                        936            941           7         10.7          93.6       0.6X
+DAY of date                                         613            617           6         16.3          61.3       1.0X
+DAYOFWEEK of date                                   741            743           3         13.5          74.1       0.8X
+DOW of date                                         739            742           5         13.5          73.9       0.8X
+DOW_ISO of date                                     776            785           7         12.9          77.6       0.8X
+DAYOFWEEK_ISO of date                               774            775           0         12.9          77.4       0.8X
+DOY of date                                         639            642           4         15.6          63.9       0.9X
+HOUR of date                                        991            999          10         10.1          99.1       0.6X
+MINUTE of date                                      994            999           5         10.1          99.4       0.6X
+SECOND of date                                     1100           1107           9          9.1         110.0       0.5X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Invoke date_part for date:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to date                                        530            531           1         18.9          53.0       1.0X
-YEAR of date                                        557            559           2         17.9          55.7       1.0X
-YEAROFWEEK of date                                  633            648          13         15.8          63.3       0.8X
-QUARTER of date                                     640            641           2         15.6          64.0       0.8X
-MONTH of date                                       563            566           2         17.8          56.3       0.9X
-WEEK of date                                        883            885           3         11.3          88.3       0.6X
-DAY of date                                         571            573           2         17.5          57.1       0.9X
-DAYOFWEEK of date                                   731            731           0         13.7          73.1       0.7X
-DOW of date                                         730            733           4         13.7          73.0       0.7X
-DOW_ISO of date                                     686            688           2         14.6          68.6       0.8X
-DAYOFWEEK_ISO of date                               687            688           2         14.6          68.7       0.8X
-DOY of date                                         608            609           1         16.5          60.8       0.9X
-HOUR of date                                        969            972           3         10.3          96.9       0.5X
-MINUTE of date                                      976            979           4         10.2          97.6       0.5X
-SECOND of date                                     1063           1064           2          9.4         106.3       0.5X
+cast to date                                        589            594           4         17.0          58.9       1.0X
+YEAR of date                                        593            595           2         16.9          59.3       1.0X
+YEAROFWEEK of date                                  650            654           4         15.4          65.0       0.9X
+QUARTER of date                                     764            770           5         13.1          76.4       0.8X
+MONTH of date                                       606            608           2         16.5          60.6       1.0X
+WEEK of date                                        936            941           6         10.7          93.6       0.6X
+DAY of date                                         611            613           2         16.4          61.1       1.0X
+DAYOFWEEK of date                                   740            741           1         13.5          74.0       0.8X
+DOW of date                                         736            748          10         13.6          73.6       0.8X
+DOW_ISO of date                                     774            777           5         12.9          77.4       0.8X
+DAYOFWEEK_ISO of date                               774            783          11         12.9          77.4       0.8X
+DOY of date                                         638            644           6         15.7          63.8       0.9X
+HOUR of date                                        990            992           2         10.1          99.0       0.6X
+MINUTE of date                                      991            999           8         10.1          99.1       0.6X
+SECOND of date                                     1102           1107           9          9.1         110.2       0.5X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Invoke extract for interval:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to interval                                    743            745           3         13.5          74.3       1.0X
-YEAR of interval                                    726            732          10         13.8          72.6       1.0X
-MONTH of interval                                   729            738           9         13.7          72.9       1.0X
-DAY of interval                                     722            746          40         13.9          72.2       1.0X
-HOUR of interval                                    726            727           2         13.8          72.6       1.0X
-MINUTE of interval                                  734            737           4         13.6          73.4       1.0X
-SECOND of interval                                  780            781           1         12.8          78.0       1.0X
+cast to interval                                    910            912           2         11.0          91.0       1.0X
+YEAR of interval                                    893            896           4         11.2          89.3       1.0X
+MONTH of interval                                   892            905          16         11.2          89.2       1.0X
+DAY of interval                                     903            907           4         11.1          90.3       1.0X
+HOUR of interval                                    904            909           4         11.1          90.4       1.0X
+MINUTE of interval                                  905            910           8         11.1          90.5       1.0X
+SECOND of interval                                  991           1010          33         10.1          99.1       0.9X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Invoke date_part for interval:            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to interval                                    744            748           6         13.4          74.4       1.0X
-YEAR of interval                                    725            735          17         13.8          72.5       1.0X
-MONTH of interval                                   725            729           3         13.8          72.5       1.0X
-DAY of interval                                     719            721           3         13.9          71.9       1.0X
-HOUR of interval                                    724            726           2         13.8          72.4       1.0X
-MINUTE of interval                                  732            734           2         13.7          73.2       1.0X
-SECOND of interval                                  778            781           4         12.9          77.8       1.0X
+cast to interval                                    904            909           7         11.1          90.4       1.0X
+YEAR of interval                                    887            896          11         11.3          88.7       1.0X
+MONTH of interval                                   892            896           3         11.2          89.2       1.0X
+DAY of interval                                     903            906           4         11.1          90.3       1.0X
+HOUR of interval                                    902            904           1         11.1          90.2       1.0X
+MINUTE of interval                                  903            907           5         11.1          90.3       1.0X
+SECOND of interval                                  985           1013          30         10.2          98.5       0.9X
 

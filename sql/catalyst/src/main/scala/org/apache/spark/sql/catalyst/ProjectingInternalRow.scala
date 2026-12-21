@@ -38,6 +38,14 @@ case class ProjectingInternalRow(schema: StructType,
     this.row = row
   }
 
+  /**
+   * Returns a projection with the same schema whose field `i` reads input ordinal
+   * `ordinalMap(colOrdinals(i))` instead of `colOrdinals(i)`.
+   */
+  def remapOrdinals(ordinalMap: Int => Int): ProjectingInternalRow = {
+    ProjectingInternalRow(schema, colOrdinals.map(ordinalMap))
+  }
+
   override def setNullAt(i: Int): Unit = throw SparkUnsupportedOperationException()
 
   override def update(i: Int, value: Any): Unit = throw SparkUnsupportedOperationException()
@@ -93,16 +101,20 @@ case class ProjectingInternalRow(schema: StructType,
     row.getBinary(colOrdinals(ordinal))
   }
 
-  override def getGeography(ordinal: Int): GeographyVal = {
-    row.getGeography(colOrdinals(ordinal))
-  }
-
-  override def getGeometry(ordinal: Int): GeometryVal = {
-    row.getGeometry(colOrdinals(ordinal))
+  override def getBinaryView(ordinal: Int): BinaryView = {
+    row.getBinaryView(colOrdinals(ordinal))
   }
 
   override def getInterval(ordinal: Int): CalendarInterval = {
     row.getInterval(colOrdinals(ordinal))
+  }
+
+  override def getTimestampNTZNanos(ordinal: Int): TimestampNanosVal = {
+    row.getTimestampNTZNanos(colOrdinals(ordinal))
+  }
+
+  override def getTimestampLTZNanos(ordinal: Int): TimestampNanosVal = {
+    row.getTimestampLTZNanos(colOrdinals(ordinal))
   }
 
   override def getVariant(ordinal: Int): VariantVal = {

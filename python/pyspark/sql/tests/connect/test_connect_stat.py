@@ -17,16 +17,16 @@
 
 
 from pyspark.errors import PySparkTypeError, PySparkValueError
-from pyspark.testing.connectutils import should_test_connect
 from pyspark.sql.tests.connect.test_connect_basic import SparkConnectSQLTestCase
+from pyspark.testing.connectutils import should_test_connect
 
 if should_test_connect:
-    from pyspark.sql import functions as SF
-    from pyspark.sql.connect import functions as CF
     from pyspark.errors.exceptions.connect import (
         AnalysisException,
         SparkConnectException,
     )
+    from pyspark.sql import functions as SF
+    from pyspark.sql.connect import functions as CF
 
 
 class SparkConnectStatTests(SparkConnectSQLTestCase):
@@ -149,7 +149,7 @@ class SparkConnectStatTests(SparkConnectSQLTestCase):
             self.spark.read.table(self.tbl_name).filter("id > 3").randomSplit([1.0, 2.0, 3.0], 2)
         )
 
-        self.assertTrue(len(relations) == len(datasets))
+        self.assertEqual(len(relations), len(datasets))
         i = 0
         while i < len(relations):
             self.assert_eq(relations[i].toPandas(), datasets[i].toPandas())
@@ -214,13 +214,14 @@ class SparkConnectStatTests(SparkConnectSQLTestCase):
                 "arg_type": "int",
             },
         )
-        with self.assertRaises(ValueError) as context:
-            (self.connect.read.table(self.tbl_name2).stat.corr("col1", "col3", "spearman"),)
-            self.assertTrue(
-                "Currently only the calculation of the Pearson Correlation "
-                + "coefficient is supported."
-                in str(context.exception)
-            )
+        with self.assertRaises(PySparkValueError) as pe:
+            self.connect.read.table(self.tbl_name2).stat.corr("col1", "col3", "spearman")
+
+        self.check_error(
+            exception=pe.exception,
+            errorClass="VALUE_NOT_ALLOWED",
+            messageParameters={"arg_name": "method", "allowed_values": "['pearson']"},
+        )
 
     def test_stat_approx_quantile(self):
         # SPARK-41069: Test the stat.approxQuantile method
@@ -262,18 +263,19 @@ class SparkConnectStatTests(SparkConnectSQLTestCase):
                 "arg_type": "float",
             },
         )
-        with self.assertRaises(PySparkTypeError) as pe:
+        with self.assertRaises(PySparkValueError) as pe:
             self.connect.read.table(self.tbl_name2).stat.approxQuantile(
                 ["col1", "col3"], [-0.1], 0.1
             )
 
         self.check_error(
             exception=pe.exception,
-            errorClass="NOT_EXPECTED_TYPE",
+            errorClass="VALUE_OUT_OF_BOUNDS",
             messageParameters={
-                "expected_type": "list[float, int]",
                 "arg_name": "probabilities",
-                "arg_type": "float",
+                "lower_bound": "0",
+                "upper_bound": "1",
+                "actual": "-0.1",
             },
         )
         with self.assertRaises(PySparkTypeError) as pe:
@@ -549,7 +551,7 @@ class SparkConnectStatTests(SparkConnectSQLTestCase):
             exception=pe.exception,
             errorClass="NOT_EXPECTED_TYPE",
             messageParameters={
-                "expected_type": "bool, float, int or str",
+                "expected_type": "bool, date, Decimal, float, int, None or str",
                 "arg_name": "value",
                 "arg_type": "bytes",
             },

@@ -45,10 +45,11 @@ trait BaseGenericInternalRow extends InternalRow {
   override def getDecimal(ordinal: Int, precision: Int, scale: Int): Decimal = getAs(ordinal)
   override def getUTF8String(ordinal: Int): UTF8String = getAs(ordinal)
   override def getBinary(ordinal: Int): Array[Byte] = getAs(ordinal)
-  override def getGeography(ordinal: Int): GeographyVal = getAs(ordinal)
-  override def getGeometry(ordinal: Int): GeometryVal = getAs(ordinal)
+  override def getBinaryView(ordinal: Int): BinaryView = getAs(ordinal)
   override def getArray(ordinal: Int): ArrayData = getAs(ordinal)
   override def getInterval(ordinal: Int): CalendarInterval = getAs(ordinal)
+  override def getTimestampNTZNanos(ordinal: Int): TimestampNanosVal = getAs(ordinal)
+  override def getTimestampLTZNanos(ordinal: Int): TimestampNanosVal = getAs(ordinal)
   override def getVariant(ordinal: Int): VariantVal = getAs(ordinal)
   override def getMap(ordinal: Int): MapData = getAs(ordinal)
   override def getStruct(ordinal: Int, numFields: Int): InternalRow = getAs(ordinal)
@@ -112,12 +113,16 @@ trait BaseGenericInternalRow extends InternalRow {
               !java.util.Arrays.equals(b1, o2.asInstanceOf[Array[Byte]])) {
               return false
             }
-          case f1: Float if java.lang.Float.isNaN(f1) =>
-            if (!o2.isInstanceOf[Float] || ! java.lang.Float.isNaN(o2.asInstanceOf[Float])) {
+          // Compare same-type values by bits, as hashCode does, so that -0.0 and 0.0 are not equal.
+          // NaNs stay equal: floatToIntBits and doubleToLongBits map every NaN to one bit pattern.
+          case f1: Float if o2.isInstanceOf[Float] =>
+            if (java.lang.Float.floatToIntBits(f1) !=
+                java.lang.Float.floatToIntBits(o2.asInstanceOf[Float])) {
               return false
             }
-          case d1: Double if java.lang.Double.isNaN(d1) =>
-            if (!o2.isInstanceOf[Double] || ! java.lang.Double.isNaN(o2.asInstanceOf[Double])) {
+          case d1: Double if o2.isInstanceOf[Double] =>
+            if (java.lang.Double.doubleToLongBits(d1) !=
+                java.lang.Double.doubleToLongBits(o2.asInstanceOf[Double])) {
               return false
             }
           case _ => if (o1 != o2) {

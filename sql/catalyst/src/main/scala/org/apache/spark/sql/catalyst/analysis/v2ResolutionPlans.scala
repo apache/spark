@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, I
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.TableChange.ColumnPosition
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
-import org.apache.spark.sql.connector.catalog.procedures.Procedure
+import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, Procedure}
 import org.apache.spark.sql.types.{DataType, StructField}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
@@ -219,29 +219,48 @@ case class ResolvedFieldName(path: Seq[String], field: StructField) extends Fiel
 
 case class ResolvedFieldPosition(position: ColumnPosition) extends FieldPosition
 
+/**
+ * A resolved procedure that a CALL or DESCRIBE PROCEDURE refers to. Under a CALL,
+ * `BindProcedures` replaces a [[ResolvedProcedure]] with a [[ResolvedBoundProcedure]].
+ */
+sealed trait ProcedureReference extends LeafNodeWithoutStats {
+  def catalog: ProcedureCatalog
+  def ident: Identifier
+  override def output: Seq[Attribute] = Nil
+}
+
 case class ResolvedProcedure(
     catalog: ProcedureCatalog,
     ident: Identifier,
-    procedure: Procedure) extends LeafNodeWithoutStats {
-  override def output: Seq[Attribute] = Nil
-}
+    procedure: Procedure) extends ProcedureReference
+
+/**
+ * A procedure that `BindProcedures` has bound to the arguments of a CALL, or accepted as already
+ * bound, with the arguments rearranged to match its parameters. It is a separate node from
+ * [[ResolvedProcedure]] because a procedure may implement both `UnboundProcedure` and
+ * `BoundProcedure`, so its type does not show whether it was bound.
+ */
+case class ResolvedBoundProcedure(
+    catalog: ProcedureCatalog,
+    ident: Identifier,
+    procedure: BoundProcedure) extends ProcedureReference
 
 /**
  * A plan containing a resolved persistent view.
  *
- * `info` is the typed v2 [[org.apache.spark.sql.connector.catalog.ViewInfo]] payload for the
+ * `info` is the typed v2 [[org.apache.spark.sql.connector.catalog.View]] payload for the
  * view. Session-catalog (v1) views are surfaced through the same channel via
- * [[org.apache.spark.sql.connector.catalog.V1ViewInfo]], which extends `ViewInfo` and wraps
+ * [[org.apache.spark.sql.connector.catalog.V1View]], which extends `View` and wraps
  * the original [[CatalogTable]] -- mirroring the way
  * [[org.apache.spark.sql.connector.catalog.V1Table]] exposes a v1 `CatalogTable` through the
  * v2 [[org.apache.spark.sql.connector.catalog.Table]] surface for `ResolvedTable`. v1-only
  * paths (e.g. `DescribeTableCommand`, `ShowCreateTableCommand`) recover the original
- * `CatalogTable` by pattern-matching `info` against `V1ViewInfo`.
+ * `CatalogTable` by pattern-matching `info` against `V1View`.
  */
 case class ResolvedPersistentView(
     catalog: CatalogPlugin,
     identifier: Identifier,
-    info: org.apache.spark.sql.connector.catalog.ViewInfo)
+    info: org.apache.spark.sql.connector.catalog.View)
   extends LeafNodeWithoutStats {
   // Surface the view's schema as `output` so `ResolveReferences` can resolve column references
   // against it (e.g. `DescribeColumn(ResolvedPersistentView, UnresolvedAttribute, ...)`). The
@@ -252,7 +271,7 @@ case class ResolvedPersistentView(
     toAttributes(CharVarcharUtils.replaceCharVarcharWithStringInSchema(info.schema))
 
   // Render `info` in plan-tree output as the qualified view name. The default case-class
-  // `toString` would format `info` via `Object.toString`, which produces `V1ViewInfo@<hash>`
+  // `toString` would format `info` via `Object.toString`, which produces `V1View@<hash>`
   // for the v1 leg and a similarly opaque hash for the v2 leg -- non-deterministic and useless
   // in EXPLAIN / golden file output. Replace it with the multi-part `catalog.namespace.name`
   // form so EXPLAIN, plan-tree dumps, and `SQLQueryTestSuite` golden files remain stable.

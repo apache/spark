@@ -19,8 +19,6 @@ package org.apache.spark.sql.connector
 
 import java.util.Collections
 
-import org.scalatest.BeforeAndAfterEach
-
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.Inline
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -30,6 +28,7 @@ import org.apache.spark.sql.connector.catalog.{
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
+import org.apache.spark.tags.DataSourceV2Test
 
 /**
  * Plan-shape tests for the streaming arm of
@@ -46,9 +45,8 @@ import org.apache.spark.sql.types.LongType
  *     -> [Project (update relabel)]
  *     -> Project (drop helper columns)
  */
-class ResolveChangelogTableStreamingPostProcessingSuite
-    extends SharedSparkSession
-    with BeforeAndAfterEach {
+@DataSourceV2Test
+class ResolveChangelogTableStreamingPostProcessingSuite extends SharedSparkSession {
 
   private val catalogName = "cdc_streaming_pp"
   private val testTableName = "events"

@@ -2,45 +2,45 @@
 Dataset Benchmark
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 back-to-back map long:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-RDD                                                6666           6681          21         15.0          66.7       1.0X
-DataFrame                                          1191           1248          81         84.0          11.9       5.6X
-Dataset                                            1894           1934          57         52.8          18.9       3.5X
+RDD                                                6476           6555         111         15.4          64.8       1.0X
+DataFrame                                          1143           1155          18         87.5          11.4       5.7X
+Dataset                                            1646           1650           7         60.8          16.5       3.9X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 back-to-back map:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-RDD                                                7499           7585         121         13.3          75.0       1.0X
-DataFrame                                          2457           2470          18         40.7          24.6       3.1X
-Dataset                                            7231           7239          11         13.8          72.3       1.0X
+RDD                                                7453           7464          15         13.4          74.5       1.0X
+DataFrame                                          2395           2421          37         41.8          23.9       3.1X
+Dataset                                            6429           6459          43         15.6          64.3       1.2X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 back-to-back filter Long:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-RDD                                                4371           4412          58         22.9          43.7       1.0X
-DataFrame                                           819            872          70        122.1           8.2       5.3X
-Dataset                                            1633           1639           8         61.2          16.3       2.7X
+RDD                                                4316           4480         232         23.2          43.2       1.0X
+DataFrame                                           642            668          22        155.7           6.4       6.7X
+Dataset                                            1629           1631           2         61.4          16.3       2.6X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 back-to-back filter:                      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-RDD                                                1990           2035          64         50.3          19.9       1.0X
-DataFrame                                           117            130          12        855.6           1.2      17.0X
-Dataset                                            2133           2151          26         46.9          21.3       0.9X
+RDD                                                1915           1932          24         52.2          19.1       1.0X
+DataFrame                                           118            129           9        844.4           1.2      16.2X
+Dataset                                            2147           2194          67         46.6          21.5       0.9X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 aggregate:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-RDD sum                                            1228           1235          10         81.4          12.3       1.0X
-DataFrame sum                                        73             88          12       1362.2           0.7      16.7X
-Dataset sum using Aggregator                       1569           1574           8         63.7          15.7       0.8X
-Dataset complex Aggregator                         4644           4679          49         21.5          46.4       0.3X
+RDD sum                                            1247           1256          12         80.2          12.5       1.0X
+DataFrame sum                                        61             76          10       1637.7           0.6      20.4X
+Dataset sum using Aggregator                       1636           1638           3         61.1          16.4       0.8X
+Dataset complex Aggregator                         4402           4527         176         22.7          44.0       0.3X
 
 

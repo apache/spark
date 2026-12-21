@@ -2,147 +2,147 @@
 aggregate without grouping
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 agg w/o group:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-agg w/o group wholestage off                      43452          45977        3571         48.3          20.7       1.0X
-agg w/o group wholestage on                        2959           2964           4        708.7           1.4      14.7X
+agg w/o group wholestage off                      32985          35277        3241         63.6          15.7       1.0X
+agg w/o group wholestage on                        1552           1567          14       1351.0           0.7      21.2X
 
 
 ================================================================================================
 stat functions
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 stddev:                                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-stddev wholestage off                              4555           4573          26         23.0          43.4       1.0X
-stddev wholestage on                                849            856           6        123.5           8.1       5.4X
+stddev wholestage off                              3877           3880           4         27.0          37.0       1.0X
+stddev wholestage on                                983            988           4        106.6           9.4       3.9X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 kurtosis:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-kurtosis wholestage off                           27341          27358          24          3.8         260.7       1.0X
-kurtosis wholestage on                              947            951           6        110.8           9.0      28.9X
+kurtosis wholestage off                           21697          21784         122          4.8         206.9       1.0X
+kurtosis wholestage on                             1004           1008           3        104.5           9.6      21.6X
 
 
 ================================================================================================
 aggregate with linear keys
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Aggregate w keys:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-codegen = F                                        7630           8038         577         11.0          91.0       1.0X
-codegen = T, hashmap = F                           4040           4076          44         20.8          48.2       1.9X
-codegen = T, row-based hashmap = T                 1139           1179          67         73.7          13.6       6.7X
-codegen = T, vectorized hashmap = T                 781            786           5        107.4           9.3       9.8X
+codegen = F                                        7157           7330         244         11.7          85.3       1.0X
+codegen = T, hashmap = F                           4287           4355         101         19.6          51.1       1.7X
+codegen = T, row-based hashmap = T                 4237           4286          43         19.8          50.5       1.7X
+codegen = T, vectorized hashmap = T                4227           4241          13         19.8          50.4       1.7X
 
 
 ================================================================================================
 aggregate with randomized keys
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Aggregate w keys:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-codegen = F                                        6300           6378         111         13.3          75.1       1.0X
-codegen = T, hashmap = F                           3752           3810          51         22.4          44.7       1.7X
-codegen = T, row-based hashmap = T                 1712           1719           5         49.0          20.4       3.7X
-codegen = T, vectorized hashmap = T                1179           1209          17         71.2          14.1       5.3X
+codegen = F                                        8269           8271           3         10.1          98.6       1.0X
+codegen = T, hashmap = F                           5084           5127          54         16.5          60.6       1.6X
+codegen = T, row-based hashmap = T                 5048           5126         105         16.6          60.2       1.6X
+codegen = T, vectorized hashmap = T                5087           5096           8         16.5          60.6       1.6X
 
 
 ================================================================================================
 aggregate with string key
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Aggregate w string key:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-codegen = F                                        2182           2239          81          9.6         104.0       1.0X
-codegen = T, hashmap = F                           1300           1308          11         16.1          62.0       1.7X
-codegen = T, row-based hashmap = T                  950            958           7         22.1          45.3       2.3X
-codegen = T, vectorized hashmap = T                 800            805           4         26.2          38.2       2.7X
+codegen = F                                        2184           2184           1          9.6         104.1       1.0X
+codegen = T, hashmap = F                           1475           1479           5         14.2          70.3       1.5X
+codegen = T, row-based hashmap = T                 1472           1483          10         14.2          70.2       1.5X
+codegen = T, vectorized hashmap = T                1463           1475           8         14.3          69.8       1.5X
 
 
 ================================================================================================
 aggregate with decimal key
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Aggregate w decimal key:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-codegen = F                                        2547           2647         142          8.2         121.4       1.0X
-codegen = T, hashmap = F                           1499           1525          36         14.0          71.5       1.7X
-codegen = T, row-based hashmap = T                  521            534          17         40.2          24.9       4.9X
-codegen = T, vectorized hashmap = T                 320            324           2         65.5          15.3       8.0X
+codegen = F                                        2100           2136          51         10.0         100.2       1.0X
+codegen = T, hashmap = F                           1349           1351           4         15.5          64.3       1.6X
+codegen = T, row-based hashmap = T                 1355           1357           4         15.5          64.6       1.6X
+codegen = T, vectorized hashmap = T                1338           1343           8         15.7          63.8       1.6X
 
 
 ================================================================================================
 aggregate with multiple key types
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Aggregate w multiple keys:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-codegen = F                                        4153           4206          74          5.0         198.1       1.0X
-codegen = T, hashmap = F                           1962           1982          29         10.7          93.5       2.1X
-codegen = T, row-based hashmap = T                 1606           1621          21         13.1          76.6       2.6X
-codegen = T, vectorized hashmap = T                1528           1528           0         13.7          72.8       2.7X
+codegen = F                                        4391           4395           5          4.8         209.4       1.0X
+codegen = T, hashmap = F                           2318           2330          18          9.0         110.5       1.9X
+codegen = T, row-based hashmap = T                 1654           1703          70         12.7          78.9       2.7X
+codegen = T, vectorized hashmap = T                1485           1500          22         14.1          70.8       3.0X
 
 
 ================================================================================================
 max function bytecode size of wholestagecodegen
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 max function bytecode size:               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-codegen = F                                         408            428          33          1.6         622.9       1.0X
-codegen = T, hugeMethodLimit = 10000                131            144          14          5.0         199.9       3.1X
-codegen = T, hugeMethodLimit = 1500                 129            139          11          5.1         197.0       3.2X
+codegen = F                                         350            381          23          1.9         533.5       1.0X
+codegen = T, hugeMethodLimit = 10000                136            160          18          4.8         207.3       2.6X
+codegen = T, hugeMethodLimit = 1500                 130            141           8          5.1         197.7       2.7X
 
 
 ================================================================================================
 cube
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 cube:                                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cube wholestage off                                1781           1814          46          2.9         339.8       1.0X
-cube wholestage on                                  909            921          10          5.8         173.3       2.0X
+cube wholestage off                                2706           2719          18          1.9         516.1       1.0X
+cube wholestage on                                 1034           1065          36          5.1         197.2       2.6X
 
 
 ================================================================================================
 hash and BytesToBytesMap
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 BytesToBytesMap:                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-UnsafeRowhash                                       116            116           0        181.5           5.5       1.0X
-murmur3 hash                                         47             47           0        447.7           2.2       2.5X
-fast hash                                            39             40           0        531.3           1.9       2.9X
-arrayEqual                                          121            121           0        173.3           5.8       1.0X
-Java HashMap (Long)                                  67             82          11        314.5           3.2       1.7X
-Java HashMap (two ints)                              83             86           3        252.7           4.0       1.4X
-Java HashMap (UnsafeRow)                            471            472           1         44.5          22.5       0.2X
-LongToUnsafeRowMap (opt=false)                      361            361           1         58.1          17.2       0.3X
-LongToUnsafeRowMap (opt=true)                        63             67           5        332.2           3.0       1.8X
-BytesToBytesMap (off Heap)                          437            443           5         48.0          20.8       0.3X
-BytesToBytesMap (on Heap)                           450            454           4         46.6          21.4       0.3X
-Aggregate HashMap                                    40             40           0        522.2           1.9       2.9X
+UnsafeRowhash                                       157            157           0        133.9           7.5       1.0X
+murmur3 hash                                         55             55           1        384.2           2.6       2.9X
+fast hash                                            24             24           1        882.0           1.1       6.6X
+arrayEqual                                          137            137           0        153.1           6.5       1.1X
+Java HashMap (Long)                                  59             88          35        354.3           2.8       2.6X
+Java HashMap (two ints)                              74             77           2        283.4           3.5       2.1X
+Java HashMap (UnsafeRow)                            534            542           8         39.3          25.5       0.3X
+LongToUnsafeRowMap (opt=false)                      344            347           7         61.0          16.4       0.5X
+LongToUnsafeRowMap (opt=true)                        60             61           1        348.4           2.9       2.6X
+BytesToBytesMap (off Heap)                          478            489           8         43.9          22.8       0.3X
+BytesToBytesMap (on Heap)                           496            500           4         42.3          23.7       0.3X
+Aggregate HashMap                                    49             50           0        424.0           2.4       3.2X
 
 

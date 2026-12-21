@@ -24,11 +24,11 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{StringType, StructType}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, MetadataBuilder, StringType, StructType, TimestampType}
 
 class ColumnPruningSuite extends PlanTest {
 
@@ -38,6 +38,39 @@ class ColumnPruningSuite extends PlanTest {
       ColumnPruning,
       RemoveNoopOperators,
       CollapseProject) :: Nil
+  }
+
+  test("Column pruning for an external lookup join keeps the lookup columns its parent reads") {
+    val stream = LocalRelation($"id".int, $"label".string)
+    val lookup = LocalRelation($"key".int, $"value".string, $"extra".string)
+    val Seq(streamId, label) = stream.output
+    val Seq(lookupKey, value, _) = lookup.output
+    val condition = Some(streamId === lookupKey)
+    val noCache =
+      ExternalLookupCacheOptions(enabled = false, maxBytes = 1, ttlMillis = 0)
+    val join = ExternalLookupJoin(stream, lookup, Inner, condition, noCache, lookup.output)
+
+    val optimized = Optimize.execute(Project(Seq(label, value), join))
+    val correctAnswer = Project(Seq(label, value),
+      ExternalLookupJoin(stream, Project(Seq(lookupKey, value), lookup), Inner, condition,
+        noCache, Seq(value)))
+    comparePlans(optimized, correctAnswer)
+  }
+
+  test("Column pruning for an external lookup semi or anti join keeps no lookup column") {
+    val stream = LocalRelation($"id".int, $"label".string)
+    val lookup = LocalRelation($"key".int, $"value".string)
+    val streamId = stream.output.head
+    val lookupKey = lookup.output.head
+    val condition = Some(streamId === lookupKey)
+    val noCache =
+      ExternalLookupCacheOptions(enabled = false, maxBytes = 1, ttlMillis = 0)
+    Seq(LeftSemi, LeftAnti).foreach { joinType =>
+      val join = ExternalLookupJoin(stream, lookup, joinType, condition, noCache, lookup.output)
+      val correctAnswer = ExternalLookupJoin(
+        stream, Project(Seq(lookupKey), lookup), joinType, condition, noCache, Seq.empty)
+      comparePlans(Optimize.execute(join), correctAnswer)
+    }
   }
 
   test("Column pruning for Generate when Generate.unrequiredChildIndex = child.output") {
@@ -55,6 +88,36 @@ class ColumnPruningSuite extends PlanTest {
       input
         .select($"c")
         .generate(Explode($"c"), outputNames = "explode" :: Nil)
+        .analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
+  test("Column pruning for Generate computes the pass-through positions for the pruned child") {
+    // The generator no longer reads `arr`, as after FoldablePropagation, but the pass-through
+    // positions of the Generate still leave `arr` out. The Project reads the whole output.
+    val input = LocalRelation($"arr".array(IntegerType), $"k".int)
+    val generator = Explode(CreateArray(Seq(Literal(1), Literal(2))))
+    val query =
+      input
+        .generate(generator, unrequiredChildIndex = Seq(0), outputNames = "x" :: Nil)
+        .select($"k", $"x")
+        .analyze
+
+    // One pass of the rule prunes `arr` and computes the positions for the pruned child, so the
+    // Generate still passes `k` through. A later pass must not be needed to repair them.
+    val pruned = ColumnPruning(query)
+    val generate = pruned.collectFirst { case g: Generate => g }.get
+    assert(generate.child.output.map(_.name) == Seq("k"))
+    assert(generate.requiredChildOutput.map(_.name) == Seq("k"))
+    assert(pruned.missingInput.isEmpty)
+
+    val optimized = Optimize.execute(query)
+
+    val correctAnswer =
+      input
+        .select($"k")
+        .generate(generator, outputNames = "x" :: Nil)
         .analyze
 
     comparePlans(optimized, correctAnswer)
@@ -403,6 +466,208 @@ class ColumnPruningSuite extends PlanTest {
     comparePlans(Optimize.execute(query), expected)
   }
 
+  private def watermarkedJoinInputs(): (LocalRelation, LocalRelation) = {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000L).build()
+    val left = LocalRelation(
+      $"leftKey".int,
+      AttributeReference("leftTime", TimestampType, metadata = metadata)(),
+      $"leftExtra".int).copy(isStreaming = true)
+    val right = LocalRelation(
+      $"rightKey".int,
+      AttributeReference("rightTime", TimestampType, metadata = metadata)(),
+      $"rightExtra".int).copy(isStreaming = true)
+    (left, right)
+  }
+
+  test("SPARK-60850: stream-stream join retains event time during column pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val join = Join(left, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    val query = Project(Seq(left.output.head), join)
+
+    Seq(false, true).foreach { enabled =>
+      withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> enabled.toString) {
+        val kept = if (enabled) 2 else 1
+        val expected = Project(Seq(left.output.head), join.copy(
+          left = Project(left.output.take(kept), left),
+          right = Project(right.output.take(kept), right)))
+        comparePlans(Optimize.execute(query), expected)
+        assert(!join.references.exists(_.metadata.contains(EventTimeWatermark.delayKey)))
+      }
+    }
+  }
+
+  test("SPARK-60850: left-semi right-input pruning retains event time") {
+    val (left, right) = watermarkedJoinInputs()
+    val join = Join(left, right, LeftSemi,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    Seq(false, true).foreach { enabled =>
+      withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> enabled.toString) {
+        val kept = if (enabled) 2 else 1
+        comparePlans(Optimize.execute(join),
+          join.copy(right = Project(right.output.take(kept), right)))
+      }
+    }
+  }
+
+  test("SPARK-60850: batch and stream-static joins keep their original pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      Seq((false, false), (true, false), (false, true)).foreach {
+        case (leftStreaming, rightStreaming) =>
+          val leftInput = left.copy(isStreaming = leftStreaming)
+          val rightInput = right.copy(isStreaming = rightStreaming)
+          val join = Join(leftInput, rightInput, Inner,
+            Some(left.output.head === right.output.head), JoinHint.NONE)
+          val query = Project(Seq(left.output.head), join)
+          val expected = Project(Seq(left.output.head), join.copy(
+            left = Project(left.output.take(1), leftInput),
+            right = Project(right.output.take(1), rightInput)))
+          comparePlans(Optimize.execute(query), expected)
+      }
+    }
+  }
+
+  test("SPARK-60850: actual event-time references are retained in either mode") {
+    val (left, right) = watermarkedJoinInputs()
+    val equality = left.output.head === right.output.head
+    val condition = equality && (left.output(1) > right.output(1))
+    Seq(false, true).foreach { enabled =>
+      withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> enabled.toString) {
+        Seq(
+          (Some(condition), Seq(left.output.head)),
+          (Some(equality), Seq(left.output(1), right.output(1)))).foreach {
+          case (joinCondition, output) =>
+            val join = Join(left, right, Inner, joinCondition, JoinHint.NONE)
+            val expected = Project(output, join.copy(
+              left = Project(left.output.take(2), left),
+              right = Project(right.output.take(2), right)))
+            comparePlans(Optimize.execute(Project(output, join)), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-60850: event-time aliases survive repeated column pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val aliased = Project(Seq(left.output.head, Alias(left.output(1), "aliasedTime")(),
+      left.output(2)), left)
+    val join = Join(aliased, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(Project(Seq(left.output.head), join))
+      val optimizedJoin = optimized.collectFirst { case join: Join => join }.get
+      assert(optimizedJoin.left.output.map(_.name) == Seq("leftKey", "aliasedTime"))
+      assert(optimizedJoin.right.output.map(_.name) == Seq("rightKey", "rightTime"))
+      comparePlans(Optimize.execute(optimized), optimized)
+    }
+  }
+
+  test("SPARK-60850: column pruning does not resurrect explicitly removed event time") {
+    val (left, right) = watermarkedJoinInputs()
+    val projected = Project(Seq(left.output.head, left.output(2)), left)
+    val join = Join(projected, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(Project(Seq(left.output.head), join))
+      val optimizedJoin = optimized.collectFirst { case join: Join => join }.get
+      assert(optimizedJoin.left.output == left.output.take(1))
+      assert(optimizedJoin.right.output == right.output.take(2))
+    }
+  }
+
+  test("SPARK-60850: chained joins keep legacy pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val third = right.newInstance()
+    val first = Join(left, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    val projected = Project(left.output.take(2), first)
+    val second = Join(projected, third, Inner,
+      Some(left.output.head === third.output.head), JoinHint.NONE)
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(Project(Seq(left.output.head), second))
+      val joins = optimized.collect { case join: Join => join }
+      assert(joins.size == 2)
+      joins.flatMap(_.children).foreach { input =>
+        assert(!input.output.exists(_.metadata.contains(EventTimeWatermark.delayKey)))
+        assert(!input.output.exists(_.name.endsWith("Extra")))
+      }
+      comparePlans(Optimize.execute(optimized), optimized)
+    }
+  }
+
+  test("SPARK-60850: join followed by aggregation keeps legacy pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val join = Join(left, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    val aggregate = Aggregate(Seq(left.output.head), Seq(left.output.head), join)
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(aggregate)
+      val optimizedJoin = optimized.collectFirst { case j: Join => j }.get
+      assert(optimizedJoin.left.output == Seq(left.output.head))
+      assert(optimizedJoin.right.output == Seq(right.output.head))
+    }
+  }
+
+  test("SPARK-60850: joins with residual predicates keep legacy pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val condition = (left.output.head === right.output.head) &&
+      (left.output(2) > right.output(2))
+    val join = Join(left, right, Inner, Some(condition), JoinHint.NONE)
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(Project(Seq(left.output.head), join))
+      val optimizedJoin = optimized.collectFirst { case j: Join => j }.get
+      assert(optimizedJoin.left.output == Seq(left.output.head, left.output(2)))
+      assert(optimizedJoin.right.output == Seq(right.output.head, right.output(2)))
+    }
+  }
+
+  test("SPARK-60850: materialized CTE joins keep legacy pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val join = Join(left, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    val definition = CTERelationDef(Project(Seq(left.output.head), join),
+      materialized = Some(true))
+    val ref = CTERelationRef(definition.id, true, definition.output, isStreaming = true)
+    val query = WithCTE(Project(Seq(ref.output.head), ref), Seq(definition))
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(query)
+      val optimizedJoin = optimized.collectFirst { case j: Join => j }.get
+      assert(optimizedJoin.left.output == Seq(left.output.head))
+      assert(optimizedJoin.right.output == Seq(right.output.head))
+    }
+  }
+
+  test("SPARK-60850: ambiguous event-time inputs keep legacy pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val otherTime = AttributeReference("otherTime", TimestampType,
+      metadata = left.output(1).metadata)()
+    val ambiguous = left.copy(output = left.output :+ otherTime)
+    val join = Join(ambiguous, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(Project(Seq(left.output.head), join))
+      val optimizedJoin = optimized.collectFirst { case join: Join => join }.get
+      assert(optimizedJoin.left.output == left.output.take(1))
+      assert(optimizedJoin.right.output == right.output.take(1))
+    }
+  }
+
+  test("SPARK-60850: window-valued event time keeps legacy pruning") {
+    val (left, right) = watermarkedJoinInputs()
+    val windowType = new StructType().add("start", TimestampType).add("end", TimestampType)
+    val window = AttributeReference("window", windowType, metadata = left.output(1).metadata)()
+    val windowed = left.copy(output = Seq(left.output.head, window, left.output(2)))
+    val join = Join(windowed, right, Inner,
+      Some(left.output.head === right.output.head), JoinHint.NONE)
+    withSQLConf(SQLConf.STREAMING_JOIN_PRESERVE_EVENT_TIME_COLUMNS.key -> "true") {
+      val optimized = Optimize.execute(Project(Seq(left.output.head), join))
+      val optimizedJoin = optimized.collectFirst { case join: Join => join }.get
+      assert(optimizedJoin.left.output == left.output.take(1))
+      assert(optimizedJoin.right.output == right.output.take(1))
+    }
+  }
+
   test("Remove redundant projects in column pruning rule") {
     val input = LocalRelation($"key".int, $"value".string)
 
@@ -481,5 +746,34 @@ class ColumnPruningSuite extends PlanTest {
     val correctAnswer = relation.select($"a", $"c")
 
     comparePlans(CustomOptimize.execute(originalQuery.analyze), correctAnswer.analyze)
+  }
+
+  test("Column pruning for BinBy") {
+    // Two range inputs, one DISTRIBUTE column, one unused pass-through.
+    val tsStart = AttributeReference("ts_start", TimestampType, nullable = false)()
+    val tsEnd = AttributeReference("ts_end", TimestampType, nullable = false)()
+    val value = AttributeReference("value", DoubleType, nullable = false)()
+    val label = AttributeReference("label", StringType, nullable = true)()
+    val relation = LocalRelation(tsStart, tsEnd, value, label)
+
+    // Produced attributes: scaled DISTRIBUTE column + three appended columns.
+    val scaledValue = AttributeReference("value", DoubleType, nullable = true)()
+    val binStart = AttributeReference("bin_start", TimestampType, nullable = true)()
+    val binEnd = AttributeReference("bin_end", TimestampType, nullable = true)()
+    val binRatio = AttributeReference("bin_distribute_ratio", DoubleType, nullable = true)()
+
+    val query = relation
+      .binBy(tsStart, tsEnd, Seq(value), Seq(scaledValue), Seq(binStart, binEnd, binRatio))
+      .select(binStart)
+
+    val optimized = Optimize.execute(query)
+
+    // `label` is pruned from the child; the range and DISTRIBUTE inputs the kernel reads stay.
+    val correctAnswer = relation
+      .select(tsStart, tsEnd, value)
+      .binBy(tsStart, tsEnd, Seq(value), Seq(scaledValue), Seq(binStart, binEnd, binRatio))
+      .select(binStart)
+
+    comparePlans(optimized, correctAnswer, checkAnalysis = false)
   }
 }

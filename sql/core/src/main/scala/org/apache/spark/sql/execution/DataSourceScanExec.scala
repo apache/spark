@@ -28,8 +28,9 @@ import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow, TableIdent
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, UnknownPartitioning}
-import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap}
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, SinglePartition, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.util.{truncatedString, CaseInsensitiveMap, CharVarcharReadMode, CharVarcharReadNormalization}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution
@@ -115,7 +116,9 @@ case class RowDataSourceScanExec(
     rdd: RDD[InternalRow],
     @transient relation: BaseRelation,
     @transient stream: Option[SparkDataStream],
-    tableIdentifier: Option[TableIdentifier])
+    tableIdentifier: Option[TableIdentifier],
+    // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
+    normalization: Option[CharVarcharReadNormalization] = None)
   extends DataSourceScanExec with InputRDDCodegen {
 
   override lazy val metrics: Map[String, SQLMetric] = {
@@ -140,23 +143,47 @@ case class RowDataSourceScanExec(
     })
   }
 
+  // The rows of `rdd` with their CHAR/VARCHAR values normalized, see `normalization`. The
+  // projection is not thread-safe, so it is created per partition.
+  private lazy val normalizedRdd: RDD[InternalRow] = normalization match {
+    case Some(norm) =>
+      val scanOutput = output
+      rdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val projection = norm.rowProjection(scanOutput)
+        projection.initialize(index)
+        iter.map(row => projection(row): InternalRow)
+      }
+    case None => rdd
+  }
+
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
 
-    rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-      val proj = UnsafeProjection.create(schema)
-      proj.initialize(index)
-      iter.map( r => {
-        numOutputRows += 1
-        proj(r)
-      })
+    // The projection of the normalization returns UnsafeRows already.
+    if (normalization.isDefined) {
+      normalizedRdd.mapPartitionsInternal { iter =>
+        iter.map { r =>
+          numOutputRows += 1
+          r
+        }
+      }
+    } else {
+      normalizedRdd.mapPartitionsWithIndexInternal { (index, iter) =>
+        val proj = UnsafeProjection.create(schema)
+        proj.initialize(index)
+        iter.map( r => {
+          numOutputRows += 1
+          proj(r)
+        })
+      }
     }
   }
 
-  // Input can be InternalRow, has to be turned into UnsafeRows.
-  override protected val createUnsafeProjection: Boolean = true
+  // Input can be InternalRow, has to be turned into UnsafeRows, unless the normalization
+  // returns UnsafeRows already.
+  override protected val createUnsafeProjection: Boolean = normalization.isEmpty
 
-  override def inputRDD: RDD[InternalRow] = rdd
+  override def inputRDD: RDD[InternalRow] = normalizedRdd
 
   private def seqToString(seq: Seq[Any]): String = seq.mkString("[", ", ", "]")
 
@@ -204,6 +231,11 @@ case class RowDataSourceScanExec(
 
     Map("ReadSchema" -> requiredSchema.catalogString,
       "PushedFilters" -> pushedFilters) ++
+      // Only for a scan that normalizes CHAR/VARCHAR values, which has no projection to show it.
+      normalization.map { norm =>
+        "ReadSideNormalization" ->
+          s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
+      } ++
       pushedDownOperators.aggregation.fold(Map[String, String]()) { v =>
         Map("PushedAggregates" -> seqToString(
           v.aggregateExpressions.map(_.describe()).toImmutableArraySeq),
@@ -303,9 +335,29 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
 
   // Filters on non-partition columns.
   def dataFilters: Seq[Expression]
-  // Disable bucketed scan based on physical query plan, see rule
-  // [[DisableUnnecessaryBucketedScan]] for details.
+  // Filters the storage layer evaluates to skip reading the other columns of the rows they reject,
+  // see `FileFormat.buildReaderWithStorageFilters`. Their subqueries are materialized on the
+  // driver while the RDD is built.
+  def storageFilters: Seq[Expression] = Nil
+
+  // The normalization of the CHAR/VARCHAR values that the scan returns, if any.
+  def normalization: Option[CharVarcharReadNormalization] = None
+
+  // Post-scan guards that a scan returning rows evaluates on raw columns before it normalizes,
+  // which can fail, e.g. on an overlength string or a duplicate map key, so that it does not
+  // normalize the rows they reject. A batch scan ignores them; for top-level padding, which
+  // cannot fail, they only spare a row scan from padding those rows. Whether a scan returns
+  // batches does not depend on them.
+  def preNormalizationFilters: Seq[Expression] = Nil
+  // Whether this scan's bucketing is disabled. The flag is frozen at planning:
+  // FileSourceStrategy sets it from `spark.sql.sources.bucketing.enabled` and where the scan
+  // normalizes a bucket column (SPARK-62526). DisableUnnecessaryBucketedScan may later disable a
+  // scan the query plan does not need bucketed (see that rule). `bucketedScan` no longer reads
+  // the live config, so a caller that builds a scan directly must set this from the config; the
+  // `false` default means bucketed whatever the live config.
   def disableBucketedScan: Boolean
+  // The output attributes whose values the scan normalizes, see [[CharVarcharReadNormalization]].
+  def normalizedAttributeIds: Set[ExprId] = Set.empty
   // Bucket ids for bucket pruning.
   def optionalBucketSet: Option[BitSet]
   // Number of coalesced buckets.
@@ -320,6 +372,34 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   def requiredSchema: StructType
   // Identifier for the table in the metastore.
   def tableIdentifier: Option[TableIdentifier]
+  // When true, the `MarkSingleTaskExecution` optimizer rule has marked this scan's plan shape as a
+  // candidate for single-task execution. The scan is only actually executed in a single task when
+  // it additionally passes the file count and size thresholds (see `useSingleTaskExecution`).
+  def markedForSingleTaskExecution: Boolean
+
+  /**
+   * Whether this file scan should run in a single task, reporting a `SinglePartition` output
+   * partitioning so that a following shuffle can be elided. This is true when the plan shape was
+   * marked eligible by the optimizer and the statically-selected files fall within the configured
+   * count and size bounds. Bucketed scans are excluded: they report a `HashPartitioning` over the
+   * bucket columns, which coalescing to a single partition would invalidate. It relies on
+   * `selectedPartitions`, so it must not be evaluated before the scan's file listing is available.
+   */
+  lazy val useSingleTaskExecution: Boolean = {
+    if (!markedForSingleTaskExecution || bucketedScan) {
+      false
+    } else {
+      val sqlConf = getSqlConf(relation.sparkSession)
+      val minNumFiles = sqlConf.getConf(SQLConf.SINGLE_TASK_EXECUTION_MIN_NUM_FILES)
+      val maxNumFiles = sqlConf.getConf(SQLConf.SINGLE_TASK_EXECUTION_MAX_NUM_FILES)
+      val minNumBytes = sqlConf.getConf(SQLConf.SINGLE_TASK_EXECUTION_MIN_NUM_BYTES)
+      val maxPartitionBytes = sqlConf.getConf(SQLConf.FILES_MAX_PARTITION_BYTES)
+      val numFiles = selectedPartitions.totalNumberOfFiles
+      val numBytes = selectedPartitions.totalFileSize
+      numFiles >= minNumFiles && numFiles <= maxNumFiles &&
+        numBytes >= minNumBytes && numBytes <= maxPartitionBytes
+    }
+  }
 
 
   lazy val fileConstantMetadataColumns: Seq[AttributeReference] = output.collect {
@@ -361,7 +441,7 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
     SQLMetrics.postDriverMetricUpdates(sparkContext, executionId, driverMetrics.values.toSeq)
   }
 
-  private def isDynamicPruningFilter(e: Expression): Boolean =
+  protected def isDynamicPruningFilter(e: Expression): Boolean =
     e.exists(_.isInstanceOf[PlanExpression[_]])
 
 
@@ -418,8 +498,13 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
 
   // exposed for testing
   lazy val bucketedScan: Boolean = {
-    if (getSqlConf(relation.sparkSession).bucketingEnabled && relation.bucketSpec.isDefined
-      && !disableBucketedScan) {
+    // The bucketing decision is frozen into `disableBucketedScan` at planning: FileSourceStrategy
+    // sets it from `spark.sql.sources.bucketing.enabled` (true when bucketing is off and the scan
+    // reads every bucket column) and where the scan normalizes a bucket column (SPARK-62526), so a
+    // scan rebuilt after planning (the copy PlanAdaptiveDynamicPruningFilters makes at AQE stage
+    // creation) keeps the decision the plan was built with instead of re-reading the live config
+    // (SPARK-60610).
+    if (relation.bucketSpec.isDefined && !disableBucketedScan) {
       val spec = relation.bucketSpec.get
       val bucketColumns = spec.bucketColumnNames.flatMap(n => toAttribute(n))
       bucketColumns.size == spec.bucketColumnNames.size
@@ -452,8 +537,10 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
       val bucketColumns = spec.bucketColumnNames.flatMap(n => toAttribute(n))
       val numPartitions = optionalNumCoalescedBuckets.getOrElse(spec.numBuckets)
       val partitioning = HashPartitioning(bucketColumns, numPartitions)
-      val sortColumns =
-        spec.sortColumnNames.map(x => toAttribute(x)).takeWhile(x => x.isDefined).map(_.get)
+      // A normalized sort column is ordered by its stored values, not by the padded ones.
+      val normalizedIds = normalizedAttributeIds
+      val sortColumns = spec.sortColumnNames.map(x => toAttribute(x))
+        .takeWhile(x => x.isDefined && !normalizedIds.contains(x.get.exprId)).map(_.get)
       val shouldCalculateSortOrder =
         conf.getConf(SQLConf.LEGACY_BUCKETED_TABLE_SCAN_OUTPUT_ORDERING) &&
           sortColumns.nonEmpty
@@ -478,6 +565,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
         Nil
       }
       (partitioning, sortOrder)
+    } else if (useSingleTaskExecution) {
+      (SinglePartition, Nil)
     } else {
       (UnknownPartitioning(0), Nil)
     }
@@ -485,12 +574,10 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
 
   private def translateToV1Filters(
       dataFilters: Seq[Expression],
-      scalarSubqueryToLiteral: execution.ScalarSubquery => Literal): Seq[Filter] = {
-    val scalarSubqueryReplaced = dataFilters.map(_.transform {
-      // Replace scalar subquery to literal so that `DataSourceStrategy.translateFilter` can
-      // support translating it.
-      case scalarSubquery: execution.ScalarSubquery => scalarSubqueryToLiteral(scalarSubquery)
-    })
+      replaceScalarSubqueries: Expression => Expression): Seq[Filter] = {
+    // Replace scalar subquery to literal so that `DataSourceStrategy.translateFilter` can
+    // support translating it.
+    val scalarSubqueryReplaced = dataFilters.map(replaceScalarSubqueries)
 
     val supportNestedPredicatePushdown = DataSourceUtils.supportNestedPredicatePushdown(relation)
     // `dataFilters` should not include any constant metadata col filters
@@ -505,7 +592,8 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
 
   // This field may execute subquery expressions and should not be accessed during planning.
   @transient
-  protected lazy val pushedDownFilters: Seq[Filter] = translateToV1Filters(dataFilters, _.toLiteral)
+  protected lazy val pushedDownFilters: Seq[Filter] =
+    translateToV1Filters(dataFilters, execution.ScalarSubquery.replaceWithLiterals)
 
   override lazy val metadata: Map[String, String] = {
     def seqToString(seq: Seq[Any]) = seq.mkString("[", ", ", "]")
@@ -514,9 +602,21 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
       location.getClass.getSimpleName +
         Utils.buildLocationMetadata(location.rootPaths, maxMetadataValueLength)
     // `metadata` is accessed during planning and the scalar subquery is not executed yet. Here
-    // we get the pretty string of the scalar subquery, for display purpose only.
+    // we get the pretty string of the scalar subquery, for display purpose only. A filter with an
+    // `In` that has a scalar subquery in its list is not displayed, since the values of an `In`
+    // are converted to the type of its column, which the string does not have. A field read out
+    // of a subquery that `MergeSubplans` merged with others gets the string as a whole, since the
+    // string has no field to read.
     val pushedFiltersForDisplay = translateToV1Filters(
-      dataFilters, s => Literal("ScalarSubquery#" + s.exprId.id))
+      dataFilters.filterNot(_.exists {
+        case in: In => in.list.exists(_.exists(_.isInstanceOf[execution.ScalarSubquery]))
+        case _ => false
+      }),
+      _.transform {
+        case GetStructField(s: execution.ScalarSubquery, _, _) =>
+          Literal("ScalarSubquery#" + s.exprId.id)
+        case s: execution.ScalarSubquery => Literal("ScalarSubquery#" + s.exprId.id)
+      })
     val metadata =
       Map(
         "Format" -> relation.fileFormat.toString,
@@ -525,7 +625,17 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
         "PartitionFilters" -> seqToString(partitionFilters),
         "PushedFilters" -> seqToString(pushedFiltersForDisplay),
         "DataFilters" -> seqToString(dataFilters),
-        "Location" -> locationDesc)
+        "Location" -> locationDesc) ++
+      // Only when there are some, since `simpleString` would render an empty entry too.
+      Option.when(storageFilters.nonEmpty)("StorageFilters" -> seqToString(storageFilters)) ++
+      // Only for a scan that normalizes CHAR/VARCHAR values, which has no projection to show it.
+      normalization.map { norm =>
+        "ReadSideNormalization" ->
+          s"${norm.mode}(${norm.columns.map(column => output(column.ordinal).name).mkString(", ")})"
+      } ++
+      // Only for a scan that returns rows, since a batch scan does not evaluate them.
+      Option.when(preNormalizationFilters.nonEmpty && !supportsColumnar)(
+        "PreNormalizationFilters" -> seqToString(preNormalizationFilters))
 
     relation.bucketSpec.map { spec =>
       val bucketedKey = "Bucketed"
@@ -612,7 +722,14 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
     } else {
       None
     }
-  } ++ driverMetrics
+  } ++ storageFilterMetrics ++ driverMetrics
+
+  // The format creates these, and this node carries them into `metrics` for the SQL UI.
+  protected lazy val storageFilterMetrics: Map[String, SQLMetric] = if (storageFilters.nonEmpty) {
+    relation.fileFormat.storageFilterMetrics(sparkContext)
+  } else {
+    Map.empty
+  }
 
   /**
    * A file listing that represents a file list as an array of [[PartitionDirectory]]. This extends
@@ -683,8 +800,50 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
  * @param optionalNumCoalescedBuckets Number of coalesced buckets.
  * @param dataFilters Filters on non-partition columns.
  * @param tableIdentifier Identifier for the table in the metastore.
- * @param disableBucketedScan Disable bucketed scan based on physical query plan, see rule
- *                            [[DisableUnnecessaryBucketedScan]] for details.
+ * @param disableBucketedScan Whether bucketing is disabled for this scan, frozen at planning.
+ *                            FileSourceStrategy sets it from `spark.sql.sources.bucketing.enabled`
+ *                            and where the scan normalizes a bucket column (SPARK-62526), and
+ *                            DisableUnnecessaryBucketedScan may later disable a scan the query
+ *                            plan does not need bucketed (see that rule). A caller building a scan
+ *                            directly must set it from the config; the `false` default means
+ *                            bucketed whatever the live config.
+ * @param storageFilters Filters evaluated by the storage layer (e.g. parquet reader) to drive
+ *                       value-column IO pruning based on key-column evaluation. May contain
+ *                       subqueries, which `preparedStorageFilters` materializes on the driver.
+ * @param normalization The normalization of the CHAR/VARCHAR values that the scan returns.
+ * @param preNormalizationFilters Guards that a scan returning rows evaluates on raw values
+ *                                before it normalizes them: the leading steps, conjuncts and null
+ *                                checks, of the filter above the scan, in the order in which that
+ *                                filter would evaluate them over the normalization computed below
+ *                                it, as without scan normalization. That is its whole-stage
+ *                                compiled order when the planner predicts that it compiles, and
+ *                                its written order otherwise (see `interpretedGuards`). The
+ *                                `FilterExec` above a row scan reads normalized columns, which
+ *                                cannot raise, so its own order can differ. The guards end at the
+ *                                first step that is nondeterministic, holds a subquery, or reads
+ *                                a normalized value. A null check on a normalized top-level
+ *                                column, or on a nested value that the other conjuncts imply,
+ *                                reads only the raw value. A scan that pads top-level
+ *                                CHAR values also takes the later such steps on raw columns, past
+ *                                steps that read a padded value, up to the first step that can
+ *                                raise, is nondeterministic or holds a subquery. A guard that can
+ *                                be NULL is wrapped so that a NULL drops the row only where the
+ *                                filter would. A scan that returns batches ignores them. Only set
+ *                                together with `normalization`.
+ * @param filtersBeforeChecks Whether the filter starts with a conjunct that can be evaluated
+ *                            unconditionally using only columns that `normalization` leaves raw.
+ *                            Null checks implied by another conjunct neither count as a raw
+ *                            filter nor end the run of raw filters. If `filtersBeforeChecks` is
+ *                            true, a scan that checks top-level values returns rows. See
+ *                            `FileSourceStrategy.hasFiltersBeforeChecks` and
+ *                            `CharVarcharReadNormalization.supportsColumnar`.
+ * @param filterCompiles Whether whole-stage code generation compiles the filter above the scan,
+ *                       as predicted when the scan is planned. A scan that checks top-level
+ *                       values returns rows when it does not, so that its guards drop the rows
+ *                       an earlier conjunct rejects before it checks them, see
+ *                       `CharVarcharReadNormalization.supportsColumnar`.
+ * @param interpretedGuards The raw row filters to use outside a compiled filter, if they differ
+ *                          from `preNormalizationFilters`. Some(Nil) means no guards in that mode.
  */
 case class FileSourceScanExec(
     @transient override val relation: HadoopFsRelation,
@@ -696,19 +855,55 @@ case class FileSourceScanExec(
     override val optionalNumCoalescedBuckets: Option[Int],
     override val dataFilters: Seq[Expression],
     override val tableIdentifier: Option[TableIdentifier],
-    override val disableBucketedScan: Boolean = false)
+    override val disableBucketedScan: Boolean = false,
+    override val markedForSingleTaskExecution: Boolean = false,
+    override val storageFilters: Seq[Expression] = Nil,
+    override val normalization: Option[CharVarcharReadNormalization] = None,
+    override val preNormalizationFilters: Seq[Expression] = Nil,
+    filtersBeforeChecks: Boolean = false,
+    filterCompiles: Boolean = true,
+    interpretedGuards: Option[Seq[Expression]] = None)
   extends FileSourceScanLike {
+
+  override def normalizedAttributeIds: Set[ExprId] =
+    normalization.toSeq.flatMap(_.columns.map(column => output(column.ordinal).exprId)).toSet
+
+  // Whether the scan returns batches whose CHAR/VARCHAR values it normalizes when they are read.
+  private[execution] def normalizesColumnarValues: Boolean =
+    normalization.nonEmpty && supportsColumnar
+
+  // Whether such a read can also fail, as a check of a value's length can.
+  private[execution] def checksColumnarValues: Boolean =
+    normalization.exists(_.mode == CharVarcharReadMode.Check) && supportsColumnar
+
+  override def vectorTypes: Option[Seq[String]] = super.vectorTypes.map { types =>
+    normalization.fold(types) { norm =>
+      norm.columns.foldLeft(types) { (result, column) =>
+        result.updated(column.ordinal, classOf[CharVarcharColumnVector].getName)
+      }
+    }
+  }
 
   // Note that some vals referring the file-based relation are lazy intentionally
   // so that this plan can be canonicalized on executor side too. See SPARK-23731.
-  override lazy val supportsColumnar: Boolean = {
-    val conf = getSqlConf(relation.sparkSession)
-    // Only output columnar if there is WSCG to read it.
-    val requiredWholeStageCodegenSettings =
-      conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
-    requiredWholeStageCodegenSettings &&
-      relation.fileFormat.supportBatch(relation.sparkSession, schema)
-  }
+  //
+  // The decision is also kept in a tag, which a copy of this node takes over. The transitions
+  // around this node are planned against it, and a copy made after them, such as the one
+  // `ReuseExchangeAndSubquery` makes when it rewrites a dynamic pruning filter, would otherwise
+  // decide again from the conf at the time it is first asked.
+  override lazy val supportsColumnar: Boolean =
+    getTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR).getOrElse {
+      val conf = getSqlConf(relation.sparkSession)
+      // Only output columnar if there is WSCG to read it.
+      val requiredWholeStageCodegenSettings =
+        conf.wholeStageEnabled && !WholeStageCodegenExec.isTooManyFields(conf, schema)
+      val decision = requiredWholeStageCodegenSettings &&
+        normalization.forall(CharVarcharColumnVector.canWrap(
+          relation.fileFormat, _, filtersBeforeChecks, filterCompiles)) &&
+        relation.fileFormat.supportBatch(relation.sparkSession, schema)
+      setTagValue(FileSourceScanExec.SUPPORTS_COLUMNAR, decision)
+      decision
+    }
 
   private lazy val needsUnsafeRowConversion: Boolean = {
     if (relation.fileFormat.isInstanceOf[ParquetSource]) {
@@ -718,18 +913,38 @@ case class FileSourceScanExec(
     }
   }
 
-  lazy val inputRDD: RDD[InternalRow] = {
+  // The file RDD before the normalization of CHAR/VARCHAR values, which the cache inspects.
+  private[sql] lazy val fileRDD: RDD[InternalRow] = {
     val options = relation.options +
       (FileFormat.OPTION_RETURNING_BATCH -> supportsColumnar.toString)
-    val readFile: (PartitionedFile) => Iterator[InternalRow] =
-      relation.fileFormat.buildReaderWithPartitionValues(
+    // The storage-filter entry point is only asked when there is something to push, so a format
+    // that customizes `buildReaderWithPartitionValues` keeps it on every other query. Each builder
+    // gets a conf of its own, so a declining builder's setup cannot reach the fallback.
+    val storageFilterReader = if (preparedStorageFilters.isEmpty) {
+      None
+    } else {
+      relation.fileFormat.buildReaderWithStorageFilters(
         sparkSession = relation.sparkSession,
         dataSchema = relation.dataSchema,
         partitionSchema = relation.partitionSchema,
         requiredSchema = requiredSchema,
         filters = pushedDownFilters,
+        storageFilters = preparedStorageFilters,
         options = options,
-        hadoopConf = getHadoopConf(relation.sparkSession, relation.options))
+        hadoopConf = getHadoopConf(relation.sparkSession, relation.options),
+        storageFilterMetrics = storageFilterMetrics)
+    }
+    val readFile: (PartitionedFile) => Iterator[InternalRow] =
+      storageFilterReader.getOrElse {
+        relation.fileFormat.buildReaderWithPartitionValues(
+          sparkSession = relation.sparkSession,
+          dataSchema = relation.dataSchema,
+          partitionSchema = relation.partitionSchema,
+          requiredSchema = requiredSchema,
+          filters = pushedDownFilters,
+          options = options,
+          hadoopConf = getHadoopConf(relation.sparkSession, relation.options))
+      }
 
     val readRDD = if (bucketedScan) {
       createBucketedReadRDD(relation.bucketSpec.get, readFile, dynamicallySelectedPartitions)
@@ -740,14 +955,86 @@ case class FileSourceScanExec(
     readRDD
   }
 
+  // The batch view normalizes strings on access, without buffering their padded bytes. The row
+  // projection is not thread-safe, so each partition creates its own and applies it only after
+  // the pre-normalization filters have discarded rows on their raw values.
+  lazy val inputRDD: RDD[InternalRow] =
+    normalizedRDD(interpretedGuards.getOrElse(preNormalizationFilters))
+
+  private def normalizedRDD(guards: Seq[Expression]): RDD[InternalRow] = normalization match {
+    case Some(norm) if supportsColumnar =>
+      fileRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
+        val columns = norm.columnarFunctions
+        batches.map(batch => CharVarcharColumnVector.wrapBatch(batch, columns))
+      }.asInstanceOf[RDD[InternalRow]]
+    case Some(norm) =>
+      val condition = guards.reduceOption(And)
+      fileRDD.mapPartitionsWithIndexInternal { (index, iter) =>
+        val projection = norm.rowProjection(output)
+        projection.initialize(index)
+        val rows = condition.fold(iter) { guard =>
+          val predicate = Predicate.create(guard, output)
+          predicate.initialize(index)
+          iter.filter(predicate.eval)
+        }
+        rows.map(row => projection(row): InternalRow)
+      }
+    case None => fileRDD
+  }
+
+  // The storage filters with their scalar subqueries materialized, bound to `requiredSchema`.
+  // `output` is `readDataColumns ++ generatedMetadataColumns ++ storageFilterCheckedColumn ++
+  // partitionColumns ++ constantMetadataColumns`, and `requiredSchema` is the first three groups,
+  // so its fields are the first `requiredSchema.length` attributes of `output`. Subqueries must
+  // be prepared before this is forced, as for `pushedDownFilters`. The conf is not checked again
+  // here, since it decides at planning time whether a scan gets storage filters at all.
+  @transient
+  protected lazy val preparedStorageFilters: Seq[Expression] = {
+    val requestedDataAttrs = output.take(requiredSchema.length)
+    storageFilters.map { expr =>
+      BindReferences.bindReference(
+        StorageFilterPlanning.withSubqueryResults(expr), requestedDataAttrs)
+    }
+  }
+
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
     inputRDD :: Nil
   }
 
-  protected override def doExecute(): RDD[InternalRow] = {
+  /**
+   * The input RDD, coalesced to a single partition when this scan runs in single-task mode. This
+   * enforces the `SinglePartition` output partitioning reported by `outputPartitioning`, which is
+   * estimated from the statically-selected files and may not correspond exactly to the number of
+   * partitions the input RDD produces after dynamic pruning. Coalescing here keeps the query
+   * correct in either case.
+   */
+  private[spark] lazy val maybeCoalesceInputRDD: RDD[InternalRow] = maybeCoalesce(inputRDD)
+
+  private def maybeCoalesce(rdd: RDD[InternalRow]): RDD[InternalRow] = {
+    if (useSingleTaskExecution && rdd.getNumPartitions > 1) {
+      rdd.coalesce(1)
+    } else if (useSingleTaskExecution && rdd.getNumPartitions == 0) {
+      // All files were pruned away; produce a single empty partition to match `SinglePartition`.
+      sparkContext.parallelize[InternalRow](Nil, 1)
+    } else {
+      rdd
+    }
+  }
+
+  protected override def doExecute(): RDD[InternalRow] = executeRows(maybeCoalesceInputRDD)
+
+  // `executeQuery` waits for the subqueries of this scan. It runs outside the initializer of the
+  // lazy value, which holds the monitor of this scan, so the wait does not hold it.
+  private def compiledFilterRDD: RDD[InternalRow] = executeQuery(compiledFilterRows)
+
+  private lazy val compiledFilterRows: RDD[InternalRow] =
+    executeRows(maybeCoalesce(normalizedRDD(preNormalizationFilters)))
+
+  private def executeRows(input: RDD[InternalRow]): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
-    if (needsUnsafeRowConversion) {
-      inputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
+    // The projection of the normalization returns UnsafeRows already.
+    if (needsUnsafeRowConversion && normalization.isEmpty) {
+      input.mapPartitionsWithIndexInternal { (index, iter) =>
         val toUnsafe = UnsafeProjection.create(schema)
         toUnsafe.initialize(index)
         iter.map { row =>
@@ -756,7 +1043,7 @@ case class FileSourceScanExec(
         }
       }
     } else {
-      inputRDD.mapPartitionsInternal { iter =>
+      input.mapPartitionsInternal { iter =>
         iter.map { row =>
           numOutputRows += 1
           row
@@ -768,7 +1055,7 @@ case class FileSourceScanExec(
   protected override def doExecuteColumnar(): RDD[ColumnarBatch] = {
     val numOutputRows = longMetric("numOutputRows")
     val scanTime = longMetric("scanTime")
-    inputRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
+    maybeCoalesceInputRDD.asInstanceOf[RDD[ColumnarBatch]].mapPartitionsInternal { batches =>
       new Iterator[ColumnarBatch] {
 
         override def hasNext: Boolean = {
@@ -844,21 +1131,35 @@ case class FileSourceScanExec(
   }
 
   /**
-   * Create an RDD for non-bucketed reads.
-   * The bucketed variant of this function is [[createBucketedReadRDD]].
-   *
-   * @param readFile a function to read each (part of a) file.
-   * @param selectedPartitions Hive-style partition that are part of the read.
+   * Partition count of the scan's output RDD when no dynamic pruning filter is present, computed
+   * without materializing `inputRDD` (which builds reader closures and posts driver metrics before
+   * an execution ID is active) or caching splits for [[createReadRDD]] (so execution still uses
+   * the live `leafNodeDefaultParallelism`).
    */
-  private def createReadRDD(
-      readFile: PartitionedFile => Iterator[InternalRow],
-      selectedPartitions: ScanFileListing): RDD[InternalRow] = {
+  private[sql] def staticNumPartitions: Option[Int] = {
+    if (partitionFilters.exists(isDynamicPruningFilter) ||
+        dataFilters.exists(isDynamicPruningFilter)) {
+      None
+    } else if (useSingleTaskExecution) {
+      Some(1)
+    } else if (bucketedScan) {
+      Some(optionalNumCoalescedBuckets.getOrElse(relation.bucketSpec.get.numBuckets))
+    } else {
+      Some(computeReadPartitions(selectedPartitions, logSplitPlanning = false).size)
+    }
+  }
+
+  private def computeReadPartitions(
+      selectedPartitions: ScanFileListing,
+      logSplitPlanning: Boolean): Seq[FilePartition] = {
     val openCostInBytes = getSqlConf(relation.sparkSession).filesOpenCostInBytes
     val maxSplitBytes =
       FilePartition.maxSplitBytes(relation.sparkSession, selectedPartitions)
-    logInfo(log"Planning scan with bin packing, max size: ${MDC(MAX_SPLIT_BYTES, maxSplitBytes)} " +
-      log"bytes, open cost is considered as scanning ${MDC(OPEN_COST_IN_BYTES, openCostInBytes)} " +
-      log"bytes.")
+    if (logSplitPlanning) {
+      logInfo(log"Planning scan with bin packing, max size: " +
+        log"${MDC(MAX_SPLIT_BYTES, maxSplitBytes)} bytes, open cost is considered as scanning " +
+        log"${MDC(OPEN_COST_IN_BYTES, openCostInBytes)} bytes.")
+    }
 
     // Filter files with bucket pruning if possible
     val bucketingEnabled = getSqlConf(relation.sparkSession).bucketingEnabled
@@ -891,8 +1192,21 @@ case class FileSourceScanExec(
       }
     }.toArray.sortBy(_.length)(implicitly[Ordering[Long]].reverse)
 
-    val partitions = FilePartition
+    FilePartition
       .getFilePartitions(relation.sparkSession, splitFiles.toImmutableArraySeq, maxSplitBytes)
+  }
+
+  /**
+   * Create an RDD for non-bucketed reads.
+   * The bucketed variant of this function is [[createBucketedReadRDD]].
+   *
+   * @param readFile a function to read each (part of a) file.
+   * @param selectedPartitions Hive-style partition that are part of the read.
+   */
+  private def createReadRDD(
+      readFile: PartitionedFile => Iterator[InternalRow],
+      selectedPartitions: ScanFileListing): RDD[InternalRow] = {
+    val partitions = computeReadPartitions(selectedPartitions, logSplitPlanning = true)
 
     new FileScanRDD(relation.sparkSession, readFile, partitions,
       new StructType(requiredSchema.fields ++ relation.partitionSchema.fields),
@@ -921,8 +1235,39 @@ case class FileSourceScanExec(
       optionalNumCoalescedBuckets,
       QueryPlan.normalizePredicates(dataFilters, output),
       None,
-      disableBucketedScan)
+      disableBucketedScan,
+      markedForSingleTaskExecution,
+      QueryPlan.normalizePredicates(storageFilters, output),
+      normalization,
+      preNormalizationFilters.map(QueryPlan.normalizeExpressions(_, output)),
+      filtersBeforeChecks,
+      filterCompiles,
+      interpretedGuards.map(_.map(QueryPlan.normalizeExpressions(_, output))))
   }
 
   override def getStream: Option[SparkDataStream] = stream
+}
+
+object FileSourceScanExec {
+  /** The columnar decision of a [[FileSourceScanExec]]. See `supportsColumnar`. */
+  private val SUPPORTS_COLUMNAR = TreeNodeTag[Boolean]("fileSourceScanSupportsColumnar")
+
+  // FileSourceStrategy places the post-scan filter directly over the normalizing scan. Use its
+  // compiled guards only when it requests its codegen inputs; execute() uses interpreted guards.
+  private[execution] def compiledFilterInput(child: SparkPlan): Option[RDD[InternalRow]] = {
+    child match {
+      case InputAdapter(scan: FileSourceScanExec)
+          if scan.interpretedGuards.isDefined && !scan.supportsColumnar =>
+        Some(scan.compiledFilterRDD)
+      case _ => None
+    }
+  }
+
+  // A columnar operator (including one supplied by a plugin) may forward a reader batch.
+  // A transition from rows creates fresh batches, so the reader's batch cannot cross it.
+  private[execution] def mayForwardNormalizedBatch(plan: SparkPlan): Boolean = plan match {
+    case scan: FileSourceScanExec => scan.normalization.nonEmpty && scan.supportsColumnar
+    case _: RowToColumnarTransition => false
+    case p => p.supportsColumnar && p.children.exists(mayForwardNormalizedBatch)
+  }
 }

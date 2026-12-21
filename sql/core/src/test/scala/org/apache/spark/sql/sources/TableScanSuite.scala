@@ -123,7 +123,6 @@ class LegacyTimestampSource extends RelationProvider {
 }
 
 class TableScanSuite extends DataSourceTest with SharedSparkSession {
-  protected override lazy val sql = spark.sql _
 
   private lazy val tableWithSchemaExpected = (1 to 10).map { i =>
     Row(
@@ -383,7 +382,7 @@ class TableScanSuite extends DataSourceTest with SharedSparkSession {
       assert(schemaNotMatch.getMessage.contains(
         "The user-specified schema doesn't match the actual schema"))
 
-      val schemaNeeded = intercept[Exception] {
+      val schemaNeeded = intercept[AnalysisException] {
         sql(
           s"""
              |CREATE $tableType schemaRelationProviderWithoutSchema
@@ -394,7 +393,11 @@ class TableScanSuite extends DataSourceTest with SharedSparkSession {
              |)
            """.stripMargin)
       }
-      assert(schemaNeeded.getMessage.contains("A schema needs to be specified when using"))
+      checkError(
+        exception = schemaNeeded,
+        condition = "UNABLE_TO_INFER_SCHEMA",
+        parameters = Map("format" -> "org.apache.spark.sql.sources.AllDataTypesScanSource"),
+        sqlState = "42KD9")
     }
   }
 

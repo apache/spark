@@ -218,15 +218,16 @@ abstract class SparkPlan extends QueryPlan[SparkPlan] with Logging with Serializ
     executeBroadcastBcast.get.asInstanceOf[broadcast.Broadcast[T]]
   }
 
+  @transient
   private val executeColumnarRDD = LazyTry {
     doExecuteColumnar()
   }
 
   /**
-   * Returns the result of this query as an RDD[ColumnarBatch] by delegating to `doColumnarExecute`
+   * Returns the result of this query as an RDD[ColumnarBatch] by delegating to `doExecuteColumnar`
    * after preparations.
    *
-   * Concrete implementations of SparkPlan should override `doColumnarExecute` if `supportsColumnar`
+   * Concrete implementations of SparkPlan should override `doExecuteColumnar` if `supportsColumnar`
    * returns true.
    */
   final def executeColumnar(): RDD[ColumnarBatch] = executeQuery {
@@ -277,6 +278,8 @@ abstract class SparkPlan extends QueryPlan[SparkPlan] with Logging with Serializ
   @transient
   private val runningSubqueries = new ArrayBuffer[ExecSubqueryExpression]
 
+  @transient private val prepareLock = new Object()
+
   /**
    * Finds scalar subquery expressions in this plan node and starts evaluating them.
    */
@@ -293,7 +296,7 @@ abstract class SparkPlan extends QueryPlan[SparkPlan] with Logging with Serializ
   /**
    * Blocks the thread until all subqueries finish evaluation and update the results.
    */
-  protected def waitForSubqueries(): Unit = synchronized {
+  protected def waitForSubqueries(): Unit = prepareLock.synchronized {
     // fill in the result of subqueries
     runningSubqueries.foreach { sub =>
       sub.updateResult()
@@ -312,7 +315,7 @@ abstract class SparkPlan extends QueryPlan[SparkPlan] with Logging with Serializ
   final def prepare(): Unit = {
     // doPrepare() may depend on it's children, we should call prepare() on all the children first.
     children.foreach(_.prepare())
-    synchronized {
+    prepareLock.synchronized {
       if (!prepared) {
         prepareSubqueries()
         doPrepare()
@@ -329,7 +332,7 @@ abstract class SparkPlan extends QueryPlan[SparkPlan] with Logging with Serializ
    * @note `prepare` method has already walked down the tree, so the implementation doesn't have
    * to call children's `prepare` methods.
    *
-   * This will only be called once, protected by `this`.
+   * This will only be called once, protected by [[prepareLock]].
    */
   protected def doPrepare(): Unit = {}
 
@@ -596,10 +599,23 @@ abstract class SparkPlan extends QueryPlan[SparkPlan] with Logging with Serializ
    * Cleans up the resources used by the physical operator (if any). In general, all the resources
    * should be cleaned up when the task finishes but operators like SortMergeJoinExec and LimitExec
    * may want eager cleanup to free up tight resources (e.g., memory).
+   *
+   * In a task, operators that release the resources of their children early (sort merge joins)
+   * do not call this, as it would need the child plans in the task: they use the
+   * [[taskResourceCleaner]]s of their children instead. An operator that holds resources in a task
+   * and wants them released early must provide a [[taskResourceCleaner]]; otherwise they are
+   * released when the task completes.
    */
   protected[sql] def cleanupResources(): Unit = {
     children.foreach(_.cleanupResources())
   }
+
+  /**
+   * Releases the resources this operator holds in a task, without referencing the operator, for
+   * an operator above it that releases them early in the task (see [[TaskResourceCleaner]]).
+   * None if the operator holds no such resources.
+   */
+  protected[sql] def taskResourceCleaner: Option[TaskResourceCleaner] = None
 }
 
 trait LeafExecNode extends SparkPlan with LeafLike[SparkPlan] {

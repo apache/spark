@@ -23,7 +23,8 @@ import org.apache.spark.sql.catalyst.expressions.{AnalysisAwareExpression, Expre
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.trees.TreePattern.{ANALYSIS_AWARE_EXPRESSION, TreePattern}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, IdentityColumn, V2ExpressionBuilder}
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.validateDefaultValueExpr
+import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{existenceDefaultSQL, validateDefaultValueExpr}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumnsUtils.{CURRENT_DEFAULT_COLUMN_METADATA_KEY, EXISTS_DEFAULT_COLUMN_METADATA_KEY}
 import org.apache.spark.sql.connector.catalog.{Column => V2Column, ColumnDefaultValue, DefaultValue, IdentityColumnSpec}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
@@ -31,6 +32,7 @@ import org.apache.spark.sql.connector.expressions.LiteralValue
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.connector.ColumnImpl
 import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, StructField}
+import org.apache.spark.sql.util.SchemaUtils
 
 /**
  * User-specified column definition for CREATE/REPLACE TABLE commands. This is an expression so that
@@ -39,6 +41,9 @@ import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, StructFi
  * For CREATE/REPLACE TABLE commands, columns are created from scratch, so we store the
  * user-specified default value as both the current default and exists default, in methods
  * `toV1Column` and `toV2Column`.
+ *
+ * Note that ColumnDefinition is meant to be used in DDL statements like CREATE or REPLACE.
+ * That's why it does not have a notion of column IDs as they must be assigned by connectors.
  */
 case class ColumnDefinition(
     name: String,
@@ -46,18 +51,30 @@ case class ColumnDefinition(
     nullable: Boolean = true,
     comment: Option[String] = None,
     defaultValue: Option[DefaultValueExpression] = None,
-    generationExpression: Option[String] = None,
+    generationExpression: Option[GeneratedColumnExpression] = None,
     identityColumnSpec: Option[IdentityColumnSpec] = None,
     metadata: Metadata = Metadata.empty) extends Expression with Unevaluable {
   assert(
     generationExpression.isEmpty || identityColumnSpec.isEmpty,
     "A ColumnDefinition cannot contain both a generation expression and an identity column spec.")
 
-  override def children: Seq[Expression] = defaultValue.toSeq
+  override def children: Seq[Expression] = defaultValue.toSeq ++ generationExpression.toSeq
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): Expression = {
-    copy(defaultValue = newChildren.headOption.map(_.asInstanceOf[DefaultValueExpression]))
+    val hasDefault = defaultValue.isDefined
+    val hasGenExpr = generationExpression.isDefined
+    val newDefault = if (hasDefault) {
+      Some(newChildren.head.asInstanceOf[DefaultValueExpression])
+    } else {
+      None
+    }
+    val newGenExpr = if (hasGenExpr) {
+      Some(newChildren.last.asInstanceOf[GeneratedColumnExpression])
+    } else {
+      None
+    }
+    copy(defaultValue = newDefault, generationExpression = newGenExpr)
   }
 
   def toV2Column(statement: String): V2Column = {
@@ -67,9 +84,10 @@ case class ColumnDefinition(
       nullable,
       comment.orNull,
       defaultValue.map(_.toV2(statement, name)).orNull,
-      generationExpression.orNull,
+      generationExpression.map(_.toV2).orNull,
       identityColumnSpec.orNull,
-      if (metadata == Metadata.empty) null else metadata.json)
+      if (metadata == Metadata.empty) null else metadata.json,
+      id = null /* must be assigned by connectors */)
   }
 
   def toV1Column: StructField = {
@@ -81,13 +99,14 @@ case class ColumnDefinition(
       metadataBuilder.putExpression(
         CURRENT_DEFAULT_COLUMN_METADATA_KEY, default.originalSQL, Some(default.child))
       val existsSQL = default.child match {
-        case l: Literal => l.sql
+        case l: Literal => existenceDefaultSQL(l)
         case _ => default.originalSQL
       }
       metadataBuilder.putString(EXISTS_DEFAULT_COLUMN_METADATA_KEY, existsSQL)
     }
-    generationExpression.foreach { generationExpr =>
-      metadataBuilder.putString(GeneratedColumn.GENERATION_EXPRESSION_METADATA_KEY, generationExpr)
+    generationExpression.foreach { genExpr =>
+      metadataBuilder.putString(GeneratedColumn.GENERATION_EXPRESSION_METADATA_KEY,
+        genExpr.originalSQL)
     }
     encodeIdentityColumnSpec(metadataBuilder)
     StructField(name, dataType, nullable, metadataBuilder.build())
@@ -128,6 +147,7 @@ object ColumnDefinition {
   def fromV1Column(col: StructField, parser: ParserInterface): ColumnDefinition = {
     val metadataBuilder = new MetadataBuilder().withMetadata(col.metadata)
     metadataBuilder.remove("comment")
+    metadataBuilder.remove(FIELD_ID_METADATA_KEY)
     metadataBuilder.remove(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
     metadataBuilder.remove(EXISTS_DEFAULT_COLUMN_METADATA_KEY)
     metadataBuilder.remove(GeneratedColumn.GENERATION_EXPRESSION_METADATA_KEY)
@@ -146,7 +166,9 @@ object ColumnDefinition {
     } else {
       None
     }
-    val generationExpr = GeneratedColumn.getGenerationExpression(col)
+    val generationExpr = GeneratedColumn.getGenerationExpression(col).map { sql =>
+      GeneratedColumnExpression(parser.parseExpression(sql), sql)
+    }
     val identityColumnSpec = if (col.metadata.contains(IdentityColumn.IDENTITY_INFO_START)) {
       Some(new IdentityColumnSpec(
         col.metadata.getLong(IdentityColumn.IDENTITY_INFO_START),
@@ -158,7 +180,7 @@ object ColumnDefinition {
     }
     ColumnDefinition(
       col.name,
-      col.dataType,
+      SchemaUtils.clearFieldIds(col.dataType),
       col.nullable,
       col.getComment(),
       defaultValue,
@@ -217,7 +239,7 @@ object ColumnDefinition {
         messageParameters = Map(
           "colName" -> col.name,
           "defaultValue" -> col.defaultValue.get.originalSQL,
-          "genExpr" -> col.generationExpression.get
+          "genExpr" -> col.generationExpression.get.originalSQL
         )
       )
     }
@@ -256,10 +278,13 @@ case class DefaultValueExpression(
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 
-  // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs.
+  // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs. The
+  // V2 expression describes the default rather than a source evaluation, so it keeps its
+  // time-zone-dependent casts and datetime fields (`checkTimeZone = false`).
   def toV2(statement: String, colName: String): ColumnDefaultValue = child match {
     case Literal(value, dataType) =>
-      val currentDefault = analyzedChild.flatMap(new V2ExpressionBuilder(_).build())
+      val currentDefault =
+        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
       val existsDefault = LiteralValue(value, dataType)
       new ColumnDefaultValue(originalSQL, currentDefault.orNull, existsDefault)
     case _ =>
@@ -269,7 +294,8 @@ case class DefaultValueExpression(
   // Convert the default expression to DefaultValue, which is required by DS v2 APIs.
   def toV2CurrentDefault(statement: String, colName: String): DefaultValue = child match {
     case Literal(_, _) =>
-      val currentDefault = analyzedChild.flatMap(new V2ExpressionBuilder(_).build())
+      val currentDefault =
+        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
       new DefaultValue(originalSQL, currentDefault.orNull)
     case _ =>
       throw QueryCompilationErrors.defaultValueNotConstantError(statement, colName, originalSQL)

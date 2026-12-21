@@ -18,28 +18,31 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.sql.{Date, Timestamp}
-import java.time.{Duration, LocalDate, LocalDateTime, LocalTime, Period}
+import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period}
 import java.time.temporal.ChronoUnit
 import java.util.{Calendar, Locale, TimeZone}
 
-import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.DateTimeUtils._
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.catalyst.util.IntervalUtils.microsToDuration
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, MINUTE, SECOND}
 import org.apache.spark.sql.types.UpCastRule.numericPrecedence
 import org.apache.spark.sql.types.YearMonthIntervalType.{MONTH, YEAR}
-import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.ThreadUtils
 
 /**
@@ -82,7 +85,42 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
 
     atomicTypes.foreach(dt => checkNullCast(NullType, dt))
-    (atomicTypes ++ timeTypes).foreach(dt => checkNullCast(dt, StringType))
+    val timestampNanosTypes = Seq(
+      TimestampLTZNanosType(TimestampLTZNanosType.MIN_PRECISION),
+      TimestampLTZNanosType(TimestampLTZNanosType.MAX_PRECISION),
+      TimestampNTZNanosType(TimestampNTZNanosType.MIN_PRECISION),
+      TimestampNTZNanosType(TimestampNTZNanosType.MAX_PRECISION))
+    (atomicTypes ++ timeTypes ++ timestampNanosTypes).foreach(dt => checkNullCast(dt, StringType))
+    Seq(TimestampNTZNanosType.MIN_PRECISION, TimestampNTZNanosType.MAX_PRECISION).foreach { p =>
+      checkNullCast(TimestampNTZType, TimestampNTZNanosType(p))
+      checkNullCast(TimestampNTZNanosType(p), TimestampNTZType)
+      checkNullCast(DateType, TimestampNTZNanosType(p))
+      checkNullCast(TimestampNTZNanosType(p), DateType)
+    }
+    Seq(TimestampLTZNanosType.MIN_PRECISION, TimestampLTZNanosType.MAX_PRECISION).foreach { p =>
+      checkNullCast(TimestampType, TimestampLTZNanosType(p))
+      checkNullCast(TimestampLTZNanosType(p), TimestampType)
+      checkNullCast(DateType, TimestampLTZNanosType(p))
+      checkNullCast(TimestampLTZNanosType(p), DateType)
+    }
+    // Same-family and cross-family cross-precision nanos casts.
+    for {
+      p1 <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+      p2 <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+    } {
+      checkNullCast(TimestampNTZNanosType(p1), TimestampNTZNanosType(p2))
+      checkNullCast(TimestampLTZNanosType(p1), TimestampLTZNanosType(p2))
+      checkNullCast(TimestampLTZNanosType(p1), TimestampNTZNanosType(p2))
+      checkNullCast(TimestampNTZNanosType(p1), TimestampLTZNanosType(p2))
+    }
+    // Cross-family casts that involve the precision-6 micro family member (TIMESTAMP_LTZ(6) =
+    // TIMESTAMP and TIMESTAMP_NTZ(6) = TIMESTAMP_NTZ) and the other family's nanosecond member.
+    foreachNanosPrecision { p =>
+      checkNullCast(TimestampType, TimestampNTZNanosType(p))
+      checkNullCast(TimestampNTZNanosType(p), TimestampType)
+      checkNullCast(TimestampNTZType, TimestampLTZNanosType(p))
+      checkNullCast(TimestampLTZNanosType(p), TimestampNTZType)
+    }
     checkNullCast(StringType, BinaryType)
     checkNullCast(StringType, BooleanType)
     numericTypes.foreach(dt => checkNullCast(dt, BooleanType))
@@ -291,6 +329,76 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast("abcdef", DecimalType(4, 2)).nullable)
     assert(cast("abcdef", DoubleType).nullable)
     assert(cast("abcdef", FloatType).nullable)
+  }
+
+  test("SPARK-59182: cast from string trims the characters that String.trim removes") {
+    import org.apache.spark.unsafe.types.CalendarInterval
+
+    Seq(
+      ("1", ByteType, 1.toByte),
+      ("1", ShortType, 1.toShort),
+      ("1", IntegerType, 1),
+      ("1", LongType, 1L),
+      ("1.5", FloatType, 1.5f),
+      ("1.5", DoubleType, 1.5),
+      ("1.5", DecimalType(2, 1), Decimal(1.5)),
+      ("true", BooleanType, true),
+      ("2024-01-02", DateType, LocalDate.of(2024, 1, 2)),
+      ("2024-01-02 03:04:05", TimestampType, Instant.parse("2024-01-02T03:04:05Z")),
+      ("2024-01-02 03:04:05", TimestampNTZType, LocalDateTime.of(2024, 1, 2, 3, 4, 5)),
+      ("2024-01-02 03:04:05.123456789", TimestampLTZNanosType(9),
+        instantToNanosVal(Instant.parse("2024-01-02T03:04:05.123456789Z"))),
+      ("2024-01-02 03:04:05.123456789", TimestampNTZNanosType(9),
+        localDateTimeToNanosVal(LocalDateTime.of(2024, 1, 2, 3, 4, 5, 123456789))),
+      ("03:04:05", TimeType(), localTime(3, 4, 5)),
+      ("1-2", YearMonthIntervalType(), 14),
+      ("1 02:03:04", DayTimeIntervalType(), 93784000000L),
+      ("1 day", CalendarIntervalType, new CalendarInterval(0, 1, 0L))
+    ).foreach { case (value, to, expected) =>
+      // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
+      checkEvaluation(cast("\u0000\u001F \t" + value + "\n \u0001", to, UTC_OPT), expected)
+
+      // DEL (U+007F) is not trimmed, so the input is malformed.
+      Seq(value + "\u007F", "\u007F" + value).foreach { input =>
+        to match {
+          case _: YearMonthIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING",
+              Map(
+                "typeName" -> "interval year to month",
+                "intervalStr" -> "year-month",
+                "supportedFormat" -> "`[+|-]y-m`, `INTERVAL [+|-]'[+|-]y-m' YEAR TO MONTH`",
+                "input" -> input))
+          case _: DayTimeIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE",
+              Map(
+                "typeName" -> "interval day to second",
+                "intervalStr" -> "day-time",
+                "supportedFormat" ->
+                  "`[+|-]d h:m:s.n`, `INTERVAL [+|-]'[+|-]d h:m:s.n' DAY TO SECOND`",
+                "input" -> input))
+          case CalendarIntervalType =>
+            // A cast to CalendarIntervalType returns NULL for a malformed string in every mode.
+            checkEvaluation(cast(input, to), null)
+          case _ if evalMode == EvalMode.LEGACY =>
+            checkEvaluation(cast(input, to, UTC_OPT), null)
+          case _ =>
+            checkExceptionInExpression[RuntimeException](
+              cast(input, to, UTC_OPT),
+              s"The value ${toSQLValue(input, StringType)} of the type ${toSQLType(StringType)} " +
+                s"cannot be cast to ${toSQLType(to)} because it is malformed.")
+        }
+      }
+    }
+  }
+
+  test("SPARK-60118: cast string of zero with a large exponent to decimal") {
+    Seq("0e38", "0e39", "-0E+100", "0e2147483647").foreach { s =>
+      checkEvaluation(cast(s, DecimalType(10, 2)), Decimal("0.00"))
+    }
   }
 
   test("cast from timestamp") {
@@ -717,12 +825,338 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-57303: nanos<->micros store-assignment and up-cast contract") {
+    foreachNanosPrecision { p =>
+      // Lossless widening micros -> nanos(p) is an up-cast, mirroring the micro precedent where a
+      // lower-precision timestamp widens to a higher-precision one.
+      assert(Cast.canUpCast(TimestampNTZType, TimestampNTZNanosType(p)))
+      assert(Cast.canUpCast(TimestampType, TimestampLTZNanosType(p)))
+      // Lossy narrowing nanos(p) -> micros drops sub-microsecond digits, so it is not an up-cast.
+      assert(!Cast.canUpCast(TimestampNTZNanosType(p), TimestampNTZType))
+      assert(!Cast.canUpCast(TimestampLTZNanosType(p), TimestampType))
+
+      // ANSI store assignment allows the lossless widening micros -> nanos(p) ...
+      assert(Cast.canANSIStoreAssign(TimestampNTZType, TimestampNTZNanosType(p)))
+      assert(Cast.canANSIStoreAssign(TimestampType, TimestampLTZNanosType(p)))
+      // ... but blocks the lossy narrowing nanos(p) -> micros to avoid silent truncation.
+      assert(!Cast.canANSIStoreAssign(TimestampNTZNanosType(p), TimestampNTZType))
+      assert(!Cast.canANSIStoreAssign(TimestampLTZNanosType(p), TimestampType))
+
+      // SPARK-57303: DATE <-> nanos mirrors micro DATE <-> TIMESTAMP[_NTZ]. The lossless widening
+      // DATE -> nanos is an up-cast and ANSI-store-assignable; the lossy nanos -> DATE drops the
+      // time-of-day, so it is not an up-cast but is still ANSI-store-assignable.
+      assert(Cast.canUpCast(DateType, TimestampNTZNanosType(p)))
+      assert(!Cast.canUpCast(TimestampNTZNanosType(p), DateType))
+      assert(Cast.canUpCast(DateType, TimestampLTZNanosType(p)))
+      assert(!Cast.canUpCast(TimestampLTZNanosType(p), DateType))
+      assert(Cast.canANSIStoreAssign(DateType, TimestampNTZNanosType(p)))
+      assert(Cast.canANSIStoreAssign(TimestampNTZNanosType(p), DateType))
+      assert(Cast.canANSIStoreAssign(DateType, TimestampLTZNanosType(p)))
+      assert(Cast.canANSIStoreAssign(TimestampLTZNanosType(p), DateType))
+    }
+  }
+
+  test("SPARK-57490: same-family cross-precision nanos store-assignment and up-cast contract") {
+    for {
+      p1 <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+      p2 <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+    } {
+      // Lossless widening (p1 <= p2) is an up-cast; lossy narrowing (p1 > p2) is not, matching the
+      // micros <-> nanos precedent above. STRICT store assignment accepts widening, rejects
+      // narrowing.
+      assert(Cast.canUpCast(TimestampNTZNanosType(p1), TimestampNTZNanosType(p2)) == (p1 <= p2))
+      assert(Cast.canUpCast(TimestampLTZNanosType(p1), TimestampLTZNanosType(p2)) == (p1 <= p2))
+      // ANSI store assignment allows lossless widening (p1 <= p2) and equal precision, but blocks
+      // lossy narrowing (p1 > p2) to avoid silently dropping sub-microsecond digits.
+      assert(Cast.canANSIStoreAssign(TimestampNTZNanosType(p1), TimestampNTZNanosType(p2)) ==
+        (p1 <= p2))
+      assert(Cast.canANSIStoreAssign(TimestampLTZNanosType(p1), TimestampLTZNanosType(p2)) ==
+        (p1 <= p2))
+    }
+  }
+
+  test("SPARK-57585: cross-precision TIME store-assignment and up-cast contract") {
+    for {
+      p1 <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION
+      p2 <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION
+    } {
+      // Cross-precision TIME casts are never up-casts (only equal precision is, via from == to),
+      // matching the nanos precedent; STRICT store assignment rejects them. The both-direction
+      // assertions also guard against a future blanket datetime arm in UpCastRule.
+      assert(Cast.canUpCast(TimeType(p1), TimeType(p2)) == (p1 == p2))
+      // ANSI store assignment allows lossless widening (p1 <= p2) and equal precision, but blocks
+      // lossy narrowing (p1 > p2) to avoid silently dropping fractional-seconds digits.
+      assert(Cast.canANSIStoreAssign(TimeType(p1), TimeType(p2)) == (p1 <= p2))
+    }
+  }
+
+  test("cross-family nanos cast: admissibility, store-assignment and up-cast contract") {
+    for {
+      p <- TimestampLTZNanosType.MIN_PRECISION to TimestampLTZNanosType.MAX_PRECISION
+      q <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+    } {
+      val ltz = TimestampLTZNanosType(p)
+      val ntz = TimestampNTZNanosType(q)
+      // Explicit casts are allowed in both directions, both in ANSI and non-ANSI modes.
+      assert(Cast.canCast(ltz, ntz))
+      assert(Cast.canCast(ntz, ltz))
+      assert(Cast.canAnsiCast(ltz, ntz))
+      assert(Cast.canAnsiCast(ntz, ltz))
+      // SPARK-57303: the cross-family LTZ <-> NTZ pair is treated on the precision axis like the
+      // micro TIMESTAMP <-> TIMESTAMP_NTZ pair: widening (target precision >= source) is an up-cast
+      // and ANSI-store-assignable, while lossy narrowing is neither.
+      assert(Cast.canUpCast(ltz, ntz) == (p <= q))
+      assert(Cast.canUpCast(ntz, ltz) == (q <= p))
+      assert(Cast.canANSIStoreAssign(ltz, ntz) == (p <= q))
+      assert(Cast.canANSIStoreAssign(ntz, ltz) == (q <= p))
+      // The conversion depends on the session time zone in both directions.
+      assert(Cast.needsTimeZone(ltz, ntz))
+      assert(Cast.needsTimeZone(ntz, ltz))
+      // Reinterpreting a non-null instant/local date-time never yields null, so the cast is
+      // null-safe in both directions (mirroring the micro TIMESTAMP <-> TIMESTAMP_NTZ pair).
+      assert(!Cast.forceNullable(ltz, ntz))
+      assert(!Cast.forceNullable(ntz, ltz))
+    }
+  }
+
+  test("cross-family nanos cast: micro boundary (precision 6) admissibility and store contract") {
+    // TIMESTAMP_LTZ(6) = TIMESTAMP and TIMESTAMP_NTZ(6) = TIMESTAMP_NTZ, so the precision-6
+    // cross-family casts are the mixed micro/nanos pairs covered here. Each entry pairs a cast with
+    // whether it is a lossless widening (target precision >= source); p in [7, 9] always widens
+    // from the micro side (6) and always narrows to it.
+    foreachNanosPrecision { p =>
+      val pairs = Seq(
+        (TimestampType: DataType, TimestampNTZNanosType(p): DataType, true),   // LTZ(6) -> NTZ(p)
+        (TimestampNTZNanosType(p): DataType, TimestampType: DataType, false),  // NTZ(p) -> LTZ(6)
+        (TimestampNTZType: DataType, TimestampLTZNanosType(p): DataType, true),// NTZ(6) -> LTZ(p)
+        (TimestampLTZNanosType(p): DataType, TimestampNTZType: DataType, false))// LTZ(p) -> NTZ(6)
+      pairs.foreach { case (from, to, widening) =>
+        // Explicit casts are allowed (ANSI and non-ANSI) and depend on the session time zone.
+        assert(Cast.canCast(from, to))
+        assert(Cast.canAnsiCast(from, to))
+        // SPARK-57303: widening is an up-cast and store-assignable; narrowing is neither.
+        assert(Cast.canUpCast(from, to) == widening)
+        assert(Cast.canANSIStoreAssign(from, to) == widening)
+        assert(Cast.needsTimeZone(from, to))
+        // Null-safe like the micro TIMESTAMP <-> TIMESTAMP_NTZ pair.
+        assert(!Cast.forceNullable(from, to))
+      }
+    }
+    // Sanity: the all-micro TIMESTAMP <-> TIMESTAMP_NTZ pair (precision 6 <-> 6) stays a silent
+    // store assignment (equal precision).
+    assert(Cast.canANSIStoreAssign(TimestampType, TimestampNTZType))
+    assert(Cast.canANSIStoreAssign(TimestampNTZType, TimestampType))
+  }
+
+  test("SPARK-57303: full timestamp-family up-cast and store-assignment precision matrix") {
+    // The micro/nanos LTZ/NTZ timestamp types with their effective fractional-second precision
+    // (micros: 6, nanos: 7-9), across both time-zone families.
+    val tsTypes: Seq[DataType] =
+      Seq(TimestampType, TimestampNTZType) ++
+        (TimestampLTZNanosType.MIN_PRECISION to TimestampLTZNanosType.MAX_PRECISION).flatMap { p =>
+          Seq(TimestampLTZNanosType(p), TimestampNTZNanosType(p))
+        }
+    def precisionOf(dt: DataType): Int = dt match {
+      case t: TimestampLTZNanosType => t.precision
+      case t: TimestampNTZNanosType => t.precision
+      case _ => 6
+    }
+    // For every ordered pair, canUpCast and canANSIStoreAssign are true iff the target precision is
+    // >= the source precision (lossless widening or equal precision), false for lossy narrowing.
+    for {
+      from <- tsTypes
+      to <- tsTypes
+    } {
+      val widening = precisionOf(from) <= precisionOf(to)
+      withClue(s"$from -> $to: ") {
+        assert(Cast.canUpCast(from, to) == widening)
+        assert(Cast.canANSIStoreAssign(from, to) == widening)
+      }
+    }
+
+    // DATE anchors (micros and nanos): DATE -> ts is a lossless widening (up-cast + store-assign);
+    // ts -> DATE drops the time-of-day (not an up-cast) but stays ANSI-store-assignable.
+    tsTypes.foreach { ts =>
+      assert(Cast.canUpCast(DateType, ts), s"DATE -> $ts should be an up-cast")
+      assert(Cast.canANSIStoreAssign(DateType, ts), s"DATE -> $ts should be store-assignable")
+      assert(!Cast.canUpCast(ts, DateType), s"$ts -> DATE should not be an up-cast")
+      assert(Cast.canANSIStoreAssign(ts, DateType), s"$ts -> DATE should be store-assignable")
+    }
+
+    // TIME anchors: TIME is intentionally outside the timestamp family, so TIME <-> ts matches the
+    // micro TIME <-> TIMESTAMP behavior - never an up-cast, but ANSI-store-assignable both ways.
+    for {
+      tq <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION
+      ts <- tsTypes
+    } {
+      val time = TimeType(tq)
+      assert(!Cast.canUpCast(time, ts), s"$time -> $ts should not be an up-cast")
+      assert(!Cast.canUpCast(ts, time), s"$ts -> $time should not be an up-cast")
+      assert(Cast.canANSIStoreAssign(time, ts), s"$time -> $ts should be store-assignable")
+      assert(Cast.canANSIStoreAssign(ts, time), s"$ts -> $time should be store-assignable")
+    }
+  }
+
+  test("SPARK-57303: try-cast nullability follows up-cast admissibility for the timestamp family") {
+    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: a lossless widening within the
+    // TIMESTAMP or the TIMESTAMP_NTZ family never fails, so a non-null child stays non-null; a
+    // lossy narrowing is not an up-cast, so the try-cast is conservatively nullable. DATE -> ts and
+    // the up-casts between the two families can overflow (a date far from the epoch, a time zone
+    // shift near an end of the range), so they are nullable too. In a nested type, such an
+    // overflow in an element, value or field declared NOT NULL, or in a map key, makes the
+    // enclosing value NULL, so the try-cast is nullable when that value is NOT NULL up to the top.
+    def tryCast(from: DataType, to: DataType): Cast =
+      Cast(AttributeReference("c", from, nullable = false)(), to, evalMode = EvalMode.TRY)
+    foreachNanosPrecision { p =>
+      // Lossless widening micros -> nanos(p): non-null child stays non-null.
+      assert(!tryCast(TimestampNTZType, TimestampNTZNanosType(p)).nullable)
+      assert(!tryCast(TimestampType, TimestampLTZNanosType(p)).nullable)
+      assert(tryCast(DateType, TimestampNTZNanosType(p)).nullable)
+      // Lossy narrowing nanos(p) -> micros is not an up-cast, so the try-cast is nullable.
+      assert(tryCast(TimestampNTZNanosType(p), TimestampNTZType).nullable)
+      assert(tryCast(TimestampLTZNanosType(p), TimestampType).nullable)
+      // Between the TIMESTAMP and TIMESTAMP_NTZ families: shifted by the time zone, can overflow.
+      assert(tryCast(TimestampType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZType, TimestampLTZNanosType(p)).nullable)
+      assert(tryCast(TimestampLTZNanosType(p), TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZNanosType(p), TimestampLTZNanosType(p)).nullable)
+    }
+    assert(tryCast(TimestampType, TimestampNTZType).nullable)
+    assert(tryCast(TimestampNTZType, TimestampType).nullable)
+  }
+
+  test("SPARK-62950: try-cast between TIMESTAMP and TIMESTAMP_NTZ that overflows gives NULL") {
+    // Tokyo is ahead of UTC: the largest instant overflows when shifted to local time, and the
+    // smallest local time overflows when shifted back to an instant.
+    val tokyo = Some("Asia/Tokyo")
+    Seq(
+      Cast(Literal.create(Long.MaxValue, TimestampType), TimestampNTZType, tokyo, EvalMode.TRY),
+      Cast(Literal.create(Long.MinValue, TimestampNTZType), TimestampType, tokyo, EvalMode.TRY)
+    ).foreach { cast =>
+      assert(cast.nullable)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast of a date far from the epoch to a timestamp gives NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val targets = Seq(TimestampType, TimestampNTZType) ++
+      Seq(TimestampNTZNanosType(9), TimestampLTZNanosType(9))
+    targets.foreach { to =>
+      val cast = Cast(farDate, to, evalMode = EvalMode.TRY)
+      assert(cast.nullable, to)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast that fails in a NOT NULL nested slot gives NULL for the nearest " +
+      "enclosing value that can be NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val nearDate = Literal.create(19000, DateType)
+    val nearMicros = 19000L * MICROS_PER_DAY
+    def tryCast(child: Expression, to: DataType): Cast = Cast(child, to, UTC_OPT, EvalMode.TRY)
+    def struct(value: Expression): Expression = CreateNamedStruct(Seq(Literal("a"), value))
+    val notNullField = StructType(Seq(StructField("a", TimestampType, nullable = false)))
+
+    // A NOT NULL struct field: the struct becomes NULL, and so does the field taken from it.
+    val farStruct = tryCast(struct(farDate), notNullField)
+    assert(farStruct.nullable)
+    checkEvaluation(farStruct, null)
+    checkEvaluation(GetStructField(farStruct, 0), null)
+    checkEvaluation(GetStructField(tryCast(struct(nearDate), notNullField), 0), nearMicros)
+    // Any map key.
+    val farKey = tryCast(CreateMap(Seq(farDate, Literal(1))),
+      MapType(TimestampType, IntegerType, valueContainsNull = true))
+    assert(farKey.nullable)
+    checkEvaluation(farKey, null)
+    checkEvaluation(MapKeys(farKey), null)
+    // A NOT NULL array element or map value.
+    Seq(
+      tryCast(CreateArray(Seq(nearDate, farDate)), ArrayType(TimestampType, containsNull = false)),
+      tryCast(CreateMap(Seq(Literal(1), farDate)),
+        MapType(IntegerType, TimestampType, valueContainsNull = false))
+    ).foreach { cast =>
+      assert(cast.nullable, cast.dataType)
+      checkEvaluation(cast, null)
+    }
+    // Between the TIMESTAMP and TIMESTAMP_NTZ families, as in the top-level test above.
+    val ntzStruct = Cast(struct(Literal.create(Long.MaxValue, TimestampType)),
+      StructType(Seq(StructField("a", TimestampNTZType, nullable = false))), Some("Asia/Tokyo"),
+      EvalMode.TRY)
+    assert(ntzStruct.nullable)
+    checkEvaluation(ntzStruct, null)
+    // The failure reaches the nearest enclosing value that can be NULL, through every NOT NULL one.
+    checkEvaluation(
+      tryCast(struct(struct(farDate)),
+        StructType(Seq(StructField("a", notNullField, nullable = true)))),
+      Row(null))
+    val notNullInner = tryCast(struct(struct(farDate)),
+      StructType(Seq(StructField("a", notNullField, nullable = false))))
+    assert(notNullInner.nullable)
+    checkEvaluation(notNullInner, null)
+    val structs = tryCast(CreateArray(Seq(struct(farDate), struct(nearDate))),
+      ArrayType(notNullField, containsNull = true))
+    assert(!structs.nullable)
+    checkEvaluation(structs, Seq(null, Row(nearMicros)))
+    // Other conversions that fail into a NOT NULL slot, such as an INT that overflows a TINYINT.
+    val ints = CreateArray(Seq(Literal(1000), Literal(1)))
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = false)), null)
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = true)), Seq(null, 1.toByte))
+    checkEvaluation(
+      tryCast(struct(Literal(1000)), StructType(Seq(StructField("a", ByteType, nullable = false)))),
+      null)
+
+    // A slot that can be NULL keeps the NULL, and the cast of a non-nullable child stays
+    // non-nullable.
+    val nullableElements =
+      tryCast(CreateArray(Seq(farDate, nearDate)), ArrayType(TimestampType, containsNull = true))
+    assert(!nullableElements.nullable)
+    checkEvaluation(nullableElements, Seq(null, nearMicros))
+    // A widening within the TIMESTAMP_NTZ family never fails, also in a NOT NULL slot.
+    val ntzToNanos = Cast(
+      AttributeReference("s", StructType(Seq(StructField("a", TimestampNTZType, nullable = false))),
+        nullable = false)(),
+      StructType(Seq(StructField("a", TimestampNTZNanosType(9), nullable = false))),
+      evalMode = EvalMode.TRY)
+    assert(!ntzToNanos.nullable)
+    // Outside TRY, the same casts keep their nullability and results.
+    Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+      val nearStruct = Cast(struct(nearDate), notNullField, UTC_OPT, mode)
+      assert(!nearStruct.nullable, mode)
+      checkEvaluation(nearStruct, Row(nearMicros))
+      val nearKey = Cast(CreateMap(Seq(nearDate, Literal(1))),
+        MapType(TimestampType, IntegerType, valueContainsNull = true), UTC_OPT, mode)
+      assert(!nearKey.nullable, mode)
+      checkEvaluation(MapKeys(nearKey), Seq(nearMicros))
+    }
+  }
+
+  test("SPARK-60970: try-cast nullability follows up-cast admissibility from decimal to integral") {
+    def tryCast(from: DataType, to: DataType): Cast =
+      Cast(AttributeReference("c", from, nullable = false)(), to, evalMode = EvalMode.TRY)
+    // Every DECIMAL(18, 0) value fits in a long, so a non-null child stays non-null.
+    assert(!tryCast(DecimalType(18, 0), LongType).nullable)
+    // A DECIMAL(19, 0) value can overflow a long, so the try-cast is nullable.
+    assert(tryCast(DecimalType(19, 0), LongType).nullable)
+  }
+
   test("SPARK-40389: canUpCast: return false if casting decimal to integral types can cause" +
     " overflow") {
     Seq(ByteType, ShortType, IntegerType, LongType).foreach { integralType =>
       val decimalType = DecimalType.forType(integralType)
       assert(!Cast.canUpCast(decimalType, integralType))
       assert(Cast.canUpCast(integralType, decimalType))
+    }
+  }
+
+  test("SPARK-60943: canUpCast from DECIMAL(p, 0) to an integral type iff every value fits") {
+    Seq(ByteType -> BigDecimal(Byte.MaxValue), ShortType -> BigDecimal(Short.MaxValue),
+      IntegerType -> BigDecimal(Int.MaxValue), LongType -> BigDecimal(Long.MaxValue)).foreach {
+      case (t, max) =>
+        (1 to DecimalType.MAX_PRECISION).foreach { p =>
+          val fits = BigDecimal(10).pow(p) - 1 <= max
+          assert(Cast.canUpCast(DecimalType(p, 0), t) == fits, s"DECIMAL($p, 0) to $t")
+        }
     }
   }
 
@@ -1021,6 +1455,604 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     // The input string can contain date only
     checkEvaluation(cast("2021-06-17", TimestampNTZType),
       LocalDateTime.of(2021, 6, 17, 0, 0))
+  }
+
+  test("SPARK-57211: cast string to timestamp_ltz with nanosecond precision") {
+    foreachNanosPrecision { precision =>
+      val truncate = nanoOfSecTruncator(precision)
+      outstandingZoneIds.foreach { zid =>
+        specialNanosTs.foreach { s =>
+          val ldt = parseSpecialNanosNTZ(s).withNano(truncate(parseSpecialNanosNTZ(s).getNano))
+          val expected = instantToNanosVal(ldt.atZone(zid).toInstant)
+          checkEvaluation(
+            cast(Literal(s), TimestampLTZNanosType(precision), Option(zid.getId)),
+            expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-57211: cast string to timestamp_ntz with nanosecond precision") {
+    foreachNanosPrecision { precision =>
+      val truncate = nanoOfSecTruncator(precision)
+      specialNanosTs.foreach { s =>
+        val ldt = parseSpecialNanosNTZ(s).withNano(truncate(parseSpecialNanosNTZ(s).getNano))
+        val expected = localDateTimeToNanosVal(ldt)
+        // NTZ result is independent of the session time zone.
+        checkEvaluation(cast(Literal(s), TimestampNTZNanosType(precision)), expected)
+        // A zone suffix is discarded (allowTimeZone = true), mirroring micro TIMESTAMP_NTZ.
+        checkEvaluation(cast(Literal(s + "Z"), TimestampNTZNanosType(precision)), expected)
+      }
+    }
+  }
+
+  test("SPARK-57211: nanosecond timestamp cast requires the preview flag") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      val expectedParams = Map(
+        "featureName" -> "Nanosecond-precision timestamp types",
+        "configKey" -> "spark.sql.timestampNanosTypes.enabled",
+        "configValue" -> "true")
+      Seq(TimestampNTZNanosType(9), TimestampLTZNanosType(9)).foreach { to =>
+        checkError(
+          exception = intercept[SparkException] {
+            cast(Literal("2020-01-01 00:00:00"), to, UTC_OPT).checkInputDataTypes()
+          },
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = expectedParams)
+      }
+    }
+  }
+
+  test("SPARK-57256: cast timestamp_ntz with nanosecond precision to string") {
+    // NTZ rendering uses the UTC wall-clock grid and is independent of the session time zone.
+    def ntz(ldt: LocalDateTime, precision: Int, zoneId: Option[String]): Cast =
+      cast(Literal.create(localDateTimeToNanosVal(ldt), TimestampNTZNanosType(precision)),
+        StringType, zoneId)
+
+    outstandingZoneIds.foreach { zid =>
+      val tz = Option(zid.getId)
+      val ldt = LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456789)
+      // Sub-precision digits are floored, then trailing zeros are trimmed.
+      checkEvaluation(ntz(ldt, 9, tz), "2020-01-01 00:00:00.123456789")
+      checkEvaluation(ntz(ldt, 8, tz), "2020-01-01 00:00:00.12345678")
+      checkEvaluation(ntz(ldt, 7, tz), "2020-01-01 00:00:00.1234567")
+
+      // nanosWithinMicro boundaries 0 and 999.
+      checkEvaluation(
+        ntz(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456000), 9, tz),
+        "2020-01-01 00:00:00.123456")
+      checkEvaluation(
+        ntz(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456999), 9, tz),
+        "2020-01-01 00:00:00.123456999")
+
+      // An all-zero fraction trims to no fractional part at all.
+      checkEvaluation(ntz(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 0), 9, tz),
+        "2020-01-01 00:00:00")
+
+      // Pre-epoch and year-9999 boundaries.
+      checkEvaluation(
+        ntz(LocalDateTime.of(1969, 12, 31, 23, 59, 59, 123456789), 9, tz),
+        "1969-12-31 23:59:59.123456789")
+      checkEvaluation(
+        ntz(LocalDateTime.of(9999, 12, 31, 23, 59, 59, 999999999), 9, tz),
+        "9999-12-31 23:59:59.999999999")
+
+      // Null input.
+      checkEvaluation(
+        cast(Literal.create(null, TimestampNTZNanosType(9)), StringType, tz), null)
+    }
+  }
+
+  test("SPARK-57256: cast timestamp_ltz with nanosecond precision to string") {
+    // The physical value is an epoch instant (built here from a UTC wall clock); the string is
+    // rendered in the session time zone.
+    def ltz(ldt: LocalDateTime, precision: Int, zoneId: String): Cast =
+      cast(Literal.create(localDateTimeToNanosVal(ldt), TimestampLTZNanosType(precision)),
+        StringType, Option(zoneId))
+
+    val ldt = LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456789)
+    // UTC session zone: the wall clock matches the UTC instant. Sub-precision digits are floored
+    // and trailing zeros trimmed.
+    checkEvaluation(ltz(ldt, 9, "UTC"), "2020-01-01 00:00:00.123456789")
+    checkEvaluation(ltz(ldt, 8, "UTC"), "2020-01-01 00:00:00.12345678")
+    checkEvaluation(ltz(ldt, 7, "UTC"), "2020-01-01 00:00:00.1234567")
+
+    // A non-UTC session zone shifts the wall clock; the fractional second is unaffected.
+    checkEvaluation(ltz(ldt, 9, "America/Los_Angeles"), "2019-12-31 16:00:00.123456789")
+    checkEvaluation(ltz(ldt, 9, "Asia/Kolkata"), "2020-01-01 05:30:00.123456789")
+
+    // DST spring-forward boundary in America/Los_Angeles: 2020-03-08 02:00 PST -> 03:00 PDT.
+    // The UTC instant 10:00:00 lands at 03:00:00 PDT (UTC-7); fractional part is unaffected.
+    checkEvaluation(
+      ltz(LocalDateTime.of(2020, 3, 8, 10, 0, 0, 123456789), 9, "America/Los_Angeles"),
+      "2020-03-08 03:00:00.123456789")
+
+    // nanosWithinMicro boundaries 0 and 999 (under UTC).
+    checkEvaluation(
+      ltz(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456000), 9, "UTC"),
+      "2020-01-01 00:00:00.123456")
+    checkEvaluation(
+      ltz(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456999), 9, "UTC"),
+      "2020-01-01 00:00:00.123456999")
+
+    // An all-zero fraction trims to no fractional part at all.
+    checkEvaluation(ltz(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 0), 9, "UTC"),
+      "2020-01-01 00:00:00")
+
+    // Pre-epoch and year-9999 boundaries (under UTC).
+    checkEvaluation(
+      ltz(LocalDateTime.of(1969, 12, 31, 23, 59, 59, 123456789), 9, "UTC"),
+      "1969-12-31 23:59:59.123456789")
+    checkEvaluation(
+      ltz(LocalDateTime.of(9999, 12, 31, 23, 59, 59, 999999999), 9, "UTC"),
+      "9999-12-31 23:59:59.999999999")
+
+    // Null input.
+    checkEvaluation(
+      cast(Literal.create(null, TimestampLTZNanosType(9)), StringType, UTC_OPT), null)
+  }
+
+  test("SPARK-57256: cast complex types with nanosecond timestamps to string") {
+    val ntzElem = Literal.create(
+      localDateTimeToNanosVal(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456789)),
+      TimestampNTZNanosType(9))
+    val ltzElem = Literal.create(
+      localDateTimeToNanosVal(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 123456789)),
+      TimestampLTZNanosType(9))
+
+    // array<timestamp_ntz_nanos> with a null element exercises the recursive element path
+    // (including nullString) in ToStringBase. NTZ is independent of the session time zone.
+    checkEvaluation(
+      cast(CreateArray(Seq(ntzElem, Literal.create(null, TimestampNTZNanosType(9)))), StringType),
+      "[2020-01-01 00:00:00.123456789, null]")
+
+    // array<timestamp_ltz_nanos> is rendered in the session time zone (here UTC).
+    checkEvaluation(
+      cast(
+        CreateArray(Seq(ltzElem, Literal.create(null, TimestampLTZNanosType(9)))),
+        StringType,
+        UTC_OPT),
+      "[2020-01-01 00:00:00.123456789, null]")
+
+    // A struct nesting both nanosecond timestamp variants.
+    checkEvaluation(
+      cast(
+        CreateNamedStruct(Seq(Literal("ntz"), ntzElem, Literal("ltz"), ltzElem)),
+        StringType,
+        UTC_OPT),
+      "{2020-01-01 00:00:00.123456789, 2020-01-01 00:00:00.123456789}")
+  }
+
+  test("SPARK-57293: cast between timestamp_ntz and timestamp_ntz with nanosecond precision") {
+    // Sub-microsecond part is 0 and independent of the target precision p.
+    val micros = localDateTimeToNanosVal(LocalDateTime.of(2020, 1, 1, 12, 30, 15, 123456000))
+      .epochMicros
+    foreachNanosPrecision { precision =>
+      // Widening: micros -> nanos(p) sets nanosWithinMicro to 0 (lossless).
+      checkEvaluation(
+        cast(Literal.create(micros, TimestampNTZType), TimestampNTZNanosType(precision)),
+        TimestampNanosVal.fromParts(micros, 0.toShort))
+      // Narrowing: nanos(p) -> micros drops the sub-microsecond digits (floor toward the past).
+      // A non-zero nanosWithinMicro proves the truncation.
+      checkEvaluation(
+        cast(Literal.create(nanosVal(micros, 789), TimestampNTZNanosType(precision)),
+          TimestampNTZType),
+        micros)
+      // Narrowing also floors toward the past for negative epochMicros (pre-1970): the stored
+      // epochMicros is already the floor, and the sub-microsecond part is dropped, not rounded.
+      val ntzPreEpoch =
+        localDateTimeToNanosVal(LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999999789))
+      checkEvaluation(
+        cast(Literal.create(ntzPreEpoch, TimestampNTZNanosType(precision)), TimestampNTZType),
+        ntzPreEpoch.epochMicros)
+      // Round-trip micros -> nanos(p) -> micros is the identity.
+      checkEvaluation(
+        cast(cast(Literal.create(micros, TimestampNTZType), TimestampNTZNanosType(precision)),
+          TimestampNTZType),
+        micros)
+      // Null input in both directions.
+      checkEvaluation(
+        cast(Literal.create(null, TimestampNTZType), TimestampNTZNanosType(precision)), null)
+      checkEvaluation(
+        cast(Literal.create(null, TimestampNTZNanosType(precision)), TimestampNTZType), null)
+    }
+  }
+
+  test("SPARK-57293: cast between timestamp_ltz and timestamp_ltz with nanosecond precision") {
+    // LTZ(p) and LTZ share the same epoch-micros instant; no timezone conversion is involved.
+    val micros = instantToMicros(timestampLTZ(2020, 1, 1, 12, 30, 15, 123456000))
+    foreachNanosPrecision { precision =>
+      // Widening: micros -> nanos(p) sets nanosWithinMicro to 0 (lossless).
+      checkEvaluation(
+        cast(Literal.create(micros, TimestampType), TimestampLTZNanosType(precision), UTC_OPT),
+        TimestampNanosVal.fromParts(micros, 0.toShort))
+      // Narrowing: nanos(p) -> micros drops the sub-microsecond digits (floor toward the past).
+      checkEvaluation(
+        cast(Literal.create(nanosVal(micros, 789), TimestampLTZNanosType(precision)),
+          TimestampType, UTC_OPT),
+        micros)
+      // Narrowing also floors toward the past for negative epochMicros (pre-1970): the stored
+      // epochMicros is already the floor, and the sub-microsecond part is dropped, not rounded.
+      val ltzPreEpoch = instantToNanosVal(timestampLTZ(1969, 12, 31, 23, 59, 59, 999999789))
+      checkEvaluation(
+        cast(Literal.create(ltzPreEpoch, TimestampLTZNanosType(precision)), TimestampType,
+          UTC_OPT),
+        ltzPreEpoch.epochMicros)
+      // Round-trip micros -> nanos(p) -> micros is the identity.
+      checkEvaluation(
+        cast(
+          cast(Literal.create(micros, TimestampType), TimestampLTZNanosType(precision), UTC_OPT),
+          TimestampType, UTC_OPT),
+        micros)
+      // Null input in both directions.
+      checkEvaluation(
+        cast(Literal.create(null, TimestampType), TimestampLTZNanosType(precision), UTC_OPT), null)
+      checkEvaluation(
+        cast(Literal.create(null, TimestampLTZNanosType(precision)), TimestampType, UTC_OPT), null)
+    }
+  }
+
+  test("SPARK-57490: cast between timestamp_ntz nanos types of different precision") {
+    // Same physical (epochMicros, nanosWithinMicro) pair; only the sub-microsecond part is
+    // re-floored to the target precision. epochMicros never changes and no time zone is involved.
+    val micros = localDateTimeToNanosVal(LocalDateTime.of(2020, 1, 1, 12, 30, 15, 123456000))
+      .epochMicros
+    val preEpochMicros =
+      localDateTimeToNanosVal(LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999999000)).epochMicros
+    for {
+      p1 <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+      p2 <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+    } {
+      // The source value is already valid at p1 (its sub-micro digits are floored to p1); casting
+      // to p2 re-floors to p2, so the net effect is flooring to min(p1, p2). Widening (p2 >= p1)
+      // is lossless, narrowing (p2 < p1) drops the extra sub-microsecond digits.
+      val srcNanos = nanoOfSecTruncator(p1)(789)
+      val expectedNanos = nanoOfSecTruncator(p2)(srcNanos)
+      checkEvaluation(
+        cast(Literal.create(nanosVal(micros, srcNanos), TimestampNTZNanosType(p1)),
+          TimestampNTZNanosType(p2)),
+        nanosVal(micros, expectedNanos))
+      // Narrowing floors toward the past for negative epochMicros (pre-1970): epochMicros stays
+      // put and only the sub-microsecond digits are dropped.
+      checkEvaluation(
+        cast(Literal.create(nanosVal(preEpochMicros, srcNanos), TimestampNTZNanosType(p1)),
+          TimestampNTZNanosType(p2)),
+        nanosVal(preEpochMicros, expectedNanos))
+      // Null input.
+      checkEvaluation(
+        cast(Literal.create(null, TimestampNTZNanosType(p1)), TimestampNTZNanosType(p2)), null)
+    }
+  }
+
+  test("SPARK-57490: cast between timestamp_ltz nanos types of different precision") {
+    // LTZ(p1) and LTZ(p2) share the same epoch-micros instant; no time zone conversion is
+    // involved, only re-flooring of the sub-microsecond part to the target precision.
+    val micros = instantToNanosVal(timestampLTZ(2020, 1, 1, 12, 30, 15, 123456000)).epochMicros
+    val preEpochMicros =
+      instantToNanosVal(timestampLTZ(1969, 12, 31, 23, 59, 59, 999999000)).epochMicros
+    for {
+      p1 <- TimestampLTZNanosType.MIN_PRECISION to TimestampLTZNanosType.MAX_PRECISION
+      p2 <- TimestampLTZNanosType.MIN_PRECISION to TimestampLTZNanosType.MAX_PRECISION
+    } {
+      val srcNanos = nanoOfSecTruncator(p1)(789)
+      val expectedNanos = nanoOfSecTruncator(p2)(srcNanos)
+      checkEvaluation(
+        cast(Literal.create(nanosVal(micros, srcNanos), TimestampLTZNanosType(p1)),
+          TimestampLTZNanosType(p2), UTC_OPT),
+        nanosVal(micros, expectedNanos))
+      checkEvaluation(
+        cast(Literal.create(nanosVal(preEpochMicros, srcNanos), TimestampLTZNanosType(p1)),
+          TimestampLTZNanosType(p2), UTC_OPT),
+        nanosVal(preEpochMicros, expectedNanos))
+      checkEvaluation(
+        cast(Literal.create(null, TimestampLTZNanosType(p1)), TimestampLTZNanosType(p2), UTC_OPT),
+        null)
+    }
+  }
+
+  test("cross-family nanos cast: timestamp_ltz to timestamp_ntz") {
+    // LTZ(p) denotes an absolute instant; LTZ(p) -> NTZ(q) renders it as the wall-clock local
+    // date-time observed in the session zone (mirroring the micro TIMESTAMP -> TIMESTAMP_NTZ
+    // conversion on the epoch-micros part) and re-floors the sub-microsecond digits to q.
+    Seq(UTC, LA).foreach { zone =>
+      val zid = Option(zone.getId)
+      val instants = Seq(
+        timestampLTZ(2020, 1, 1, 12, 30, 15, 123456789),
+        // Pre-epoch: epochMicros is negative, the sub-microsecond part stays in [0, 999].
+        timestampLTZ(1969, 12, 31, 23, 59, 59, 999999789))
+      instants.foreach { instant =>
+        val srcMicros = instantToNanosVal(instant).epochMicros
+        val ntzMicros = convertTz(srcMicros, UTC, zone)
+        for {
+          p <- TimestampLTZNanosType.MIN_PRECISION to TimestampLTZNanosType.MAX_PRECISION
+          q <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+        } {
+          // The source already floors to p; the cross-family cast then floors to q, i.e. to
+          // min(p, q). Only the wall-clock epoch-micros part shifts with the zone.
+          val srcNanos = nanoOfSecTruncator(p)(789)
+          val expectedNanos = nanoOfSecTruncator(q)(srcNanos)
+          checkEvaluation(
+            cast(Literal.create(nanosVal(srcMicros, srcNanos), TimestampLTZNanosType(p)),
+              TimestampNTZNanosType(q), zid),
+            nanosVal(ntzMicros, expectedNanos))
+          checkEvaluation(
+            cast(Literal.create(null, TimestampLTZNanosType(p)), TimestampNTZNanosType(q), zid),
+            null)
+        }
+      }
+      // Zone sensitivity (exercises needsTimeZone): in LA the wall-clock micros differ from UTC.
+      if (zone == LA) {
+        assert(convertTz(instantToNanosVal(instants.head).epochMicros, UTC, zone) !=
+          instantToNanosVal(instants.head).epochMicros)
+      }
+    }
+  }
+
+  test("cross-family nanos cast: timestamp_ntz to timestamp_ltz") {
+    // NTZ(q) denotes a wall-clock local date-time; NTZ(q) -> LTZ(p) interprets it in the session
+    // zone to obtain the absolute instant (mirroring micro TIMESTAMP_NTZ -> TIMESTAMP on the
+    // epoch-micros part) and re-floors the sub-microsecond digits to p.
+    Seq(UTC, LA).foreach { zone =>
+      val zid = Option(zone.getId)
+      val localDateTimes = Seq(
+        LocalDateTime.of(2020, 1, 1, 12, 30, 15, 123456789),
+        LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999999789))
+      localDateTimes.foreach { localDateTime =>
+        val srcMicros = localDateTimeToNanosVal(localDateTime).epochMicros
+        val ltzMicros = convertTz(srcMicros, zone, UTC)
+        for {
+          p <- TimestampLTZNanosType.MIN_PRECISION to TimestampLTZNanosType.MAX_PRECISION
+          q <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+        } {
+          val srcNanos = nanoOfSecTruncator(q)(789)
+          val expectedNanos = nanoOfSecTruncator(p)(srcNanos)
+          checkEvaluation(
+            cast(Literal.create(nanosVal(srcMicros, srcNanos), TimestampNTZNanosType(q)),
+              TimestampLTZNanosType(p), zid),
+            nanosVal(ltzMicros, expectedNanos))
+          checkEvaluation(
+            cast(Literal.create(null, TimestampNTZNanosType(q)), TimestampLTZNanosType(p), zid),
+            null)
+        }
+      }
+      if (zone == LA) {
+        assert(convertTz(localDateTimeToNanosVal(localDateTimes.head).epochMicros, zone, UTC) !=
+          localDateTimeToNanosVal(localDateTimes.head).epochMicros)
+      }
+    }
+  }
+
+  test("cross-family nanos cast: round-trip ltz -> ntz -> ltz preserves the instant") {
+    // Round-tripping through the wall-clock NTZ form and back to LTZ in the same zone is the
+    // identity at equal precision (no sub-microsecond digits are dropped).
+    Seq(UTC, LA).foreach { zone =>
+      val zid = Option(zone.getId)
+      foreachNanosPrecision { p =>
+        val src = nanosVal(
+          instantToNanosVal(timestampLTZ(2020, 7, 1, 6, 15, 30, 123456789)).epochMicros,
+          nanoOfSecTruncator(p)(789))
+        checkEvaluation(
+          cast(
+            cast(Literal.create(src, TimestampLTZNanosType(p)), TimestampNTZNanosType(p), zid),
+            TimestampLTZNanosType(p), zid),
+          src)
+      }
+    }
+  }
+
+  test("cross-family nanos cast: DST gap and overlap resolve like the micro cast") {
+    // The cross-family nanos casts reuse the same java.time resolver as the micro
+    // TIMESTAMP <-> TIMESTAMP_NTZ casts (NTZ -> LTZ interprets the wall clock via
+    // LocalDateTime.atZone; LTZ -> NTZ renders the instant via Instant.atZone). Exercise the LA
+    // spring-forward gap (02:30 does not exist -> java.time shifts forward) and the fall-back
+    // overlap (01:30 occurs twice -> earlier offset), asserting the nanos result matches the
+    // corresponding micro cast on the epoch-micros part. The existing zone tests above use
+    // non-transition instants, so this is the only place DST resolution is observable.
+    val la = Option(LA.getId)
+    Seq(
+      LocalDateTime.of(2020, 3, 8, 2, 30, 0, 123456789),   // inside the PST -> PDT gap
+      LocalDateTime.of(2020, 11, 1, 1, 30, 0, 123456789))  // inside the PDT -> PST overlap
+    .foreach { ldt =>
+      // NTZ stores the wall-clock fields as epoch-micros-at-UTC, exactly like micro TIMESTAMP_NTZ.
+      val ntzMicros = localDateTimeToNanosVal(ldt).epochMicros
+      // The expected LTZ instant is whatever the micro TIMESTAMP_NTZ -> TIMESTAMP cast produces;
+      // for the gap this is the forward-shifted instant, for the overlap the earlier offset.
+      val microLtz = evaluateWithoutCodegen(
+        cast(Literal.create(ntzMicros, TimestampNTZType), TimestampType, la)).asInstanceOf[Long]
+      // The reverse micro TIMESTAMP -> TIMESTAMP_NTZ of that instant (for the gap, the wall clock
+      // is the shifted 03:30, not the original 02:30).
+      val microNtz = evaluateWithoutCodegen(
+        cast(Literal.create(microLtz, TimestampType), TimestampNTZType, la)).asInstanceOf[Long]
+      for {
+        p <- TimestampLTZNanosType.MIN_PRECISION to TimestampLTZNanosType.MAX_PRECISION
+        q <- TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION
+      } {
+        // NTZ(q) -> LTZ(p): the epoch-micros part resolves DST exactly like the micro cast.
+        val ntzToLtzSrc = nanoOfSecTruncator(q)(789)
+        checkEvaluation(
+          cast(Literal.create(nanosVal(ntzMicros, ntzToLtzSrc), TimestampNTZNanosType(q)),
+            TimestampLTZNanosType(p), la),
+          nanosVal(microLtz, nanoOfSecTruncator(p)(ntzToLtzSrc)))
+        // LTZ(p) -> NTZ(q): rendering the resolved instant matches the micro cast too.
+        val ltzToNtzSrc = nanoOfSecTruncator(p)(789)
+        checkEvaluation(
+          cast(Literal.create(nanosVal(microLtz, ltzToNtzSrc), TimestampLTZNanosType(p)),
+            TimestampNTZNanosType(q), la),
+          nanosVal(microNtz, nanoOfSecTruncator(q)(ltzToNtzSrc)))
+      }
+    }
+  }
+
+  test("cross-family nanos cast: micro family member (precision 6) to/from nanos") {
+    // The precision-6 micro family members are TIMESTAMP_LTZ(6) = TIMESTAMP and
+    // TIMESTAMP_NTZ(6) = TIMESTAMP_NTZ. Casting them across families reinterprets the value against
+    // the session zone (mirroring the all-micro TIMESTAMP <-> TIMESTAMP_NTZ conversion); micro
+    // targets carry a zero sub-microsecond part and micro sources contribute none.
+    Seq(UTC, LA).foreach { zone =>
+      val zid = Option(zone.getId)
+      // Micro LTZ instant (sub-micro digits are not representable in the micro type).
+      val ltzMicros = instantToMicros(timestampLTZ(2020, 1, 1, 12, 30, 15, 123456000))
+      val ntzMicrosForLtz = convertTz(ltzMicros, UTC, zone)
+      // Micro NTZ wall-clock value.
+      val ntzMicros =
+        localDateTimeToNanosVal(LocalDateTime.of(2020, 1, 1, 12, 30, 15, 123456000)).epochMicros
+      val ltzMicrosForNtz = convertTz(ntzMicros, zone, UTC)
+      foreachNanosPrecision { p =>
+        // TIMESTAMP (LTZ(6)) -> TIMESTAMP_NTZ(p): wall clock in the session zone, sub-micro = 0.
+        checkEvaluation(
+          cast(Literal.create(ltzMicros, TimestampType), TimestampNTZNanosType(p), zid),
+          nanosVal(ntzMicrosForLtz, 0))
+        // TIMESTAMP_NTZ (NTZ(6)) -> TIMESTAMP_LTZ(p): instant of the wall clock, sub-micro = 0.
+        checkEvaluation(
+          cast(Literal.create(ntzMicros, TimestampNTZType), TimestampLTZNanosType(p), zid),
+          nanosVal(ltzMicrosForNtz, 0))
+        // TIMESTAMP_NTZ(p) -> TIMESTAMP (LTZ(6)): drops the sub-microsecond digits before the zone
+        // reinterpretation. A non-zero nanosWithinMicro on the source proves the truncation.
+        checkEvaluation(
+          cast(Literal.create(nanosVal(ntzMicros, nanoOfSecTruncator(p)(789)),
+            TimestampNTZNanosType(p)), TimestampType, zid),
+          convertTz(ntzMicros, zone, UTC))
+        // TIMESTAMP_LTZ(p) -> TIMESTAMP_NTZ (NTZ(6)): drops the sub-microsecond digits likewise.
+        checkEvaluation(
+          cast(Literal.create(nanosVal(ltzMicros, nanoOfSecTruncator(p)(789)),
+            TimestampLTZNanosType(p)), TimestampNTZType, zid),
+          convertTz(ltzMicros, UTC, zone))
+        // Null input in all four directions.
+        checkEvaluation(
+          cast(Literal.create(null, TimestampType), TimestampNTZNanosType(p), zid), null)
+        checkEvaluation(
+          cast(Literal.create(null, TimestampNTZType), TimestampLTZNanosType(p), zid), null)
+        checkEvaluation(
+          cast(Literal.create(null, TimestampNTZNanosType(p)), TimestampType, zid), null)
+        checkEvaluation(
+          cast(Literal.create(null, TimestampLTZNanosType(p)), TimestampNTZType, zid), null)
+      }
+    }
+  }
+
+  test("SPARK-57838: cast nanosecond timestamps at the range boundaries") {
+    // The calendar range, the int64 epoch-nanosecond limits of Parquet/Avro and the
+    // epoch-microsecond (Long) limits. Years beyond 9999 are accepted, as for the micro types.
+    Seq(
+      "0001-01-01 00:00:00" -> nanosVal(-62135596800000000L, 0),
+      "9999-12-31 23:59:59.999999999" -> nanosVal(253402300799999999L, 999),
+      "+10000-01-01 00:00:00.000000001" -> nanosVal(253402300800000000L, 1),
+      "1677-09-21 00:12:43.145224192" -> nanosVal(-9223372036854776L, 192),
+      "2262-04-11 23:47:16.854775807" -> nanosVal(9223372036854775L, 807),
+      "-290308-12-21 19:59:05.224192" -> nanosVal(Long.MinValue, 0),
+      "+294247-01-10 04:00:54.775807999" -> nanosVal(Long.MaxValue, 999)).foreach {
+      case (str, v) =>
+        checkEvaluation(cast(Literal(str), TimestampNTZNanosType(9)), v)
+        checkEvaluation(cast(Literal(s"${str}Z"), TimestampLTZNanosType(9), UTC_OPT), v)
+        checkEvaluation(cast(Literal.create(v, TimestampNTZNanosType(9)), StringType), str)
+        checkEvaluation(
+          cast(Literal.create(v, TimestampLTZNanosType(9)), StringType, UTC_OPT), str)
+        // To and from the micro type keeps the epoch-microseconds part.
+        checkEvaluation(
+          cast(Literal.create(v, TimestampNTZNanosType(9)), TimestampNTZType), v.epochMicros)
+        checkEvaluation(
+          cast(Literal.create(v.epochMicros, TimestampNTZType), TimestampNTZNanosType(9)),
+          nanosVal(v.epochMicros, 0))
+    }
+  }
+
+  test("SPARK-57323: cast between date and timestamp_ntz with nanosecond precision") {
+    // NTZ casts use a fixed UTC wall-clock grid, independent of the session time zone.
+    val date = LocalDate.of(2020, 1, 1)
+    val days = localDateToDays(date)
+    val midnightUtcMicros = daysToMicros(days, UTC)
+    foreachNanosPrecision { precision =>
+      // DATE -> TIMESTAMP_NTZ(p): midnight UTC with a zero sub-microsecond part.
+      checkEvaluation(
+        cast(Literal.create(date, DateType), TimestampNTZNanosType(precision)),
+        TimestampNanosVal.fromParts(midnightUtcMicros, 0.toShort))
+      // TIMESTAMP_NTZ(p) -> DATE: drops the time-of-day and the sub-microsecond digits.
+      val noon = localDateTimeToNanosVal(LocalDateTime.of(2020, 1, 1, 12, 30, 15, 123456789))
+      checkEvaluation(
+        cast(Literal.create(noon, TimestampNTZNanosType(precision)), DateType),
+        days)
+      // Round-trip DATE -> NTZ(p) -> DATE is the identity (NTZ(p) starts the day at midnight).
+      checkEvaluation(
+        cast(cast(Literal.create(date, DateType), TimestampNTZNanosType(precision)), DateType),
+        days)
+      // Null input in both directions.
+      checkEvaluation(
+        cast(Literal.create(null, DateType), TimestampNTZNanosType(precision)), null)
+      checkEvaluation(
+        cast(Literal.create(null, TimestampNTZNanosType(precision)), DateType), null)
+    }
+  }
+
+  test("SPARK-57323: cast between date and timestamp_ltz with nanosecond precision") {
+    // LTZ casts resolve the calendar date / midnight instant in the session time zone.
+    val date = LocalDate.of(2020, 1, 1)
+    val days = localDateToDays(date)
+    foreachNanosPrecision { precision =>
+      // DATE -> TIMESTAMP_LTZ(p): midnight of the date in the session zone, sub-micro part = 0.
+      checkEvaluation(
+        cast(Literal.create(date, DateType), TimestampLTZNanosType(precision), UTC_OPT),
+        TimestampNanosVal.fromParts(daysToMicros(days, UTC), 0.toShort))
+      // TIMESTAMP_LTZ(p) -> DATE: calendar date in the session zone; the time-of-day and the
+      // sub-microsecond digits are dropped.
+      val noon = instantToNanosVal(timestampLTZ(2020, 1, 1, 12, 30, 15, 123456789))
+      checkEvaluation(
+        cast(Literal.create(noon, TimestampLTZNanosType(precision)), DateType, UTC_OPT),
+        days)
+      // Round-trip DATE -> LTZ(p) -> DATE in the same zone is the identity.
+      checkEvaluation(
+        cast(
+          cast(Literal.create(date, DateType), TimestampLTZNanosType(precision), UTC_OPT),
+          DateType, UTC_OPT),
+        days)
+      // Zone sensitivity (exercises needsTimeZone): the same date maps to a later UTC instant in
+      // a western zone, since local midnight in LA occurs after midnight UTC.
+      assert(daysToMicros(days, LA) != daysToMicros(days, UTC))
+      checkEvaluation(
+        cast(Literal.create(date, DateType), TimestampLTZNanosType(precision), Option(LA.getId)),
+        TimestampNanosVal.fromParts(daysToMicros(days, LA), 0.toShort))
+      // Null input in both directions.
+      checkEvaluation(
+        cast(Literal.create(null, DateType), TimestampLTZNanosType(precision), UTC_OPT), null)
+      checkEvaluation(
+        cast(Literal.create(null, TimestampLTZNanosType(precision)), DateType, UTC_OPT), null)
+    }
+  }
+
+  test("SPARK-57323: cast date <-> nanos timestamp nested in complex types") {
+    // DATE <-> nanos casts recurse element-wise through array / map / struct, exactly like the
+    // microsecond DATE <-> TIMESTAMP casts. NTZ uses the fixed UTC grid (zone-independent), so the
+    // nested literals are built from their external java.time forms (LocalDate / LocalDateTime).
+    val date = LocalDate.of(2020, 1, 1)        // external form of a DATE value
+    val midnight = LocalDateTime.of(2020, 1, 1, 0, 0)   // DATE -> NTZ(p): midnight, sub-micro = 0
+    val noon = LocalDateTime.of(2020, 1, 1, 12, 30, 15, 123456789)   // NTZ(p) -> DATE drops these
+    foreachNanosPrecision { p =>
+      val ntz = TimestampNTZNanosType(p)
+      // ARRAY<DATE> -> ARRAY<nanos(p)> and ARRAY<nanos(p)> -> ARRAY<DATE>.
+      checkEvaluation(
+        cast(Literal.create(Seq(date), ArrayType(DateType)), ArrayType(ntz)),
+        Literal.create(Seq(midnight), ArrayType(ntz)).value)
+      checkEvaluation(
+        cast(Literal.create(Seq(noon), ArrayType(ntz)), ArrayType(DateType)),
+        Literal.create(Seq(date), ArrayType(DateType)).value)
+      // MAP<STRING, nanos(p)> -> MAP<STRING, DATE> exercises the value side.
+      checkEvaluation(
+        cast(
+          Literal.create(Map("k" -> noon), MapType(StringType, ntz)),
+          MapType(StringType, DateType)),
+        Literal.create(Map("k" -> date), MapType(StringType, DateType)).value)
+      // MAP<nanos(p), STRING> -> MAP<DATE, STRING> exercises the key side.
+      checkEvaluation(
+        cast(
+          Literal.create(Map(noon -> "v"), MapType(ntz, StringType)),
+          MapType(DateType, StringType)),
+        Literal.create(Map(date -> "v"), MapType(DateType, StringType)).value)
+      // STRUCT<f: DATE> -> STRUCT<f: nanos(p)> exercises a struct field.
+      checkEvaluation(
+        cast(
+          Literal.create(Row(date), new StructType().add("f", DateType)),
+          new StructType().add("f", ntz)),
+        Literal.create(Row(midnight), new StructType().add("f", ntz)).value)
+    }
   }
 
   test("SPARK-35112: Cast string to day-time interval") {
@@ -1346,6 +2378,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       }
   }
 
+  test("SPARK-60119: cast string with a huge negative exponent to decimal") {
+    Seq("1e-2147483647", "-1e-2147483647", "1e-100000000", "0e-2147483647").foreach { str =>
+      checkEvaluation(cast(str, DecimalType(10, 2)), Decimal("0.00"))
+    }
+  }
+
   test("cast ANSI intervals to/from decimals") {
     Seq(
       (Duration.ZERO, DayTimeIntervalType(DAY), DecimalType(10, 3)) -> Decimal(0, 10, 3),
@@ -1609,6 +2647,16 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       TimeType(5)), localTime(23, 59, 0, 999990))
     checkEvaluation(cast(Literal.create("23:59:59.000001     "),
       TimeType(6)), localTime(23, 59, 59, 1))
+    // Nanosecond precisions 7, 8, 9.
+    checkEvaluation(cast(Literal.create("01:02:03.1234567"),
+      TimeType(7)), localTime(1, 2, 3, 123456, 700))
+    checkEvaluation(cast(Literal.create("01:02:03.12345678"),
+      TimeType(8)), localTime(1, 2, 3, 123456, 780))
+    checkEvaluation(cast(Literal.create("01:02:03.123456789"),
+      TimeType(9)), localTime(1, 2, 3, 123456, 789))
+    // More fractional digits than the target precision are truncated.
+    checkEvaluation(cast(Literal.create("01:02:03.123456789"),
+      TimeType(7)), localTime(1, 2, 3, 123456, 700))
   }
 
   test("context independent foldable") {
@@ -1714,6 +2762,32 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-60451: a cast of a special datetime value is not context independent foldable") {
+    // `SpecialDatetimeValues` replaces these casts, and evaluating them does not give the value.
+    Seq(
+      cast(Literal("today"), DateType),
+      cast(Literal(" Epoch "), DateType),
+      cast(Concat(Seq(Literal("tomor"), Literal("row"))), DateType),
+      cast(Literal("now"), TimestampNTZType),
+      cast(Literal("yesterday"), TimestampNTZType),
+      cast(Literal("today"), TimestampNTZNanosType(9)),
+      cast(Literal("epoch"), TimestampNTZNanosType(7))
+    ).foreach { expr =>
+      assert(expr.foldable, s"Expression $expr should be foldable")
+      assert(!expr.contextIndependentFoldable,
+        s"Expression $expr should not be context independent foldable")
+    }
+    // Other strings are cast as they are evaluated.
+    Seq(
+      cast(Literal("abc"), DateType),
+      cast(Literal("2023-01-01 00:00:00"), TimestampNTZType),
+      cast(Literal("2023-01-01 00:00:00"), TimestampNTZNanosType(9))
+    ).foreach { expr =>
+      assert(expr.contextIndependentFoldable,
+        s"Expression $expr should be context independent foldable")
+    }
+  }
+
   test("SPARK-51562: cast alias - time function") {
     import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
     import org.apache.spark.sql.catalyst.FunctionIdentifier
@@ -1755,11 +2829,293 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       localTime(11, 58, 59, 123400))
     checkEvaluation(cast(Literal(localTime(19, 2, 3, 765000), TimeType(3)), TimeType(2)),
       localTime(19, 2, 3, 760000))
+    // Nanosecond precisions 7, 8, 9.
+    checkEvaluation(cast(Literal(localTime(23, 59, 59, 999999, 999), TimeType(9)), TimeType(9)),
+      localTime(23, 59, 59, 999999, 999))
+    checkEvaluation(cast(Literal(localTime(1, 2, 3, 123456, 789), TimeType(9)), TimeType(8)),
+      localTime(1, 2, 3, 123456, 780))
+    checkEvaluation(cast(Literal(localTime(1, 2, 3, 123456, 789), TimeType(9)), TimeType(7)),
+      localTime(1, 2, 3, 123456, 700))
+    // Truncate nanosecond value down to the microsecond precision.
+    checkEvaluation(cast(Literal(localTime(1, 2, 3, 123456, 789), TimeType(9)), TimeType(6)),
+      localTime(1, 2, 3, 123456))
 
     for (sp <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
       for (tp <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
         checkConsistencyBetweenInterpretedAndCodegen(
           (child: Expression) => Cast(child, TimeType(sp)), TimeType(tp))
+      }
+    }
+  }
+
+  test("cast between TIME and TIMESTAMP_NTZ / TIMESTAMP_LTZ is allowed") {
+    for (p <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
+      // try_cast inherits the allowed pairs (canTryCast delegates to canAnsiCast for atomic types).
+      // These casts never fail, so try_cast behaves exactly like cast.
+      Seq(TimestampNTZType, TimestampType).foreach { micro =>
+        assert(Cast.canCast(TimeType(p), micro))
+        assert(Cast.canCast(micro, TimeType(p)))
+        assert(Cast.canAnsiCast(TimeType(p), micro))
+        assert(Cast.canAnsiCast(micro, TimeType(p)))
+        assert(Cast.canTryCast(TimeType(p), micro))
+        assert(Cast.canTryCast(micro, TimeType(p)))
+      }
+      foreachNanosPrecision { q =>
+        Seq(TimestampNTZNanosType(q), TimestampLTZNanosType(q)).foreach { nanos =>
+          assert(Cast.canCast(TimeType(p), nanos))
+          assert(Cast.canCast(nanos, TimeType(p)))
+          assert(Cast.canAnsiCast(TimeType(p), nanos))
+          assert(Cast.canAnsiCast(nanos, TimeType(p)))
+          assert(Cast.canTryCast(TimeType(p), nanos))
+          assert(Cast.canTryCast(nanos, TimeType(p)))
+        }
+      }
+    }
+    // TIME -> TIMESTAMP_NTZ depends on the session time zone (CURRENT_DATE); the reverse direction
+    // extracts the UTC wall-clock time-of-day and is zone-independent. Both directions of
+    // TIME <-> TIMESTAMP_LTZ depend on the session zone (the LTZ value is an absolute instant).
+    assert(Cast.needsTimeZone(TimeType(0), TimestampNTZType))
+    assert(Cast.needsTimeZone(TimeType(9), TimestampNTZNanosType(9)))
+    assert(!Cast.needsTimeZone(TimestampNTZType, TimeType(0)))
+    assert(!Cast.needsTimeZone(TimestampNTZNanosType(9), TimeType(9)))
+    assert(Cast.needsTimeZone(TimeType(0), TimestampType))
+    assert(Cast.needsTimeZone(TimestampType, TimeType(0)))
+    assert(Cast.needsTimeZone(TimeType(9), TimestampLTZNanosType(9)))
+    assert(Cast.needsTimeZone(TimestampLTZNanosType(9), TimeType(9)))
+  }
+
+  test("isTimeToTimestampNTZ identifies only TIME -> TIMESTAMP_NTZ") {
+    for (p <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
+      // True only for TIME -> TIMESTAMP_NTZ (the current-date-dependent direction).
+      assert(Cast.isTimeToTimestampNTZ(TimeType(p), TimestampNTZType))
+      // The reverse direction is zone-independent, and TIMESTAMP_LTZ is not a counterpart.
+      assert(!Cast.isTimeToTimestampNTZ(TimestampNTZType, TimeType(p)))
+      assert(!Cast.isTimeToTimestampNTZ(TimeType(p), TimestampType))
+      assert(!Cast.isTimeToTimestampNTZ(TimestampType, TimeType(p)))
+      foreachNanosPrecision { q =>
+        assert(Cast.isTimeToTimestampNTZ(TimeType(p), TimestampNTZNanosType(q)))
+        assert(!Cast.isTimeToTimestampNTZ(TimestampNTZNanosType(q), TimeType(p)))
+        assert(!Cast.isTimeToTimestampNTZ(TimeType(p), TimestampLTZNanosType(q)))
+        assert(!Cast.isTimeToTimestampNTZ(TimestampLTZNanosType(q), TimeType(p)))
+      }
+    }
+    // Pairs that involve neither a TIME source nor a TIMESTAMP_NTZ target are false.
+    assert(!Cast.isTimeToTimestampNTZ(DateType, TimestampNTZType))
+    assert(!Cast.isTimeToTimestampNTZ(TimestampNTZType, TimestampNTZType))
+  }
+
+  test("isTimeToTimestampLTZ identifies only TIME -> TIMESTAMP_LTZ") {
+    for (p <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
+      // True only for TIME -> TIMESTAMP_LTZ (the current-date-dependent direction). q = 6 is the
+      // micro TimestampType.
+      assert(Cast.isTimeToTimestampLTZ(TimeType(p), TimestampType))
+      // The reverse direction is handled by the eval/codegen path, and TIMESTAMP_NTZ is not a
+      // counterpart of this predicate.
+      assert(!Cast.isTimeToTimestampLTZ(TimestampType, TimeType(p)))
+      assert(!Cast.isTimeToTimestampLTZ(TimeType(p), TimestampNTZType))
+      assert(!Cast.isTimeToTimestampLTZ(TimestampNTZType, TimeType(p)))
+      foreachNanosPrecision { q =>
+        assert(Cast.isTimeToTimestampLTZ(TimeType(p), TimestampLTZNanosType(q)))
+        assert(!Cast.isTimeToTimestampLTZ(TimestampLTZNanosType(q), TimeType(p)))
+        assert(!Cast.isTimeToTimestampLTZ(TimeType(p), TimestampNTZNanosType(q)))
+        assert(!Cast.isTimeToTimestampLTZ(TimestampNTZNanosType(q), TimeType(p)))
+      }
+    }
+    // Pairs that involve neither a TIME source nor a TIMESTAMP_LTZ target are false.
+    assert(!Cast.isTimeToTimestampLTZ(DateType, TimestampType))
+    assert(!Cast.isTimeToTimestampLTZ(TimestampType, TimestampType))
+  }
+
+  test("SPARK-60179: needsTimeZone covers complex types collapsing to a string") {
+    // An LTZ or VARIANT leaf is rendered in the session time zone at any nesting depth.
+    Seq(
+      ArrayType(TimestampType),
+      MapType(IntegerType, TimestampType),
+      MapType(TimestampType, IntegerType),
+      new StructType().add("t", TimestampType),
+      new StructType().add("i", IntegerType).add("t", TimestampLTZNanosType(9)),
+      ArrayType(ArrayType(TimestampType)),
+      ArrayType(new StructType().add("t", TimestampType)),
+      new PythonUserDefinedType(ArrayType(TimestampType), "pyClass", "serializedClass"),
+      ArrayType(VariantType),
+      MapType(IntegerType, VariantType),
+      new StructType().add("v", VariantType))
+      .foreach { from =>
+      assert(Cast.needsTimeZone(from, StringType), s"$from -> STRING")
+      // One level further out, the ARRAY/ARRAY case recurses into the pair above.
+      assert(Cast.needsTimeZone(ArrayType(from), ArrayType(StringType)),
+        s"ARRAY<$from> -> ARRAY<STRING>")
+    }
+    // TIMESTAMP_NTZ, DATE and TIME render on a fixed grid.
+    Seq(
+      ArrayType(TimestampNTZType),
+      MapType(IntegerType, DateType),
+      new StructType().add("t", TimestampNTZNanosType(9)).add("d", DateType),
+      ArrayType(ArrayType(TimeType(TimeType.MAX_PRECISION))),
+      new PythonUserDefinedType(ArrayType(TimestampNTZType), "pyClass", "serializedClass"))
+      .foreach { from =>
+      assert(!Cast.needsTimeZone(from, StringType), s"$from -> STRING")
+      assert(!Cast.needsTimeZone(ArrayType(from), ArrayType(StringType)),
+        s"ARRAY<$from> -> ARRAY<STRING>")
+    }
+    // A top-level VARIANT reads the zone, element-wise casts included.
+    assert(Cast.needsTimeZone(VariantType, StringType))
+    assert(Cast.needsTimeZone(ArrayType(VariantType), ArrayType(StringType)))
+  }
+
+  test("SPARK-60179: a complex-to-string cast needs a time zone to be resolved") {
+    val arrayOfTimestamp = Literal.create(Seq(0L), ArrayType(TimestampType))
+    // Without a time zone the cast cannot be evaluated: the leaf formatter reads `zoneId`.
+    assert(!Cast(arrayOfTimestamp, StringType).resolved)
+    assert(Cast(arrayOfTimestamp, StringType, UTC_OPT).resolved)
+    // `canonicalized` may no longer drop the zone, so two zones are not semantically equal.
+    assert(!Cast(arrayOfTimestamp, StringType, UTC_OPT)
+      .semanticEquals(Cast(arrayOfTimestamp, StringType, Option(LA.getId))))
+    checkEvaluation(Cast(arrayOfTimestamp, StringType, UTC_OPT), "[1970-01-01 00:00:00]")
+    checkEvaluation(
+      Cast(arrayOfTimestamp, StringType, Option(LA.getId)), "[1969-12-31 16:00:00]")
+    // A nested VARIANT renders its TIMESTAMP values in the zone too.
+    val arrayOfVariant = CreateArray(Seq(Cast(Literal.create(0L, TimestampType), VariantType)))
+    assert(!Cast(arrayOfVariant, StringType).resolved)
+    assert(Cast(arrayOfVariant, StringType, UTC_OPT).resolved)
+    assert(!Cast(arrayOfVariant, StringType, UTC_OPT)
+      .semanticEquals(Cast(arrayOfVariant, StringType, Option(LA.getId))))
+    checkEvaluation(
+      Cast(arrayOfVariant, StringType, UTC_OPT), "[\"1970-01-01 00:00:00+00:00\"]")
+    checkEvaluation(
+      Cast(arrayOfVariant, StringType, Option(LA.getId)), "[\"1969-12-31 16:00:00-08:00\"]")
+    // The NTZ control renders on a fixed grid and stays resolvable without a zone.
+    val arrayOfTimestampNTZ = Literal.create(Seq(0L), ArrayType(TimestampNTZType))
+    assert(Cast(arrayOfTimestampNTZ, StringType).resolved)
+  }
+
+  test("cast timestamp_ntz to time") {
+    // Per ANSI rule 15.d the time-of-day fields are extracted and truncated to the target
+    // precision; the operation is deterministic and time-zone independent.
+    val ldts = Seq(
+      LocalDateTime.of(2020, 5, 17, 12, 34, 56, 789012345),
+      LocalDateTime.of(1969, 12, 31, 23, 59, 59, 123456789),
+      LocalDateTime.of(1, 1, 1, 0, 0, 0, 1))
+    ldts.foreach { ldt =>
+      for (p <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
+        // q = 6: the micro TimestampNTZType. Its time-of-day has microsecond resolution.
+        val micros = DateTimeUtils.localDateTimeToMicros(ldt)
+        val expectedFromMicros =
+          truncateTimeToPrecision(localTimeToNanos(microsToLocalDateTime(micros).toLocalTime), p)
+        checkEvaluation(
+          cast(Literal.create(micros, TimestampNTZType), TimeType(p)), expectedFromMicros)
+
+        // q in [7, 9]: the nanosecond TimestampNTZNanosType.
+        foreachNanosPrecision { q =>
+          val truncatedLdt = ldt.withNano(nanoOfSecTruncator(q)(ldt.getNano))
+          val v = localDateTimeToNanosVal(truncatedLdt)
+          val expected = truncateTimeToPrecision(localTimeToNanos(truncatedLdt.toLocalTime), p)
+          checkEvaluation(cast(Literal.create(v, TimestampNTZNanosType(q)), TimeType(p)), expected)
+        }
+      }
+    }
+
+    // Interpreted vs codegen consistency (zone-independent reverse direction).
+    for (p <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
+      checkConsistencyBetweenInterpretedAndCodegen(
+        (child: Expression) => Cast(child, TimeType(p)), TimestampNTZType)
+      foreachNanosPrecision { q =>
+        checkConsistencyBetweenInterpretedAndCodegen(
+          (child: Expression) => Cast(child, TimeType(p)), TimestampNTZNanosType(q))
+      }
+    }
+  }
+
+  test("cast time to timestamp_ntz and back") {
+    // TIME -> TIMESTAMP_NTZ takes the date from CURRENT_DATE, which cancels out on the round trip
+    // back to TIME, so these assertions are deterministic regardless of the current date.
+    val times = Seq(
+      localTime(0, 0, 0),
+      localTime(12, 34, 56, 789012),
+      localTime(12, 34, 56, 789012, 345),
+      localTime(23, 59, 59, 999999, 999))
+    times.foreach { nanos =>
+      // q = 6 keeps microsecond resolution.
+      checkEvaluation(
+        cast(cast(Literal(nanos, TimeType(9)), TimestampNTZType, UTC_OPT), TimeType(9)),
+        truncateTimeToPrecision(nanos, 6))
+      // q in [7, 9] keeps the corresponding sub-microsecond digits.
+      foreachNanosPrecision { q =>
+        checkEvaluation(
+          cast(cast(Literal(nanos, TimeType(9)), TimestampNTZNanosType(q), UTC_OPT), TimeType(9)),
+          truncateTimeToPrecision(nanos, q))
+      }
+    }
+  }
+
+  test("cast timestamp_ltz to time") {
+    // The LTZ value is an absolute instant; its time-of-day is the local wall clock observed in the
+    // session time zone, truncated to the target precision. Use a fixed non-UTC zone to exercise
+    // the zone-dependent path; the instants below avoid DST transitions in that zone.
+    val zone = LA
+    val zid = Option(zone.getId)
+    val instants = Seq(
+      timestampLTZ(2020, 5, 17, 12, 34, 56, 789012345, zone),
+      timestampLTZ(1969, 12, 31, 23, 59, 59, 123456789, zone),
+      timestampLTZ(1, 1, 1, 0, 0, 0, 1, zone))
+    instants.foreach { inst =>
+      for (p <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
+        // q = 6: the micro TimestampType. Its time-of-day has microsecond resolution.
+        val micros = DateTimeUtils.instantToMicros(inst)
+        val expectedFromMicros = truncateTimeToPrecision(
+          DateTimeUtils.microsToInstant(micros).atZone(zone).toLocalTime.toNanoOfDay, p)
+        checkEvaluation(
+          cast(Literal.create(micros, TimestampType), TimeType(p), zid), expectedFromMicros)
+
+        // q in [7, 9]: the nanosecond TimestampLTZNanosType.
+        foreachNanosPrecision { q =>
+          val truncatedInst =
+            inst.minusNanos((inst.getNano - nanoOfSecTruncator(q)(inst.getNano)).toLong)
+          val v = instantToNanosVal(truncatedInst)
+          val expected =
+            truncateTimeToPrecision(truncatedInst.atZone(zone).toLocalTime.toNanoOfDay, p)
+          checkEvaluation(
+            cast(Literal.create(v, TimestampLTZNanosType(q)), TimeType(p), zid), expected)
+        }
+      }
+    }
+
+    // Interpreted vs codegen consistency for the zone-dependent reverse direction.
+    for (p <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION) {
+      checkConsistencyBetweenInterpretedAndCodegen(
+        (child: Expression) => Cast(child, TimeType(p), zid), TimestampType)
+      foreachNanosPrecision { q =>
+        checkConsistencyBetweenInterpretedAndCodegen(
+          (child: Expression) => Cast(child, TimeType(p), zid), TimestampLTZNanosType(q))
+      }
+    }
+  }
+
+  test("cast time to timestamp_ltz and back") {
+    // TIME -> TIMESTAMP_LTZ takes the date from CURRENT_DATE, which cancels out on the round trip
+    // back to TIME. Pin the zone to UTC so no DST transition can shift the wall clock, making these
+    // assertions deterministic regardless of the current date.
+    val times = Seq(
+      localTime(0, 0, 0),
+      localTime(12, 34, 56, 789012),
+      localTime(12, 34, 56, 789012, 345),
+      localTime(23, 59, 59, 999999, 999))
+    times.foreach { nanos =>
+      // Both casts are pinned to UTC: unlike the NTZ reverse direction, TIMESTAMP_LTZ -> TIME is
+      // zone-dependent, so the outer cast must read the time-of-day in the same zone the inner cast
+      // used to build the instant.
+      // q = 6 keeps microsecond resolution.
+      checkEvaluation(
+        cast(cast(Literal(nanos, TimeType(9)), TimestampType, UTC_OPT), TimeType(9), UTC_OPT),
+        truncateTimeToPrecision(nanos, 6))
+      // q in [7, 9] keeps the corresponding sub-microsecond digits.
+      foreachNanosPrecision { q =>
+        checkEvaluation(
+          cast(
+            cast(Literal(nanos, TimeType(9)), TimestampLTZNanosType(q), UTC_OPT),
+            TimeType(9),
+            UTC_OPT),
+          truncateTimeToPrecision(nanos, q))
       }
     }
   }
@@ -1923,5 +3279,398 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(cast(oneTwoThreeTime5, LongType), 3723L)
     checkEvaluation(cast(maxTime4, IntegerType), 86399)
     checkEvaluation(cast(maxTime4, LongType), 86399L)
+
+    // Nanosecond precisions: sub-second fraction is truncated to whole seconds.
+    val nanos9 = Literal.create(LocalTime.of(0, 0, 17, 999999999), TimeType(9))
+    checkEvaluation(cast(nanos9, IntegerType), 17)
+    checkEvaluation(cast(nanos9, LongType), 17L)
+    val maxNanos = Literal.create(LocalTime.of(23, 59, 59, 999999999), TimeType(9))
+    checkEvaluation(cast(maxNanos, IntegerType), 86399)
+    checkEvaluation(cast(maxNanos, LongType), 86399L)
+  }
+
+  // ----------------------------- Cast to FileType -----------------------------
+
+  private val fileUri = "s3://bucket/dir/file.bin"
+
+  private def fileRow(
+      uri: String = fileUri,
+      offset: java.lang.Long = null,
+      size: java.lang.Long = 5L,
+      contentType: String = "text/plain",
+      checksum: String = "v1"): InternalRow = {
+    new GenericInternalRow(Array[Any](
+      UTF8String.fromString(uri),
+      offset,
+      size,
+      UTF8String.fromString(contentType),
+      UTF8String.fromString(checksum),
+      null))
+  }
+
+  private def publicFileLiteral(
+      uri: String = fileUri,
+      offset: java.lang.Long = null,
+      size: java.lang.Long = 5L,
+      contentType: String = "text/plain",
+      checksum: String = "v1"): Literal = {
+    Literal.create(
+      InternalRow(UTF8String.fromString(uri), offset, size,
+        UTF8String.fromString(contentType), UTF8String.fromString(checksum)),
+      StructType(FileType.PUBLIC_FIELDS))
+  }
+
+  private def parseVariant(json: String): Literal =
+    Literal(variant.VariantExpressionEvalUtils.parseJson(UTF8String.fromString(json)))
+
+  test("cast to FILE: rejects sources other than a struct, a variant or a FILE") {
+    Seq(Literal("foo"), Literal(42), Literal(Array[Byte](1, 2))).foreach { source =>
+      assert(cast(source, FileType()).checkInputDataTypes().isFailure)
+    }
+  }
+
+  test("cast struct and variant to FILE: allowed to FILE but not to FILE EXTERNAL") {
+    Seq(publicFileLiteral(), parseVariant(s"""{"uri":"$fileUri"}""")).foreach { source =>
+      assert(cast(source, FileType()).checkInputDataTypes().isSuccess)
+      assert(cast(source, FileType.external).checkInputDataTypes().isFailure)
+    }
+  }
+
+  test("cast struct to FILE: rejects a struct with wrong field order, extra or missing fields") {
+    val wrongOrder = StructType(Seq(
+      StructField("size", LongType),
+      StructField("offset", LongType),
+      StructField("uri", StringType),
+      StructField("content_type", StringType),
+      StructField("checksum", StringType)))
+    val withInline = FileType.asStruct
+    val tooMany = StructType(FileType.PUBLIC_FIELDS :+ StructField("extra", StringType))
+    val tooFew = StructType(FileType.PUBLIC_FIELDS.dropRight(1))
+    val noUri = StructType(StructField("path", StringType) +: FileType.PUBLIC_FIELDS.drop(1))
+    val wrongFieldType = StructType(
+      FileType.PUBLIC_FIELDS.updated(FileType.SIZE_INDEX, StructField("size", BinaryType)))
+    Seq(wrongOrder, withInline, tooMany, tooFew, noUri, wrongFieldType).foreach { t =>
+      assert(cast(Literal.default(t), FileType()).checkInputDataTypes().isFailure, t)
+    }
+  }
+
+  test("cast struct to FILE: returns the FILE value with a null inline field") {
+    checkEvaluation(cast(publicFileLiteral(), FileType()), fileRow())
+  }
+
+  test("cast struct to FILE: field names are matched with the session resolver") {
+    val srcType = StructType(Seq(
+      StructField("URI", StringType),
+      StructField("Offset", LongType),
+      StructField("Size", LongType),
+      StructField("CONTENT_TYPE", StringType),
+      StructField("Checksum", StringType)))
+    val src = publicFileLiteral().copy(dataType = srcType)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkEvaluation(cast(src, FileType()), fileRow())
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(cast(src, FileType()).checkInputDataTypes().isFailure)
+      checkEvaluation(cast(publicFileLiteral(), FileType()), fileRow())
+    }
+  }
+
+  test("cast struct to FILE: a field casts to its FILE field by the rules of the mode") {
+    // A DATE casts to a BIGINT only without ANSI, and so does a DATE offset to a FILE.
+    val srcType = StructType(
+      FileType.PUBLIC_FIELDS.updated(FileType.OFFSET_INDEX, StructField("offset", DateType)))
+    val result = cast(Literal.create(null, srcType), FileType()).checkInputDataTypes()
+    assert(result.isSuccess == (evalMode == EvalMode.LEGACY), result)
+  }
+
+  test("cast nested structs to FILE: a struct without a uri in a collection") {
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    val noUri = publicFileLiteral(uri = null).value
+    val array = cast(Literal.create(
+      new GenericArrayData(Array[Any](publicFileLiteral().value, noUri)), ArrayType(struct)),
+      ArrayType(FileType()))
+    val map = cast(Literal.create(
+      ArrayBasedMapData(Array[Any](UTF8String.fromString("a"), UTF8String.fromString("b")),
+        Array[Any](publicFileLiteral().value, noUri)), MapType(StringType, struct)),
+      MapType(StringType, FileType()))
+    val outer = cast(Literal.create(InternalRow(noUri, 1),
+      new StructType().add("f", struct).add("i", IntegerType)),
+      new StructType().add("f", FileType()).add("i", IntegerType))
+    if (evalMode == EvalMode.TRY) {
+      // Under TRY, only the struct without a uri becomes NULL.
+      checkEvaluation(array, Seq(fileRow(), null))
+      checkEvaluation(map, Map("a" -> fileRow(), "b" -> null))
+      checkEvaluation(outer, InternalRow(null, 1))
+    } else {
+      Seq(array, map, outer).foreach { c =>
+        checkErrorInExpression[SparkRuntimeException](c, "CAST_TO_FILE_TYPE.NULL_URI",
+          Map("sourceType" -> toSQLType(struct)))
+      }
+    }
+  }
+
+  test("cast struct to FILE: field values are cast to the types of the FILE fields") {
+    val srcType = StructType(Seq(
+      StructField("uri", StringType),
+      StructField("offset", IntegerType),
+      StructField("size", IntegerType),
+      StructField("content_type", StringType),
+      StructField("checksum", StringType)))
+    val src = Literal.create(InternalRow(UTF8String.fromString(fileUri), 2, 5,
+      UTF8String.fromString("text/plain"), UTF8String.fromString("v1")), srcType)
+    checkEvaluation(cast(src, FileType()), fileRow(offset = 2L))
+  }
+
+  test("cast struct to FILE: null optional fields stay null") {
+    val src = publicFileLiteral(offset = null, size = null, contentType = null, checksum = null)
+    checkEvaluation(
+      cast(src, FileType()), fileRow(size = null, contentType = null, checksum = null))
+  }
+
+  test("cast struct to FILE: a null struct is a null FILE") {
+    checkEvaluation(cast(Literal.create(null, StructType(FileType.PUBLIC_FIELDS)), FileType()),
+      null)
+  }
+
+  test("cast struct to FILE: an empty uri is kept") {
+    checkEvaluation(cast(publicFileLiteral(uri = ""), FileType()), fileRow(uri = ""))
+  }
+
+  test("cast struct to FILE: null uri fails with CAST_TO_FILE_TYPE.NULL_URI") {
+    val c = cast(publicFileLiteral(uri = null), FileType())
+    val parameters = Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS)))
+    checkErrorInExpression[SparkRuntimeException](c, "CAST_TO_FILE_TYPE.NULL_URI", parameters)
+    if (evalMode != EvalMode.TRY) {
+      checkError(
+        exception = intercept[SparkRuntimeException](c.eval(InternalRow.empty)),
+        condition = "CAST_TO_FILE_TYPE.NULL_URI",
+        sqlState = "22023",
+        parameters = parameters)
+    }
+  }
+
+  test("cast nested structs to FILE") {
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    val array = Literal.create(
+      new GenericArrayData(Array[Any](publicFileLiteral().value, null)), ArrayType(struct))
+    checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
+    val map = Literal.create(
+      ArrayBasedMapData(Array[Any](UTF8String.fromString("k")),
+        Array[Any](publicFileLiteral().value)),
+      MapType(StringType, struct))
+    checkEvaluation(cast(map, MapType(StringType, FileType())), Map("k" -> fileRow()))
+    val outer = Literal.create(
+      InternalRow(publicFileLiteral().value, 1),
+      new StructType().add("f", struct).add("i", IntegerType))
+    checkEvaluation(cast(outer, new StructType().add("f", FileType()).add("i", IntegerType)),
+      InternalRow(fileRow(), 1))
+  }
+
+  test("cast struct to FILE: needs the time zone when a field cast does") {
+    def fileStruct(uriType: DataType): StructType =
+      StructType(StructField("uri", uriType) +: FileType.PUBLIC_FIELDS.drop(1))
+    Seq(TimestampType, ArrayType(TimestampType), VariantType).foreach { t =>
+      assert(Cast.needsTimeZone(fileStruct(t), FileType()), t)
+      assert(Cast.needsTimeZone(ArrayType(fileStruct(t)), ArrayType(FileType())), t)
+      assert(Cast.needsTimeZone(
+        new StructType().add("f", fileStruct(t)), new StructType().add("f", FileType())), t)
+    }
+    Seq(StringType, TimestampNTZType).foreach { t =>
+      assert(!Cast.needsTimeZone(fileStruct(t), FileType()), t)
+    }
+    val ts = Literal.create(InternalRow(0L, null, 5L, null, null), fileStruct(TimestampType))
+    val utc = cast(ts, FileType(), Some("UTC"))
+    val la = cast(ts, FileType(), Some("America/Los_Angeles"))
+    assert(!utc.semanticEquals(la))
+    assert(utc.canonicalized != la.canonicalized)
+  }
+
+  test("cast struct to FILE: TRY does not put a FILE into a slot that is not nullable") {
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    val pairs = Seq(
+      new StructType().add("f", struct, nullable = false) ->
+        new StructType().add("f", FileType(), nullable = false),
+      ArrayType(struct, containsNull = false) -> ArrayType(FileType(), containsNull = false),
+      MapType(StringType, struct, valueContainsNull = false) ->
+        MapType(StringType, FileType(), valueContainsNull = false),
+      ArrayType(ArrayType(struct, containsNull = false)) ->
+        ArrayType(ArrayType(FileType(), containsNull = false)))
+    pairs.foreach { case (from, to) =>
+      val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+      // Under TRY a struct without a uri becomes NULL, which the slot cannot hold; the other
+      // modes fail on such a value instead.
+      assert(result.isFailure == (evalMode == EvalMode.TRY), s"$from -> $to: $result")
+      assert(cast(Literal.create(null, from), to.asNullable).checkInputDataTypes().isSuccess,
+        s"$from -> ${to.asNullable}")
+    }
+  }
+
+  test("cast struct to FILE: a FLOAT or DOUBLE field makes the cast not total") {
+    def fileStruct(uriType: DataType): StructType =
+      StructType(StructField("uri", uriType) +: FileType.PUBLIC_FIELDS.drop(1))
+    // The uri renders -0.0 and 0.0, which are equal, as different strings.
+    Seq(FloatType, DoubleType).foreach { t =>
+      Seq(
+        fileStruct(t) -> FileType(),
+        ArrayType(fileStruct(t)) -> ArrayType(FileType()),
+        MapType(StringType, fileStruct(t)) -> MapType(StringType, FileType()),
+        new StructType().add("f", fileStruct(t)) -> new StructType().add("f", FileType())
+      ).foreach { case (from, to) =>
+        assert(!Cast.isTotalCast(from, to, evalMode), s"$from -> $to")
+      }
+    }
+    // A struct of STRING and BIGINT fields casts to a FILE without failing only under TRY.
+    assert(Cast.isTotalCast(StructType(FileType.PUBLIC_FIELDS), FileType(), evalMode) ==
+      (evalMode == EvalMode.TRY))
+  }
+
+  test("cast variant to FILE: a FILE in a slot that is not nullable is rejected") {
+    // A missing key, or under TRY an invalid FILE object, gives a NULL FILE, which the slot
+    // cannot hold.
+    val rejected = Seq(
+      new StructType().add("f", FileType(), nullable = false),
+      ArrayType(FileType(), containsNull = false),
+      MapType(StringType, FileType(), valueContainsNull = false),
+      new StructType().add("s", new StructType().add("f", FileType(), nullable = false)),
+      ArrayType(new StructType().add("f", FileType(), nullable = false)))
+    rejected.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isFailure, s"VARIANT -> $to: $result")
+    }
+    val accepted = Seq(
+      new StructType().add("f", FileType()),
+      ArrayType(FileType()),
+      MapType(StringType, FileType()))
+    accepted.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isSuccess, s"VARIANT -> $to: $result")
+    }
+    // Any non-nullable slot is rejected by default for the same reason (SPARK-61831), so check
+    // with the legacy conf that allows the others that this rule still rejects a FILE slot, and
+    // only a FILE slot.
+    withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> "true") {
+      rejected.foreach { to =>
+        val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+        assert(result.isFailure, s"VARIANT -> $to: $result")
+      }
+      val to = new StructType().add("s", new StructType().add("a", IntegerType), nullable = false)
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isSuccess, s"VARIANT -> $to: $result")
+    }
+    checkEvaluation(
+      cast(parseVariant("""{"g": 1}"""), new StructType().add("f", FileType())),
+      InternalRow(null))
+  }
+
+  test("cast map to FILE keys: a FILE map key is rejected in every mode") {
+    // A map key cannot be a FILE, so a cast does not build one either.
+    val struct = StructType(FileType.PUBLIC_FIELDS)
+    Seq(true, false).foreach { valueContainsNull =>
+      Seq(
+        MapType(struct, IntegerType, valueContainsNull) ->
+          MapType(FileType(), IntegerType, valueContainsNull),
+        MapType(ArrayType(struct), IntegerType, valueContainsNull) ->
+          MapType(ArrayType(FileType()), IntegerType, valueContainsNull),
+        ArrayType(MapType(struct, IntegerType, valueContainsNull)) ->
+          ArrayType(MapType(FileType(), IntegerType, valueContainsNull))
+      ).foreach { case (from, to) =>
+        val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+        assert(result.isFailure, s"$from -> $to: $result")
+      }
+    }
+    // A map that already has FILE keys still casts, as do FILE map values.
+    Seq(
+      MapType(FileType.external, IntegerType) -> MapType(FileType(), IntegerType),
+      MapType(StringType, struct) -> MapType(StringType, FileType())
+    ).foreach { case (from, to) =>
+      val result = cast(Literal.create(null, from), to).checkInputDataTypes()
+      assert(result.isSuccess, s"$from -> $to: $result")
+    }
+  }
+
+  test("cast variant to FILE: returns the FILE value") {
+    val variant = parseVariant(
+      s"""{"uri":"$fileUri","offset":null,"size":5,""" +
+        """"content_type":"text/plain","checksum":"v1"}""")
+    checkEvaluation(cast(variant, FileType()), fileRow())
+  }
+
+  test("cast variant to FILE: case-insensitive field names") {
+    val variant = parseVariant(
+      s"""{"URI":"$fileUri","Size":5,"Content_Type":"text/plain","CHECKSUM":"v1"}""")
+    // Keys match the FILE fields case-insensitively, whatever spark.sql.caseSensitive says.
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkEvaluation(cast(variant, FileType()), fileRow())
+      }
+    }
+  }
+
+  test("cast variant to FILE: other keys and inline are ignored") {
+    val variant = parseVariant(
+      s"""{"uri":"$fileUri","size":5,"content_type":"text/plain","checksum":"v1",""" +
+        """"inline":"SU5MSU5F","extra":"z"}""")
+    checkEvaluation(cast(variant, FileType()), fileRow())
+  }
+
+  test("cast variant to FILE: missing optional fields stay null") {
+    checkEvaluation(cast(parseVariant(s"""{"uri":"$fileUri"}"""), FileType()),
+      fileRow(size = null, contentType = null, checksum = null))
+  }
+
+  test("cast variant to FILE: null or missing uri fails with CAST_TO_FILE_TYPE.NULL_URI") {
+    Seq("""{"uri":null,"size":5}""", """{"size":5,"content_type":"text/plain"}""").foreach {
+      json =>
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant(json), FileType()),
+          "CAST_TO_FILE_TYPE.NULL_URI",
+          Map("sourceType" -> toSQLType(VariantType)))
+    }
+  }
+
+  test("cast variant to FILE: a field given twice fails with CAST_TO_FILE_TYPE.DUPLICATE_FIELD") {
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant("""{"uri":"a","URI":"b","size":5}"""), FileType()),
+          "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+          Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`uri`"))
+        // The error names the FILE field, not the key as the variant spells it.
+        checkErrorInExpression[SparkRuntimeException](
+          cast(parseVariant("""{"uri":"a","SIZE":1,"Size":2}"""), FileType()),
+          "CAST_TO_FILE_TYPE.DUPLICATE_FIELD",
+          Map("sourceType" -> toSQLType(VariantType), "fieldName" -> "`size`"))
+      }
+    }
+  }
+
+  test("cast variant to nested FILE") {
+    val array = parseVariant(s"""[{"uri":"$fileUri","size":5,"content_type":"text/plain",""" +
+      """"checksum":"v1"},null]""")
+    checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
+    assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
+  }
+
+  test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
+    // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
+    // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.
+    val cases = Seq(
+      (LocalDate.of(-1, 1, 1), "-0001-01-01", "0002-01-01"),
+      (LocalDate.of(0, 1, 1), "0000-01-01", "0001-01-01"),
+      (LocalDate.of(1, 1, 1), "0001-01-01", "0001-01-01"),
+      (LocalDate.of(999, 1, 1), "0999-01-01", "0999-01-01"),
+      (LocalDate.of(2021, 1, 1), "2021-01-01", "2021-01-01"),
+      (LocalDate.of(9999, 12, 31), "9999-12-31", "9999-12-31"),
+      (LocalDate.of(10000, 1, 1), "+10000-01-01", "10000-01-01"))
+
+    LegacyBehaviorPolicy.values.foreach { policy =>
+      withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> policy.toString) {
+        cases.foreach { case (date, expected, legacyExpected) =>
+          val dateLiteral = Literal.create(localDateToDays(date), DateType)
+          val expectedStr = if (policy == LegacyBehaviorPolicy.LEGACY) legacyExpected else expected
+          checkEvaluation(cast(dateLiteral, StringType), expectedStr)
+        }
+      }
+    }
   }
 }

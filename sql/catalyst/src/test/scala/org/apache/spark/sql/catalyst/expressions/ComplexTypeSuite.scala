@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedExtractValue}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.{caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
@@ -105,6 +107,14 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(GetArrayItem(array, Literal(1)).nullable)
     assert(!GetArrayItem(array, Subtract(Literal(2), Literal(2))).nullable)
     assert(GetArrayItem(array, AttributeReference("ordinal", IntegerType)()).nullable)
+    // A null ordinal returns null even when neither the array nor its elements can be null.
+    val nonNullArray = CreateArray(a :: Nil)
+    val nullableOrdinal = AttributeReference("ordinal", IntegerType)()
+    val nonNullOrdinal = AttributeReference("ordinal", IntegerType, nullable = false)()
+    Seq(true, false).foreach { failOnError =>
+      assert(GetArrayItem(nonNullArray, nullableOrdinal, failOnError).nullable)
+      assert(GetArrayItem(nonNullArray, nonNullOrdinal, failOnError).nullable == !failOnError)
+    }
 
     // GetArrayStructFields case
     val f1 = StructField("a", IntegerType, nullable = false)
@@ -127,6 +137,27 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val stArray4 = GetArrayStructFields(inputArray2, f2, 1, 2, inputArray2ContainsNull)
     assert(GetArrayItem(stArray4, Literal(0)).nullable)
     assert(GetArrayItem(stArray4, Literal(1)).nullable)
+  }
+
+  test("SPARK-60755: GetArrayItem on CreateArray generates code when the result is not nullable") {
+    val a = BoundReference(0, StringType, nullable = false)
+    val b = BoundReference(1, StringType, nullable = true)
+    val input = create_row("x", null)
+    Seq(true, false).foreach { ansiEnabled =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+        // The array can contain NULL, but the selected element cannot.
+        checkEvaluation(GetArrayItem(CreateArray(Seq(a, b)), Literal(0)), "x", input)
+        // No element can be NULL.
+        checkEvaluation(GetArrayItem(CreateArray(Seq(a)), Literal(0)), "x", input)
+        // The index is invalid in every row.
+        if (ansiEnabled) {
+          checkExceptionInExpression[Exception](
+            GetArrayItem(CreateArray(Seq(b)), Literal(5)), input, "out of bounds")
+        } else {
+          checkEvaluation(GetArrayItem(CreateArray(Seq(b)), Literal(5)), null, input)
+        }
+      }
+    }
   }
 
   Seq((Int.MaxValue, "Linear Lookup"), (0, "Hash Lookup")).foreach { case (threshold, name) =>
@@ -294,6 +325,53 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         checkEvaluation(GetMapValue(dupTimeMap, Literal(t1, timeType)), 10)
         checkEvaluation(GetMapValue(dupTimeMap, Literal(t2, timeType)), 20)
 
+        // Nanosecond timestamp keys (SPARK-57841). Physically TimestampNanosVal objects, so they
+        // use the hashCode()/equals() fall-through arm of genHash / hashKeyOnDriver / genEqual --
+        // NOT the primitive-long arm that lists only microsecond timestamps. Keys share epochMicros
+        // and differ only in nanosWithinMicro, so a correct lookup must consult the full
+        // sub-microsecond value on both the hash (threshold 0) and linear (threshold Int.MaxValue)
+        // paths. Built from internal TimestampNanosVal via ArrayBasedMapData because Literal.create
+        // of a Scala Map with a nanos type routes through the schema-aware converter, which accepts
+        // only LocalDateTime / Instant keys (see the Decimal / Time duplicate-key cases above).
+        val ntz9 = TimestampNTZNanosType(9)
+        val micros = 1577836800000000L // 2020-01-01T00:00:00Z
+        val n1 = TimestampNanosTestUtils.nanosVal(micros, 1)
+        val n2 = TimestampNanosTestUtils.nanosVal(micros, 999) // same micro as n1, must not alias
+        val n3 = TimestampNanosTestUtils.nanosVal(micros + 1, 0)
+        val ntzNanosMap = Literal.create(
+          new ArrayBasedMapData(
+            new GenericArrayData(Array[Any](n1, n2, n3)),
+            new GenericArrayData(Array[Any](10, 20, 30))),
+          MapType(ntz9, IntegerType))
+        checkEvaluation(GetMapValue(ntzNanosMap, Literal(n1, ntz9)), 10)
+        checkEvaluation(GetMapValue(ntzNanosMap, Literal(n2, ntz9)), 20)
+        checkEvaluation(GetMapValue(ntzNanosMap, Literal(n3, ntz9)), 30)
+        checkEvaluation(GetMapValue(ntzNanosMap,
+          Literal(TimestampNanosTestUtils.nanosVal(micros, 500), ntz9)), null)
+
+        // LTZ family behaves the same; also cover a null map value.
+        val ltz9 = TimestampLTZNanosType(9)
+        val l1 = TimestampNanosTestUtils.nanosVal(micros, 100)
+        val l2 = TimestampNanosTestUtils.nanosVal(micros, 900)
+        val ltzNanosMap = Literal.create(
+          new ArrayBasedMapData(
+            new GenericArrayData(Array[Any](l1, l2)),
+            new GenericArrayData(Array[Any](10, null))),
+          MapType(ltz9, IntegerType))
+        checkEvaluation(GetMapValue(ltzNanosMap, Literal(l1, ltz9)), 10)
+        checkEvaluation(GetMapValue(ltzNanosMap, Literal(l2, ltz9)), null) // present, null value
+        checkEvaluation(GetMapValue(ltzNanosMap,
+          Literal(TimestampNanosTestUtils.nanosVal(micros, 500), ltz9)), null) // absent
+
+        // Nanosecond duplicate keys: first match wins (ArrayBasedMapData first-wins semantics).
+        val dupNanosMap = Literal.create(
+          new ArrayBasedMapData(
+            new GenericArrayData(Array[Any](n1, n2, n1)),
+            new GenericArrayData(Array[Any](10, 20, 30))),
+          MapType(ntz9, IntegerType))
+        checkEvaluation(GetMapValue(dupNanosMap, Literal(n1, ntz9)), 10)
+        checkEvaluation(GetMapValue(dupNanosMap, Literal(n2, ntz9)), 20)
+
         // 6. Binary Keys
         val binaryMap = Literal.create(Map(Array(1.toByte) -> 10, Array(2.toByte) -> 20),
           MapType(BinaryType, IntegerType))
@@ -317,6 +395,34 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         checkEvaluation(GetMapValue(structMap, Literal.create(create_row(1, 1), structType)), 10)
         checkEvaluation(GetMapValue(structMap, Literal.create(create_row(2, 2), structType)), 20)
         checkEvaluation(GetMapValue(structMap, Literal.create(create_row(3, 3), structType)), null)
+      }
+    }
+  }
+
+  for (keyType <- Seq(FloatType, DoubleType);
+       zeros <- Seq(Seq(-0.0d), Seq(0.0d), Seq(-0.0d, 0.0d), Seq(0.0d, -0.0d))) {
+    test(s"map lookup uses SQL signed-zero equality: $keyType, $zeros") {
+      def key(value: Double): Any =
+        if (keyType == FloatType) (value.toFloat: Any) else value
+      val keys = (zeros ++ Seq(1.0d, Double.NaN)).map(key).toArray
+      val values = keys.indices.map(_ + 10).toArray
+      val map = Literal.create(new ArrayBasedMapData(
+        new GenericArrayData(keys), new GenericArrayData(values)),
+        MapType(keyType, IntegerType, valueContainsNull = false))
+      for (threshold <- Seq(0, Int.MaxValue)) {
+        withSQLConf(SQLConf.MAP_LOOKUP_HASH_THRESHOLD.key -> threshold.toString) {
+          val lookup = BoundReference(0, keyType, nullable = true)
+          val get = GetMapValue(map, lookup)
+          assert(get.usesFoldableHashLookup == (threshold == 0))
+          for (expression <- Seq(get, ElementAt(map, lookup, failOnError = false))) {
+            checkEvaluation(expression, 10, InternalRow(key(-0.0d)))
+            checkEvaluation(expression, 10, InternalRow(key(0.0d)))
+            checkEvaluation(expression, zeros.size + 10, InternalRow(key(1.0d)))
+            checkEvaluation(expression, zeros.size + 11, InternalRow(key(Double.NaN)))
+            checkEvaluation(expression, null, InternalRow(key(42.0d)))
+            checkEvaluation(expression, null, InternalRow(null))
+          }
+        }
       }
     }
   }
@@ -366,6 +472,23 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     withSQLConf(SQLConf.MAP_LOOKUP_HASH_THRESHOLD.key -> "1000") {
       assert(GetMapValue(foldableLit, Literal(1)).usesFoldableHashLookup)
       assert(ElementAt(foldableLit, Literal(1)).usesFoldableHashLookup)
+    }
+
+    // A nanosecond-timestamp key type is a hashable AtomicType, so a foldable nanos-keyed map above
+    // the threshold takes the hash path too (SPARK-57841). Keys are internal TimestampNanosVal.
+    val ntz9 = TimestampNTZNanosType(9)
+    val nanosEntries = (0 until 2000).map { i =>
+      TimestampNanosTestUtils.nanosVal(1577836800000000L + i, i % 1000) -> i
+    }
+    val nanosFoldableLit = Literal.create(
+      new ArrayBasedMapData(
+        new GenericArrayData(nanosEntries.map(_._1.asInstanceOf[Any]).toArray),
+        new GenericArrayData(nanosEntries.map(_._2.asInstanceOf[Any]).toArray)),
+      MapType(ntz9, IntegerType))
+    withSQLConf(SQLConf.MAP_LOOKUP_HASH_THRESHOLD.key -> "1000") {
+      assert(GetMapValue(nanosFoldableLit,
+        Literal(TimestampNanosTestUtils.nanosVal(1577836800000000L, 0), ntz9))
+        .usesFoldableHashLookup)
     }
 
     // Foldable but below threshold --> LinearExecutor.
@@ -433,6 +556,54 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val prettySQL = toPrettySQL(getField)
     assert(prettySQL.contains("c2"))
     assert(prettySQL.contains("f1"))
+  }
+
+  test("GetStructField over FileType: childSchema, dataType, canonicalization") {
+    // A FILE is physically a struct of FileType.FIELDS, which childSchema unwraps. The name hint
+    // is dropped on canonicalization, so `f.uri` and `f.URI` are the same expression.
+    val fileAttr = AttributeReference("f", FileType.external)()
+    val accessWithHint = GetStructField(fileAttr, FileType.URI_INDEX, Some("uri"))
+    val accessWithoutHint = GetStructField(fileAttr, FileType.URI_INDEX)
+    assert(accessWithHint.childSchema == FileType.asStruct)
+    assert(accessWithHint.dataType == StringType)
+    assert(accessWithHint.checkInputDataTypes().isSuccess)
+    assert(accessWithHint.canonicalized == accessWithoutHint.canonicalized)
+  }
+
+  test("ExtractValue over FileType: the public fields by name") {
+    val file = Literal.create(
+      InternalRow(UTF8String.fromString("s3://bucket/a.pdf"), 10L, null,
+        UTF8String.fromString("application/pdf"), null, Array[Byte](1, 2)),
+      FileType())
+    def extract(name: String, resolver: Resolver = SQLConf.get.resolver): Expression =
+      ExtractValue(file, Literal(name), resolver)
+
+    checkEvaluation(extract("uri"), "s3://bucket/a.pdf")
+    checkEvaluation(extract("offset"), 10L)
+    checkEvaluation(extract("size"), null)
+    checkEvaluation(extract("content_type"), "application/pdf")
+    checkEvaluation(extract("checksum"), null)
+    checkEvaluation(extract("URI"), "s3://bucket/a.pdf")
+    assert(extract("offset").dataType == LongType)
+    assert(FileType.PUBLIC_FIELDS.forall(f => extract(f.name).nullable))
+
+    // The internal inline field cannot be accessed by name.
+    checkError(
+      exception = intercept[AnalysisException](extract("inline")),
+      condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
+      parameters = Map(
+        "fieldName" -> "`inline`",
+        "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
+    // Field names are case-sensitive under a case-sensitive resolver.
+    checkError(
+      exception = intercept[AnalysisException](
+        extract("URI", caseSensitiveResolution)),
+      condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
+      parameters = Map(
+        "fieldName" -> "`URI`",
+        "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
   }
 
   test("GetArrayStructFields") {
@@ -587,11 +758,12 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         map3.checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`map`",
         "expectedNum" -> "2n (n > 0)",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     // The given keys of function map should all be the same type
@@ -742,12 +914,36 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         namedStruct1.checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`named_struct`",
         "expectedNum" -> "2n (n > 0)",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
+  }
+
+  test("SPARK-57736: CreateNamedStruct.dataType is null-safe when a field name is null") {
+    // Accessing `dataType` must not throw an NPE even though a null field name is invalid input.
+    val struct = CreateNamedStruct(Seq(Literal.create(null, StringType), Literal(1)))
+    val dt = struct.dataType
+    assert(dt.length == 1)
+    assert(dt.head.name == null)
+    // The null field name is still reported as invalid by input type checking.
+    assert(struct.checkInputDataTypes().isFailure)
+    val result = struct.checkInputDataTypes().asInstanceOf[DataTypeMismatch]
+    assert(result.errorSubClass == "UNEXPECTED_NULL")
+
+    // A null field name mixed with valid named fields is null-safe and still flagged.
+    val mixed = CreateNamedStruct(Seq(
+      Literal("a"), Literal(1),
+      Literal.create(null, StringType), Literal(2)))
+    val mixedDt = mixed.dataType
+    assert(mixedDt.length == 2)
+    assert(mixedDt.head.name == "a")
+    assert(mixedDt(1).name == null)
+    assert(mixed.checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
+      "UNEXPECTED_NULL")
   }
 
   test("test dsl for complex type") {
@@ -778,6 +974,13 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val b = AttributeReference("b", IntegerType)()
     checkMetadata(CreateStruct(Seq(a, b)))
     checkMetadata(CreateNamedStruct(Seq("a", a, "b", b)))
+  }
+
+  test("SPARK-61579: a field known not to be NULL keeps the metadata of the field it reads") {
+    val metadata = new MetadataBuilder().putString("comment", "zip").build()
+    val s = AttributeReference("s", new StructType().add("z", StringType, false, metadata))()
+    val struct = CreateNamedStruct(Seq(Literal("z"), KnownNotNull(GetStructField(s, 0))))
+    assert(struct.dataType === new StructType().add("z", StringType, false, metadata))
   }
 
   test("StringToMap") {
@@ -873,6 +1076,16 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         )
       )
     )
+  }
+
+  test("str_to_map keeps invalid UTF-8 bytes in the keys and values") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    // The pair and key-value delimiters split the input as the split function does.
+    checkEvaluation(
+      new StringToMap($"s".string.at(0)),
+      Map(fromHex("6BE9") -> fromHex("76"), fromHex("6B") -> fromHex("E8")),
+      create_row(fromHex("6BE93A762C6B3AE8")))
   }
 
   test("SPARK-22693: CreateNamedStruct should not use global variables") {

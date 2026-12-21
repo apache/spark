@@ -22,6 +22,7 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.spark.{MapOutputStatistics, MapOutputTrackerMaster, SparkEnv}
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.execution.{CoalescedPartitionSpec, PartialReducerPartitionSpec, ShufflePartitionSpec}
+import org.apache.spark.sql.internal.SQLConf
 
 object ShufflePartitionsUtil extends Logging {
   final val SMALL_PARTITION_FACTOR = 0.2
@@ -47,7 +48,10 @@ object ShufflePartitionsUtil extends Logging {
       advisoryTargetSize: Long,
       minNumPartitions: Int,
       minPartitionSize: Long,
-      shuffleStageIds: Seq[Int] = Seq.empty): Seq[Seq[ShufflePartitionSpec]] = {
+      shuffleStageIds: Seq[Int] = Seq.empty,
+      maxReducerPartitionsPerTask: Int =
+        SQLConf.COALESCE_PARTITIONS_MAX_REDUCER_PARTITIONS_PER_TASK.defaultValue.get
+  ): Seq[Seq[ShufflePartitionSpec]] = {
     assert(mapOutputStatistics.length == inputPartitionSpecs.length)
 
     if (mapOutputStatistics.isEmpty) {
@@ -66,14 +70,21 @@ object ShufflePartitionsUtil extends Logging {
       log"${MDC(LogKeys.ADVISORY_TARGET_SIZE, advisoryTargetSize)}, actual target size " +
       log"${MDC(LogKeys.TARGET_SIZE, targetSize)}, minimum partition size: " +
       log"${MDC(LogKeys.PARTITION_SIZE, minPartitionSize)}")
+    if (maxReducerPartitionsPerTask < Int.MaxValue) {
+      logInfo(log"For shuffle(${MDC(LogKeys.SHUFFLE_IDS, shuffleIds)}), maximum reducer " +
+        log"partitions per task: " +
+        log"${MDC(LogKeys.MAX_NUM_PARTITIONS, maxReducerPartitionsPerTask)}")
+    }
 
     // If `inputPartitionSpecs` are all empty, it means skew join optimization is not applied.
     if (inputPartitionSpecs.forall(_.isEmpty)) {
       coalescePartitionsWithoutSkew(
-        mapOutputStatistics, targetSize, minPartitionSize, shuffleStageIds)
+        mapOutputStatistics, targetSize, minPartitionSize, shuffleStageIds,
+        maxReducerPartitionsPerTask)
     } else {
       coalescePartitionsWithSkew(
-        mapOutputStatistics, inputPartitionSpecs, targetSize, minPartitionSize, shuffleStageIds)
+        mapOutputStatistics, inputPartitionSpecs, targetSize, minPartitionSize, shuffleStageIds,
+        maxReducerPartitionsPerTask)
     }
   }
 
@@ -81,7 +92,8 @@ object ShufflePartitionsUtil extends Logging {
       mapOutputStatistics: Seq[Option[MapOutputStatistics]],
       targetSize: Long,
       minPartitionSize: Long,
-      shuffleStageIds: Seq[Int]): Seq[Seq[ShufflePartitionSpec]] = {
+      shuffleStageIds: Seq[Int],
+      maxReducerPartitionsPerTask: Int): Seq[Seq[ShufflePartitionSpec]] = {
     // `ShuffleQueryStageExec#mapStats` returns None when the input RDD has 0 partitions,
     // we should skip it when calculating the `partitionStartIndices`.
     val validMetrics = mapOutputStatistics.flatten
@@ -95,16 +107,19 @@ object ShufflePartitionsUtil extends Logging {
     // in that case. For example when we union fully aggregated data (data is arranged to a single
     // partition) and a result of a SortMergeJoin (multiple partitions).
     if (validMetrics.map(_.bytesByPartitionId.length).distinct.length > 1) {
-      logWarning(s"Could not apply partition coalescing because numOfPartitions of " +
-        s"ShuffleStages in the same coalesce group are not equal. " +
-        s"Problematic ShuffleQueryStage(s): ${shuffleStageIds.mkString(", ")} and " +
-        s"Problematic mapOutputStatistics: ${getMapOutputStatisticsDetails(validMetrics)}")
+      logWarning(log"Could not apply partition coalescing because numOfPartitions of " +
+        log"ShuffleStages in the same coalesce group are not equal. " +
+        log"Problematic ShuffleQueryStage(s): " +
+        log"${MDC(LogKeys.STAGES, shuffleStageIds.mkString(", "))} and " +
+        log"Problematic mapOutputStatistics: " +
+        log"${MDC(LogKeys.STATS, getMapOutputStatisticsDetails(validMetrics))}")
       return Seq.empty
     }
 
     val numPartitions = validMetrics.head.bytesByPartitionId.length
     val newPartitionSpecs = coalescePartitionsAndGetSpecs(
-      0, numPartitions, validMetrics, targetSize, minPartitionSize)
+      0, numPartitions, validMetrics, targetSize, minPartitionSize,
+      maxReducerPartitionsPerTask)
     if (newPartitionSpecs.length < numPartitions) {
       attachDataSize(mapOutputStatistics, newPartitionSpecs)
     } else {
@@ -117,7 +132,8 @@ object ShufflePartitionsUtil extends Logging {
       inputPartitionSpecs: Seq[Option[Seq[ShufflePartitionSpec]]],
       targetSize: Long,
       minPartitionSize: Long,
-      shuffleStageIds: Seq[Int]): Seq[Seq[ShufflePartitionSpec]] = {
+      shuffleStageIds: Seq[Int],
+      maxReducerPartitionsPerTask: Int): Seq[Seq[ShufflePartitionSpec]] = {
     // Do not coalesce if any of the map output stats are missing or if not all shuffles have
     // partition specs, which should not happen in practice.
     if (!mapOutputStatistics.forall(_.isDefined) || !inputPartitionSpecs.forall(_.isDefined)) {
@@ -138,15 +154,19 @@ object ShufflePartitionsUtil extends Logging {
     // There should be no unexpected partition specs and the start indices should be identical
     // across all different shuffles.
     if (partitionIndicesSeq.distinct.length > 1 || partitionIndicesSeq.head.exists(_ < 0)) {
-      logWarning(s"Could not apply partition coalescing because of unexpected partition indices. " +
-        s"Problematic ShuffleQueryStage(s): ${shuffleStageIds.mkString(", ")}. " +
-        s"Invalid shuffle partition specs: $inputPartitionSpecs.")
+      logWarning(log"Could not apply partition coalescing because of unexpected partition " +
+        log"indices. Problematic ShuffleQueryStage(s): " +
+        log"${MDC(LogKeys.STAGES, shuffleStageIds.mkString(", "))}. " +
+        log"Invalid shuffle partition specs: ${MDC(LogKeys.PARTITION_SPECS, inputPartitionSpecs)}.")
       return Seq.empty
     }
 
     // The indices may look like [0, 1, 2, 2, 2, 3, 4, 4, 5], and the repeated `2` and `4` mean
-    // skewed partitions.
-    val partitionIndices = partitionIndicesSeq.head
+    // skewed partitions. Materialize into an `Array` for O(1) indexed access: the loop below
+    // indexes into this sequence repeatedly, which degrades to O(n^2) when it is backed by a
+    // `List` (the default here) since `List.apply(i)` is O(i). With a large number of shuffle
+    // partitions this quadratic behavior can hang the driver.
+    val partitionIndices = partitionIndicesSeq.head.toArray
     // The fist index must be 0.
     assert(partitionIndices.head == 0)
     val newPartitionSpecsSeq = Seq.fill(mapOutputStatistics.length)(
@@ -166,6 +186,7 @@ object ShufflePartitionsUtil extends Logging {
             validMetrics,
             targetSize,
             minPartitionSize,
+            maxReducerPartitionsPerTask,
             allowReturnEmpty = true)
           newPartitionSpecsSeq.zip(attachDataSize(mapOutputStatistics, partitionSpecs))
             .foreach(spec => spec._1 ++= spec._2)
@@ -197,6 +218,7 @@ object ShufflePartitionsUtil extends Logging {
         validMetrics,
         targetSize,
         minPartitionSize,
+        maxReducerPartitionsPerTask,
         allowReturnEmpty = true)
       newPartitionSpecsSeq.zip(attachDataSize(mapOutputStatistics, partitionSpecs))
         .foreach(spec => spec._1 ++= spec._2)
@@ -247,6 +269,7 @@ object ShufflePartitionsUtil extends Logging {
       mapOutputStatistics: Seq[MapOutputStatistics],
       targetSize: Long,
       minPartitionSize: Long,
+      maxReducerPartitionsPerTask: Int,
       allowReturnEmpty: Boolean = false): Seq[CoalescedPartitionSpec] = {
     // `minPartitionSize` is useful for cases like [64MB, 0.5MB, 64MB]: we can't do coalesce,
     // because merging 0.5MB to either the left or right partition will exceed the target size.
@@ -264,6 +287,10 @@ object ShufflePartitionsUtil extends Logging {
       }
     }
 
+    def isWithinMaxReducerPartitions(rangeStart: Int, rangeEnd: Int): Boolean = {
+      rangeEnd - rangeStart <= maxReducerPartitionsPerTask
+    }
+
     while (i < end) {
       // We calculate the total size of i-th shuffle partitions from all shuffles.
       var totalSizeOfCurrentPartition = 0L
@@ -273,13 +300,21 @@ object ShufflePartitionsUtil extends Logging {
         j += 1
       }
 
-      // If including the `totalSizeOfCurrentPartition` would exceed the target size and the
-      // current size has reached the `minPartitionSize`, then start a new coalesced partition.
-      if (i > latestSplitPoint && coalescedSize + totalSizeOfCurrentPartition > targetSize) {
+      // The reducer-partition limit is a hard bound, so it takes precedence over the size-based
+      // packing and minimum partition size. Advance the split point even for an empty range so
+      // empty reducer partitions count toward the bound without creating an empty task.
+      if (i > latestSplitPoint && i - latestSplitPoint >= maxReducerPartitionsPerTask) {
+        createPartitionSpec()
+        latestSplitPoint = i
+        latestPartitionSize = coalescedSize
+        coalescedSize = totalSizeOfCurrentPartition
+      } else if (i > latestSplitPoint &&
+          coalescedSize + totalSizeOfCurrentPartition > targetSize) {
         if (coalescedSize < minPartitionSize) {
           // the current partition size is below `minPartitionSize`.
           // pack it with the smaller one between the two adjacent partitions (before and after).
-          if (latestPartitionSize > 0 && latestPartitionSize < totalSizeOfCurrentPartition) {
+          if (latestPartitionSize > 0 && latestPartitionSize < totalSizeOfCurrentPartition &&
+              isWithinMaxReducerPartitions(partitionSpecs.last.startReducerIndex, i)) {
             // pack with the before partition.
             partitionSpecs(partitionSpecs.length - 1) =
               CoalescedPartitionSpec(partitionSpecs.last.startReducerIndex, i)
@@ -304,7 +339,8 @@ object ShufflePartitionsUtil extends Logging {
       i += 1
     }
 
-    if (coalescedSize < minPartitionSize && latestPartitionSize > 0) {
+    if (coalescedSize < minPartitionSize && latestPartitionSize > 0 &&
+        isWithinMaxReducerPartitions(partitionSpecs.last.startReducerIndex, end)) {
       // pack with the last partition.
       partitionSpecs(partitionSpecs.length - 1) =
         CoalescedPartitionSpec(partitionSpecs.last.startReducerIndex, end)

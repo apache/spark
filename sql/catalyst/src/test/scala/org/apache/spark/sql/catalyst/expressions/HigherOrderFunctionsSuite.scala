@@ -18,9 +18,12 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodegenFallback}
+import org.apache.spark.sql.catalyst.util.{GenericArrayData, MapData}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -149,6 +152,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
 
     val plusOne: Expression => Expression = x => x + 1
     val plusIndex: (Expression, Expression) => Expression = (x, i) => x + i
+    val plusOneFallback: Expression => Expression = x => CodegenFallbackExpr(x + 1)
 
     checkEvaluation(transform(ai0, plusOne), Seq(2, 3, 4))
     checkEvaluation(transform(ai0, plusIndex), Seq(1, 3, 5))
@@ -157,6 +161,8 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(transform(ai1, plusIndex), Seq(1, null, 5))
     checkEvaluation(transform(transform(ai1, plusIndex), plusOne), Seq(2, null, 6))
     checkEvaluation(transform(ain, plusOne), null)
+
+    checkEvaluation(transform(ai0, plusOneFallback), Seq(2, 3, 4))
 
     val as0 = Literal.create(Seq("a", "b", "c"), ArrayType(StringType, containsNull = false))
     val as1 = Literal.create(Seq("a", null, "c"), ArrayType(StringType, containsNull = true))
@@ -181,6 +187,31 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
       Seq("[2, 3, 4]", null, "[5, 6]"))
     checkEvaluation(transform(aai, array => Cast(transform(array, plusIndex), StringType)),
       Seq("[1, 3, 5]", null, "[4, 6]"))
+  }
+
+  test("ArrayTransform codegen rebinds fallback lambda variables by expression ID") {
+    val input = Literal.create(Seq(1, 2, 3), ArrayType(IntegerType, containsNull = false))
+    val arg = NamedLambdaVariable("arg", IntegerType, nullable = false)
+    val detachedArg = arg.copy(value = new java.util.concurrent.atomic.AtomicReference[Any]())
+    val function = LambdaFunction(CodegenFallbackExpr(detachedArg + 1), Seq(arg))
+    val expr = ArrayTransform(input, function).bind(validateBinding)
+
+    checkEvaluation(expr, Seq(2, 3, 4))
+  }
+
+  test("SPARK-62959: MapFilter codegen rebinds fallback lambda variables by expression ID") {
+    val input = Literal.create(
+      create_map(1 -> 2, 3 -> 4), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val keyArg = NamedLambdaVariable("k", IntegerType, nullable = false)
+    val valueArg = NamedLambdaVariable("v", IntegerType, nullable = false)
+    val detachedKey = keyArg.copy(value = new java.util.concurrent.atomic.AtomicReference[Any]())
+    val detachedValue =
+      valueArg.copy(value = new java.util.concurrent.atomic.AtomicReference[Any]())
+    val function = LambdaFunction(
+      CodegenFallbackExpr(detachedKey < detachedValue), Seq(keyArg, valueArg))
+    val expr = MapFilter(input, function).bind(validateBinding)
+
+    checkEvaluation(expr, create_map(1 -> 2, 3 -> 4))
   }
 
   test("ArraySort") {
@@ -269,6 +300,185 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(mapFilter(mian, customFunc), null)
   }
 
+  test("SPARK-62959: MapFilter codegen") {
+    val isTrue: (Expression, Expression) => Expression = (_, _) => Literal.TrueLiteral
+
+    // NULL map returns NULL; an empty map returns an empty (non-NULL) map.
+    val nullMap = Literal.create(null, MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val emptyMap = Literal.create(
+      create_map(), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(nullMap, isTrue), null)
+    checkEvaluation(mapFilter(emptyMap, isTrue), Map.empty[Int, Int])
+
+    // A NULL predicate result drops the entry.
+    val intMap = Literal.create(
+      create_map(1 -> 10, 2 -> 20, 3 -> 30),
+      MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(
+      mapFilter(intMap, (k, _) => If(k === 2, Literal(null, BooleanType), Literal.TrueLiteral)),
+      Map(1 -> 10, 3 -> 30))
+
+    // NULL values are passed to the lambda and kept or dropped by its result.
+    val nullableBoolMap = Literal.create(
+      create_map(Seq(1, 2, 3, 4), Seq(null, true, false, null)),
+      MapType(IntegerType, BooleanType, valueContainsNull = true))
+    checkEvaluation(mapFilter(nullableBoolMap, (_, v) => v), Map(2 -> true))
+
+    val nullableValueMap = Literal.create(
+      create_map(1 -> null, 2 -> 10, 3 -> null),
+      MapType(IntegerType, IntegerType, valueContainsNull = true))
+    checkEvaluation(mapFilter(nullableValueMap, (_, v) => v.isNull),
+      create_map(1 -> null, 3 -> null))
+
+    // Complex values and keys.
+    val structType = StructType(Seq(
+      StructField("id", IntegerType),
+      StructField("name", StringType)))
+    val structMap = Literal.create(
+      create_map(Seq(1, 2), Seq(create_row(10, "a"), null)),
+      MapType(IntegerType, structType, valueContainsNull = true))
+    checkEvaluation(
+      mapFilter(structMap, isTrue),
+      create_map(Seq(1, 2), Seq(create_row(10, "a"), null)))
+    checkEvaluation(
+      mapFilter(structMap, (_, v) => v.isNull),
+      create_map(Seq(2), Seq(null)))
+
+    val mapValueMap = Literal.create(
+      create_map(Seq(1, 2), Seq(create_map("x" -> 1), create_map("y" -> 2))),
+      MapType(
+        IntegerType,
+        MapType(StringType, IntegerType, valueContainsNull = false),
+        valueContainsNull = false))
+    checkEvaluation(mapFilter(mapValueMap, (k, _) => k === 2),
+      create_map(Seq(2), Seq(create_map("y" -> 2))))
+
+    val keyStructType = StructType(Seq(
+      StructField("a", IntegerType),
+      StructField("b", IntegerType)))
+    val structKeyMap = Literal.create(
+      create_map(Seq(create_row(1, 2), create_row(3, 4)), Seq(10, 20)),
+      MapType(keyStructType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(structKeyMap, (_, v) => v === 20),
+      create_map(Seq(create_row(3, 4)), Seq(20)))
+
+    // UTF-8 keys, including an empty key.
+    // scalastyle:off nonascii
+    val stringMap = Literal.create(
+      create_map(
+        Seq("中文", "🙂", "", "abc"),
+        Seq(1, 2, 3, 4)),
+      MapType(StringType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(stringMap, (_, v) => v =!= Literal(2)),
+      create_map(Seq("中文", "", "abc"), Seq(1, 3, 4)))
+    // scalastyle:on nonascii
+
+    // Floating-point keys are copied as-is: -0.0 and NaN keep their bits and are not normalized.
+    def doubleKeyBits(map: MapData): Seq[Long] = {
+      val keys = map.keyArray()
+      (0 until keys.numElements()).map(i => java.lang.Double.doubleToRawLongBits(keys.getDouble(i)))
+    }
+    def floatKeyBits(map: MapData): Seq[Int] = {
+      val keys = map.keyArray()
+      (0 until keys.numElements()).map(i => java.lang.Float.floatToRawIntBits(keys.getFloat(i)))
+    }
+
+    val doubleKeyMap = Literal.create(
+      create_map(Seq(0.0, -0.0, Double.NaN, 1.0), Seq(1, 2, 3, 4)),
+      MapType(DoubleType, IntegerType, valueContainsNull = false))
+    def doubleExpr: Expression = mapFilter(doubleKeyMap, (_, v) => v =!= Literal(4))
+    checkEvaluation(doubleExpr, create_map(Seq(0.0, -0.0, Double.NaN), Seq(1, 2, 3)))
+    val expectedDoubleBits = Seq(0.0, -0.0, Double.NaN)
+      .map(d => java.lang.Double.doubleToRawLongBits(d))
+    Seq(
+      evaluateWithoutCodegen(doubleExpr, EmptyRow),
+      evaluateWithUnsafeProjection(doubleExpr, EmptyRow).get(0, doubleKeyMap.dataType)
+    ).foreach { result =>
+      assert(doubleKeyBits(result.asInstanceOf[MapData]) === expectedDoubleBits)
+    }
+
+    val floatKeyMap = Literal.create(
+      create_map(Seq(0.0f, -0.0f, Float.NaN, 1.0f), Seq(1, 2, 3, 4)),
+      MapType(FloatType, IntegerType, valueContainsNull = false))
+    def floatExpr: Expression = mapFilter(floatKeyMap, (_, v) => v =!= Literal(4))
+    checkEvaluation(floatExpr, create_map(Seq(0.0f, -0.0f, Float.NaN), Seq(1, 2, 3)))
+    val expectedFloatBits = Seq(0.0f, -0.0f, Float.NaN)
+      .map(f => java.lang.Float.floatToRawIntBits(f))
+    Seq(
+      evaluateWithoutCodegen(floatExpr, EmptyRow),
+      evaluateWithUnsafeProjection(floatExpr, EmptyRow).get(0, floatKeyMap.dataType)
+    ).foreach { result =>
+      assert(floatKeyBits(result.asInstanceOf[MapData]) === expectedFloatBits)
+    }
+
+    // Duplicate keys are preserved: no deduplication is applied.
+    val duplicateKeyMap = Literal.create(
+      create_map(Seq(1, 1, 2), Seq(10, 20, 30)),
+      MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(duplicateKeyMap, isTrue),
+      create_map(Seq(1, 1, 2), Seq(10, 20, 30)))
+
+    // The lambda can reference an outer column from the input row.
+    val outer = BoundReference(0, IntegerType, nullable = false)
+    val outerExpr = mapFilter(intMap, (k, _) => k > outer)
+    checkEvaluation(outerExpr, Map(2 -> 20, 3 -> 30), create_row(1))
+    checkEvaluation(outerExpr, Map.empty[Int, Int], create_row(3))
+
+    // Nested higher-order functions.
+    val m1 = Literal.create(
+      create_map(1 -> 1, 2 -> 2), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val m2 = Literal.create(
+      create_map(3 -> 30, 4 -> 4), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(mapFilter(MapConcat(Seq(m1, m2)), (k, _) => k > 1),
+      create_map(2 -> 2, 3 -> 30, 4 -> 4))
+    checkEvaluation(mapFilter(mapFilter(m1, (k, _) => k > 1), (_, v) => v < 10),
+      create_map(2 -> 2))
+
+    val arrayOfMaps = Literal.create(
+      Seq(Map(1 -> 1, 2 -> 2), Map(2 -> 20)),
+      ArrayType(MapType(IntegerType, IntegerType, valueContainsNull = false), containsNull = true))
+    checkEvaluation(
+      transform(arrayOfMaps, m => mapFilter(m, (k, _) => k === 2)),
+      Seq(Map(2 -> 2), Map(2 -> 20)))
+    checkEvaluation(
+      transform(arrayOfMaps, m => mapFilter(m, (k, _) => k >= Size(m))),
+      Seq(Map(2 -> 2), Map(2 -> 20)))
+
+    // A CodegenFallback subexpression inside the lambda is evaluated through eval.
+    val smallMap = Literal.create(
+      create_map(1 -> 0, 2 -> 10, 3 -> -1),
+      MapType(IntegerType, IntegerType, valueContainsNull = false))
+    checkEvaluation(
+      mapFilter(smallMap, (k, v) => CodegenFallbackExpr(k > v)),
+      Map(1 -> 0, 3 -> -1))
+
+    val expr = mapFilter(intMap, (k, v) => k > v)
+    val ctx = new CodegenContext
+    ctx.INPUT_ROW = null
+    val code = expr.genCode(ctx).code.toString
+    assert(code.contains("ArrayBasedMapData"))
+    assert(code.contains(".keyArray()") && code.contains(".valueArray()"))
+  }
+
+  test("SPARK-62959: MapFilter codegen evaluates the predicate once per entry") {
+    val mapType = MapType(IntegerType, IntegerType, valueContainsNull = false)
+    val inputMap = create_map(1 -> 10, 2 -> 20, 3 -> 30)
+    val map = BoundReference(0, mapType, nullable = false)
+    val expr = mapFilter(map, (k, v) => CountingBooleanExpr(k < v))
+
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      val projection = UnsafeProjection.create(Seq(expr))
+      try {
+        CountingBooleanExpr.reset()
+        val result = projection(new GenericInternalRow(Array[Any](inputMap))).getMap(0)
+        assert(result.numElements === 3)
+        assert(CountingBooleanExpr.value === 3)
+      } finally {
+        CountingBooleanExpr.reset()
+      }
+    }
+  }
+
   test("ArrayFilter") {
     val ai0 = Literal.create(Seq(1, 2, 3), ArrayType(IntegerType, containsNull = false))
     val ai1 = Literal.create(Seq[Integer](1, null, 3), ArrayType(IntegerType, containsNull = true))
@@ -277,6 +487,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     val isEven: Expression => Expression = x => x % 2 === 0
     val isNullOrOdd: Expression => Expression = x => x.isNull || x % 2 === 1
     val indexIsEven: (Expression, Expression) => Expression = { case (_, idx) => idx % 2 === 0 }
+    val isEvenFallback: Expression => Expression = x => CodegenFallbackExpr(x % 2 === 0)
 
     checkEvaluation(filter(ai0, isEven), Seq(2))
     checkEvaluation(filter(ai0, isNullOrOdd), Seq(1, 3))
@@ -285,6 +496,8 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(filter(ai1, isNullOrOdd), Seq(1, null, 3))
     checkEvaluation(filter(ain, isEven), null)
     checkEvaluation(filter(ain, isNullOrOdd), null)
+
+    checkEvaluation(filter(ai0, isEvenFallback), Seq(2))
 
     val as0 =
       Literal.create(Seq("a0", "b1", "a2", "c3"), ArrayType(StringType, containsNull = false))
@@ -307,6 +520,33 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
       Seq(Seq(1, 3), null, Seq(4)))
   }
 
+  test("ArrayFilter treats null predicate results as false in generated code") {
+    val input = new GenericArrayData(Array[Any](null)) {
+      override def isNullAt(ordinal: Int): Boolean = true
+      override def getBoolean(ordinal: Int): Boolean = true
+    }
+    val expr = filter(Literal(input, ArrayType(BooleanType, containsNull = true)), x => x)
+
+    checkEvaluation(expr, Seq.empty)
+  }
+
+  test("array higher order functions preserve null complex elements in generated code") {
+    val nestedType = ArrayType(IntegerType, containsNull = false)
+    val inputType = ArrayType(nestedType, containsNull = true)
+    val input = new GenericArrayData(Array[Any](
+      new GenericArrayData(Array[Any](9)),
+      new GenericArrayData(Array[Any](1)))) {
+      override def isNullAt(ordinal: Int): Boolean = ordinal == 0 || super.isNullAt(ordinal)
+      override def get(ordinal: Int, dataType: DataType): AnyRef = {
+        if (ordinal == 0) null else super.get(ordinal, dataType)
+      }
+    }
+    val literal = Literal(input, inputType)
+
+    checkEvaluation(transform(literal, x => x), Seq(null, Seq(1)))
+    checkEvaluation(filter(literal, x => x.isNull), Seq(null))
+  }
+
   test("ArrayExists") {
     def exists(expr: Expression, f: Expression => Expression): Expression = {
       val ArrayType(et, cn) = expr.dataType
@@ -321,6 +561,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     val isNullOrOdd: Expression => Expression = x => x.isNull || x % 2 === 1
     val alwaysFalse: Expression => Expression = _ => Literal.FalseLiteral
     val alwaysNull: Expression => Expression = _ => Literal(null, BooleanType)
+    val isEvenFallback: Expression => Expression = x => CodegenFallbackExpr(x % 2 === 0)
 
     for (followThreeValuedLogic <- Seq(false, true)) {
       withSQLConf(SQLConf.LEGACY_ARRAY_EXISTS_FOLLOWS_THREE_VALUED_LOGIC.key
@@ -337,6 +578,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
         checkEvaluation(exists(ain, isNullOrOdd), null)
         checkEvaluation(exists(ain, alwaysFalse), null)
         checkEvaluation(exists(ain, alwaysNull), null)
+        checkEvaluation(exists(ai0, isEvenFallback), true)
       }
     }
 
@@ -383,6 +625,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     val isNullOrOdd: Expression => Expression = x => x.isNull || x % 2 === 1
     val alwaysFalse: Expression => Expression = _ => Literal.FalseLiteral
     val alwaysNull: Expression => Expression = _ => Literal(null, BooleanType)
+    val isEvenFallback: Expression => Expression = x => CodegenFallbackExpr(x % 2 === 0)
 
     checkEvaluation(forall(ai0, isEven), true)
     checkEvaluation(forall(ai0, isNullOrOdd), false)
@@ -400,6 +643,8 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(forall(ain, isNullOrOdd), null)
     checkEvaluation(forall(ain, alwaysFalse), null)
     checkEvaluation(forall(ain, alwaysNull), null)
+
+    checkEvaluation(forall(ai0, isEvenFallback), true)
 
     val as0 =
       Literal.create(Seq("a0", "a1", "a2", "a3"), ArrayType(StringType, containsNull = false))
@@ -427,6 +672,10 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(aggregate(ai0, 0, (acc, elem) => acc + elem, acc => acc * 10), 60)
     checkEvaluation(aggregate(ai1, 0, (acc, elem) => acc + coalesce(elem, 0), acc => acc * 10), 40)
     checkEvaluation(aggregate(ai2, 0, (acc, elem) => acc + elem, acc => acc * 10), 0)
+    checkEvaluation(
+      aggregate(ai2, Literal.create(null, IntegerType),
+        (acc, elem) => coalesce(acc, 0) + elem, acc => acc.isNull),
+      true)
     checkEvaluation(aggregate(ain, 0, (acc, elem) => acc + elem, acc => acc * 10), null)
 
     val as0 = Literal.create(Seq("a", "b", "c"), ArrayType(StringType, containsNull = false))
@@ -841,6 +1090,68 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     assert(!mapFilter2_1.semanticEquals(mapFilter2_3))
   }
 
+  test("SPARK-60508: semanticEquals between higher-order functions capturing lambda variables") {
+    val ys = Literal.create(Seq(1, 2, 3, 4, 5), ArrayType(IntegerType, containsNull = true))
+    // Variables of an enclosing lambda function with the same data type and nullability, like
+    // `x1` and `x2` of `zip_with(xs1, xs2, (x1, x2) -> ...)`.
+    val x1 = NamedLambdaVariable("x1", IntegerType, nullable = true)
+    val x2 = NamedLambdaVariable("x2", IntegerType, nullable = true)
+
+    // Every call binds fresh lambda variables, so the functions below differ in the exprIds of
+    // their own variables, which `semanticEquals` ignores, unlike the variables they capture.
+    val filter1 = filter(ys, y => y > x1)
+    assert(filter1.semanticEquals(filter(ys, y => y > x1)))
+    assert(!filter1.semanticEquals(filter(ys, y => y > x2)))
+
+    val nested1 = transform(ys, y => filter(ys, z => z > y + x1))
+    assert(nested1.semanticEquals(transform(ys, y => filter(ys, z => z > y + x1))))
+    assert(!nested1.semanticEquals(transform(ys, y => filter(ys, z => z > y + x2))))
+    assert(!nested1.semanticEquals(transform(ys, y => filter(ys, z => z > z + x1))))
+
+    // The optimizer works on a fresh copy of the plan, where every occurrence of a lambda variable
+    // has its own value.
+    Seq(filter1, nested1).foreach { e =>
+      val copied = e.freshCopyIfContainsStatefulExpression()
+      assert(copied.semanticEquals(e))
+      assert(copied.semanticHash() == e.semanticHash())
+    }
+
+    // Canonicalizing the enclosing function numbers its own variables too, without colliding with
+    // the variables of the nested functions.
+    def zipWith(f: (Expression, Expression) => Expression): Expression =
+      ZipWith(ys, ys, createLambda(IntegerType, true, IntegerType, true, f)).bind(validateBinding)
+    val zip1 = zipWith((a, b) => If(a > b, filter(ys, y => y > a), filter(ys, y => y > b)))
+    assert(zip1.semanticEquals(
+      zipWith((a, b) => If(a > b, filter(ys, y => y > a), filter(ys, y => y > b)))))
+    assert(!zip1.semanticEquals(
+      zipWith((a, b) => If(a > b, filter(ys, y => y > b), filter(ys, y => y > a)))))
+    assert(!zipWith((a, _) => transform(ys, y => y + a)).semanticEquals(
+      zipWith((_, _) => transform(ys, y => y + y))))
+    assert(zip1.canonicalized.references.isEmpty)
+
+    // The canonical exprIds of the variables bound by each lambda function, outermost first.
+    def canonicalIds(e: Expression): Seq[Seq[ExprId]] = e.canonicalized.collect {
+      case f: LambdaFunction => f.arguments.map(_.exprId)
+    }
+
+    // A free variable never equals a renamed bound variable, even with the same name and exprId.
+    val Seq(abIds) = canonicalIds(zipWith((a, _) => a + x1))
+    assert(canonicalIds(zipWith((_, b) => x1 + b)) == Seq(abIds))
+    val Seq(noneA, noneB) =
+      abIds.map(id => NamedLambdaVariable("none", IntegerType, nullable = true, exprId = id))
+    assert(!zipWith((a, _) => a + noneB).semanticEquals(zipWith((_, b) => noneA + b)))
+
+    // A free variable keeps its exprId, even when it is the canonical exprId of a variable bound
+    // by a nested function, like `y` below.
+    val Seq(_, Seq(yId)) = canonicalIds(zipWith((_, _) => filter(ys, y => y > x1)))
+    val x = NamedLambdaVariable("x", IntegerType, nullable = true, exprId = yId)
+    val zip2 = zipWith((_, _) => filter(ys, y => y > x))
+    assert(canonicalIds(zip2).last == Seq(yId))
+    assert(zip2.canonicalized.collect {
+      case l: NamedLambdaVariable if l.name == "x" => l.exprId
+    } == Seq(yId))
+  }
+
   test("SPARK-36740: ArraySort should handle NaN greater than non-NaN value") {
     checkEvaluation(arraySort(
       Literal.create(Seq(Double.NaN, 1d, 2d, null), ArrayType(DoubleType))),
@@ -885,4 +1196,65 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
         "actualType" -> toSQLType(StringType)
       )))
   }
+
+  test("NamedLambdaVariable is stateful and produces a fresh copy") {
+    val lv = NamedLambdaVariable("x", IntegerType, nullable = false)
+    assert(lv.stateful, "NamedLambdaVariable.stateful should be true")
+    val copy = lv.freshCopyIfContainsStatefulExpression()
+    assert(copy ne lv,
+      "freshCopyIfContainsStatefulExpression should return a new instance for NamedLambdaVariable")
+    assert(copy.asInstanceOf[NamedLambdaVariable].value ne lv.value,
+      "fresh copy should have an independent AtomicReference value")
+  }
+
+  test("SPARK-60760: The generated code does not hold the names of lambda variables") {
+    val name = "lambdaName*/b"
+    def v(): NamedLambdaVariable = NamedLambdaVariable(name, IntegerType, nullable = false)
+    val array = Literal.create(Seq(1, 2), ArrayType(IntegerType, containsNull = false))
+    val map = Literal.create(
+      create_map(1 -> 2, 3 -> 4), MapType(IntegerType, IntegerType, valueContainsNull = false))
+    val (e1, i1, e2, i2, e3, e4, e5, acc1, acc2, mk, mv) =
+      (v(), v(), v(), v(), v(), v(), v(), v(), v(), v(), v())
+    Seq[(Expression, Any)](
+      ArrayTransform(array, LambdaFunction(e1 + i1, Seq(e1, i1))) -> Seq(1, 3),
+      ArrayFilter(array, LambdaFunction(e2 > i2, Seq(e2, i2))) -> Seq(1, 2),
+      ArrayExists(array, LambdaFunction(e3 > 1, Seq(e3))) -> true,
+      ArrayForAll(array, LambdaFunction(e4 > 0, Seq(e4))) -> true,
+      ArrayAggregate(array, Literal(0), LambdaFunction(acc1 + e5, Seq(acc1, e5)),
+        LambdaFunction(acc2, Seq(acc2))) -> 3,
+      MapFilter(map, LambdaFunction(mk < mv, Seq(mk, mv))) -> create_map(1 -> 2, 3 -> 4)
+    ).foreach { case (expr, expected) =>
+      checkEvaluation(expr, expected)
+      val code = expr.genCode(new CodegenContext).code.toString
+      assert(!code.contains("lambdaName"))
+    }
+  }
+}
+
+case class CodegenFallbackExpr(child: Expression) extends UnaryExpression with CodegenFallback {
+  override def nullable: Boolean = child.nullable
+  override def dataType: DataType = child.dataType
+  override lazy val resolved = child.resolved
+  override def eval(input: InternalRow): Any = child.eval(input)
+  override protected def withNewChildInternal(newChild: Expression): CodegenFallbackExpr =
+    copy(child = newChild)
+}
+
+case class CountingBooleanExpr(child: Expression) extends UnaryExpression with CodegenFallback {
+  override def nullable: Boolean = false
+  override def dataType: DataType = BooleanType
+  override def eval(input: InternalRow): Any = {
+    CountingBooleanExpr.recordEval()
+    child.eval(input).asInstanceOf[Boolean]
+  }
+  override protected def withNewChildInternal(newChild: Expression): CountingBooleanExpr =
+    copy(child = newChild)
+}
+
+object CountingBooleanExpr {
+  private val counter = new java.util.concurrent.atomic.AtomicInteger(0)
+
+  def recordEval(): Unit = counter.incrementAndGet()
+  def reset(): Unit = counter.set(0)
+  def value: Int = counter.get()
 }

@@ -20,11 +20,18 @@ package org.apache.spark.unsafe.types;
 import javax.annotation.Nonnull;
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.function.Function;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import com.esotericsoftware.kryo.Kryo;
@@ -60,6 +67,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   private long offset;
   private int numBytes;
   private volatile int numChars = -1;
+
+  // Cache the hash code, like java.lang.String. 0 means not computed yet, so a string whose hash
+  // is 0 computes it on every call. Non-volatile: the benign race only ever recomputes the same
+  // value.
+  private int hash;
 
   /**
    * The validity of the UTF8Strings can be cached to avoid repeated validation checks, because
@@ -201,6 +213,16 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     return Character.isWhitespace(codePoint) || Character.isISOControl(codePoint);
   }
 
+  /**
+   * Determines if the specified character (Unicode code point) is a C0 control character
+   * (U+0000 to U+001F) or the space (U+0020), the characters that {@link String#trim()}
+   * removes. DEL (U+007F) is not one of them. A signed byte of a UTF-8 string can be passed as
+   * well: the bytes of non-ASCII characters are negative, so they never match.
+   */
+  public static boolean isC0ControlOrSpace(int codePoint) {
+    return codePoint >= 0 && codePoint <= ' ';
+  }
+
   private UTF8String(Object base, long offset, int numBytes) {
     this.base = base;
     this.offset = offset;
@@ -292,11 +314,23 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * Private helper method to calculate the number of code points in the UTF-8 string. Counting
    * the code points is a linear time operation, as we need to scan the entire UTF-8 string.
    * Hence, this method should generally only be called once for non-empty UTF-8 strings.
+   *
+   * Because the scan reads every lead byte, it also caches ASCII-ness for free (see
+   * {@link #isFullAscii()}): any lead byte >= 0x80 (a multi-byte or invalid byte) is non-ASCII.
+   * The flag is only set when still UNKNOWN, preserving a value already computed elsewhere.
    */
   private int getNumChars() {
     int len = 0;
-    for (int i = 0; i < numBytes; i += numBytesForFirstByte(getByte(i))) {
+    boolean ascii = true;
+    int i = 0;
+    while (i < numBytes) {
+      byte b = getByte(i);
+      ascii &= b >= 0;
+      i += numBytesForFirstByte(b);
       len += 1;
+    }
+    if (isFullAscii == IsFullAscii.UNKNOWN) {
+      isFullAscii = ascii ? IsFullAscii.FULL_ASCII : IsFullAscii.NOT_ASCII;
     }
     return len;
   }
@@ -634,20 +668,31 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       return EMPTY_UTF8;
     }
 
-    int i = 0;
-    int c = 0;
-    while (i < numBytes && c < start) {
-      i += numBytesForFirstByte(getByte(i));
-      c += 1;
-    }
-
-    int j = i;
-    if (until == Integer.MAX_VALUE) {
-      i = numBytes;
+    int i;
+    int j;
+    if (isFullAscii == IsFullAscii.FULL_ASCII) {
+      // ASCII fast-path: code point index == byte index, so locate directly. The scan below
+      // clamps a negative start to 0 and stops at numBytes; replicate that with min/max.
+      j = Math.max(start, 0);
+      i = (until == Integer.MAX_VALUE) ? numBytes : Math.min(until, numBytes);
     } else {
-      while (i < numBytes && c < until) {
+      i = 0;
+      int c = 0;
+      while (i < numBytes && c < start) {
         i += numBytesForFirstByte(getByte(i));
         c += 1;
+      }
+      j = i;
+      if (until == Integer.MAX_VALUE) {
+        i = numBytes;
+      } else {
+        while (i < numBytes && c < until) {
+          i += numBytesForFirstByte(getByte(i));
+          c += 1;
+        }
+        // A last lead byte that claims more bytes than remain moves `i` past the end of the
+        // value; stop the copy at the end so it does not read the bytes that follow.
+        i = Math.min(i, numBytes);
       }
     }
 
@@ -661,6 +706,14 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   public UTF8String substringSQL(int pos, int length) {
+    // A length of `Integer.MAX_VALUE` means "to the end of the input"; `substring(str, pos)`
+    // passes it when no length is given. From `Integer.MIN_VALUE` the end offset
+    // `start + length` below falls one character short of the end, while from every other
+    // position it reaches the end. Start from `Integer.MIN_VALUE + 1` instead, which denotes the
+    // same tail, the whole input.
+    if (pos == Integer.MIN_VALUE && length == Integer.MAX_VALUE) {
+      pos = Integer.MIN_VALUE + 1;
+    }
     // Information regarding the pos calculation:
     // Hive and SQL use one-based indexing for SUBSTR arguments but also accept zero and
     // negative indices for start positions. If a start index i is greater than 0, it
@@ -702,6 +755,16 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * Returns the byte at (byte) position `byteIndex`. If byte index is invalid, returns 0.
    */
   public byte getByte(int byteIndex) {
+    if (byteIndex < 0 || byteIndex >= numBytes) {
+      return 0;
+    }
+    return Platform.getByte(base, offset + byteIndex);
+  }
+
+  /**
+   * Returns the byte at `byteIndex`. Callers must ensure `0 <= byteIndex < numBytes`.
+   */
+  private byte getByteWithoutCheck(int byteIndex) {
     return Platform.getByte(base, offset + byteIndex);
   }
 
@@ -711,8 +774,10 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * If `byteIndex` of the first byte in the code point is known, use `codePointFrom` instead.
    */
   public int getChar(int charIndex) {
-    if (charIndex < 0 || charIndex >= numChars()) {
-      throw new IndexOutOfBoundsException();
+    Objects.checkIndex(charIndex, numChars());
+    if (isFullAscii == IsFullAscii.FULL_ASCII) {
+      // ASCII: byte index == char index, and checkIndex guarantees it is in range.
+      return codePointFrom(charIndex);
     }
     int charCount = 0, byteCount = 0;
     while (charCount < charIndex) {
@@ -724,28 +789,37 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   /**
    * Returns the code point starting from the byte at position `byteIndex`.
-   * If byte index is invalid, throws exception.
+   * If byte index is invalid, throws exception. If the sequence is truncated (the leader byte
+   * declares more bytes than remain), the missing continuation bytes are treated as 0.
    */
   public int codePointFrom(int byteIndex) {
-    if (byteIndex < 0 || byteIndex >= numBytes) {
-      throw new IndexOutOfBoundsException();
-    }
+    Objects.checkIndex(byteIndex, numBytes);
     byte b = getByte(byteIndex);
     int numBytes = numBytesForFirstByte(b);
     return switch (numBytes) {
       case 1 ->
         b & 0x7F;
       case 2 ->
-        ((b & 0x1F) << 6) | (getByte(byteIndex + 1) & 0x3F);
+        ((b & 0x1F) << 6) | continuationByte(byteIndex + 1);
       case 3 ->
-        ((b & 0x0F) << 12) | ((getByte(byteIndex + 1) & 0x3F) << 6) |
-        (getByte(byteIndex + 2) & 0x3F);
+        ((b & 0x0F) << 12) | (continuationByte(byteIndex + 1) << 6) |
+        continuationByte(byteIndex + 2);
       case 4 ->
-        ((b & 0x07) << 18) | ((getByte(byteIndex + 1) & 0x3F) << 12) |
-        ((getByte(byteIndex + 2) & 0x3F) << 6) | (getByte(byteIndex + 3) & 0x3F);
+        ((b & 0x07) << 18) | (continuationByte(byteIndex + 1) << 12) |
+        (continuationByte(byteIndex + 2) << 6) | continuationByte(byteIndex + 3);
       default ->
         throw new IllegalStateException("Error in UTF-8 code point");
     };
+  }
+
+  /**
+   * Returns the low 6 bits of the UTF-8 continuation byte at `byteIndex`, or 0 when `byteIndex`
+   * is past the end of the string. The bounds check stops a truncated trailing multi-byte
+   * sequence (a leader byte whose declared width exceeds the bytes that remain) from reading
+   * past the end of the backing memory.
+   */
+  private int continuationByte(int byteIndex) {
+    return byteIndex < numBytes ? getByte(byteIndex) & 0x3F : 0;
   }
 
   public boolean matchAt(final UTF8String s, int pos) {
@@ -944,7 +1018,10 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * @return a new UTF8String in the position of [start, end] of current UTF8String bytes.
    */
   public UTF8String copyUTF8String(int start, int end) {
-    int len = end - start + 1;
+    // Clamp to the bytes that actually remain so an out-of-range `end` (for example, derived
+    // from a truncated trailing multi-byte sequence) can't copy past the end of the backing
+    // memory.
+    int len = Math.min(end - start + 1, numBytes - start);
     byte[] newBytes = new byte[len];
     copyMemory(base, offset + start, newBytes, BYTE_ARRAY_OFFSET, len);
     return UTF8String.fromBytes(newBytes);
@@ -974,7 +1051,8 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
-   * Trims whitespace ASCII characters from both ends of this string.
+   * Trims the characters that {@link String#trim()} removes, the C0 control characters
+   * (U+0000 to U+001F) and the space (U+0020), from both ends of this string.
    *
    * Note that, this method is different from {@link UTF8String#trim()} which removes
    * only spaces(= ASCII 32) from both ends.
@@ -986,14 +1064,14 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   public UTF8String trimAll() {
     int s = 0;
     // skip all of the whitespaces in the left side
-    while (s < this.numBytes && isWhitespaceOrISOControl(getByte(s))) s++;
+    while (s < this.numBytes && isC0ControlOrSpace(getByte(s))) s++;
     if (s == this.numBytes) {
       // Everything trimmed
       return EMPTY_UTF8;
     }
     // skip all of the whitespaces in the right side
     int e = this.numBytes - 1;
-    while (e > s && isWhitespaceOrISOControl(getByte(e))) e--;
+    while (e > s && isC0ControlOrSpace(getByte(e))) e--;
     if (s == 0 && e == numBytes - 1) {
       // Nothing trimmed
       return this;
@@ -1051,11 +1129,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     int trimIdx = 0;
 
     while (searchIdx < numBytes) {
-      UTF8String searchChar = copyUTF8String(
-          searchIdx, searchIdx + numBytesForFirstByte(this.getByte(searchIdx)) - 1);
-      int searchCharBytes = searchChar.numBytes;
-      // try to find the matching for the searchChar in the trimString set
-      if (trimString.find(searchChar, 0) >= 0) {
+      byte leadByte = this.getByte(searchIdx);
+      // Clamp to the remaining bytes so a truncated trailing leader is handled as copyUTF8String
+      // would have been.
+      int searchCharBytes = Math.min(numBytesForFirstByte(leadByte), numBytes - searchIdx);
+      // try to find the matching for the search char in the trimString set
+      if (trimString.find(this.base, this.offset + searchIdx, searchCharBytes, 0) >= 0) {
         trimIdx += searchCharBytes;
       } else {
         // no matching, exit the search
@@ -1133,11 +1212,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     // the source string.
     int trimEnd = numBytes - 1;
     while (numChars > 0) {
-      UTF8String searchChar = copyUTF8String(
-          stringCharPos[numChars - 1],
-          stringCharPos[numChars - 1] + stringCharLen[numChars - 1] - 1);
-      if (trimString.find(searchChar, 0) >= 0) {
-        trimEnd -= stringCharLen[numChars - 1];
+      int pos = stringCharPos[numChars - 1];
+      // Advance by the bytes the character actually occupies. A truncated trailing leader is
+      // shorter than the width its leader byte declares, so clamp to the remaining bytes.
+      int searchCharBytes = Math.min(stringCharLen[numChars - 1], numBytes - pos);
+      if (trimString.find(this.base, this.offset + pos, searchCharBytes, 0) >= 0) {
+        trimEnd -= searchCharBytes;
       } else {
         break;
       }
@@ -1160,7 +1240,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
     int i = 0; // position in byte
     while (i < numBytes) {
-      int len = Math.min(numBytesForFirstByte(getByte(i)), numBytes);
+      int len = Math.min(numBytesForFirstByte(getByte(i)), numBytes - i);
       int targetOffset = Math.max(result.length - i - len, 0);
       copyMemory(this.base, this.offset + i, result,
         BYTE_ARRAY_OFFSET + targetOffset, len);
@@ -1180,24 +1260,38 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       return this;
     }
 
-    if (numBytes == 1) {
-      byte[] newBytes = new byte[times];
-      byte b = getByte(0);
-      Arrays.fill(newBytes, b);
-      return fromBytes(newBytes);
-    }
-
     byte[] newBytes = new byte[Math.multiplyExact(numBytes, times)];
-    copyMemory(this.base, this.offset, newBytes, BYTE_ARRAY_OFFSET, numBytes);
+    fillRepeated(newBytes, 0, this.base, this.offset, numBytes, times);
+    return UTF8String.fromBytes(newBytes);
+  }
 
+  /**
+   * Writes `count` back-to-back copies of the `patternNumBytes` bytes at
+   * `(patternBase, patternOffset)` into `data` starting at byte index `destPos`, using exponential
+   * doubling so the fill takes O(log count) copies rather than O(count). Returns the byte index
+   * just past the written region.
+   */
+  private static int fillRepeated(
+      byte[] data, int destPos, Object patternBase, long patternOffset, int patternNumBytes,
+      int count) {
+    if (count <= 0 || patternNumBytes == 0) {
+      return destPos;
+    }
+    if (patternNumBytes == 1) {
+      // Single-byte pattern (e.g. padding with a space or '0'): one Arrays.fill beats the loop.
+      int end = destPos + count;
+      Arrays.fill(data, destPos, end, Platform.getByte(patternBase, patternOffset));
+      return end;
+    }
+    copyMemory(patternBase, patternOffset, data, BYTE_ARRAY_OFFSET + destPos, patternNumBytes);
     int copied = 1;
-    while (copied < times) {
-      int toCopy = Math.min(copied, times - copied);
-      System.arraycopy(newBytes, 0, newBytes, copied * numBytes, numBytes * toCopy);
+    while (copied < count) {
+      int toCopy = Math.min(copied, count - copied);
+      System.arraycopy(data, destPos, data, destPos + copied * patternNumBytes,
+        patternNumBytes * toCopy);
       copied += toCopy;
     }
-
-    return UTF8String.fromBytes(newBytes);
+    return destPos + count * patternNumBytes;
   }
 
   /**
@@ -1224,31 +1318,208 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       return indexOfEmpty(start);
     }
 
-    // locate to the start position.
-    int i = 0; // position in byte
-    int c = 0; // position in character
-    while (i < numBytes && c < start) {
-      i += numBytesForFirstByte(getByte(i));
-      c += 1;
-    }
-
-    do {
-      if (i + v.numBytes > numBytes) {
+    // Locate the start position. If start is past the end, the raw search below returns -1.
+    int i = start > 0 ? charPosToByte(start) : 0;
+    int c = Math.max(start, 0);
+    int lastStart = numBytes - v.numBytes;
+    // The raw byte search checks every byte offset rather than only character starts, and a
+    // match past the start costs a second pass to count the characters before it. On dense
+    // multibyte text a short pattern can therefore be slower than checking each character
+    // start; this is accepted for the larger gains on ASCII, long patterns, and mixed text.
+    while (true) {
+      int p = ByteArrayMethods.indexOf(
+          base, offset, numBytes, v.base, v.offset, v.numBytes, i);
+      if (p < 0) {
         return -1;
       }
-      if (ByteArrayMethods.arrayEquals(base, offset + i, v.base, v.offset, v.numBytes)) {
+      if (p == i) {
         return c;
       }
-      i += numBytesForFirstByte(getByte(i));
-      c += 1;
-    } while (i < numBytes);
+      // Count the characters before the raw match in one scan with the width-table steps. The
+      // count fails only when the raw match starts inside the bytes the width table gives one
+      // character.
+      int charsInRange = tryCountCharsInRange(i, p);
+      if (charsInRange >= 0) {
+        return c + charsInRange;
+      }
+      // The raw match starts inside the bytes the width table gives one character, so it is not
+      // at a character start: walk past it with the width table, then return -1 if the pattern
+      // no longer fits, or resume the raw search at the next character start.
+      while (i < p) {
+        i += numBytesForFirstByte(getByteWithoutCheck(i));
+        c += 1;
+      }
+      if (i > lastStart) {
+        return -1;
+      }
+    }
+  }
 
+  /**
+   * Finds the {@code occurrence}-th occurrence of {@code pattern} in this string,
+   * starting the search at the specified position.
+   * When {@code start} is positive, the search proceeds forward from the
+   * {@code start}-th character (1-based). When {@code start} is negative, the
+   * search proceeds backward: {@code start} specifies the first character to
+   * compare, counting from the end of the string. For example,
+   * {@code start = -3} points at the 3rd character from the end, and the first
+   * candidate substring is the one that begins at that character.
+   * Overlapping matches are supported (e.g. "aa" in "aaa" returns 0, 1 for
+   * occurrence 1, 2 respectively).
+   *
+   * @param pattern    the substring to search for
+   * @param start      1-based start position; if negative, search direction is reversed
+   * @param occurrence which occurrence to return (must be >= 1)
+   * @return 0-based character index of the match, or -1 if not found
+   */
+  public int indexOf(UTF8String pattern, int start, int occurrence) {
+    assert occurrence > 0;
+    if (pattern.numBytes() == 0) {
+      return indexOfEmpty(start);
+    }
+    if (start == 0) {
+      return -1;
+    }
+
+    int charCount = 0;
+    int byteIdx;
+    // `charsToSkip` is a long because negating `start` overflows for Integer.MIN_VALUE.
+    long charsToSkip;
+    if (start > 0) {
+      byteIdx = 0; // position in byte
+      charsToSkip = start - 1; // skip character count
+      while (byteIdx < numBytes && charCount < charsToSkip) {
+        byteIdx += numBytesForFirstByte(getByte(byteIdx));
+        charCount += 1;
+      }
+    } else {
+      // For negative start, skip |start| characters from the end to position
+      // byteIdx at the starting byte of the first character to compare.
+      charsToSkip = -(long) start;
+      byteIdx = numBytes;
+      while (byteIdx > 0 && charCount < charsToSkip) {
+        byteIdx = prevCharStart(byteIdx);
+        charCount++;
+      }
+    }
+    // If start position is out of range, return -1 immediately
+    if (charCount < charsToSkip) return -1;
+
+    // For forward search, byteIdx is the starting byte offset of the current character,
+    // and charCount tracks the 0-based character index of that character.
+    // For backward search, byteIdx points to the starting byte of the current candidate match.
+    if (start > 0) {
+      // Search for the occurrence-th match, starting from the current byteIdx.
+      while (occurrence > 0) {
+        // If byteIdx equals numBytes, it indicates that we have
+        // reached the end of the string, yet we still enter the loop
+        // and return -1 when the 'not found' condition is met.
+        while (byteIdx <= numBytes) {
+          if (pattern.numBytes + byteIdx > numBytes) {
+            return -1;
+          }
+
+          if (ByteArrayMethods.arrayEquals(base, offset + byteIdx,
+                  pattern.base, pattern.offset, pattern.numBytes)) {
+            break;
+          }
+          byteIdx += numBytesForFirstByte(getByte(byteIdx));
+          charCount += 1;
+        }
+
+        occurrence--;
+        if (occurrence == 0) return charCount;
+
+        byteIdx += numBytesForFirstByte(getByte(byteIdx));
+        charCount += 1;
+      }
+    } else {
+      // trying to match pattern starting at byteIdx, scanning leftwards
+      while (occurrence > 0) {
+        while (byteIdx >= 0) {
+          // Only attempt to match if there is enough room for the pattern.
+          if (byteIdx + pattern.numBytes <= numBytes &&
+            ByteArrayMethods.arrayEquals(base, offset + byteIdx, pattern.base, pattern.offset,
+              pattern.numBytes)) {
+            break;
+          }
+          byteIdx = prevCharStart(byteIdx);
+        }
+        if (byteIdx < 0) return -1;
+
+        occurrence--;
+        if (occurrence == 0) return bytePosToChar(byteIdx);
+
+        byteIdx = prevCharStart(byteIdx);
+      }
+    }
     return -1;
+  }
+
+  /**
+   * Tries to count the characters in the byte range {@code [fromByte, toByte)} using the same
+   * character widths as {@link #numBytesForFirstByte}, without walking every character through
+   * the width table.
+   *
+   * <p>Each character takes the width the table gives its first byte, whatever the bytes after
+   * that byte are, and runs of 8 ASCII bytes are counted with one 8-byte read where the platform
+   * allows unaligned reads. It returns -1 only when a character that starts before {@code toByte}
+   * would extend past it, which means {@code toByte} falls inside the bytes the table gives that
+   * character; callers then fall back to the width walk, which steps past {@code toByte}.
+   *
+   * @param fromByte inclusive start byte offset, reached by the width walk
+   * @param toByte exclusive end byte offset
+   * @return the number of characters in the byte range, or -1
+   */
+  private int tryCountCharsInRange(int fromByte, int toByte) {
+    int j = fromByte;
+    int chars = 0;
+    while (j < toByte) {
+      int u = getByteWithoutCheck(j) & 0xFF;
+      if (u < 0x80) {
+        // An 8-byte word with the high bit of every byte clear contains 8 ASCII characters.
+        if (unaligned() && j + 8 <= toByte &&
+            (Platform.getLong(base, offset + j) & 0x8080808080808080L) == 0) {
+          j += 8;
+          chars += 8;
+        } else {
+          j++;
+          chars++;
+        }
+        continue;
+      }
+      int width;
+      if (u < 0xC2 || u > 0xF4) {
+        // Continuation bytes and disallowed lead bytes have width 1 in the table.
+        width = 1;
+      } else {
+        width = u < 0xE0 ? 2 : (u < 0xF0 ? 3 : 4);
+        if (j + width > toByte) {
+          return -1;
+        }
+      }
+      j += width;
+      chars++;
+    }
+    return chars;
+  }
+
+  private int prevCharStart(int byteIdx) {
+    byteIdx--;
+    // Skip UTF-8 continuation bytes to reach the start of a character
+    while (byteIdx > 0 && (getByte(byteIdx) & 0xC0) == 0x80) {
+      byteIdx--;
+    }
+    return byteIdx;
   }
 
   public int charPosToByte(int charPos) {
     if (charPos < 0) {
       return -1;
+    }
+    if (isFullAscii == IsFullAscii.FULL_ASCII) {
+      // ASCII: byte index == char index, clamped to the end of the string.
+      return Math.min(charPos, numBytes);
     }
 
     int i = 0;
@@ -1261,6 +1532,10 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   public int bytePosToChar(int bytePos) {
+    if (isFullAscii == IsFullAscii.FULL_ASCII) {
+      // ASCII: char index == byte index, clamped to [0, numBytes].
+      return Math.max(0, Math.min(bytePos, numBytes));
+    }
     int i = 0;
     int c = 0;
     while (i < numBytes && i < bytePos) {
@@ -1274,9 +1549,13 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    * Find the `str` from left to right.
    */
   public int find(UTF8String str, int start) {
-    assert (str.numBytes > 0);
-    while (start <= numBytes - str.numBytes) {
-      if (ByteArrayMethods.arrayEquals(base, offset + start, str.base, str.offset, str.numBytes)) {
+    return find(str.base, str.offset, str.numBytes, start);
+  }
+
+  private int find(Object strBase, long strOffset, int strNumBytes, int start) {
+    assert (strNumBytes > 0);
+    while (start <= numBytes - strNumBytes) {
+      if (ByteArrayMethods.arrayEquals(base, offset + start, strBase, strOffset, strNumBytes)) {
         return start;
       }
       start += 1;
@@ -1328,11 +1607,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
     } else {
       int idx = numBytes - delim.numBytes + 1;
-      count = -count;
-      while (count > 0) {
+      // `remaining` is a long because negating `count` overflows for Integer.MIN_VALUE.
+      long remaining = -(long) count;
+      while (remaining > 0) {
         idx = rfind(delim, idx - 1);
         if (idx >= 0) {
-          count --;
+          remaining --;
         } else {
           // can not find enough delim
           return this;
@@ -1355,6 +1635,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    *   ('hi', 1, '??') =&gt; 'h'
    */
   public UTF8String rpad(int len, UTF8String pad) {
+    // If the requested length is not positive, the result is empty. This is also what the
+    // `spaces <= 0` branch below computes, but it has to be checked up front: for
+    // `len == Integer.MIN_VALUE` the subtraction wraps to a positive value and the padding
+    // branch is taken instead.
+    if (len <= 0) return EMPTY_UTF8;
     int spaces = len - this.numChars(); // number of char need to pad
     if (spaces <= 0 || pad.numBytes() == 0) {
       // no padding at all, return the substring of the current string
@@ -1369,13 +1654,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
         Math.toIntExact((long) numBytes + (long) pad.numBytes * count + remain.numBytes);
       byte[] data = new byte[resultSize];
       copyMemory(this.base, this.offset, data, BYTE_ARRAY_OFFSET, this.numBytes);
-      int offset = this.numBytes;
-      int idx = 0;
-      while (idx < count) {
-        copyMemory(pad.base, pad.offset, data, BYTE_ARRAY_OFFSET + offset, pad.numBytes);
-        ++ idx;
-        offset += pad.numBytes;
-      }
+      int offset = fillRepeated(data, this.numBytes, pad.base, pad.offset, pad.numBytes, count);
       copyMemory(remain.base, remain.offset, data, BYTE_ARRAY_OFFSET + offset, remain.numBytes);
 
       return UTF8String.fromBytes(data);
@@ -1389,6 +1668,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    *   ('hi', 1, '??') =&gt; 'h'
    */
   public UTF8String lpad(int len, UTF8String pad) {
+    // If the requested length is not positive, the result is empty. This is also what the
+    // `spaces <= 0` branch below computes, but it has to be checked up front: for
+    // `len == Integer.MIN_VALUE` the subtraction wraps to a positive value and the padding
+    // branch is taken instead.
+    if (len <= 0) return EMPTY_UTF8;
     int spaces = len - this.numChars(); // number of char need to pad
     if (spaces <= 0 || pad.numBytes() == 0) {
       // no padding at all, return the substring of the current string
@@ -1403,13 +1687,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
         Math.toIntExact((long) numBytes + (long) pad.numBytes * count + remain.numBytes);
       byte[] data = new byte[resultSize];
 
-      int offset = 0;
-      int idx = 0;
-      while (idx < count) {
-        copyMemory(pad.base, pad.offset, data, BYTE_ARRAY_OFFSET + offset, pad.numBytes);
-        ++ idx;
-        offset += pad.numBytes;
-      }
+      int offset = fillRepeated(data, 0, pad.base, pad.offset, pad.numBytes, count);
       copyMemory(remain.base, remain.offset, data, BYTE_ARRAY_OFFSET + offset, remain.numBytes);
       offset += remain.numBytes;
       copyMemory(this.base, this.offset, data, BYTE_ARRAY_OFFSET + offset, numBytes());
@@ -1556,12 +1834,196 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     if (limit == 0) {
       limit = -1;
     }
-    String[] splits = toString().split(delimiter, limit);
-    UTF8String[] res = new UTF8String[splits.length];
-    for (int i = 0; i < res.length; i++) {
-      res[i] = fromString(splits[i]);
+    byte[] bytes = getBytes();
+    String decoded = new String(bytes, StandardCharsets.UTF_8);
+    // The UTF-8 decoder writes U+FFFD for each ill-formed subsequence, so a decoded string
+    // without it comes from valid UTF-8; isValid is only needed to tell an encoded U+FFFD from
+    // ill-formed input.
+    if (decoded.indexOf(0xFFFD) < 0 || isValid()) {
+      String[] splits = decoded.split(delimiter, limit);
+      UTF8String[] res = new UTF8String[splits.length];
+      for (int i = 0; i < res.length; i++) {
+        res[i] = fromString(splits[i]);
+      }
+      return res;
     }
-    return res;
+    return splitKeepingBytes(bytes, decoded, delimiter, limit);
+  }
+
+  /**
+   * Splits {@code decoded}, which is {@code new String(bytes, UTF_8)} of a string that is not
+   * valid UTF-8, into the same pieces as {@code decoded.split(delimiter, limit)} for a nonzero
+   * {@code limit}, but cuts each piece from {@code bytes}, so that the ill-formed subsequences
+   * in it keep their original bytes.
+   */
+  private static UTF8String[] splitKeepingBytes(
+      byte[] bytes, String decoded, String delimiter, int limit) {
+    Matcher matcher = Pattern.compile(delimiter).matcher(decoded);
+    // The loop of Pattern.split, which String.split runs, on the char ranges of the pieces,
+    // except that it stops after the last piece for a positive limit. The char-to-byte offset
+    // map is built when the first piece is cut, so a split that finds no delimiter, or that
+    // returns the whole input for limit 1, builds none. index stays 0 until a piece is cut.
+    int[] byteOffsets = null;
+    List<UTF8String> pieces = new ArrayList<>();
+    int index = 0;
+    while (matcher.find()) {
+      if (limit < 0 || pieces.size() < limit - 1) {
+        if (index == 0 && matcher.start() == 0 && matcher.end() == 0) {
+          // No leading empty piece for a zero-width match at the start.
+          continue;
+        }
+        if (byteOffsets == null) {
+          byteOffsets = decodedCharByteOffsets(decoded, bytes);
+        }
+        pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, matcher.start()));
+        index = matcher.end();
+      } else if (pieces.size() == limit - 1) {
+        // The last piece, which holds the rest of the input. No later match changes the pieces.
+        if (index == 0) {
+          // No piece was cut, so limit is 1 and the only piece is the whole input.
+          pieces.add(fromBytes(bytes));
+        } else {
+          pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, decoded.length()));
+        }
+        index = matcher.end();
+        break;
+      }
+    }
+    if (index == 0) {
+      // No match.
+      return new UTF8String[] { fromBytes(bytes) };
+    }
+    if (limit < 0 || pieces.size() < limit) {
+      pieces.add(fromDecodedRange(decoded, bytes, byteOffsets, index, decoded.length()));
+    }
+    return pieces.toArray(new UTF8String[0]);
+  }
+
+  /**
+   * Maps each char index of {@code decoded}, which must be {@code new String(bytes, UTF_8)},
+   * and its length to the offset in {@code bytes} where the encoding of that char starts. Both
+   * chars of a surrogate pair map to the start of its 4-byte sequence. The decoder replaces each
+   * ill-formed subsequence of 1 to 3 bytes with one U+FFFD, so a U+FFFD that is not encoded as
+   * EF BF BD in {@code bytes} is measured with the decoder itself.
+   */
+  public static int[] decodedCharByteOffsets(String decoded, byte[] bytes) {
+    return decodedCharByteOffsets(decoded, bytes, decoded.length());
+  }
+
+  /**
+   * Maps the char indexes of {@code decoded} from 0 to {@code endChar} as
+   * {@link #decodedCharByteOffsets(String, byte[])} does, for a caller that reads no offset past
+   * {@code endChar}: the returned array has {@code endChar + 1} entries, and no ill-formed
+   * subsequence from char {@code endChar} on is measured.
+   */
+  public static int[] decodedCharByteOffsets(String decoded, byte[] bytes, int endChar) {
+    // The decoder and its buffers, created for the first ill-formed subsequence and reused by
+    // every later one.
+    CharsetDecoder decoder = null;
+    ByteBuffer input = null;
+    CharBuffer output = null;
+    int[] offsets = new int[endChar + 1];
+    int charIndex = 0;
+    int byteIndex = 0;
+    while (charIndex < endChar) {
+      offsets[charIndex] = byteIndex;
+      char c = decoded.charAt(charIndex);
+      if (Character.isHighSurrogate(c)) {
+        // A surrogate pair, decoded from a 4-byte sequence. When endChar falls between its two
+        // chars, this sets the last entry.
+        offsets[charIndex + 1] = byteIndex;
+        charIndex += 2;
+        byteIndex += 4;
+      } else {
+        if (c < 0x80) {
+          byteIndex += 1;
+        } else if (c < 0x800) {
+          byteIndex += 2;
+        } else if (c != 0xFFFD || isEncodedReplacementCharacter(bytes, byteIndex)) {
+          byteIndex += 3;
+        } else {
+          if (decoder == null) {
+            decoder = StandardCharsets.UTF_8.newDecoder();
+            input = ByteBuffer.wrap(bytes);
+            output = CharBuffer.allocate(2);
+          }
+          byteIndex += malformedInputLength(decoder, input, output, byteIndex);
+        }
+        charIndex += 1;
+      }
+    }
+    if (charIndex == endChar) {
+      offsets[endChar] = byteIndex;
+    }
+    return offsets;
+  }
+
+  /**
+   * Returns the chars from {@code start} to {@code end} of {@code decoded} as the bytes they
+   * were decoded from, given {@code decoded}, {@code bytes} and {@code byteOffsets} as for
+   * {@link #decodedCharByteOffsets}, mapped at least up to {@code end}, so that an ill-formed
+   * subsequence keeps its original bytes instead of becoming EF BF BD. A char at either end of
+   * the range whose surrogate pair the range splits is encoded as '?', as
+   * {@code String.getBytes(UTF_8)} encodes a lone surrogate.
+   */
+  public static UTF8String fromDecodedRange(
+      String decoded, byte[] bytes, int[] byteOffsets, int start, int end) {
+    if (start >= end) {
+      return EMPTY_UTF8;
+    }
+    boolean startsInsidePair = isInsideSurrogatePair(decoded, start);
+    boolean endsInsidePair = isInsideSurrogatePair(decoded, end);
+    if (!startsInsidePair && !endsInsidePair) {
+      return fromBytes(bytes, byteOffsets[start], byteOffsets[end] - byteOffsets[start]);
+    }
+    int from = byteOffsets[startsInsidePair ? start + 1 : start];
+    int to = byteOffsets[endsInsidePair ? end - 1 : end];
+    byte[] result =
+      new byte[(startsInsidePair ? 1 : 0) + (to - from) + (endsInsidePair ? 1 : 0)];
+    int position = 0;
+    if (startsInsidePair) {
+      result[position++] = '?';
+    }
+    System.arraycopy(bytes, from, result, position, to - from);
+    if (endsInsidePair) {
+      result[result.length - 1] = '?';
+    }
+    return fromBytes(result);
+  }
+
+  private static boolean isInsideSurrogatePair(String decoded, int index) {
+    return index > 0 && index < decoded.length() &&
+      Character.isHighSurrogate(decoded.charAt(index - 1)) &&
+      Character.isLowSurrogate(decoded.charAt(index));
+  }
+
+  private static boolean isEncodedReplacementCharacter(byte[] bytes, int offset) {
+    return offset + 2 < bytes.length && bytes[offset] == (byte) 0xEF &&
+      bytes[offset + 1] == (byte) 0xBF && bytes[offset + 2] == (byte) 0xBD;
+  }
+
+  /**
+   * The length of the malformed input at {@code offset} in {@code bytes}, which the UTF-8
+   * decoder replaces with one U+FFFD. {@code new String(bytes, UTF_8)} replaces exactly the
+   * malformed input that the charset's decoder reports, which is not always the maximal subpart
+   * of Table 3-7 of the Unicode Standard (e.g. ED A0 at the end of the input is one malformed
+   * input), so this asks the decoder instead of following the table. The decoder decides within
+   * 4 bytes. {@code input} wraps the whole of {@code bytes} and {@code output} holds 2 chars;
+   * this sets their position and limit, so the caller reuses both across calls.
+   */
+  private static int malformedInputLength(
+      CharsetDecoder decoder, ByteBuffer input, CharBuffer output, int offset) {
+    decoder.reset();
+    input.limit(Math.min(offset + 4, input.capacity()));
+    input.position(offset);
+    output.clear();
+    CoderResult result = decoder.decode(input, output, true);
+    if (!result.isMalformed()) {
+      throw new IllegalStateException(
+        "Expected malformed UTF-8 input at offset " + offset + ", but the decoder returned " +
+          result + ".");
+    }
+    return result.length();
   }
 
   public UTF8String replace(UTF8String search, UTF8String replace) {
@@ -1591,7 +2053,14 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   public UTF8String translate(Map<String, String> dict) {
-    String srcStr = this.toString();
+    byte[] bytes = getBytes();
+    String srcStr = new String(bytes, StandardCharsets.UTF_8);
+    // The UTF-8 decoder writes U+FFFD for each ill-formed subsequence, so a decoded string
+    // without it comes from valid UTF-8; isValid is only needed to tell an encoded U+FFFD from
+    // ill-formed input.
+    if (srcStr.indexOf(0xFFFD) >= 0 && !isValid()) {
+      return translateKeepingBytes(bytes, srcStr, dict);
+    }
 
     StringBuilder sb = new StringBuilder();
     int charCount = 0;
@@ -1600,13 +2069,45 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       charCount = Character.charCount(codePoint);
       String subStr = srcStr.substring(k, k + charCount);
       String translated = dict.get(subStr);
-      if (null == translated) {
+      if (translated == null) {
+        // No mapping for this character: keep the original.
         sb.append(subStr);
-      } else if (!"\0".equals(translated)) {
+      } else if (!translated.isEmpty()) {
         sb.append(translated);
       }
     }
     return fromString(sb.toString());
+  }
+
+  /**
+   * Translates {@code srcStr}, which is {@code new String(bytes, UTF_8)} of a string that is not
+   * valid UTF-8, as {@link #translate(Map)} does, but copies each code point that {@code dict}
+   * does not map from {@code bytes}, so that the ill-formed subsequences keep their original
+   * bytes instead of becoming EF BF BD. A code point that {@code dict} maps is written as its
+   * translation.
+   */
+  private static UTF8String translateKeepingBytes(
+      byte[] bytes, String srcStr, Map<String, String> dict) {
+    int[] byteOffsets = decodedCharByteOffsets(srcStr, bytes);
+    UTF8StringBuilder result = new UTF8StringBuilder(bytes.length);
+    // The first char not yet written. The chars from it to the current code point are copied
+    // from bytes when a mapped code point or the end of the input is reached.
+    int copyStart = 0;
+    int charCount = 0;
+    for (int k = 0; k < srcStr.length(); k += charCount) {
+      int codePoint = srcStr.codePointAt(k);
+      charCount = Character.charCount(codePoint);
+      String translated = dict.get(srcStr.substring(k, k + charCount));
+      if (translated != null) {
+        result.appendBytes(bytes, BYTE_ARRAY_OFFSET + byteOffsets[copyStart],
+          byteOffsets[k] - byteOffsets[copyStart]);
+        result.append(translated);
+        copyStart = k + charCount;
+      }
+    }
+    result.appendBytes(bytes, BYTE_ARRAY_OFFSET + byteOffsets[copyStart],
+      byteOffsets[srcStr.length()] - byteOffsets[copyStart]);
+    return result.build();
   }
 
   /**
@@ -1648,11 +2149,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   private boolean toLong(LongWrapper toLongResult, boolean allowDecimal) {
     int offset = 0;
-    while (offset < this.numBytes && isWhitespaceOrISOControl(getByte(offset))) offset++;
+    while (offset < this.numBytes && isC0ControlOrSpace(getByte(offset))) offset++;
     if (offset == this.numBytes) return false;
 
     int end = this.numBytes - 1;
-    while (end > offset && isWhitespaceOrISOControl(getByte(end))) end--;
+    while (end > offset && isC0ControlOrSpace(getByte(end))) end--;
 
     byte b = getByte(offset);
     final boolean negative = b == '-';
@@ -1745,11 +2246,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   private boolean toInt(IntWrapper intWrapper, boolean allowDecimal) {
     int offset = 0;
-    while (offset < this.numBytes && isWhitespaceOrISOControl(getByte(offset))) offset++;
+    while (offset < this.numBytes && isC0ControlOrSpace(getByte(offset))) offset++;
     if (offset == this.numBytes) return false;
 
     int end = this.numBytes - 1;
-    while (end > offset && isWhitespaceOrISOControl(getByte(end))) end--;
+    while (end > offset && isC0ControlOrSpace(getByte(end))) end--;
 
     byte b = getByte(offset);
     final boolean negative = b == '-';
@@ -2024,18 +2525,21 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     }
 
     for (j = 0, j_bytes = 0; j < m; j_bytes += num_bytes_j, j++) {
-      num_bytes_j = numBytesForFirstByte(t.getByte(j_bytes));
+      byte t_byte = t.getByte(j_bytes);
+      num_bytes_j = numBytesForFirstByte(t_byte);
       d[0] = j + 1;
 
-      for (i = 0, i_bytes = 0; i < n; i_bytes += numBytesForFirstByte(s.getByte(i_bytes)), i++) {
-        if (s.getByte(i_bytes) != t.getByte(j_bytes) ||
-              num_bytes_j != numBytesForFirstByte(s.getByte(i_bytes))) {
+      for (i = 0, i_bytes = 0; i < n; i++) {
+        byte s_byte = s.getByte(i_bytes);
+        int num_bytes_i = numBytesForFirstByte(s_byte);
+        if (s_byte != t_byte || num_bytes_j != num_bytes_i) {
           cost = 1;
         } else {
           cost = (ByteArrayMethods.arrayEquals(t.base, t.offset + j_bytes, s.base,
               s.offset + i_bytes, num_bytes_j)) ? 0 : 1;
         }
         d[i + 1] = Math.min(Math.min(d[i] + 1, p[i + 1] + 1), p[i] + cost);
+        i_bytes += num_bytes_i;
       }
 
       swap = p;
@@ -2138,7 +2642,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
 
   @Override
   public int hashCode() {
-    return Murmur3_x86_32.hashUnsafeBytes(base, offset, numBytes, 42);
+    int h = hash;
+    if (h == 0) {
+      h = Murmur3_x86_32.hashUnsafeBytes(base, offset, numBytes, 42);
+      hash = h;
+    }
+    return h;
   }
 
   /**
@@ -2207,6 +2716,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     numBytes = in.readInt();
     base = new byte[numBytes];
     in.readFully((byte[]) base);
+    hash = 0;
   }
 
   @Override
@@ -2222,6 +2732,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     this.numBytes = in.readInt();
     this.base = new byte[numBytes];
     in.read((byte[]) base);
+    this.hash = 0;
   }
 
   /**

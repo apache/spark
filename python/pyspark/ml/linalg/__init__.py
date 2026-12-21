@@ -23,36 +23,37 @@ object from MLlib or pass SciPy `scipy.sparse` column vectors if
 SciPy is available in their environment.
 """
 
-import sys
 import array
 import struct
+import sys
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
-    cast,
     Dict,
     Iterable,
     List,
     Optional,
-    overload,
     Sequence,
     Tuple,
     Type,
-    TYPE_CHECKING,
     Union,
+    cast,
+    overload,
 )
 
 import numpy as np
 
 from pyspark.sql.types import (
-    UserDefinedType,
-    StructField,
-    StructType,
     ArrayType,
+    BooleanType,
+    ByteType,
+    DataTypeSingleton,
     DoubleType,
     IntegerType,
-    ByteType,
-    BooleanType,
+    StructField,
+    StructType,
+    UserDefinedType,
 )
 
 __all__ = [
@@ -67,8 +68,8 @@ __all__ = [
 ]
 
 if TYPE_CHECKING:
-    from pyspark.mllib._typing import NormType
     from pyspark.ml._typing import VectorLike
+    from pyspark.mllib._typing import NormType
 
 
 # Check whether we have SciPy. MLlib works without it too, but if we have it, some methods,
@@ -157,7 +158,7 @@ def _double_to_long_bits(value: float) -> int:
     return struct.unpack("Q", struct.pack("d", value))[0]
 
 
-class VectorUDT(UserDefinedType):
+class VectorUDT(UserDefinedType, metaclass=DataTypeSingleton):
     """
     SQL user-defined type (UDT) for Vector.
     """
@@ -212,7 +213,7 @@ class VectorUDT(UserDefinedType):
         return "vector"
 
 
-class MatrixUDT(UserDefinedType):
+class MatrixUDT(UserDefinedType, metaclass=DataTypeSingleton):
     """
     SQL user-defined type (UDT) for Matrix.
     """
@@ -1105,9 +1106,9 @@ class DenseMatrix(Matrix):
                 _format_float_list(self.values[:8]) + ["..."] + _format_float_list(self.values[-8:])
             )
 
-        entries = ", ".join(entries)  # type: ignore[assignment]
+        entries_str = ", ".join(entries)
         return "DenseMatrix({0}, {1}, [{2}], {3})".format(
-            self.numRows, self.numCols, entries, self.isTransposed
+            self.numRows, self.numCols, entries_str, self.isTransposed
         )
 
     def toArray(self) -> np.ndarray:
@@ -1267,11 +1268,11 @@ class SparseMatrix(Matrix):
         if len(self.colPtrs) > 16:
             colPtrs = colPtrs[:8] + ["..."] + colPtrs[-8:]
 
-        values = ", ".join(values)  # type: ignore[assignment]
-        rowIndices = ", ".join([str(ind) for ind in rowIndices])  # type: ignore[assignment]
-        colPtrs = ", ".join([str(ptr) for ptr in colPtrs])  # type: ignore[assignment]
+        values_str = ", ".join(values)
+        row_indices_str = ", ".join([str(ind) for ind in rowIndices])
+        col_ptrs_str = ", ".join([str(ptr) for ptr in colPtrs])
         return "SparseMatrix({0}, {1}, [{2}], [{3}], [{4}], {5})".format(
-            self.numRows, self.numCols, colPtrs, rowIndices, values, self.isTransposed
+            self.numRows, self.numCols, col_ptrs_str, row_indices_str, values_str, self.isTransposed
         )
 
     def __reduce__(self) -> Tuple[Type["SparseMatrix"], Tuple[int, int, bytes, bytes, bytes, int]]:

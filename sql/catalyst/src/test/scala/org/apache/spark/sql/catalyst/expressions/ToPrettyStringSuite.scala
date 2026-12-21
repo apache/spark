@@ -18,10 +18,13 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.types.ops.FileTypeOps
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC_OPT
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
+import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String, VariantVal}
 
 class ToPrettyStringSuite extends SparkFunSuite with ExpressionEvalHelper {
 
@@ -135,10 +138,51 @@ class ToPrettyStringSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(prettyString.sql === child.sql)
   }
 
+  test("SPARK-57256: TimestampNTZNanos as pretty strings") {
+    def ntzNanos(micros: Long, nanos: Short): Expression =
+      ToPrettyString(Literal.create(new TimestampNanosVal(micros, nanos), TimestampNTZNanosType(9)))
+    checkEvaluation(ntzNanos(0L, 1), "1970-01-01 00:00:00.000000001")
+    checkEvaluation(ntzNanos(1L, 0), "1970-01-01 00:00:00.000001")
+    checkEvaluation(
+      ToPrettyString(Literal.create(TimestampNanosVal.ZERO, TimestampNTZNanosType(9))),
+      "1970-01-01 00:00:00")
+  }
+
+  test("SPARK-57256: TimestampLTZNanos as pretty strings") {
+    def ltzNanos(micros: Long, nanos: Short): Expression =
+      ToPrettyString(Literal.create(new TimestampNanosVal(micros, nanos), TimestampLTZNanosType(9)))
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      checkEvaluation(ltzNanos(0L, 1), "1970-01-01 00:00:00.000000001")
+      checkEvaluation(ltzNanos(1L, 0), "1970-01-01 00:00:00.000001")
+      checkEvaluation(
+        ToPrettyString(Literal.create(TimestampNanosVal.ZERO, TimestampLTZNanosType(9))),
+        "1970-01-01 00:00:00")
+    }
+  }
+
   test("Time as pretty strings") {
     checkEvaluation(ToPrettyString(Literal(1000 * 1000L, TimeType())), "00:00:00.001")
     checkEvaluation(ToPrettyString(Literal(1000L, TimeType())), "00:00:00.000001")
     checkEvaluation(ToPrettyString(Literal(
       (23 * 3600 + 59 * 60 + 59) * 1000000000L, TimeType())), "23:59:59")
+  }
+
+  test("File as pretty strings") {
+    val file = FileTypeOps.fromFileRef(new FileRef("/a.txt", null, 3L, null, null))
+    val json = """{"uri":"/a.txt","size":3}"""
+    val input = InternalRow(
+      file,
+      new GenericArrayData(Array[Any](file, null)),
+      ArrayBasedMapData(Array[Any](UTF8String.fromString("k")), Array[Any](file)),
+      InternalRow(1, file))
+    val types = Seq(
+      FileType.external,
+      ArrayType(FileType()),
+      MapType(StringType, FileType()),
+      new StructType().add("id", IntegerType).add("f", FileType()))
+    val expected = Seq(json, s"[$json, NULL]", s"{k -> $json}", s"{1, $json}")
+    types.zip(expected).zipWithIndex.foreach { case ((dt, str), i) =>
+      checkEvaluation(ToPrettyString(BoundReference(i, dt, nullable = true)), str, input)
+    }
   }
 }

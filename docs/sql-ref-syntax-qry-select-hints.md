@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Hints
-displayTitle: Hints
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -33,8 +32,9 @@ Hints give users a way to suggest how Spark SQL to use specific approaches to ge
 
 Partitioning hints allow users to suggest a partitioning strategy that Spark should follow. `COALESCE`, `REPARTITION`,
 and `REPARTITION_BY_RANGE` hints are supported and are equivalent to `coalesce`, `repartition`, and
-`repartitionByRange` [Dataset APIs](api/scala/org/apache/spark/sql/Dataset.html), respectively. The `REBALANCE` can only
-be used as a hint .These hints give users a way to tune performance and control the number of output files in Spark SQL.
+`repartitionByRange` [Dataset APIs](api/scala/org/apache/spark/sql/Dataset.html), respectively. `REBALANCE` and
+`REBALANCE_BY_SIZE` can only be used as hints. These hints give users a way to tune performance and
+control the number of output files in Spark SQL.
 When multiple partitioning hints are specified, multiple nodes are inserted into the logical plan, but the leftmost hint
 is picked by the optimizer.
 
@@ -55,6 +55,10 @@ is picked by the optimizer.
 * **REBALANCE**
 
   The `REBALANCE` hint can be used to rebalance the query result output partitions, so that every partition is of a reasonable size (not too small and not too big). It can take column names as parameters, and try its best to partition the query result by these columns. This is a best-effort: if there are skews, Spark will split the skewed partitions, to make these partitions not too big. This hint is useful when you need to write the result of this query to a table, to avoid too small/big files. This hint is ignored if AQE is not enabled.
+
+* **REBALANCE_BY_SIZE**
+
+  The `REBALANCE_BY_SIZE` hint works like `REBALANCE`, but requires an advisory partition size as its first parameter. This hint is ignored if AQE is not enabled.
 
 #### Examples
 
@@ -78,6 +82,14 @@ SELECT /*+ REBALANCE(3) */ * FROM t;
 SELECT /*+ REBALANCE(c) */ * FROM t;
 
 SELECT /*+ REBALANCE(3, c) */ * FROM t;
+
+SELECT /*+ REBALANCE_BY_SIZE(134217728) */ * FROM t;
+
+SELECT /*+ REBALANCE_BY_SIZE(134217728, c) */ * FROM t;
+
+SELECT /*+ REBALANCE_BY_SIZE('128m') */ * FROM t;
+
+SELECT /*+ REBALANCE_BY_SIZE('128m', c) */ * FROM t;
 
 -- multiple partitioning hints
 EXPLAIN EXTENDED SELECT /*+ REPARTITION(100), COALESCE(500), REPARTITION_BY_RANGE(3, c) */ * FROM t;
@@ -130,6 +142,10 @@ Join hints allow users to suggest the join strategy that Spark should use. Prior
 * **SHUFFLE_REPLICATE_NL**
 
     Suggests that Spark use shuffle-and-replicate nested loop join.
+
+* **EXTERNAL_LOOKUP**
+
+    Since Spark 4.5.0. Marks the lookup side of a stream-static join, so that Spark joins that side by looking up the stream's keys in its data source. It takes relation names and cache options of the form `key=value`, such as `EXTERNAL_LOOKUP(c, 'cache_ttl=30s')`. Unlike the hints above, it is not a suggestion: when Spark cannot run the join as an external lookup join, the query fails. See [External Lookup Joins](streaming/apis-on-dataframes-and-datasets.html#external-lookup-joins).
 
 #### Examples
 

@@ -26,10 +26,10 @@ from unittest.mock import patch
 from py4j.protocol import Py4JJavaError
 
 from pyspark import keyword_only
-from pyspark.util import _parse_memory, disable_gc
+from pyspark.find_spark_home import _find_spark_home
 from pyspark.loose_version import LooseVersion
 from pyspark.testing.utils import PySparkTestCase, eventually, timeout
-from pyspark.find_spark_home import _find_spark_home
+from pyspark.util import _parse_memory, disable_gc
 
 
 class KeywordOnlyTests(unittest.TestCase):
@@ -166,23 +166,32 @@ class UtilTests(PySparkTestCase):
         self.assertEqual(str(v1), "1.2.3")
         self.assertEqual(repr(v1), "LooseVersion ('1.2.3')")
         v2 = "1.2.3"
-        self.assertTrue(v1 == v2)
+        self.assertEqual(v1, v2)
         v3 = 1.1
         with self.assertRaises(TypeError):
             v1 > v3
         v4 = LooseVersion("1.2.4")
         self.assertTrue(v1 <= v4)
 
-    def test_parse_memory(self):
-        self.assertEqual(_parse_memory("1g"), 1024)
-        with self.assertRaisesRegex(ValueError, "invalid format"):
-            _parse_memory("2gs")
-
     def test_disable_gc(self):
-        self.assertTrue(gc.isenabled())
-        with disable_gc():
-            self.assertFalse(gc.isenabled())
-        self.assertTrue(gc.isenabled())
+        # Restore the caller's GC state even if an assertion fails.
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        for enabled, set_gc in ((True, gc.enable), (False, gc.disable)):
+            with self.subTest(enabled=enabled):
+                set_gc()
+                # Exiting the inner context must not re-enable GC inside the outer context.
+                with disable_gc():
+                    with disable_gc():
+                        self.assertFalse(gc.isenabled())
+                    self.assertFalse(gc.isenabled())
+                self.assertEqual(gc.isenabled(), enabled)
+
+                # Exceptions must also restore the original state, including already-disabled GC.
+                with self.assertRaisesRegex(ValueError, "test error"):
+                    with disable_gc():
+                        self.assertFalse(gc.isenabled())
+                        raise ValueError("test error")
+                self.assertEqual(gc.isenabled(), enabled)
 
     @eventually(timeout=180, catch_timeout=True)
     @timeout(timeout=1)
@@ -196,20 +205,62 @@ class UtilTests(PySparkTestCase):
             print("succeeding immediately")
 
 
+class ParseMemoryTests(unittest.TestCase):
+    def test_parse_memory(self):
+        for memory, expected in (
+            ("1g", 1024),
+            ("1G", 1024),
+            ("200m", 200),
+            ("200M", 200),
+            ("2t", 2 << 20),
+            ("2T", 2 << 20),
+            ("1024k", 1),
+            ("1024K", 1),
+            ("1.5g", 1536),
+            ("512k", 0),
+        ):
+            with self.subTest(memory=memory):
+                self.assertEqual(_parse_memory(memory), expected)
+
+    def test_invalid_memory(self):
+        for memory in ("", "2gs"):
+            with self.subTest(memory=memory):
+                with self.assertRaisesRegex(ValueError, "^invalid format: " + memory + "$"):
+                    _parse_memory(memory)
+
+
 class HandleWorkerExceptionTests(unittest.TestCase):
     exception_bytes = b"ValueError: test_message"
     traceback_bytes = b"Traceback (most recent call last):"
 
     def run_handle_worker_exception(self, hide_traceback=None):
         import io
+
         from pyspark.util import handle_worker_exception
 
         try:
-            raise ValueError("test_message")
+            local_marker = "marker_value_42"
+            if local_marker:
+                raise ValueError("test_message")
         except Exception as e:
             with io.BytesIO() as stream:
                 handle_worker_exception(e, stream, hide_traceback)
                 return stream.getvalue()
+
+    def test_exception_with_lone_surrogate(self):
+        import io
+
+        from pyspark.util import handle_worker_exception
+
+        message = "bad path: " + b"/data/\xff.csv".decode("utf-8", "surrogateescape")
+        try:
+            raise ValueError(message)
+        except ValueError as e:
+            with io.BytesIO() as stream:
+                handle_worker_exception(e, stream)
+                result = stream.getvalue()
+
+        self.assertIn(b"/data/\\udcff.csv", result)
 
     @patch.dict(os.environ, {"SPARK_SIMPLIFIED_TRACEBACK": "", "SPARK_HIDE_TRACEBACK": ""})
     def test_env_full(self):
@@ -234,6 +285,22 @@ class HandleWorkerExceptionTests(unittest.TestCase):
         result = self.run_handle_worker_exception(True)
         self.assertIn(self.exception_bytes, result)
         self.assertNotIn(self.traceback_bytes, result)
+
+    @patch.dict(os.environ, {"SPARK_TRACEBACK_WITH_LOCALS": "1"})
+    def test_env_traceback_with_locals(self):
+        result = self.run_handle_worker_exception()
+        self.assertIn(self.exception_bytes, result)
+        self.assertIn(self.traceback_bytes, result)
+        # The local variable's value should be captured in the traceback.
+        self.assertIn(b"marker_value_42", result)
+
+    @patch.dict(os.environ, {"SPARK_TRACEBACK_WITH_LOCALS": ""})
+    def test_env_no_traceback_with_locals(self):
+        result = self.run_handle_worker_exception()
+        self.assertIn(self.exception_bytes, result)
+        self.assertIn(self.traceback_bytes, result)
+        # Without the environment variable, locals must not be captured.
+        self.assertNotIn(b"marker_value_42", result)
 
 
 if __name__ == "__main__":

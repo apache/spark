@@ -143,7 +143,7 @@ class CoGroupedRDD[K: ClassTag](
       case shuffleDependency: ShuffleDependency[_, _, _] =>
         // Read map outputs of shuffle
         val metrics = context.taskMetrics().createTempShuffleReadMetrics()
-        val it = SparkEnv.get.shuffleManager
+        val it = SparkEnv.get.shuffleManagerFor(shuffleDependency)
           .getReader(
             shuffleDependency.shuffleHandle, split.index, split.index + 1, context, metrics)
           .read()
@@ -154,8 +154,6 @@ class CoGroupedRDD[K: ClassTag](
     for ((it, depNum) <- rddIterators) {
       map.insertAll(it.map(pair => (pair._1, new CoGroupValue(pair._2, depNum))))
     }
-    context.taskMetrics().incMemoryBytesSpilled(map.memoryBytesSpilled)
-    context.taskMetrics().incDiskBytesSpilled(map.diskBytesSpilled)
     context.taskMetrics().incPeakExecutionMemory(map.peakMemoryUsedBytes)
     new InterruptibleIterator(context,
       map.iterator.asInstanceOf[Iterator[(K, Array[Iterable[_]])]])

@@ -409,6 +409,24 @@ class ComplexTypesSuite extends PlanTest with ExpressionEvalHelper {
     checkRule(mapRel, mapExpected)
   }
 
+  test("SPARK-58431: don't simplify ANSI out-of-bounds array access to null") {
+    val ansiQuery = relation
+      .select(
+        GetArrayItem(
+          CreateArray(Seq($"nullable_id", $"nullable_id" + 1L)),
+          5,
+          failOnError = true) as "a1")
+    val nonAnsiQuery = relation
+      .select(
+        GetArrayItem(
+          CreateArray(Seq($"nullable_id", $"nullable_id" + 1L)),
+          5,
+          failOnError = false) as "a1")
+
+    checkRule(ansiQuery, ansiQuery)
+    checkRule(nonAnsiQuery, relation.select(Literal.create(null, LongType) as "a1"))
+  }
+
   test("SPARK-23500: Ensure that aggregation expressions are not simplified") {
     // Make sure that aggregation exprs are correctly ignored. Maps can't be used in
     // grouping exprs so aren't tested here.
@@ -815,5 +833,46 @@ class ComplexTypesSuite extends PlanTest with ExpressionEvalHelper {
     }
 
     checkRule(query, expected)
+  }
+
+  test("SPARK-61579: extract a field through a NOT NULL tag of a column or nested field") {
+    val innerType = StructType.fromDDL("q STRING, r STRING NOT NULL")
+    val s = $"s".struct(StructType(Seq(
+      StructField("p", innerType, nullable = false), StructField("y", StringType))))
+    val rel = LocalRelation(s)
+    val p = GetStructField(s, 0, Some("p"))
+    val other = KnownNotNull(If(IsNull(s), Literal.create(null, innerType), p))
+    val query = rel.select(
+      GetStructField(KnownNotNull(p), 0, Some("q")) as "q",
+      GetStructField(KnownNotNull(p), 1, Some("r")) as "r",
+      GetStructField(KnownNotNull(s), 1, Some("y")) as "y",
+      GetStructField(other, 1, Some("r")) as "o").analyze
+    val optimized = SimplifyExtractValueOps(query)
+    val expected = rel.select(
+      GetStructField(p, 0, Some("q")) as "q",
+      KnownNotNull(GetStructField(p, 1, Some("r"))) as "r",
+      GetStructField(s, 1, Some("y")) as "y",
+      GetStructField(other, 1, Some("r")) as "o").analyze
+    comparePlans(optimized, expected)
+    assert(optimized.schema === query.schema)
+  }
+
+  test("SPARK-61579: extract a field of every element through a NOT NULL tag of a column") {
+    val elementType = StructType.fromDDL("x INT, y INT")
+    val s = $"s".struct(StructType(Seq(
+      StructField("a", ArrayType(elementType), nullable = false), StructField("y", StringType))))
+    val rel = LocalRelation(s)
+    val a = GetStructField(s, 0, Some("a"))
+    val x = elementType("x")
+    val other = KnownNotNull(If(IsNull(s), Literal.create(null, ArrayType(elementType)), a))
+    val query = rel.select(
+      GetArrayStructFields(KnownNotNull(a), x, 0, 2, containsNull = true) as "x",
+      GetArrayStructFields(other, x, 0, 2, containsNull = true) as "o").analyze
+    val optimized = SimplifyExtractValueOps(query)
+    val expected = rel.select(
+      KnownNotNull(GetArrayStructFields(a, x, 0, 2, containsNull = true)) as "x",
+      GetArrayStructFields(other, x, 0, 2, containsNull = true) as "o").analyze
+    comparePlans(optimized, expected)
+    assert(optimized.schema === query.schema)
   }
 }

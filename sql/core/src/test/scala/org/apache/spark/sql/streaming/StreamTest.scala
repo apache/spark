@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+import java.nio.file.Files
+
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
@@ -295,10 +298,12 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
    */
   case class ExpectFailure[T <: Throwable : ClassTag](
       assertFailure: Throwable => Unit = _ => {},
-      isFatalError: Boolean = false) extends StreamAction {
+      isFatalError: Boolean = false,
+      typeIsSuperClass: Boolean = false) extends StreamAction {
     val causeClass: Class[T] = implicitly[ClassTag[T]].runtimeClass.asInstanceOf[Class[T]]
     override def toString(): String =
-      s"ExpectFailure[${causeClass.getName}, isFatalError: $isFatalError]"
+      s"ExpectFailure[${causeClass.getName}, isFatalError: $isFatalError, " +
+        s"typeIsSuperClass: $typeIsSuperClass]"
   }
 
   /**
@@ -599,6 +604,7 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
               .streams
               .startQuery(
                 None,
+                None,
                 Some(metadataRoot),
                 stream,
                 extraOptions,
@@ -711,14 +717,25 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
               s"incorrect exception returned by query.exception()")
 
             val exception = currentStream.exception.get
-            verify(exception.cause.getClass === ef.causeClass,
-              "incorrect cause in exception returned by query.exception()\n" +
-                s"\tExpected: ${ef.causeClass}\n\tReturned: ${exception.cause.getClass}")
+            if (ef.typeIsSuperClass) {
+              verify(ef.causeClass.isInstance(exception.cause),
+                "incorrect cause in exception returned by query.exception()\n" +
+                  s"\tExpected: ${ef.causeClass}\n\tReturned: ${exception.cause.getClass}")
+            } else {
+              verify(exception.cause.getClass === ef.causeClass,
+                "incorrect cause in exception returned by query.exception()\n" +
+                  s"\tExpected: ${ef.causeClass}\n\tReturned: ${exception.cause.getClass}")
+            }
             if (ef.isFatalError) {
               // This is a fatal error, `streamThreadDeathCause` should be set to this error in
               // UncaughtExceptionHandler.
-              verify(streamThreadDeathCause != null &&
-                streamThreadDeathCause.getClass === ef.causeClass,
+              val fatalErrorMatches = streamThreadDeathCause != null && (
+                if (ef.typeIsSuperClass) {
+                  ef.causeClass.isInstance(streamThreadDeathCause)
+                } else {
+                  streamThreadDeathCause.getClass === ef.causeClass
+                })
+              verify(fatalErrorMatches,
                 "UncaughtExceptionHandler didn't receive the correct error\n" +
                   s"\tExpected: ${ef.causeClass}\n\tReturned: $streamThreadDeathCause")
               streamThreadDeathCause = null
@@ -994,6 +1011,33 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
     if (!running) { actions += StartStream() }
     addCheck()
     testStream(ds)(actions.toSeq: _*)
+  }
+
+  /**
+   * Rewrites every entry of the offset log of `checkpoint`. The checksum files are deleted,
+   * as they no longer match the edited entries.
+   */
+  protected def rewriteOffsetLog(checkpoint: File)(rewrite: String => String): Unit = {
+    new File(checkpoint, "offsets").listFiles().foreach { file =>
+      if (file.getName.endsWith(".crc")) {
+        assert(file.delete())
+      } else {
+        Files.writeString(file.toPath, rewrite(Files.readString(file.toPath)))
+      }
+    }
+  }
+
+  /**
+   * Removes a conf entry `key -> value` from every offset log entry of `checkpoint`,
+   * to simulate a checkpoint written before the conf existed.
+   */
+  protected def removeConfFromOffsetLog(checkpoint: File, key: String, value: String): Unit = {
+    rewriteOffsetLog(checkpoint) { content =>
+      val updated = content.replace(s""""$key":"$value",""", "")
+        .replace(s""","$key":"$value"""", "")
+      assert(content.contains(key) && !updated.contains(key))
+      updated
+    }
   }
 
   object AwaitTerminationTester {

@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, I
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{GeneratedColumn, IdentityColumn, PushableExpression, ResolveDefaultColumns}
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadNormalization, PushableExpression}
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -124,12 +124,15 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
       }
     }
 
-    // We first drop all leading static partitions using dropWhile and check if there is
-    // any static partition appear after dynamic partitions.
-    partitionList.dropWhile(_.isDefined).collectFirst {
-      case Some(_) =>
+    // A static partition may not follow the first dynamic partition.
+    val firstDynamic = partitionList.indexWhere(_.isEmpty)
+    if (firstDynamic >= 0) {
+      val staticAfterDynamic = partitionList.indexWhere(_.isDefined, firstDynamic)
+      if (staticAfterDynamic >= 0) {
         throw QueryCompilationErrors.invalidOrderingForConstantValuePartitionColumnError(
-          targetPartitionSchema)
+          targetPartitionSchema.fields(staticAfterDynamic).name,
+          targetPartitionSchema.fields(firstDynamic).name)
+      }
     }
 
     assert(partitionList.take(staticPartitions.size).forall(_.isDefined))
@@ -143,20 +146,7 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
     case CreateTable(tableDesc, mode, None) if DDLUtils.isDatasourceTable(tableDesc) =>
-      ResolveDefaultColumns.validateTableProviderForDefaultValue(
-        tableDesc.schema, tableDesc.provider, "CREATE TABLE", false)
-
-      if (GeneratedColumn.hasGeneratedColumns(tableDesc.schema)) {
-        throw QueryCompilationErrors.unsupportedTableOperationError(
-          tableDesc.identifier, "generated columns")
-      }
-
-      if (IdentityColumn.hasIdentityColumns(tableDesc.schema)) {
-        throw QueryCompilationErrors.unsupportedTableOperationError(
-          tableDesc.identifier, "identity columns")
-      }
-
-      CreateDataSourceTableCommand(tableDesc, ignoreIfExists = mode == SaveMode.Ignore)
+      CreateTableHelper.createDataSourceTableCommand(tableDesc, mode)
 
     case CreateTable(tableDesc, mode, Some(query))
         if query.resolved && DDLUtils.isDatasourceTable(tableDesc) =>
@@ -282,7 +272,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       // 2. Return a new LogicalRelation with the updated HadoopFsRelation
       // This ensures the relation reflects any changes in data source options.
       // Otherwise, leave the cached table relation as is
-      case r @ LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _)
+      case r @ LogicalRelation(fsRelation: HadoopFsRelation, _, _, _, _, _)
         if !readFileSourceTableCacheIgnoreOptions &&
           (new CaseInsensitiveStringMap(fsRelation.options.asJava) !=
           new CaseInsensitiveStringMap(dsOptions.asJava)) =>
@@ -320,7 +310,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       i.copy(table = DDLUtils.readHiveTable(tableMeta))
 
     case append @ AppendData(
-        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _, _) if !append.isByName =>
+        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _, _, _) if !append.isByName =>
       InsertIntoStatement(UnresolvedCatalogRelation(table),
         table.partitionColumnNames.map(name => name -> None).toMap,
         Seq.empty, append.query, false, append.isByName)
@@ -343,16 +333,16 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     // is processed first but doesn't match the case above due to the !isStreaming guard,
     // so the NamedStreamingRelation case here can match.
     // We pass the sourceIdentifyingName directly to getStreamingRelation.
-    case NamedStreamingRelation(u: UnresolvedCatalogRelation, sourceIdentifyingName) =>
-      getStreamingRelation(u.tableMeta, u.options, sourceIdentifyingName)
+    case named @ NamedStreamingRelation(u: UnresolvedCatalogRelation, sourceIdentifyingName) =>
+      named.copy(child = getStreamingRelation(u.tableMeta, u.options, sourceIdentifyingName))
 
     // Handle NamedStreamingRelation wrapping SubqueryAlias(UnresolvedCatalogRelation)
     // - this happens when resolving streaming tables from catalogs where the table lookup
     // creates a SubqueryAlias wrapper around the UnresolvedCatalogRelation.
-    case NamedStreamingRelation(
+    case named @ NamedStreamingRelation(
         SubqueryAlias(alias, u: UnresolvedCatalogRelation), sourceIdentifyingName) =>
       val resolved = getStreamingRelation(u.tableMeta, u.options, sourceIdentifyingName)
-      SubqueryAlias(alias, resolved)
+      named.copy(child = SubqueryAlias(alias, resolved))
 
     // Fallback for streaming UnresolvedCatalogRelation that is NOT wrapped in
     // NamedStreamingRelation (e.g., from .readStream.table() API path).
@@ -400,6 +390,8 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
 object DataSourceStrategy
   extends Strategy with Logging with CastSupport with PredicateHelper with SQLConfHelper {
 
+  // Keep the source kinds that support scan-side normalization in sync with
+  // ApplyCharTypePadding.isScanOwned, which omits the normalization projection for them.
   def apply(plan: LogicalPlan): Seq[execution.SparkPlan] = plan match {
     case PhysicalOperation(projects, filters, l @ LogicalRelationWithTable(t: CatalystScan, _)) =>
       pruneFilterProjectRaw(
@@ -424,6 +416,30 @@ object DataSourceStrategy
         filters,
         (a, _) => toCatalystRDD(l, a, t.buildScan(a.map(_.name).toArray))) :: Nil
 
+    // A TableScan returns every column and filters nothing, so the filters stay above the scan.
+    // The scan normalizes only the columns that the query references, as a pruned scan does.
+    case PhysicalOperation(projects, filters,
+                           l @ LogicalRelationWithTable(baseRelation: TableScan, _))
+        if l.charVarcharReadMode.isDefined =>
+      val required = AttributeSet(projects.flatMap(_.references) ++ filters.flatMap(_.references))
+      val normalization = l.charVarcharReadMode.flatMap { mode =>
+        CharVarcharReadNormalization.fromScanOutput(mode, l.output, l.output, required.contains)
+      }
+      val scan = RowDataSourceScanExec(
+        l.output,
+        l.output.toStructType,
+        Set.empty,
+        Set.empty,
+        PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
+        toCatalystRDD(l, baseRelation.buildScan()),
+        baseRelation,
+        l.stream,
+        None,
+        normalization)
+      val filtered = filters.reduceLeftOption(expressions.And)
+        .map(execution.FilterExec(_, scan)).getOrElse(scan)
+      (if (projects == l.output) filtered else execution.ProjectExec(projects, filtered)) :: Nil
+
     case l @ LogicalRelationWithTable(baseRelation: TableScan, _) =>
       RowDataSourceScanExec(
         l.output,
@@ -434,9 +450,20 @@ object DataSourceStrategy
         toCatalystRDD(l, baseRelation.buildScan()),
         baseRelation,
         l.stream,
+        None,
         None) :: Nil
 
     case _ => Nil
+  }
+
+  // The normalization of the CHAR/VARCHAR values that a scan of `columns` returns, which the
+  // scan applies to the rows the source returns.
+  private def scanNormalization(
+      relation: LogicalRelation,
+      columns: Seq[Attribute]): Option[CharVarcharReadNormalization] = {
+    relation.charVarcharReadMode.flatMap { mode =>
+      CharVarcharReadNormalization.fromOutput(mode, columns)
+    }
   }
 
   // Based on Public API.
@@ -459,8 +486,8 @@ object DataSourceStrategy
   //  1. A `Seq[Attribute]`, containing all required column attributes. Used to handle relation
   //     traits that support column pruning (e.g. `PrunedScan` and `PrunedFilteredScan`).
   //
-  //  2. A `Seq[Expression]`, containing all gathered Catalyst filter expressions, only used for
-  //     `CatalystScan`.
+  //  2. A `Seq[Expression]` for `CatalystScan`: predicates the source may evaluate on raw
+  //     values. A predicate that needs a normalized value stays above the scan.
   //
   //  3. A `Seq[Filter]`, containing all data source `Filter`s that are converted from (possibly a
   //     subset of) Catalyst filter expressions and can be handled by `relation`.  Used to handle
@@ -481,11 +508,27 @@ object DataSourceStrategy
       case a: AttributeReference => relation.attributeMap(a) // Match original case of attributes.
     }}
 
-    val (unhandledPredicates, pushedFilters, handledFilters) =
-      selectFilters(relation.relation, candidatePredicates)
+    val normalizedOutput = AttributeSet(CharVarcharReadNormalization.normalizedAttributes(
+      CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode, relation.output),
+      relation.output))
+    def readsNormalized(p: Expression): Boolean = p.references.exists(normalizedOutput.contains)
+    // A source can reject NULLs on a top-level CHAR/VARCHAR column without reading its value.
+    // It must not compare raw values or use IS NULL to discard a non-null value before a check.
+    val scanPredicates = candidatePredicates.filter {
+      case expressions.IsNotNull(a: Attribute) if a.dataType.isInstanceOf[StringType] => true
+      case p => !readsNormalized(p)
+    }
+    val (unhandledScanPredicates, pushedFilters, handledFilters) =
+      selectFilters(relation.relation, scanPredicates)
 
-    // Combines all Catalyst filter `Expression`s that are either not convertible to data source
-    // `Filter`s or cannot be handled by `relation`.
+    // Keep filters the source cannot handle and all predicates on normalized columns. Even if
+    // the source handles IS NOT NULL, the scan must still read and check the non-null values.
+    val unhandledPredicates = if (normalizedOutput.isEmpty) {
+      unhandledScanPredicates
+    } else {
+      unhandledScanPredicates.filterNot(readsNormalized) ++
+        candidatePredicates.filter(readsNormalized)
+    }
     val filterCondition = unhandledPredicates.reduceLeftOption(expressions.And)
 
     if (projects.map(_.toAttribute) == projects &&
@@ -506,10 +549,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan)
     } else {
       // A set of column attributes that are only referenced by pushed down filters.  We can
@@ -530,10 +574,11 @@ object DataSourceStrategy
         pushedFilters.toSet,
         handledFilters,
         PushedDownOperators(None, None, None, None, Seq.empty, Seq.empty, Seq.empty, None),
-        scanBuilder(requestedColumns, candidatePredicates, pushedFilters),
+        scanBuilder(requestedColumns, scanPredicates, pushedFilters),
         relation.relation,
         relation.stream,
-        relation.catalogTable.map(_.identifier))
+        relation.catalogTable.map(_.identifier),
+        scanNormalization(relation, requestedColumns))
       execution.ProjectExec(
         projects, filterCondition.map(execution.FilterExec(_, scan)).getOrElse(scan))
     }
@@ -573,10 +618,13 @@ object DataSourceStrategy
   protected[sql] def normalizeExprs(
       exprs: Seq[Expression],
       attributes: Seq[Attribute]): Seq[Expression] = {
+    if (exprs.isEmpty) return exprs
+
+    val attributeMap = AttributeMap(attributes.reverse.map(a => a -> a.name))
     exprs.map { e =>
       e transform {
         case a: AttributeReference =>
-          a.withName(attributes.find(_.semanticEquals(a)).getOrElse(a).name)
+          a.withName(attributeMap.getOrElse(a, a.name))
       }
     }
   }
@@ -866,6 +914,106 @@ object DataSourceStrategy
     }
 
     sortOrders.flatMap(translateSortOrder)
+  }
+
+  /**
+   * Expands struct equality predicates into additional field-level equality predicates
+   * suitable for data source pushdown. The original predicates are preserved (not replaced)
+   * so they serve as post-scan correctness filters.
+   *
+   * For `struct_col = struct_literal` or `struct_col <=> struct_literal`, generates:
+   *   GetStructField(struct_col, i) = literal_field_i
+   * for each non-null leaf field in the struct literal. Fields whose literal value is null
+   * are NOT decomposed because pushing `field = null` would incorrectly filter out rows
+   * (SQL `= null` is always false/null). Skipping null-valued fields is sound: the pushed
+   * predicates form a weaker (superset) filter, and the original struct predicate retained
+   * post-scan guarantees exact correctness.
+   *
+   * @param filters The original filter expressions.
+   * @param conf The active SQLConf.
+   * @return original filters ++ decomposed field-level equality filters.
+   */
+  protected[sql] def expandStructPredicatesForPushdown(
+      filters: Seq[Expression],
+      conf: SQLConf): Seq[Expression] = {
+    if (!conf.structPredicateDecomposeEnabled) {
+      return filters
+    }
+    val maxFields = conf.structPredicateDecomposeMaxFields
+    val additional = mutable.ArrayBuffer.empty[Expression]
+    filters.foreach {
+      case expressions.EqualTo(left, right) =>
+        decomposeStructEquality(left, right, maxFields).foreach(additional ++= _)
+      case expressions.EqualNullSafe(left, right) =>
+        decomposeStructEquality(left, right, maxFields).foreach(additional ++= _)
+      case _ =>
+    }
+    if (additional.isEmpty) filters else filters ++ additional
+  }
+
+  /**
+   * For a struct equality (either `=` or `<=>`), decomposes into field-level `EqualTo`
+   * predicates for non-null literal fields. Returns None if the predicate is not
+   * decomposable (not a struct equality against a foldable literal, or exceeds maxFields).
+   */
+  private def decomposeStructEquality(
+      left: Expression,
+      right: Expression,
+      maxFields: Int): Option[Seq[Expression]] = {
+    val (col, lit) = (left, right) match {
+      case (l, r) if r.foldable && r.dataType.isInstanceOf[StructType] &&
+        l.dataType.isInstanceOf[StructType] => (l, r)
+      case (l, r) if l.foldable && l.dataType.isInstanceOf[StructType] &&
+        r.dataType.isInstanceOf[StructType] => (r, l)
+      case _ => return None
+    }
+    val st = lit.dataType.asInstanceOf[StructType]
+    if (totalLeafFields(st) > maxFields) return None
+    val litValue = lit.eval(EmptyRow)
+    if (litValue == null) return None  // whole struct is null, nothing to push
+    val litRow = litValue.asInstanceOf[InternalRow]
+    val fieldPreds = extractFieldPredicates(col, litRow, st)
+    if (fieldPreds.isEmpty) None else Some(fieldPreds)
+  }
+
+  /**
+   * Recursively extracts field-level EqualTo predicates for all leaf (non-struct) fields
+   * whose literal value is non-null.
+   */
+  private def extractFieldPredicates(
+      col: Expression,
+      litRow: InternalRow,
+      st: StructType): Seq[Expression] = {
+    val buf = mutable.ArrayBuffer.empty[Expression]
+    st.fields.indices.foreach { i =>
+      val field = st.fields(i)
+      val fieldExpr = GetStructField(col, i)
+      field.dataType match {
+        case nested: StructType =>
+          if (!litRow.isNullAt(i)) {
+            val nestedRow = litRow.getStruct(i, nested.length)
+            buf ++= extractFieldPredicates(fieldExpr, nestedRow, nested)
+          }
+          // if litRow.isNullAt(i), skip entire nested struct (sound over-approximation)
+        case dt =>
+          if (!litRow.isNullAt(i)) {
+            val litVal = litRow.get(i, dt)
+            buf += expressions.EqualTo(fieldExpr, Literal(litVal, dt))
+          }
+          // null-valued field: do NOT push `field = null` (unsound)
+      }
+    }
+    buf.toSeq
+  }
+
+  /** Counts total leaf (non-struct) fields recursively. */
+  private def totalLeafFields(st: StructType): Int = {
+    st.fields.iterator.map { f =>
+      f.dataType match {
+        case s: StructType => totalLeafFields(s)
+        case _ => 1
+      }
+    }.sum
   }
 
   /**

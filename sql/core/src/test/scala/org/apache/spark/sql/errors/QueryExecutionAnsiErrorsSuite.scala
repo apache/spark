@@ -28,7 +28,8 @@ import org.apache.spark.sql.test.{SharedSparkSession, TestSparkSession}
 import org.apache.spark.sql.types.ByteType
 
 // Test suite for all the execution errors that requires enable ANSI SQL mode.
-class QueryExecutionAnsiErrorsSuite extends SharedSparkSession {
+class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
+  with IntervalErrorContextTestUtils {
   import testImplicits._
 
   override def sparkConf: SparkConf = super.sparkConf.set(SQLConf.ANSI_ENABLED.key, "true")
@@ -115,6 +116,48 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession {
       context = ExpectedContext(fragment = "interval 1 day / 0", start = 7, stop = 24))
   }
 
+  test("SPARK-61352: an interval division error keeps its query context") {
+    // Without whole-stage codegen the projection is built on the executor from a deserialized
+    // copy of the expression. `SimplifyCasts` replaces a cast or a `try_cast` to the type of the
+    // division with the division, which takes the context of the cast, as the other ANSI
+    // expressions do.
+    def withSameTypeCasts(expr: String, dataType: String): Seq[String] =
+      Seq(expr, s"CAST($expr AS $dataType)", s"try_cast($expr AS $dataType)")
+    Seq("true", "false").foreach { wholeStage =>
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        Seq(
+          (withSameTypeCasts(ymDivide, "INTERVAL YEAR TO MONTH"),
+            "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION", "22015",
+            Map("functionName" -> "`try_divide`")),
+          (withSameTypeCasts(dtDivide, "INTERVAL DAY TO SECOND"),
+            "INTERVAL_DIVIDED_BY_ZERO", "22012", Map.empty[String, String])
+        ).foreach { case (queries, condition, sqlState, parameters) =>
+          queries.foreach { query =>
+            checkError(
+              exception = intercept[SparkArithmeticException] {
+                sql(s"SELECT $query FROM range(1)").collect()
+              },
+              condition = condition,
+              sqlState = sqlState,
+              parameters = parameters,
+              context = expectedContext(query, query))
+          }
+        }
+        // The Column API gives the division a `DataFrameQueryContext`.
+        checkError(
+          exception = intercept[SparkArithmeticException] {
+            spark.range(1).select(expr("CAST(id + 1 AS INTERVAL DAY)") / $"id".cast("int"))
+              .collect()
+          },
+          condition = "INTERVAL_DIVIDED_BY_ZERO",
+          sqlState = "22012",
+          parameters = Map.empty[String, String],
+          context = ExpectedContext(
+            fragment = "div", callSitePattern = getCurrentClassCallSitePattern))
+      }
+    }
+  }
+
   test("INVALID_FRACTION_OF_SECOND: in the function make_timestamp") {
     checkError(
       exception = intercept[SparkDateTimeException] {
@@ -127,18 +170,34 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession {
       ))
   }
 
+  test("SPARK-49642: DATETIME_FIELD_OUT_OF_BOUNDS does not suggest ANSI config") {
+    checkError(
+      exception = intercept[SparkDateTimeException] {
+        sql("select make_date(2000, 13, 1)").collect()
+      },
+      condition = "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION",
+      sqlState = "22023",
+      parameters = Map("rangeMessage" -> "Invalid value for MonthOfYear (valid values 1 - 12): 13"))
+    // Ensure message does not contain the removed ANSI bypass suggestion
+    val e = intercept[SparkDateTimeException] {
+      sql("select make_date(2000, 1, 33)").collect()
+    }
+    assert(e.getCondition === "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION")
+    assert(!e.getMessage.contains("spark.sql.ansi.enabled"))
+    assert(!e.getMessage.contains("to \"false\" to bypass"))
+  }
+
   test("NUMERIC_VALUE_OUT_OF_RANGE: cast string to decimal") {
     checkError(
       exception = intercept[SparkArithmeticException] {
         sql("select CAST('66666666666666.666' AS DECIMAL(8, 1))").collect()
       },
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       sqlState = "22003",
       parameters = Map(
         "value" -> "66666666666666.666",
         "precision" -> "8",
-        "scale" -> "1",
-        "config" -> ansiConf),
+        "scale" -> "1"),
       context = ExpectedContext(
         fragment = "CAST('66666666666666.666' AS DECIMAL(8, 1))",
         start = 7,
@@ -148,16 +207,23 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession {
       exception = intercept[SparkArithmeticException] {
         OneRowRelation().select(lit("66666666666666.666").cast("DECIMAL(8, 1)")).collect()
       },
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       sqlState = "22003",
       parameters = Map(
         "value" -> "66666666666666.666",
         "precision" -> "8",
-        "scale" -> "1",
-        "config" -> ansiConf),
+        "scale" -> "1"),
       context = ExpectedContext(
         fragment = "cast",
         callSitePattern = getCurrentClassCallSitePattern))
+
+    // Ensure the message does not contain the removed ANSI bypass suggestion
+    val e = intercept[SparkArithmeticException] {
+      sql("select CAST('66666666666666.666' AS DECIMAL(8, 1))").collect()
+    }
+    assert(e.getCondition === "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT")
+    assert(!e.getMessage.contains("spark.sql.ansi.enabled"))
+    assert(!e.getMessage.contains("to \"false\" to bypass"))
   }
 
   test("INVALID_ARRAY_INDEX: get element from array") {
@@ -178,6 +244,14 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession {
       context = ExpectedContext(
         fragment = "apply",
         callSitePattern = getCurrentClassCallSitePattern))
+
+    checkError(
+      exception = intercept[SparkArrayIndexOutOfBoundsException] {
+        sql("select array(id, 2, 3)[5] from range(1)").collect()
+      },
+      condition = "INVALID_ARRAY_INDEX",
+      parameters = Map("indexValue" -> "5", "arraySize" -> "3"),
+      context = ExpectedContext(fragment = "array(id, 2, 3)[5]", start = 7, stop = 24))
   }
 
   test("INVALID_ARRAY_INDEX_IN_ELEMENT_AT: element_at from array") {

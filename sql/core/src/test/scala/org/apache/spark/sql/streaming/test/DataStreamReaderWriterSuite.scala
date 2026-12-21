@@ -29,8 +29,10 @@ import org.mockito.ArgumentMatchers.{any, eq => meq}
 import org.mockito.Mockito._
 import org.scalatest.BeforeAndAfter
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.classic.Dataset.ofRows
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
@@ -161,6 +163,41 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
       .option("checkpointLocation", newMetadataDir)
       .start()
       .stop()
+  }
+
+  test("SPARK-57164: DataStreamReader.schema(String) parses nanos timestamp types") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      foreachNanosPrecision { p =>
+        Seq(
+          s"TIMESTAMP_NTZ($p)" -> TimestampNTZNanosType(p),
+          s"TIMESTAMP_LTZ($p)" -> TimestampLTZNanosType(p),
+          s"TIMESTAMP($p) WITHOUT TIME ZONE" -> TimestampNTZNanosType(p),
+          s"TIMESTAMP($p) WITH LOCAL TIME ZONE" -> TimestampLTZNanosType(p)).foreach {
+          case (spelling, expected) =>
+            LastOptions.clear()
+            spark.readStream
+              .format("org.apache.spark.sql.streaming.test")
+              .schema(s"c $spelling")
+              .load()
+            val captured = LastOptions.schema.get
+            assert(captured("c").dataType === expected)
+        }
+      }
+    }
+    // With the preview flag off, schema(String) rejects the nanos spelling at parse time.
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException] {
+          spark.readStream
+            .format("org.apache.spark.sql.streaming.test")
+            .schema("c TIMESTAMP_NTZ(9)")
+        },
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "Nanosecond-precision timestamp types",
+          "configKey" -> "spark.sql.timestampNanosTypes.enabled",
+          "configValue" -> "true"))
+    }
   }
 
   test("options") {
@@ -506,22 +543,27 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
       override def close(errorOrNull: Throwable): Unit = {}
     }
     val w = df.writeStream.partitionBy("value")
-    val e = intercept[AnalysisException](w.foreach(foreachWriter).start())
-    Seq("foreach", "partitioning").foreach { s =>
-      assert(e.getMessage.toLowerCase(Locale.ROOT).contains(s.toLowerCase(Locale.ROOT)))
-    }
+    checkError(
+      exception = intercept[AnalysisException](w.foreach(foreachWriter).start()),
+      condition = "PARTITIONING_NOT_SUPPORTED",
+      sqlState = "42000",
+      parameters = Map("operation" -> "foreach"))
   }
 
   test("prevent all column partitioning") {
     withTempDir { dir =>
       val path = dir.getCanonicalPath
-      intercept[AnalysisException] {
-        spark.range(10).writeStream
-          .outputMode("append")
-          .partitionBy("id")
-          .format("parquet")
-          .start(path)
-      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          MemoryStream[Long].toDS().toDF("id").writeStream
+            .option("checkpointLocation", newMetadataDir)
+            .outputMode("append")
+            .partitionBy("id")
+            .format("parquet")
+            .start(path)
+        },
+        condition = "ALL_PARTITION_COLUMNS_NOT_ALLOWED",
+        parameters = Map.empty)
     }
   }
 
@@ -799,9 +841,13 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
 
   test("SPARK-32516: 'path' cannot coexist with load()'s path parameter") {
     def verifyLoadFails(f: => DataFrame): Unit = {
-      val e = intercept[AnalysisException](f)
-      assert(e.getMessage.contains(
-        "Either remove the path option, or call load() without the parameter"))
+      checkError(
+        exception = intercept[AnalysisException](f),
+        condition = "CONFLICTING_PATH_OPTION",
+        sqlState = "42613",
+        parameters = Map(
+          "method" -> "load",
+          "config" -> "\"spark.sql.legacy.pathOptionBehavior.enabled\""))
     }
 
     verifyLoadFails(spark.readStream.option("path", "tmp1").parquet("tmp2"))
@@ -827,9 +873,13 @@ class DataStreamReaderWriterSuite extends StreamTest with BeforeAndAfter {
       .load("tmp1")
 
     def verifyStartFails(f: => StreamingQuery): Unit = {
-      val e = intercept[AnalysisException](f)
-      assert(e.getMessage.contains(
-        "Either remove the path option, or call start() without the parameter"))
+      checkError(
+        exception = intercept[AnalysisException](f),
+        condition = "CONFLICTING_PATH_OPTION",
+        sqlState = "42613",
+        parameters = Map(
+          "method" -> "start",
+          "config" -> "\"spark.sql.legacy.pathOptionBehavior.enabled\""))
     }
 
     verifyStartFails(

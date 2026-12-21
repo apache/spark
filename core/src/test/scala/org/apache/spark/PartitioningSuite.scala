@@ -150,6 +150,57 @@ class PartitioningSuite extends SparkFunSuite with SharedSparkContext with Priva
     }
   }
 
+  test("SPARK-61561: RangePartitioner bounds of skewed data do not depend on the RDD id") {
+    // Partition 0 is re-sampled as imbalanced; partitions 1-7 fit their reservoir whole.
+    val data = sc.makeRDD(0 until 8, 8).flatMap { i =>
+      if (i == 0) Iterator.range(0, 70000) else Iterator.range(70000 + 100 * i, 70020 + 100 * i)
+    }.cache()
+    def partitioner(): RangePartitioner[Int, Int] = new RangePartitioner(4, data.map(x => (x, x)))
+    val fixed = partitioner()
+    // Same data, a fresh RDD each time: the fixed seeds give identical bounds.
+    assert(fixed.numPartitions === 4 && fixed === partitioner())
+    val key = LEGACY_RANGE_PARTITIONER_RDD_ID_SEED.key
+    val prior = sc.conf.getOption(key)
+    sc.conf.set(LEGACY_RANGE_PARTITIONER_RDD_ID_SEED, true)
+    try {
+      // The legacy RDD-id seed moves the bounds of the same data between executions.
+      assert(partitioner() !== partitioner())
+    } finally {
+      prior.fold(sc.conf.remove(key))(sc.conf.set(key, _))
+    }
+  }
+
+  test("SPARK-61561: RangePartitioners with different orderings are not equal") {
+    // Both partitioners sample the same rows, so they can pick the same bound; they still route
+    // keys differently and must not let a join skip its shuffle.
+    val n = 1001
+    val rdd = sc.parallelize(0 until n, 11).map(x => (x, x)).cache()
+    val asc = new RangePartitioner(2, rdd)
+    val desc = new RangePartitioner(2, rdd)(Ordering[Int].reverse, implicitly)
+    // hashCode covers only the bounds and the direction, so equal hashes mean the same bounds.
+    assert(asc.hashCode === desc.hashCode)
+    assert(asc !== desc)
+    assert(desc !== asc)
+    assert(rdd.partitionBy(asc).join(rdd.partitionBy(desc)).count() === n)
+  }
+
+  test("SPARK-61561: one-partition RangePartitioners reuse existing partitioning") {
+    val rdd = sc.parallelize(0 until 10000, 4).map(x => (x, x))
+    def ordering: Ordering[Int] = new Ordering[Int] {
+      override def compare(x: Int, y: Int): Int = java.lang.Integer.compare(x, y)
+    }
+    val first = new RangePartitioner(1, rdd)(ordering, implicitly)
+    val second = new RangePartitioner(1, rdd)(ordering, implicitly)
+
+    assert(first.getPartition(0) === 0)
+    assert(second.getPartition(9999) === 0)
+    assert(first === second)
+    assert(first.hashCode === second.hashCode)
+
+    val partitioned = rdd.partitionBy(first)
+    assert(partitioned.partitionBy(second) eq partitioned)
+  }
+
   test("RangePartitioner should return a single partition for empty RDDs") {
     val empty1 = sc.emptyRDD[(Int, Double)]
     val partitioner1 = new RangePartitioner(0, empty1)
@@ -215,24 +266,36 @@ class PartitioningSuite extends SparkFunSuite with SharedSparkContext with Priva
     val arrPairs: RDD[(Array[Int], Int)] =
       sc.parallelize(Array(1, 2, 3, 4).toImmutableArraySeq, 2).map(x => (Array(x), x))
 
-    def verify(testFun: => Unit): Unit = {
-      intercept[SparkException](testFun).getMessage.contains("array")
+    def verify(subCondition: String)(testFun: => Unit): Unit = {
+      checkError(
+        exception = intercept[SparkException](testFun),
+        condition = s"UNSUPPORTED_ARRAY_KEY.$subCondition",
+        sqlState = Some("0A000"))
     }
 
-    verify(arrs.distinct())
+    // combineByKeyWithClassTag checks mapSideCombine before it looks at the partitioner, so the
+    // calls below that leave mapSideCombine at its default report MAP_SIDE_COMBINE even though
+    // they also end up with a HashPartitioner.
+    verify("MAP_SIDE_COMBINE")(arrs.distinct())
     // We can't catch all usages of arrays, since they might occur inside other collections:
     // assert(fails { arrPairs.distinct() })
-    verify(arrPairs.partitionBy(new HashPartitioner(2)))
-    verify(arrPairs.join(arrPairs))
-    verify(arrPairs.leftOuterJoin(arrPairs))
-    verify(arrPairs.rightOuterJoin(arrPairs))
-    verify(arrPairs.fullOuterJoin(arrPairs))
-    verify(arrPairs.groupByKey())
-    verify(arrPairs.countByKey())
-    verify(arrPairs.countByKeyApprox(1))
-    verify(arrPairs.cogroup(arrPairs))
-    verify(arrPairs.reduceByKeyLocally(_ + _))
-    verify(arrPairs.reduceByKey(_ + _))
+    verify("HASH_PARTITIONER")(arrPairs.partitionBy(new HashPartitioner(2)))
+    verify("HASH_PARTITIONER")(arrPairs.join(arrPairs))
+    verify("HASH_PARTITIONER")(arrPairs.leftOuterJoin(arrPairs))
+    verify("HASH_PARTITIONER")(arrPairs.rightOuterJoin(arrPairs))
+    verify("HASH_PARTITIONER")(arrPairs.fullOuterJoin(arrPairs))
+    verify("HASH_PARTITIONER")(arrPairs.groupByKey())
+    verify("MAP_SIDE_COMBINE")(arrPairs.countByKey())
+    // countByKeyApprox() is rejected by RDD.countByValueApprox, whose own array check is a
+    // separate condition that is still legacy.
+    checkError(
+      exception = intercept[SparkException](arrPairs.countByKeyApprox(1)),
+      condition = "_LEGACY_ERROR_TEMP_3015")
+    verify("HASH_PARTITIONER")(arrPairs.cogroup(arrPairs))
+    verify("HASH_PARTITIONER")(arrPairs.cogroup(arrPairs, arrPairs))
+    verify("HASH_PARTITIONER")(arrPairs.cogroup(arrPairs, arrPairs, arrPairs))
+    verify("REDUCE_BY_KEY_LOCALLY")(arrPairs.reduceByKeyLocally(_ + _))
+    verify("MAP_SIDE_COMBINE")(arrPairs.reduceByKey(_ + _))
   }
 
   test("zero-length partitions should be correctly handled") {

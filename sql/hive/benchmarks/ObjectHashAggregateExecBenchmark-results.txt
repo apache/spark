@@ -2,44 +2,44 @@
 Hive UDAF vs Spark AF
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 hive udaf vs spark af:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-hive udaf w/o group by                             3220           3238          15          0.0       49129.7       1.0X
-spark af w/o group by                                21             27           5          3.2         313.8     156.6X
-hive udaf w/ group by                              2035           2060          19          0.0       31052.6       1.6X
-spark af w/ group by w/o fallback                    23             27           4          2.8         351.6     139.7X
-spark af w/ group by w/ fallback                     26             28           3          2.6         389.6     126.1X
+hive udaf w/o group by                             3546           3575          32          0.0       54109.7       1.0X
+spark af w/o group by                                21             30           8          3.1         326.8     165.6X
+hive udaf w/ group by                              2211           2221           8          0.0       33744.5       1.6X
+spark af w/ group by w/o fallback                    22             29           7          3.0         337.7     160.2X
+spark af w/ group by w/ fallback                     25             32           9          2.6         377.7     143.3X
 
 
 ================================================================================================
 ObjectHashAggregateExec vs SortAggregateExec - typed_count
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 object agg v.s. sort agg:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-sort agg w/ group by                              25844          25857          19          4.1         246.5       1.0X
-object agg w/ group by w/o fallback                7344           7637         161         14.3          70.0       3.5X
-object agg w/ group by w/ fallback                15448          15666         190          6.8         147.3       1.7X
-sort agg w/o group by                              4181           4233          56         25.1          39.9       6.2X
-object agg w/o group by w/o fallback               3559           3644          72         29.5          33.9       7.3X
+sort agg w/ group by                              25885          25985         141          4.1         246.9       1.0X
+object agg w/ group by w/o fallback                7260           7328         105         14.4          69.2       3.6X
+object agg w/ group by w/ fallback                14317          14505         183          7.3         136.5       1.8X
+sort agg w/o group by                              4272           4291          18         24.5          40.7       6.1X
+object agg w/o group by w/o fallback               3829           4038         581         27.4          36.5       6.8X
 
 
 ================================================================================================
 ObjectHashAggregateExec vs SortAggregateExec - percentile_approx
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 object agg v.s. sort agg:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-sort agg w/ group by                                403            415           5          5.2         192.3       1.0X
-object agg w/ group by w/o fallback                 334            340           4          6.3         159.1       1.2X
-object agg w/ group by w/ fallback                  439            451          13          4.8         209.5       0.9X
-sort agg w/o group by                               264            271           4          8.0         125.7       1.5X
-object agg w/o group by w/o fallback                260            265           3          8.1         124.2       1.5X
+sort agg w/ group by                                430            467          16          4.9         204.9       1.0X
+object agg w/ group by w/o fallback                 313            321           5          6.7         149.1       1.4X
+object agg w/ group by w/ fallback                  412            441          18          5.1         196.4       1.0X
+sort agg w/o group by                               216            223           4          9.7         103.1       2.0X
+object agg w/o group by w/o fallback                227            238           5          9.3         108.1       1.9X
 
 

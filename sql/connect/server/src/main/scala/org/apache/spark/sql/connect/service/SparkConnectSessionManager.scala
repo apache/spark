@@ -27,11 +27,12 @@ import scala.util.control.NonFatal
 
 import com.google.common.cache.CacheBuilder
 
-import org.apache.spark.{SparkEnv, SparkSQLException}
+import org.apache.spark.{SparkEnv, SparkException, SparkSQLException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{INTERVAL, SESSION_HOLD_INFO}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.config.Connect.{CONNECT_SESSION_MANAGER_CLOSED_SESSIONS_TOMBSTONES_SIZE, CONNECT_SESSION_MANAGER_DEFAULT_SESSION_TIMEOUT, CONNECT_SESSION_MANAGER_MAINTENANCE_INTERVAL}
+import org.apache.spark.sql.connect.ml.MLCacheStatus
 import org.apache.spark.util.ThreadUtils
 
 /**
@@ -40,7 +41,7 @@ import org.apache.spark.util.ThreadUtils
 class SparkConnectSessionManager extends Logging {
 
   // Used to lazily initialize the base session
-  @volatile private var baseSessionCreator: Option[() => SparkSession] = None
+  private val baseSessionCreator = new AtomicReference[Option[() => SparkSession]](None)
 
   // Base SparkSession created from the SparkContext, used to create new isolated sessions
   @volatile private var _baseSession: Option[SparkSession] = None
@@ -54,9 +55,9 @@ class SparkConnectSessionManager extends Logging {
       .maximumSize(SparkEnv.get.conf.get(CONNECT_SESSION_MANAGER_CLOSED_SESSIONS_TOMBSTONES_SIZE))
       .build[SessionKey, SessionHolderInfo]()
 
-  private def baseSession: Option[SparkSession] = {
-    if (_baseSession.isEmpty && baseSessionCreator.isDefined) {
-      _baseSession = Some(baseSessionCreator.get())
+  private def baseSession: Option[SparkSession] = synchronized {
+    if (_baseSession.isEmpty) {
+      _baseSession = baseSessionCreator.get().map(_())
     }
     _baseSession
   }
@@ -66,9 +67,9 @@ class SparkConnectSessionManager extends Logging {
    * during SparkConnectService startup.
    */
   def initializeBaseSession(createSession: () => SparkSession): Unit = {
-    if (baseSessionCreator.isEmpty) {
-      baseSessionCreator = Some(createSession)
-    }
+    // Not synchronized: SparkConnectService.start calls this from SparkContext initialization,
+    // which can hold the SparkSession companion lock that the creator run by `baseSession` takes.
+    baseSessionCreator.compareAndSet(None, Some(createSession))
   }
 
   /** Executor for the periodic maintenance */
@@ -284,6 +285,16 @@ class SparkConnectSessionManager extends Logging {
     closedSessionsCache.asMap.asScala.values.toSeq
   }
 
+  // Read live cache state directly without updating the sessions' last-access times.
+  private[connect] def getMLCacheStatuses: Map[SessionKey, Option[MLCacheStatus]] = {
+    sessionStore
+      .entrySet()
+      .asScala
+      .iterator
+      .map(entry => entry.getKey -> entry.getValue.getMLCacheStatus)
+      .toMap
+  }
+
   /**
    * Schedules periodic maintenance checks if it is not already scheduled.
    *
@@ -356,12 +367,18 @@ class SparkConnectSessionManager extends Logging {
   }
 
   private def newIsolatedSession(): SparkSession = {
-    val session = baseSession.get
-    if (session.sparkContext.isStopped) {
-      assert(SparkSession.getDefaultSession.nonEmpty)
-      SparkSession.getDefaultSession.get.newSession()
-    } else {
-      session.newSession()
+    baseSession match {
+      case None =>
+        throw SparkException.internalError(
+          "SparkConnectSessionManager: base session is not initialized. " +
+            "Call initializeBaseSession before creating isolated sessions.")
+      case Some(session) =>
+        if (session.sparkContext.isStopped) {
+          assert(SparkSession.getDefaultSession.nonEmpty)
+          SparkSession.getDefaultSession.get.newSession()
+        } else {
+          session.newSession()
+        }
     }
   }
 
@@ -384,14 +401,85 @@ class SparkConnectSessionManager extends Logging {
   }
 
   /**
+   * Register an existing SparkSession under a new session ID. Unlike [[cloneSession]], this wraps
+   * the *exact* SparkSession instance (no cloning). Used for foreachBatch to register the
+   * stream-level SparkSession created by StreamExecution.
+   *
+   * The returned SessionHolder has `customInactiveTimeoutMs = Some(-1)` (never expire by
+   * inactivity); its lifecycle is managed by the streaming query termination.
+   */
+  private[connect] def registerExistingSession(
+      userId: String,
+      newSessionId: String,
+      existingSession: SparkSession): SessionHolder = {
+
+    // Validate UUID format.
+    try {
+      UUID.fromString(newSessionId).toString
+    } catch {
+      case _: IllegalArgumentException =>
+        throw new SparkSQLException(
+          errorClass = "INVALID_HANDLE.FORMAT",
+          messageParameters = Map("handle" -> newSessionId))
+    }
+
+    val key = SessionKey(userId, newSessionId)
+
+    // Validate that session with this key has not been already closed.
+    if (closedSessionsCache.getIfPresent(key) != null) {
+      throw new SparkSQLException(
+        errorClass = "INVALID_HANDLE.SESSION_CLOSED",
+        messageParameters = Map("handle" -> newSessionId))
+    }
+
+    schedulePeriodicChecks()
+    sessionStore.computeIfAbsent(
+      key,
+      _ => {
+        val h = SessionHolder(userId, newSessionId, existingSession)
+        h.initializeSession()
+        h.setCustomInactiveTimeoutMs(Some(-1L)) // Never expire; query manages lifetime.
+        h
+      })
+  }
+
+  /**
    * Used for testing
    */
   private[connect] def invalidateAllSessions(): Unit = {
+    // Holders closed outside the manager, or still being closed by another thread, are skipped.
+    // Any other non-fatal close failure is rethrown after the remaining holders are closed and
+    // the cache is cleared.
+    var failure: Throwable = null
     sessionStore.forEach((key, sessionHolder) => {
       removeSessionHolder(key)
-      shutdownSessionHolder(sessionHolder)
+      if (!sessionHolder.isClosing) {
+        try {
+          shutdownSessionHolder(sessionHolder)
+        } catch {
+          case NonFatal(ex) =>
+            if (failure == null) failure = ex else if (ex ne failure) failure.addSuppressed(ex)
+        }
+      }
     })
     closedSessionsCache.invalidateAll()
+    if (failure != null) throw failure
+  }
+
+  /**
+   * Used for testing.
+   */
+  private[connect] def resetBaseSessionForTesting(): Unit = synchronized {
+    baseSessionCreator.set(None)
+    _baseSession = None
+  }
+
+  /**
+   * Clears the creator and caches `session` as the base session. Used for testing.
+   */
+  private[connect] def setBaseSessionForTesting(session: SparkSession): Unit = synchronized {
+    baseSessionCreator.set(None)
+    _baseSession = Some(session)
   }
 
   /**

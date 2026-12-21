@@ -24,7 +24,11 @@ import org.apache.spark.sql.catalyst.analysis.{
   MultiInstanceRelation,
   ResolvedInlineTable
 }
-import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.expressions.{
+  AttributeReference,
+  PipeOperator,
+  VariableReference
+}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.BooleanType
@@ -36,7 +40,8 @@ import org.apache.spark.sql.types.BooleanType
  * conditions that must never be false no matter which SQL query or DataFrame program was provided.
  * The validation approach is single-pass, post-order, complementary to the resolution process.
  */
-class ResolutionValidator {
+class ResolutionValidator(
+    validatorExtensions: Seq[ResolutionValidatorExtension] = Seq.empty) {
   private val attributeScopeStack = new AttributeScopeStack
 
   private val expressionResolutionValidator = new ExpressionResolutionValidator(this)
@@ -97,14 +102,20 @@ class ResolutionValidator {
         validateRelation(range)
       case setOperationLike @ (_: Union | _: SetOperation) =>
         validateSetOperationLike(setOperationLike)
+      case unionLoop: UnionLoop =>
+        validateUnionLoop(unionLoop)
       case sort: Sort =>
         validateSort(sort)
       case join: Join =>
         validateJoin(join)
+      case asOfJoin: AsOfJoin =>
+        validateAsOfJoin(asOfJoin)
       case repartition: Repartition =>
         validateRepartition(repartition)
       case repartitionByExpression: RepartitionByExpression =>
         validateRepartitionByExpression(repartitionByExpression)
+      case rebalancePartitions: RebalancePartitions =>
+        validateRebalancePartitions(rebalancePartitions)
       case sample: Sample =>
         validateSample(sample)
       case generate: Generate =>
@@ -118,15 +129,32 @@ class ResolutionValidator {
         validateRelation(multiInstanceRelation)
       case supervisingCommand: SupervisingCommand =>
         validateSupervisingCommand(supervisingCommand)
+      case lateralJoin: LateralJoin =>
+        validateLateralJoin(lateralJoin)
+      case pipe: PipeOperator =>
+        validatePipeOperator(pipe)
+      case binBy: BinBy =>
+        validateBinBy(binBy)
+      case setVariable: SetVariable =>
+        validateSetVariable(setVariable)
+      case resolvedHint: ResolvedHint =>
+        validateResolvedHint(resolvedHint)
+      case operator =>
+        tryDelegateToValidatorExtension(operator)
     }
 
     operator match {
-      case withCte: WithCTE =>
+      case _: WithCTE =>
+      case _: LateralJoin =>
       case _ =>
         ExpressionIdAssigner.assertOutputsHaveNoConflictingExpressionIds(
           operator.children.map(_.output)
         )
     }
+  }
+
+  private def tryDelegateToValidatorExtension(operator: LogicalPlan): Unit = {
+    validatorExtensions.foreach(_.validateOperator(operator, this))
   }
 
   private def validateWith(withCte: WithCTE): Unit = {
@@ -282,6 +310,12 @@ class ResolutionValidator {
     handleOperatorOutput(plan)
   }
 
+  private def validateUnionLoop(plan: UnionLoop): Unit = {
+    plan.children.foreach(validate)
+
+    handleOperatorOutput(plan)
+  }
+
   private def validateSort(sort: Sort): Unit = {
     validate(sort.child)
     for (sortOrder <- sort.order) {
@@ -301,8 +335,76 @@ class ResolutionValidator {
     )
   }
 
+  private def validateRebalancePartitions(
+      rebalancePartitions: RebalancePartitions): Unit = {
+    validate(rebalancePartitions.child)
+    rebalancePartitions.partitionExpressions.foreach(
+      expression => expressionResolutionValidator.validate(expression)
+    )
+  }
+
   private def validateSample(sample: Sample): Unit = {
     validate(sample.child)
+  }
+
+  private def validateBinBy(binBy: BinBy): Unit = {
+    validate(binBy.child)
+
+    expressionResolutionValidator.validate(binBy.rangeStart)
+    expressionResolutionValidator.validate(binBy.rangeEnd)
+    binBy.distributeColumns.foreach(expressionResolutionValidator.validate)
+
+    handleOperatorOutput(binBy)
+  }
+
+  private def validateSetVariable(setVariable: SetVariable): Unit = {
+    validate(setVariable.sourceQuery)
+    setVariable.targetVariables.foreach {
+      case variableReference: VariableReference =>
+        expressionResolutionValidator.validate(variableReference)
+      case other =>
+        assert(assertion = false, s"Unexpected SET VARIABLE target: $other")
+    }
+    handleOperatorOutput(setVariable)
+  }
+
+  private def validateResolvedHint(resolvedHint: ResolvedHint): Unit = {
+    validate(resolvedHint.child)
+  }
+
+  private def validatePipeOperator(pipe: PipeOperator): Unit = {
+    validate(pipe.child)
+  }
+
+  private def validateLateralJoin(lateralJoin: LateralJoin): Unit = {
+    attributeScopeStack.pushScope()
+    try {
+      validate(lateralJoin.left)
+
+      attributeScopeStack.pushScope(isSubqueryRoot = true)
+      try {
+        validate(lateralJoin.right.plan)
+      } finally {
+        attributeScopeStack.popScope()
+      }
+
+      attributeScopeStack.overwriteCurrent(
+        lateralJoin.left.output ++ lateralJoin.right.plan.output
+      )
+
+      lateralJoin.condition match {
+        case Some(condition) => expressionResolutionValidator.validate(condition)
+        case None =>
+      }
+    } finally {
+      attributeScopeStack.popScope()
+    }
+
+    ExpressionIdAssigner.assertOutputsHaveNoConflictingExpressionIds(
+      Seq(lateralJoin.left.output, lateralJoin.right.plan.output)
+    )
+
+    handleOperatorOutput(lateralJoin)
   }
 
   private def validateGenerate(generate: Generate): Unit = {
@@ -349,9 +451,39 @@ class ResolutionValidator {
     handleOperatorOutput(join)
   }
 
+  private def validateAsOfJoin(asOfJoin: AsOfJoin): Unit = {
+    // The inner scope keeps the per-child output overwrites done by `handleOperatorOutput` out
+    // of the outer scope, which holds the combined join output the join expressions resolve
+    // against.
+    attributeScopeStack.pushScope()
+    try {
+      attributeScopeStack.pushScope()
+      try {
+        validate(asOfJoin.left)
+        validate(asOfJoin.right)
+        assert(asOfJoin.left.outputSet.intersect(asOfJoin.right.outputSet).isEmpty)
+      } finally {
+        attributeScopeStack.popScope()
+      }
+
+      attributeScopeStack.overwriteCurrent(asOfJoin.left.output ++ asOfJoin.right.output)
+
+      expressionResolutionValidator.validate(asOfJoin.asOfCondition)
+      asOfJoin.condition.foreach(expressionResolutionValidator.validate)
+      asOfJoin.tolerance.foreach(expressionResolutionValidator.validate)
+      asOfJoin.orderExpression.foreach(expressionResolutionValidator.validate)
+      asOfJoin.leftSortExprs.foreach(expressionResolutionValidator.validate)
+      asOfJoin.rightSortExprs.foreach(expressionResolutionValidator.validate)
+    } finally {
+      attributeScopeStack.popScope()
+    }
+
+    handleOperatorOutput(asOfJoin)
+  }
+
   private def validateSupervisingCommand(supervisingCommand: SupervisingCommand): Unit = {}
 
-  private def handleOperatorOutput(operator: LogicalPlan): Unit = {
+  def handleOperatorOutput(operator: LogicalPlan): Unit = {
     attributeScopeStack.overwriteCurrent(operator.output)
 
     operator.output.foreach(attribute => {

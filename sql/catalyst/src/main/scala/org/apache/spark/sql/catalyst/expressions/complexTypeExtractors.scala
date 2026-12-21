@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTRACT_VALUE, TreePattern}
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, ArrayData, GenericArrayData, MapData, TypeUtils}
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -53,27 +53,62 @@ object ExtractValue {
   }
 
   /**
+   * Resolution-time variant of [[apply]]: extracting a field/element/key from a NULL (`NullType`)
+   * base yields NULL (SQL NULL propagation) instead of throwing `INVALID_EXTRACT_BASE_FIELD_TYPE`.
+   * A `NullType` column can arise e.g. from schema evolution with missing columns. This is used by
+   * the user-facing extraction resolution sites (multipart name resolution and
+   * `UnresolvedExtractValue` resolution). `extractValue` itself is left unchanged, so the other
+   * direct consumers keep their prior (throwing) behavior.
+   */
+  def applyOrNull(
+      child: Expression,
+      extraction: Expression,
+      resolver: Resolver): Expression = {
+    if (child.dataType == NullType) {
+      Literal(null, NullType)
+    } else {
+      apply(child, extraction, resolver)
+    }
+  }
+
+  /**
    * Returns the resolved `ExtractValue`. It will return one kind of concrete `ExtractValue`,
    * depend on the type of `child` and `extraction`.
    *
    *   `child`      |    `extraction`    |    concrete `ExtractValue`
    * ----------------------------------------------------------------
-   *    Struct      |   Literal String   |        GetStructField
+   *  Struct/File   |   Literal String   |        GetStructField
    * Array[Struct]  |   Literal String   |     GetArrayStructFields
    *    Array       |   Integral type    |         GetArrayItem
    *     Map        |   map key type     |         GetMapValue
+   *
+   * A FILE shares the GetStructField row because it is physically a struct of
+   * `FileType.FIELDS`: `GetStructField.childSchema` unwraps it, so evaluation and code
+   * generation handle it as a struct. A FILE is not pruned to the fields that are read, so code
+   * that walks GetStructField chains and assumes or builds a struct child, such as schema
+   * pruning, nested column aliasing and star EXCEPT, needs a FileType case that keeps the FILE
+   * whole.
    */
   def extractValue(
       child: Expression,
       extraction: Expression,
       resolver: Resolver): Either[Expression, Throwable] = {
+    def extractStructField(
+        fields: Array[StructField],
+        fieldName: String): Either[Expression, Throwable] = {
+      findField(fields, fieldName, resolver) match {
+        case Left(ordinal) => Left(GetStructField(child, ordinal, Some(fieldName)))
+        case Right(throwable) => Right(throwable)
+      }
+    }
+
     (child.dataType, extraction) match {
       case (StructType(fields), NonNullLiteral(v, _: StringType)) =>
-        val fieldName = v.toString
-        findField(fields, fieldName, resolver) match {
-          case Left(ordinal) => Left(GetStructField(child, ordinal, Some(fieldName)))
-          case Right(throwable) => Right(throwable)
-        }
+        extractStructField(fields, v.toString)
+
+      // The inline field is internal, so it cannot be accessed by name.
+      case (_: FileType, NonNullLiteral(v, _: StringType)) =>
+        extractStructField(FileType.PUBLIC_FIELDS, v.toString)
 
       case (ArrayType(StructType(fields), containsNull), NonNullLiteral(v, _: StringType)) =>
         val fieldName = v.toString
@@ -119,13 +154,21 @@ object ExtractValue {
     val withExtractedNestedFields = nestedFields
       .foldLeft(Some(attribute): Option[Expression]) {
         case (Some(expression), field) =>
-          ExtractValue.extractValue(
-            child = expression,
-            extraction = Literal(field),
-            resolver = resolver
-          ) match {
-            case Left(e) => Some(e)
-            case Right(_) => None
+          // Extraction from a NULL (NullType) base propagates NULL rather than failing, matching
+          // the user-facing resolution sites (which use applyOrNull). Treating it as extractable
+          // here keeps the NullType candidate in single-pass NameScope candidate filtering so it
+          // resolves consistently with the legacy analyzer.
+          if (expression.dataType == NullType) {
+            Some(Literal(null, NullType))
+          } else {
+            ExtractValue.extractValue(
+              child = expression,
+              extraction = Literal(field),
+              resolver = resolver
+            ) match {
+              case Left(e) => Some(e)
+              case Right(_) => None
+            }
           }
         case _ =>
           None
@@ -180,16 +223,19 @@ trait ExtractValue extends Expression with QueryErrorsBase {
  * For example, when get field `yEAr` from `<year: int, month: int>`, we should pass in `yEAr`.
  */
 case class GetStructField(child: Expression, ordinal: Int, name: Option[String] = None)
-  extends UnaryExpression with ExtractValue with ExpectsInputTypes {
+  extends UnaryExpression with ExtractValue with ExpectsInputTypes with NoThrow {
 
-  override def inputTypes: Seq[AbstractDataType] = Seq(StructType, IntegralType)
+  override def inputTypes: Seq[AbstractDataType] =
+    Seq(TypeCollection(StructType, FileType()), IntegralType)
 
   lazy val childSchema = child.dataType match {
     case st: StructType => st
+    // A FILE is physically a struct of FileType.FIELDS.
+    case _: FileType => FileType.asStruct
     case other =>
       throw SparkException.internalError(
-        s"GetStructField requires a StructType child, but got ${other.catalogString}. " +
-        s"The child type may have been changed by a plan transformation.")
+        s"GetStructField requires a StructType or FileType child, but got " +
+        s"${other.catalogString}. The child type may have been changed by a plan transformation.")
   }
 
   override lazy val canonicalized: Expression = {
@@ -247,7 +293,7 @@ case class GetArrayStructFields(
     field: StructField,
     ordinal: Int,
     numFields: Int,
-    containsNull: Boolean) extends UnaryExpression with ExtractValue {
+    containsNull: Boolean) extends UnaryExpression with ExtractValue with NoThrow {
 
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
     case ArrayType(_: StructType, _) => TypeCheckResult.TypeCheckSuccess
@@ -356,13 +402,11 @@ case class GetArrayItem(
   protected override def nullSafeEval(value: Any, ordinal: Any): Any = {
     val baseValue = value.asInstanceOf[ArrayData]
     val index = ordinal.asInstanceOf[Number].intValue()
-    if (index >= baseValue.numElements() || index < 0) {
-      if (failOnError) {
-        throw QueryExecutionErrors.invalidArrayIndexError(
-          index, baseValue.numElements(), getContextOrNull())
-      } else {
-        null
-      }
+    if (failOnError) {
+      ArrayExpressionUtils.checkArrayIndex(baseValue.numElements(), index, getContextOrNull())
+      if (baseValue.isNullAt(index)) null else baseValue.get(index, dataType)
+    } else if (index >= baseValue.numElements() || index < 0) {
+      null
     } else if (baseValue.isNullAt(index)) {
       null
     } else {
@@ -371,36 +415,58 @@ case class GetArrayItem(
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    nullSafeCodeGen(ctx, ev, (eval1, eval2) => {
-      val index = ctx.freshName("index")
-      val childArrayElementNullable = child.dataType.asInstanceOf[ArrayType].containsNull
-      val nullCheck = if (childArrayElementNullable) {
-        s"""else if ($eval1.isNullAt($index)) {
-               ${ev.isNull} = true;
-            }
-         """
-      } else {
-        ""
-      }
-
-      val indexOutOfBoundBranch = if (failOnError) {
+    // ANSI (failOnError) and non-ANSI paths generate different codegen.
+    if (failOnError) {
+      nullSafeCodeGen(ctx, ev, (eval1, eval2) => {
+        val index = ctx.freshName("index")
         val errorContext = getContextOrNullCode(ctx)
-        // scalastyle:off line.size.limit
-        s"throw QueryExecutionErrors.invalidArrayIndexError($index, $eval1.numElements(), $errorContext);"
-        // scalastyle:on line.size.limit
-      } else {
-        s"${ev.isNull} = true;"
-      }
-
-      s"""
-        final int $index = (int) $eval2;
-        if ($index >= $eval1.numElements() || $index < 0) {
-          $indexOutOfBoundBranch
-        } $nullCheck else {
-          ${ev.value} = ${CodeGenerator.getValue(eval1, dataType, index)};
+        val utils = classOf[ArrayExpressionUtils].getName
+        val childArrayElementNullable = child.dataType.asInstanceOf[ArrayType].containsNull
+        val assignment = s"${ev.value} = ${CodeGenerator.getValue(eval1, dataType, index)};"
+        // `ev.isNull` is declared only for a nullable expression. Otherwise the index raises an
+        // error or selects an element that cannot be NULL.
+        val body = if (nullable && childArrayElementNullable) {
+          s"""
+             |if ($eval1.isNullAt($index)) {
+             |  ${ev.isNull} = true;
+             |} else {
+             |  $assignment
+             |}
+           """.stripMargin
+        } else {
+          assignment
         }
-      """
-    })
+        s"""
+           |int $index = $utils.checkArrayIndex($eval1.numElements(), (int) $eval2, $errorContext);
+           |$body
+         """.stripMargin
+      })
+    } else {
+      nullSafeCodeGen(ctx, ev, (eval1, eval2) => {
+        val index = ctx.freshName("index")
+        val childArrayElementNullable = child.dataType.asInstanceOf[ArrayType].containsNull
+        // `ev.isNull` is declared only for a nullable expression. Otherwise the index selects an
+        // element that cannot be NULL, so neither this branch nor the out-of-bounds branch below
+        // is taken.
+        val nullCheck = if (nullable && childArrayElementNullable) {
+          s"""else if ($eval1.isNullAt($index)) {
+                 ${ev.isNull} = true;
+              }
+           """
+        } else {
+          ""
+        }
+        val outOfBound = if (nullable) s"${ev.isNull} = true;" else ""
+        s"""
+          final int $index = (int) $eval2;
+          if ($index >= $eval1.numElements() || $index < 0) {
+            $outOfBound
+          } $nullCheck else {
+            ${ev.value} = ${CodeGenerator.getValue(eval1, dataType, index)};
+          }
+        """
+      })
+    }
   }
 
   override protected def withNewChildrenInternal(
@@ -437,7 +503,7 @@ trait GetArrayItemUtil {
           true
       }
     } else {
-      if (failOnError) arrayElementNullable || child.nullable else true
+      if (failOnError) arrayElementNullable || child.nullable || ordinal.nullable else true
     }
   }
 }
@@ -508,10 +574,18 @@ trait GetMapValueUtil extends BinaryExpression with ImplicitCastInputTypes {
     while (i < len) {
       // putIfAbsent preserves first-match semantics for maps with duplicate keys (allowed at
       // the physical level by [[ArrayBasedMapData]]), matching the linear scan path.
-      hm.putIfAbsent(keys.get(i, keyType), i)
+      hm.putIfAbsent(normalizeFloatingPointKey(keys.get(i, keyType)), i)
       i += 1
     }
     hm
+  }
+
+  // SQL equality treats both signs of zero as equal; boxed Float/Double equality does not.
+  // Normalize stored and lookup keys so hashing agrees with the linear SQL comparison.
+  private def normalizeFloatingPointKey(key: Any): Any = key match {
+    case value: Float if value == 0.0f => 0.0f
+    case value: Double if value == 0.0d => 0.0d
+    case _ => key
   }
 
   /**
@@ -551,22 +625,26 @@ trait GetMapValueUtil extends BinaryExpression with ImplicitCastInputTypes {
     case LongType | TimestampType | TimestampNTZType | _: DayTimeIntervalType | _: TimeType =>
       val l = v.asInstanceOf[Long]
       (l ^ (l >>> 32)).toInt
-    case FloatType => java.lang.Float.floatToIntBits(v.asInstanceOf[Float])
+    case FloatType =>
+      java.lang.Float.floatToIntBits(normalizeFloatingPointKey(v).asInstanceOf[Float])
     case DoubleType =>
-      val l = java.lang.Double.doubleToLongBits(v.asInstanceOf[Double])
+      val l = java.lang.Double.doubleToLongBits(normalizeFloatingPointKey(v).asInstanceOf[Double])
       (l ^ (l >>> 32)).toInt
     case _ => v.hashCode()
   }
 
+  // Signed-zero normalization must match hashKeyOnDriver so generated probes start in the
+  // same bucket as SQL-equal keys, regardless of their zero sign.
   /** Java-side hash expression over the primitive/object `v`. Mirrors [[hashKeyOnDriver]]. */
   private def genHash(v: String, keyType: DataType): String = keyType match {
     case BooleanType => s"($v ? 1 : 0)"
     case ByteType | ShortType | IntegerType | DateType | _: YearMonthIntervalType => s"$v"
     case LongType | TimestampType | TimestampNTZType | _: DayTimeIntervalType | _: TimeType =>
       s"(int)($v ^ ($v >>> 32))"
-    case FloatType => s"Float.floatToIntBits($v)"
+    case FloatType => s"($v == 0.0f ? 0 : Float.floatToIntBits($v))"
     case DoubleType =>
-      s"(int)(Double.doubleToLongBits($v) ^ (Double.doubleToLongBits($v) >>> 32))"
+      s"($v == 0.0d ? 0 : " +
+        s"(int)(Double.doubleToLongBits($v) ^ (Double.doubleToLongBits($v) >>> 32)))"
     case _ => s"$v.hashCode()"
   }
 
@@ -696,7 +774,7 @@ trait GetMapValueUtil extends BinaryExpression with ImplicitCastInputTypes {
         ordinal: Any,
         keyType: DataType,
         ordering: Ordering[Any]): Any = {
-      val idx = index.getOrDefault(ordinal, -1)
+      val idx = index.getOrDefault(normalizeFloatingPointKey(ordinal), -1)
       if (idx == -1 || values.isNullAt(idx)) null else values.get(idx, dataType)
     }
 
@@ -757,7 +835,7 @@ trait GetMapValueUtil extends BinaryExpression with ImplicitCastInputTypes {
  * We need to do type checking here as `key` expression maybe unresolved.
  */
 case class GetMapValue(child: Expression, key: Expression)
-  extends GetMapValueUtil with ExtractValue {
+  extends GetMapValueUtil with ExtractValue with NoThrow {
 
   @transient private lazy val ordering: Ordering[Any] =
     TypeUtils.getInterpretedOrdering(keyType)

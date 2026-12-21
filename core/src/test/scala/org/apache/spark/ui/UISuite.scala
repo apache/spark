@@ -17,8 +17,10 @@
 
 package org.apache.spark.ui
 
+import java.lang.management.ManagementFactory
 import java.net.{BindException, ServerSocket}
 import java.net.{URI, URL}
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 import scala.io.Source
@@ -198,6 +200,26 @@ class UISuite extends SparkFunSuite {
       val splitUIAddress = ui.webUrl.split(':')
       val boundPort = ui.boundPort
       assert(splitUIAddress(splitUIAddress.length - 1).toInt == boundPort)
+    }
+  }
+
+  test("SPARK-59613: /static/sql resources are served by the core static handler") {
+    withSpark(newSparkContext()) { sc =>
+      val ui = sc.ui.get
+      Seq(
+        "allexecutionspage.js",
+        "executionpage.js",
+        "spark-sql-viz.css",
+        "spark-sql-viz.js",
+        "sql-table-utils.js").foreach { name =>
+        val url = new URI(s"${ui.webUrl}/static/sql/$name").toURL
+        val content = Utils.tryWithResource(Source.fromURL(url, "UTF-8"))(_.mkString)
+        val expected = Utils.tryWithResource(
+          getClass.getResourceAsStream(s"/${SparkUI.STATIC_RESOURCE_DIR}/sql/$name")) { in =>
+          new String(in.readAllBytes(), StandardCharsets.UTF_8)
+        }
+        assert(content === expected, s"$url did not return the bundled file")
+      }
     }
   }
 
@@ -467,12 +489,48 @@ class UISuite extends SparkFunSuite {
     }
   }
 
-  test("SPARK-54563: Jetty sanitizes newlines in X-Frame-Options header") {
+  test("SPARK-62535: attachAllHandlers does not run while a web UI filter is being added") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+      .set(UI.UI_ENABLED, false)
+
+    withSpark(new SparkContext(conf)) { sc =>
+      val sparkUI = SparkUI.create(Some(sc), sc.statusStore, sc.conf, sc.env.securityManager,
+        sc.appName, "", sc.startTime)
+      sparkUI.bind()
+      val attacher = new Thread(() => sparkUI.attachAllHandlers(), "attach-all-handlers")
+      try {
+        // YarnSchedulerBackend.addWebUIFilter holds the UI lock while it adds a filter to the
+        // handlers. If the handlers are attached at the same time, Jetty can lose the filter
+        // but keep its mapping, so attachAllHandlers has to wait for the lock.
+        sparkUI.synchronized {
+          attacher.start()
+          // Wait until the attacher is blocked on this UI's monitor, not on some other lock.
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            val lock = Option(ManagementFactory.getThreadMXBean.getThreadInfo(attacher.threadId))
+              .flatMap(info => Option(info.getLockInfo))
+            assert(lock.map(_.getIdentityHashCode) === Some(System.identityHashCode(sparkUI)))
+          }
+        }
+        attacher.join(10000)
+        assert(!attacher.isAlive)
+        val url = new URI(sparkUI.webUrl + "/jobs").toURL
+        assert(TestUtils.httpResponseMessage(url).contains(sc.appName))
+      } finally {
+        attacher.join(10000)
+        sparkUI.stop()
+      }
+    }
+  }
+
+  test("SPARK-54563: Jetty sanitizes newlines in CSP frame-ancestors header") {
     val valueWithNewlines = "example.com\nmalicious\nheader"
     val (conf, securityMgr, sslOptions) = sslDisabledConf()
     // Set the config value directly to bypass validation, simulating what could happen
     // if someone bypasses the config validation (e.g., through direct property setting)
     conf.set("spark.ui.allowFramingFrom", valueWithNewlines)
+    conf.set("spark.ui.contentSecurityPolicy.enabled", "true")
 
     val serverInfo = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
     try {
@@ -482,16 +540,20 @@ class UISuite extends SparkFunSuite {
       val url = new URI(s"http://$localhost:${serverInfo.boundPort}/test/root").toURL
       TestUtils.withHttpConnection(url) { conn =>
         val xFrameOptions = conn.getHeaderField("X-Frame-Options")
-        // Jetty should sanitize newlines by replacing them with spaces
-        assert(xFrameOptions !== null, "X-Frame-Options header should be present")
-        assert(!xFrameOptions.contains("\n"),
-          "X-Frame-Options header should not contain newlines")
-        assert(!xFrameOptions.contains("\r"),
-          "X-Frame-Options header should not contain carriage returns")
-        // The header value should have newlines replaced with spaces
-        val expectedValue = "ALLOW-FROM " + valueWithNewlines.replaceAll("[\r\n]+", " ")
-        assert(xFrameOptions === expectedValue,
-          s"X-Frame-Options header should have newlines replaced with spaces")
+        // X-Frame-Options is always SAMEORIGIN as a legacy fallback
+        assert(xFrameOptions === "SAMEORIGIN",
+          "X-Frame-Options should always be SAMEORIGIN")
+
+        // The allowFramingFrom value is now in the CSP frame-ancestors directive.
+        // Jetty should sanitize newlines in the CSP header.
+        val csp = conn.getHeaderField("Content-Security-Policy")
+        assert(csp !== null, "Content-Security-Policy header should be present")
+        assert(csp.contains("frame-ancestors"),
+          "CSP should contain frame-ancestors directive")
+        assert(!csp.contains("\n"),
+          "CSP header should not contain newlines")
+        assert(!csp.contains("\r"),
+          "CSP header should not contain carriage returns")
       }
     } finally {
       stopServer(serverInfo)
@@ -529,9 +591,53 @@ class UISuite extends SparkFunSuite {
       lastRequest = req
       res.sendError(HttpServletResponse.SC_OK)
     }
-
   }
 
+  test("SPARK-58521: createProxyHandler forwards X-Forwarded-Context header") {
+    val (conf, securityMgr, sslOptions) = sslDisabledConf()
+    val targetServer = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
+    val proxyServer = JettyUtils.startJettyServer("0.0.0.0", 0, sslOptions, conf)
+
+    @volatile var forwardedContext: String = null
+    val targetHandler = new ServletContextHandler()
+    targetHandler.setContextPath("/")
+    targetHandler.addServlet(new ServletHolder(new HttpServlet {
+      override def doGet(req: HttpServletRequest, resp: HttpServletResponse): Unit = {
+        forwardedContext = req.getHeader("X-Forwarded-Context")
+        resp.setStatus(HttpServletResponse.SC_OK)
+      }
+    }), "/*")
+    targetServer.addHandler(targetHandler, securityMgr)
+
+    val targetAddr = s"http://$localhost:${targetServer.boundPort}"
+    val proxyHandler = JettyUtils.createProxyHandler(_ => Some(targetAddr))
+    proxyServer.addHandler(proxyHandler, securityMgr)
+
+    try {
+      val proxyUrl = s"http://$localhost:${proxyServer.boundPort}/proxy/app-123/stages/"
+      TestUtils.withHttpConnection(new URI(proxyUrl).toURL) { conn =>
+        assert(conn.getResponseCode === HttpServletResponse.SC_OK)
+        assert(forwardedContext === "/proxy/app-123")
+      }
+    } finally {
+      stopServer(proxyServer)
+      stopServer(targetServer)
+    }
+  }
+
+  test("actions via GET follow the cluster manager unless set explicitly") {
+    // The YARN ResourceManager/AM proxy does not forward POST (SPARK-6846), so GET is
+    // accepted there and refused everywhere else.
+    assert(SparkUI.actionsViaGetEnabled(new SparkConf().set("spark.master", "yarn")))
+    assert(!SparkUI.actionsViaGetEnabled(new SparkConf().set("spark.master", "local[*]")))
+    assert(!SparkUI.actionsViaGetEnabled(new SparkConf()))
+
+    // An explicit setting wins in both directions.
+    assert(!SparkUI.actionsViaGetEnabled(
+      new SparkConf().set("spark.master", "yarn").set(UI.UI_ACTIONS_VIA_GET_ENABLED, false)))
+    assert(SparkUI.actionsViaGetEnabled(
+      new SparkConf().set("spark.master", "local[*]").set(UI.UI_ACTIONS_VIA_GET_ENABLED, true)))
+  }
 }
 
 // Filter for testing; returns a configurable code for every request.

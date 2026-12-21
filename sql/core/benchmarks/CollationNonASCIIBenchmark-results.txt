@@ -1,88 +1,88 @@
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - equalsFunction:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 --------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                           275            275           0          0.1        6871.3       1.0X
-UTF8_LCASE                                           7381           7381           1          0.0      184513.0      26.9X
-UNICODE                                              6926           6936          13          0.0      173151.5      25.2X
-UNICODE_CI                                           6910           6912           3          0.0      172742.7      25.1X
+UTF8_BINARY                                           193            194           0          0.2        4836.5       1.0X
+UTF8_LCASE                                           8235           8237           2          0.0      205884.0      42.6X
+UNICODE                                              6565           6568           4          0.0      164113.2      33.9X
+UNICODE_CI                                           6025           6048          32          0.0      150632.0      31.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - compareFunction:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 ---------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                            450            450           1          0.1       11240.8       1.0X
-UTF8_LCASE                                            7347           7350           4          0.0      183686.7      16.3X
-UNICODE                                               6936           6939           4          0.0      173406.7      15.4X
-UNICODE_CI                                            6910           6915           6          0.0      172759.5      15.4X
+UTF8_BINARY                                            302            306           8          0.1        7548.9       1.0X
+UTF8_LCASE                                            7489           7499          15          0.0      187214.5      24.8X
+UNICODE                                               5845           5852          10          0.0      146122.6      19.4X
+UNICODE_CI                                            5954           5979          35          0.0      148838.8      19.7X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - hashFunction:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 ------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                        2279           2280           1          0.0       56985.7       1.0X
-UTF8_LCASE                                         6409           6438          40          0.0      160228.3       2.8X
-UNICODE                                           22185          22209          34          0.0      554620.6       9.7X
-UNICODE_CI                                        27988          27995          10          0.0      699696.3      12.3X
+UTF8_BINARY                                        1685           1685           0          0.0       42132.7       1.0X
+UTF8_LCASE                                         5882           5894          17          0.0      147057.8       3.5X
+UNICODE                                           22033          22081          68          0.0      550824.6      13.1X
+UNICODE_CI                                        27155          27157           4          0.0      678872.2      16.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - contains:     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 ------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                         600            600           0          0.1       15000.5       1.0X
-UTF8_LCASE                                         8942           8943           2          0.0      223537.8      14.9X
-UNICODE                                           59407          59441          48          0.0     1485174.9      99.0X
-UNICODE_CI                                        59828          60073         347          0.0     1495698.8      99.7X
+UTF8_BINARY                                         412            413           0          0.1       10306.7       1.0X
+UTF8_LCASE                                         9920           9920           1          0.0      247993.6      24.1X
+UNICODE                                           64409          64893         684          0.0     1610231.8     156.2X
+UNICODE_CI                                        68461          68597         193          0.0     1711517.8     166.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - startsWith:   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 ------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                         412            412           1          0.1       10291.0       1.0X
-UTF8_LCASE                                         5577           5578           1          0.0      139431.9      13.5X
-UNICODE                                           59947          59948           1          0.0     1498674.8     145.6X
-UNICODE_CI                                        60407          60611         289          0.0     1510169.7     146.7X
+UTF8_BINARY                                         275            276           0          0.1        6882.8       1.0X
+UTF8_LCASE                                         6243           6259          22          0.0      156081.1      22.7X
+UNICODE                                           67789          68400         864          0.0     1694729.5     246.2X
+UNICODE_CI                                        68825          69038         301          0.0     1720629.0     250.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - endsWith:     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 ------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                         398            399           1          0.1        9953.4       1.0X
-UTF8_LCASE                                         5365           5371           9          0.0      134132.4      13.5X
-UNICODE                                           66999          67018          27          0.0     1674971.1     168.3X
-UNICODE_CI                                        66289          66317          39          0.0     1657216.8     166.5X
+UTF8_BINARY                                         260            260           0          0.2        6497.2       1.0X
+UTF8_LCASE                                         6380           6394          20          0.0      159505.1      24.5X
+UNICODE                                           74572          74934         512          0.0     1864298.3     286.9X
+UNICODE_CI                                        75406          75806         567          0.0     1885138.8     290.1X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - initCap using impl execICU:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 --------------------------------------------------------------------------------------------------------------------------------------
-UNICODE                                                           270            270           0          0.1        6741.3       1.0X
-UNICODE_CI                                                        270            271           1          0.1        6750.0       1.0X
+UNICODE                                                           217            218           1          0.2        5427.5       1.0X
+UNICODE_CI                                                        217            220           3          0.2        5432.7       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - initCap using impl execBinaryICU:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 --------------------------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                                             327            328           1          0.1        8178.4       1.0X
-UTF8_LCASE                                                              327            327           1          0.1        8168.1       1.0X
-UNICODE                                                                 327            327           0          0.1        8166.2       1.0X
-UNICODE_CI                                                              327            327           1          0.1        8167.4       1.0X
+UTF8_BINARY                                                             293            295           3          0.1        7313.4       1.0X
+UTF8_LCASE                                                              293            294           1          0.1        7328.9       1.0X
+UNICODE                                                                 293            297           6          0.1        7314.5       1.0X
+UNICODE_CI                                                              293            294           1          0.1        7322.7       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - initCap using impl execBinary:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 -----------------------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                                          176            177           1          0.2        4405.0       1.0X
-UTF8_LCASE                                                           176            177           1          0.2        4403.7       1.0X
-UNICODE                                                              176            177           1          0.2        4404.9       1.0X
-UNICODE_CI                                                           176            177           0          0.2        4402.9       1.0X
+UTF8_BINARY                                                           84             86           2          0.5        2098.0       1.0X
+UTF8_LCASE                                                            84             85           1          0.5        2098.3       1.0X
+UNICODE                                                               83             85           2          0.5        2083.1       1.0X
+UNICODE_CI                                                            84             85           1          0.5        2097.0       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 collation unit benchmarks - initCap using impl execLowercase:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns) Relative time
 --------------------------------------------------------------------------------------------------------------------------------------------
-UTF8_BINARY                                                             271            272           1          0.1        6781.9       1.0X
-UTF8_LCASE                                                              271            272           1          0.1        6779.5       1.0X
-UNICODE                                                                 271            272           2          0.1        6775.2       1.0X
-UNICODE_CI                                                              271            274           7          0.1        6778.1       1.0X
+UTF8_BINARY                                                             218            219           1          0.2        5455.8       1.0X
+UTF8_LCASE                                                              219            220           3          0.2        5463.1       1.0X
+UNICODE                                                                 219            220           2          0.2        5484.9       1.0X
+UNICODE_CI                                                              219            220           1          0.2        5471.2       1.0X
 

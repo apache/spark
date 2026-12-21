@@ -53,35 +53,38 @@ import org.apache.spark.sql.types.{
  * a wider type when one of the children is a string.
  */
 object AnsiStringPromotionTypeCoercion {
-  def apply(expression: Expression): Expression = expression match {
-    case b @ BinaryOperator(left, right)
-        if findWiderTypeForString(left.dataType, right.dataType).isDefined =>
-      val promoteType = findWiderTypeForString(left.dataType, right.dataType).get
-      b.withNewChildren(Seq(castExpr(left, promoteType), castExpr(right, promoteType)))
+  def apply(expression: Expression): Expression =
+    TryModeCasts(expression, promoteStrings(expression))
+
+  private def promoteStrings(expression: Expression): Expression = expression match {
+    case b: BinaryOperator
+        if findWiderTypeForString(b.left.dataType, b.right.dataType).isDefined =>
+      val promoteType = findWiderTypeForString(b.left.dataType, b.right.dataType).get
+      b.withNewChildren(Seq(castExpr(b.left, promoteType), castExpr(b.right, promoteType)))
 
     case Abs(e @ StringTypeExpression(), failOnError) => Abs(Cast(e, DoubleType), failOnError)
     case m @ UnaryMinus(e @ StringTypeExpression(), _) =>
       m.withNewChildren(Seq(Cast(e, DoubleType)))
     case UnaryPositive(e @ StringTypeExpression()) => UnaryPositive(Cast(e, DoubleType))
 
-    case d @ DateAdd(left @ StringTypeExpression(), _) =>
+    case d @ DateAdd(left @ StringTypeExpression(), _, _) =>
       d.copy(startDate = Cast(d.startDate, DateType))
-    case d @ DateAdd(_, right @ StringTypeExpression()) =>
+    case d @ DateAdd(_, right @ StringTypeExpression(), _) =>
       d.copy(days = Cast(right, IntegerType))
-    case d @ DateSub(left @ StringTypeExpression(), _) =>
+    case d @ DateSub(left @ StringTypeExpression(), _, _) =>
       d.copy(startDate = Cast(d.startDate, DateType))
-    case d @ DateSub(_, right @ StringTypeExpression()) =>
+    case d @ DateSub(_, right @ StringTypeExpression(), _) =>
       d.copy(days = Cast(right, IntegerType))
 
-    case s @ SubtractDates(left @ StringTypeExpression(), _, _) =>
+    case s @ SubtractDates(left @ StringTypeExpression(), _, _, _) =>
       s.copy(left = Cast(s.left, DateType))
-    case s @ SubtractDates(_, right @ StringTypeExpression(), _) =>
+    case s @ SubtractDates(_, right @ StringTypeExpression(), _, _) =>
       s.copy(right = Cast(s.right, DateType))
-    case t @ TimestampAddInterval(left @ StringTypeExpression(), _, _) =>
+    case t @ TimestampAddInterval(left @ StringTypeExpression(), _, _, _) =>
       t.copy(start = Cast(t.start, TimestampType))
-    case t @ SubtractTimestamps(left @ StringTypeExpression(), _, _, _) =>
+    case t @ SubtractTimestamps(left @ StringTypeExpression(), _, _, _, _) =>
       t.copy(left = Cast(t.left, t.right.dataType))
-    case t @ SubtractTimestamps(_, right @ StringTypeExpression(), _, _) =>
+    case t @ SubtractTimestamps(_, right @ StringTypeExpression(), _, _, _) =>
       t.copy(right = Cast(right, t.left.dataType))
 
     case other => other

@@ -16,18 +16,18 @@
  */
 package org.apache.spark.sql.avro
 
-import java.io.{FileNotFoundException, IOException}
+import java.io.{Closeable, FileNotFoundException, IOException}
 import java.util.Locale
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.avro.{Schema, SchemaFormatter, SchemaParseException}
-import org.apache.avro.file.{DataFileReader, FileReader}
+import org.apache.avro.file.{DataFileReader, DataFileStream, FileReader}
 import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 import org.apache.avro.mapred.{AvroOutputFormat, FsInput}
 import org.apache.avro.mapreduce.AvroJob
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.FileStatus
+import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
 import org.apache.hadoop.mapreduce.Job
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
@@ -38,7 +38,7 @@ import org.apache.spark.sql.avro.AvroCompressionCodec._
 import org.apache.spark.sql.avro.AvroOptions.IGNORE_EXTENSION
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
-import org.apache.spark.sql.execution.datasources.{DataSourceUtils, OutputWriterFactory}
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, OutputWriterFactory, SupportsArchiveFormat}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.util.Utils
@@ -86,8 +86,22 @@ private[sql] object AvroUtils extends Logging {
     // User can specify an optional avro json schema.
     val avroSchema = parsedOptions.schema
       .getOrElse {
-        inferAvroSchemaFromFiles(files, conf, parsedOptions.ignoreExtension,
-          new FileSourceOptions(CaseInsensitiveMap(options)).ignoreCorruptFiles)
+        val fileSourceOptions = new FileSourceOptions(CaseInsensitiveMap(options))
+        // Avro does not merge schemas; the first schema found wins, archives before loose files.
+        // Only the first entry of each archive is tried; later entries are never read.
+        val (archives, nonArchives) = if (fileSourceOptions.archiveFormatEnabled) {
+          files.partition(f => SupportsArchiveFormat.isArchivePath(f.getPath))
+        } else {
+          (Seq.empty[FileStatus], files)
+        }
+        if (archives.nonEmpty) {
+          inferAvroSchemaFromArchives(archives, nonArchives, conf, parsedOptions.ignoreExtension,
+            fileSourceOptions.ignoreCorruptFiles, fileSourceOptions.ignoreMissingFiles,
+            fileSourceOptions.archivePathFilterPattern)
+        } else {
+          inferAvroSchemaFromFiles(files, conf, parsedOptions.ignoreExtension,
+            fileSourceOptions.ignoreCorruptFiles)
+        }
       }
 
     SchemaConverters.toSqlType(
@@ -222,6 +236,76 @@ private[sql] object AvroUtils extends Logging {
     }
   }
 
+  /**
+   * Infers an Avro schema from archives by reading the writer schema from the Avro header of an
+   * archive's first entry via a forward-only [[DataFileStream]] -- the archive is streamed, never
+   * unpacked to disk, and records are never scanned. Mirrors [[inferAvroSchemaFromFiles]]: schema
+   * evolution is not supported, so the first schema found (across the archives, then any loose
+   * files) is used for the whole dataset, and archives past the one that yields it are never
+   * opened.
+   */
+  private def inferAvroSchemaFromArchives(
+      archives: Seq[FileStatus],
+      nonArchives: Seq[FileStatus],
+      conf: Configuration,
+      ignoreExtension: Boolean,
+      ignoreCorruptFiles: Boolean,
+      ignoreMissingFiles: Boolean,
+      archivePathFilter: Option[GlobPattern]): Schema = {
+    archives.iterator
+      .flatMap { f =>
+        firstArchiveEntrySchema(
+          f.getPath, conf, ignoreCorruptFiles, ignoreMissingFiles, archivePathFilter)
+      }
+      .nextOption()
+      .getOrElse {
+        inferAvroSchemaFromFiles(nonArchives, conf, ignoreExtension, ignoreCorruptFiles)
+      }
+  }
+
+  /**
+   * Reads the Avro writer schema of `path`'s first entry that is not skipped from its
+   * [[DataFileStream]] header (records are never scanned), then closes the archive without reading
+   * further entries. Returns `None` for an archive with no such entry, or for a missing/corrupt
+   * archive under the respective ignore flag. Because only the first entry is read, a corrupt later
+   * entry never affects inference -- matching [[inferAvroSchemaFromFiles]], which stops at the
+   * first readable file.
+   */
+  private def firstArchiveEntrySchema(
+      path: Path,
+      conf: Configuration,
+      ignoreCorruptFiles: Boolean,
+      ignoreMissingFiles: Boolean,
+      archivePathFilter: Option[GlobPattern]): Option[Schema] = {
+    try {
+      // The iterator is closed below to release the archive without draining the other entries.
+      val entries = SupportsArchiveFormat.readArchiveEntries(
+          path, conf, archivePathFilter = archivePathFilter) { (_, in) =>
+        val stream = new DataFileStream[GenericRecord](in, new GenericDatumReader[GenericRecord]())
+        try {
+          Iterator.single(stream.getSchema)
+        } finally {
+          stream.close()
+        }
+      }
+      try {
+        if (entries.hasNext) Some(entries.next()) else None
+      } finally {
+        entries match {
+          case c: Closeable => c.close()
+          case _ =>
+        }
+      }
+    } catch {
+      case _: FileNotFoundException if ignoreMissingFiles =>
+        logWarning(log"Skipped missing archive: ${MDC(PATH, path)}")
+        None
+      case e @ (_: RuntimeException | _: IOException) if ignoreCorruptFiles =>
+        logWarning(log"Skipped the corrupted archive: ${MDC(PATH, path)}", e)
+        None
+    }
+  }
+
   // The trait provides iterator-like interface for reading records from an Avro file,
   // deserializing and returning them as internal rows.
   trait RowReader {
@@ -286,17 +370,28 @@ private[sql] object AvroUtils extends Logging {
    * @param positionalFieldMatch If true, perform field matching in a positional fashion
    *                             (structural comparison between schemas, ignoring names);
    *                             otherwise, perform field matching using field names.
+   * @param dataSchemaPositions The position of each `catalystSchema` field in the schema it was
+   *                            projected from, for a positional match against a projection. A
+   *                            positional match pairs a Catalyst field with the Avro field at the
+   *                            same position, and that position is the one in the full schema, so
+   *                            a read of only the third column still takes the third Avro field.
+   *                            Empty when `catalystSchema` is not a projection, in which case a
+   *                            field's own position is used.
    */
   class AvroSchemaHelper(
       avroSchema: Schema,
       catalystSchema: StructType,
       avroPath: Seq[String],
       catalystPath: Seq[String],
-      positionalFieldMatch: Boolean) {
+      positionalFieldMatch: Boolean,
+      dataSchemaPositions: Array[Int] = Array.empty) {
     if (avroSchema.getType != Schema.Type.RECORD) {
       throw new IncompatibleSchemaException(
         s"Attempting to treat ${avroSchema.getName} as a RECORD, but it was: ${avroSchema.getType}")
     }
+    require(dataSchemaPositions.isEmpty || dataSchemaPositions.length == catalystSchema.length,
+      s"Got ${dataSchemaPositions.length} data schema positions for " +
+        s"${catalystSchema.length} Catalyst fields")
 
     private[this] val avroFieldArray = avroSchema.getFields.asScala.toArray
     private[this] val fieldMap = avroSchema.getFields.asScala
@@ -320,8 +415,9 @@ private[sql] object AvroUtils extends Logging {
         if (getAvroField(sqlField.name, sqlPos).isEmpty &&
           (!ignoreNullable || !sqlField.nullable)) {
           if (positionalFieldMatch) {
-            throw new IncompatibleSchemaException("Cannot find field at position " +
-              s"$sqlPos of ${toFieldStr(avroPath)} from Avro schema (using positional matching)")
+            throw new IncompatibleSchemaException(
+              s"Cannot find field at position ${avroPosition(sqlPos)} of " +
+                s"${toFieldStr(avroPath)} from Avro schema (using positional matching)")
           } else {
             throw new IncompatibleSchemaException(
               s"Cannot find ${toFieldStr(catalystPath :+ sqlField.name)} in Avro schema")
@@ -375,11 +471,15 @@ private[sql] object AvroUtils extends Logging {
     /** Get the Avro field corresponding to the provided Catalyst field name/position, if any. */
     def getAvroField(fieldName: String, catalystPos: Int): Option[Schema.Field] = {
       if (positionalFieldMatch) {
-        avroFieldArray.lift(catalystPos)
+        avroFieldArray.lift(avroPosition(catalystPos))
       } else {
         getFieldByName(fieldName)
       }
     }
+
+    /** The Avro field position a positional match pairs the given Catalyst position with. */
+    private def avroPosition(catalystPos: Int): Int =
+      if (dataSchemaPositions.isEmpty) catalystPos else dataSchemaPositions(catalystPos)
   }
 
   /**

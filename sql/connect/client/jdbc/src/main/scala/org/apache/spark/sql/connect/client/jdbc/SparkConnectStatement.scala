@@ -19,14 +19,20 @@ package org.apache.spark.sql.connect.client.jdbc
 
 import java.sql.{Array => _, _}
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.connect.client.SparkResult
+import org.apache.spark.sql.connect.client.jdbc.util.JdbcErrorUtils
+import org.apache.spark.sql.types.{LongType, StructType}
 
 class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
 
   private var operationId: String = _
   private var resultSet: SparkConnectResultSet = _
+  private var updateCount: Long = 0L
 
   private var maxRows: Int = 0
+
+  private var resultsExhausted: Boolean = false
 
   @volatile private var closed: Boolean = false
 
@@ -69,7 +75,11 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     }
   }
 
-  override def executeUpdate(sql: String): Int = {
+  private def toIntCount(count: Long): Int = math.min(count, Int.MaxValue.toLong).toInt
+
+  override def executeUpdate(sql: String): Int = toIntCount(executeLargeUpdate(sql))
+
+  override def executeLargeUpdate(sql: String): Long = {
     val hasResultSet = execute(sql)
     if (hasResultSet) {
       // user are not expected to access the result set in this case,
@@ -78,13 +88,24 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
       throw new SQLException("The query produces a ResultSet.")
     } else {
       assert(resultSet == null)
-      getUpdateCount
+      getLargeUpdateCount
     }
   }
 
-  private def hasResultSet(sparkResult: SparkResult[_]): Boolean = {
-    // suppose this works in most cases
-    sparkResult.schema.length > 0
+  private def hasResultSet(sparkResult: SparkResult[_], isCommandResult: Boolean): Boolean = {
+    val schema = sparkResult.schema
+    schema.nonEmpty && !(isCommandResult && SparkConnectStatement.isUpdateCountSchema(schema))
+  }
+
+  // Reads the affected-row count from a command result.
+  // Returns 0 when the count is absent or unknown.
+  private def extractUpdateCount(sparkResult: SparkResult[_]): Long = {
+    val countIndex = SparkConnectStatement.updateCountIndex(sparkResult.schema)
+    if (countIndex < 0) return 0L
+    val rows = sparkResult.toArray
+    if (rows.isEmpty) return 0L
+    val row = rows(0).asInstanceOf[Row]
+    if (row.isNullAt(countIndex)) 0L else math.max(row.getLong(countIndex), 0L)
   }
 
   override def execute(sql: String): Boolean = {
@@ -94,19 +115,25 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     // reset before executing new query
     operationId = null
     resultSet = null
+    resultsExhausted = false
+    updateCount = 0L
 
-    var df = conn.spark.sql(sql)
-    if (maxRows > 0) {
-      df = df.limit(maxRows)
-    }
-    val sparkResult = df.collectResult()
-    operationId = sparkResult.operationId
-    if (hasResultSet(sparkResult)) {
-      resultSet = new SparkConnectResultSet(sparkResult, this)
-      true
-    } else {
-      sparkResult.close()
-      false
+    JdbcErrorUtils.mapToSQLException {
+      val (plainDf, isCommandResult) = conn.spark.sqlWithCommandFlag(sql)
+      val df = if (maxRows > 0) plainDf.limit(maxRows) else plainDf
+      val sparkResult = df.collectResult()
+      operationId = sparkResult.operationId
+      if (hasResultSet(sparkResult, isCommandResult)) {
+        resultSet = new SparkConnectResultSet(sparkResult, this)
+        true
+      } else {
+        try {
+          updateCount = extractUpdateCount(sparkResult)
+        } finally {
+          sparkResult.close()
+        }
+        false
+      }
     }
   }
 
@@ -143,8 +170,13 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     0
   }
 
-  override def setQueryTimeout(seconds: Int): Unit =
-    throw new SQLFeatureNotSupportedException
+  // This driver does not apply a query timeout; validate and silently drop the value.
+  override def setQueryTimeout(seconds: Int): Unit = {
+    checkOpen()
+    if (seconds < 0) {
+      throw new SQLException("Query timeout must be zero or a positive integer.")
+    }
+  }
 
   override def cancel(): Unit = {
     checkOpen()
@@ -161,38 +193,65 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
   override def setCursorName(name: String): Unit =
     throw new SQLFeatureNotSupportedException
 
-  override def getUpdateCount: Int = {
+  override def getUpdateCount: Int = toIntCount(getLargeUpdateCount)
+
+  override def getLargeUpdateCount: Long = {
     checkOpen()
 
-    if (resultSet != null) {
-      -1
+    if (resultsExhausted || resultSet != null) {
+      -1L
     } else {
-      0 // always return 0 because affected rows is not supported yet
+      updateCount
     }
   }
 
-  override def getMoreResults: Boolean =
-    throw new SQLFeatureNotSupportedException
+  // a single result per execute(), so there is no next one: close the current
+  // ResultSet and mark exhausted, flipping getUpdateCount() to -1 so drain loops end
+  override def getMoreResults: Boolean = {
+    checkOpen()
+    if (resultSet != null) {
+      resultSet.close()
+      resultSet = null
+    }
+    resultsExhausted = true
+    false
+  }
 
-  override def setFetchDirection(direction: Int): Unit =
-    throw new SQLFeatureNotSupportedException
+  override def setFetchDirection(direction: Int): Unit = {
+    checkOpen()
+    if (direction != ResultSet.FETCH_FORWARD) {
+      throw new SQLException(
+        s"Fetch direction ${JdbcErrorUtils.stringifyFetchDirection(direction)} is not supported.")
+    }
+  }
 
-  override def getFetchDirection: Int =
-    throw new SQLFeatureNotSupportedException
+  override def getFetchDirection: Int = {
+    checkOpen()
+    ResultSet.FETCH_FORWARD
+  }
 
-  override def setFetchSize(rows: Int): Unit =
-    throw new SQLFeatureNotSupportedException
+  // This driver does not apply a fetch size hint; validate and silently drop the value.
+  override def setFetchSize(rows: Int): Unit = {
+    checkOpen()
+    if (rows < 0) {
+      throw new SQLException("Fetch size must be zero or a positive integer.")
+    }
+  }
 
-  override def getFetchSize: Int =
-    throw new SQLFeatureNotSupportedException
+  override def getFetchSize: Int = {
+    checkOpen()
+    0
+  }
 
   override def getResultSetConcurrency: Int = {
     checkOpen()
     ResultSet.CONCUR_READ_ONLY
   }
 
-  override def getResultSetType: Int =
-    throw new SQLFeatureNotSupportedException
+  override def getResultSetType: Int = {
+    checkOpen()
+    ResultSet.TYPE_FORWARD_ONLY
+  }
 
   override def addBatch(sql: String): Unit =
     throw new SQLFeatureNotSupportedException
@@ -221,6 +280,15 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
     throw new SQLFeatureNotSupportedException
 
   override def executeUpdate(sql: String, columnNames: Array[String]): Int =
+    throw new SQLFeatureNotSupportedException
+
+  override def executeLargeUpdate(sql: String, autoGeneratedKeys: Int): Long =
+    throw new SQLFeatureNotSupportedException
+
+  override def executeLargeUpdate(sql: String, columnIndexes: Array[Int]): Long =
+    throw new SQLFeatureNotSupportedException
+
+  override def executeLargeUpdate(sql: String, columnNames: Array[String]): Long =
     throw new SQLFeatureNotSupportedException
 
   override def execute(sql: String, autoGeneratedKeys: Int): Boolean =
@@ -264,4 +332,13 @@ class SparkConnectStatement(conn: SparkConnectConnection) extends Statement {
   }
 
   override def isWrapperFor(iface: Class[_]): Boolean = iface.isInstance(this)
+}
+
+private[jdbc] object SparkConnectStatement {
+  private[jdbc] def updateCountIndex(schema: StructType): Int = {
+    schema.fields.indexWhere(f => f.name == "num_affected_rows" && f.dataType == LongType)
+  }
+
+  // A command result with a BIGINT num_affected_rows column is an update count.
+  private[jdbc] def isUpdateCountSchema(schema: StructType): Boolean = updateCountIndex(schema) >= 0
 }

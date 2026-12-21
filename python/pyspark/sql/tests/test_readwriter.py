@@ -24,12 +24,12 @@ from pyspark.sql import Row
 from pyspark.sql.functions import col, lit
 from pyspark.sql.readwriter import DataFrameWriterV2
 from pyspark.sql.types import (
-    StructType,
-    StructField,
-    StringType,
-    BinaryType,
     ArrayType,
+    BinaryType,
     MapType,
+    StringType,
+    StructField,
+    StructType,
 )
 from pyspark.testing import assertDataFrameEqual
 from pyspark.testing.sqlutils import ReusedSQLTestCase
@@ -304,14 +304,45 @@ class ReadwriterTestsMixin:
             self.spark.read.schema("id LONG, data STRING").option("startingVersion", "1").changes(
                 "nonexistent_table"
             )
-        self.assertIn("changes", str(ctx.exception))
+        self.check_error(
+            exception=ctx.exception,
+            errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+            messageParameters={"operation": "changes"},
+        )
+        self.assertEqual(ctx.exception.getSqlState(), "0A000")
 
     def test_streaming_changes_rejects_user_schema(self):
         with self.assertRaises(AnalysisException) as ctx:
             self.spark.readStream.schema("id LONG, data STRING").option(
                 "startingVersion", "1"
             ).changes("nonexistent_table")
-        self.assertIn("changes", str(ctx.exception))
+        self.check_error(
+            exception=ctx.exception,
+            errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+            messageParameters={"operation": "changes"},
+        )
+        self.assertEqual(ctx.exception.getSqlState(), "0A000")
+
+    def test_option_none_is_filtered(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "data.csv")
+            with open(path, "w") as f:
+                f.write('"",val\n')
+            schema = "a STRING, b STRING"
+            expected = [Row(a=None, b="val")]
+            self.assertEqual(
+                self.spark.read.schema(schema).option("nullValue", None).csv(path).collect(),
+                expected,
+            )
+            self.assertEqual(
+                self.spark.read.schema(schema).options(nullValue=None).csv(path).collect(),
+                expected,
+            )
+
+    def test_writer_option_none_chains_safely(self):
+        df = self.spark.createDataFrame([(1,)], "x INT")
+        self.assertIsNotNone(df.write.option("foo", None).option("bar", "baz"))
+        self.assertIsNotNone(df.write.options(foo=None, bar="baz"))
 
 
 class ReadwriterV2TestsMixin:
@@ -335,7 +366,8 @@ class ReadwriterV2TestsMixin:
 
     def check_partitioning_functions(self, tpe):
         import datetime
-        from pyspark.sql.functions.partitioning import years, months, days, hours, bucket
+
+        from pyspark.sql.functions.partitioning import bucket, days, hours, months, years
 
         df = self.spark.createDataFrame(
             [(1, datetime.datetime(2000, 1, 1), "foo")], ("id", "ts", "value")
@@ -353,7 +385,8 @@ class ReadwriterV2TestsMixin:
 
     def partitioning_functions_user_error(self):
         import datetime
-        from pyspark.sql.functions.partitioning import years, months, days, hours, bucket
+
+        from pyspark.sql.functions.partitioning import bucket, days, hours, months, years
 
         df = self.spark.createDataFrame(
             [(1, datetime.datetime(2000, 1, 1), "foo")], ("id", "ts", "value")
@@ -397,6 +430,34 @@ class ReadwriterV2TestsMixin:
         with self.assertRaisesRegex(AnalysisException, "TABLE_OR_VIEW_NOT_FOUND"):
             df.writeTo("test_table").overwrite(lit(True))
 
+    def test_write_modes_with_options_and_properties(self):
+        with self.sql_conf(
+            {"spark.sql.catalog.testcat": "org.apache.spark.sql.connector.catalog.InMemoryCatalog"}
+        ):
+            tbl = "testcat.pyspark_writer_v2_modes"
+            with self.table(tbl):
+                df = self.spark.range(3)
+                with self.assertRaisesRegex(AnalysisException, "TABLE_OR_VIEW_NOT_FOUND"):
+                    df.writeTo(tbl).replace()
+
+                df.writeTo(tbl).tableProperty("prop", "value").createOrReplace()
+                self.assertEqual(3, self.spark.table(tbl).count())
+                props = self.spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()
+                self.assertIn(("prop", "value"), [tuple(r) for r in props])
+
+                with self.assertRaisesRegex(AnalysisException, "TABLE_OR_VIEW_ALREADY_EXISTS"):
+                    df.writeTo(tbl).create()
+
+                df.writeTo(tbl).append()
+                self.assertEqual(6, self.spark.table(tbl).count())
+                # The in-memory table fails any write that carries this write option.
+                writer = df.writeTo(tbl).option("spark.sql.test.simulateFailedWrite", "true")
+                with self.assertRaisesRegex(Exception, "Manual write to table failure"):
+                    writer.append()
+                self.assertEqual(6, self.spark.table(tbl).count())
+                self.spark.range(2).writeTo(tbl).overwritePartitions()
+                self.assertEqual(2, self.spark.table(tbl).count())
+
     def test_cluster_by(self):
         data = [
             (1, "foo", 3.0),
@@ -419,9 +480,23 @@ class ReadwriterV2TestsMixin:
             self.assertEqual(get_cluster_by_cols(), ["x"])
             self.assertSetEqual(set(data), set(self.spark.table(table_name).collect()))
 
+    def test_v2_writer_option_none_chains_safely(self):
+        df = self.spark.createDataFrame([(1,)], "x INT")
+        self.assertIsNotNone(df.writeTo("notexist").option("foo", None).option("bar", "baz"))
+        self.assertIsNotNone(df.writeTo("notexist").options(foo=None, bar="baz"))
+
 
 class ReadwriterTests(ReadwriterTestsMixin, ReusedSQLTestCase):
-    pass
+    # Classic only: Spark Connect's DataStreamReader.changes does not validate the argument type.
+    def test_streaming_changes_rejects_non_str_table_name(self):
+        with self.assertRaises(PySparkTypeError) as pe:
+            self.spark.readStream.changes(123)
+
+        self.check_error(
+            exception=pe.exception,
+            errorClass="NOT_EXPECTED_TYPE",
+            messageParameters={"arg_name": "tableName", "expected_type": "str", "arg_type": "int"},
+        )
 
 
 class ReadwriterV2Tests(ReadwriterV2TestsMixin, ReusedSQLTestCase):

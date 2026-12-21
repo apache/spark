@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: State Data Source Integration Guide
 title: State Data Source Integration Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
@@ -112,7 +111,7 @@ The following options must be set for the source.
 <tr>
   <td>path</td>
   <td>string</td>
-  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", `path`) or load(`path`).</td>
+  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", <code>path</code>) or load(<code>path</code>).</td>
 </tr>
 </table>
 
@@ -171,7 +170,7 @@ The following configurations are optional:
 <tr>
   <td>changeEndBatchId</td>
   <td>numeric value</td>
-  <td>latest commited batchId</td>
+  <td>latest committed batchId</td>
   <td>Represents the last batch to read in the read change feed mode. This option requires 'readChangeFeed' to be set to true.</td>
 </tr>
 <tr>
@@ -353,7 +352,7 @@ The following options must be set for the source:
 <tr>
   <td>path</td>
   <td>string</td>
-  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", `path`) or load(`path`).</td>
+  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", <code>path</code>) or load(<code>path</code>).</td>
 </tr>
 </table>
 

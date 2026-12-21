@@ -65,7 +65,7 @@ class ResolveReferencesInAggregate(val catalogManager: CatalogManager) extends S
       resolveExpressionByPlanChildren(_, planForResolve))
     val resolvedAggExprsWithLCA = resolveLateralColumnAlias(resolvedAggExprsBasic)
     val resolvedAggExprsFinal = resolvedAggExprsWithLCA.map(resolveColsLastResort)
-      .map(_.asInstanceOf[NamedExpression])
+      .map(e => aliasIfOuterReference(e.asInstanceOf[NamedExpression]))
     // `groupingExpressions` may rely on `aggregateExpressions`, due to features like GROUP BY alias
     // and GROUP BY ALL. We only do basic resolution for `groupingExpressions`, and will further
     // resolve it after `aggregateExpressions` are all resolved. Note: the basic resolution is
@@ -116,7 +116,12 @@ class ResolveReferencesInAggregate(val catalogManager: CatalogManager) extends S
       groupExprs.map { g =>
         g.transformWithPruning(_.containsPattern(UNRESOLVED_ATTRIBUTE)) {
           case u: UnresolvedAttribute =>
-            selectList.find(ne => conf.resolver(ne.name, u.name)).getOrElse(u)
+            // The name of an optional reference that is not found is not a GROUP BY alias.
+            selectList
+              .find { ne =>
+                conf.resolver(ne.name, u.name) && !OptionalReferences.isNullReferenceAlias(ne)
+              }
+              .getOrElse(u)
         }
       }
     } else {

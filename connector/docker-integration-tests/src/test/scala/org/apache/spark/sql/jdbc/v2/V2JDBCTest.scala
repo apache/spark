@@ -17,8 +17,11 @@
 
 package org.apache.spark.sql.jdbc.v2
 
+import java.sql.SQLException
+
 import org.apache.logging.log4j.Level
 
+import org.apache.spark.SparkException
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{IndexAlreadyExistsException, NoSuchIndexException}
@@ -27,12 +30,12 @@ import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalo
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.NullOrdering
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCRDD
+import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.DockerIntegrationFunSuite
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.DockerTest
 
-@DockerTest
 private[v2] trait V2JDBCTest
   extends DataSourcePushdownTestUtils
   with DockerIntegrationFunSuite
@@ -56,6 +59,7 @@ private[v2] trait V2JDBCTest
       jdbcClientType: String = "STRING"): Metadata = new MetadataBuilder()
     .putLong("scale", 0)
     .putBoolean("isTimestampNTZ", false)
+    .putBoolean("preferTimestampNanos", false)
     .putBoolean("isSigned", dataType.isInstanceOf[NumericType])
     .putString("jdbcClientType", jdbcClientType)
     .build()
@@ -81,7 +85,7 @@ private[v2] trait V2JDBCTest
     // nullable is true in the expectedSchema because Spark always sets nullable to true
     // regardless of the JDBC metadata https://github.com/apache/spark/pull/18445
     var expectedSchema = new StructType().add("ID", StringType, true, defaultMetadata())
-    // If function is not overriden we don't want to compare external engine types
+    // If function is not overridden we don't want to compare external engine types
     var expectedSchemaWithoutJdbcClientType =
       removeMetadataFromAllFields(expectedSchema, "jdbcClientType")
     var schemaWithoutJdbcClientType =
@@ -91,7 +95,7 @@ private[v2] trait V2JDBCTest
     t = spark.table(s"$catalogName.alt_table")
     expectedSchema = new StructType().add("ID", StringType, true, defaultMetadata())
 
-    // If function is not overriden we don't want to compare external engine types
+    // If function is not overridden we don't want to compare external engine types
     expectedSchemaWithoutJdbcClientType =
       removeMetadataFromAllFields(expectedSchema, "jdbcClientType")
     schemaWithoutJdbcClientType =
@@ -118,7 +122,7 @@ private[v2] trait V2JDBCTest
       .add("ID1", StringType, true, defaultMetadata())
       .add("ID2", StringType, true, defaultMetadata())
 
-    // If function is not overriden we don't want to compare external engine types
+    // If function is not overridden we don't want to compare external engine types
     val expectedSchemaWithoutJdbcClientType =
       removeMetadataFromAllFields(expectedSchema, "jdbcClientType")
     val schemaWithoutJdbcClientType =
@@ -148,7 +152,7 @@ private[v2] trait V2JDBCTest
       partitionColumn: String)
   val tableNameToPartinioningOptions: Map[String, PartitioningInfo] = Map(
     "employee" -> PartitioningInfo("4", "1", "8", "dept"),
-    // new_table is used in "SPARK-37038: Test TABLESAMPLE" test
+    // new_table is used in "SPARK-37038,SPARK-57040: Test TABLESAMPLE" test
     "new_table" -> PartitioningInfo("4", "1", "20", "col1")
   )
 
@@ -470,6 +474,21 @@ private[v2] trait V2JDBCTest
 
   def supportsTableSample: Boolean = false
 
+  def supportsTableSampleSystem: Boolean = false
+
+  /**
+   * Columns of the `ts_filter` table that Spark reads as TimestampType. A suite that returns a
+   * non-empty list must create `ts_filter (id, <columns>)` holding [[timestampFilterRows]] as UTC
+   * instants (zoned columns) or UTC wall-clock values (zoneless columns).
+   */
+  def timestampFilterColumns: Seq[String] = Nil
+
+  /** (id, UTC wall clock) rows of `ts_filter`, spread across the UTC, Chicago and LA day edges. */
+  protected val timestampFilterRows: Seq[(Int, String)] = Seq(
+    "2026-06-25 20:00:00", "2026-06-26 02:00:00", "2026-06-26 05:00:00",
+    "2026-06-26 12:00:00", "2026-06-26 20:00:00", "2026-06-26 23:00:00",
+    "2026-06-27 03:00:00", "2026-06-27 05:00:00").zipWithIndex.map(_.swap)
+
   test("SPARK-48172: Test CONTAINS") {
     val df1 = spark.sql(
       s"""
@@ -699,9 +718,80 @@ private[v2] trait V2JDBCTest
     assert(rows12(5).getString(0) === "special_character_underscorenot_present")
   }
 
+  // Whether the dialect can push down IS [NOT] NULL over a predicate operand, e.g.
+  // `(a = 10000) IS NULL`. MsSqlServer has no boolean type, so it cannot and Spark evaluates it.
+  protected def supportsIsNullOverPredicate: Boolean = true
+
+  test("SPARK-57243: IS [NOT] NULL over a composite operand is pushed down") {
+    val tbl = s"$catalogName.composite_is_null"
+    withTable(tbl) {
+      // b is a string label so the result type is the same across dialects (an INT column
+      // comes back as BigDecimal on some engines such as Oracle).
+      sql(s"CREATE TABLE $tbl (a INT, b VARCHAR(8))")
+      Seq[(Option[Int], String)]((Some(10000), "x"), (Some(20000), "y"), (None, "z"))
+        .toDF("a", "b").write.insertInto(tbl)
+
+      // Binary comparison operand must be parenthesized as `(a = 10000) IS [NOT] NULL`.
+      // The NULL row exercises the IS NULL branch: (NULL = 10000) is NULL, so it matches
+      // IS NULL and not IS NOT NULL. Dialects without a boolean type (e.g. SQL Server) cannot
+      // push this, but Spark evaluates it and returns the same rows.
+      val df1 = sql(s"SELECT b FROM $tbl WHERE (a = 10000) IS NOT NULL")
+      checkFilterPushed(df1, supportsIsNullOverPredicate)
+      assert(df1.collect().map(_.getString(0)).sorted === Array("x", "y"))
+
+      val df2 = sql(s"SELECT b FROM $tbl WHERE (a = 10000) IS NULL")
+      checkFilterPushed(df2, supportsIsNullOverPredicate)
+      assert(df2.collect().map(_.getString(0)) === Array("z"))
+
+      // An arithmetic operand is not a predicate, so it is pushed down by every dialect.
+      val df3 = sql(s"SELECT b FROM $tbl WHERE (a + 10000) IS NOT NULL")
+      checkFilterPushed(df3)
+      assert(df3.collect().map(_.getString(0)).sorted === Array("x", "y"))
+
+      val df4 = sql(s"SELECT b FROM $tbl WHERE (a + 10000) IS NULL")
+      checkFilterPushed(df4)
+      assert(df4.collect().map(_.getString(0)) === Array("z"))
+    }
+  }
+
+  test("SPARK-57988: IS [NOT] NULL over an IN operand is pushed down") {
+    val tbl = s"$catalogName.in_is_null"
+    withTable(tbl) {
+      // b is a string label so the result type is the same across dialects (an INT column
+      // comes back as BigDecimal on some engines such as Oracle).
+      sql(s"CREATE TABLE $tbl (a INT, b VARCHAR(8))")
+      Seq[(Option[Int], String)]((Some(10000), "x"), (Some(20000), "y"), (None, "z"))
+        .toDF("a", "b").write.insertInto(tbl)
+
+      // An IN operand must be parenthesized as `(a IN (...)) IS [NOT] NULL`; the unwrapped
+      // rendering `a IN (...) IS NOT NULL` is a syntax error on engines such as PostgreSQL.
+      // The NULL row exercises the IS NULL branch: (NULL IN (...)) is NULL, so it matches
+      // IS NULL and not IS NOT NULL. Dialects without a boolean type (e.g. SQL Server) cannot
+      // push this, but Spark evaluates it and returns the same rows.
+      val df1 = sql(s"SELECT b FROM $tbl WHERE (a IN (10000, 20000)) IS NOT NULL")
+      checkFilterPushed(df1, supportsIsNullOverPredicate)
+      assert(df1.collect().map(_.getString(0)).sorted === Array("x", "y"))
+
+      val df2 = sql(s"SELECT b FROM $tbl WHERE (a IN (10000, 20000)) IS NULL")
+      checkFilterPushed(df2, supportsIsNullOverPredicate)
+      assert(df2.collect().map(_.getString(0)) === Array("z"))
+    }
+  }
+
+  test("SPARK-57040: TABLESAMPLE with replacement is not pushed down") {
+    withTable(s"$catalogName.new_table") {
+      sql(s"CREATE TABLE $catalogName.new_table (col1 INT, col2 INT)")
+      spark.range(10).select($"id" * 2, $"id" * 2 + 1).write.insertInto(s"$catalogName.new_table")
+      val df = spark.read.table(s"$catalogName.new_table")
+        .sample(withReplacement = true, fraction = 0.5, seed = 12345)
+      checkSamplePushed(df, false)
+      assert(df.collect().length > 0)
+    }
+  }
+
   val partitioningEnabledTestCase = Seq(true, false)
   gridTest(
-    "SPARK-37038: Test TABLESAMPLE"
+    "SPARK-37038,SPARK-57040: Test TABLESAMPLE"
   )(partitioningEnabledTestCase) { partitioningEnabled =>
     if (supportsTableSample) {
       withTable(s"$catalogName.new_table") {
@@ -789,6 +879,27 @@ private[v2] trait V2JDBCTest
         checkSamplePushed(df8, false)
         checkFilterPushed(df8)
         assert(df8.collect().length < 10)
+
+        // SYSTEM sampling pushdown
+        if (supportsTableSampleSystem) {
+          val df9 = sql(s"SELECT * FROM $catalogName.new_table $tableOptions " +
+            "TABLESAMPLE SYSTEM (50 PERCENT)")
+          checkSamplePushed(df9)
+          if (partitioningEnabled) {
+            multiplePartitionAdditionalCheck(df1, partitionInfo)
+          }
+          assert(df9.collect().length <= 10)
+
+          // SYSTEM sampling + column pruning
+          val df10 = sql(s"SELECT col1 FROM $catalogName.new_table $tableOptions " +
+            "TABLESAMPLE SYSTEM (50 PERCENT)")
+          checkSamplePushed(df10)
+          checkColumnPruned(df10, "col1")
+          if (partitioningEnabled) {
+            multiplePartitionAdditionalCheck(df1, partitionInfo)
+          }
+          assert(df10.collect().length <= 10)
+        }
       }
     }
   }
@@ -1268,6 +1379,71 @@ private[v2] trait V2JDBCTest
     }
   }
 
+  // Whether this database rounds a fractional to integral cast rather than truncating like Spark.
+  protected def roundsIntegralCast: Boolean = false
+
+  // Whether a cast of `col` to `target` is pushed down.
+  protected def pushesIntegralCast(col: String, target: String): Boolean = true
+
+  // Whether this database accepts the SQL that Spark 4.4 pushed for a cast to `target`.
+  protected def acceptsLegacyIntegralCast(target: String): Boolean = true
+
+  // `table` holds 1.6, 2.6 and -1.6 in each of `cols`, labeled a, b and c. A pushed filter cast
+  // truncates like Spark, so only 2.6 becomes 2. So does an aggregate: 1 + 2 + (-1) = 2.
+  protected def checkIntegralCastsTruncate(table: String, cols: Seq[String]): Unit = {
+    for (col <- cols; target <- Seq("INT", "BIGINT")) {
+      val pushed = pushesIntegralCast(col, target)
+      val filtered = sql(s"SELECT label FROM $table WHERE CAST($col AS $target) = 2")
+      checkFilterPushed(filtered, pushed)
+      assert(filtered.collect().map(_.getString(0)) === Array("b"))
+
+      val aggregated = sql(s"SELECT SUM(CAST($col AS $target)) FROM $table")
+      checkAggregateRemoved(aggregated, pushed)
+      assert(aggregated.collect().map(_.getLong(0)) === Array(2L))
+    }
+  }
+
+  test("SPARK-58372: fractional to integral cast pushed down truncates toward zero like Spark") {
+    val tbl = s"$catalogName.integral_cast"
+    withTable(tbl) {
+      // label is a string so the result type is the same across dialects (a numeric column
+      // comes back as BigDecimal on some engines such as Oracle).
+      sql(s"CREATE TABLE $tbl (double_col DOUBLE, decimal_col DECIMAL(10, 2), label VARCHAR(8))")
+      // .6 magnitudes make the result independent of tie-breaking: rounding gives 2, truncation 1.
+      sql(s"INSERT INTO $tbl VALUES (1.6, 1.6, 'a'), (2.6, 2.6, 'b'), (-1.6, -1.6, 'c')")
+
+      // A projected cast is evaluated locally, not pushed down, so this guards end-to-end
+      // correctness. Spark truncates toward zero, so -1.6, 1.6 and 2.6 become -1, 1 and 2.
+      Seq("double_col", "decimal_col").foreach { col =>
+        val projected = sql(s"SELECT CAST($col AS INT) FROM $tbl ORDER BY $col")
+        assert(projected.collect().map(_.getInt(0)) === Array(-1, 1, 2))
+      }
+
+      checkIntegralCastsTruncate(tbl, Seq("double_col", "decimal_col"))
+
+      // Legacy behavior: the conf restores the previous pushed SQL. A rounding database then
+      // rounds, so a filter matches 1.6 and a sum is 2 + 3 + (-2) = 3.
+      if (roundsIntegralCast) {
+        withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+          for (col <- Seq("double_col", "decimal_col"); target <- Seq("INT", "BIGINT")) {
+            val aggregated = sql(s"SELECT SUM(CAST($col AS $target)) FROM $tbl")
+            if (acceptsLegacyIntegralCast(target)) {
+              val filtered = sql(s"SELECT label FROM $tbl WHERE CAST($col AS $target) = 2")
+              checkFilterPushed(filtered)
+              assert(filtered.collect().map(_.getString(0)) === Array("a"))
+              checkAggregateRemoved(aggregated)
+              assert(aggregated.collect().map(_.getLong(0)) === Array(3L))
+            } else {
+              // The database rejects the previous SQL, so Spark evaluates the aggregate.
+              checkAggregateRemoved(aggregated, pushed = false)
+              assert(aggregated.collect().map(_.getLong(0)) === Array(2L))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-52262: FAILED_JDBC.TABLE_EXISTS not thrown on connection error") {
     val invalidTableName = s"$catalogName.invalid"
     val originalUrl = spark.conf.get(s"spark.sql.catalog.$catalogName.url")
@@ -1280,6 +1456,54 @@ private[v2] trait V2JDBCTest
         sql(s"SELECT * FROM $invalidTableName")
       }
       assert(e.getCondition !== "FAILED_JDBC.TABLE_EXISTS")
+    }
+  }
+
+  test("SPARK-61543: pushed timestamp filters match Spark's own evaluation") {
+    assume(timestampFilterColumns.nonEmpty)
+    val tbl = s"$catalogAndNamespace.${caseConvert("ts_filter")}"
+    // The test JVM zone is America/Los_Angeles, so both session zones differ from it.
+    for (sessionTz <- Seq("UTC", "America/Chicago"); java8Api <- Seq(true, false);
+         col <- timestampFilterColumns) {
+      withSQLConf(
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz,
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+        val filter = s"$col >= DATE '2026-06-26' AND $col < DATE '2026-06-27'"
+        val pushed = sql(s"SELECT ${caseConvert("id")} FROM $tbl WHERE $filter")
+        checkFilterPushed(pushed)
+        val expected = spark.read.option("pushDownPredicate", "false").table(tbl)
+          .where(filter).select(caseConvert("id"))
+        checkFilterPushed(expected, pushed = false)
+        withClue(s"session=$sessionTz java8API=$java8Api col=$col") {
+          checkAnswer(pushed, expected)
+        }
+      }
+    }
+  }
+
+  protected def withRestrictedUser(f: String => Unit): Unit
+
+  test("SPARK-61982: loadTable reports a permission error for a restricted user") {
+    withRestrictedUser { restrictedUrl =>
+      val restrictedCatalog = s"${catalogName}_restricted"
+      val namespace = namespaceOpt.map(ns => s"$ns.").getOrElse("")
+      withSQLConf(
+          s"spark.sql.catalog.$restrictedCatalog" -> classOf[JDBCTableCatalog].getName,
+          s"spark.sql.catalog.$restrictedCatalog.url" -> restrictedUrl) {
+        val e = intercept[SparkException] {
+          spark.table(s"$restrictedCatalog.$namespace${caseConvert("employee")}")
+        }
+        checkError(
+          exception = e,
+          condition = "JDBC_EXTERNAL_ENGINE_PERMISSION_ERROR.DURING_OUTPUT_SCHEMA_RESOLUTION",
+          sqlState = Some("42501"),
+          parameters = Map(
+            "jdbcQuery" -> s"SELECT \\* FROM .*${caseConvert("employee")}.* WHERE 1=0",
+            "externalEngineError" -> "[\\s\\S]+",
+            "externalEngineSqlState" -> ".+"),
+          matchPVals = true)
+        assert(e.getCause.isInstanceOf[SQLException])
+      }
     }
   }
 }

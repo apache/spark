@@ -1,104 +1,104 @@
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Invoke extract for timestamp:             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to timestamp                                   257            270          18         39.0          25.7       1.0X
-YEAR of timestamp                                   684            690           5         14.6          68.4       0.4X
-YEAROFWEEK of timestamp                             752            776          39         13.3          75.2       0.3X
-QUARTER of timestamp                                711            726          21         14.1          71.1       0.4X
-MONTH of timestamp                                  699            706           8         14.3          69.9       0.4X
-WEEK of timestamp                                   958            965           8         10.4          95.8       0.3X
-DAY of timestamp                                    696            709          15         14.4          69.6       0.4X
-DAYOFWEEK of timestamp                              836            840           5         12.0          83.6       0.3X
-DOW of timestamp                                    836            844          12         12.0          83.6       0.3X
-DOW_ISO of timestamp                                814            815           1         12.3          81.4       0.3X
-DAYOFWEEK_ISO of timestamp                          812            816           3         12.3          81.2       0.3X
-DOY of timestamp                                    710            712           2         14.1          71.0       0.4X
-HOUR of timestamp                                   577            587          14         17.3          57.7       0.4X
-MINUTE of timestamp                                 582            584           3         17.2          58.2       0.4X
-SECOND of timestamp                                 681            683           2         14.7          68.1       0.4X
+cast to timestamp                                   234            248          13         42.7          23.4       1.0X
+YEAR of timestamp                                   674            677           3         14.8          67.4       0.3X
+YEAROFWEEK of timestamp                             636            643           7         15.7          63.6       0.4X
+QUARTER of timestamp                                669            697          30         15.0          66.9       0.4X
+MONTH of timestamp                                  566            574           8         17.7          56.6       0.4X
+WEEK of timestamp                                   910            926          22         11.0          91.0       0.3X
+DAY of timestamp                                    572            578           6         17.5          57.2       0.4X
+DAYOFWEEK of timestamp                              767            770           3         13.0          76.7       0.3X
+DOW of timestamp                                    762            764           2         13.1          76.2       0.3X
+DOW_ISO of timestamp                                707            715          10         14.1          70.7       0.3X
+DAYOFWEEK_ISO of timestamp                          711            713           3         14.1          71.1       0.3X
+DOY of timestamp                                    616            617           1         16.2          61.6       0.4X
+HOUR of timestamp                                   476            489          23         21.0          47.6       0.5X
+MINUTE of timestamp                                 477            484          10         21.0          47.7       0.5X
+SECOND of timestamp                                 551            566          16         18.1          55.1       0.4X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Invoke date_part for timestamp:           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to timestamp                                   233            236           3         42.9          23.3       1.0X
-YEAR of timestamp                                   686            693           8         14.6          68.6       0.3X
-YEAROFWEEK of timestamp                             741            744           3         13.5          74.1       0.3X
-QUARTER of timestamp                                708            713           4         14.1          70.8       0.3X
-MONTH of timestamp                                  693            704          14         14.4          69.3       0.3X
-WEEK of timestamp                                   956            960           4         10.5          95.6       0.2X
-DAY of timestamp                                    691            696           5         14.5          69.1       0.3X
-DAYOFWEEK of timestamp                              830            837           8         12.0          83.0       0.3X
-DOW of timestamp                                    830            831           0         12.0          83.0       0.3X
-DOW_ISO of timestamp                                803            809          11         12.5          80.3       0.3X
-DAYOFWEEK_ISO of timestamp                          803            808           8         12.5          80.3       0.3X
-DOY of timestamp                                    707            714           9         14.1          70.7       0.3X
-HOUR of timestamp                                   573            575           2         17.5          57.3       0.4X
-MINUTE of timestamp                                 570            575           5         17.5          57.0       0.4X
-SECOND of timestamp                                 683            686           2         14.6          68.3       0.3X
+cast to timestamp                                   223            225           3         44.9          22.3       1.0X
+YEAR of timestamp                                   547            550           3         18.3          54.7       0.4X
+YEAROFWEEK of timestamp                             621            623           3         16.1          62.1       0.4X
+QUARTER of timestamp                                659            663           8         15.2          65.9       0.3X
+MONTH of timestamp                                  558            560           2         17.9          55.8       0.4X
+WEEK of timestamp                                   908            920          11         11.0          90.8       0.2X
+DAY of timestamp                                    570            573           4         17.5          57.0       0.4X
+DAYOFWEEK of timestamp                              759            762           4         13.2          75.9       0.3X
+DOW of timestamp                                    763            778          21         13.1          76.3       0.3X
+DOW_ISO of timestamp                                702            706           7         14.2          70.2       0.3X
+DAYOFWEEK_ISO of timestamp                          699            702           4         14.3          69.9       0.3X
+DOY of timestamp                                    611            613           2         16.4          61.1       0.4X
+HOUR of timestamp                                   469            482          12         21.3          46.9       0.5X
+MINUTE of timestamp                                 474            494          17         21.1          47.4       0.5X
+SECOND of timestamp                                 543            547           4         18.4          54.3       0.4X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Invoke extract for date:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to date                                        565            569           5         17.7          56.5       1.0X
-YEAR of date                                        690            691           2         14.5          69.0       0.8X
-YEAROFWEEK of date                                  734            736           2         13.6          73.4       0.8X
-QUARTER of date                                     702            704           3         14.2          70.2       0.8X
-MONTH of date                                       689            693           4         14.5          68.9       0.8X
-WEEK of date                                        946            954           6         10.6          94.6       0.6X
-DAY of date                                         684            689           6         14.6          68.4       0.8X
-DAYOFWEEK of date                                   828            831           4         12.1          82.8       0.7X
-DOW of date                                         826            827           1         12.1          82.6       0.7X
-DOW_ISO of date                                     796            805          11         12.6          79.6       0.7X
-DAYOFWEEK_ISO of date                               798            801           3         12.5          79.8       0.7X
-DOY of date                                         710            712           4         14.1          71.0       0.8X
-HOUR of date                                       1177           1186          13          8.5         117.7       0.5X
-MINUTE of date                                     1173           1175           2          8.5         117.3       0.5X
-SECOND of date                                     1265           1272          11          7.9         126.5       0.4X
+cast to date                                        529            535           9         18.9          52.9       1.0X
+YEAR of date                                        550            551           2         18.2          55.0       1.0X
+YEAROFWEEK of date                                  618            626          13         16.2          61.8       0.9X
+QUARTER of date                                     653            653           1         15.3          65.3       0.8X
+MONTH of date                                       559            562           5         17.9          55.9       0.9X
+WEEK of date                                        900            907           7         11.1          90.0       0.6X
+DAY of date                                         579            582           6         17.3          57.9       0.9X
+DAYOFWEEK of date                                   759            770          13         13.2          75.9       0.7X
+DOW of date                                         770            772           2         13.0          77.0       0.7X
+DOW_ISO of date                                     711            713           3         14.1          71.1       0.7X
+DAYOFWEEK_ISO of date                               706            709           3         14.2          70.6       0.7X
+DOY of date                                         617            621           3         16.2          61.7       0.9X
+HOUR of date                                       1002           1003           1         10.0         100.2       0.5X
+MINUTE of date                                      995           1009          17         10.0          99.5       0.5X
+SECOND of date                                     1072           1078           8          9.3         107.2       0.5X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Invoke date_part for date:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to date                                        559            565           8         17.9          55.9       1.0X
-YEAR of date                                        688            691           3         14.5          68.8       0.8X
-YEAROFWEEK of date                                  737            741           5         13.6          73.7       0.8X
-QUARTER of date                                     700            703           5         14.3          70.0       0.8X
-MONTH of date                                       686            690           7         14.6          68.6       0.8X
-WEEK of date                                        947            948           1         10.6          94.7       0.6X
-DAY of date                                         683            685           2         14.6          68.3       0.8X
-DAYOFWEEK of date                                   825            826           1         12.1          82.5       0.7X
-DOW of date                                         822            826           4         12.2          82.2       0.7X
-DOW_ISO of date                                     797            801           4         12.5          79.7       0.7X
-DAYOFWEEK_ISO of date                               797            802           4         12.5          79.7       0.7X
-DOY of date                                         706            706           1         14.2          70.6       0.8X
-HOUR of date                                       1174           1180           6          8.5         117.4       0.5X
-MINUTE of date                                     1169           1171           2          8.6         116.9       0.5X
-SECOND of date                                     1265           1268           3          7.9         126.5       0.4X
+cast to date                                        541            546           6         18.5          54.1       1.0X
+YEAR of date                                        550            556           6         18.2          55.0       1.0X
+YEAROFWEEK of date                                  621            624           2         16.1          62.1       0.9X
+QUARTER of date                                     654            661           6         15.3          65.4       0.8X
+MONTH of date                                       560            563           4         17.9          56.0       1.0X
+WEEK of date                                        902            916          16         11.1          90.2       0.6X
+DAY of date                                         567            573           6         17.6          56.7       1.0X
+DAYOFWEEK of date                                   763            764           1         13.1          76.3       0.7X
+DOW of date                                         759            763           4         13.2          75.9       0.7X
+DOW_ISO of date                                     701            706           6         14.3          70.1       0.8X
+DAYOFWEEK_ISO of date                               699            702           2         14.3          69.9       0.8X
+DOY of date                                         613            616           4         16.3          61.3       0.9X
+HOUR of date                                       1000           1005           4         10.0         100.0       0.5X
+MINUTE of date                                     1006           1012           8          9.9         100.6       0.5X
+SECOND of date                                     1073           1078           5          9.3         107.3       0.5X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Invoke extract for interval:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to interval                                    859            862           4         11.6          85.9       1.0X
-YEAR of interval                                    828            828           1         12.1          82.8       1.0X
-MONTH of interval                                   842            854          20         11.9          84.2       1.0X
-DAY of interval                                     827            832           7         12.1          82.7       1.0X
-HOUR of interval                                    848            850           2         11.8          84.8       1.0X
-MINUTE of interval                                  852            860          14         11.7          85.2       1.0X
-SECOND of interval                                  941            943           2         10.6          94.1       0.9X
+cast to interval                                    739            740           1         13.5          73.9       1.0X
+YEAR of interval                                    719            721           1         13.9          71.9       1.0X
+MONTH of interval                                   722            728           6         13.9          72.2       1.0X
+DAY of interval                                     723            724           1         13.8          72.3       1.0X
+HOUR of interval                                    727            732           4         13.8          72.7       1.0X
+MINUTE of interval                                  730            744          19         13.7          73.0       1.0X
+SECOND of interval                                  770            777          10         13.0          77.0       1.0X
 
-OpenJDK 64-Bit Server VM 17.0.18+8-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 Invoke date_part for interval:            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to interval                                    851            852           0         11.7          85.1       1.0X
-YEAR of interval                                    823            825           3         12.1          82.3       1.0X
-MONTH of interval                                   833            838           4         12.0          83.3       1.0X
-DAY of interval                                     835            836           2         12.0          83.5       1.0X
-HOUR of interval                                    846            851           6         11.8          84.6       1.0X
-MINUTE of interval                                  857            859           2         11.7          85.7       1.0X
-SECOND of interval                                  942            949          10         10.6          94.2       0.9X
+cast to interval                                    743            756          17         13.5          74.3       1.0X
+YEAR of interval                                    714            728          18         14.0          71.4       1.0X
+MONTH of interval                                   721            727           5         13.9          72.1       1.0X
+DAY of interval                                     727            770          66         13.8          72.7       1.0X
+HOUR of interval                                    731            734           4         13.7          73.1       1.0X
+MINUTE of interval                                  734            737           4         13.6          73.4       1.0X
+SECOND of interval                                  771            774           3         13.0          77.1       1.0X
 

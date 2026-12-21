@@ -2,460 +2,460 @@
 datetime +/- interval
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 datetime +/- interval:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date + interval(m)                                  836            853          23         12.0          83.6       1.0X
-date + interval(m, d)                               827            891         101         12.1          82.7       1.0X
-date + interval(m, d, ms)                          3338           3343           7          3.0         333.8       0.3X
-date - interval(m)                                  805            808           4         12.4          80.5       1.0X
-date - interval(m, d)                               823            826           4         12.1          82.3       1.0X
-date - interval(m, d, ms)                          3338           3344           8          3.0         333.8       0.3X
-timestamp + interval(m)                            1697           1700           4          5.9         169.7       0.5X
-timestamp + interval(m, d)                         1757           1761           5          5.7         175.7       0.5X
-timestamp + interval(m, d, ms)                     2124           2125           1          4.7         212.4       0.4X
-timestamp - interval(m)                            1861           1868          11          5.4         186.1       0.4X
-timestamp - interval(m, d)                         1940           1941           1          5.2         194.0       0.4X
-timestamp - interval(m, d, ms)                     2120           2124           5          4.7         212.0       0.4X
+date + interval(m)                                  807            824          25         12.4          80.7       1.0X
+date + interval(m, d)                               801            817          14         12.5          80.1       1.0X
+date + interval(m, d, ms)                          3339           3343           6          3.0         333.9       0.2X
+date - interval(m)                                  817            820           2         12.2          81.7       1.0X
+date - interval(m, d)                               842            844           3         11.9          84.2       1.0X
+date - interval(m, d, ms)                          3416           3416           1          2.9         341.6       0.2X
+timestamp + interval(m)                            1572           1574           3          6.4         157.2       0.5X
+timestamp + interval(m, d)                         1633           1643          14          6.1         163.3       0.5X
+timestamp + interval(m, d, ms)                     2051           2054           4          4.9         205.1       0.4X
+timestamp - interval(m)                            1879           1880           2          5.3         187.9       0.4X
+timestamp - interval(m, d)                         1935           1937           3          5.2         193.5       0.4X
+timestamp - interval(m, d, ms)                     2056           2060           6          4.9         205.6       0.4X
 
 
 ================================================================================================
 Extract components
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 cast to timestamp:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to timestamp wholestage off                    199            200           1         50.2          19.9       1.0X
-cast to timestamp wholestage on                     214            228          26         46.8          21.4       0.9X
+cast to timestamp wholestage off                    226            231           7         44.3          22.6       1.0X
+cast to timestamp wholestage on                     232            237           7         43.2          23.2       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 year of timestamp:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-year of timestamp wholestage off                    604            605           1         16.6          60.4       1.0X
-year of timestamp wholestage on                     609            616           7         16.4          60.9       1.0X
+year of timestamp wholestage off                    624            632          12         16.0          62.4       1.0X
+year of timestamp wholestage on                     645            647           2         15.5          64.5       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 quarter of timestamp:                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-quarter of timestamp wholestage off                 656            665          13         15.3          65.6       1.0X
-quarter of timestamp wholestage on                  640            649           7         15.6          64.0       1.0X
+quarter of timestamp wholestage off                 651            656           7         15.4          65.1       1.0X
+quarter of timestamp wholestage on                  679            683           3         14.7          67.9       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 month of timestamp:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-month of timestamp wholestage off                   626            626           1         16.0          62.6       1.0X
-month of timestamp wholestage on                    620            625           3         16.1          62.0       1.0X
+month of timestamp wholestage off                   631            632           1         15.9          63.1       1.0X
+month of timestamp wholestage on                    664            673           6         15.1          66.4       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 weekofyear of timestamp:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-weekofyear of timestamp wholestage off             1028           1029           1          9.7         102.8       1.0X
-weekofyear of timestamp wholestage on              1032           1040           9          9.7         103.2       1.0X
+weekofyear of timestamp wholestage off              901            908           9         11.1          90.1       1.0X
+weekofyear of timestamp wholestage on               964            974          10         10.4          96.4       0.9X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 day of timestamp:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-day of timestamp wholestage off                     640            642           3         15.6          64.0       1.0X
-day of timestamp wholestage on                      626            630           4         16.0          62.6       1.0X
+day of timestamp wholestage off                     639            644           8         15.7          63.9       1.0X
+day of timestamp wholestage on                      668            672           4         15.0          66.8       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 dayofyear of timestamp:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-dayofyear of timestamp wholestage off               666            674          11         15.0          66.6       1.0X
-dayofyear of timestamp wholestage on                665            670           5         15.0          66.5       1.0X
+dayofyear of timestamp wholestage off               677            682           7         14.8          67.7       1.0X
+dayofyear of timestamp wholestage on                696            700           3         14.4          69.6       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 dayofmonth of timestamp:                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-dayofmonth of timestamp wholestage off              638            638           0         15.7          63.8       1.0X
-dayofmonth of timestamp wholestage on               623            635          12         16.1          62.3       1.0X
+dayofmonth of timestamp wholestage off              640            642           2         15.6          64.0       1.0X
+dayofmonth of timestamp wholestage on               669            672           3         15.0          66.9       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 dayofweek of timestamp:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-dayofweek of timestamp wholestage off               796            797           1         12.6          79.6       1.0X
-dayofweek of timestamp wholestage on                798            802           2         12.5          79.8       1.0X
+dayofweek of timestamp wholestage off               805            808           4         12.4          80.5       1.0X
+dayofweek of timestamp wholestage on                811            818           7         12.3          81.1       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 weekday of timestamp:                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-weekday of timestamp wholestage off                 732            732           1         13.7          73.2       1.0X
-weekday of timestamp wholestage on                  736            738           2         13.6          73.6       1.0X
+weekday of timestamp wholestage off                 751            752           1         13.3          75.1       1.0X
+weekday of timestamp wholestage on                  762            767           3         13.1          76.2       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 hour of timestamp:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-hour of timestamp wholestage off                    533            534           2         18.8          53.3       1.0X
-hour of timestamp wholestage on                     545            547           2         18.3          54.5       1.0X
+hour of timestamp wholestage off                    579            582           5         17.3          57.9       1.0X
+hour of timestamp wholestage on                     575            577           2         17.4          57.5       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 minute of timestamp:                      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-minute of timestamp wholestage off                  535            539           5         18.7          53.5       1.0X
-minute of timestamp wholestage on                   545            547           3         18.4          54.5       1.0X
+minute of timestamp wholestage off                  585            588           3         17.1          58.5       1.0X
+minute of timestamp wholestage on                   574            578           4         17.4          57.4       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 second of timestamp:                      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-second of timestamp wholestage off                  537            541           6         18.6          53.7       1.0X
-second of timestamp wholestage on                   547            552           5         18.3          54.7       1.0X
+second of timestamp wholestage off                  578            584           8         17.3          57.8       1.0X
+second of timestamp wholestage on                   575            577           3         17.4          57.5       1.0X
 
 
 ================================================================================================
 Current date and time
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 current_date:                             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-current_date wholestage off                         192            201          13         52.2          19.2       1.0X
-current_date wholestage on                          208            212           5         48.1          20.8       0.9X
+current_date wholestage off                         208            211           4         48.0          20.8       1.0X
+current_date wholestage on                          229            236           8         43.7          22.9       0.9X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 current_timestamp:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-current_timestamp wholestage off                    202            205           5         49.6          20.2       1.0X
-current_timestamp wholestage on                     212            217           5         47.2          21.2       1.0X
+current_timestamp wholestage off                    210            220          15         47.7          21.0       1.0X
+current_timestamp wholestage on                     249            252           4         40.2          24.9       0.8X
 
 
 ================================================================================================
 Date arithmetic
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 cast to date:                             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast to date wholestage off                         591            591           1         16.9          59.1       1.0X
-cast to date wholestage on                          584            586           1         17.1          58.4       1.0X
+cast to date wholestage off                         599            600           2         16.7          59.9       1.0X
+cast to date wholestage on                          600            609          13         16.7          60.0       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 last_day:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-last_day wholestage off                             651            653           3         15.4          65.1       1.0X
-last_day wholestage on                              672            678           6         14.9          67.2       1.0X
+last_day wholestage off                             668            672           6         15.0          66.8       1.0X
+last_day wholestage on                              692            698           4         14.4          69.2       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 next_day:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-next_day wholestage off                             622            623           2         16.1          62.2       1.0X
-next_day wholestage on                              611            617           4         16.4          61.1       1.0X
+next_day wholestage off                             608            612           6         16.5          60.8       1.0X
+next_day wholestage on                              622            628           7         16.1          62.2       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_add:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_add wholestage off                             564            569           8         17.7          56.4       1.0X
-date_add wholestage on                              564            570           4         17.7          56.4       1.0X
+date_add wholestage off                             579            581           2         17.3          57.9       1.0X
+date_add wholestage on                              600            603           3         16.7          60.0       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_sub:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_sub wholestage off                             568            568           1         17.6          56.8       1.0X
-date_sub wholestage on                              573            575           2         17.4          57.3       1.0X
+date_sub wholestage off                             579            579           1         17.3          57.9       1.0X
+date_sub wholestage on                              601            601           0         16.7          60.1       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 add_months:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-add_months wholestage off                           799            809          15         12.5          79.9       1.0X
-add_months wholestage on                            805            814          14         12.4          80.5       1.0X
+add_months wholestage off                           807            811           5         12.4          80.7       1.0X
+add_months wholestage on                            829            830           1         12.1          82.9       1.0X
 
 
 ================================================================================================
 Formatting dates
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 format date:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-format date wholestage off                         2907           2981         104          3.4         290.7       1.0X
-format date wholestage on                          2902           2909           9          3.4         290.2       1.0X
+format date wholestage off                         2805           2829          33          3.6         280.5       1.0X
+format date wholestage on                          2724           2749          16          3.7         272.4       1.0X
 
 
 ================================================================================================
 Formatting timestamps
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 from_unixtime:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-from_unixtime wholestage off                       2825           2825           0          3.5         282.5       1.0X
-from_unixtime wholestage on                        2667           2673           6          3.8         266.7       1.1X
+from_unixtime wholestage off                       2519           2520           0          4.0         251.9       1.0X
+from_unixtime wholestage on                        2449           2463          10          4.1         244.9       1.0X
 
 
 ================================================================================================
 Convert timestamps
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 from_utc_timestamp:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-from_utc_timestamp wholestage off                   733            733           1         13.6          73.3       1.0X
-from_utc_timestamp wholestage on                    698            701           8         14.3          69.8       1.1X
+from_utc_timestamp wholestage off                   703            705           3         14.2          70.3       1.0X
+from_utc_timestamp wholestage on                    717            723          10         14.0          71.7       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 to_utc_timestamp:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-to_utc_timestamp wholestage off                     863            866           4         11.6          86.3       1.0X
-to_utc_timestamp wholestage on                      873            876           2         11.5          87.3       1.0X
+to_utc_timestamp wholestage off                     867            868           1         11.5          86.7       1.0X
+to_utc_timestamp wholestage on                      793            799           6         12.6          79.3       1.1X
 
 
 ================================================================================================
 Intervals
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 cast interval:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-cast interval wholestage off                        285            286           1         35.1          28.5       1.0X
-cast interval wholestage on                         208            211           3         48.1          20.8       1.4X
+cast interval wholestage off                        254            255           1         39.3          25.4       1.0X
+cast interval wholestage on                         235            245          14         42.5          23.5       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 datediff:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-datediff wholestage off                             943            943           0         10.6          94.3       1.0X
-datediff wholestage on                              940            945           4         10.6          94.0       1.0X
+datediff wholestage off                             954            958           6         10.5          95.4       1.0X
+datediff wholestage on                              953            957           5         10.5          95.3       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 months_between:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-months_between wholestage off                      3189           3192           5          3.1         318.9       1.0X
-months_between wholestage on                       3184           3191           5          3.1         318.4       1.0X
+months_between wholestage off                      2661           2662           1          3.8         266.1       1.0X
+months_between wholestage on                       2650           2657           6          3.8         265.0       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 window:                                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-window wholestage off                               574            586          17          1.7         573.6       1.0X
-window wholestage on                                686            714          26          1.5         685.8       0.8X
+window wholestage off                               603            616          17          1.7         603.3       1.0X
+window wholestage on                                780            797          23          1.3         779.7       0.8X
 
 
 ================================================================================================
 Truncation
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc YEAR:                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc YEAR wholestage off                     1705           1708           4          5.9         170.5       1.0X
-date_trunc YEAR wholestage on                      1635           1639           3          6.1         163.5       1.0X
+date_trunc YEAR wholestage off                      711            713           2         14.1          71.1       1.0X
+date_trunc YEAR wholestage on                       695            708          10         14.4          69.5       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc YYYY:                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc YYYY wholestage off                     1709           1710           2          5.9         170.9       1.0X
-date_trunc YYYY wholestage on                      1636           1639           3          6.1         163.6       1.0X
+date_trunc YYYY wholestage off                      711            716           7         14.1          71.1       1.0X
+date_trunc YYYY wholestage on                       696            700           3         14.4          69.6       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc YY:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc YY wholestage off                       1708           1710           2          5.9         170.8       1.0X
-date_trunc YY wholestage on                        1635           1637           2          6.1         163.5       1.0X
+date_trunc YY wholestage off                        711            712           2         14.1          71.1       1.0X
+date_trunc YY wholestage on                         697            706          18         14.4          69.7       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc MON:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc MON wholestage off                      1795           1797           3          5.6         179.5       1.0X
-date_trunc MON wholestage on                       1633           1636           3          6.1         163.3       1.1X
+date_trunc MON wholestage off                       730            735           7         13.7          73.0       1.0X
+date_trunc MON wholestage on                        695            699           3         14.4          69.5       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc MONTH:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc MONTH wholestage off                    1795           1795           0          5.6         179.5       1.0X
-date_trunc MONTH wholestage on                     1632           1633           1          6.1         163.2       1.1X
+date_trunc MONTH wholestage off                     731            736           6         13.7          73.1       1.0X
+date_trunc MONTH wholestage on                      697            701           3         14.4          69.7       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc MM:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc MM wholestage off                       1797           1798           0          5.6         179.7       1.0X
-date_trunc MM wholestage on                        1633           1635           3          6.1         163.3       1.1X
+date_trunc MM wholestage off                        729            735           9         13.7          72.9       1.0X
+date_trunc MM wholestage on                         694            695           1         14.4          69.4       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc DAY:                           Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc DAY wholestage off                       571            572           1         17.5          57.1       1.0X
-date_trunc DAY wholestage on                        541            546           5         18.5          54.1       1.1X
+date_trunc DAY wholestage off                       686            779         133         14.6          68.6       1.0X
+date_trunc DAY wholestage on                        582            584           2         17.2          58.2       1.2X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc DD:                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc DD wholestage off                        572            572           0         17.5          57.2       1.0X
-date_trunc DD wholestage on                         543            550           5         18.4          54.3       1.1X
+date_trunc DD wholestage off                        616            628          17         16.2          61.6       1.0X
+date_trunc DD wholestage on                         581            582           1         17.2          58.1       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc HOUR:                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc HOUR wholestage off                      546            547           1         18.3          54.6       1.0X
-date_trunc HOUR wholestage on                       516            518           2         19.4          51.6       1.1X
+date_trunc HOUR wholestage off                      609            610           2         16.4          60.9       1.0X
+date_trunc HOUR wholestage on                       578            586           9         17.3          57.8       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc MINUTE:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc MINUTE wholestage off                    547            552           7         18.3          54.7       1.0X
-date_trunc MINUTE wholestage on                     498            502           3         20.1          49.8       1.1X
+date_trunc MINUTE wholestage off                    612            619          11         16.4          61.2       1.0X
+date_trunc MINUTE wholestage on                     574            579           5         17.4          57.4       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc SECOND:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc SECOND wholestage off                    308            308           0         32.4          30.8       1.0X
-date_trunc SECOND wholestage on                     269            273           3         37.1          26.9       1.1X
+date_trunc SECOND wholestage off                    344            351           9         29.1          34.4       1.0X
+date_trunc SECOND wholestage on                     299            304           5         33.5          29.9       1.2X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc WEEK:                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc WEEK wholestage off                     1619           1622           4          6.2         161.9       1.0X
-date_trunc WEEK wholestage on                      1547           1551           3          6.5         154.7       1.0X
+date_trunc WEEK wholestage off                      635            637           2         15.7          63.5       1.0X
+date_trunc WEEK wholestage on                       604            608           2         16.6          60.4       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 date_trunc QUARTER:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-date_trunc QUARTER wholestage off                  2163           2171          12          4.6         216.3       1.0X
-date_trunc QUARTER wholestage on                   2016           2040          16          5.0         201.6       1.1X
+date_trunc QUARTER wholestage off                   870            872           2         11.5          87.0       1.0X
+date_trunc QUARTER wholestage on                    835            842           7         12.0          83.5       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 trunc year:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-trunc year wholestage off                           781            782           1         12.8          78.1       1.0X
-trunc year wholestage on                            736            739           2         13.6          73.6       1.1X
+trunc year wholestage off                           783            786           5         12.8          78.3       1.0X
+trunc year wholestage on                            751            754           4         13.3          75.1       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 trunc yyyy:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-trunc yyyy wholestage off                           783            783           0         12.8          78.3       1.0X
-trunc yyyy wholestage on                            735            738           2         13.6          73.5       1.1X
+trunc yyyy wholestage off                           785            788           4         12.7          78.5       1.0X
+trunc yyyy wholestage on                            750            754           6         13.3          75.0       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 trunc yy:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-trunc yy wholestage off                             782            785           3         12.8          78.2       1.0X
-trunc yy wholestage on                              737            739           2         13.6          73.7       1.1X
+trunc yy wholestage off                             782            784           2         12.8          78.2       1.0X
+trunc yy wholestage on                              753            756           2         13.3          75.3       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 trunc mon:                                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-trunc mon wholestage off                            750            750           0         13.3          75.0       1.0X
-trunc mon wholestage on                             688            689           2         14.5          68.8       1.1X
+trunc mon wholestage off                            742            745           3         13.5          74.2       1.0X
+trunc mon wholestage on                             708            711           2         14.1          70.8       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 trunc month:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-trunc month wholestage off                          751            765          20         13.3          75.1       1.0X
-trunc month wholestage on                           686            689           3         14.6          68.6       1.1X
+trunc month wholestage off                          744            744           0         13.4          74.4       1.0X
+trunc month wholestage on                           710            716          10         14.1          71.0       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 trunc mm:                                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-trunc mm wholestage off                             751            751           1         13.3          75.1       1.0X
-trunc mm wholestage on                              685            688           4         14.6          68.5       1.1X
+trunc mm wholestage off                             743            746           3         13.5          74.3       1.0X
+trunc mm wholestage on                              708            721          20         14.1          70.8       1.1X
 
 
 ================================================================================================
 Parsing
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 to timestamp str:                         Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-to timestamp str wholestage off                      92             93           2         10.9          91.9       1.0X
-to timestamp str wholestage on                       84             86           1         11.9          83.9       1.1X
+to timestamp str wholestage off                      97             97           0         10.3          97.2       1.0X
+to timestamp str wholestage on                       90             93           2         11.1          89.9       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 to_timestamp:                             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-to_timestamp wholestage off                         611            611           1          1.6         610.9       1.0X
-to_timestamp wholestage on                          601            603           2          1.7         601.3       1.0X
+to_timestamp wholestage off                         590            593           4          1.7         590.0       1.0X
+to_timestamp wholestage on                          589            591           3          1.7         589.0       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 to_unix_timestamp:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-to_unix_timestamp wholestage off                    609            611           4          1.6         608.6       1.0X
-to_unix_timestamp wholestage on                     593            595           2          1.7         593.4       1.0X
+to_unix_timestamp wholestage off                    565            565           0          1.8         564.7       1.0X
+to_unix_timestamp wholestage on                     591            594           3          1.7         590.7       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 to date str:                              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-to date str wholestage off                          111            114           4          9.0         110.9       1.0X
-to date str wholestage on                           110            112           2          9.1         109.9       1.0X
+to date str wholestage off                          115            115           1          8.7         114.6       1.0X
+to date str wholestage on                           107            109           2          9.4         106.7       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 to_date:                                  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-to_date wholestage off                              620            622           3          1.6         620.0       1.0X
-to_date wholestage on                               611            613           2          1.6         611.3       1.0X
+to_date wholestage off                              575            575           0          1.7         574.9       1.0X
+to_date wholestage on                               561            563           2          1.8         561.5       1.0X
 
 
 ================================================================================================
 Conversion from/to external types
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.3+9-LTS on Linux 6.17.0-1010-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 To/from Java's date-time:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-From java.sql.Date                                  290            291           1         17.2          58.1       1.0X
-From java.time.LocalDate                            224            227           2         22.3          44.8       1.3X
-Collect java.sql.Date                              1274           1300          30          3.9         254.8       0.2X
-Collect java.time.LocalDate                         939           1088         158          5.3         187.9       0.3X
-From java.sql.Timestamp                             248            257           8         20.2          49.6       1.2X
-From java.time.Instant                              195            205          16         25.7          38.9       1.5X
-Collect longs                                      1042           1067          22          4.8         208.3       0.3X
-Collect java.sql.Timestamp                         1136           1226          84          4.4         227.3       0.3X
-Collect java.time.Instant                           925           1042         101          5.4         185.0       0.3X
-java.sql.Date to Hive string                       4507           4562          81          1.1         901.3       0.1X
-java.time.LocalDate to Hive string                 3638           3757         103          1.4         727.6       0.1X
-java.sql.Timestamp to Hive string                  7280           7445         169          0.7        1456.0       0.0X
-java.time.Instant to Hive string                   4745           4883         136          1.1         949.1       0.1X
+From java.sql.Date                                  292            293           1         17.1          58.4       1.0X
+From java.time.LocalDate                            233            235           4         21.5          46.5       1.3X
+Collect java.sql.Date                              1348           1474         141          3.7         269.7       0.2X
+Collect java.time.LocalDate                         948           1171         196          5.3         189.5       0.3X
+From java.sql.Timestamp                             253            299          49         19.8          50.6       1.2X
+From java.time.Instant                              191            206          24         26.2          38.2       1.5X
+Collect longs                                       940           1195         256          5.3         188.0       0.3X
+Collect java.sql.Timestamp                         1210           1338         121          4.1         241.9       0.2X
+Collect java.time.Instant                          1104           1190          75          4.5         220.8       0.3X
+java.sql.Date to Hive string                       4508           4613          94          1.1         901.6       0.1X
+java.time.LocalDate to Hive string                 3401           3554         162          1.5         680.3       0.1X
+java.sql.Timestamp to Hive string                  7490           7557          73          0.7        1498.0       0.0X
+java.time.Instant to Hive string                   4660           4823         173          1.1         932.0       0.1X
 
 

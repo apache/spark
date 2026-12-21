@@ -32,9 +32,16 @@ set -x
 SPARK_HOME="$(cd "`dirname "$0"`/.."; pwd)"
 DISTDIR="$SPARK_HOME/dist"
 
+# The Apache LICENSE and NOTICE are copied into the Python package directory
+# below so they are bundled into the source distribution. Remove them on exit
+# so a failed build does not leave stray files behind.
+function cleanup_dist_license_files {
+  rm -f "$SPARK_HOME/python/LICENSE" "$SPARK_HOME/python/NOTICE"
+}
+trap cleanup_dist_license_files EXIT
+
 MAKE_TGZ=false
 MAKE_PIP=false
-MAKE_R=false
 MAKE_SPARK_CONNECT=false
 NAME=none
 MVN="$SPARK_HOME/build/mvn"
@@ -46,10 +53,9 @@ function exit_with_usage {
   echo "make-distribution.sh - tool for making binary distributions of Spark"
   echo ""
   echo "usage:"
-  cl_options="[--name] [--tgz] [--pip] [--r] [--connect] [--mvn <mvn-command>] [--sbt-enabled] [--sbt <sbt-command>]"
+  cl_options="[--name] [--tgz] [--pip] [--connect] [--mvn <mvn-command>] [--sbt-enabled] [--sbt <sbt-command>]"
   echo "make-distribution.sh $cl_options <maven/sbt build options>"
   echo "See Spark's \"Building Spark\" doc for correct Maven/SBT options."
-  echo "SparkR is deprecated from Apache Spark 4.0.0 and will be removed in a future version."
   echo ""
   exit 1
 }
@@ -62,9 +68,6 @@ while (( "$#" )); do
       ;;
     --pip)
       MAKE_PIP=true
-      ;;
-    --r)
-      MAKE_R=true
       ;;
     --connect)
       MAKE_SPARK_CONNECT=true
@@ -208,6 +211,11 @@ if [ -f "$DISTDIR"/jars/datasketches-memory-3.0.2.jar ]; then
   zip -d "$DISTDIR"/jars/datasketches-memory-3.0.2.jar org/apache/datasketches/memory/internal/ResourceImpl.class
 fi
 
+# Copy the C header that the libraries of native data sources implement
+mkdir -p "$DISTDIR/include"
+cp "$SPARK_HOME/sql/core/src/main/resources/org/apache/spark/sql/datasource/spark_datasource.h" \
+  "$DISTDIR/include/"
+
 # Only create the yarn directory if the yarn artifacts were built.
 if [ -f "$SPARK_HOME"/common/network-yarn/target/scala*/spark-*-yarn-shuffle.jar ]; then
   mkdir "$DISTDIR/yarn"
@@ -236,6 +244,8 @@ done
 # Copy example sources (needed for python and SQL)
 mkdir -p "$DISTDIR/examples/src/main"
 cp -r "$SPARK_HOME/examples/src/main" "$DISTDIR/examples/src/"
+# The Rust examples only build in a source tree, against the SDK under sql/native/rust.
+rm -rf "$DISTDIR/examples/src/main/rust"
 
 # Copy license and ASF files
 if [ -e "$SPARK_HOME/LICENSE-binary" ]; then
@@ -257,36 +267,46 @@ cp -r "$SPARK_HOME/data" "$DISTDIR"
 if [ "$MAKE_PIP" == "true" ]; then
   echo "Building python distribution package"
   pushd "$SPARK_HOME/python" > /dev/null
-  # Delete the egg info file if it exists, this can cache older setup files.
-  rm -rf pyspark.egg-info || echo "No existing egg info file, skipping deletion"
+  # Delete build artifacts that may be left over from earlier builds so that the build
+  # validation logic below doesn't trip on them.
+  rm -rf pyspark.egg-info
+  rm -f dist/pyspark*.tar.gz
+  # Ship the Apache LICENSE and NOTICE inside the PySpark source distributions
+  # (see MANIFEST.in). These are removed again after the sdists are built.
+  #
+  # The classic pyspark sdist bundles the assembly jars (packaging/classic/setup.py
+  # builds a deps/jars symlink farm), so it ships the binary LICENSE/NOTICE that
+  # enumerate the bundled third-party jars' licenses, mirroring the binary
+  # distribution above. The connect and client sdists bundle no jars and ship the
+  # plain source LICENSE/NOTICE.
+  if [ -e "$SPARK_HOME/LICENSE-binary" ]; then
+    cp "$SPARK_HOME/LICENSE-binary" LICENSE
+    cp "$SPARK_HOME/NOTICE-binary" NOTICE
+  else
+    cp "$SPARK_HOME/LICENSE" LICENSE
+    cp "$SPARK_HOME/NOTICE" NOTICE
+  fi
   python3 packaging/classic/setup.py sdist
+
+  cp "$SPARK_HOME/LICENSE" LICENSE
+  cp "$SPARK_HOME/NOTICE" NOTICE
   python3 packaging/connect/setup.py sdist
   python3 packaging/client/setup.py sdist
+  rm -f LICENSE NOTICE
+
+  # Guard against regressions: every PySpark sdist must contain LICENSE and NOTICE
+  # at the package root. The missing files were only caught by a Spark 4.2.0 RC1
+  # vote -1 (SPARK-57393); fail the release build here instead of at vote time.
+  for f in dist/pyspark*.tar.gz; do
+    listing=$(tar tzf "$f")
+    for required in LICENSE NOTICE; do
+      grep -qE "^[^/]+/$required\$" <<< "$listing" || \
+        { echo "ERROR: $f is missing $required at the package root"; exit 1; }
+    done
+  done
   popd > /dev/null
 else
   echo "Skipping building python distribution package"
-fi
-
-# Make R package - this is used for both CRAN release and packing R layout into distribution
-if [ "$MAKE_R" == "true" ]; then
-  echo "Building R source package"
-  R_PACKAGE_VERSION=`grep Version "$SPARK_HOME/R/pkg/DESCRIPTION" | awk '{print $NF}'`
-  pushd "$SPARK_HOME/R" > /dev/null
-  # Build source package and run full checks
-  # Do not source the check-cran.sh - it should be run from where it is for it to set SPARK_HOME
-  NO_TESTS=1 "$SPARK_HOME/R/check-cran.sh"
-
-  # Move R source package to match the Spark release version if the versions are not the same.
-  # NOTE(shivaram): `mv` throws an error on Linux if source and destination are same file
-  if [ "$R_PACKAGE_VERSION" != "$VERSION" ]; then
-    mv "$SPARK_HOME/R/SparkR_$R_PACKAGE_VERSION.tar.gz" "$SPARK_HOME/R/SparkR_$VERSION.tar.gz"
-  fi
-
-  # Install source package to get it to generate vignettes rds files, etc.
-  VERSION=$VERSION "$SPARK_HOME/R/install-source-package.sh"
-  popd > /dev/null
-else
-  echo "Skipping building R source package"
 fi
 
 # Copy other things
@@ -294,7 +314,12 @@ mkdir "$DISTDIR/conf"
 cp "$SPARK_HOME"/conf/*.template "$DISTDIR/conf"
 cp "$SPARK_HOME/README.md" "$DISTDIR"
 cp -r "$SPARK_HOME/bin" "$DISTDIR"
-cp -r "$SPARK_HOME/python" "$DISTDIR"
+if command -v git && command -v cpio && git rev-parse --git-dir 2>/dev/null; then
+  git ls-files -z "$SPARK_HOME/python" | cpio -0pdm "$DISTDIR"
+  cp "$SPARK_HOME/python/lib/pyspark.zip" "$DISTDIR/python/lib"
+else
+  cp -r "$SPARK_HOME/python" "$DISTDIR"
+fi
 
 # Remove the python distribution from dist/ if we built it
 if [ "$MAKE_PIP" == "true" ]; then
@@ -302,12 +327,6 @@ if [ "$MAKE_PIP" == "true" ]; then
 fi
 
 cp -r "$SPARK_HOME/sbin" "$DISTDIR"
-# Copy SparkR if it exists
-if [ -d "$SPARK_HOME/R/lib/SparkR" ]; then
-  mkdir -p "$DISTDIR/R/lib"
-  cp -r "$SPARK_HOME/R/lib/SparkR" "$DISTDIR/R/lib"
-  cp "$SPARK_HOME/R/lib/sparkr.zip" "$DISTDIR/R/lib"
-fi
 
 if [ "$MAKE_TGZ" == "true" ]; then
   TARDIR_NAME=spark-$VERSION-bin-$NAME

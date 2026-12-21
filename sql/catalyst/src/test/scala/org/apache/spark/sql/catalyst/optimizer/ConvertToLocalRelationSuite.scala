@@ -21,12 +21,14 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Expression, GenericInternalRow, LessThan, Literal, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, AttributeReference, Expression, GenericInternalRow, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, IntegerType, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 
 class ConvertToLocalRelationSuite extends PlanTest {
@@ -86,6 +88,33 @@ class ConvertToLocalRelationSuite extends PlanTest {
     val optimized = Optimize.execute(projected.analyze)
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-58208: ConvertToLocalRelation uses fresh stateful project expressions") {
+    val element = NamedLambdaVariable("x", IntegerType, nullable = false)
+    val transform = ArrayTransform(
+      Literal.create(Seq(1, 2), ArrayType(IntegerType, containsNull = false)),
+      LambdaFunction(Add(element, Literal(1)), Seq(element)))
+    val project = Project(Seq(Alias(transform, "v")()), LocalRelation(Nil, Seq(InternalRow.empty)))
+
+    Optimize.execute(project)
+
+    assert(element.value.get() == null)
+  }
+
+  test("an expression that reads a file is not evaluated on a LocalRelation") {
+    val file = AttributeReference("f", FileType.external)()
+    val missing = new GenericInternalRow(Array[Any](
+      UTF8String.fromString("file:///no/such/file"),
+      null, null, null, null, null))
+    val relation = LocalRelation(Seq(file), InternalRow(missing) :: Nil)
+    val read = LoadFileContent(file, failOnError = true)
+    val project = Project(Seq(Alias(read, "c")()), relation)
+    // The file does not exist: evaluating the expression would fail.
+    comparePlans(Optimize.execute(project), project)
+    val filter = Filter(org.apache.spark.sql.catalyst.expressions.IsNotNull(read), relation)
+    comparePlans(Optimize.execute(filter), filter)
+    assert(read.dataType === BinaryType)
   }
 }
 

@@ -16,13 +16,17 @@
  */
 package org.apache.spark.ml.fpm
 
+import scala.collection.mutable
+
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.ml.param.ParamsSuite
 import org.apache.spark.ml.util.{DefaultReadWriteTest, MLTestingUtils}
 import org.apache.spark.mllib.util.MLlibTestSparkContext
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
+import org.apache.spark.storage.StorageLevel
 
 class FPGrowthSuite extends SparkFunSuite with MLlibTestSparkContext with DefaultReadWriteTest {
 
@@ -143,15 +147,34 @@ class FPGrowthSuite extends SparkFunSuite with MLlibTestSparkContext with Defaul
 
   test("FPGrowth parameter check") {
     val fpGrowth = new FPGrowth().setMinSupport(0.4567)
+    assert(fpGrowth.getIntermediateStorageLevel === "MEMORY_AND_DISK")
+    fpGrowth.setIntermediateStorageLevel("DISK_ONLY")
     val model = fpGrowth.fit(dataset)
       .setMinConfidence(0.5678)
     assert(fpGrowth.getMinSupport === 0.4567)
+    assert(fpGrowth.getIntermediateStorageLevel === "DISK_ONLY")
     assert(model.getMinConfidence === 0.5678)
+    assert(model.getIntermediateStorageLevel === "DISK_ONLY")
     // numPartitions should not have default value.
     assert(fpGrowth.isDefined(fpGrowth.numPartitions) === false)
     MLTestingUtils.checkCopyAndUids(fpGrowth, model)
     ParamsSuite.checkParams(fpGrowth)
     ParamsSuite.checkParams(model)
+
+    intercept[IllegalArgumentException] {
+      new FPGrowth().setIntermediateStorageLevel("NONE")
+    }
+    intercept[IllegalArgumentException] {
+      new FPGrowth().setIntermediateStorageLevel("no_such_a_level")
+    }
+  }
+
+  test("FPGrowthModel estimated size") {
+    val model = new FPGrowth().setMinSupport(0.5).fit(dataset)
+    val maxSize = 1024 * 16
+    assert(
+      model.estimatedSize < maxSize,
+      s"Estimation (${model.estimatedSize}) should be less than $maxSize")
   }
 
   test("read/write") {
@@ -166,6 +189,27 @@ class FPGrowthSuite extends SparkFunSuite with MLlibTestSparkContext with Defaul
     val fPGrowth = new FPGrowth()
     testEstimatorAndModelReadWrite(fPGrowth, dataset, FPGrowthSuite.allParamSettings,
       FPGrowthSuite.allParamSettings, checkModelData)
+  }
+
+  test("FPGrowth intermediateStorageLevel") {
+    val storageLevels = mutable.ArrayBuffer.empty[StorageLevel]
+    val listener = new SparkListener {
+      override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit = {
+        storageLevels ++= stageCompleted.stageInfo.rddInfos.map(_.storageLevel)
+      }
+    }
+    sc.addSparkListener(listener)
+    try {
+      val model = new FPGrowth()
+        .setMinSupport(0.5)
+        .setIntermediateStorageLevel("DISK_ONLY")
+        .fit(dataset)
+      assert(model.getIntermediateStorageLevel === "DISK_ONLY")
+      sc.listenerBus.waitUntilEmpty()
+      assert(storageLevels.contains(StorageLevel.DISK_ONLY))
+    } finally {
+      sc.removeSparkListener(listener)
+    }
   }
 }
 
@@ -189,6 +233,7 @@ object FPGrowthSuite {
     "minSupport" -> 0.321,
     "minConfidence" -> 0.456,
     "numPartitions" -> 5,
-    "predictionCol" -> "myPrediction"
+    "predictionCol" -> "myPrediction",
+    "intermediateStorageLevel" -> "DISK_ONLY"
   )
 }

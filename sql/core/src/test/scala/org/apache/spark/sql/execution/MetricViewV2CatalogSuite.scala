@@ -17,25 +17,32 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchViewException, ViewAlreadyExistsException}
-import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog, MetadataTable, Table, TableCatalog, TableDependency, TableSummary, TableViewCatalog, ViewInfo}
+import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog, Relation, RelationCatalog, TableCatalog, TableDependency, TableSummary, View}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, Constants, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.Metadata
+import org.apache.spark.sql.types.{Metadata, StringType}
+import org.apache.spark.tags.DataSourceV2Test
 
 /**
- * Tests that exercise [[org.apache.spark.sql.execution.command.CreateMetricViewCommand]] on a
- * non-session V2 catalog. Metric views are persisted through the same [[ViewCatalog]] interface
+ * Tests that exercise [[org.apache.spark.sql.metricview.logical.CreateMetricView]] on a
+ * non-session V2 catalog (routed through
+ * [[org.apache.spark.sql.execution.datasources.v2.DataSourceV2Strategy]] to
+ * [[org.apache.spark.sql.execution.datasources.v2.CreateV2MetricViewExec]]).
+ * Metric views are persisted through the same [[ViewCatalog]] interface
  * as plain views; the only marker that distinguishes them is `PROP_TABLE_TYPE = METRIC_VIEW`
- * plus the typed `viewDependencies` field on [[ViewInfo]]. The recording catalog used here is a
- * minimal [[TableViewCatalog]] so the same instance can also host the source table referenced by
+ * plus the typed `viewDependencies` field on [[View]]. The recording catalog used here is a
+ * minimal [[RelationCatalog]] so the same instance can also host the source table referenced by
  * the metric view's YAML.
  */
+@DataSourceV2Test
 class MetricViewV2CatalogSuite extends SharedSparkSession {
 
   import testImplicits._
@@ -118,11 +125,11 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
     yaml
   }
 
-  private def capturedViewInfo(): ViewInfo = {
+  private def capturedViewInfo(): View = {
     val ident = Identifier.of(Array(testNamespace), metricViewName)
     val info = MetricViewRecordingCatalog.capturedViews.get(ident)
     assert(info != null,
-      s"Expected ViewInfo for $ident to be captured by the V2 catalog")
+      s"Expected View for $ident to be captured by the V2 catalog")
     info
   }
 
@@ -131,7 +138,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
   // ============================================================
 
 
-  test("V2 catalog receives METRIC_VIEW table type and view text via ViewInfo") {
+  test("V2 catalog receives METRIC_VIEW table type and view text via View") {
     withTestCatalogTables {
       val metricView = MetricView(
         "0.1",
@@ -141,7 +148,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
       val yaml = createMetricView(fullMetricViewName, metricView)
 
       val info = capturedViewInfo()
-      // PROP_TABLE_TYPE is overwritten to METRIC_VIEW after `ViewInfo`'s constructor stamps it
+      // PROP_TABLE_TYPE is overwritten to METRIC_VIEW after `View`'s constructor stamps it
       // to VIEW; this is the marker `V1Table.toCatalogTable` reads to map the round-tripped row
       // back to `CatalogTableType.METRIC_VIEW`.
       assert(info.properties().get(TableCatalog.PROP_TABLE_TYPE)
@@ -160,7 +167,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
     }
   }
 
-  test("V2 catalog path populates metric_view.* + view context + sql configs on ViewInfo") {
+  test("V2 catalog path populates metric_view.* + view context + sql configs on View") {
     withTestCatalogTables {
       val metricView = MetricView(
         "0.1",
@@ -179,9 +186,9 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
       assert(props.get(MetricView.PROP_FROM_SQL) === null)
       assert(props.get(MetricView.PROP_WHERE) === "count > 0")
 
-      // SQL configs and current catalog/namespace are first-class typed fields on ViewInfo, no
+      // SQL configs and current catalog/namespace are first-class typed fields on View, no
       // longer encoded into properties for V2 catalogs.
-      assert(info.sqlConfigs().size > 0,
+      assert(!info.sqlConfigs().isEmpty,
         s"Expected at least one captured SQL config; got ${info.sqlConfigs()}")
       assert(info.currentCatalog() ===
         spark.sessionState.catalogManager.currentCatalog.name())
@@ -333,7 +340,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
 
       // Now CREATE VIEW IF NOT EXISTS with a different YAML body. The catalog should not see
       // the second create at all (V2ViewPreparation's `viewExists` short-circuit fires before
-      // `buildViewInfo`), so the captured ViewInfo retains the original body.
+      // `buildViewInfo`), so the captured View retains the original body.
       val replacement = MetricView(
         "0.1",
         AssetSource(fullSourceTableName),
@@ -468,7 +475,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
 
         val deepIdent = Identifier.of(deepNamespace, deepMetricViewName)
         val info = MetricViewRecordingCatalog.capturedViews.get(deepIdent)
-        assert(info != null, s"Expected ViewInfo for $deepIdent to be captured")
+        assert(info != null, s"Expected View for $deepIdent to be captured")
         assert(info.properties().get(TableCatalog.PROP_TABLE_TYPE)
           === TableSummary.METRIC_VIEW_TABLE_TYPE)
       } finally {
@@ -476,6 +483,73 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
         sql(s"DROP NAMESPACE IF EXISTS " +
           s"$testCatalogName.${deepNamespace.mkString(".")} CASCADE")
         sql(s"DROP NAMESPACE IF EXISTS $testCatalogName.${deepNamespace.head} CASCADE")
+      }
+    }
+  }
+
+  test("v2 metric view source cannot reference a temporary function") {
+    withTestCatalogTables {
+      withUserDefinedFunction("norm" -> true) {
+        spark.udf.register("norm", (s: String) => s.toLowerCase(Locale.ROOT))
+        Seq(
+          MetricView("0.1", AssetSource(fullSourceTableName),
+            Some("norm(region) = 'region_1'"), metricViewColumns),
+          MetricView("0.1", AssetSource(fullSourceTableName),
+            Some(s"region IN (SELECT norm(region) FROM $fullSourceTableName)"),
+            metricViewColumns),
+          MetricView("0.1",
+            SQLSource(s"SELECT * FROM $fullSourceTableName WHERE norm(region) = 'region_1'"),
+            None, metricViewColumns)
+        ).foreach { metricView =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              createMetricView(fullMetricViewName, metricView)
+            },
+            condition = "INVALID_TEMP_OBJ_REFERENCE",
+            parameters = Map(
+              "obj" -> "VIEW",
+              "objName" -> s"`$testCatalogName`.`$testNamespace`.`$metricViewName`",
+              "tempObj" -> "FUNCTION",
+              "tempObjName" -> "`norm`"))
+        }
+      }
+    }
+  }
+
+  test("CREATE OR REPLACE VIEW compares full v2 names of metric views it reads") {
+    // `testcat.a.b.v` and `testcat.b.v` share their last namespace segment and name.
+    val deepName = s"$testCatalogName.a.b.v"
+    val shallowName = s"$testCatalogName.b.v"
+    withTestCatalogTables {
+      sql(s"CREATE NAMESPACE $testCatalogName.a")
+      sql(s"CREATE NAMESPACE $testCatalogName.a.b")
+      sql(s"CREATE NAMESPACE $testCatalogName.b")
+      try {
+        createMetricView(deepName,
+          MetricView("0.1", AssetSource(fullSourceTableName), None, metricViewColumns))
+        sql(s"CREATE VIEW $shallowName AS SELECT 1 AS count_sum")
+
+        // A different view with a similar name is not a cycle.
+        sql(s"CREATE OR REPLACE VIEW $shallowName AS " +
+          s"SELECT measure(count_sum) AS count_sum FROM $deepName")
+        checkAnswer(sql(s"SELECT * FROM $shallowName"), Row(3))
+
+        // A view reading itself through `measure()` is.
+        val deepIdent = s"`$testCatalogName`.`a`.`b`.`v`"
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE OR REPLACE VIEW $deepName AS " +
+              s"SELECT measure(count_sum) AS count_sum FROM $deepName")
+          },
+          condition = "RECURSIVE_VIEW",
+          parameters = Map(
+            "viewIdent" -> deepIdent,
+            "newPath" -> s"$deepIdent -> $deepIdent"))
+      } finally {
+        scala.util.Try(sql(s"DROP VIEW IF EXISTS $shallowName"))
+        scala.util.Try(sql(s"DROP VIEW IF EXISTS $deepName"))
+        sql(s"DROP NAMESPACE IF EXISTS $testCatalogName.b CASCADE")
+        sql(s"DROP NAMESPACE IF EXISTS $testCatalogName.a CASCADE")
       }
     }
   }
@@ -604,7 +678,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
     val multiTable = "events_deep"
     val multiFull = s"$testCatalogName.${multiNamespace.mkString(".")}.$multiTable"
     withTestCatalogTables {
-      // The InMemoryTableCatalog (TableViewCatalog mixin) supports multi-level namespaces.
+      // The InMemoryTableCatalog (RelationCatalog mixin) supports multi-level namespaces.
       sql(s"CREATE NAMESPACE IF NOT EXISTS $testCatalogName.${multiNamespace.head}")
       sql(s"CREATE NAMESPACE IF NOT EXISTS " +
         s"$testCatalogName.${multiNamespace.mkString(".")}")
@@ -637,6 +711,27 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
   // ============================================================
 
 
+  test("v2 metric view resolves its source in the namespace it was created in") {
+    withTestCatalogTables {
+      try {
+        sql(s"USE $testCatalogName.$testNamespace")
+        createMetricView(fullMetricViewName,
+          MetricView("0.1", AssetSource(sourceTableName), where = None, select = metricViewColumns))
+        sql(s"CREATE TABLE $testCatalogName.other.$sourceTableName USING foo AS " +
+          "SELECT 'region_9' AS region, 1000 AS count, 1.0 AS price")
+        val expected = sql(s"SELECT sum(count) FROM $fullSourceTableName")
+        // Another namespace with the same table name, and another catalog.
+        Seq(s"$testCatalogName.other", "spark_catalog.default").foreach { namespace =>
+          sql(s"USE $namespace")
+          checkAnswer(sql(s"SELECT measure(count_sum) FROM $fullMetricViewName"), expected)
+        }
+      } finally {
+        sql("USE spark_catalog.default")
+        scala.util.Try(sql(s"DROP TABLE IF EXISTS $testCatalogName.other.$sourceTableName"))
+      }
+    }
+  }
+
   test("SELECT measure(...) from a v2 metric view returns aggregated rows") {
     withTestCatalogTables {
       val mv = MetricView(
@@ -647,7 +742,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
       createMetricView(fullMetricViewName, mv)
       // The fixture's `events` source has rows ("region_1", 1, 5.0), ("region_2", 2, 10.0).
       // The metric view aggregates by `region` summing `count`. Resolution flows through
-      // loadTableOrView -> MetadataTable(ViewInfo) -> V1Table.toCatalogTable(ViewInfo) ->
+      // loadRelation -> DelegatingTable(View) -> V1Table.toCatalogTable(View) ->
       // CatalogTableType.METRIC_VIEW -> ResolveMetricView, which rewrites the view body
       // into Aggregate(Seq(region), Seq(sum(count) AS count_sum)) over `events`. The
       // `measure(...)` wrapper is required for measure columns -- selecting `count_sum`
@@ -657,6 +752,36 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
           "GROUP BY region ORDER BY region"),
         sql(s"SELECT region, sum(count) FROM $fullSourceTableName " +
           "GROUP BY region ORDER BY region"))
+    }
+  }
+
+  test("SPARK-62436: v2 metric view over a CHAR column reads with and without the legacy config") {
+    val src = "spark_catalog.default.mv_char_src"
+    withTestCatalogTables {
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_AS_VARCHAR.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "false",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        withTable(src) {
+          sql(s"CREATE TABLE $src (region CHAR(10), count INT) USING parquet")
+          sql(s"INSERT INTO $src VALUES ('region_1', 1), ('region_2', 2)")
+          createMetricView(fullMetricViewName,
+            MetricView("0.1", AssetSource(src), where = None, select = metricViewColumns))
+          // The output of a metric view comes from its rewritten body, not from the stored
+          // schema that the View case re-types, so it is the same either way.
+          Seq("false", "true").foreach { legacy =>
+            withSQLConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> legacy) {
+              val df = sql(s"SELECT region, measure(count_sum) FROM $fullMetricViewName " +
+                "GROUP BY region ORDER BY region")
+              assert(df.schema(0).dataType === StringType, legacy)
+              checkAnswer(df, Seq(Row("region_1  ", 1L), Row("region_2  ", 2L)))
+            }
+          }
+        }
+      }
     }
   }
 
@@ -737,7 +862,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
   // ============================================================
 
 
-  test("DESCRIBE TABLE EXTENDED on a v2 metric view round-trips through loadTableOrView") {
+  test("DESCRIBE TABLE EXTENDED on a v2 metric view round-trips through loadRelation") {
     withTestCatalogTables {
       val mv = MetricView(
         "0.1",
@@ -746,11 +871,11 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
         select = metricViewColumns)
       val yaml = createMetricView(fullMetricViewName, mv)
 
-      // DESCRIBE TABLE EXTENDED resolves the ident through `Analyzer.lookupTableOrView`,
-      // which calls `TableViewCatalog.loadTableOrView` once and gets back a
-      // `MetadataTable(ViewInfo)`. The analyzer wraps it as a `ResolvedPersistentView` and
+      // DESCRIBE TABLE EXTENDED resolves the ident through `RelationResolution.lookupTableOrView`,
+      // which calls `RelationCatalog.loadRelation` once and gets back a
+      // `DelegatingTable(View)`. The analyzer wraps it as a `ResolvedPersistentView` and
       // `DataSourceV2Strategy` routes through SPARK-56655's `DescribeV2ViewExec`, which
-      // reads the typed `ViewInfo` directly and emits the standard "Type" / "View Text" /
+      // reads the typed `View` directly and emits the standard "Type" / "View Text" /
       // "View Current Catalog" / "View Schema Mode" / etc. rows. Pins that `DescribeV2ViewExec`
       // emits a "Type" row for parity with v1 `CatalogTable.toJsonLinkedHashMap`, so users
       // can distinguish a plain VIEW from a sub-kind like METRIC_VIEW.
@@ -915,7 +1040,7 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
           s"Expected TABLE_OR_VIEW_NOT_FOUND for the old ident, got " +
             s"${oldEx.getCondition}: ${oldEx.getMessage}")
 
-        // New ident loads through `TableViewCatalog.loadTableOrView` and surfaces the same
+        // New ident loads through `RelationCatalog.loadRelation` and surfaces the same
         // metric-view kind on `DESCRIBE TABLE EXTENDED`.
         val rows = sql(s"DESCRIBE TABLE EXTENDED $renamedFull").collect()
         val rowMap = rows.map(r => r.getString(0) -> r.getString(1)).toMap
@@ -927,7 +1052,29 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
     }
   }
 
-  test("SHOW TABLES on a v2 TableViewCatalog lists both tables and metric views") {
+  test("ALTER VIEW <metric_view> SET TBLPROPERTIES preserves the dependency list") {
+    withTestCatalogTables {
+      val mv = MetricView(
+        "0.1",
+        AssetSource(fullSourceTableName),
+        where = None,
+        select = metricViewColumns)
+      createMetricView(fullMetricViewName, mv)
+
+      sql(s"ALTER VIEW $fullMetricViewName SET TBLPROPERTIES ('k' = 'v')")
+
+      val info = capturedViewInfo()
+      assert(info.properties().get("k") === "v")
+      val deps = info.viewDependencies()
+      assert(deps != null)
+      assert(deps.dependencies().length === 1)
+      val tableDep = deps.dependencies()(0).asInstanceOf[TableDependency]
+      assert(tableDep.nameParts().toSeq ===
+        Seq(testCatalogName, testNamespace, sourceTableName))
+    }
+  }
+
+  test("SHOW TABLES on a v2 RelationCatalog lists both tables and metric views") {
     withTestCatalogTables {
       val mv = MetricView(
         "0.1",
@@ -937,13 +1084,13 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
       createMetricView(fullMetricViewName, mv)
       val tables = sql(s"SHOW TABLES IN $testCatalogName.$testNamespace")
         .collect().map(_.getString(1)).toSet
-      // SPARK-56655 routes SHOW TABLES on a `TableViewCatalog` through `listRelationSummaries`
+      // SPARK-56655 routes SHOW TABLES on a `RelationCatalog` through `listRelationSummaries`
       // so views appear alongside tables in the output (matching v1 SHOW TABLES on a session
       // catalog). Pure `TableCatalog` catalogs continue to return tables only.
       assert(tables.contains(sourceTableName),
         s"SHOW TABLES should list the source table, got: $tables")
       assert(tables.contains(metricViewName),
-        s"SHOW TABLES on a TableViewCatalog should also list metric views, got: $tables")
+        s"SHOW TABLES on a RelationCatalog should also list metric views, got: $tables")
     }
   }
 
@@ -968,17 +1115,17 @@ object MetricViewV2CatalogSuite {
 }
 
 /**
- * Minimal [[TableViewCatalog]] used by [[MetricViewV2CatalogSuite]]. Layers `ViewCatalog`
+ * Minimal [[RelationCatalog]] used by [[MetricViewV2CatalogSuite]]. Layers `ViewCatalog`
  * methods over [[InMemoryTableCatalog]] (which provides table storage + namespace ops) and
- * captures every [[ViewInfo]] passed to `createView` so tests can inspect the typed payload.
+ * captures every [[View]] passed to `createView` so tests can inspect the typed payload.
  *
  * The metric-view CREATE path goes via `ViewCatalog.createView`, so the captured map keys are
  * the view identifiers; the source table created by the test fixture is stored separately in
  * the inherited table catalog.
  */
-class MetricViewRecordingCatalog extends InMemoryTableCatalog with TableViewCatalog {
+class MetricViewRecordingCatalog extends InMemoryTableCatalog with RelationCatalog {
   private val views =
-    new ConcurrentHashMap[(Seq[String], String), ViewInfo]()
+    new ConcurrentHashMap[(Seq[String], String), View]()
 
   // -- ViewCatalog methods --
 
@@ -991,11 +1138,11 @@ class MetricViewRecordingCatalog extends InMemoryTableCatalog with TableViewCata
     out.asScala.toArray
   }
 
-  // `loadView`, `tableExists`, and `viewExists` are inherited from `TableViewCatalog`'s
-  // defaults, which derive from `loadTableOrView` -- a stored `ViewInfo` is wrapped in
-  // `MetadataTable` by `loadTableOrView` and the defaults unwrap it correctly.
+  // `loadView`, `tableExists`, and `viewExists` are inherited from `RelationCatalog`'s
+  // defaults, which derive from `loadRelation` -- a stored `View` is returned directly by
+  // `loadRelation` and the defaults discriminate it by type correctly.
 
-  // Bypasses `TableViewCatalog.tableExists` (whose default delegates to `loadTableOrView`,
+  // Bypasses `RelationCatalog.tableExists` (whose default delegates to `loadRelation`,
   // which checks our `views` map first); we want a tables-only check here so the cross-type
   // collision branches in `createView` / `replaceView` see only "is there a *table* at this
   // ident?".
@@ -1003,8 +1150,8 @@ class MetricViewRecordingCatalog extends InMemoryTableCatalog with TableViewCata
     try { super[InMemoryTableCatalog].loadTable(ident); true }
     catch { case _: org.apache.spark.sql.catalyst.analysis.NoSuchTableException => false }
 
-  override def createView(ident: Identifier, info: ViewInfo): ViewInfo = {
-    // TableViewCatalog active-rejection contract: createView must throw
+  override def createView(ident: Identifier, info: View): View = {
+    // RelationCatalog active-rejection contract: createView must throw
     // ViewAlreadyExistsException when *either* a view *or* a table sits at the ident.
     if (tableExistsTablesOnly(ident)) {
       throw new ViewAlreadyExistsException(ident)
@@ -1017,8 +1164,8 @@ class MetricViewRecordingCatalog extends InMemoryTableCatalog with TableViewCata
     info
   }
 
-  override def replaceView(ident: Identifier, info: ViewInfo): ViewInfo = {
-    // Per the TableViewCatalog contract, replaceView must surface NoSuchViewException
+  override def replaceView(ident: Identifier, info: View): View = {
+    // Per the RelationCatalog contract, replaceView must surface NoSuchViewException
     // when a *table* sits at the ident (not silently succeed and shadow the table).
     if (tableExistsTablesOnly(ident)) throw new NoSuchViewException(ident)
     val key = (ident.namespace().toSeq, ident.name())
@@ -1052,13 +1199,13 @@ class MetricViewRecordingCatalog extends InMemoryTableCatalog with TableViewCata
     }
   }
 
-  // -- TableViewCatalog single-RPC perf path --
+  // -- RelationCatalog single-RPC perf path --
 
-  override def loadTableOrView(ident: Identifier): Table = {
+  override def loadRelation(ident: Identifier): Relation = {
     val key = (ident.namespace().toSeq, ident.name())
     Option(views.get(key)) match {
-      case Some(info) => new MetadataTable(info, ident.toString)
-      // Bypass `TableViewCatalog.loadTable` (whose default delegates back to `loadTableOrView`)
+      case Some(info) => info
+      // Bypass `RelationCatalog.loadTable` (whose default delegates back to `loadRelation`)
       // and call `InMemoryTableCatalog.loadTable` directly to avoid infinite recursion.
       case None => super[InMemoryTableCatalog].loadTable(ident)
     }
@@ -1066,10 +1213,10 @@ class MetricViewRecordingCatalog extends InMemoryTableCatalog with TableViewCata
 }
 
 object MetricViewRecordingCatalog {
-  // Captures every ViewInfo that flows through createView / replaceView so individual tests
+  // Captures every View that flows through createView / replaceView so individual tests
   // can assert on it. Cleared between tests via `reset()`.
-  val capturedViews: ConcurrentHashMap[Identifier, ViewInfo] =
-    new ConcurrentHashMap[Identifier, ViewInfo]()
+  val capturedViews: ConcurrentHashMap[Identifier, View] =
+    new ConcurrentHashMap[Identifier, View]()
 
   def reset(): Unit = capturedViews.clear()
 }

@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Configuration Management
-displayTitle: Configuration Management
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -22,3 +21,4 @@ license: |
  * [SET](sql-ref-syntax-aux-conf-mgmt-set.html)
  * [RESET](sql-ref-syntax-aux-conf-mgmt-reset.html)
  * [SET TIME ZONE](sql-ref-syntax-aux-conf-mgmt-set-timezone.html)
+ * [SET PATH](sql-ref-syntax-aux-conf-mgmt-set-path.html)

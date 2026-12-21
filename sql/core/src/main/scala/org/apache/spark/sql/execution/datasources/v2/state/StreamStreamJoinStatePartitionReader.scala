@@ -50,6 +50,10 @@ class StreamStreamJoinStatePartitionReaderFactory(
 /**
  * An implementation of [[PartitionReader]] for State Store data source, specifically to read
  * the partition for the state from stream-stream join.
+ *
+ * NOTE: The state data source is strictly read-only. Any new reader added here must open the
+ * state store in read-only mode. For the join reader, this means constructing the
+ * [[SymmetricHashJoinStateManager]] with readOnly = true.
  */
 class StreamStreamJoinStatePartitionReader(
     storeConf: StateStoreConf,
@@ -184,7 +188,11 @@ class StreamStreamJoinStatePartitionReader(
             startKeyWithIndexToValueStateStoreCkptId = startKeyWithIndexToValueStateStoreCkptId,
             endKeyToNumValuesStateStoreCkptId = endKeyToNumValuesStateStoreCkptId,
             endKeyWithIndexToValueStateStoreCkptId = endKeyWithIndexToValueStateStoreCkptId)),
-        joinStoreGenerator = new JoinStateManagerStoreGenerator()
+        joinStoreGenerator = new JoinStateManagerStoreGenerator(),
+        readOnly = true,
+        // Only appending a row and looking up the rows of a watermarked join key read a window
+        // struct's event time with this value; the reader only iterates over the stored state.
+        readWindowEnd = true
       )
     }
 

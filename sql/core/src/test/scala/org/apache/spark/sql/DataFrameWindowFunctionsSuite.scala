@@ -20,10 +20,11 @@ package org.apache.spark.sql
 import org.scalatest.matchers.must.Matchers.the
 
 import org.apache.spark.TestUtils.{assertNotSpilled, assertSpilled}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, Lag, Literal, NonFoldableLiteral}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
 import org.apache.spark.sql.catalyst.optimizer.TransposeWindow
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
+import org.apache.spark.sql.catalyst.trees.UnaryLike
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, Exchange, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.window.WindowExec
@@ -76,6 +77,28 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
         df.select(row_number().over(Window.partitionBy("value"))).collect()),
       condition = "WINDOW_FUNCTION_FRAME_NOT_ORDERED",
       parameters = Map("wf_name" -> "row_number", "wf_expr" -> "row_number()"))
+  }
+
+  test("SPARK-58757: collapse window with an empty order spec into an ordered sibling") {
+    val df = Seq(
+      (0, 0), (0, 2), (0, 4),
+      (1, 1), (1, 3), (1, 5)).toDF("k", "v")
+    val ordered = Window.partitionBy("k").orderBy("v")
+    val unordered = Window.partitionBy("k")
+    val res = df.select(
+      $"k",
+      $"v",
+      row_number().over(ordered).as("rn"),
+      collect_list($"v").over(unordered).as("vs"),
+      first($"v").over(unordered).as("f"))
+    assert(res.queryExecution.optimizedPlan.collect { case w: LogicalWindow => w }.size === 1)
+    checkAnswer(res, Seq(
+      Row(0, 0, 1, Array(0, 2, 4), 0),
+      Row(0, 2, 2, Array(0, 2, 4), 0),
+      Row(0, 4, 3, Array(0, 2, 4), 0),
+      Row(1, 1, 1, Array(1, 3, 5), 1),
+      Row(1, 3, 2, Array(1, 3, 5), 1),
+      Row(1, 5, 3, Array(1, 3, 5), 1)))
   }
 
   test("corr, covar_pop, stddev_pop functions in specific window") {
@@ -444,6 +467,20 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       Seq(Row("a", 6, 9), Row("b", 9, 6)))
   }
 
+  test("SPARK-59175: window expression with grouped DataFrame key") {
+    val df = Seq("us", "US", "us", "ca", "CA", "mx", "br").toDF("country")
+    val key = upper($"country")
+    val window = Window.orderBy(count(lit(1)).desc)
+
+    Seq(key, key.as("key")).foreach { groupKey =>
+      val grouped = df.groupBy(groupKey).agg(
+        when(row_number().over(window) <= 2, key).otherwise("Other").as("bucket"),
+        count(lit(1)).as("events"))
+      checkAnswer(grouped.groupBy("bucket").agg(sum("events")),
+        Seq(Row("US", 3L), Row("CA", 2L), Row("Other", 2L)))
+    }
+  }
+
   test("SPARK-16195 empty over spec") {
     withTempView("window_table") {
       val df = Seq(("a", 1), ("a", 1), ("a", 2), ("b", 2)).
@@ -666,6 +703,55 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
         Row("b", 2, null, null, null, null)))
   }
 
+  test("offset window functions reject a window frame") {
+    Seq(
+      ("lag(a)", "`lag`", "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"),
+      // The frames that lag(a) and lead(a, -1) use. A SQL frame never equals their folded
+      // negative offset bounds.
+      ("lag(a)", "`lag`", "ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING"),
+      ("lead(a, -1)", "`lead`", "ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING"),
+      ("lead(a, 2)", "`lead`", "ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING")
+    ).foreach { case (function, funcName, frame) =>
+      val windowExpr = s"$function OVER (ORDER BY a $frame)"
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT $windowExpr FROM VALUES (1), (2) AS t(a)").collect()
+        },
+        condition = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+        sqlState = "42601",
+        parameters = Map("funcName" -> funcName),
+        context = ExpectedContext(fragment = windowExpr, start = 7, stop = 6 + windowExpr.length))
+    }
+  }
+
+  test("a window expression nested in a function with an OVER clause") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT abs(rank() OVER (ORDER BY a)) OVER (ORDER BY b) " +
+          "FROM VALUES (1, 2) AS t(a, b)").collect()
+      },
+      condition = "UNSUPPORTED_EXPR_FOR_WINDOW",
+      sqlState = "42P20",
+      parameters = Map("sqlExpr" -> ("\"abs(RANK() OVER (ORDER BY a ASC NULLS FIRST " +
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))\"")),
+      context = ExpectedContext(
+        fragment = "abs(rank() OVER (ORDER BY a)) OVER (ORDER BY b)", start = 7, stop = 53))
+  }
+
+  test("window functions with a fixed window frame reject other frames") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT row_number() OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) " +
+          "FROM VALUES (1), (2) AS t(a)").collect()
+      },
+      condition = "INVALID_WINDOW_FRAME_FOR_FUNCTION.REQUIRED_FRAME_MISMATCH",
+      sqlState = "42P20",
+      parameters = Map(
+        "funcName" -> "`row_number`",
+        "requiredFrame" -> "\"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\"",
+        "windowFrame" -> "\"ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING\""))
+  }
+
   test("nth_value with ignoreNulls over offset window frame") {
     val nullStr: String = null
     val df = Seq(
@@ -835,6 +921,28 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
           "v", "z", null, "v", "z", "y", null, "va")))
   }
 
+  test("counter_diff with and without startTime") {
+    import java.sql.Timestamp
+    val df = Seq(
+      (1, Timestamp.valueOf("2024-01-01 00:00:00"), 100),
+      (2, Timestamp.valueOf("2024-01-01 12:00:00"), 200),
+      (3, Timestamp.valueOf("2024-01-01 12:00:00"), 400),
+      (4, Timestamp.valueOf("2024-01-02 00:00:00"), 50),
+      (5, Timestamp.valueOf("2024-01-02 00:00:00"), 150)
+    ).toDF("t", "st", "c")
+    val w = Window.orderBy($"t")
+
+    // 1-arg form: reset detected by counter decrease only.
+    checkAnswer(
+      df.select($"t", counter_diff($"c").over(w)).orderBy($"t"),
+      Seq(Row(1, null), Row(2, 100), Row(3, 200), Row(4, null), Row(5, 100)))
+
+    // 2-arg form: reset also detected by startTime advance.
+    checkAnswer(
+      df.select($"t", counter_diff($"c", $"st").over(w)).orderBy($"t"),
+      Seq(Row(1, null), Row(2, null), Row(3, 200), Row(4, null), Row(5, 100)))
+  }
+
   test("lag - Offset expression <offset> must be a literal") {
     val nullStr: String = null
     val df = Seq(
@@ -878,6 +986,28 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
         "inputExpr" -> "\"(- nonfoldableliteral())\""
       )
     )
+  }
+
+  test("SPARK-57505: a window function expression wrapped into a Column works with over()") {
+    val df = Seq((1, "a"), (2, "a"), (3, "b")).toDF("value", "key")
+    val window = Window.partitionBy($"key").orderBy($"value")
+    // Wrapping a catalyst window function expression directly with Column(expr) used to box the
+    // AggregateWindowFunction (RowNumber is one) in an AggregateExpression, which then failed
+    // analysis with WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE. It must now behave like by-name
+    // row_number().
+    checkAnswer(
+      df.select($"value", Column(RowNumber()).over(window).as("rn")),
+      Seq(Row(1, 1), Row(2, 2), Row(3, 1)))
+  }
+
+  test("SPARK-57505: a custom AggregateWindowFunction wrapped into a Column works with over()") {
+    val df = Seq((1, "a"), (2, "a"), (3, "b")).toDF("value", "key")
+    val window = Window.partitionBy($"key").orderBy($"value")
+    // Mirrors plugging in a user-defined AggregateWindowFunction through the Column API:
+    //   Column(MyWindowFunction(inputColumn.expr)).over(window)
+    checkAnswer(
+      df.select($"value", Column(NonNullRunningCount($"value".expr)).over(window).as("cnt")),
+      Seq(Row(1, 1), Row(2, 2), Row(3, 1)))
   }
 
   test("SPARK-12989 ExtractWindowExpressions treats alias as regular attribute") {
@@ -1315,7 +1445,7 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     def isShuffleExecByRequirement(
         plan: ShuffleExchangeExec,
         desiredClusterColumns: Seq[String]): Boolean = plan match {
-      case ShuffleExchangeExec(op: HashPartitioning, _, ENSURE_REQUIREMENTS, _) =>
+      case ShuffleExchangeExec(op: HashPartitioning, _, ENSURE_REQUIREMENTS, _, _) =>
         partitionExpressionsColumns(op.expressions) === desiredClusterColumns
       case _ => false
     }
@@ -1807,4 +1937,26 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       }
     }
   }
+}
+
+/**
+ * A minimal user-defined window function, it counts the non-null values of `child` from the start
+ * of the window frame up to and including the current row.
+ */
+case class NonNullRunningCount(child: Expression)
+  extends AggregateWindowFunction with UnaryLike[Expression] {
+
+  private lazy val count = AttributeReference("count", IntegerType, nullable = false)()
+
+  override lazy val aggBufferAttributes: Seq[AttributeReference] = count :: Nil
+  override lazy val initialValues: Seq[Expression] = Literal(0) :: Nil
+  override lazy val updateExpressions: Seq[Expression] =
+    If(IsNotNull(child), Add(count, Literal(1)), count) :: Nil
+  override lazy val evaluateExpression: Expression = count
+
+  override def nullable: Boolean = false
+  override def prettyName: String = "non_null_running_count"
+
+  override protected def withNewChildInternal(newChild: Expression): NonNullRunningCount =
+    copy(child = newChild)
 }

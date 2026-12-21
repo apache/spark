@@ -23,6 +23,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -285,8 +286,14 @@ public class YarnShuffleService extends AuxiliaryService {
       if (shuffleMergeManager == null) {
         shuffleMergeManager = newMergedShuffleFileManagerInstance(transportConf, mergeManagerFile);
       }
+      // Constrain registered localDirs to the NodeManager's configured local directories
+      // (yarn.nodemanager.local-dirs) and to the registering application's own directory.
+      // The NM accepts file: URIs there, so strip the scheme as initRecoveryDb does.
+      String[] nmLocalDirs = Arrays.stream(_conf.getTrimmedStrings("yarn.nodemanager.local-dirs"))
+        .map(dir -> new Path(dir).toUri().getPath())
+        .toArray(String[]::new);
       blockHandler = new ExternalBlockHandler(
-        transportConf, registeredExecutorFile, shuffleMergeManager);
+        transportConf, registeredExecutorFile, shuffleMergeManager, nmLocalDirs, true);
 
       // If authentication is enabled, set up the shuffle server to use a
       // special RPC handler that filters out unauthenticated fetch requests
@@ -433,7 +440,8 @@ public class YarnShuffleService extends AuxiliaryService {
             MDC.of(LogKeys.APP_ID, appId));
         }
       } catch (IOException ioe) {
-        logger.warn("Unable to parse application data for service: " + payload);
+        logger.warn("Unable to parse the application data for application {}",
+          MDC.of(LogKeys.APP_ID, appId));
         metaInfo = null;
       }
       if (isAuthenticationEnabled()) {

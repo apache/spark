@@ -47,6 +47,10 @@ private case class DB2Dialect() extends JdbcDialect with SQLConfHelper with NoLe
   override def isSupportedFunction(funcName: String): Boolean =
     supportedFunctions.contains(funcName)
 
+  // DB2's casts to integral types already truncate.
+  override def truncateFractionalValue(expr: String, from: NumericType): Option[String] =
+    Some(expr)
+
   override def isObjectNotFoundException(e: SQLException): Boolean = {
     e.getErrorCode == -204
   }
@@ -117,6 +121,7 @@ private case class DB2Dialect() extends JdbcDialect with SQLConfHelper with NoLe
       Option(JdbcType("CHAR(1)", java.sql.Types.CHAR))
     case BooleanType => Option(JdbcType("BOOLEAN", java.sql.Types.BOOLEAN))
     case ShortType | ByteType => Some(JdbcType("SMALLINT", java.sql.Types.SMALLINT))
+    case _: TimeType => Some(JdbcType("TIME", java.sql.Types.TIME))
     case _ => None
   }
 

@@ -21,59 +21,175 @@ pandas instances during the type conversion.
 """
 
 import datetime
-import itertools
 import functools
+import itertools
 import json
 from decimal import Decimal
-from typing import Any, Callable, Dict, Iterable, List, Optional, Union, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Union
 
-from pyspark.errors import PySparkTypeError, UnsupportedOperationException, PySparkValueError
+from pyspark.errors import PySparkTypeError, PySparkValueError, UnsupportedOperationException
 from pyspark.loose_version import LooseVersion
 from pyspark.sql.types import (
-    cast,
+    AnyTimestampNanoType,
+    ArrayType,
+    BinaryType,
     BooleanType,
     ByteType,
-    ShortType,
+    DataType,
+    DateType,
+    DayTimeIntervalType,
+    DecimalType,
+    DoubleType,
+    FileRef,
+    FileType,
+    FileTypeMode,
+    FloatType,
+    Geography,
+    GeographyType,
+    Geometry,
+    GeometryType,
     IntegerType,
     IntegralType,
     LongType,
-    FloatType,
-    DoubleType,
-    DecimalType,
-    StringType,
-    BinaryType,
-    DateType,
-    TimeType,
-    TimestampType,
-    TimestampNTZType,
-    DayTimeIntervalType,
-    ArrayType,
     MapType,
-    StructType,
-    StructField,
     NullType,
-    DataType,
+    ShortType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampLTZNanosType,
+    TimestampNTZNanosType,
+    TimestampNTZType,
+    TimestampType,
+    TimeType,
     UserDefinedType,
     VariantType,
     VariantVal,
-    GeometryType,
-    Geometry,
-    GeographyType,
-    Geography,
+    YearMonthIntervalType,
     _create_row,
+    cast,
 )
 
 if TYPE_CHECKING:
+    import numpy as np
     import pandas as pd
     import pyarrow as pa
-    import numpy as np
 
-    from pyspark.sql.pandas._typing import SeriesLike as PandasSeriesLike
     from pyspark.sql.pandas._typing import DataFrameLike as PandasDataFrameLike
+    from pyspark.sql.pandas._typing import SeriesLike as PandasSeriesLike
 
 
 # Should keep in line with org.apache.spark.sql.util.ArrowUtils.metadataKey
 metadata_key = b"SPARK::metadata::json"
+
+# Should keep in line with org.apache.spark.sql.util.ArrowUtils.timestampNanosPrecisionKey. The
+# nanosecond timestamp types map to an Arrow Timestamp(NANOSECOND) field whose declared precision
+# (7-9) cannot be recovered from the Arrow type alone; the JVM ArrowUtils.fromArrowField reads the
+# precision from this field-metadata key (defaulting to the maximum when it is absent). Tagging it
+# here keeps the precision through a Python -> Arrow -> JVM round trip (e.g. createDataFrame over
+# Spark Connect, which reconstructs the schema from the Arrow field rather than a passed schema).
+timestamp_nanos_precision_key = b"SPARK::timestampNanos::precision"
+
+
+def _with_timestamp_nanos_precision(
+    dt: DataType, metadata: Optional[Dict[bytes, bytes]]
+) -> Optional[Dict[bytes, bytes]]:
+    """Merge the nanosecond-precision tag into an Arrow field's metadata for a nanosecond
+    timestamp type, mirroring the JVM's ``toPrecisionTaggedArrowField``; other types are
+    unchanged."""
+    if isinstance(dt, AnyTimestampNanoType):
+        merged = dict(metadata) if metadata else {}
+        merged[timestamp_nanos_precision_key] = str(dt.precision).encode("utf-8")
+        return merged
+    return metadata
+
+
+# Arrow field metadata of the ``uri`` child that tags a struct as a FILE value, and the key of the
+# tag that carries the mode of the FILE. This is the layout of the Arrow serialization of FILE in
+# ``org.apache.spark.sql.util.ArrowUtils``.
+_ARROW_FILE_TAG_KEY = b"file"
+_ARROW_FILE_TAG_VAL = b"true"
+_ARROW_FILE_MODE_KEY = b"file_mode"
+
+
+def _file_ref_dict(value: FileRef) -> Dict[str, Any]:
+    """The fields of a FILE value as a dict keyed by field name, for an Arrow struct builder."""
+    return {
+        "uri": value.uri,
+        "offset": value.offset,
+        "size": value.size,
+        "content_type": value.content_type,
+        "checksum": value.checksum,
+        "inline": value._inline,
+    }
+
+
+_FIRST_PRESENT_MAX_SLICE = 1 << 14
+
+
+def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Optional[int]:
+    """
+    The position of the first entry of ``values`` for which the vectorized ``is_present``
+    returns True, or None. It checks slices that grow fourfold up to
+    ``_FIRST_PRESENT_MAX_SLICE`` entries, so a column whose first entry is present costs one
+    lookup, leading missing entries are skipped in C, not in Python, and fewer than that many
+    entries past the first present one are checked.
+    """
+    n = len(values)
+    start, size = 0, 1
+    while start < n:
+        present = is_present(values[start : start + size])
+        if present.any():
+            return start + int(present.argmax())
+        start += size
+        size = min(size * 4, _FIRST_PRESENT_MAX_SLICE)
+    return None
+
+
+def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
+    """
+    The positions of the columns of a pandas DataFrame whose first non-missing value is a
+    :class:`FileRef`. Only numpy object columns, and categorical columns through their
+    categories, are read. Every other column is decided from its dtype alone and never read,
+    so a sparse object column is not detected even when it holds FileRef values. Positions are
+    used because the labels of a frame need not be unique or strings.
+
+    Cost: on a frame without FileRef values, each object column is read up to its first present
+    value, so an all-missing column is read in full, in vectorized slices that grow up to
+    ``_FIRST_PRESENT_MAX_SLICE`` entries (about 7 ns per leading missing row). Only detecting FileRef columns after PyArrow's own inference
+    rejects the frame or a column would avoid that read, at the cost of handling that failure and
+    inferring again. The read is accepted.
+    """
+    import pandas as pd
+
+    positions: List[int] = []
+    if len(pdf) == 0:
+        return positions
+    for i, dtype in enumerate(pdf.dtypes):
+        if isinstance(dtype, pd.CategoricalDtype):
+            col = pdf.iloc[:, i]
+            codes = col.cat.codes.to_numpy()
+            first = _first_present_position(lambda c: c >= 0, codes)
+            if first is not None and isinstance(col.cat.categories[codes[first]], FileRef):
+                positions.append(i)
+        elif pd.api.types.is_object_dtype(dtype) and not isinstance(dtype, pd.SparseDtype):
+            values = pdf.iloc[:, i].to_numpy()
+            first = _first_present_position(lambda v: ~pd.isna(v), values)
+            if first is not None and isinstance(values[first], FileRef):
+                positions.append(i)
+    return positions
+
+
+def _without_file_refs(pdf: "PandasDataFrameLike", positions: List[int]) -> "PandasDataFrameLike":
+    """
+    A shallow copy of a pandas DataFrame in which the columns at ``positions`` are replaced by
+    all-None columns, which PyArrow can infer a type for, where it has no rule for a FileRef.
+    The caller's frame is not modified.
+    """
+    standin = pdf.copy(deep=False)
+    for i in positions:
+        standin.isetitem(i, [None] * len(pdf))
+    return standin
 
 
 def to_arrow_metadata(metadata: Optional[Dict[str, Any]] = None) -> Optional[Dict[bytes, bytes]]:
@@ -143,6 +259,15 @@ def to_arrow_type(
         arrow_type = pa.timestamp("us", tz=timezone)
     elif isinstance(dt, TimestampNTZType):
         arrow_type = pa.timestamp("us", tz=None)
+    elif isinstance(dt, TimestampLTZNanosType):
+        # Nanosecond-precision timestamps interchange as Arrow Timestamp(NANOSECOND), matching the
+        # JVM ArrowUtils mapping. This is the LTZ (timezone-aware) variant, so the session timezone
+        # is attached exactly like TimestampType. The precision (7-9) is carried out of band by the
+        # Spark schema; the Arrow unit is always nanoseconds.
+        assert timezone is not None
+        arrow_type = pa.timestamp("ns", tz=timezone)
+    elif isinstance(dt, TimestampNTZNanosType):
+        arrow_type = pa.timestamp("ns", tz=None)
     elif isinstance(dt, DayTimeIntervalType):
         arrow_type = pa.duration("us")
     elif isinstance(dt, TimeType):
@@ -157,6 +282,7 @@ def to_arrow_type(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=dt.containsNull,
+            metadata=_with_timestamp_nanos_precision(dt.elementType, None),
         )
         arrow_type = pa.list_(field)
     elif isinstance(dt, MapType):
@@ -169,6 +295,7 @@ def to_arrow_type(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=False,
+            metadata=_with_timestamp_nanos_precision(dt.keyType, None),
         )
         value_field = pa.field(
             "value",
@@ -179,6 +306,7 @@ def to_arrow_type(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=dt.valueContainsNull,
+            metadata=_with_timestamp_nanos_precision(dt.valueType, None),
         )
         arrow_type = pa.map_(key_field, value_field)
     elif isinstance(dt, StructType):
@@ -198,7 +326,9 @@ def to_arrow_type(
                     prefers_large_types=prefers_large_types,
                 ),
                 nullable=field.nullable,
-                metadata=to_arrow_metadata(field.metadata),
+                metadata=_with_timestamp_nanos_precision(
+                    field.dataType, to_arrow_metadata(field.metadata)
+                ),
             )
             for field in dt
         ]
@@ -240,6 +370,25 @@ def to_arrow_type(
                 nullable=False,
                 metadata={b"geography": b"true", b"srid": str(dt.srid)},
             ),
+        ]
+        arrow_type = pa.struct(fields)
+    elif isinstance(dt, FileType):
+        string_type = pa.large_string() if prefers_large_types else pa.string()
+        fields = [
+            pa.field(
+                "uri",
+                string_type,
+                nullable=True,
+                metadata={
+                    _ARROW_FILE_TAG_KEY: _ARROW_FILE_TAG_VAL,
+                    _ARROW_FILE_MODE_KEY: dt.mode.value.encode("utf-8"),
+                },
+            ),
+            pa.field("offset", pa.int64()),
+            pa.field("size", pa.int64()),
+            pa.field("content_type", string_type),
+            pa.field("checksum", string_type),
+            pa.field("inline", pa.large_binary() if prefers_large_types else pa.binary()),
         ]
         arrow_type = pa.struct(fields)
     else:
@@ -286,7 +435,9 @@ def to_arrow_schema(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=field.nullable,
-            metadata=to_arrow_metadata(field.metadata),
+            metadata=_with_timestamp_nanos_precision(
+                field.dataType, to_arrow_metadata(field.metadata)
+            ),
         )
         for field in schema
     ]
@@ -342,6 +493,58 @@ def is_geography(at: "pa.DataType") -> bool:
         )
         for field in at
     ) and any(field.name == "srid" for field in at)
+
+
+def is_file_ref(at: "pa.DataType") -> bool:
+    """Check if a PyArrow struct data type represents a FILE value.
+
+    The check is strict: the struct has exactly the fields of :attr:`FileType.FIELDS` in order,
+    with the types of the Arrow layout of FILE, all nullable, and the ``uri`` field is tagged.
+    """
+    import pyarrow.types as types
+
+    assert types.is_struct(at)
+
+    if at.num_fields != len(FileType.FIELDS) or [f.name for f in at] != list(FileType.FIELDS):
+        return False
+    if not all(f.nullable for f in at):
+        return False
+    uri = at.field("uri")
+    if uri.metadata is None or uri.metadata.get(_ARROW_FILE_TAG_KEY) != _ARROW_FILE_TAG_VAL:
+        return False
+
+    def is_string_like(t: "pa.DataType") -> bool:
+        return (
+            types.is_string(t)
+            or types.is_large_string(t)
+            or (hasattr(types, "is_string_view") and types.is_string_view(t))
+        )
+
+    def is_binary_like(t: "pa.DataType") -> bool:
+        return (
+            types.is_binary(t)
+            or types.is_large_binary(t)
+            or (hasattr(types, "is_binary_view") and types.is_binary_view(t))
+        )
+
+    return (
+        is_string_like(uri.type)
+        and types.is_int64(at.field("offset").type)
+        and types.is_int64(at.field("size").type)
+        and is_string_like(at.field("content_type").type)
+        and is_string_like(at.field("checksum").type)
+        and is_binary_like(at.field("inline").type)
+    )
+
+
+def _file_ref_mode(at: "pa.DataType") -> FileTypeMode:
+    """The mode of a FILE struct, from the ``file_mode`` tag of its ``uri`` field."""
+    mode = at.field("uri").metadata.get(_ARROW_FILE_MODE_KEY)
+    if mode is not None:
+        for m in FileTypeMode:
+            if m.value.encode("utf-8") == mode:
+                return m
+    return FileTypeMode.UNKNOWN
 
 
 def from_arrow_type(
@@ -410,6 +613,13 @@ def from_arrow_type(
             spark_type = TimestampType()
     elif types.is_duration(at):
         spark_type = DayTimeIntervalType()
+    elif at.id == 21:  # Arrow Type.INTERVAL_MONTHS
+        # The JVM serializes Spark's YearMonthIntervalType to an Arrow YEAR_MONTH interval
+        # (an integer number of months); see ArrowUtils.scala / ArrowWriter.scala. Unlike
+        # DayTimeIntervalType (sent as an Arrow Duration), PyArrow exposes no factory or
+        # is_*() helper for this type -- only MONTH_DAY_NANO is in pyarrow.types -- so match
+        # on the stable Arrow type id (Type::INTERVAL_MONTHS == 21).
+        spark_type = YearMonthIntervalType()
     elif types.is_list(at):
         spark_type = ArrayType(
             elementType=from_arrow_type(at.value_type, prefer_timestamp_ntz),
@@ -446,6 +656,8 @@ def from_arrow_type(
                 return GeographyType("ANY")
             else:
                 return GeographyType(srid)
+        elif is_file_ref(at):
+            return FileType(_file_ref_mode(at))
         return StructType(
             [
                 StructField(
@@ -530,9 +742,9 @@ def _check_arrow_array_timestamps_localize(
     -------
     :class:`pyarrow.Array` or :class:`pyarrow.ChunkedArray`
     """
-    import pyarrow.types as types
     import pyarrow as pa
     import pyarrow.compute as pc
+    import pyarrow.types as types
 
     if isinstance(a, pa.ChunkedArray) and (types.is_nested(a.type) or types.is_dictionary(a.type)):
         return pa.chunked_array(
@@ -542,14 +754,25 @@ def _check_arrow_array_timestamps_localize(
             ]
         )
 
-    if types.is_timestamp(a.type) and truncate and a.type.unit == "ns":
+    if (
+        types.is_timestamp(a.type)
+        and truncate
+        and a.type.unit == "ns"
+        and not isinstance(dt, AnyTimestampNanoType)
+    ):
+        # Nanosecond timestamps are floored to microseconds for the microsecond-precision Spark
+        # types, but a nanosecond-precision target type keeps its full resolution.
         a = pc.floor_temporal(a, unit="microsecond")
 
-    if types.is_timestamp(a.type) and a.type.tz is None and isinstance(dt, TimestampType):
+    if (
+        types.is_timestamp(a.type)
+        and a.type.tz is None
+        and isinstance(dt, (TimestampType, TimestampLTZNanosType))
+    ):
         assert timezone is not None
 
-        # Only localize timestamps that will become Spark TimestampType columns.
-        # Do not localize timestamps that will become Spark TimestampNTZType columns.
+        # Localize naive Arrow timestamps whose target is a Spark local-time-zone timestamp
+        # (TimestampType or the nanosecond LTZ type); leave NTZ / NTZ-nanos targets naive.
         return pc.assume_timezone(a, timezone)
     if types.is_list(a.type):
         # Return the ListArray as-is if it contains no nested fields or timestamps
@@ -639,8 +862,8 @@ def _check_arrow_table_timestamps_localize(
     -------
     :class:`pyarrow.Table`
     """
-    import pyarrow.types as types
     import pyarrow as pa
+    import pyarrow.types as types
 
     # Return the table as-is if it contains no nested fields or timestamps
     if all([not types.is_nested(at) and not types.is_timestamp(at) for at in table.schema.types]):
@@ -891,6 +1114,10 @@ def _to_corrected_pandas_type(dt: DataType) -> Optional[Any]:
             return np.dtype("datetime64[ns]")
         else:
             return np.dtype("datetime64[us]")
+    elif isinstance(dt, AnyTimestampNanoType):
+        # Nanosecond-precision timestamps always map to datetime64[ns] regardless of pandas
+        # version -- it is the only pandas resolution that preserves the sub-microsecond digits.
+        return np.dtype("datetime64[ns]")
     elif isinstance(dt, DayTimeIntervalType):
         if LooseVersion(pd.__version__) < "3.0.0":
             return np.dtype("timedelta64[ns]")
@@ -1006,7 +1233,10 @@ def _create_converter_to_pandas(
                 else:
                     return pser.astype(pandas_type, copy=False)
 
-        elif isinstance(data_type, TimestampType):
+        elif isinstance(data_type, (TimestampType, TimestampLTZNanosType)):
+            # TimestampLTZNanosType is the nanosecond-precision, timezone-aware timestamp; it is
+            # localized to the session timezone exactly like TimestampType. Its pandas_type is
+            # datetime64[ns] (see _to_corrected_pandas_type), so full resolution is preserved.
             assert timezone is not None
 
             def correct_dtype(pser: pd.Series) -> pd.Series:
@@ -1192,7 +1422,7 @@ def _create_converter_to_pandas(
                     messageParameters={"var": str(_struct_in_pandas)},
                 )
 
-        elif isinstance(dt, TimestampType):
+        elif isinstance(dt, (TimestampType, TimestampLTZNanosType)):
             assert timezone is not None
 
             local_tz: Union[datetime.tzinfo, str] = (
@@ -1208,7 +1438,7 @@ def _create_converter_to_pandas(
 
             return convert_timestamp
 
-        elif isinstance(dt, TimestampNTZType):
+        elif isinstance(dt, (TimestampNTZType, TimestampNTZNanosType)):
 
             def convert_timestamp_ntz(value: Any) -> Any:
                 return pd.Timestamp(value)
@@ -1290,6 +1520,42 @@ def _create_converter_to_pandas(
 
             return convert_geometry
 
+        elif isinstance(dt, FileType):
+
+            def to_int(value: Any) -> Optional[int]:
+                # Without integer_object_nulls, pandas gives an int64 field that has nulls as a
+                # float: 5.0 for 5, and None for null. toPandas does not set the option; the
+                # worker's Arrow-to-pandas route does.
+                return None if value is None else int(value)
+
+            def convert_file_ref(value: Any) -> Any:
+                if value is None:
+                    return None
+                if isinstance(value, FileRef):
+                    return value
+                if (
+                    isinstance(value, dict)
+                    and "uri" in value
+                    and (value["uri"] is None or isinstance(value["uri"], str))
+                ):
+                    return FileRef(
+                        value["uri"],
+                        to_int(value.get("offset")),
+                        to_int(value.get("size")),
+                        value.get("content_type"),
+                        value.get("checksum"),
+                        value.get("inline"),
+                    )
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict with 'uri'",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
+
         else:
             return None
 
@@ -1339,7 +1605,9 @@ def _create_converter_from_pandas(
     """
     import pandas as pd
 
-    if isinstance(data_type, TimestampType):
+    if isinstance(data_type, (TimestampType, TimestampLTZNanosType)):
+        # TimestampLTZNanosType is timezone-aware like TimestampType; the vectorized internal
+        # conversion preserves the datetime64[ns] resolution, so nanoseconds survive to Arrow.
         assert timezone is not None
 
         def correct_timestamp(pser: pd.Series) -> pd.Series:
@@ -1538,6 +1806,21 @@ def _create_converter_from_pandas(
 
             return convert_struct
 
+        elif isinstance(dt, TimestampLTZNanosType):
+            assert timezone is not None
+
+            def convert_timestamp_ltz_nanos(value: Any) -> Any:
+                if isinstance(value, datetime.datetime) and value.tzinfo is not None:
+                    ts = pd.Timestamp(value)
+                else:
+                    ts = pd.Timestamp(value).tz_localize(timezone)
+                # Keep the tz-aware pandas.Timestamp so a nested LTZ nanosecond value retains its
+                # sub-microsecond digits through the Arrow build (mirrors the nested NTZ path,
+                # which is identity). to_pydatetime() would truncate to microseconds.
+                return ts
+
+            return convert_timestamp_ltz_nanos
+
         elif isinstance(dt, TimestampType):
             assert timezone is not None
 
@@ -1590,6 +1873,46 @@ def _create_converter_from_pandas(
                 return {"srid": value.srid, "wkb": value.wkb}
 
             return convert_geometry
+
+        elif isinstance(dt, FileType):
+
+            def convert_file_ref(value: Any) -> Any:
+                # PyArrow's struct builder takes a dict keyed by field name, so a FileRef
+                # becomes the dict of its fields, and a dict whose keys are all FILE field
+                # names, with or without a uri, is passed on unchanged. A scalar pandas
+                # missing marker (NaN, NaT, pd.NA) is returned as None: at the top level of
+                # the series, the null mask built from the series then makes it a NULL FILE
+                # value, and in a struct, array or map value, PyArrow stores the None as null.
+                if value is None:
+                    return None
+                if isinstance(value, dict):
+                    # PyArrow fills only the fields whose names match a key exactly and leaves
+                    # the rest NULL, so a misspelled key would silently become a NULL field.
+                    unknown = [str(k) for k in value if k not in FileType.FIELDS]
+                    if unknown:
+                        raise PySparkValueError(
+                            errorClass="MALFORMED_FILE_REF.UNKNOWN_FIELD",
+                            messageParameters={
+                                "fields": ", ".join(unknown),
+                                "expected": ", ".join(FileType.FIELDS),
+                            },
+                        )
+                    return value
+                # TODO: reject a value with neither a uri nor inline bytes with
+                # MALFORMED_FILE_REF.EMPTY_VALUE, as the pickle path does. The check is deferred.
+                if isinstance(value, FileRef):
+                    return _file_ref_dict(value)
+                if pd.api.types.is_scalar(value) and pd.isna(value):
+                    return None
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict keyed by FILE field names",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
 
         return None
 

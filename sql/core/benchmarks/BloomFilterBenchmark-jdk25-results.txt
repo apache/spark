@@ -2,195 +2,195 @@
 ORC Write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Write 100M rows:                          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter                               7745           7780          49         12.9          77.4       1.0X
-With bloom filter                                  9525           9546          30         10.5          95.2       0.8X
+Without bloom filter                               6930           7003         104         14.4          69.3       1.0X
+With bloom filter                                  8774           8848         105         11.4          87.7       0.8X
 
 
 ================================================================================================
 ORC Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 2097152            858            873          13        116.5           8.6       1.0X
-With bloom filter, blocksize: 2097152               584            595           7        171.2           5.8       1.5X
+Without bloom filter, blocksize: 2097152            893           1009         164        111.9           8.9       1.0X
+With bloom filter, blocksize: 2097152               641            668          42        156.0           6.4       1.4X
 
 
 ================================================================================================
 ORC Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 4194304            825            830           4        121.2           8.3       1.0X
-With bloom filter, blocksize: 4194304               560            590          24        178.7           5.6       1.5X
+Without bloom filter, blocksize: 4194304            880            958         102        113.7           8.8       1.0X
+With bloom filter, blocksize: 4194304               621            676          69        160.9           6.2       1.4X
 
 
 ================================================================================================
 ORC Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 6291456            816            837          30        122.5           8.2       1.0X
-With bloom filter, blocksize: 6291456               587            607          16        170.5           5.9       1.4X
+Without bloom filter, blocksize: 6291456            859            896          56        116.4           8.6       1.0X
+With bloom filter, blocksize: 6291456               617            649          37        162.1           6.2       1.4X
 
 
 ================================================================================================
 ORC Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 8388608            812            819          10        123.2           8.1       1.0X
-With bloom filter, blocksize: 8388608               581            589           8        172.2           5.8       1.4X
+Without bloom filter, blocksize: 8388608            870            952          71        114.9           8.7       1.0X
+With bloom filter, blocksize: 8388608               598            610          10        167.3           6.0       1.5X
 
 
 ================================================================================================
 ORC Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 12582912            809            819          10        123.6           8.1       1.0X
-With bloom filter, blocksize: 12582912               574            586          11        174.3           5.7       1.4X
+Without bloom filter, blocksize: 12582912            844            911          60        118.5           8.4       1.0X
+With bloom filter, blocksize: 12582912               557            566          11        179.7           5.6       1.5X
 
 
 ================================================================================================
 ORC Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 16777216            793            806          12        126.1           7.9       1.0X
-With bloom filter, blocksize: 16777216               553            583          21        181.0           5.5       1.4X
+Without bloom filter, blocksize: 16777216            846            884          36        118.2           8.5       1.0X
+With bloom filter, blocksize: 16777216               556            561           4        179.8           5.6       1.5X
 
 
 ================================================================================================
 ORC Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 33554432            790            806          15        126.6           7.9       1.0X
-With bloom filter, blocksize: 33554432               527            529           2        189.8           5.3       1.5X
+Without bloom filter, blocksize: 33554432            836            870          37        119.6           8.4       1.0X
+With bloom filter, blocksize: 33554432               563            597          25        177.5           5.6       1.5X
 
 
 ================================================================================================
 Parquet Write
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Write 100M rows:                             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------
-Without bloom filter                                 10424          10428           6          9.6         104.2       1.0X
-With bloom filter                                    18761          18778          23          5.3         187.6       0.6X
-With adaptive bloom filter & 3 candidates            18770          18850         113          5.3         187.7       0.6X
-With adaptive bloom filter & 5 candidates            18780          18820          56          5.3         187.8       0.6X
-With adaptive bloom filter & 9 candidates            18614          18691         109          5.4         186.1       0.6X
-With adaptive bloom filter & 15 candidates           18615          18630          21          5.4         186.1       0.6X
+Without bloom filter                                  9393           9418          35         10.6          93.9       1.0X
+With bloom filter                                    13060          13090          43          7.7         130.6       0.7X
+With adaptive bloom filter & 3 candidates            12493          12523          43          8.0         124.9       0.8X
+With adaptive bloom filter & 5 candidates            12514          12527          18          8.0         125.1       0.8X
+With adaptive bloom filter & 9 candidates            12439          12481          60          8.0         124.4       0.8X
+With adaptive bloom filter & 15 candidates           12516          12568          73          8.0         125.2       0.8X
 
 
 ================================================================================================
 Parquet Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 2097152            388            400          10        257.4           3.9       1.0X
-With bloom filter, blocksize: 2097152               173            186          12        579.6           1.7       2.3X
+Without bloom filter, blocksize: 2097152            416            475          97        240.6           4.2       1.0X
+With bloom filter, blocksize: 2097152               179            195          11        558.3           1.8       2.3X
 
 
 ================================================================================================
 Parquet Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 4194304            380            391          13        263.5           3.8       1.0X
-With bloom filter, blocksize: 4194304               122            128           4        819.1           1.2       3.1X
+Without bloom filter, blocksize: 4194304            383            412          25        261.0           3.8       1.0X
+With bloom filter, blocksize: 4194304               139            147           4        717.6           1.4       2.7X
 
 
 ================================================================================================
 Parquet Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 6291456            369            373           3        270.8           3.7       1.0X
-With bloom filter, blocksize: 6291456               144            154           4        693.3           1.4       2.6X
+Without bloom filter, blocksize: 6291456            375            384           6        266.8           3.7       1.0X
+With bloom filter, blocksize: 6291456               126            135          10        793.9           1.3       3.0X
 
 
 ================================================================================================
 Parquet Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 8388608            363            376           9        275.6           3.6       1.0X
-With bloom filter, blocksize: 8388608               121            134          11        825.0           1.2       3.0X
+Without bloom filter, blocksize: 8388608            371            384          14        269.8           3.7       1.0X
+With bloom filter, blocksize: 8388608               198            207          12        506.1           2.0       1.9X
 
 
 ================================================================================================
 Parquet Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 12582912            361            370           6        277.0           3.6       1.0X
-With bloom filter, blocksize: 12582912               337            340           3        296.6           3.4       1.1X
+Without bloom filter, blocksize: 12582912            390            392           4        256.3           3.9       1.0X
+With bloom filter, blocksize: 12582912               271            281          10        368.6           2.7       1.4X
 
 
 ================================================================================================
 Parquet Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 16777216            388            408          20        257.9           3.9       1.0X
-With bloom filter, blocksize: 16777216               355            370           8        282.0           3.5       1.1X
+Without bloom filter, blocksize: 16777216            391            398          10        256.1           3.9       1.0X
+With bloom filter, blocksize: 16777216               375            382           9        266.4           3.8       1.0X
 
 
 ================================================================================================
 Parquet Read
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Read a row from 100M rows:                 Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------
-Without bloom filter, blocksize: 33554432            376            382           4        266.2           3.8       1.0X
-With bloom filter, blocksize: 33554432               382            389           4        261.6           3.8       1.0X
+Without bloom filter, blocksize: 33554432            408            421          16        245.0           4.1       1.0X
+With bloom filter, blocksize: 33554432               417            423           8        239.8           4.2       1.0X
 
 

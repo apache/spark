@@ -1,7 +1,6 @@
 ---
 layout: global
 title: CREATE DATABASE
-displayTitle: CREATE DATABASE 
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -37,6 +36,9 @@ CREATE { DATABASE | SCHEMA } [ IF NOT EXISTS ] database_name
 * **database_name**
 
     Specifies the name of the database to be created.
+
+    > Note: avoid naming a database `session` or `builtin`; see
+    > [Reserved system names](sql-ref-identifier.html#reserved-system-names).
 
 * **IF NOT EXISTS**
 
@@ -85,3 +87,4 @@ DESCRIBE DATABASE EXTENDED customer_db;
 
 * [DESCRIBE DATABASE](sql-ref-syntax-aux-describe-database.html)
 * [DROP DATABASE](sql-ref-syntax-ddl-drop-database.html)
+* [Name Resolution](sql-ref-name-resolution.html)

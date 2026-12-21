@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.NormalizeableRelation
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverTag
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -60,6 +61,9 @@ object NormalizePlan extends PredicateHelper {
         commonExpressionRef.copy(id = new CommonExpressionId(id = 0))
       case expressionWithRandomSeed: ExpressionWithRandomSeed =>
         expressionWithRandomSeed.withNewSeed(0)
+      // The Hadoop configuration is bound per analysis, so two analyses of a plan never share it.
+      case loadFileContent: LoadFileContent =>
+        loadFileContent.copy(hadoopConf = None)
     }
   }
 
@@ -111,6 +115,8 @@ object NormalizePlan extends PredicateHelper {
         udf.copy(resultId = ExprId(0))
       case udaf: PythonUDAF =>
         udaf.copy(resultId = ExprId(0))
+      case agg: PythonAggregate =>
+        agg.copy(resultId = ExprId(0))
       case a: FunctionTableSubqueryArgumentExpression =>
         a.copy(plan = normalizeExprIds(a.plan), exprId = ExprId(0))
     }

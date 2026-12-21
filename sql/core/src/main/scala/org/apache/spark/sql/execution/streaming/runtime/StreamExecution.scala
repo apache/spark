@@ -34,7 +34,7 @@ import org.apache.logging.log4j.CloseableThreadContext
 
 import org.apache.spark.{JobArtifactSet, SparkContext, SparkException, SparkThrowable}
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{CHECKPOINT_PATH, CHECKPOINT_ROOT, LOGICAL_PLAN, PATH, PRETTY_ID_STRING, QUERY_ID, RUN_ID, SPARK_DATA_STREAM}
+import org.apache.spark.internal.LogKeys.{CHECKPOINT_PATH, CHECKPOINT_ROOT, CONFIG, LOGICAL_PLAN, PATH, PRETTY_ID_STRING, QUERY_ID, RUN_ID, SPARK_DATA_STREAM}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.classic.{SparkSession, StreamingQuery}
@@ -43,10 +43,11 @@ import org.apache.spark.sql.connector.read.streaming.{Offset => OffsetV2, ReadLi
 import org.apache.spark.sql.connector.write.{LogicalWriteInfoImpl, SupportsTruncate, Write}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.command.StreamingExplainCommand
-import org.apache.spark.sql.execution.streaming.ContinuousTrigger
+import org.apache.spark.sql.execution.streaming.{ContinuousTrigger, RealTimeTrigger}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, CommitLog, OffsetSeqLog, OffsetSeqMetadata}
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperator, StateStoreWriter}
 import org.apache.spark.sql.execution.streaming.sources.{ForeachBatchUserFuncException, ForeachUserFuncException}
+import org.apache.spark.sql.execution.streaming.state.{RocksDBConf, RocksDBStateStoreProvider}
 import org.apache.spark.sql.execution.streaming.state.OperatorStateMetadataV2FileManager
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SupportsStreamingUpdateAsAppend
@@ -88,7 +89,6 @@ abstract class StreamExecution(
   protected val pollingDelayMs: Long = sparkSession.sessionState.conf.streamingPollingDelay
 
   protected val minLogEntriesToMaintain: Int = sparkSession.sessionState.conf.minBatchesToRetain
-  require(minLogEntriesToMaintain > 0, "minBatchesToRetain has to be positive")
 
   /**
    * A lock used to wait/notify when batches complete. Use a fair lock to avoid thread starvation.
@@ -215,9 +215,6 @@ abstract class StreamExecution(
   /* Get the call site in the caller thread; will pass this into the micro batch thread */
   private val callSite = Utils.getCallSite()
 
-  /* Make sure we propagate the ArtifactSet to the micro batch thread. */
-  private val jobArtifactState = JobArtifactSet.getCurrentJobArtifactState.orNull
-
   /** Used to report metrics to coda-hale. This uses id for easier tracking across restarts. */
   lazy val streamMetrics = new MetricsReporter(
     this, s"spark.streaming.${Option(name).getOrElse(id)}")
@@ -233,7 +230,22 @@ abstract class StreamExecution(
         // To fix call site like "run at <unknown>:0", we bridge the call site from the caller
         // thread to this micro batch thread
         sparkSession.sparkContext.setCallSite(callSite)
-        runStream()
+        // The batches run in `sparkSessionForStream`, a clone of the session with its own copy
+        // of the artifacts. `SQLExecution` applies its artifact state only to run the jobs, but
+        // the batches are planned before that, and some plan nodes keep the state they are built
+        // with, for example the Python UDFs. Only the state is set here; the jobs get the
+        // session's class loader in `SQLExecution`.
+        // TODO(SPARK-61998): With artifact isolation on, each run gives its Python workers its
+        //  own artifact UUID, so each executor that runs its Python tasks keeps one more Python
+        //  worker pool until it stops.
+        if (sparkSessionForStream.sessionState.conf.getConf(
+            SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED)) {
+          JobArtifactSet.withActiveJobArtifactState(sparkSessionForStream.artifactManager.state) {
+            runStream()
+          }
+        } else {
+          runStream()
+        }
       }
     }
 
@@ -326,6 +338,10 @@ abstract class StreamExecution(
           sparkSessionForStream.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
         }
 
+        if (trigger.isInstanceOf[RealTimeTrigger]) {
+          setSparkSessionConfigsForRealTimeMode(sparkSessionForStream)
+        }
+
         sparkSessionForStream.conf.get(SQLConf.STATEFUL_SHUFFLE_PARTITIONS_INTERNAL) match {
           case Some(_) => // no-op
           case None =>
@@ -362,32 +378,35 @@ abstract class StreamExecution(
         getLatestExecutionContext().updateStatusMessage("Stopped")
       case e: Throwable =>
         val message = if (e.getMessage == null) "" else e.getMessage
-        val cause = if (e.isInstanceOf[ForeachBatchUserFuncException] ||
-          e.isInstanceOf[ForeachUserFuncException]) {
-          // We want to maintain the current way users get the causing exception
-          // from the StreamingQueryException.
-          // Hence the ForeachBatch/Foreach exception is unwrapped here.
-          e.getCause
-        } else {
-          e
-        }
+        val cause = StreamExecution.queryFailureCause(e)
 
-        streamDeathCause = new StreamingQueryException(
-          toDebugString(includeLogicalPlan = isInitialized),
-          cause = cause,
-          getLatestExecutionContext().startOffsets
-            .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
-              getLatestExecutionContext().offsetSeqMetadata)
-            .toString,
-          getLatestExecutionContext().endOffsets
-            .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
-              getLatestExecutionContext().offsetSeqMetadata)
-            .toString,
-          errorClass = "STREAM_FAILED",
-          messageParameters = Map(
-            "id" -> id.toString,
-            "runId" -> runId.toString,
-            "message" -> message))
+        try {
+          streamDeathCause = new StreamingQueryException(
+            toDebugString(includeLogicalPlan = isInitialized),
+            cause = cause,
+            getLatestExecutionContext().startOffsets
+              .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
+                getLatestExecutionContext().offsetSeqMetadata)
+              .toString,
+            getLatestExecutionContext().endOffsets
+              .toOffsets(sources.toSeq, sourceToIdMap.map(_.swap),
+                getLatestExecutionContext().offsetSeqMetadata)
+              .toString,
+            errorClass = "STREAM_FAILED",
+            messageParameters = Map(
+              "id" -> id.toString,
+              "runId" -> runId.toString,
+              "message" -> message))
+        } catch {
+          // If building the detailed exception fails (e.g. a source's `toString` throws), the
+          // query failure must still be reported instead of the query looking stopped cleanly.
+          case buildFailure: Throwable =>
+            streamDeathCause = fallbackStreamDeathCause(cause, message, buildFailure)
+            // Like a fatal `cause` below, hand fatal errors to the `UncaughtExceptionHandler`.
+            if (!NonFatal(buildFailure)) {
+              throw buildFailure
+            }
+        }
 
         errorClassOpt = e match {
           case t: SparkThrowable => Option(t.getCondition)
@@ -459,7 +478,92 @@ abstract class StreamExecution(
     }
   }
 
-  private def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean = {
+  /**
+   * Applies the configuration a Real-Time Mode query needs but that is not the engine-wide default,
+   * because it is only the right choice for a low-latency, long-running batch. Runs once at query
+   * start, before the logical plan is forced, so a config read during planning sees the final
+   * value.
+   *
+   * Every setting here is a SOFT DEFAULT: applied only when the user has not set the key, so an
+   * explicit choice always wins. The state store settings, `changelogCheckpointing`, and
+   * `sortBeforeRepartition` are these. Except for checkpoint format v1 when its escape hatch is
+   * enabled, an explicit value that is incompatible with Real-Time Mode is rejected up front by the
+   * preflight in StreamingQueryManager (throwIfConfsAreRealTimeModeIncompatible). Therefore, an
+   * explicit value that reaches this method is safe to keep or was explicitly allowed.
+   *
+   * Every default applied here is logged, so those changes are recoverable from the driver log.
+   *
+   * The Python/Pandas UDF latency knobs defaulted by Databricks Runtime do not exist in OSS.
+   */
+  private def setSparkSessionConfigsForRealTimeMode(sparkSessionForStream: SparkSession): Unit = {
+    val conf = sparkSessionForStream.conf
+
+    // SOFT DEFAULTS. Real-Time Mode benefits from state store checkpoint format v2: it gives each
+    // batch run its own state store checkpoint ids, which prevents a re-executed batch from reusing
+    // the state file names of a partially-written failed batch (see the v1 hazard described at the
+    // fail-fast in MicroBatchExecution.initializeExecution). v2 requires the RocksDB state store
+    // provider. These are defaulted with two INDEPENDENT guards, matching the Databricks runtime:
+    // each key is set only if the user has not set that key. An explicit non-RocksDB provider has
+    // already been rejected by the pre-flight in StreamingQueryManager
+    // (throwIfConfsAreRealTimeModeIncompatible), so by the time this runs the provider is either
+    // unset (defaulted to RocksDB just below) or already RocksDB; the version default is applied
+    // independently of the provider default.
+    val checkpointVersionKey = SQLConf.STATE_STORE_CHECKPOINT_FORMAT_VERSION.key
+    if (!conf.contains(checkpointVersionKey)) {
+      logInfo(log"Real-Time Mode: defaulting ${MDC(CONFIG, checkpointVersionKey)}=2")
+      conf.set(checkpointVersionKey, CommitLog.VERSION_2.toString)
+    }
+    val providerKey = SQLConf.STATE_STORE_PROVIDER_CLASS.key
+    if (!conf.contains(providerKey)) {
+      logInfo(log"Real-Time Mode: defaulting " +
+        log"${MDC(CONFIG, providerKey)}=RocksDBStateStoreProvider")
+      conf.set(providerKey, classOf[RocksDBStateStoreProvider].getName)
+    }
+
+    // SOFT DEFAULT. Changelog checkpointing writes a changelog rather than a full snapshot on each
+    // commit, which shortens the state-commit step at a batch boundary. That step is on the
+    // critical path between batches in Real-Time Mode, so this is a latency optimization. It is
+    // only meaningful with RocksDB, hence the check against the provider actually in force.
+    val changelogKey = s"${RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX}.changelogCheckpointing.enabled"
+    val usingRocksDb =
+      conf.get(SQLConf.STATE_STORE_PROVIDER_CLASS.key,
+        SQLConf.STATE_STORE_PROVIDER_CLASS.defaultValueString) ==
+        classOf[RocksDBStateStoreProvider].getName
+    if (usingRocksDb && !conf.contains(changelogKey)) {
+      logInfo(log"Real-Time Mode: defaulting ${MDC(CONFIG, changelogKey)}=true")
+      conf.set(changelogKey, "true")
+    }
+
+    // Spread eviction across the long-running batch to reduce cleanup latency at batch boundaries.
+    val incrementalCleanupConf = SQLConf.STREAMING_STATE_INCREMENTAL_CLEANUP_FACTOR
+    if (!conf.contains(incrementalCleanupConf.key)) {
+      logInfo(log"Setting incremental cleanup factor to 2 for real-time mode")
+      conf.set(incrementalCleanupConf, 2L)
+    }
+
+    // SOFT DEFAULT. `repartition(n)` uses RoundRobinPartitioning, and by default (SPARK-23207)
+    // Spark inserts a local sort before a round-robin shuffle so the row-to-partition assignment is
+    // deterministic -- otherwise a retried task could emit rows in a different order and lose data.
+    // That sort is fully blocking: it drains its whole input before emitting a row. A Real-Time
+    // Mode task reads an unbounded stream, so the input never ends, the producer never emits, and
+    // the query makes no progress at all. Note this sort is not a SortExec node (it lives inside
+    // ShuffleExchangeExec's RDD), so the Real-Time Mode operator allowlist cannot catch it.
+    //
+    // Determinism is not needed here: Real-Time Mode does not retry tasks (TaskSetManager caps a
+    // pipelined task set at one attempt, and its group is aborted as a unit rather than
+    // recomputed), so the hazard the sort guards against does not arise.
+    //
+    // This is a soft default rather than an override: an explicit `true` is rejected up front by
+    // the pre-flight in StreamingQueryManager (throwIfConfsAreRealTimeModeIncompatible), so by the
+    // time we get here an explicit value can only be `false`. Matches the Databricks runtime.
+    if (!conf.contains(SQLConf.SORT_BEFORE_REPARTITION.key)) {
+      logInfo(log"Real-Time Mode: defaulting " +
+        log"${MDC(CONFIG, SQLConf.SORT_BEFORE_REPARTITION.key)}=false")
+      conf.set(SQLConf.SORT_BEFORE_REPARTITION.key, "false")
+    }
+  }
+
+  protected def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean = {
     if (state.get == TERMINATED) {
       StreamExecution.isInterruptionException(e, sc)
     } else {
@@ -648,6 +752,24 @@ abstract class StreamExecution(
     s"Streaming Query $prettyIdString [state = $state]"
   }
 
+  /** The query failure without the debug string and offsets that could not be built. */
+  private def fallbackStreamDeathCause(
+      cause: Throwable,
+      message: String,
+      buildFailure: Throwable): StreamingQueryException = {
+    logWarning(log"Failed to build the detailed exception for query " +
+      log"${MDC(PRETTY_ID_STRING, prettyIdString)}", buildFailure)
+    val fallback = new StreamingQueryException(
+      queryDebugString = "",
+      cause = cause,
+      startOffset = "",
+      endOffset = "",
+      errorClass = "STREAM_FAILED",
+      messageParameters = Map("id" -> id.toString, "runId" -> runId.toString, "message" -> message))
+    fallback.addSuppressed(buildFailure)
+    fallback
+  }
+
   private def toDebugString(includeLogicalPlan: Boolean): String = {
     val debugString =
       s"""|=== Streaming Query ===
@@ -680,7 +802,8 @@ abstract class StreamExecution(
     val info = LogicalWriteInfoImpl(
       queryId = id.toString,
       inputPlan.schema,
-      new CaseInsensitiveStringMap(options.asJava))
+      new CaseInsensitiveStringMap(options.asJava),
+      isStreaming = true)
     val writeBuilder = table.newWriteBuilder(info)
     outputMode match {
       case Append =>
@@ -742,6 +865,12 @@ object StreamExecution {
   val PROXY_ERROR = (
     "py4j.protocol.Py4JJavaError: An error occurred while calling" +
       s"((.|\\r\\n|\\r|\\n)*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
+
+  def queryFailureCause(e: Throwable): Throwable = e match {
+    // Unwrapped so that users keep getting the exception their foreach function threw.
+    case _: ForeachBatchUserFuncException | _: ForeachUserFuncException => e.getCause
+    case _ => e
+  }
 
   @scala.annotation.tailrec
   def isInterruptionException(e: Throwable, sc: SparkContext): Boolean = {

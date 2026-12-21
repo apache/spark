@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGe
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
 import org.apache.spark.sql.catalyst.util.ToNumberParser
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types.{AbstractDataType, BinaryType, DataType, DatetimeType, Decimal, DecimalType, StringType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -33,6 +34,9 @@ import org.apache.spark.unsafe.types.UTF8String
 abstract class ToNumberBase(left: Expression, right: Expression, errorOnFail: Boolean)
   extends BinaryExpression with Serializable with ImplicitCastInputTypes {
   override def nullIntolerant: Boolean = true
+  // ToNumberParser mutates its working state during parsing/formatting. Stateful fresh
+  // copies give each evaluator its own parser instead of sharing one across threads.
+  override def stateful: Boolean = true
 
   private lazy val numberFormatter = {
     val value = right.eval()
@@ -127,6 +131,13 @@ abstract class ToNumberBase(left: Expression, right: Expression, errorOnFail: Bo
            negative number with wrapping angled brackets.
            ('<1>').
   """,
+  arguments = """
+    Arguments:
+      * expr - The string to convert to a number.
+        An expression that evaluates to a string.
+      * fmt - The format that specifies how to parse the string as a number.
+        An expression that evaluates to a string. Must be a constant.
+  """,
   examples = """
     Examples:
       > SELECT _FUNC_('454', '999');
@@ -161,6 +172,13 @@ case class ToNumber(left: Expression, right: Expression)
      _FUNC_(expr, fmt) - Convert string 'expr' to a number based on the string format `fmt`.
        Returns NULL if the string 'expr' does not match the expected format. The format follows the
        same semantics as the to_number function.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The string to convert to a number.
+        An expression that evaluates to a string.
+      * fmt - The format that specifies how to parse the string as a number.
+        An expression that evaluates to a string. Must be a constant.
   """,
   examples = """
     Examples:
@@ -223,6 +241,14 @@ case class TryToNumber(left: Expression, right: Expression)
         'hex': a string in the hexadecimal format.
         'utf-8': the input binary is decoded to UTF-8 string.
   """,
+  arguments = """
+    Arguments:
+      * expr - The expression to convert to a string.
+        An expression that evaluates to a numeric, date, timestamp, time, or binary.
+      * format - The format that specifies how to render the value as a string.
+        An expression that evaluates to a string. Must be a constant when `expr` is numeric or
+        binary.
+  """,
   examples = """
     Examples:
       > SELECT _FUNC_(454, '999');
@@ -277,14 +303,27 @@ object ToCharacterBuilder extends ExpressionBuilder {
   }
 }
 
-case class ToCharacter(left: Expression, right: Expression)
+// `legacyFormatZeroAsBlank` changes results, so it is a constructor parameter: expressions
+// resolved under different values of the config must not be semantically equal, for example
+// when matching cached plans.
+case class ToCharacter(
+    left: Expression,
+    right: Expression,
+    legacyFormatZeroAsBlank: Boolean =
+      SQLConf.get.getConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK))
   extends BinaryExpression with ImplicitCastInputTypes with DefaultStringProducingExpression {
   override def nullIntolerant: Boolean = true
+  // ToNumberParser mutates its working state during parsing/formatting. Stateful fresh
+  // copies give each evaluator its own parser instead of sharing one across threads.
+  override def stateful: Boolean = true
 
   private lazy val numberFormatter = {
     val value = right.eval()
     if (value != null) {
-      new ToNumberParser(value.toString.toUpperCase(Locale.ROOT), true)
+      new ToNumberParser(
+        value.toString.toUpperCase(Locale.ROOT),
+        errorOnFail = true,
+        legacyFormatZeroAsBlank = legacyFormatZeroAsBlank)
     } else {
       null
     }
@@ -315,6 +354,7 @@ case class ToCharacter(left: Expression, right: Expression)
   }
   override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
   override def prettyName: String = "to_char"
+  override def flatArguments: Iterator[Any] = Iterator(left, right)
   override def nullSafeEval(decimal: Any, format: Any): Any = {
     val input = decimal.asInstanceOf[Decimal]
     numberFormatter.format(input)

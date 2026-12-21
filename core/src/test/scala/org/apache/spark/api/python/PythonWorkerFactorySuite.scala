@@ -17,7 +17,9 @@
 
 package org.apache.spark.api.python
 
+import java.io.File
 import java.net.SocketTimeoutException
+import java.nio.file.{Files, NoSuchFileException}
 
 import scala.collection.mutable
 // scalastyle:off executioncontextglobal
@@ -29,10 +31,34 @@ import scala.concurrent.duration._
 import org.apache.spark.SharedSparkContext
 import org.apache.spark.SparkException
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 // Tests for PythonWorkerFactory.
 class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
+
+  test("SPARK-62000: No copies are made for an application without Python modules") {
+    assert(sc.env.globalPythonModulesDirectory.isEmpty)
+  }
+
+  test("SPARK-62000: A failed copy of the application's Python modules leaves no directory") {
+    val conf = sc.getConf
+    val dir = Utils.createTempDir()
+    val module = new File(dir, "copy_ok.py")
+    Files.writeString(module.toPath, "value = 'ok'")
+    val missing = new File(dir, "copy_missing.py")
+    try {
+      val localDir = new File(Utils.getLocalDir(conf))
+      def copyDirs: Set[String] =
+        localDir.listFiles().map(_.getName).filter(_.startsWith("pyfiles")).toSet
+      val before = copyDirs
+      intercept[NoSuchFileException] {
+        PythonWorkerFactory.copyGlobalPythonModules(conf, Seq(module, missing))
+      }
+      assert(copyDirs === before)
+    } finally {
+      Utils.deleteRecursively(dir)
+    }
+  }
 
   test("createSimpleWorker() fails with a timeout error if worker does not connect back") {
     // It verifies that server side times out in accept(), if the worker does not connect back.
@@ -77,6 +103,38 @@ class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
 
     } finally {
       mockWorkers.foreach(factory.stopWorker)
+    }
+  }
+
+  test("SPARK-57931: refreshNonBlocking normalizes a blocking channel and opens a selector") {
+    // The pipelined Python UDF path switches a borrowed worker's channel to blocking mode
+    // and does not restore it, so a worker returned to the idle pool can be left blocking.
+    // create() calls refreshNonBlocking() when reusing a pooled worker; it must return the
+    // channel to non-blocking mode and re-open the selector, otherwise a later task on the
+    // selector path would NPE on a null worker.selector / worker.selectionKey.
+    val channel = java.nio.channels.SocketChannel.open()
+    try {
+      val worker = PythonWorker(channel)
+
+      // Simulate the state the pipelined path leaves behind: a blocking channel whose
+      // refresh() opens no selector.
+      channel.configureBlocking(true)
+      worker.refresh()
+      assert(worker.selector === null, "precondition: blocking channel has no selector")
+      assert(worker.selectionKey === null)
+
+      // Reuse normalization must restore non-blocking mode with a live selector.
+      worker.refreshNonBlocking()
+      assert(!worker.channel.isBlocking, "channel should be normalized to non-blocking")
+      assert(worker.selector != null, "a non-blocking channel should have a selector")
+      assert(worker.selectionKey != null, "a non-blocking channel should have a selection key")
+
+      // refreshNonBlocking on an already non-blocking channel is a no-op for the mode.
+      worker.refreshNonBlocking()
+      assert(!worker.channel.isBlocking)
+      assert(worker.selector != null)
+    } finally {
+      channel.close()
     }
   }
 

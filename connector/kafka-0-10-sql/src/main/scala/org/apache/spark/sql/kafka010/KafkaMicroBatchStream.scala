@@ -158,7 +158,15 @@ private[kafka010] class KafkaMicroBatchStream(
       // ReadAllAvailable has the highest priority
       latestPartitionOffsets
     } else {
-      val lowerLimit = limits.find(_.isInstanceOf[ReadMinRows]).map(_.asInstanceOf[ReadMinRows])
+      // Trigger.AvailableNow must process all the data available when the query started, so
+      // minOffsetsPerTrigger (and maxTriggerDelay) must not delay or skip any batch; otherwise
+      // the remaining offsets below the threshold would never be read and the query would
+      // terminate prematurely. maxOffsetsPerTrigger is still respected.
+      val lowerLimit = if (isTriggerAvailableNow) {
+        None
+      } else {
+        limits.find(_.isInstanceOf[ReadMinRows]).map(_.asInstanceOf[ReadMinRows])
+      }
       val upperLimit = limits.find(_.isInstanceOf[ReadMaxRows]).map(_.asInstanceOf[ReadMaxRows])
 
       lowerLimit.flatMap { limit =>
@@ -357,7 +365,7 @@ private[kafka010] class KafkaMicroBatchStream(
           }
         }
       } else {
-        Some(latestPartitionOffsets)
+        Option(latestPartitionOffsets)
       }
 
       KafkaMicroBatchStream.metrics(latestConsumedOffset, reCalculatedLatestPartitionOffsets)
@@ -379,8 +387,8 @@ private[kafka010] class KafkaMicroBatchStream(
           KafkaSourceOffset(kafkaOffsetReader.fetchEarliestOffsets())
         case LatestOffsetRangeLimit =>
           KafkaSourceOffset(kafkaOffsetReader.fetchLatestOffsets(None))
-        case SpecificOffsetRangeLimit(p) =>
-          kafkaOffsetReader.fetchSpecificOffsets(p, reportDataLoss)
+        case o: SpecificOffsetRangeLimit =>
+          kafkaOffsetReader.fetchSpecificOffsets(o, reportDataLoss)
         case SpecificTimestampRangeLimit(p, strategy) =>
           kafkaOffsetReader.fetchSpecificTimestampBasedOffsets(p,
             isStartingOffsets = true, strategy)
@@ -514,7 +522,7 @@ object KafkaMicroBatchStream extends Logging {
       latestAvailablePartitionOffsets: Option[PartitionOffsetMap]): ju.Map[String, String] = {
     val offset = Option(latestConsumedOffset.orElse(null))
 
-    if (offset.nonEmpty && latestAvailablePartitionOffsets.isDefined) {
+    if (offset.nonEmpty && latestAvailablePartitionOffsets.exists(_ != null)) {
       val consumedPartitionOffsets = offset.map(KafkaSourceOffset(_)).get.partitionToOffsets
       val offsetsBehindLatest = latestAvailablePartitionOffsets.get
         .map(partitionOffset => partitionOffset._2 -

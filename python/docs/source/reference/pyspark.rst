@@ -264,6 +264,7 @@ Management
     SparkConf.toDebugString
     SparkFiles.get
     SparkFiles.getRootDirectory
+    StorageLevel.fromString
     StorageLevel.DISK_ONLY
     StorageLevel.DISK_ONLY_2
     StorageLevel.DISK_ONLY_3
@@ -274,6 +275,7 @@ Management
     StorageLevel.MEMORY_ONLY_2
     StorageLevel.OFF_HEAP
     TaskContext.attemptNumber
+    TaskContext.cpuAmount
     TaskContext.cpus
     TaskContext.get
     TaskContext.getLocalProperty
@@ -286,6 +288,7 @@ Management
     BarrierTaskContext.allGather
     BarrierTaskContext.attemptNumber
     BarrierTaskContext.barrier
+    BarrierTaskContext.cpuAmount
     BarrierTaskContext.cpus
     BarrierTaskContext.get
     BarrierTaskContext.getLocalProperty

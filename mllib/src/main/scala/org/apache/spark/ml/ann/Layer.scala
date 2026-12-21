@@ -19,7 +19,7 @@ package org.apache.spark.ml.ann
 
 import java.util.Random
 
-import breeze.linalg.{*, axpy => Baxpy, DenseMatrix => BDM, DenseVector => BDV, Vector => BV}
+import breeze.linalg.{`*`, axpy => Baxpy, DenseMatrix => BDM, DenseVector => BDV, Vector => BV}
 
 import org.apache.spark.ml.linalg.{Vector, Vectors}
 import org.apache.spark.mllib.linalg.{Vector => OldVector, Vectors => OldVectors}
@@ -479,14 +479,17 @@ private[ml] class FeedForwardModel private(
 
   val layers = topology.layers
   val layerModels = new Array[LayerModel](layers.length)
+  // Trained weights are normally dense, but Vector and persisted models do not guarantee it.
+  // Convert once so all layer views share one dense backing array.
+  private val denseWeights = weights.toArray
   private var offset = 0
   for (i <- layers.indices) {
     layerModels(i) = layers(i).createModel(
-      new BDV[Double](weights.toArray, offset, 1, layers(i).weightSize))
+      new BDV[Double](denseWeights, offset, 1, layers(i).weightSize))
     offset += layers(i).weightSize
   }
-  private var outputs: Array[BDM[Double]] = null
-  private var deltas: Array[BDM[Double]] = null
+  @transient private var outputs: Array[BDM[Double]] = null
+  @transient private var deltas: Array[BDM[Double]] = null
 
   override def forward(data: BDM[Double], includeLastLayer: Boolean): Array[BDM[Double]] = {
     // Initialize output arrays for all layers. Special treatment for InPlace
@@ -839,6 +842,19 @@ private[ml] class FeedForwardTrainer(
    * @return model
    */
   def train(data: RDD[(Vector, Vector)]): (TopologyModel, Array[Double]) = {
+    train(data, StorageLevel.MEMORY_AND_DISK)
+  }
+
+  /**
+   * Trains the ANN using the given storage level for stacked training data.
+   *
+   * @param data RDD of input and output vector pairs
+   * @param intermediateStorageLevel storage level for stacked training data
+   * @return model and loss history
+   */
+  def train(
+      data: RDD[(Vector, Vector)],
+      intermediateStorageLevel: StorageLevel): (TopologyModel, Array[Double]) = {
     val w = if (getWeights == null) {
       // TODO: will make a copy if vector is a subvector of BDV (see Vectors code)
       topology.model(_seed).weights
@@ -850,7 +866,7 @@ private[ml] class FeedForwardTrainer(
       (v._1, OldVectors.fromML(v._2))
     }
     val handlePersistence = trainData.getStorageLevel == StorageLevel.NONE
-    if (handlePersistence) trainData.persist(StorageLevel.MEMORY_AND_DISK)
+    if (handlePersistence) trainData.persist(intermediateStorageLevel)
     val (newWeights, lossHistory) = optimizer match {
       case lbfgs: LBFGS => lbfgs.optimizeWithLossReturned(trainData, w)
       case sgd: GradientDescent => sgd.optimizeWithLossReturned(trainData, w)

@@ -26,6 +26,7 @@ import org.apache.spark.deploy.k8s.Config._
 import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.submit._
 import org.apache.spark.internal.config._
+import org.apache.spark.internal.config.Python.PYSPARK_EXECUTOR_MEMORY
 import org.apache.spark.ui.SparkUI
 import org.apache.spark.util.Utils
 
@@ -37,6 +38,8 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
     .getOrElse(s"${conf.resourceNamePrefix}-driver")
 
   private val driverContainerImage = conf.image
+
+  private val allowPrivilegeEscalation = conf.get(KUBERNETES_DRIVER_ALLOW_PRIVILEGE_ESCALATION)
 
   // CPU settings
   private val driverCpuCores = conf.get(DRIVER_CORES)
@@ -76,13 +79,29 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
     .get(DRIVER_MEMORY_OVERHEAD)
     .getOrElse(math.max((memoryOverheadFactor * driverMemoryMiB).toInt,
       driverMinimumMemoryOverhead))
-  private val driverMemoryWithOverheadMiB = driverMemoryMiB + memoryOverheadMiB
+  // In driver-pod-only mode, the driver runs all tasks, so add off-heap memory like executor pods.
+  private val offHeapMemoryMiB =
+    if (KubernetesUtils.isDriverPodOnlyMode(conf.sparkConf)) {
+      Utils.executorOffHeapMemorySizeAsMb(conf.sparkConf)
+    } else {
+      0
+    }
+  private val pysparkMemoryMiB =
+    if (KubernetesUtils.isDriverPodOnlyMode(conf.sparkConf) &&
+        conf.mainAppResource.isInstanceOf[PythonMainAppResource]) {
+      conf.get(PYSPARK_EXECUTOR_MEMORY).getOrElse(0L)
+    } else {
+      0L
+    }
+  private val driverTotalMemoryMiB =
+    driverMemoryMiB + memoryOverheadMiB + offHeapMemoryMiB + pysparkMemoryMiB
 
   override def configurePod(pod: SparkPod): SparkPod = {
     val driverCustomEnvs = KubernetesUtils.buildEnvVars(
-      Seq(ENV_APPLICATION_ID -> conf.appId) ++ conf.environment)
+      Seq(ENV_APPLICATION_ID -> conf.appId) ++
+        KubernetesUtils.orderEnvVarsForExpansion(conf.environment))
     val driverCpuQuantity = new Quantity(driverCoresRequest)
-    val driverMemoryQuantity = new Quantity(s"${driverMemoryWithOverheadMiB}Mi")
+    val driverMemoryQuantity = new Quantity(s"${driverTotalMemoryMiB}Mi")
     val maybeCpuLimitQuantity = driverLimitCores.map { limitCores =>
       ("cpu", new Quantity(limitCores))
     }
@@ -98,33 +117,28 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
     val driverUIPort = SparkUI.getUIPort(conf.sparkConf)
     val driverSparkConnectServerPort =
       conf.sparkConf.getInt(CONNECT_GRPC_BINDING_PORT, DEFAULT_SPARK_CONNECT_SERVER_PORT)
+    // 0 is invalid as kubernetes containerPort request, we shall leave it unmounted.
+    val driverContainerPorts = Seq(
+      DRIVER_PORT_NAME -> driverPort,
+      BLOCK_MANAGER_PORT_NAME -> driverBlockManagerPort,
+      UI_PORT_NAME -> driverUIPort,
+      SPARK_CONNECT_SERVER_PORT_NAME -> driverSparkConnectServerPort
+    ).collect { case (name, port) if port != 0 =>
+      new ContainerPortBuilder()
+        .withName(name)
+        .withContainerPort(port)
+        .withProtocol("TCP")
+        .build()
+    }
     val driverContainer = new ContainerBuilder(pod.container)
       .withName(Option(pod.container.getName).getOrElse(DEFAULT_DRIVER_CONTAINER_NAME))
       .withImage(driverContainerImage)
       .withImagePullPolicy(conf.imagePullPolicy)
-      .addNewPort()
-        .withName(DRIVER_PORT_NAME)
-        .withContainerPort(driverPort)
-        .withProtocol("TCP")
-        .endPort()
-      .addNewPort()
-        .withName(BLOCK_MANAGER_PORT_NAME)
-        .withContainerPort(driverBlockManagerPort)
-        .withProtocol("TCP")
-        .endPort()
-      .addNewPort()
-        .withName(UI_PORT_NAME)
-        .withContainerPort(driverUIPort)
-        .withProtocol("TCP")
-        .endPort()
-      .addNewPort()
-        .withName(SPARK_CONNECT_SERVER_PORT_NAME)
-        .withContainerPort(driverSparkConnectServerPort)
-        .withProtocol("TCP")
-        .endPort()
+      .addAllToPorts(driverContainerPorts.asJava)
       .addNewEnv()
         .withName(ENV_SPARK_USER)
-        .withValue(Utils.getCurrentUserName())
+        // Prefer --proxy-user when set so SPARK_USER reflects the effective identity.
+        .withValue(conf.proxyUser.getOrElse(Utils.getCurrentUserName()))
         .endEnv()
       .addAllToEnv(driverCustomEnvs.asJava)
       .addNewEnv()
@@ -140,6 +154,9 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
         .addToLimits("memory", driverMemoryQuantity)
         .addToLimits(driverResourceQuantities.asJava)
         .endResources()
+      .editOrNewSecurityContext()
+        .withAllowPrivilegeEscalation(allowPrivilegeEscalation)
+        .endSecurityContext()
       .build()
 
     val driverPod = new PodBuilder(pod.pod)

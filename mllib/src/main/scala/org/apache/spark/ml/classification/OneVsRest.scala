@@ -17,8 +17,6 @@
 
 package org.apache.spark.ml.classification
 
-import java.util.UUID
-
 import scala.concurrent.Future
 import scala.concurrent.duration.Duration
 import scala.language.existentials
@@ -34,7 +32,7 @@ import org.apache.spark.ml._
 import org.apache.spark.ml.attribute._
 import org.apache.spark.ml.functions._
 import org.apache.spark.ml.param.{Param, ParamMap, ParamPair, Params}
-import org.apache.spark.ml.param.shared.{HasParallelism, HasWeightCol}
+import org.apache.spark.ml.param.shared.{HasIntermediateStorageLevel, HasParallelism, HasWeightCol}
 import org.apache.spark.ml.util._
 import org.apache.spark.ml.util.Instrumentation.instrumented
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
@@ -42,6 +40,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.SizeEstimator
 import org.apache.spark.util.ThreadUtils
 
 private[ml] trait ClassifierTypeTrait {
@@ -58,7 +57,7 @@ private[ml] trait ClassifierTypeTrait {
  * Params for [[OneVsRest]].
  */
 private[ml] trait OneVsRestParams extends ClassifierParams
-  with ClassifierTypeTrait with HasWeightCol {
+  with ClassifierTypeTrait with HasWeightCol with HasIntermediateStorageLevel {
 
   /**
    * param for the base binary classifier that we reduce multiclass classification into.
@@ -148,6 +147,17 @@ final class OneVsRestModel private[ml] (
   @Since("2.4.0")
   val numFeatures: Int = models.head.numFeatures
 
+  private[spark] override def estimatedSize: Long = {
+    var size = estimateMatadataSize(excluded = Seq(
+      // classifier: Param[ClassifierType]
+      classifier))
+    // labelMetadata: Metadata
+    size += SizeEstimator.estimate(labelMetadata)
+    // models: Array[_ <: ClassificationModel[_, _]]
+    size += models.iterator.map(_.estimatedSize).sum
+    size
+  }
+
   /** @group setParam */
   @Since("2.1.0")
   def setFeaturesCol(value: String): this.type = set(featuresCol, value)
@@ -159,6 +169,11 @@ final class OneVsRestModel private[ml] (
   /** @group setParam */
   @Since("2.4.0")
   def setRawPredictionCol(value: String): this.type = set(rawPredictionCol, value)
+
+  /** @group expertSetParam */
+  @Since("4.5.0")
+  def setIntermediateStorageLevel(value: String): this.type =
+    set(intermediateStorageLevel, value)
 
   @Since("1.4.0")
   override def transformSchema(schema: StructType): StructType = {
@@ -189,17 +204,17 @@ final class OneVsRestModel private[ml] (
     val isProbModel = models.head.isInstanceOf[ProbabilisticClassificationModel[_, _]]
 
     // use a temporary raw prediction column to avoid column conflict
-    val tmpRawPredName = "mbc$raw" + UUID.randomUUID().toString
+    val tmpRawPredName = Identifiable.randomUID("mbc$raw")
 
     // add an accumulator column to store predictions of all the models
-    val accColName = "mbc$acc" + UUID.randomUUID().toString
+    val accColName = Identifiable.randomUID("mbc$acc")
     val newDataset = dataset.withColumn(accColName, lit(Array.emptyDoubleArray))
     val columns = newDataset.schema.fieldNames.map(col)
 
     // persist if underlying dataset is not persistent.
     val handlePersistence = !dataset.isStreaming && dataset.storageLevel == StorageLevel.NONE
     if (handlePersistence) {
-      newDataset.persist(StorageLevel.MEMORY_AND_DISK)
+      newDataset.persist(StorageLevel.fromString($(intermediateStorageLevel)))
     }
 
     // update the accumulator column with the result of prediction of models
@@ -379,6 +394,11 @@ final class OneVsRest @Since("1.4.0") (
   @Since("2.3.0")
   def setWeightCol(value: String): this.type = set(weightCol, value)
 
+  /** @group expertSetParam */
+  @Since("4.5.0")
+  def setIntermediateStorageLevel(value: String): this.type =
+    set(intermediateStorageLevel, value)
+
   @Since("1.4.0")
   override def transformSchema(schema: StructType): StructType = {
     validateAndTransformSchema(schema, fitting = true, getClassifier.featuresDataType)
@@ -391,7 +411,7 @@ final class OneVsRest @Since("1.4.0") (
     instr.logPipelineStage(this)
     instr.logDataset(dataset)
     instr.logParams(this, labelCol, weightCol, featuresCol, predictionCol,
-      rawPredictionCol, parallelism)
+      rawPredictionCol, parallelism, intermediateStorageLevel)
     instr.logNamedValue("classifier", $(classifier).getClass.getCanonicalName)
 
     // determine number of classes either from metadata if provided, or via computation.
@@ -423,7 +443,7 @@ final class OneVsRest @Since("1.4.0") (
     // persist if underlying dataset is not persistent.
     val handlePersistence = dataset.storageLevel == StorageLevel.NONE
     if (handlePersistence) {
-      multiclassLabeled.persist(StorageLevel.MEMORY_AND_DISK)
+      multiclassLabeled.persist(StorageLevel.fromString($(intermediateStorageLevel)))
     }
 
     val executionContext = getExecutionContext

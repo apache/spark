@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Identifiers
-displayTitle: Identifiers
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -51,6 +50,31 @@ An identifier is a string used to identify a database object such as a table, vi
 * **c**
 
     Any character from the character set. Use <code>`</code> to escape special characters (e.g., <code>`</code>).
+
+### Reserved system names
+
+`system`, `session`, and `builtin` have special meaning and should not be used as user-defined
+catalog or schema names.
+
+| Name | Position | Notes |
+| :--- | :------- | :---- |
+| `system` | catalog | Virtual catalog hosting `system.builtin` and `system.session`. Spark does not load `system` through the v2 catalog API; setting `spark.sql.catalog.system = ...` is unsupported and produces undefined results. The current catalog cannot be `system`. |
+| `builtin` | schema | A persistent schema named `builtin` is allowed but discouraged because it collides with `system.builtin`. |
+| `session` | schema | A persistent schema named `session` is allowed but discouraged because it collides with `system.session`. |
+
+A partially qualified 2-part reference like `builtin.x` or `session.x` walks a small **mini-path** to
+choose the implicit catalog: by default it resolves to the same name in the current catalog if
+such an object exists, and otherwise falls back to `system.builtin.x` / `system.session.x`. So
+an object in a persistent `builtin` or `session` schema shadows the system object of the same
+name only when it exists in the current catalog. The system object stays reachable via its fully
+qualified 3-part name (for example `system.session.x`). Set
+`spark.sql.legacy.persistentCatalogFirst` to `false` to restore the system-first preference: the
+system namespace is tried first and the current catalog becomes the fallback.
+
+The `system.builtin` and `system.session` namespaces are described in
+[SET PATH](sql-ref-syntax-aux-conf-mgmt-set-path.html). Temporary objects in `system.session` are
+documented under [CREATE VIEW](sql-ref-syntax-ddl-create-view.html) and
+[CREATE FUNCTION (SQL)](sql-ref-syntax-ddl-create-sql-function.html).
 
 ### Examples
 

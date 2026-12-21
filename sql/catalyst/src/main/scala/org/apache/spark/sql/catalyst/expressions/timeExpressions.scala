@@ -20,9 +20,11 @@ package org.apache.spark.sql.catalyst.expressions
 import java.time.DateTimeException
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult}
+import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, FunctionRegistry, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLExpr, toSQLId, toSQLType, toSQLValue}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
@@ -34,7 +36,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
-import org.apache.spark.sql.types.{AbstractDataType, AnyTimeType, ByteType, DataType, DayTimeIntervalType, DecimalType, IntegerType, IntegralType, LongType, NumericType, ObjectType, TimeType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyTimeType, ByteType, DataType, DayTimeIntervalType, DecimalType, IntegerType, IntegralType, LongType, NumericType, ObjectType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType}
 import org.apache.spark.sql.types.DayTimeIntervalType.{HOUR, SECOND}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -61,8 +63,10 @@ trait TimeExpression extends Expression {
   arguments = """
     Arguments:
       * str - A string to be parsed to time.
+        An expression that evaluates to a string.
       * format - Time format pattern to follow. See <a href="https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html">Datetime Patterns</a> for valid
                  time format patterns.
+        An expression that evaluates to a string.
   """,
   examples = """
     Examples:
@@ -74,30 +78,32 @@ trait TimeExpression extends Expression {
   group = "datetime_funcs",
   since = "4.1.0")
 // scalastyle:on line.size.limit
-case class ToTime(str: Expression, format: Option[Expression])
+case class ToTime(str: Expression, format: Option[Expression], nullOnError: Boolean = false)
   extends RuntimeReplaceable with ExpectsInputTypes with TimeExpression {
 
   def this(str: Expression, format: Expression) = this(str, Option(format))
   def this(str: Expression) = this(str, None)
 
+  // With `nullOnError`, for `try_to_time`, a string that cannot be parsed gives NULL.
   private def invokeParser(
       fmt: Option[String] = None,
       arguments: Seq[Expression] = children): Expression = {
     Invoke(
       targetObject = Literal.create(ToTimeParser(fmt), ObjectType(classOf[ToTimeParser])),
-      functionName = "parse",
+      functionName = if (nullOnError) "parseOrNull" else "parse",
       dataType = TimeType(),
       arguments = arguments,
       methodInputTypes = arguments.map(_.dataType))
   }
 
-  override lazy val replacement: Expression = format match {
-    case None => invokeParser()
-    case Some(expr) if expr.foldable =>
-      Option(expr.eval())
+  // A foldable format that fails to evaluate is passed to the parser for each row instead, so
+  // that only a row that evaluates the format fails.
+  override lazy val replacement: Expression = format.flatMap(ExprUtils.tryEvalFoldable) match {
+    case Some(fmt) =>
+      Option(fmt)
         .map(f => invokeParser(Some(f.toString), Seq(str)))
-        .getOrElse(Literal(null, expr.dataType))
-    case _ => invokeParser()
+        .getOrElse(Literal(null, TimeType()))
+    case None => invokeParser()
   }
 
   override def inputTypes: Seq[AbstractDataType] = {
@@ -105,9 +111,12 @@ case class ToTime(str: Expression, format: Option[Expression])
       format.map(_ => StringTypeWithCollation(supportsTrimCollation = true))
   }
 
-  override def prettyName: String = "to_time"
+  // `try_to_time` sets its own name as the alias.
+  override def prettyName: String = getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("to_time")
 
   override def children: Seq[Expression] = str +: format.toSeq
+
+  override protected def stringArgs: Iterator[Any] = Iterator(str, format)
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): Expression = {
@@ -141,6 +150,17 @@ case class ToTimeParser(fmt: Option[String]) {
       TimeFormatter(format, isParsing = true).parse(s.toString)
     }
   }
+
+  def parseOrNull(s: UTF8String): java.lang.Long = orNull(parse(s))
+
+  def parseOrNull(s: UTF8String, fmt: UTF8String): java.lang.Long = orNull(parse(s, fmt))
+
+  private def orNull(f: => Long): java.lang.Long = {
+    try f
+    catch {
+      case NonFatal(_) => null
+    }
+  }
 }
 
 object TimePart {
@@ -157,6 +177,24 @@ object TimePart {
     }
 }
 
+private[expressions] object NanosTimestampCast {
+  /**
+   * Casts a nanosecond-precision timestamp (`TIMESTAMP_NTZ(p)` / `TIMESTAMP_LTZ(p)`, `p` in
+   * `[7, 9]`) down to the matching microsecond timestamp type so that expressions accepting only
+   * the microsecond timestamp types can reuse it:
+   *   - TimestampNTZNanosType(p) -> TimestampNTZType
+   *   - TimestampLTZNanosType(p) -> TimestampType
+   *
+   * The cast keeps `epochMicros` and drops the sub-microsecond digits, which is lossless for the
+   * integer time-of-day fields (hour/minute/second). Inputs of any other type are returned as is.
+   */
+  def castToMicros(child: Expression): Expression = child.dataType match {
+    case _: TimestampNTZNanosType => Cast(child, TimestampNTZType)
+    case _: TimestampLTZNanosType => Cast(child, TimestampType)
+    case _ => child
+  }
+}
+
 /**
  * * Parses a column to a time based on the supplied format.
  */
@@ -170,8 +208,10 @@ object TimePart {
   arguments = """
     Arguments:
       * str - A string to be parsed to time.
+        An expression that evaluates to a string.
       * format - Time format pattern to follow. See <a href="https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html">Datetime Patterns</a> for valid
                  time format patterns.
+        An expression that evaluates to a string.
   """,
   examples = """
     Examples:
@@ -189,7 +229,7 @@ object TryToTimeExpressionBuilder extends ExpressionBuilder {
   override def build(funcName: String, expressions: Seq[Expression]): Expression = {
     val numArgs = expressions.length
     if (numArgs == 1 || numArgs == 2) {
-      TryEval(ToTime(expressions.head, expressions.drop(1).lastOption))
+      ToTime(expressions.head, expressions.drop(1).lastOption, nullOnError = true)
     } else {
       throw QueryCompilationErrors.wrongNumArgsError(funcName, Seq(1, 2), numArgs)
     }
@@ -240,11 +280,23 @@ case class MinutesOfTime(child: Expression)
 
     If `expr` is a TIMESTAMP or a string that can be cast to timestamp,
     it returns the minute of that timestamp.
+    If `expr` is a nanosecond-precision timestamp TIMESTAMP_NTZ(p) or TIMESTAMP_LTZ(p)
+    with p in [7, 9] (since 4.3.0), it returns the minute of that timestamp, ignoring the
+    sub-microsecond digits.
     If `expr` is a TIME type (since 4.1.0), it returns the minute of the time-of-day.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The expression to extract the minute component from.
+        An expression that evaluates to a timestamp or time.
   """,
   examples = """
     Examples:
       > SELECT _FUNC_('2009-07-30 12:58:59');
+       58
+      > SELECT _FUNC_(TIMESTAMP_NTZ '2009-07-30 12:58:59.123456789');
+       58
+      > SELECT _FUNC_(TIMESTAMP_LTZ '2009-07-30 12:58:59.123456789');
        58
       > SELECT _FUNC_(TIME'23:59:59.999999');
        59
@@ -262,7 +314,9 @@ object MinuteExpressionBuilder extends ExpressionBuilder {
         case _: TimeType =>
           MinutesOfTime(child)
         case _ =>
-          Minute(child)
+          // Casts nanosecond-precision timestamps down to the microsecond timestamp type;
+          // other types are passed through unchanged.
+          Minute(NanosTimestampCast.castToMicros(child))
       }
     }
   }
@@ -298,11 +352,23 @@ case class HoursOfTime(child: Expression)
 
     If `expr` is a TIMESTAMP or a string that can be cast to timestamp,
     it returns the hour of that timestamp.
+    If `expr` is a nanosecond-precision timestamp TIMESTAMP_NTZ(p) or TIMESTAMP_LTZ(p)
+    with p in [7, 9] (since 4.3.0), it returns the hour of that timestamp, ignoring the
+    sub-microsecond digits.
     If `expr` is a TIME type (since 4.1.0), it returns the hour of the time-of-day.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The expression to extract the hour component from.
+        An expression that evaluates to a timestamp or time.
   """,
   examples = """
     Examples:
       > SELECT _FUNC_('2018-02-14 12:58:59');
+       12
+      > SELECT _FUNC_(TIMESTAMP_NTZ '2018-02-14 12:58:59.123456789');
+       12
+      > SELECT _FUNC_(TIMESTAMP_LTZ '2018-02-14 12:58:59.123456789');
        12
       > SELECT _FUNC_(TIME'13:59:59.999999');
        13
@@ -319,7 +385,9 @@ object HourExpressionBuilder extends ExpressionBuilder {
         case _: TimeType =>
           HoursOfTime(child)
         case _ =>
-          Hour(child)
+          // Casts nanosecond-precision timestamps down to the microsecond timestamp type;
+          // other types are passed through unchanged.
+          Hour(NanosTimestampCast.castToMicros(child))
       }
     }
   }
@@ -335,7 +403,7 @@ case class SecondsOfTimeWithFraction(child: Expression)
     }
     StaticInvoke(
       classOf[DateTimeUtils.type],
-      DecimalType(8, 6),
+      DecimalType(2 + precision, precision),
       "getSecondsOfTimeWithFraction",
       Seq(child, Literal(precision)),
       Seq(child.dataType, IntegerType))
@@ -381,11 +449,23 @@ case class SecondsOfTime(child: Expression)
 
     If `expr` is a TIMESTAMP or a string that can be cast to timestamp,
     it returns the second of that timestamp.
+    If `expr` is a nanosecond-precision timestamp TIMESTAMP_NTZ(p) or TIMESTAMP_LTZ(p)
+    with p in [7, 9] (since 4.3.0), it returns the second of that timestamp, ignoring the
+    sub-microsecond digits.
     If `expr` is a TIME type (since 4.1.0), it returns the second of the time-of-day.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The expression to extract the second component from.
+        An expression that evaluates to a timestamp or time.
   """,
   examples = """
     Examples:
       > SELECT _FUNC_('2018-02-14 12:58:59');
+       59
+      > SELECT _FUNC_(TIMESTAMP_NTZ '2018-02-14 12:58:59.123456789');
+       59
+      > SELECT _FUNC_(TIMESTAMP_LTZ '2018-02-14 12:58:59.123456789');
        59
       > SELECT _FUNC_(TIME'13:25:59.999999');
        59
@@ -402,7 +482,9 @@ object SecondExpressionBuilder extends ExpressionBuilder {
         case _: TimeType =>
           SecondsOfTime(child)
         case _ =>
-          Second(child)
+          // Casts nanosecond-precision timestamps down to the microsecond timestamp type;
+          // other types are passed through unchanged.
+          Second(NanosTimestampCast.castToMicros(child))
       }
     }
   }
@@ -422,7 +504,7 @@ object SecondExpressionBuilder extends ExpressionBuilder {
   """,
   arguments = """
     Arguments:
-      * precision - An optional integer literal in the range [0..6], indicating how many
+      * precision - An optional integer literal in the range [0..9], indicating how many
                     fractional digits of seconds to include. If omitted, the default is 6.
   """,
   examples = """
@@ -486,12 +568,12 @@ case class CurrentTime(
     precisionValue match {
       case n: Number =>
         val p = n.intValue()
-        if (p < TimeType.MIN_PRECISION || p > TimeType.MICROS_PRECISION) {
+        if (p < TimeType.MIN_PRECISION || p > TimeType.MAX_PRECISION) {
           return DataTypeMismatch(
             errorSubClass = "VALUE_OUT_OF_RANGE",
             messageParameters = Map(
               "exprName" -> toSQLId("precision"),
-              "valueRange" -> s"[${TimeType.MIN_PRECISION}, ${TimeType.MICROS_PRECISION}]",
+              "valueRange" -> s"[${TimeType.MIN_PRECISION}, ${TimeType.MAX_PRECISION}]",
               "currentValue" -> toSQLValue(p, IntegerType)
             )
           )
@@ -538,8 +620,11 @@ case class CurrentTime(
   arguments = """
     Arguments:
       * hour - the hour to represent, from 0 to 23
+        An expression that evaluates to an integer.
       * minute - the minute to represent, from 0 to 59
+        An expression that evaluates to an integer.
       * second - the second to represent, from 0 to 59.999999
+        An expression that evaluates to a decimal.
   """,
   examples = """
     Examples:
@@ -581,7 +666,7 @@ case class MakeTime(
 /**
  * Adds day-time interval to time.
  */
-case class TimeAddInterval(time: Expression, interval: Expression)
+case class TimeAddInterval(time: Expression, interval: Expression, nullOnError: Boolean = false)
   extends BinaryExpression with RuntimeReplaceable with ExpectsInputTypes
   with TimeExpression {
   override def nullIntolerant: Boolean = true
@@ -605,10 +690,11 @@ case class TimeAddInterval(time: Expression, interval: Expression)
       TimeType.MICROS_PRECISION
     }
     val targetPrecision = Math.max(timePrecision, intervalPrecision)
+    // TRY mode calls the variant that returns NULL where the result does not fit in a time.
     StaticInvoke(
       classOf[DateTimeUtils.type],
       TimeType(targetPrecision),
-      "timeAddInterval",
+      if (nullOnError) "timeAddIntervalOrNull" else "timeAddInterval",
       Seq(time, Literal(timePrecision), interval, Literal(intervalEndField),
         Literal(targetPrecision)),
       Seq(AnyTimeType, IntegerType, DayTimeIntervalType, ByteType, IntegerType),
@@ -661,8 +747,11 @@ case class SubtractTimes(left: Expression, right: Expression)
           - "SECOND"
           - "MILLISECOND"
           - "MICROSECOND"
+        An expression that evaluates to a string.
       * start - a starting TIME expression
+        An expression that evaluates to a time.
       * end - an ending TIME expression
+        An expression that evaluates to a time.
   """,
   examples = """
     Examples:
@@ -725,7 +814,9 @@ case class TimeDiff(
           - "SECOND" - zero out the fraction part of seconds
           - "MILLISECOND" - zero out the microseconds
           - "MICROSECOND" - zero out the nanoseconds
+        An expression that evaluates to a string.
       * time - a TIME expression
+        An expression that evaluates to a time.
   """,
   examples = """
     Examples:
@@ -789,6 +880,7 @@ abstract class TimeFromBase extends UnaryExpression with RuntimeReplaceable with
     Arguments:
       * seconds - seconds since midnight (0 to 86399.999999).
                   Supports decimals for fractional seconds.
+        An expression that evaluates to a numeric.
   """,
   examples = """
     Examples:
@@ -819,6 +911,7 @@ case class TimeFromSeconds(child: Expression) extends TimeFromBase {
   arguments = """
     Arguments:
       * millis - milliseconds since midnight (0 to 86399999)
+        An expression that evaluates to an integral.
   """,
   examples = """
     Examples:
@@ -848,6 +941,7 @@ case class TimeFromMillis(child: Expression) extends TimeFromBase {
   arguments = """
     Arguments:
       * micros - microseconds since midnight (0 to 86399999999)
+        An expression that evaluates to an integral.
   """,
   examples = """
     Examples:

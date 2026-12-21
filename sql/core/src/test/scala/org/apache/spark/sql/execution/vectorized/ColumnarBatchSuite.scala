@@ -21,7 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.sql.{Date, Timestamp}
-import java.time.LocalDateTime
+import java.time.{LocalDateTime, LocalTime}
 import java.util
 
 import scala.collection.mutable
@@ -32,20 +32,22 @@ import scala.util.Random
 import org.apache.arrow.vector.IntVector
 import org.apache.parquet.bytes.ByteBufferInputStream
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.memory.MemoryMode
 import org.apache.spark.sql.{RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, DateTimeUtils, GenericArrayData, MapData}
+import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.types.ops.TestStructBackedType
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, DateTimeUtils, GenericArrayData, MapData}
 import org.apache.spark.sql.execution.RowToColumnConverter
+import org.apache.spark.sql.execution.datasources.CharVarcharColumnVector
 import org.apache.spark.sql.execution.datasources.parquet.VectorizedPlainValuesReader
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.ArrowUtils
-import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnarBatchRow, ColumnVector}
+import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarArray, ColumnarBatch, ColumnarBatchRow, ColumnarMap, ColumnVector}
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.unsafe.Platform
-import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String, VariantVal}
+import org.apache.spark.unsafe.types.{BinaryView, CalendarInterval, TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -1294,6 +1296,88 @@ class ColumnarBatchSuite extends SparkFunSuite {
     }}
   }
 
+  test("CHAR/VARCHAR batch views preserve reader-specific cleanup") {
+    val calls = mutable.ArrayBuffer.empty[String]
+    val source = new ChildrenOnlyColumnVector(StringType, Array.empty) {
+      override def getUTF8String(rowId: Int): UTF8String = {
+        assert(rowId == 1, "only row 1 may be requested")
+        UTF8String.fromString("x ")
+      }
+      override def closeIfFreeable(): Unit = calls += "vector.closeIfFreeable"
+      override def close(): Unit = calls += "vector.close"
+    }
+    val batch = new ColumnarBatch(Array(source), 2) {
+      override def closeIfFreeable(): Unit = calls += "batch.closeIfFreeable"
+      override def close(): Unit = calls += "batch.close"
+    }
+    val normalize = (s: UTF8String) => s.trimRight()
+    val view = CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize))
+    assert(view.getRow(1).getUTF8String(0).toString == "x")
+
+    view.closeIfFreeable()
+    view.column(0).closeIfFreeable()
+    view.column(0).close()
+    view.close()
+    assert(calls == Seq(
+      "batch.closeIfFreeable", "vector.closeIfFreeable", "vector.close", "batch.close"))
+  }
+
+  test("CHAR/VARCHAR batch views lazily normalize a reused constant once per batch") {
+    val source = new ConstantColumnVector(2, StringType)
+    val batch = new ColumnarBatch(Array(source), 2)
+    var evaluations = 0
+    val normalize = (s: UTF8String) => {
+      evaluations += 1
+      s.trimRight()
+    }
+    def nextColumn(): ColumnVector = {
+      CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize)).column(0)
+    }
+
+    Seq("a", "b").zipWithIndex.foreach { case (value, index) =>
+      source.setUtf8String(UTF8String.fromString(value + " "))
+      val column = nextColumn()
+      assert(evaluations == index)
+      assert(column.getUTF8String(1).toString == value)
+      assert(column.getUTF8String(0).toString == value)
+      assert(evaluations == index + 1)
+      column.closeIfFreeable()
+    }
+
+    source.setNull()
+    val column = nextColumn()
+    assert(column.hasNull && column.numNulls() == 2 && column.isNullAt(1))
+    assert(column.getUTF8String(1) == null)
+    assert(evaluations == 2)
+    batch.close()
+  }
+
+  testVector("CHAR/VARCHAR batch views reuse only the last normalized row", 3, StringType) {
+    source =>
+      source.putByteArray(0, "a ".getBytes(StandardCharsets.UTF_8))
+      source.putNull(1)
+      source.putByteArray(2, "b ".getBytes(StandardCharsets.UTF_8))
+      val batch = new ColumnarBatch(Array(source), 3)
+      var evaluations = 0
+      val normalize = (s: UTF8String) => {
+        evaluations += 1
+        s.trimRight()
+      }
+      def view(): ColumnVector = CharVarcharColumnVector.wrapBatch(batch, Seq(0 -> normalize))
+        .column(0)
+      val col = view()
+      assert(col.getUTF8String(0).toString == "a")
+      assert(col.getUTF8String(0).toString == "a")
+      assert(evaluations == 1)
+      assert(col.getUTF8String(1) == null)
+      assert(col.getUTF8String(2).toString == "b")
+      assert(col.getUTF8String(0).toString == "a")
+      assert(evaluations == 3)
+      source.putByteArray(0, "c ".getBytes(StandardCharsets.UTF_8))
+      assert(view().getUTF8String(0).toString == "c")
+      assert(evaluations == 4)
+  }
+
   test("ColumnarBatch customization") {
     (MemoryMode.ON_HEAP :: MemoryMode.OFF_HEAP :: Nil).foreach { memMode => {
       val schema = new StructType()
@@ -1432,6 +1516,10 @@ class ColumnarBatchSuite extends SparkFunSuite {
             assert(r1.getLong(ordinal) ==
               DateTimeUtils.localDateTimeToMicros(r2.getAs[LocalDateTime](ordinal)),
               "Seed = " + seed)
+          case _: TimeType =>
+            assert(r1.getLong(ordinal) ==
+              DateTimeUtils.localTimeToNanos(r2.getAs[LocalTime](ordinal)),
+              "Seed = " + seed)
           case t: DecimalType =>
             val d1 = r1.getDecimal(ordinal, t.precision, t.scale).toBigDecimal
             val d2 = r2.getDecimal(ordinal)
@@ -1506,6 +1594,17 @@ class ColumnarBatchSuite extends SparkFunSuite {
                   }
                   i += 1
                 }
+              case _: TimeType =>
+                var i = 0
+                while (i < a1.length) {
+                  assert((a1(i) == null) == (a2(i) == null), "Seed = " + seed)
+                  if (a1(i) != null) {
+                    val i1 = a1(i).asInstanceOf[Long]
+                    val i2 = DateTimeUtils.localTimeToNanos(a2(i).asInstanceOf[LocalTime])
+                    assert(i1 === i2, "Seed = " + seed)
+                  }
+                  i += 1
+                }
               case t: DecimalType =>
                 var i = 0
                 while (i < a1.length) {
@@ -1562,7 +1661,8 @@ class ColumnarBatchSuite extends SparkFunSuite {
       DecimalType.ShortDecimal, DecimalType.IntDecimal, DecimalType.ByteDecimal,
       DecimalType.FloatDecimal, DecimalType.LongDecimal, new DecimalType(5, 2),
       new DecimalType(12, 2), new DecimalType(30, 10), CalendarIntervalType,
-      DateType, StringType, BinaryType, TimestampType, TimestampNTZType)
+      DateType, StringType, BinaryType, TimestampType, TimestampNTZType,
+      TimeType(0), TimeType(3), TimeType(), TimeType(TimeType.MAX_PRECISION))
     val seed = System.nanoTime()
     val NUM_ROWS = 200
     val NUM_ITERS = 1000
@@ -1694,6 +1794,8 @@ class ColumnarBatchSuite extends SparkFunSuite {
         StructField("binary", BinaryType) ::
         StructField("ts_ntz", TimestampNTZType) ::
         StructField("variant", VariantType) ::
+        StructField("ts_ntz_nanos", TimestampNTZNanosType(9)) ::
+        StructField("ts_ltz_nanos", TimestampLTZNanosType(9)) ::
         Nil)
     var mapBuilder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
     mapBuilder.put(1, 10)
@@ -1710,6 +1812,10 @@ class ColumnarBatchSuite extends SparkFunSuite {
 
     val variantVal1 = new VariantVal(Array[Byte](1, 2, 3), Array[Byte](4, 5))
     val variantVal2 = new VariantVal(Array[Byte](6), Array[Byte](7, 8))
+    val tsNTZNanos1 = TimestampNanosVal.fromParts(1_000_000L, 123.toShort)
+    val tsNTZNanos2 = TimestampNanosVal.fromParts(-500L, 999.toShort)
+    val tsLTZNanos1 = TimestampNanosVal.fromParts(2_000_000L, 42.toShort)
+    val tsLTZNanos2 = TimestampNanosVal.fromParts(0L, 0.toShort)
 
     val row1 = new GenericInternalRow(Array[Any](
       UTF8String.fromString("a string"),
@@ -1729,7 +1835,9 @@ class ColumnarBatchSuite extends SparkFunSuite {
       mapBuilder.build(),
       "Spark SQL".getBytes(),
       tsNTZ1,
-      variantVal1
+      variantVal1,
+      tsNTZNanos1,
+      tsLTZNanos1
     ))
 
     mapBuilder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
@@ -1753,10 +1861,14 @@ class ColumnarBatchSuite extends SparkFunSuite {
       mapBuilder.build(),
       "Parquet".getBytes(),
       tsNTZ2,
-      variantVal2
+      variantVal2,
+      tsNTZNanos2,
+      tsLTZNanos2
     ))
 
     val row3 = new GenericInternalRow(Array[Any](
+      null,
+      null,
       null,
       null,
       null,
@@ -1909,6 +2021,20 @@ class ColumnarBatchSuite extends SparkFunSuite {
       assert(columns(17).isNullAt(2))
       assert(columns(17).getChild(0).isNullAt(2))
       assert(columns(17).getChild(1).isNullAt(2))
+
+      assert(columns(18).dataType() == TimestampNTZNanosType(9))
+      assert(columns(18).getTimestampNTZNanos(0) == tsNTZNanos1)
+      assert(columns(18).getTimestampNTZNanos(1) == tsNTZNanos2)
+      assert(columns(18).isNullAt(2))
+      assert(columns(18).getChild(0).isNullAt(2))
+      assert(columns(18).getChild(1).isNullAt(2))
+
+      assert(columns(19).dataType() == TimestampLTZNanosType(9))
+      assert(columns(19).getTimestampLTZNanos(0) == tsLTZNanos1)
+      assert(columns(19).getTimestampLTZNanos(1) == tsLTZNanos2)
+      assert(columns(19).isNullAt(2))
+      assert(columns(19).getChild(0).isNullAt(2))
+      assert(columns(19).getChild(1).isNullAt(2))
     } finally {
       batch.close()
     }
@@ -1948,6 +2074,37 @@ class ColumnarBatchSuite extends SparkFunSuite {
       } finally {
         columns.foreach(_.close())
       }
+    }
+  }
+
+  test("SPARK-57184: appendStruct(true) recurses into CalendarInterval child columns") {
+    // A struct column whose only field is a CalendarInterval. When the parent struct is
+    // appended as null, the recursion must also advance the interval child's grandchild
+    // columns (months / days / microseconds). Otherwise a subsequent non-null row's interval
+    // would be read from skewed grandchild slots.
+    val schema = new StructType()
+      .add("s", new StructType().add("cal", CalendarIntervalType))
+    val converter = new RowToColumnConverter(schema)
+    val columns = OnHeapColumnVector.allocateColumns(3, schema)
+    try {
+      // row 0: null parent struct.
+      converter.convert(new GenericInternalRow(Array[Any](null)), columns.toArray)
+      // row 1: non-null struct holding interval (1, 2, 3).
+      converter.convert(
+        new GenericInternalRow(Array[Any](
+          new GenericInternalRow(Array[Any](new CalendarInterval(1, 2, 3))))),
+        columns.toArray)
+      // row 2: non-null struct holding interval (4, 5, 6).
+      converter.convert(
+        new GenericInternalRow(Array[Any](
+          new GenericInternalRow(Array[Any](new CalendarInterval(4, 5, 6))))),
+        columns.toArray)
+
+      assert(columns(0).isNullAt(0))
+      assert(columns(0).getStruct(1).getInterval(0) === new CalendarInterval(1, 2, 3))
+      assert(columns(0).getStruct(2).getInterval(0) === new CalendarInterval(4, 5, 6))
+    } finally {
+      columns.foreach(_.close())
     }
   }
 
@@ -2030,6 +2187,95 @@ class ColumnarBatchSuite extends SparkFunSuite {
       }
   }
 
+  // Nanosecond-precision timestamp values used to exercise ColumnarRow/ColumnarBatchRow
+  // dispatch. They cover a null (index 3), the sub-microsecond boundaries (0 and 999), and
+  // several pre-epoch instants; nanosWithinMicro must survive the round-trip unchanged.
+  private val nanosTestValues: Seq[Option[TimestampNanosVal]] = Seq(
+    Some(TimestampNanosVal.fromParts(0L, 0.toShort)),                  // epoch, no sub-micro
+    Some(TimestampNanosVal.fromParts(1L, 1.toShort)),
+    Some(TimestampNanosVal.fromParts(1000000L, 999.toShort)),         // max sub-micro
+    None,                                                             // null slot
+    Some(TimestampNanosVal.fromParts(-1L, 500.toShort)),             // pre-epoch
+    Some(TimestampNanosVal.fromParts(-1000000000000L, 1.toShort)),   // pre-epoch, far
+    Some(TimestampNanosVal.fromParts(1234567890123456L, 789.toShort)),
+    Some(TimestampNanosVal.fromParts(-42L, 999.toShort)),            // pre-epoch, max sub-micro
+    Some(TimestampNanosVal.fromParts(Long.MaxValue, 0.toShort)),
+    Some(TimestampNanosVal.fromParts(Long.MinValue, 123.toShort)))
+
+  // Populates a nanos-typed vector (child 0 = epochMicros Long, child 1 = nanosWithinMicro
+  // Short) from `nanosTestValues`, writing a null for the None slot.
+  private def putNanosTestValues(column: WritableColumnVector, isLtz: Boolean): Unit = {
+    nanosTestValues.zipWithIndex.foreach {
+      case (Some(v), i) =>
+        if (isLtz) column.putTimestampLTZNanos(i, v) else column.putTimestampNTZNanos(i, v)
+      case (None, i) =>
+        column.putNull(i)
+    }
+  }
+
+  // Verifies the typed leaf accessor, get(ordinal, dataType) and the copy() round-trip for a
+  // single nanosecond-timestamp field at ordinal 0 of `row`.
+  private def assertNanosRow(
+      row: InternalRow,
+      dt: DataType,
+      isLtz: Boolean,
+      expected: Option[TimestampNanosVal]): Unit = {
+    def leaf(r: InternalRow): TimestampNanosVal =
+      if (isLtz) r.getTimestampLTZNanos(0) else r.getTimestampNTZNanos(0)
+    expected match {
+      case Some(v) =>
+        assert(!row.isNullAt(0))
+        assert(leaf(row) === v)
+        assert(leaf(row).nanosWithinMicro == v.nanosWithinMicro)
+        // get(ordinal, dataType) must return a TimestampNanosVal, not a boxed Long.
+        val got = row.get(0, dt)
+        assert(got.isInstanceOf[TimestampNanosVal])
+        assert(got === v)
+        // copy() must yield a GenericInternalRow whose nanos field matches the source.
+        val copied = row.copy()
+        assert(copied.isInstanceOf[GenericInternalRow])
+        assert(!copied.isNullAt(0))
+        assert(leaf(copied) === v)
+        assert(copied.get(0, dt) === v)
+      case None =>
+        assert(row.isNullAt(0))
+        assert(row.get(0, dt) == null)
+        assert(row.copy().isNullAt(0))
+    }
+  }
+
+  Seq(7, 8, 9).foreach { p =>
+    Seq(
+      (TimestampNTZNanosType(p): DataType, false),
+      (TimestampLTZNanosType(p): DataType, true)).foreach { case (dt, isLtz) =>
+      val family = if (isLtz) "LTZ" else "NTZ"
+
+      testVector(
+        s"ColumnarBatchRow nanos $family(precision=$p) round-trips copy()/get()",
+        nanosTestValues.length,
+        dt) { column =>
+        putNanosTestValues(column, isLtz)
+        val batchRow = new ColumnarBatchRow(Array(column))
+        nanosTestValues.zipWithIndex.foreach { case (expected, i) =>
+          batchRow.rowId = i
+          assertNanosRow(batchRow, dt, isLtz, expected)
+        }
+      }
+
+      // ColumnarRow is produced by getStruct on a struct-typed vector, so nest the nanos
+      // column inside a struct to exercise ColumnarRow's copy()/get() dispatch.
+      testVector(
+        s"ColumnarRow nanos $family(precision=$p) round-trips copy()/get()",
+        nanosTestValues.length,
+        new StructType().add("ts", dt)) { column =>
+        putNanosTestValues(column.getChild(0), isLtz)
+        nanosTestValues.zipWithIndex.foreach { case (expected, i) =>
+          assertNanosRow(column.getStruct(i), dt, isLtz, expected)
+        }
+      }
+    }
+  }
+
   testVector("WritableColumnVector.reserve(): requested capacity is negative", 1024, ByteType) {
     column =>
       val ex = intercept[RuntimeException] { column.reserve(-1) }
@@ -2069,6 +2315,160 @@ class ColumnarBatchSuite extends SparkFunSuite {
     }
   }
 
+  // TimeType is physically a long (nanoseconds since midnight); precision affects display only.
+  // The generic `get(int, DataType)` accessor reads it through its physical type.
+  Seq(0, 6, 7, 9).foreach { p =>
+    val dt = TimeType(p)
+    testVector(s"TIME(precision=$p)", 10, dt) {
+      column =>
+        val values = Array(0L, 86399999999999L) ++ (2 until 10).map(_.toLong * 1000000000L)
+        (0 until 10).foreach { i =>
+          column.putLong(i, values(i))
+        }
+        val batchRow = new ColumnarBatchRow(Array(column))
+        (0 until 10).foreach { i =>
+          batchRow.rowId = i
+          assert(batchRow.getLong(0) == values(i))
+          assert(batchRow.get(0, dt) == values(i))
+          val batchRowCopy = batchRow.copy()
+          assert(batchRowCopy.getLong(0) == values(i))
+        }
+    }
+  }
+
+  test("SPARK-56076: generic get reads types that are not matched by name through their " +
+      "physical type") {
+    val interval = new CalendarInterval(1, 2, 3L)
+    val geometry = GeometryType(4326)
+    val geography = GeographyType(4326)
+    val schema = new StructType().add("t", TimeType(6)).add("i", CalendarIntervalType)
+      .add("g", geometry).add("h", geography)
+    Seq(MemoryMode.ON_HEAP, MemoryMode.OFF_HEAP).foreach { mode =>
+      val time = allocate(1, TimeType(6), mode)
+      val cal = allocate(1, CalendarIntervalType, mode)
+      val struct = allocate(1, schema, mode)
+      try {
+        time.putLong(0, 42L)
+        cal.putInterval(0, interval)
+        struct.getChild(0).putLong(0, 42L)
+        struct.getChild(1).asInstanceOf[WritableColumnVector].putInterval(0, interval)
+        struct.getChild(2).putByteArray(0, Array[Byte](1, 2, 3))
+        struct.getChild(3).putByteArray(0, Array[Byte](4, 5))
+
+        val batchRow = new ColumnarBatchRow(Array(time, cal))
+        batchRow.rowId = 0
+        assert(batchRow.get(0, TimeType(6)) === 42L)
+        assert(batchRow.get(1, CalendarIntervalType) === interval)
+
+        val columnarRow = struct.getStruct(0)
+        assert(columnarRow.get(0, TimeType(6)) === 42L)
+        assert(columnarRow.get(1, CalendarIntervalType) === interval)
+        Seq(2 -> geometry, 3 -> geography).foreach { case (ordinal, dt) =>
+          assert(columnarRow.get(ordinal, dt).asInstanceOf[BinaryView].getBytes.toSeq ===
+            columnarRow.getBinaryView(ordinal).getBytes.toSeq)
+        }
+        assert(columnarRow.getBinaryView(2).getBytes.toSeq === Seq[Byte](1, 2, 3))
+
+        // Types without a physical type, and NullType, keep the original error.
+        val objectType = ObjectType(classOf[String])
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            batchRow.get(0, objectType)
+          },
+          condition = "_LEGACY_ERROR_TEMP_3152",
+          parameters = Map("dataType" -> objectType.toString))
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            batchRow.get(0, NullType)
+          },
+          condition = "_LEGACY_ERROR_TEMP_3152",
+          parameters = Map("dataType" -> NullType.toString))
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            columnarRow.get(0, objectType)
+          },
+          condition = "_LEGACY_ERROR_TEMP_3155",
+          parameters = Map("dataType" -> objectType.toString))
+      } finally {
+        time.close()
+        cal.close()
+        struct.close()
+      }
+    }
+  }
+
+  test("SPARK-56076: a column vector of a struct-backed framework type is read as a struct") {
+    val testType = TestStructBackedType()
+    val name = new OnHeapColumnVector(1, StringType)
+    val value = new OnHeapColumnVector(1, LongType)
+    try {
+      name.putByteArray(0, "a".getBytes(StandardCharsets.UTF_8))
+      value.putLong(0, 7L)
+      val vector = new ChildrenOnlyColumnVector(testType, Array(name, value))
+      def check(row: InternalRow): Unit = {
+        assert(row.numFields === 2)
+        assert(row.getUTF8String(0).toString === "a")
+        assert(row.getLong(1) === 7L)
+      }
+      // ColumnVector.getStruct builds a ColumnarRow over the framework-typed vector.
+      check(vector.getStruct(0))
+      // ColumnarBatchRow.get reads the column through its physical type.
+      val batchRow = new ColumnarBatchRow(Array(vector))
+      batchRow.rowId = 0
+      check(batchRow.get(0, testType).asInstanceOf[InternalRow])
+      // ColumnarRow.get reads it as the field of an enclosing struct.
+      val outer = new ChildrenOnlyColumnVector(new StructType().add("f", testType), Array(vector))
+      check(outer.getStruct(0).get(0, testType).asInstanceOf[InternalRow])
+    } finally {
+      name.close()
+      value.close()
+    }
+  }
+
+  test("SPARK-57570: toBatch with TIME nested in struct and array") {
+    val schema = new StructType()
+      .add("s", new StructType().add("t", TimeType(6)).add("flag", BooleanType))
+      .add("a", ArrayType(TimeType(9)))
+    val t1 = LocalTime.parse("01:02:03.123456")
+    val t2 = LocalTime.parse("23:59:59.999999999")
+    val t3 = LocalTime.parse("00:00:00")
+    val n1 = DateTimeUtils.localTimeToNanos(t1)
+    val n2 = DateTimeUtils.localTimeToNanos(t2)
+    val n3 = DateTimeUtils.localTimeToNanos(t3)
+    val rows = Seq(
+      Row(Row(t1, true), Seq(t1, t2)),
+      Row(Row(t3, false), Seq(t3)))
+    Seq(MemoryMode.ON_HEAP, MemoryMode.OFF_HEAP).foreach { memMode =>
+      val batch = ColumnVectorUtils.toBatch(schema, memMode, rows.iterator.asJava)
+      try {
+        assert(batch.numRows() == 2)
+        val structCol = batch.column(0)
+        assert(structCol.getChild(0).getLong(0) == n1)
+        assert(structCol.getChild(1).getBoolean(0))
+        assert(structCol.getChild(0).getLong(1) == n3)
+        assert(!structCol.getChild(1).getBoolean(1))
+        val arrCol = batch.column(1)
+        val a0 = arrCol.getArray(0)
+        assert(a0.numElements() == 2)
+        assert(a0.getLong(0) == n1)
+        assert(a0.getLong(1) == n2)
+        val a1 = arrCol.getArray(1)
+        assert(a1.numElements() == 1)
+        assert(a1.getLong(0) == n3)
+      } finally {
+        batch.close()
+      }
+    }
+  }
+
+  test("SPARK-57570: toBatch throws on unsupported data type") {
+    val schema = new StructType().add("m", MapType(IntegerType, IntegerType))
+    intercept[SparkUnsupportedOperationException] {
+      ColumnVectorUtils.toBatch(
+        schema, MemoryMode.ON_HEAP, Seq(Row(Map(1 -> 2))).iterator.asJava)
+    }
+  }
+
   testVector("[SPARK-55552] Variant", 3, VariantType) {
     column =>
       val valueChild = column.getChild(0)
@@ -2102,6 +2502,25 @@ class ColumnarBatchSuite extends SparkFunSuite {
           assert(batchRowCopy.isNullAt(0))
         }
       }
+  }
+
+  testVector(
+    "SPARK-62730: ColumnarBatchRow and ColumnarRow copy() CalendarIntervalType values",
+    2,
+    new StructType().add("i", CalendarIntervalType)) { column =>
+      val interval = new CalendarInterval(1, 2, 3L)
+      val intervalColumn = column.getChild(0)
+      intervalColumn.putInterval(0, interval)
+      intervalColumn.putNull(1)
+
+      val batchRow = new ColumnarBatchRow(Array(intervalColumn))
+      batchRow.rowId = 0
+      assert(batchRow.copy().getInterval(0) === interval)
+      batchRow.rowId = 1
+      assert(batchRow.copy().isNullAt(0))
+
+      assert(column.getStruct(0).copy().getInterval(0) === interval)
+      assert(column.getStruct(1).copy().isNullAt(0))
   }
 
   testVector(
@@ -2192,4 +2611,64 @@ class ColumnarBatchSuite extends SparkFunSuite {
       }
     }
   }
+
+  test("SPARK-62034: appendObjects appends each row of a value by the vector's data type") {
+    val wide = Decimal(BigDecimal("99999999999999999999999999999999999999"), 38, 0)
+    val struct = new StructType().add("x", IntegerType).add("y", StringType)
+    Seq[(DataType, Any)](
+      IntegerType -> 7,
+      DecimalType(38, 0) -> wide,
+      BinaryType -> Array[Byte](1, 2),
+      struct -> InternalRow(1, null),
+      ArrayType(IntegerType) -> new GenericArrayData(Array[Any](1, null, 3)),
+      ArrayType(struct) -> new GenericArrayData(Array[Any](InternalRow(1, null), null)),
+      MapType(StringType, IntegerType) -> ArrayBasedMapData(
+        Array[Any](UTF8String.fromString("a"), UTF8String.fromString("b")), Array[Any](null, 2)),
+      MapType(StringType, DecimalType(38, 0)) -> ArrayBasedMapData(
+        Array[Any](UTF8String.fromString("a")), Array[Any](wide))
+    ).foreach { case (dt, value) =>
+      val toUnsafe = UnsafeProjection.create(Array(dt))
+      val expected = toUnsafe(InternalRow(value)).copy()
+      Seq(MemoryMode.ON_HEAP, MemoryMode.OFF_HEAP).foreach { mode =>
+        val vector = allocate(4, dt, mode)
+        try {
+          vector.appendObjects(3, value)
+          assert(vector.getElementsAppended == 3, s"$dt, $mode")
+          val row = new ColumnarBatchRow(Array(vector))
+          (0 until 3).foreach { i =>
+            row.rowId = i
+            assert(toUnsafe(row) == expected, s"$dt, $mode, row $i")
+          }
+        } finally {
+          vector.close()
+        }
+      }
+    }
+  }
+}
+
+/**
+ * A column vector of a given type that only returns the given child vectors, for a type that a
+ * writable column vector cannot hold, such as a struct-backed framework type.
+ */
+private class ChildrenOnlyColumnVector(dataType: DataType, children: Array[ColumnVector])
+    extends ColumnVector(dataType) {
+  private def unsupported: Nothing = throw new UnsupportedOperationException()
+  override def close(): Unit = {}
+  override def hasNull: Boolean = false
+  override def numNulls: Int = 0
+  override def isNullAt(rowId: Int): Boolean = false
+  override def getBoolean(rowId: Int): Boolean = unsupported
+  override def getByte(rowId: Int): Byte = unsupported
+  override def getShort(rowId: Int): Short = unsupported
+  override def getInt(rowId: Int): Int = unsupported
+  override def getLong(rowId: Int): Long = unsupported
+  override def getFloat(rowId: Int): Float = unsupported
+  override def getDouble(rowId: Int): Double = unsupported
+  override def getArray(rowId: Int): ColumnarArray = unsupported
+  override def getMap(ordinal: Int): ColumnarMap = unsupported
+  override def getDecimal(rowId: Int, precision: Int, scale: Int): Decimal = unsupported
+  override def getUTF8String(rowId: Int): UTF8String = unsupported
+  override def getBinary(rowId: Int): Array[Byte] = unsupported
+  override def getChild(ordinal: Int): ColumnVector = children(ordinal)
 }

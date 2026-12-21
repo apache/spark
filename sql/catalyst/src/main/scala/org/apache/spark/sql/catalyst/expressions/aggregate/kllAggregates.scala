@@ -24,8 +24,9 @@ import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression, ExpressionDescription}
+import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression, ExpressionDescription, Literal}
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AbstractDataType, BinaryType, ByteType, DataType, DoubleType, FloatType, IntegerType, LongType, ShortType, TypeCollection}
 
 /**
@@ -53,6 +54,14 @@ import org.apache.spark.sql.types.{AbstractDataType, BinaryType, ByteType, DataT
     _FUNC_(expr[, k]) - Returns the KllLongsSketch compact binary representation.
       The optional k parameter controls the size and accuracy of the sketch (default 200, range 8-65535).
       Larger k values provide more accurate quantile estimates but result in larger, slower sketches.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The expression to aggregate into the KLL sketch.
+          An expression that evaluates to an integral.
+      * k - Optional. The parameter controlling the size and accuracy of the sketch.
+          An expression that evaluates to an integer between 8 and 65535. Must be a
+          constant. Defaults to 200.
   """,
   examples = """
     Examples:
@@ -103,6 +112,8 @@ case class KllSketchAggBigint(
     if (kExpr.isDefined) baseTypes :+ IntegerType else baseTypes
   }
   override def nullable: Boolean = false
+  override def defaultResult: Option[Literal] =
+    Option(Literal.create(eval(createAggregationBuffer()), dataType))
   override def prettyName: String = "kll_sketch_agg_bigint"
 
   override def checkInputDataTypes(): TypeCheckResult = {
@@ -201,6 +212,14 @@ case class KllSketchAggBigint(
       The optional k parameter controls the size and accuracy of the sketch (default 200, range 8-65535).
       Larger k values provide more accurate quantile estimates but result in larger, slower sketches.
   """,
+  arguments = """
+    Arguments:
+      * expr - The expression to aggregate into the KLL sketch.
+          An expression that evaluates to a float.
+      * k - Optional. The parameter controlling the size and accuracy of the sketch.
+          An expression that evaluates to an integer between 8 and 65535. Must be a
+          constant. Defaults to 200.
+  """,
   examples = """
     Examples:
       > SELECT LENGTH(kll_sketch_to_string_float(_FUNC_(col))) > 0 FROM VALUES (CAST(1.0 AS FLOAT)), (CAST(2.0 AS FLOAT)), (CAST(3.0 AS FLOAT)), (CAST(4.0 AS FLOAT)), (CAST(5.0 AS FLOAT)) tab(col);
@@ -245,6 +264,8 @@ case class KllSketchAggFloat(
     if (kExpr.isDefined) baseTypes :+ IntegerType else baseTypes
   }
   override def nullable: Boolean = false
+  override def defaultResult: Option[Literal] =
+    Option(Literal.create(eval(createAggregationBuffer()), dataType))
   override def prettyName: String = "kll_sketch_agg_float"
 
   override def checkInputDataTypes(): TypeCheckResult = {
@@ -337,6 +358,14 @@ case class KllSketchAggFloat(
       The optional k parameter controls the size and accuracy of the sketch (default 200, range 8-65535).
       Larger k values provide more accurate quantile estimates but result in larger, slower sketches.
   """,
+  arguments = """
+    Arguments:
+      * expr - The expression to aggregate into the KLL sketch.
+          An expression that evaluates to a float or double.
+      * k - Optional. The parameter controlling the size and accuracy of the sketch.
+          An expression that evaluates to an integer between 8 and 65535. Must be a
+          constant. Defaults to 200.
+  """,
   examples = """
     Examples:
       > SELECT LENGTH(kll_sketch_to_string_double(_FUNC_(col))) > 0 FROM VALUES (CAST(1.0 AS DOUBLE)), (CAST(2.0 AS DOUBLE)), (CAST(3.0 AS DOUBLE)), (CAST(4.0 AS DOUBLE)), (CAST(5.0 AS DOUBLE)) tab(col);
@@ -381,6 +410,8 @@ case class KllSketchAggDouble(
     if (kExpr.isDefined) baseTypes :+ IntegerType else baseTypes
   }
   override def nullable: Boolean = false
+  override def defaultResult: Option[Literal] =
+    Option(Literal.create(eval(createAggregationBuffer()), dataType))
   override def prettyName: String = "kll_sketch_agg_double"
 
   override def checkInputDataTypes(): TypeCheckResult = {
@@ -462,7 +493,8 @@ case class KllSketchAggDouble(
  * @param kExpr
  *   optional expression for the k parameter from the Apache DataSketches library that controls
  *   the size and accuracy of the sketch. Must be a constant integer between 8 and 65535.
- *   If not specified, the merged sketch adopts the k value from the first input sketch.
+ *   If not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+ *   inputs if every one is empty, 200 with no non-NULL input).
  *   If specified, the value is used to initialize the aggregation buffer. The merge operation
  *   can handle input sketches with different k values. Larger k values provide more accurate
  *   estimates but result in larger, slower sketches.
@@ -477,7 +509,18 @@ case class KllSketchAggDouble(
     _FUNC_(expr[, k]) - Merges binary KllLongsSketch representations and returns the merged sketch.
       The input expression should contain binary sketch representations (e.g., from kll_sketch_agg_bigint).
       The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-      If k is not specified, the merged sketch adopts the k value from the first input sketch.
+      If k is not specified, the merged sketch takes the smallest k among the non-empty inputs
+      (all inputs if every one is empty, 200 with no non-NULL input).
+      Without k, a small sketch that never compacted can lower the k, so the result can be less
+      exact than the larger input. Pass k to keep a larger k.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The expression to merge into the KLL sketch.
+          An expression that evaluates to a binary KLL sketch representation.
+      * k - Optional. The parameter controlling the size and accuracy of the merged
+          sketch. An expression that evaluates to an integer between 8 and 65535. Must be
+          a constant. Defaults to the k described above.
   """,
   examples = """
     Examples:
@@ -485,13 +528,14 @@ case class KllSketchAggDouble(
        6
   """,
   group = "agg_funcs",
-  since = "4.1.0")
+  since = "4.1.2")
 // scalastyle:on line.size.limit
 case class KllMergeAggBigint(
     child: Expression,
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
-    override val inputAggBufferOffset: Int = 0)
+    override val inputAggBufferOffset: Int = 0,
+    legacyFirstInputK: Boolean = SQLConf.get.legacyKllMergeAggFirstInputK)
     extends KllMergeAggBase[KllLongsSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -535,7 +579,8 @@ case class KllMergeAggBigint(
  * @param kExpr
  *   optional expression for the k parameter from the Apache DataSketches library that controls
  *   the size and accuracy of the sketch. Must be a constant integer between 8 and 65535.
- *   If not specified, the merged sketch adopts the k value from the first input sketch.
+ *   If not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+ *   inputs if every one is empty, 200 with no non-NULL input).
  *   If specified, the value is used to initialize the aggregation buffer. The merge operation
  *   can handle input sketches with different k values. Larger k values provide more accurate
  *   estimates but result in larger, slower sketches.
@@ -550,7 +595,18 @@ case class KllMergeAggBigint(
     _FUNC_(expr[, k]) - Merges binary KllFloatsSketch representations and returns the merged sketch.
       The input expression should contain binary sketch representations (e.g., from kll_sketch_agg_float).
       The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-      If k is not specified, the merged sketch adopts the k value from the first input sketch.
+      If k is not specified, the merged sketch takes the smallest k among the non-empty inputs
+      (all inputs if every one is empty, 200 with no non-NULL input).
+      Without k, a small sketch that never compacted can lower the k, so the result can be less
+      exact than the larger input. Pass k to keep a larger k.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The expression to merge into the KLL sketch.
+          An expression that evaluates to a binary KLL sketch representation.
+      * k - Optional. The parameter controlling the size and accuracy of the merged
+          sketch. An expression that evaluates to an integer between 8 and 65535. Must be
+          a constant. Defaults to the k described above.
   """,
   examples = """
     Examples:
@@ -558,13 +614,14 @@ case class KllMergeAggBigint(
        6
   """,
   group = "agg_funcs",
-  since = "4.1.0")
+  since = "4.1.2")
 // scalastyle:on line.size.limit
 case class KllMergeAggFloat(
     child: Expression,
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
-    override val inputAggBufferOffset: Int = 0)
+    override val inputAggBufferOffset: Int = 0,
+    legacyFirstInputK: Boolean = SQLConf.get.legacyKllMergeAggFirstInputK)
     extends KllMergeAggBase[KllFloatsSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -608,7 +665,8 @@ case class KllMergeAggFloat(
  * @param kExpr
  *   optional expression for the k parameter from the Apache DataSketches library that controls
  *   the size and accuracy of the sketch. Must be a constant integer between 8 and 65535.
- *   If not specified, the merged sketch adopts the k value from the first input sketch.
+ *   If not specified, the merged sketch takes the smallest k among the non-empty inputs (all
+ *   inputs if every one is empty, 200 with no non-NULL input).
  *   If specified, the value is used to initialize the aggregation buffer. The merge operation
  *   can handle input sketches with different k values. Larger k values provide more accurate
  *   estimates but result in larger, slower sketches.
@@ -623,7 +681,18 @@ case class KllMergeAggFloat(
     _FUNC_(expr[, k]) - Merges binary KllDoublesSketch representations and returns the merged sketch.
       The input expression should contain binary sketch representations (e.g., from kll_sketch_agg_double).
       The optional k parameter controls the size and accuracy of the merged sketch (range 8-65535).
-      If k is not specified, the merged sketch adopts the k value from the first input sketch.
+      If k is not specified, the merged sketch takes the smallest k among the non-empty inputs
+      (all inputs if every one is empty, 200 with no non-NULL input).
+      Without k, a small sketch that never compacted can lower the k, so the result can be less
+      exact than the larger input. Pass k to keep a larger k.
+  """,
+  arguments = """
+    Arguments:
+      * expr - The expression to merge into the KLL sketch.
+          An expression that evaluates to a binary KLL sketch representation.
+      * k - Optional. The parameter controlling the size and accuracy of the merged
+          sketch. An expression that evaluates to an integer between 8 and 65535. Must be
+          a constant. Defaults to the k described above.
   """,
   examples = """
     Examples:
@@ -631,13 +700,14 @@ case class KllMergeAggFloat(
        6
   """,
   group = "agg_funcs",
-  since = "4.1.0")
+  since = "4.1.2")
 // scalastyle:on line.size.limit
 case class KllMergeAggDouble(
     child: Expression,
     kExpr: Option[Expression] = None,
     override val mutableAggBufferOffset: Int = 0,
-    override val inputAggBufferOffset: Int = 0)
+    override val inputAggBufferOffset: Int = 0,
+    legacyFirstInputK: Boolean = SQLConf.get.legacyKllMergeAggFirstInputK)
     extends KllMergeAggBase[KllDoublesSketch] {
   def this(child: Expression) = this(child, None, 0, 0)
   def this(child: Expression, kExpr: Expression) = this(child, Some(kExpr), 0, 0)
@@ -681,6 +751,12 @@ abstract class KllMergeAggBase[T <: KllSketch]
 
   def child: Expression
 
+  def legacyFirstInputK: Boolean
+
+  // Leaves out `legacyFirstInputK`, so plan strings do not change.
+  override protected def stringArgs: Iterator[Any] =
+    Iterator(child, kExpr, mutableAggBufferOffset, inputAggBufferOffset)
+
   // Abstract factory methods for sketch-specific instantiation
   protected def newHeapInstance(k: Int): T
   protected def wrapSketch(bytes: Array[Byte]): T
@@ -699,6 +775,9 @@ abstract class KllMergeAggBase[T <: KllSketch]
 
   override def nullable: Boolean = false
 
+  override def defaultResult: Option[Literal] =
+    Option(Literal.create(eval(createAggregationBuffer()), dataType))
+
   override def checkInputDataTypes(): TypeCheckResult = {
     val defaultCheck = super.checkInputDataTypes()
     if (defaultCheck.isFailure) {
@@ -710,7 +789,8 @@ abstract class KllMergeAggBase[T <: KllSketch]
 
   /**
    * Defer instantiation of the sketch instance until we've deserialized
-   * our first sketch (if kExpr was not provided), and use that sketch's k value.
+   * our first sketch (if kExpr was not provided). That sketch sets the starting k, which
+   * a later input can change with the k rule on.
    *
    * @return None if kExpr was not provided, otherwise Some(sketch with specified k)
    */
@@ -734,10 +814,7 @@ abstract class KllMergeAggBase[T <: KllSketch]
     } else {
       try {
         val sketchBytes = v.asInstanceOf[Array[Byte]]
-        val inputSketch = wrapSketch(sketchBytes)
-        val sketch = sketchOption.getOrElse(newHeapInstance(inputSketch.getK()))
-        sketch.merge(inputSketch)
-        Some(sketch)
+        Some(mergeSketch(sketchOption, wrapSketch(sketchBytes), heapifySketch(sketchBytes)))
       } catch {
         case _: Exception =>
           throw QueryExecutionErrors.kllInvalidInputSketchBuffer(prettyName)
@@ -745,13 +822,34 @@ abstract class KllMergeAggBase[T <: KllSketch]
     }
   }
 
+  /**
+   * Merges the buffer and `input` and returns the result. `heapInput` is a heap copy of
+   * `input` in update, and `input` itself in merge, which is then modified.
+   */
+  private def mergeSketch(sketchOption: Option[T], input: T, heapInput: => T): T =
+    sketchOption match {
+      // A merge keeps the k of its target, so the buffer goes into the input when the input wins.
+      case Some(buffer) if kExpr.isEmpty && !legacyFirstInputK && inputWins(buffer, input) =>
+        val sketch = heapInput
+        sketch.merge(buffer)
+        sketch
+      case _ =>
+        val sketch = sketchOption.getOrElse(newHeapInstance(input.getK()))
+        sketch.merge(input)
+        sketch
+    }
+
+  // A non-empty sketch wins over an empty one, then the smaller k wins.
+  private def inputWins(buffer: T, input: T): Boolean =
+    if (buffer.isEmpty() != input.isEmpty()) buffer.isEmpty() else input.getK() < buffer.getK()
+
   /** Merges an input sketch into the current aggregation buffer. */
   override def merge(updateBufferOption: Option[T], inputOption: Option[T]): Option[T] = {
     (updateBufferOption, inputOption) match {
-      case (Some(updateBuffer), Some(input)) =>
+      case (Some(_), Some(input)) =>
         try {
-          updateBuffer.merge(input)
-          Some(updateBuffer)
+          // The result can be `input` itself, as in the `(None, Some(_))` case.
+          Some(mergeSketch(updateBufferOption, input, input))
         } catch {
           case _: Exception =>
             throw QueryExecutionErrors.kllInvalidInputSketchBuffer(prettyName)
@@ -774,6 +872,9 @@ abstract class KllMergeAggBase[T <: KllSketch]
   override def serialize(sketchOption: Option[T]): Array[Byte] = {
     sketchOption match {
       case Some(sketch) => toByteArray(sketch)
+      // Zero bytes deserialize as no input, also in released versions. So a partition without
+      // input sketches does not add an empty sketch with the default k to the final merge.
+      case None if kExpr.isEmpty && !legacyFirstInputK => Array.emptyByteArray
       case None => toByteArray(newHeapInstance(kValue))
     }
   }

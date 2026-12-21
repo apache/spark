@@ -17,24 +17,33 @@
 
 package org.apache.spark.sql.connect.pipelines
 
-import scala.collection.Seq
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import com.google.protobuf.Descriptors.FieldDescriptor
+import com.google.protobuf.Message
 import io.grpc.stub.StreamObserver
 
+import org.apache.spark.SparkException
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.{ExecutePlanResponse, PipelineCommandResult, Relation, ResolvedIdentifier}
+import org.apache.spark.connect.proto.PipelineCommand.DefineFlow.AutoCdcFlowDetails
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.internal.LogKeys.{CATALOG_NAME, COMMAND, DATABASE_NAME}
+import org.apache.spark.sql.{AnalysisException, Column}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.plans.logical.{Command, CreateNamespace, CreateTable, CreateTableAsSelect, CreateView, DescribeRelation, DescribeTablePartition, DropView, InsertIntoStatement, LogicalPlan, RenameTable, ShowColumns, ShowCreateTable, ShowFunctions, ShowTableProperties, ShowTables, ShowViews}
+import org.apache.spark.sql.catalyst.analysis.{OptionalReferences, PlanWithUnresolvedIdentifier, UnresolvedAttribute, UnresolvedExecuteImmediate, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.plans.logical.{Command, CreateNamespace, CreateTable, CreateTableAsSelect, CreateView, DescribeRelation, DescribeTablePartition, DropView, ExecutableDuringAnalysis, InsertIntoDir, InsertIntoStatement, LogicalPlan, RenameTable, ShowColumns, ShowCreateTable, ShowFunctions, ShowTableProperties, ShowTables, ShowViews, Union, UnresolvedInsert, UnresolvedWith}
+import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.service.SessionHolder
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.{ShowCatalogsCommand, ShowNamespacesCommand}
 import org.apache.spark.sql.pipelines.Language.Python
+import org.apache.spark.sql.pipelines.autocdc.{ChangeArgs, ColumnSelection, ScdType, UnqualifiedColumnName}
 import org.apache.spark.sql.pipelines.common.RunState.{CANCELED, FAILED}
-import org.apache.spark.sql.pipelines.graph.{AllTables, FlowAnalysis, GraphIdentifierManager, GraphRegistrationContext, IdentifierHelper, NoTables, PipelineUpdateContextImpl, QueryContext, QueryOrigin, QueryOriginType, Sink, SinkImpl, SomeTables, SqlGraphRegistrationContext, Table, TableFilter, TemporaryView, UnresolvedFlow}
+import org.apache.spark.sql.pipelines.graph.{AllTables, AutoCdcFlow, FlowAnalysis, GraphIdentifierManager, GraphRegistrationContext, IdentifierHelper, NoTables, PipelineUpdateContextImpl, QueryContext, QueryOrigin, QueryOriginType, Sink, SinkImpl, SomeTables, SqlGraphRegistrationContext, Table, TableFilter, TemporaryView, UntypedFlow}
 import org.apache.spark.sql.pipelines.logging.{PipelineEvent, RunProgress}
 import org.apache.spark.sql.types.StructType
 
@@ -49,9 +58,13 @@ private[connect] object PipelinesHandler extends Logging {
    *   Command to be handled
    * @param responseObserver
    *   The response observer where the response will be sent
-   * @param transformRelationFunc
-   *   Function used to convert a relation to a LogicalPlan. This is used when determining the
-   *   LogicalPlan that a flow returns.
+   * @param transformFlowRelationFunc
+   *   Function used to convert the relation that a flow returns to a LogicalPlan, given the plans
+   *   of the DataFrames cached on the server that the relation refers to, by their ID, and a
+   *   function that resolves the reads of datasets in a plan. It is called when the flow is
+   *   analyzed.
+   * @param transformExpressionFunc
+   *   Function used to convert a proto expression to a Catalyst expression.
    * @return
    *   The response after handling the command
    */
@@ -59,7 +72,11 @@ private[connect] object PipelinesHandler extends Logging {
       sessionHolder: SessionHolder,
       cmd: proto.PipelineCommand,
       responseObserver: StreamObserver[ExecutePlanResponse],
-      transformRelationFunc: Relation => LogicalPlan): PipelineCommandResult = {
+      transformFlowRelationFunc: (
+          Relation,
+          Map[String, LogicalPlan],
+          LogicalPlan => LogicalPlan) => LogicalPlan,
+      transformExpressionFunc: proto.Expression => Expression): PipelineCommandResult = {
     // Currently most commands do not include any information in the response. We just send back
     // an empty response to the client to indicate that the command was handled successfully
     val defaultResponse = PipelineCommandResult.getDefaultInstance
@@ -75,12 +92,12 @@ private[connect] object PipelinesHandler extends Logging {
               .build())
           .build()
       case proto.PipelineCommand.CommandTypeCase.DROP_DATAFLOW_GRAPH =>
-        logInfo(s"Drop pipeline cmd received: $cmd")
+        logInfo(log"Drop pipeline cmd received: ${MDC(COMMAND, cmd)}")
         sessionHolder.dataflowGraphRegistry
           .dropDataflowGraph(cmd.getDropDataflowGraph.getDataflowGraphId)
         defaultResponse
       case proto.PipelineCommand.CommandTypeCase.DEFINE_OUTPUT =>
-        logInfo(s"Define pipelines output cmd received: $cmd")
+        logInfo(log"Define pipelines output cmd received: ${MDC(COMMAND, cmd)}")
         val resolvedDataset =
           defineOutput(cmd.getDefineOutput, sessionHolder)
         val identifierBuilder = ResolvedIdentifier.newBuilder()
@@ -97,9 +114,13 @@ private[connect] object PipelinesHandler extends Logging {
               .build())
           .build()
       case proto.PipelineCommand.CommandTypeCase.DEFINE_FLOW =>
-        logInfo(s"Define pipelines flow cmd received: $cmd")
+        logInfo(log"Define pipelines flow cmd received: ${MDC(COMMAND, cmd)}")
         val resolvedFlow =
-          defineFlow(cmd.getDefineFlow, transformRelationFunc, sessionHolder)
+          defineFlow(
+            cmd.getDefineFlow,
+            transformFlowRelationFunc,
+            transformExpressionFunc,
+            sessionHolder)
         val identifierBuilder = ResolvedIdentifier.newBuilder()
         resolvedFlow.catalog.foreach(identifierBuilder.setCatalogName)
         resolvedFlow.database.foreach { ns =>
@@ -116,11 +137,11 @@ private[connect] object PipelinesHandler extends Logging {
               .build())
           .build()
       case proto.PipelineCommand.CommandTypeCase.START_RUN =>
-        logInfo(s"Start pipeline cmd received: $cmd")
+        logInfo(log"Start pipeline cmd received: ${MDC(COMMAND, cmd)}")
         startRun(cmd.getStartRun, responseObserver, sessionHolder)
         defaultResponse
       case proto.PipelineCommand.CommandTypeCase.DEFINE_SQL_GRAPH_ELEMENTS =>
-        logInfo(s"Register sql datasets cmd received: $cmd")
+        logInfo(log"Register sql datasets cmd received: ${MDC(COMMAND, cmd)}")
         defineSqlGraphElements(cmd.getDefineSqlGraphElements, sessionHolder)
         defaultResponse
       case other => throw new UnsupportedOperationException(s"$other not supported")
@@ -138,6 +159,19 @@ private[connect] object PipelinesHandler extends Logging {
    * set of read-only operations (e.g., SHOW, DESCRIBE).
    */
   def blockUnsupportedSqlCommand(queryPlan: LogicalPlan): Unit = {
+    queryPlan match {
+      // The parser can leave a statement named by an IDENTIFIER clause, such as
+      // IDENTIFIER('a' || 'b'), unbuilt until analysis evaluates the clause. Build the statement
+      // with a placeholder name and check it instead.
+      case p: PlanWithUnresolvedIdentifier =>
+        blockUnsupportedSqlCommand(p.planBuilder(Seq("placeholder"), p.children))
+      // The parser puts a DML statement with a CTE prefix, such as WITH ... INSERT INTO ..., under
+      // UnresolvedWith and builds a multi-insert, FROM ... INSERT ... INSERT ..., as a Union of
+      // its INSERTs. Check the statements under them.
+      case w: UnresolvedWith => blockUnsupportedSqlCommand(w.child)
+      case u: Union => u.children.foreach(blockUnsupportedSqlCommand)
+      case _ =>
+    }
     val allowlistedCommands = Set(
       classOf[DescribeRelation],
       classOf[DescribeTablePartition],
@@ -156,11 +190,17 @@ private[connect] object PipelinesHandler extends Logging {
       // Disable all [[Command]] except the ones that are explicitly allowlisted
       // in "allowlistedCommands".
       queryPlan.isInstanceOf[Command] ||
+      // EXECUTE IMMEDIATE runs a SQL string that is parsed only during analysis, and CALL runs a
+      // procedure during analysis.
+      queryPlan.isInstanceOf[UnresolvedExecuteImmediate] ||
+      queryPlan.isInstanceOf[ExecutableDuringAnalysis] ||
       // Following commands are not subclasses of [[Command]] but have side effects.
       queryPlan.isInstanceOf[CreateTableAsSelect] ||
       queryPlan.isInstanceOf[CreateTable] ||
       queryPlan.isInstanceOf[CreateView] ||
       queryPlan.isInstanceOf[InsertIntoStatement] ||
+      queryPlan.isInstanceOf[UnresolvedInsert] ||
+      queryPlan.isInstanceOf[InsertIntoDir] ||
       queryPlan.isInstanceOf[RenameTable] ||
       queryPlan.isInstanceOf[CreateNamespace] ||
       queryPlan.isInstanceOf[DropView]
@@ -180,8 +220,8 @@ private[connect] object PipelinesHandler extends Logging {
       .getOrElse {
         val currentCatalog = sessionHolder.session.catalog.currentCatalog()
         logInfo(
-          "No default catalog was supplied. " +
-            s"Falling back to the current catalog: $currentCatalog.")
+          log"No default catalog was supplied. " +
+            log"Falling back to the current catalog: ${MDC(CATALOG_NAME, currentCatalog)}.")
         currentCatalog
       }
 
@@ -190,8 +230,8 @@ private[connect] object PipelinesHandler extends Logging {
       .getOrElse {
         val currentDatabase = sessionHolder.session.catalog.currentDatabase
         logInfo(
-          "No default database was supplied. " +
-            s"Falling back to the current database: $currentDatabase.")
+          log"No default database was supplied. " +
+            log"Falling back to the current database: ${MDC(DATABASE_NAME, currentDatabase)}.")
         currentDatabase
       }
 
@@ -265,7 +305,7 @@ private[connect] object PipelinesHandler extends Logging {
                 output.getSourceCodeLocation.getLineNumber),
               objectType = Option(QueryOriginType.Table.toString),
               objectName = Option(qualifiedIdentifier.unquotedString),
-              language = Option(Python())),
+              language = Some(Python)),
             format = Option.when(tableDetails.hasFormat)(tableDetails.getFormat),
             normalizedPath = None,
             isStreamingTable = output.getOutputType == proto.OutputType.TABLE))
@@ -285,7 +325,7 @@ private[connect] object PipelinesHandler extends Logging {
                 output.getSourceCodeLocation.getLineNumber),
               objectType = Some(QueryOriginType.View.toString),
               objectName = Option(viewIdentifier.unquotedString),
-              language = Some(Python())),
+              language = Some(Python)),
             properties = Map.empty,
             sqlText = None))
         viewIdentifier
@@ -305,16 +345,39 @@ private[connect] object PipelinesHandler extends Logging {
                 output.getSourceCodeLocation.getLineNumber),
               objectType = Option(QueryOriginType.Sink.toString),
               objectName = Option(identifier.unquotedString),
-              language = Some(Python()))))
+              language = Some(Python))))
         identifier
       case _ =>
         throw new IllegalArgumentException(s"Unknown output type: ${output.getOutputType}")
     }
   }
 
+  /**
+   * Returns the IDs of the DataFrames cached on the server, such as checkpoints, that `message`
+   * refers to with a [[proto.CachedRemoteRelation]], at any depth.
+   */
+  private def cachedRemoteRelationIds(message: Message): Set[String] = message match {
+    case cached: proto.CachedRemoteRelation => Set(cached.getRelationId)
+    case _ =>
+      message.getAllFields.asScala.iterator.flatMap {
+        case (field, value) if field.getJavaType == FieldDescriptor.JavaType.MESSAGE =>
+          val values = if (field.isRepeated) {
+            value.asInstanceOf[java.util.List[Message]].asScala
+          } else {
+            Seq(value.asInstanceOf[Message])
+          }
+          values.flatMap(cachedRemoteRelationIds)
+        case _ => Nil
+      }.toSet
+  }
+
   private def defineFlow(
       flow: proto.PipelineCommand.DefineFlow,
-      transformRelationFunc: Relation => LogicalPlan,
+      transformFlowRelationFunc: (
+          Relation,
+          Map[String, LogicalPlan],
+          LogicalPlan => LogicalPlan) => LogicalPlan,
+      transformExpressionFunc: proto.Expression => Expression,
       sessionHolder: SessionHolder): TableIdentifier = {
     if (flow.hasOnce) {
       throw new AnalysisException(
@@ -367,26 +430,208 @@ private[connect] object PipelinesHandler extends Logging {
         }
       }
 
-    val relationFlowDetails = flow.getRelationFlowDetails
-    graphElementRegistry.registerFlow(
-      UnresolvedFlow(
-        identifier = flowIdentifier,
-        destinationIdentifier = destinationIdentifier,
-        func = FlowAnalysis.createFlowFunctionFromLogicalPlan(
-          transformRelationFunc(relationFlowDetails.getRelation)),
-        sqlConf = flow.getSqlConfMap.asScala.toMap,
-        once = false,
-        queryContext = QueryContext(Option(defaultCatalog), Option(defaultDatabase)),
-        origin = QueryOrigin(
-          filePath = Option.when(flow.getSourceCodeLocation.hasFileName)(
-            flow.getSourceCodeLocation.getFileName),
-          line = Option.when(flow.getSourceCodeLocation.hasLineNumber)(
-            flow.getSourceCodeLocation.getLineNumber),
-          objectType = Some(QueryOriginType.Flow.toString),
-          objectName = Option(flowIdentifier.unquotedString),
-          language = Some(Python()))))
+    flow.getDetailsCase match {
+      case proto.PipelineCommand.DefineFlow.DetailsCase.RELATION_FLOW_DETAILS =>
+        val relation = flow.getRelationFlowDetails.getRelation
+        // The plans of the cached DataFrames are taken now, as the client may release them on the
+        // server before the flow is analyzed.
+        val cachedRelations = cachedRemoteRelationIds(relation).map { id =>
+          id -> sessionHolder.getDataFrameOrThrow(id).logicalPlan
+        }.toMap
+        graphElementRegistry.registerFlow(
+          UntypedFlow(
+            identifier = flowIdentifier,
+            destinationIdentifier = destinationIdentifier,
+            // The relation is transformed when the flow is analyzed rather than now, so that the
+            // datasets it reads are resolved against the pipeline, also by the transformations
+            // that analyze their input.
+            func = FlowAnalysis.createFlowFunctionFromPlanBuilder(resolveReads =>
+              transformFlowRelationFunc(relation, cachedRelations, resolveReads)),
+            sqlConf = flow.getSqlConfMap.asScala.toMap,
+            once = false,
+            queryContext = QueryContext(Option(defaultCatalog), Option(defaultDatabase)),
+            origin = flowOrigin(flow, flowIdentifier)))
+      case proto.PipelineCommand.DefineFlow.DetailsCase.AUTO_CDC_FLOW_DETAILS =>
+        graphElementRegistry.registerFlow(
+          buildAutoCdcFlow(
+            autoCdcDetails = flow.getAutoCdcFlowDetails,
+            flow = flow,
+            flowIdentifier = flowIdentifier,
+            destinationIdentifier = destinationIdentifier,
+            defaultCatalog = defaultCatalog,
+            defaultDatabase = defaultDatabase,
+            sessionHolder = sessionHolder,
+            transformExpressionFunc = transformExpressionFunc))
+      case other =>
+        throw new UnsupportedOperationException(s"Unsupported DefineFlow details case: $other")
+    }
     flowIdentifier
   }
+
+  /**
+   * Build an [[AutoCdcFlow]] from the proto-supplied AutoCDC flow details.
+   *
+   * The flow's source expression is encoded by the Python client as a streaming-table name; we
+   * model that on the server side as a streaming [[UnresolvedRelation]] so that pipelines flow
+   * analysis (which already handles `STREAM(t)` references) can resolve it against the rest of
+   * the dataflow graph.
+   */
+  private def buildAutoCdcFlow(
+      autoCdcDetails: AutoCdcFlowDetails,
+      flow: proto.PipelineCommand.DefineFlow,
+      flowIdentifier: TableIdentifier,
+      destinationIdentifier: TableIdentifier,
+      defaultCatalog: String,
+      defaultDatabase: String,
+      sessionHolder: SessionHolder,
+      transformExpressionFunc: proto.Expression => Expression): AutoCdcFlow = {
+    // TODO(SPARK-57092): apply_as_truncates is declared on AutoCdcFlowDetails but is not yet
+    //   honored by the engine; wire it through once SCD1 truncate support lands.
+
+    if (!autoCdcDetails.hasSource) {
+      throw new AnalysisException("AUTOCDC_MISSING_SOURCE", Map.empty)
+    }
+    if (!autoCdcDetails.hasSequenceBy) {
+      throw new AnalysisException("AUTOCDC_MISSING_SEQUENCE_BY", Map.empty)
+    }
+
+    val sourcePlan: LogicalPlan = UnresolvedRelation(
+      multipartIdentifier = GraphIdentifierManager
+        .parseTableIdentifier(name = autoCdcDetails.getSource, spark = sessionHolder.session)
+        .nameParts,
+      isStreaming = true)
+
+    // Like the SQL form of the flow, reject optional references (`x?`): a column that the source
+    // does not have must not silently change which rows the flow deletes, or how it sequences
+    // them. The expressions still carry the markers of the parser.
+    val transformChangeArgument: proto.Expression => Expression = expr => {
+      val expression = transformExpressionFunc(expr)
+      OptionalReferences.unresolvedOptionalReference(expression).foreach { reference =>
+        throw QueryCompilationErrors.optionalReferenceInDmlNotSupportedError(
+          "AUTO CDC",
+          reference.origin)
+      }
+      expression
+    }
+
+    val toColumn: proto.Expression => Column = expr => Column(transformChangeArgument(expr))
+
+    val asUnqualifiedColumnName: proto.Expression => UnqualifiedColumnName = expr =>
+      transformChangeArgument(expr) match {
+        case a: UnresolvedAttribute => UnqualifiedColumnName(a.nameParts)
+        case other =>
+          throw new AnalysisException(
+            "AUTOCDC_NON_COLUMN_IDENTIFIER",
+            Map("expression" -> other.sql))
+      }
+
+    val keys = autoCdcDetails.getKeysList.asScala.toSeq.map(asUnqualifiedColumnName)
+
+    val columnSelection: Option[ColumnSelection] = {
+      val included = autoCdcDetails.getColumnListList.asScala.toSeq
+      val excluded = autoCdcDetails.getExceptColumnListList.asScala.toSeq
+      if (included.nonEmpty && excluded.nonEmpty) {
+        throw new AnalysisException("AUTOCDC_BOTH_COLUMN_LIST_AND_EXCEPT_COLUMN_LIST", Map.empty)
+      } else if (included.nonEmpty) {
+        Some(ColumnSelection.IncludeColumns(included.map(asUnqualifiedColumnName)))
+      } else if (excluded.nonEmpty) {
+        Some(ColumnSelection.ExcludeColumns(excluded.map(asUnqualifiedColumnName)))
+      } else {
+        None
+      }
+    }
+
+    // Get user specified SCD type, or default to SCD1 if unspecified.
+    val scdType: ScdType = autoCdcDetails.getStoredAsScdType match {
+      case proto.PipelineCommand.DefineFlow.SCDType.SCD_TYPE_1 |
+          proto.PipelineCommand.DefineFlow.SCDType.SCD_TYPE_UNSPECIFIED =>
+        ScdType.Type1
+      case proto.PipelineCommand.DefineFlow.SCDType.SCD_TYPE_2 =>
+        ScdType.Type2
+      case other =>
+        throw new UnsupportedOperationException(s"Unsupported AutoCDC SCD type: $other")
+    }
+
+    // SCD2-only history-tracking column selection. Mirrors the column_list/except_column_list
+    // handling above: at most one side may be non-empty, and an empty selection means "track
+    // every eligible column" (None).
+    val trackHistorySelection: Option[ColumnSelection] = {
+      val included = autoCdcDetails.getTrackHistoryColumnListList.asScala.toSeq
+      val excluded = autoCdcDetails.getTrackHistoryExceptColumnListList.asScala.toSeq
+      if (included.nonEmpty && excluded.nonEmpty) {
+        throw new AnalysisException(
+          "AUTOCDC_BOTH_TRACK_HISTORY_COLUMN_LIST_AND_EXCEPT_COLUMN_LIST",
+          Map.empty)
+      } else if (included.nonEmpty) {
+        Some(ColumnSelection.IncludeColumns(included.map(asUnqualifiedColumnName)))
+      } else if (excluded.nonEmpty) {
+        Some(ColumnSelection.ExcludeColumns(excluded.map(asUnqualifiedColumnName)))
+      } else {
+        None
+      }
+    }
+
+    // History-tracking columns only make sense under SCD2. The Python client rejects this
+    // client-side, but a raw Connect client can still send it, so mirror the check here to
+    // surface a clean user-facing error rather than the internal error the [[ChangeArgs]]
+    // guard would otherwise raise.
+    if (scdType != ScdType.Type2 && trackHistorySelection.isDefined) {
+      throw new AnalysisException("AUTOCDC_TRACK_HISTORY_REQUIRES_SCD2", Map.empty)
+    }
+
+    // Ignore-null (partial update) selection. The three inputs are mutually exclusive:
+    // ignore_null_updates (all columns), ignore_null_updates_column_list (an include list), and
+    // ignore_null_updates_except_column_list (an except list). "All columns" is represented as an
+    // ExcludeColumns selection with an empty list; this cannot be expressed via the repeated
+    // except field alone (an empty repeated field is indistinguishable from an unset one), which
+    // is why the dedicated boolean exists.
+    val ignoreNullSelection: Option[ColumnSelection] = {
+      val all = autoCdcDetails.getIgnoreNullUpdates
+      val included = autoCdcDetails.getIgnoreNullUpdatesColumnListList.asScala.toSeq
+      val excluded = autoCdcDetails.getIgnoreNullUpdatesExceptColumnListList.asScala.toSeq
+      if (Seq(all, included.nonEmpty, excluded.nonEmpty).count(identity) > 1) {
+        throw new AnalysisException("AUTOCDC_CONFLICTING_IGNORE_NULL_UPDATES_OPTIONS", Map.empty)
+      } else if (all) {
+        Some(ColumnSelection.ExcludeColumns(Seq.empty))
+      } else if (included.nonEmpty) {
+        Some(ColumnSelection.IncludeColumns(included.map(asUnqualifiedColumnName)))
+      } else if (excluded.nonEmpty) {
+        Some(ColumnSelection.ExcludeColumns(excluded.map(asUnqualifiedColumnName)))
+      } else {
+        None
+      }
+    }
+
+    val changeArgs = ChangeArgs(
+      keys = keys,
+      sequencing = toColumn(autoCdcDetails.getSequenceBy),
+      storedAsScdType = scdType,
+      deleteCondition =
+        Option.when(autoCdcDetails.hasApplyAsDeletes)(toColumn(autoCdcDetails.getApplyAsDeletes)),
+      columnSelection = columnSelection,
+      trackHistorySelection = trackHistorySelection,
+      ignoreNullSelection = ignoreNullSelection)
+
+    AutoCdcFlow(
+      identifier = flowIdentifier,
+      destinationIdentifier = destinationIdentifier,
+      func = FlowAnalysis.createFlowFunctionFromLogicalPlan(sourcePlan),
+      sqlConf = flow.getSqlConfMap.asScala.toMap,
+      queryContext = QueryContext(Option(defaultCatalog), Option(defaultDatabase)),
+      origin = flowOrigin(flow, flowIdentifier),
+      changeArgs = changeArgs)
+  }
+
+  private def flowOrigin(
+      flow: proto.PipelineCommand.DefineFlow,
+      flowIdentifier: TableIdentifier): QueryOrigin = QueryOrigin(
+    filePath =
+      Option.when(flow.getSourceCodeLocation.hasFileName)(flow.getSourceCodeLocation.getFileName),
+    line = Option.when(flow.getSourceCodeLocation.hasLineNumber)(
+      flow.getSourceCodeLocation.getLineNumber),
+    objectType = Some(QueryOriginType.Flow.toString),
+    objectName = Option(flowIdentifier.unquotedString),
+    language = Some(Python))
 
   private def startRun(
       cmd: proto.PipelineCommand.StartRun,
@@ -441,10 +686,25 @@ private[connect] object PipelinesHandler extends Logging {
 
       // Rethrow any exceptions that caused the pipeline run to fail so that the exception is
       // propagated back to the SC client / CLI.
-      runFailureEvent.foreach { event =>
-        throw event.error.get
-      }
+      runFailureEvent.foreach(throwRunFailure)
     }
+  }
+
+  /**
+   * Rethrows the failure behind a terminal run-failure event so it reaches the Spark Connect
+   * client. Most failures carry the underlying cause (e.g. a flow's QueryExecutionFailure), but
+   * some termination reasons (UnexpectedRunFailure, FailureStoppingFlow) have none. When the
+   * cause is absent, throw a PIPELINE_RUN_FAILED error built from the event message rather than
+   * calling Option.get, which would throw a NoSuchElementException and hide the real failure.
+   * Using PIPELINE_RUN_FAILED instead of INTERNAL_ERROR avoids mislabeling operational failures
+   * as bugs.
+   */
+  private[connect] def throwRunFailure(failureEvent: PipelineEvent): Nothing = {
+    throw failureEvent.error.getOrElse(
+      new SparkException(
+        errorClass = "PIPELINE_RUN_FAILED",
+        messageParameters = Map("message" -> failureEvent.message),
+        cause = null))
   }
 
   /**

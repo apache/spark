@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.python
 
+import java.io.File
+
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Expression, FunctionTableSubqueryArgumentExpression, Literal}
@@ -27,7 +29,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
 
-class PythonUDTFSuite extends SharedSparkSession {
+class PythonUDTFSuite extends SharedSparkSession with PythonPlannerInterruptTestHelper {
 
   import testImplicits._
 
@@ -193,7 +195,7 @@ class PythonUDTFSuite extends SharedSparkSession {
       case RepartitionByExpression(
         _, Project(
           _, SubqueryAlias(
-            _, _: LocalRelation)), _, _) =>
+            _, _: LocalRelation)), _, _, _) =>
       case other =>
         failure(other)
     }
@@ -221,7 +223,7 @@ class PythonUDTFSuite extends SharedSparkSession {
         _, false, RepartitionByExpression(
           _, Project(
             _, SubqueryAlias(
-              _, _: LocalRelation)), _, _), _) =>
+              _, _: LocalRelation)), _, _, _), _) =>
       case other =>
         failure(other)
     }
@@ -410,17 +412,43 @@ class PythonUDTFSuite extends SharedSparkSession {
           |  WITH SINGLE PARTITION
           |  ORDER BY device_id, data_ds)
           |""".stripMargin)),
-      condition = "_LEGACY_ERROR_TEMP_0064",
-      parameters = Map("msg" ->
-        ("The table function call includes a table argument with an invalid " +
-          "partitioning/ordering specification: the ORDER BY clause included multiple " +
-          "expressions without parentheses surrounding them; please add parentheses around these " +
-          "expressions and then retry the query again")),
+      condition = "INVALID_SQL_SYNTAX.INVALID_TABLE_FUNCTION_TABLE_ARGUMENT_PARTITIONING",
+      parameters = Map("clause" -> "ORDER BY"),
       context = ExpectedContext(
         fragment = "TABLE(SELECT 1 AS device_id, 2 AS data_ds)\n  " +
           "WITH SINGLE PARTITION\n  " +
           "ORDER BY device_id, data_ds",
         start = 27,
         stop = 122))
+  }
+
+  test("SPARK-62898: interrupting the planning thread ends a blocked UDTF analyze") {
+    assume(shouldTestPythonUDFs)
+    val script =
+      """
+        |import os
+        |import time
+        |from pyspark.sql.functions import AnalyzeResult
+        |from pyspark.sql.types import IntegerType, StructType
+        |
+        |class BlockingAnalyzeUDTF:
+        |    @staticmethod
+        |    def analyze(marker):
+        |        with open(marker.value, "w") as f:
+        |            f.write(str(os.getpid()))
+        |        time.sleep(60)
+        |        return AnalyzeResult(StructType().add("a", IntegerType()))
+        |
+        |    def eval(self, marker):
+        |        yield 1,
+        |""".stripMargin
+    val udtf = createUserDefinedPythonTableFunction("BlockingAnalyzeUDTF", script, None)
+    spark.udtf.registerPython("blockingAnalyzeUDTF", udtf)
+    withTempDir { dir =>
+      val marker = new File(dir, "analyze-started")
+      checkInterruptEndsPlanning(marker) {
+        sql(s"SELECT * FROM blockingAnalyzeUDTF('${marker.getAbsolutePath}')")
+      }
+    }
   }
 }

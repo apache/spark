@@ -41,11 +41,11 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumnsUtils.CURRENT_DEFAULT_COLUMN_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
-import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogV2Util, Identifier, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogV2Util, Identifier, TableCatalog, TableChange}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces._
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.errors.QueryExecutionErrors.hiveTableWithAnsiIntervalsError
+import org.apache.spark.sql.errors.QueryExecutionErrors.{hiveTableWithAnsiIntervalsError, notNullAssertViolation}
 import org.apache.spark.sql.execution.datasources.{CreateTable, DataSource, DataSourceUtils, FileFormat, HadoopFsRelation, LogicalRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
@@ -381,7 +381,8 @@ case class AlterTableUnsetPropertiesCommand(
 case class AlterTableChangeColumnCommand(
     tableName: TableIdentifier,
     columnName: String,
-    newColumn: StructField) extends LeafRunnableCommand {
+    newColumn: StructField,
+    dropComment: Boolean = false) extends LeafRunnableCommand {
 
   // TODO: support change column name/dataType/metadata/position.
   override def run(sparkSession: SparkSession): Seq[Row] = {
@@ -420,9 +421,15 @@ case class AlterTableChangeColumnCommand(
 
     val newDataSchema = table.dataSchema.fields.map { field =>
       if (field.name == originColumn.name) {
-        // Create a new column from the origin column with the new type and new comment.
-        val withNewTypeAndComment: StructField =
-          addComment(withNewType(field, newColumn.dataType), newColumn.getComment())
+        // Create a new column from the origin column with the new type and new comment. When
+        // `dropComment` is set (COMMENT ON COLUMN ... IS NULL), the comment is removed entirely
+        // rather than kept or set to an empty string.
+        val typedField = withNewType(field, newColumn.dataType)
+        val withNewTypeAndComment: StructField = if (dropComment) {
+          typedField.clearComment()
+        } else {
+          addComment(typedField, newColumn.getComment())
+        }
         // Create a new column from the origin column with the new current default value.
         // The default value is already validated by ResolveSessionCatalog, so we just need
         // to copy the CURRENT_DEFAULT metadata. Note: we preserve the original EXISTS_DEFAULT
@@ -486,6 +493,42 @@ case class AlterTableChangeColumnCommand(
   // are allowed.
   private def canEvolveType(from: StructField, to: StructField): Boolean = {
     DataType.equalsIgnoreCompatibleCollation(from.dataType, to.dataType, checkComplexTypes = false)
+  }
+}
+
+/**
+ * A command to set or remove comments on one or more columns of a table, including nested fields.
+ * Used for the multi-column and nested-field forms of `COMMENT ON TABLE ... COLUMN (...)` on the
+ * session catalog, which the single-column [[AlterTableChangeColumnCommand]] cannot express. Only
+ * `UpdateColumnComment` changes are expected here; the comments are applied to the data schema via
+ * [[CatalogV2Util.applySchemaChanges]].
+ */
+case class AlterTableChangeColumnCommentsCommand(
+    tableName: TableIdentifier,
+    changes: Seq[TableChange]) extends LeafRunnableCommand {
+
+  override def run(sparkSession: SparkSession): Seq[Row] = {
+    val catalog = sparkSession.sessionState.catalog
+    catalog.refreshTable(tableName)
+    val table = catalog.getTableRawMetadata(tableName)
+    val resolver = sparkSession.sessionState.conf.resolver
+    DDLUtils.verifyAlterTableType(catalog, table, isView = false)
+
+    // Comments on partition columns are not supported by this path.
+    changes.foreach {
+      case c: TableChange.UpdateColumnComment =>
+        val topLevel = c.fieldNames.head
+        if (table.partitionColumnNames.exists(resolver(topLevel, _))) {
+          throw QueryCompilationErrors.cannotAlterPartitionColumn(table.qualifiedName, topLevel)
+        }
+      case _ =>
+    }
+
+    val newDataSchema = CatalogV2Util.applySchemaChanges(
+      table.dataSchema, changes, table.provider, "ALTER TABLE")
+    catalog.alterTableDataSchema(tableName, newDataSchema)
+
+    Seq.empty[Row]
   }
 }
 
@@ -568,13 +611,25 @@ case class AlterTableAddPartitionCommand(
       CatalogTablePartition(normalizedSpec, table.storage.copy(
         locationUri = location.map(CatalogUtils.stringToURI)))
     }
+    DDLUtils.verifyNotNullPartitionColumns(
+      sparkSession, table, parts.flatMap(_.spec.collect {
+        case (k, null | ExternalCatalogUtils.DEFAULT_PARTITION_NAME) => k
+      }).toSet)
 
     // Hive metastore may not have enough memory to handle millions of partitions in single RPC.
     // Also the request to metastore times out when adding lot of partitions in one shot.
     // we should split them into smaller batches
     val batchSize = sparkSession.sessionState.conf.getConf(SQLConf.ADD_PARTITION_BATCH_SIZE)
+    var added = false
     parts.iterator.grouped(batchSize).foreach { batch =>
-      catalog.createPartitions(table.identifier, batch, ignoreIfExists = ifNotExists)
+      try {
+        catalog.createPartitions(table.identifier, batch, ignoreIfExists = ifNotExists)
+      } catch {
+        case NonFatal(e) if added =>
+          DDLUtils.tryRefreshTable(sparkSession, table.identifier.quotedString)
+          throw e
+      }
+      added = true
     }
 
     sparkSession.catalog.refreshTable(table.identifier.quotedString)
@@ -626,6 +681,10 @@ case class AlterTableRenamePartitionCommand(
       table.partitionSchema,
       table.identifier.quotedString,
       sparkSession.sessionState.conf.resolver)
+    DDLUtils.verifyNotNullPartitionColumns(
+      sparkSession, table, normalizedNewPartition.collect {
+        case (k, null | ExternalCatalogUtils.DEFAULT_PARTITION_NAME) => k
+      }.toSet)
 
     catalog.renamePartitions(
       tableName, Seq(normalizedOldPartition), Seq(normalizedNewPartition))
@@ -744,45 +803,56 @@ case class RepairTableCommand(
       dropPartitions(catalog, fs)
     } else 0
     val addedAmount = if (enableAddPartitions) {
-      val threshold = spark.sparkContext.conf.get(RDD_PARALLEL_LISTING_THRESHOLD)
-      val pathFilter = getPathFilter(hadoopConf)
+      try {
+        val threshold = spark.sparkContext.conf.get(RDD_PARALLEL_LISTING_THRESHOLD)
+        val pathFilter = getPathFilter(hadoopConf)
 
-      val evalPool = ThreadUtils.newForkJoinPool("RepairTableCommand", 8)
-      val partitionSpecsAndLocs: Seq[(TablePartitionSpec, Path)] =
-        try {
-          scanPartitions(spark, fs, pathFilter, root, Map(), table.partitionColumnNames, threshold,
-            spark.sessionState.conf.resolver, new ForkJoinTaskSupport(evalPool))
-        } finally {
-          evalPool.shutdown()
+        val evalPool = ThreadUtils.newForkJoinPool("RepairTableCommand", 8)
+        val partitionSpecsAndLocs: Seq[(TablePartitionSpec, Path)] =
+          try {
+            scanPartitions(spark, fs, pathFilter, root, Map(), table.partitionColumnNames,
+              threshold, spark.sessionState.conf.resolver, new ForkJoinTaskSupport(evalPool))
+          } finally {
+            evalPool.shutdown()
+          }
+        val notNullColumns = table.partitionSchema.filterNot(_.nullable).map(_.name).toSet
+        val nullValueColumns = partitionSpecsAndLocs.flatMap { case (spec, _) =>
+          val columns = spec.collect {
+            case (k, ExternalCatalogUtils.DEFAULT_PARTITION_NAME) if notNullColumns(k) => k
+          }
+          if (columns.isEmpty ||
+              catalog.listPartitionNames(table.identifier, Some(spec)).nonEmpty) {
+            Nil
+          } else {
+            columns
+          }
+        }.toSet
+        DDLUtils.verifyNotNullPartitionColumns(spark, table, nullValueColumns)
+        val total = partitionSpecsAndLocs.length
+        logInfo(log"Found ${MDC(LogKeys.NUM_PARTITIONS, total)} partitions " +
+          log"in ${MDC(LogKeys.PATH, root)}")
+
+        val partitionStats = if (spark.sessionState.conf.gatherFastStats) {
+          gatherPartitionStats(spark, partitionSpecsAndLocs, fs, pathFilter, threshold)
+        } else {
+          Map.empty[Path, PartitionStatistics]
         }
-      val total = partitionSpecsAndLocs.length
-      logInfo(log"Found ${MDC(LogKeys.NUM_PARTITIONS, total)} partitions " +
-        log"in ${MDC(LogKeys.PATH, root)}")
+        logInfo(log"Finished to gather the fast stats for all " +
+          log"${MDC(LogKeys.NUM_PARTITIONS, total)} partitions.")
 
-      val partitionStats = if (spark.sessionState.conf.gatherFastStats) {
-        gatherPartitionStats(spark, partitionSpecsAndLocs, fs, pathFilter, threshold)
-      } else {
-        Map.empty[Path, PartitionStatistics]
+        addPartitions(spark, table, partitionSpecsAndLocs, partitionStats)
+        total
+      } catch {
+        case NonFatal(e) if droppedAmount > 0 =>
+          DDLUtils.tryRefreshTable(spark, tableIdentWithDB)
+          throw e
       }
-      logInfo(log"Finished to gather the fast stats for all " +
-        log"${MDC(LogKeys.NUM_PARTITIONS, total)} partitions.")
-
-      addPartitions(spark, table, partitionSpecsAndLocs, partitionStats)
-      total
     } else 0
     // Updates the table to indicate that its partition metadata is stored in the Hive metastore.
     // This is always the case for Hive format tables, but is not true for Datasource tables created
     // before Spark 2.1 unless they are converted via `msck repair table`.
     spark.sessionState.catalog.alterTable(table.copy(tracksPartitionsInCatalog = true))
-    try {
-      spark.catalog.refreshTable(tableIdentWithDB)
-    } catch {
-      case NonFatal(e) =>
-        logError(log"Cannot refresh the table '${MDC(LogKeys.TABLE_NAME, tableIdentWithDB)}'. " +
-          log"A query of the table might return wrong result if the table was cached. " +
-          log"To avoid such issue, you should uncache the table manually via the UNCACHE TABLE " +
-          log"command after table recovering will complete fully.", e)
-    }
+    DDLUtils.tryRefreshTable(spark, tableIdentWithDB)
     logInfo(log"Recovered all partitions: " +
       log"added (${MDC(LogKeys.NUM_ADDED_PARTITIONS, addedAmount)}), " +
       log"dropped (${MDC(LogKeys.NUM_DROPPED_PARTITIONS, droppedAmount)}).")
@@ -904,7 +974,13 @@ case class RepairTableCommand(
           table.storage.copy(locationUri = Some(location.toUri)),
           params)
       }
-      spark.sessionState.catalog.createPartitions(tableName, parts, ignoreIfExists = true)
+      try {
+        spark.sessionState.catalog.createPartitions(tableName, parts, ignoreIfExists = true)
+      } catch {
+        case NonFatal(e) if done > 0 =>
+          DDLUtils.tryRefreshTable(spark, table.identifier.quotedString)
+          throw e
+      }
       done += parts.length
       logDebug(s"Recovered ${parts.length} partitions ($done/$total so far)")
     }
@@ -1017,8 +1093,8 @@ private[sql] case class SaveAsV1TableCommand(
           case _ => // OK
         }
 
-        // Drop the existing table
-        catalog.dropTable(qualifiedIdent, ignoreIfNotExists = true, purge = false)
+        // The CTAS replaces the existing table. It drops the table as late as it can, so that a
+        // write that fails its checks keeps the table.
         runCommand(sparkSession, CreateTable(tableDescWithQualifiedIdent, mode, Some(query)))
         // Refresh the cache of the table in the catalog.
         catalog.refreshTable(qualifiedIdent)
@@ -1071,6 +1147,35 @@ object DDLUtils extends Logging {
     if (!table.tracksPartitionsInCatalog && isDatasourceTable(table)) {
       throw QueryCompilationErrors.actionNotAllowedOnTableSincePartitionMetadataNotStoredError(
         action, tableName)
+    }
+  }
+
+  /**
+   * Throws an error if a NULL partition value is given to a partition column that the table
+   * reads as NOT NULL, unless the store assignment policy is LEGACY.
+   */
+  def verifyNotNullPartitionColumns(
+      spark: SparkSession, table: CatalogTable, nullValueColumns: Set[String]): Unit = {
+    if (spark.sessionState.conf.storeAssignmentPolicy != SQLConf.StoreAssignmentPolicy.LEGACY &&
+        table.partitionSchema.exists(f => !f.nullable && nullValueColumns.contains(f.name))) {
+      spark.table(table.identifier.quotedString).schema
+        .find(f => !f.nullable && nullValueColumns.contains(f.name))
+        .foreach(f => throw notNullAssertViolation(s"\n${f.name}\n"))
+    }
+  }
+
+  /**
+   * Refreshes the table, and logs an error instead of throwing it when the refresh fails.
+   */
+  def tryRefreshTable(spark: SparkSession, tableName: String): Unit = {
+    try {
+      spark.catalog.refreshTable(tableName)
+    } catch {
+      case NonFatal(e) =>
+        logError(log"Cannot refresh the table '${MDC(LogKeys.TABLE_NAME, tableName)}'. " +
+          log"A query of the table might return wrong result if the table was cached. " +
+          log"To avoid such issue, you should uncache the table manually via the UNCACHE TABLE " +
+          log"command.", e)
     }
   }
 

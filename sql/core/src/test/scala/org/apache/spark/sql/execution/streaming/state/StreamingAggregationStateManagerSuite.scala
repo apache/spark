@@ -17,12 +17,16 @@
 
 package org.apache.spark.sql.execution.streaming.state
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SpecificInternalRow, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
+import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorsUtils, StatePartitionKeyExtractorFactory, StreamingAggregationStateManager}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamTest
-import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{IntegerType, LongType, MetadataBuilder, StructField, StructType, TimestampType}
 
 class StreamingAggregationStateManagerSuite extends StreamTest {
   // ============================ fields and method for test data ============================
@@ -124,6 +128,73 @@ class StreamingAggregationStateManagerSuite extends StreamTest {
 
     // state manager should return row which is same as input row regardless of format version
     assert(inputRow === stateManager.get(memoryStateStore, keyRow))
+  }
+
+  StreamingAggregationStateManager.supportedVersions.foreach { version =>
+    test(s"StateManager v$version - eviction iterator removes a row only on next") {
+      val watermarkMetadata = new MetadataBuilder()
+        .putLong(EventTimeWatermark.delayKey, 10)
+        .build()
+      val schema = new StructType()
+        .add(StructField("eventTime", LongType, nullable = false, metadata = watermarkMetadata))
+        .add(StructField("value", IntegerType, nullable = false))
+      val attributes = toAttributes(schema)
+      val stateManager = StreamingAggregationStateManager.createStateManager(
+        keyExpressions = Seq(attributes.head),
+        inputRowAttributes = attributes,
+        stateFormatVersion = version)
+      val store = new MemoryStateStore()
+      val inputRow = UnsafeProjection.create(schema)(InternalRow(1000L, 1))
+      val key = stateManager.getKey(inputRow).copy()
+      stateManager.put(store, inputRow)
+
+      val evictionIterator = stateManager.evictionIterator(store, Some(1L), readWindowEnd = true)
+      assert(evictionIterator.numRowsReadDuringEvictionSoFar === 0)
+      assert(evictionIterator.numRowsRemovedSoFar === 0)
+
+      assert(evictionIterator.hasNext)
+      assert(evictionIterator.hasNext)
+      assert(evictionIterator.numRowsReadDuringEvictionSoFar === 1)
+      assert(evictionIterator.numRowsRemovedSoFar === 0)
+      assert(store.get(key) !== null)
+
+      assert(evictionIterator.next().value === inputRow)
+      assert(evictionIterator.numRowsRemovedSoFar === 1)
+      assert(store.get(key) === null)
+      assert(!evictionIterator.hasNext)
+    }
+  }
+
+  StreamingAggregationStateManager.supportedVersions.foreach { version =>
+    test(s"SPARK-63077: StateManager v$version - eviction reads the window end it is given") {
+      val watermarkMetadata = new MetadataBuilder()
+        .putLong(EventTimeWatermark.delayKey, 10)
+        .build()
+      // The end comes first, so the old read takes the start as the event time.
+      val window = StructType(Seq(
+        StructField("end", TimestampType), StructField("start", TimestampType)))
+      val schema = new StructType()
+        .add(StructField("w", window, nullable = false, metadata = watermarkMetadata))
+        .add(StructField("value", IntegerType, nullable = false))
+      val attributes = toAttributes(schema)
+      Seq(true, false).foreach { readWindowEnd =>
+        val stateManager = StreamingAggregationStateManager.createStateManager(
+          keyExpressions = Seq(attributes.head),
+          inputRowAttributes = attributes,
+          stateFormatVersion = version)
+        val store = new MemoryStateStore()
+        // Window [0, 100) seconds, against an eviction watermark at 50 seconds.
+        stateManager.put(store, UnsafeProjection.create(schema)(
+          InternalRow(InternalRow(100 * MICROS_PER_SECOND, 0L), 1)))
+        // The conf has the other value: eviction uses the value it is given, which the operator
+        // reads when the plan is built.
+        withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> (!readWindowEnd).toString) {
+          val evicted = stateManager.evictionIterator(store, Some(50000L), readWindowEnd).size
+          // Only the start is older than the watermark.
+          assert(evicted === (if (readWindowEnd) 0 else 1))
+        }
+      }
+    }
   }
 
   // ============================ Partition Key Extraction Tests ============================

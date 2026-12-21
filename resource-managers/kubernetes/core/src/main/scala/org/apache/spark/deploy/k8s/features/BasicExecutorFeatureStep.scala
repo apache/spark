@@ -17,6 +17,7 @@
 package org.apache.spark.deploy.k8s.features
 
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.jdk.CollectionConverters._
 
@@ -27,7 +28,7 @@ import org.apache.spark.deploy.k8s._
 import org.apache.spark.deploy.k8s.Config._
 import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.submit.KubernetesClientUtils
-import org.apache.spark.internal.Logging
+import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config._
 import org.apache.spark.resource.{ExecutorResourceRequest, ResourceProfile}
 import org.apache.spark.rpc.RpcEndpointAddress
@@ -36,12 +37,13 @@ import org.apache.spark.util.Utils
 
 private[spark] class BasicExecutorFeatureStep(
     kubernetesConf: KubernetesExecutorConf,
-    secMgr: SecurityManager,
     resourceProfile: ResourceProfile)
   extends KubernetesFeatureConfigStep with Logging {
 
   // Consider moving some of these fields to KubernetesConf or KubernetesExecutorSpecificConf
   private val executorContainerImage = kubernetesConf.image
+  private val allowPrivilegeEscalation =
+    kubernetesConf.get(KUBERNETES_EXECUTOR_ALLOW_PRIVILEGE_ESCALATION)
   private val blockManagerPort = kubernetesConf
     .sparkConf
     .getInt(BLOCK_MANAGER_PORT.key, DEFAULT_BLOCKMANAGER_PORT)
@@ -51,7 +53,8 @@ private[spark] class BasicExecutorFeatureStep(
 
   private val executorPodNamePrefix = kubernetesConf.resourceNamePrefix
 
-  private val driverAddress = if (kubernetesConf.get(KUBERNETES_EXECUTOR_USE_DRIVER_POD_IP)) {
+  private val driverAddress = if (kubernetesConf.get(KUBERNETES_EXECUTOR_USE_DRIVER_POD_IP) &&
+      !Utils.isAnyLocalAddress(kubernetesConf.get(DRIVER_BIND_ADDRESS))) {
     kubernetesConf.get(DRIVER_BIND_ADDRESS)
   } else {
     kubernetesConf.get(DRIVER_HOST_ADDRESS)
@@ -134,11 +137,40 @@ private[spark] class BasicExecutorFeatureStep(
       buildExecutorResourcesQuantities(execResources.customResources.values.toSet)
 
     val executorEnv: Seq[EnvVar] = {
-      val sparkAuthSecret = Option(secMgr.getSecretKey()).map {
+      val sparkAuthSecret = kubernetesConf.authSecret.map {
         case authSecret: String if kubernetesConf.get(AUTH_SECRET_FILE_EXECUTOR).isEmpty =>
           Seq(SecurityManager.ENV_AUTH_SECRET -> authSecret)
         case _ => Nil
       }.getOrElse(Nil)
+
+      // spark.ssl.* passwords are withheld from the executor conf, so they go through env.
+      // Unlike standalone, a name the user already binds wins; for secretKeyRef the skip only
+      // keeps a plaintext copy out of the pod spec. envFrom keys are unknown and lose to env,
+      // so any envFrom disables the injection. Kubernetes expands $(VAR) and $$ in env values,
+      // so $ is escaped to keep the password verbatim.
+      val container = Option(pod.container)
+      val userBoundEnvNames = kubernetesConf.secretEnvNamesToKeyRefs.keySet ++
+        kubernetesConf.environment.keySet ++
+        container.flatMap(c => Option(c.getEnv))
+          .map(_.asScala.map(_.getName).toSet).getOrElse(Set.empty)
+      val unboundSslRpcPasswords = kubernetesConf.sslRpcPasswordEnvs.filterNot {
+        case (name, _) => userBoundEnvNames.contains(name)
+      }
+      val hasEnvFrom = container.flatMap(c => Option(c.getEnvFrom)).exists(!_.isEmpty)
+      val sslRpcPasswords = if (hasEnvFrom) {
+        if (unboundSslRpcPasswords.nonEmpty &&
+            BasicExecutorFeatureStep.sslRpcEnvFromWarned.compareAndSet(false, true)) {
+          val names = unboundSslRpcPasswords.keys.toSeq.sorted.mkString(", ")
+          logWarning(log"Executor container uses envFrom, so RPC SSL passwords are not " +
+            log"injected. Bind ${MDC(LogKeys.EXECUTOR_ENVS, names)} on the executors unless " +
+            log"envFrom provides them.")
+        }
+        Seq.empty
+      } else {
+        unboundSslRpcPasswords.toSeq.map { case (name, value) =>
+          name -> value.replace("$", "$$")
+        }
+      }
 
       val userOpts = kubernetesConf.get(EXECUTOR_JAVA_OPTIONS).toSeq.flatMap { opts =>
         val subsOpts = Utils.substituteAppNExecIds(opts, kubernetesConf.appId,
@@ -166,7 +198,11 @@ private[spark] class BasicExecutorFeatureStep(
           ENV_DRIVER_URL -> driverUrl,
           ENV_EXECUTOR_CORES -> {
             if (kubernetesConf.get(KUBERNETES_ALLOCATION_RECOVERY_MODE_ENABLED).getOrElse(false)) {
-              kubernetesConf.get("spark.task.cpus", "1")
+              // `spark.task.cpus` may be fractional, so round up to an integer (at least 1).
+              // When it is 0.5 or less, the single announced core fits more than one task and
+              // the single-task-per-recovery-executor guarantee no longer holds;
+              // ExecutorPodsAllocator logs a warning for that case.
+              math.max(1, kubernetesConf.get("spark.task.cpus", "1.0").toDouble.ceil.toInt).toString
             } else {
               execResources.cores.get.toString
             }
@@ -178,9 +214,11 @@ private[spark] class BasicExecutorFeatureStep(
           ENV_EXECUTOR_ID -> kubernetesConf.executorId,
           ENV_RESOURCE_PROFILE_ID -> resourceProfile.id.toString)
           ++ attributes
-          ++ kubernetesConf.environment
+          ++ KubernetesUtils.orderEnvVarsForExpansion(kubernetesConf.environment)
           ++ sparkAuthSecret
+          ++ sslRpcPasswords
           ++ Seq(ENV_CLASSPATH -> kubernetesConf.get(EXECUTOR_CLASS_PATH).orNull)
+          ++ Seq(ENV_EXECUTOR_LIBRARY_PATH -> kubernetesConf.get(EXECUTOR_LIBRARY_PATH).orNull)
           ++ allOpts) ++
       KubernetesUtils.buildEnvVarsWithFieldRef(
         Seq(
@@ -238,6 +276,9 @@ private[spark] class BasicExecutorFeatureStep(
       .addAllToEnv(executorEnv.asJava)
       .addAllToPorts(requiredPorts.asJava)
       .addToArgs("executor")
+      .editOrNewSecurityContext()
+        .withAllowPrivilegeEscalation(allowPrivilegeEscalation)
+        .endSecurityContext()
       .build()
     val executorContainerWithConfVolume = if (disableConfigMap) {
       executorContainer
@@ -329,4 +370,9 @@ private[spark] class BasicExecutorFeatureStep(
 
     SparkPod(executorPod, containerWithLifecycle)
   }
+}
+
+private[spark] object BasicExecutorFeatureStep {
+  /** Logs the envFrom warning at most once per JVM. */
+  private[features] val sslRpcEnvFromWarned = new AtomicBoolean(false)
 }

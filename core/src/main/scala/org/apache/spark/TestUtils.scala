@@ -203,7 +203,7 @@ private[spark] object TestUtils extends SparkTestUtils {
 
   // SPARK-40053: This string needs to be updated when the
   // minimum python supported version changes.
-  val minimumPythonSupportedVersion: String = "3.7.0"
+  val minimumPythonSupportedVersion: String = "3.11.0"
 
   def isPythonVersionAvailable: Boolean = {
     val version = minimumPythonSupportedVersion.split('.').map(_.toInt)
@@ -387,11 +387,7 @@ private[spark] object TestUtils extends SparkTestUtils {
   /**
    * Lists files recursively.
    */
-  def recursiveList(f: File): Array[File] = {
-    require(f.isDirectory)
-    val current = f.listFiles
-    current ++ current.filter(_.isDirectory).flatMap(recursiveList)
-  }
+  def recursiveList(f: File): Array[File] = Utils.recursiveList(f)
 
   /**
    * Returns the list of files at 'path' recursively. This skips files that are ignored normally

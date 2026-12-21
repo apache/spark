@@ -2,53 +2,53 @@
 MergeRowsExec Codegen Benchmark
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.1.166-197.305.amzn2023.x86_64
-AMD EPYC 7R13 Processor
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 merge - matched update only:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------
-merge - matched update only wholestage off           2100           2151          73         10.0         100.1       1.0X
-merge - matched update only wholestage on             733            747          11         28.6          34.9       2.9X
+merge - matched update only wholestage off           4428           5832        1450          4.7         211.2       1.0X
+merge - matched update only wholestage on             757            772          12         27.7          36.1       5.9X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.1.166-197.305.amzn2023.x86_64
-AMD EPYC 7R13 Processor
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 merge - not matched insert only:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------
-merge - not matched insert only wholestage off           2107           2133          37         10.0         100.5       1.0X
-merge - not matched insert only wholestage on             804            812           7         26.1          38.3       2.6X
+merge - not matched insert only wholestage off           2443           2463          20          8.6         116.5       1.0X
+merge - not matched insert only wholestage on             773            797          23         27.1          36.9       3.2X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.1.166-197.305.amzn2023.x86_64
-AMD EPYC 7R13 Processor
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 merge - matched update + not matched insert:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------------------
-merge - matched update + not matched insert wholestage off           2500           2501           2          8.4         119.2       1.0X
-merge - matched update + not matched insert wholestage on             946            959          18         22.2          45.1       2.6X
+merge - matched update + not matched insert wholestage off           2570           2577          10          8.2         122.5       1.0X
+merge - matched update + not matched insert wholestage on             847            861          10         24.8          40.4       3.0X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.1.166-197.305.amzn2023.x86_64
-AMD EPYC 7R13 Processor
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 merge - matched delete:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-merge - matched delete wholestage off              1056           1065          13         19.9          50.3       1.0X
-merge - matched delete wholestage on                 33             38           4        628.1           1.6      31.6X
+merge - matched delete wholestage off               933           1016          50         22.5          44.5       1.0X
+merge - matched delete wholestage on                 99            106           7        212.2           4.7       9.4X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.1.166-197.305.amzn2023.x86_64
-AMD EPYC 7R13 Processor
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 merge - conditional clauses:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------
-merge - conditional clauses wholestage off           2730           2732           4          7.7         130.2       1.0X
-merge - conditional clauses wholestage on             832            838           5         25.2          39.7       3.3X
+merge - conditional clauses wholestage off           2722           2758          37          7.7         129.8       1.0X
+merge - conditional clauses wholestage on             892            912          30         23.5          42.5       3.1X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.1.166-197.305.amzn2023.x86_64
-AMD EPYC 7R13 Processor
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 merge - matched + not matched + not matched by source:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ----------------------------------------------------------------------------------------------------------------------------------------------------
-merge - matched + not matched + not matched by source wholestage off           2291           2307          23          9.2         109.2       1.0X
-merge - matched + not matched + not matched by source wholestage on             638            648          12         32.9          30.4       3.6X
+merge - matched + not matched + not matched by source wholestage off           2185           2196          11          9.6         104.2       1.0X
+merge - matched + not matched + not matched by source wholestage on             716            731          10         29.3          34.2       3.0X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.1.166-197.305.amzn2023.x86_64
-AMD EPYC 7R13 Processor
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 merge - split update (delete + insert):                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -------------------------------------------------------------------------------------------------------------------------------------
-merge - split update (delete + insert) wholestage off           3560           3563           4          5.9         169.7       1.0X
-merge - split update (delete + insert) wholestage on            1872           1884          10         11.2          89.3       1.9X
+merge - split update (delete + insert) wholestage off           3268           3300          34          6.4         155.8       1.0X
+merge - split update (delete + insert) wholestage on            2042           2059          12         10.3          97.4       1.6X
 
 

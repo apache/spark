@@ -27,6 +27,7 @@ import com.fasterxml.jackson.core.json.JsonReadFeature
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.{DataSourceOptions, FileSourceOptions}
 import org.apache.spark.sql.catalyst.util._
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 
 /**
@@ -99,6 +100,9 @@ class JSONOptions(
   // Whether to ignore null fields during json generating
   val ignoreNullFields = parameters.get(IGNORE_NULL_FIELDS).map(_.toBoolean)
     .getOrElse(SQLConf.get.jsonGeneratorIgnoreNullFields)
+
+  val legacyBinaryMapKeyToString: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING)
 
   // If this is true, when writing NULL values to columns of JSON tables with explicit DEFAULT
   // values, never skip writing the NULL values to storage, overriding 'ignoreNullFields' above.
@@ -181,6 +185,11 @@ class JSONOptions(
   val encoding: Option[String] = parameters.get(ENCODING)
     .orElse(parameters.get(CHARSET)).map(checkedEncoding)
 
+  // Charset-decoding flags for CreateJacksonParser's per-record decoder, resolved once here (per
+  // reader) rather than via SQLConf.get on every record. See CreateJacksonParser.getStreamDecoder.
+  val legacyJavaCharsets: Boolean = SQLConf.get.legacyJavaCharsets
+  val legacyCodingErrorAction: Boolean = SQLConf.get.legacyCodingErrorAction
+
   val lineSeparatorInRead: Option[Array[Byte]] = lineSeparator.map { lineSep =>
     lineSep.getBytes(encoding.getOrElse(StandardCharsets.UTF_8.name()))
   }
@@ -214,8 +223,42 @@ class JSONOptions(
   // E.g. spark.read.format("json").option("singleVariantColumn", "colName")
   val singleVariantColumn: Option[String] = parameters.get(SINGLE_VARIANT_COLUMN)
 
+  // When true, JSON number and boolean values read into a VARIANT are stored as strings holding
+  // their text as written, instead of numeric or boolean values. This avoids precision loss for
+  // numbers that do not fit a variant decimal. The one exception is leading zeros accepted via
+  // `allowNumericLeadingZeros`, which the JSON parser drops before the text is read. See
+  // `DataSourceOptions.VARIANT_PRIMITIVES_AS_STRING`. Unlike `primitivesAsString`, which applies
+  // to non-variant columns, it has no effect on schema inference.
+  val variantPrimitivesAsString: Boolean =
+    parameters.get(VARIANT_PRIMITIVES_AS_STRING).exists(_.toBoolean)
+
+  // This option takes in a field name and specifies that the input JSON files are object
+  // documents with a top-level array-valued field of that name, i.e.
+  // `{..., "<fieldName>": [element1, element2, ...], ...}`. Each element of the array becomes one
+  // row, stored as a single VARIANT type column. Anything outside the array is ignored. The
+  // elements are streamed out of the array one at a time, without ever buffering the whole
+  // document; the option intends to make ingestion of formats like AWS CloudTrail
+  // (`{"Records": [...]}`) more efficient.
+  // The inferred schema names the variant column after the array field; a user-specified schema
+  // may give the column any name. The file is always consumed as a whole document, so its line
+  // layout is irrelevant and line-based options such as `multiLine` and `lineSep` are ignored.
+  // Unlike the other JSON readers, which let Jackson auto-detect the charset of the byte stream,
+  // this reader decodes the file to characters itself and so reads it as UTF-8 unless the
+  // `encoding` option specifies another charset.
+  // Similar to `singleVariantColumn`; the two options are mutually exclusive.
+  val explodeEmbeddedArray: Option[String] = parameters.get(EXPLODE_EMBEDDED_ARRAY)
+
+  if (explodeEmbeddedArray.isDefined && singleVariantColumn.isDefined) {
+    throw QueryCompilationErrors.explodeEmbeddedArrayConflictingOption(
+      DataSourceOptions.SINGLE_VARIANT_COLUMN)
+  }
+
   val useUnsafeRow: Boolean = parameters.get(USE_UNSAFE_ROW).map(_.toBoolean).getOrElse(
     SQLConf.get.getConf(SQLConf.JSON_USE_UNSAFE_ROW))
+
+  val streamMultilineTopLevelArray: Boolean =
+    parameters.get(ENABLE_STREAMING_TOP_LEVEL_ARRAY).map(_.toBoolean).getOrElse(
+      SQLConf.get.getConf(SQLConf.JSON_STREAM_MULTILINE_TOP_LEVEL_ARRAY))
 
   /** Build a Jackson [[JsonFactory]] using JSON options. */
   def buildJsonFactory(): JsonFactory = {
@@ -296,6 +339,7 @@ object JSONOptions extends DataSourceOptions {
   val ALLOW_BACKSLASH_ESCAPING_ANY_CHARACTER = newOption("allowBackslashEscapingAnyCharacter")
   val ALLOW_UNQUOTED_CONTROL_CHARS = newOption("allowUnquotedControlChars")
   val COMPRESSION = newOption("compression")
+  val DECOMPRESSION = newOption(DataSourceOptions.DECOMPRESSION)
   val MODE = newOption("mode")
   val DROP_FIELD_IF_ALL_NULL = newOption("dropFieldIfAllNull")
   val IGNORE_NULL_FIELDS = newOption("ignoreNullFields")
@@ -314,7 +358,10 @@ object JSONOptions extends DataSourceOptions {
   val TIME_ZONE = newOption("timeZone")
   val WRITE_NON_ASCII_CHARACTER_AS_CODEPOINT = newOption("writeNonAsciiCharacterAsCodePoint")
   val SINGLE_VARIANT_COLUMN = newOption(DataSourceOptions.SINGLE_VARIANT_COLUMN)
+  val VARIANT_PRIMITIVES_AS_STRING = newOption(DataSourceOptions.VARIANT_PRIMITIVES_AS_STRING)
+  val EXPLODE_EMBEDDED_ARRAY = newOption(DataSourceOptions.EXPLODE_EMBEDDED_ARRAY)
   val USE_UNSAFE_ROW = newOption("useUnsafeRow")
+  val ENABLE_STREAMING_TOP_LEVEL_ARRAY = newOption("enableStreamingTopLevelArray")
   // Options with alternative
   val ENCODING = "encoding"
   val CHARSET = "charset"

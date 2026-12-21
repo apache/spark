@@ -30,17 +30,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
 import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticException, SparkDateTimeException, SparkException, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{CodegenObjectFactoryMode, GenericRow, Hex}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, EqualNullSafe, ExactDecimalBound, ExactDecimalComparison, Expression, GenericRow, GreaterThan, Hex, IsNotNull, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
-import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NestedColumnAliasingSuite}
+import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, Project, RepartitionByExpression, Sort}
+import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractRangeJoinKeys}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
-import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, UnionExec}
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, SortExec, UnionExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -49,7 +52,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InsertIntoH
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
-import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, CartesianProductExec, SortMergeJoinExec}
 import org.apache.spark.sql.expressions.Aggregator
 import org.apache.spark.sql.functions._
@@ -1676,7 +1679,7 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       exception = intercept[AnalysisException] {
         sql(s"select id from `org.apache.spark.sql.hive.orc`.`file_path`")
       },
-      condition = "_LEGACY_ERROR_TEMP_1138"
+      condition = "ORC_DATA_SOURCE_REQUIRES_HIVE_SUPPORT"
     )
 
     e = intercept[AnalysisException] {
@@ -1697,6 +1700,20 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
     assert(e.message.contains("Unsupported data source type for direct query on files: " +
       "org.apache.spark.sql.execution.datasources.jdbc"))
+
+    // Test for empty and whitespace-only paths
+    Seq("", " ", "\t", "\n", "\t\n", " \t ").foreach { file_path =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"select id from json.`$file_path`")
+        },
+        condition = "INVALID_EMPTY_LOCATION",
+        parameters = Map("location" -> file_path),
+        queryContext = Array(ExpectedContext(
+          fragment = s"json.`$file_path`",
+          start = 15,
+          stop = 15 + s"json.`$file_path`".length - 1)))
+    }
   }
 
   test("SortMergeJoin returns wrong results when using UnsafeRows") {
@@ -1876,10 +1893,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         exception = intercept[AnalysisException]{
           sql("select a.* from testData2")
         },
-        condition = "_LEGACY_ERROR_TEMP_1050",
-        sqlState = None,
-        parameters = Map("attributes" -> "(ArrayBuffer|List)\\(a\\)"),
-        matchPVals = true,
+        condition = "STAR_EXPAND_NON_STRUCT_TYPE",
+        sqlState = Some("42K09"),
+        parameters = Map("attribute" -> "`a`", "dataType" -> "\"INT\""),
         queryContext = Array(ExpectedContext(fragment = "a.*", start = 7, stop = 9)))
     }
   }
@@ -2687,11 +2703,12 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         sql("SELECT nvl(1, 2, 3)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("nvl"),
         "expectedNum" -> "2",
         "actualNum" -> "3",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         start = 7,
@@ -3106,12 +3123,15 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             format,
             df.where(($"id" < 2 and $"s".contains("foo")) or
               ($"id" > 10 and $"s".contains("bar"))),
-            Array(sources.Or(sources.LessThan("id", 2), sources.GreaterThan("id", 10))))
+            Array(
+              sources.IsNotNull("id"),
+              sources.IsNotNull("s"),
+              sources.Or(sources.LessThan("id", 2), sources.GreaterThan("id", 10))))
           checkPushedFilters(
             format,
             df.where($"s".contains("foo") or
               ($"id" > 10 and $"s".contains("bar"))),
-            Array.empty)
+            Array(sources.IsNotNull("s")))
           checkPushedFilters(
             format,
             df.where($"id" < 2 and not($"id" > 10 and $"s".contains("bar"))),
@@ -3304,6 +3324,577 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-62676: decimal comparison whose common type exceeds the max precision compares " +
+      "exactly") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      // (a DECIMAL(38, 6), b DECIMAL(38, 3), z DECIMAL(38, 0), q BIGINT, d DECIMAL(38, 20)). The
+      // common type of a and b is DECIMAL(38, 3), of a and z DECIMAL(38, 0) and of q and d
+      // DECIMAL(38, 18), so casting to it would round a and d.
+      val rows = Seq(
+        ("1.000500", "1.001", "1", 5L, "5.00000000000000000001"),
+        ("149.999600", "150.000", "150", 7L, "7"),
+        ("0.650000", "0.650", "1", 5L, "4.99999999999999999999"),
+        ("1.270400", "1.270", "1", -5L, "-5.00000000000000000001"),
+        ("-1.000500", "-1.001", "-1", -5L, "-4.99999999999999999999"),
+        ("-1.000400", "-1.000", "-1", 3L, "3.00000000000000000005"),
+        ("2.000000", "1.999", "2", 3L, "2.99999999999999999995"))
+      def compare(x: BigDecimal, y: BigDecimal): Seq[Boolean] = {
+        val c = x.compare(y)
+        Seq(c == 0, c < 0, c <= 0, c > 0, c >= 0)
+      }
+      def equal(x: String, y: String): Boolean = BigDecimal(x).compare(BigDecimal(y)) == 0
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, a DECIMAL(38, 6), b DECIMAL(38, 3), z DECIMAL(38, 0), " +
+          "q BIGINT, d DECIMAL(38, 20)) USING parquet")
+        val values = rows.zipWithIndex.map { case (r, i) =>
+          (i +: r.productIterator.toSeq).mkString("(", ", ", ")")
+        }
+        sql(s"INSERT INTO t VALUES ${values.mkString(", ")}, (97, NULL, NULL, NULL, NULL, NULL), " +
+          "(98, NULL, 1.0, 1, NULL, 1.0), (99, 1.0, NULL, NULL, 1, NULL)")
+        val df = sql("SELECT id, a = b, a < b, a <= b, a > b, a >= b, b > a, b <= a, a <=> b, " +
+          "a IN (b), a NOT IN (b, 0), a = z, a < z, q = d, q < d, q <= d, q > d, q >= d, d > q, " +
+          "d <= q, q <=> d FROM t")
+        val expected = rows.zipWithIndex.map { case ((a, b, z, q, d), i) =>
+          val ab = compare(BigDecimal(a), BigDecimal(b))
+          val az = compare(BigDecimal(a), BigDecimal(z))
+          val qd = compare(BigDecimal(q), BigDecimal(d))
+          Row(Seq(i) ++ ab ++ Seq(ab(1), ab(4), ab(0), ab(0), !ab(0)) ++ az.take(2) ++
+            qd ++ Seq(qd(1), qd(4), qd(0)): _*)
+        } ++ Seq(97 -> true, 98 -> false, 99 -> false).map { case (i, bothNull) =>
+          Row(Seq(i) ++ Seq.fill(7)(null) ++ Seq(bothNull) ++ Seq.fill(11)(null) ++
+            Seq(bothNull): _*)
+        }
+        checkAnswer(df, expected)
+        // The rewrite keeps the names of unaliased columns.
+        assert(df.columns.slice(1, 3).toSeq == Seq("(a = b)", "(a < b)"))
+        assert(df.columns(9) == "(a IN (b))")
+
+        // Each form of IN: the value is rounded, literal items are rounded, or neither alone.
+        def in(value: Option[BigDecimal], items: Seq[Option[BigDecimal]]): Any = {
+          if (value.isEmpty) null
+          else if (items.flatten.exists(_.compare(value.get) == 0)) true
+          else if (items.contains(None)) null
+          else false
+        }
+        def decimal(s: String): Option[BigDecimal] = Option(s).map(BigDecimal(_))
+        val nullRows = Seq((97, None, None, None), (98, None, decimal("1.0"), decimal("1")),
+          (99, decimal("1.0"), None, None))
+        val dataRows = rows.zipWithIndex.map { case ((a, b, z, _, _), i) =>
+          (i, decimal(a), decimal(b), decimal(z))
+        }
+        val inForms = sql("SELECT id, a IN (b, NULL), b IN (1.0010, 0.6505, NULL), " +
+          "b IN (0.6505), b NOT IN (1.2700, 1.0005), b IN (a, z), " +
+          "a IN (CAST(1.001 AS DECIMAL(38, 3)), CAST(2 AS DECIMAL(38, 3)), NULL) FROM t")
+        // The last IN rounds only the value, so it compares the floor and ceiling of the value.
+        assert(inForms.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+          case EqualNullSafe(_: ExactDecimalBound, _: ExactDecimalBound) => true
+          case _ => false
+        })), inForms.queryExecution.analyzed)
+        checkAnswer(
+          inForms,
+          (dataRows ++ nullRows).map { case (i, a, b, z) =>
+            val notIn = in(b, Seq(decimal("1.27"), decimal("1.0005"))) match {
+              case x: Boolean => !x
+              case _ => null
+            }
+            Row(i, in(a, Seq(b, None)), in(b, Seq(decimal("1.001"), decimal("0.6505"), None)),
+              in(b, Seq(decimal("0.6505"))), notIn, in(b, Seq(a, z)),
+              in(a, Seq(decimal("1.001"), decimal("2"), None)))
+          })
+        // BIGINT vs DECIMAL(38, 20), whose common type DECIMAL(38, 18) rounds d.
+        val columns = Seq("a", "b", "z", "q", "d")
+        val table: Seq[(Int, Map[String, Option[BigDecimal]])] = rows.zipWithIndex.map {
+          case (r, i) => i -> columns.zip(r.productIterator.map(v => decimal(v.toString))).toMap
+        } ++ Seq(
+          97 -> columns.map(_ -> None).toMap,
+          98 -> Map("a" -> None, "b" -> decimal("1.0"), "z" -> decimal("1"), "q" -> None,
+            "d" -> decimal("1.0")),
+          99 -> Map("a" -> decimal("1.0"), "b" -> None, "z" -> None, "q" -> decimal("1"),
+            "d" -> None))
+        def not(x: Any): Any = x match {
+          case b: Boolean => !b
+          case _ => null
+        }
+        checkAnswer(
+          sql("SELECT id, q IN (d), q IN (d, NULL), d IN (q, 7), q NOT IN (d, 0), " +
+            "q IN (5.00000000000000000001, 7.00000000000000000000) FROM t"),
+          table.map { case (i, r) =>
+            Row(i, in(r("q"), Seq(r("d"))), in(r("q"), Seq(r("d"), None)),
+              in(r("d"), Seq(r("q"), decimal("7"))), not(in(r("q"), Seq(r("d"), decimal("0")))),
+              in(r("q"), Seq(decimal("5.00000000000000000001"), decimal("7"))))
+          })
+
+        // Expressions built from comparisons.
+        checkAnswer(
+          sql("SELECT id, a BETWEEN b AND b, NULLIF(a, b), CASE a WHEN b THEN 1 ELSE 0 END, " +
+            "decode(a, b, 1, 0), q BETWEEN d AND d FROM t"),
+          rows.zipWithIndex.map { case ((a, b, _, q, d), i) =>
+            val ab = equal(a, b)
+            Row(i, ab, if (ab) null else BigDecimal(a), if (ab) 1 else 0, if (ab) 1 else 0,
+              equal(q.toString, d))
+          } ++ Seq(Row(97, null, null, 0, 1, null), Row(98, null, null, 0, 0, null),
+            Row(99, null, BigDecimal("1.000000"), 0, 0, null)))
+        checkAnswer(
+          sql("SELECT id, map_contains_key(map(a, 0), b), map_contains_key(map(b, 0), a), " +
+            "map_contains_key(map(q, 0), d), map_contains_key(map(d, 0), q) FROM t " +
+            "WHERE id < 97"),
+          rows.zipWithIndex.map { case ((a, b, _, q, d), i) =>
+            Row(i, equal(a, b), equal(a, b), equal(q.toString, d), equal(q.toString, d))
+          })
+        checkAnswer(
+          sql("SELECT map_contains_key(map(a, 0), CAST(NULL AS DECIMAL(38, 3))) FROM t " +
+            "WHERE id = 0"),
+          Row(null))
+        // Map keys of DECIMAL(1, -37) looked up with a DECIMAL(38, 2) value, and the reverse: a
+        // DECIMAL(1, -37) value looked up in DECIMAL(38, 2) map keys, which can equal it only
+        // when it is 0, as the map keys cannot hold a multiple of 10^37.
+        withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+          checkAnswer(
+            sql("SELECT map_contains_key(map(0E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(0E37BD, 1), CAST(0.01 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(1E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(CAST(0 AS DECIMAL(38, 2)), 1), 0E37BD), " +
+              "map_contains_key(map(CAST(0.01 AS DECIMAL(38, 2)), 1), 0E37BD), " +
+              "map_contains_key(map(CAST(0 AS DECIMAL(38, 2)), 1), 1E37BD)"),
+            Row(true, false, false, true, false, false))
+        }
+
+        val as = rows.map(_._1) :+ "1.0"
+        val bs = rows.map(_._2) :+ "1.0"
+        val joinCount = as.flatMap(a => bs.map(equal(a, _))).count(identity)
+        checkAnswer(sql("SELECT count(*) FROM t l JOIN t r ON l.a = r.b"), Row(joinCount))
+        // A correlated <=> compares both bounds null-safely, so rows where both are NULL match.
+        checkAnswer(
+          sql("SELECT id FROM t l WHERE EXISTS " +
+            "(SELECT 1 FROM t r WHERE r.id = l.id AND r.b <=> l.a)"),
+          table.filter { case (_, r) =>
+            (r("a"), r("b")) match {
+              case (Some(x), Some(y)) => x.compare(y) == 0
+              case (x, y) => x.isEmpty && y.isEmpty
+            }
+          }.map(r => Row(r._1)))
+        // IN / NOT IN subqueries with the rounded column (a, d) as the value, as in a IN
+        // (SELECT b), and as the subquery column, as in b IN (SELECT a): uncorrelated, correlated,
+        // empty, and with a NULL in the subquery, with and without a match.
+        Seq("a" -> "b", "b" -> "a", "d" -> "q", "q" -> "d").foreach { case (v, c) =>
+          def ids(matches: Map[String, Option[BigDecimal]] => Boolean): Seq[Row] =
+            table.filter(r => matches(r._2)).map(r => Row(r._1))
+          val all = table.map(_._2(c))
+          checkAnswer(sql(s"SELECT id FROM t WHERE $v IN (SELECT $c FROM t)"),
+            ids(r => in(r(v), all) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE $c IS NOT NULL)"),
+            ids(r => in(r(v), all.filter(_.nonEmpty)) == false))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v NOT IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == false))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id < 0), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id < 0) FROM t"),
+            table.map(r => Row(r._1, false, true)))
+          // Outside a filter, an IN subquery is planned as an existence join and returns false
+          // rather than NULL, whatever the types: IN is true if a row matches, and NOT IN is
+          // false if a row matches or a NULL is involved.
+          val withNull = Seq(1, 2, 97).map(i => table.toMap.apply(i)(c))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id IN (1, 2, 97)), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97)) FROM t"),
+            table.map { case (i, r) =>
+              Row(i, in(r(v), withNull) == true, in(r(v), withNull) == false)
+            })
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97))"),
+            Nil)
+        }
+        // The same as with a common type that does not round.
+        val inSubqueryWithNull = "SELECT id, %s IN (SELECT %s FROM t WHERE id IN (1, 2, 97)), " +
+          "%s NOT IN (SELECT %s FROM t WHERE id IN (1, 2, 97)) FROM t"
+        checkAnswer(sql(inSubqueryWithNull.format("a", "b", "a", "b")),
+          sql(inSubqueryWithNull.format("CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))",
+            "CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))")).collect().toSeq)
+      }
+    }
+  }
+
+  test("SPARK-62676: decimal comparisons that are not rewritten to compare exactly") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      def roundings(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
+        _.expressions.flatMap(_.collect { case e: ExactDecimalBound => e })
+      }
+      def narrowingCasts(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
+        _.expressions.flatMap(_.collect {
+          case c @ Cast(DecimalExpression(_, childScale), DecimalType.Fixed(_, s), _, _)
+              if childScale > s => c
+        })
+      }
+      withTable("t") {
+        sql("CREATE TABLE t (a DECIMAL(38, 6), b DECIMAL(38, 3), c DECIMAL(20, 3)) USING parquet")
+        val exact = sql("SELECT a = b, a < b, a IN (b, 1.5), a IN (SELECT b FROM t) FROM t")
+        assert(roundings(exact).nonEmpty)
+        // A nondeterministic operand keeps the rounding cast to the common type.
+        Seq("CAST(rand(7) AS DECIMAL(38, 6)) = b", "CAST(rand(7) AS DECIMAL(38, 6)) < b",
+            "CAST(rand(7) AS DECIMAL(38, 6)) IN (b)",
+            "CAST(rand(7) AS DECIMAL(38, 6)) IN (SELECT b FROM t)").foreach { predicate =>
+          val df = sql(s"SELECT $predicate FROM t")
+          assert(roundings(df).isEmpty, predicate)
+          assert(narrowingCasts(df).nonEmpty, predicate)
+        }
+        // BETWEEN and NULLIF evaluate their first argument once, so they compare it exactly even
+        // when it is nondeterministic.
+        withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+          Seq("CAST(rand(7) AS DECIMAL(38, 6)) BETWEEN b AND b",
+              "NULLIF(CAST(rand(7) AS DECIMAL(38, 6)), b)").foreach { expression =>
+            val df = sql(s"SELECT $expression FROM t")
+            assert(roundings(df).nonEmpty, expression)
+          }
+        }
+        // An equality or IN reads its operands twice, so an operand that holds a subquery keeps
+        // the rounding cast. An inequality reads it once, so it is rewritten.
+        Seq("a = (SELECT max(b) FROM t)", "a <=> (SELECT max(b) FROM t)",
+            "a IN ((SELECT max(b) FROM t), 1.5)",
+            "map_contains_key(map(b, 1), (SELECT max(a) FROM t))").foreach { predicate =>
+          val df = sql(s"SELECT $predicate FROM t")
+          assert(roundings(df).isEmpty, predicate)
+          assert(narrowingCasts(df).nonEmpty, predicate)
+        }
+        // An explicit cast to the common type keeps the rounding comparison.
+        val explicitCast = sql("SELECT CAST(CAST(1.0005 AS DECIMAL(38, 6)) AS DECIMAL(38, 3)) = " +
+          "CAST(1.001 AS DECIMAL(38, 3)), " +
+          "CAST(1.0005 AS DECIMAL(38, 6)) = CAST(1.001 AS DECIMAL(38, 3))")
+        val Seq(withCast, withoutCast) = explicitCast.queryExecution.analyzed.expressions
+        assert(!withCast.exists(_.isInstanceOf[ExactDecimalBound]), withCast)
+        assert(withoutCast.exists(_.isInstanceOf[ExactDecimalBound]), withoutCast)
+        checkAnswer(explicitCast, Row(true, false))
+        val subqueryInequality = sql("SELECT b > (SELECT avg(b) FROM t) FROM t")
+        assert(roundings(subqueryInequality).nonEmpty)
+        assert(narrowingCasts(subqueryInequality).isEmpty)
+        // Comparisons whose common type fits in the max precision are not rewritten.
+        Seq("SELECT a = c, a < c, a IN (c, 1.5), a IN (SELECT c FROM t) FROM t",
+            "SELECT b = c FROM t").foreach { query =>
+          val df = sql(query)
+          assert(roundings(df).isEmpty, query)
+          assert(narrowingCasts(df).isEmpty, query)
+        }
+        // Result types of other expressions keep rounding to the common type.
+        assert(sql("SELECT a FROM t UNION ALL SELECT b FROM t").schema.head.dataType ==
+          DecimalType(38, 3))
+        assert(sql("SELECT coalesce(a, b), CASE WHEN a > 0 THEN a ELSE b END FROM t").schema
+          .map(_.dataType) == Seq(DecimalType(38, 3), DecimalType(38, 3)))
+        // The exact comparisons of NOT NULL operands are NOT NULL, as the comparisons they
+        // replace, and those of nullable operands are nullable.
+        val nonNull = sql("SELECT CAST(id AS DECIMAL(38, 6)) = CAST(id AS DECIMAL(38, 3)), " +
+          "CAST(id AS DECIMAL(38, 6)) < CAST(id AS DECIMAL(38, 3)), " +
+          "CAST(id AS DECIMAL(38, 6)) IN (CAST(id AS DECIMAL(38, 3)), 1.5), " +
+          "CAST(id AS DECIMAL(38, 3)) IN (1.0005), " +
+          "CAST(id AS DECIMAL(38, 6)) IN (SELECT CAST(id AS DECIMAL(38, 3)) FROM range(1)) " +
+          "FROM range(2)")
+        assert(nonNull.schema.forall(!_.nullable), nonNull.schema)
+        checkAnswer(nonNull, Seq(Row(true, false, true, false, true),
+          Row(true, false, true, false, false)))
+        assert(sql("SELECT a = b, a IN (b, 1.5) FROM t").schema.forall(_.nullable))
+      }
+    }
+  }
+
+  test("SPARK-62676: exact decimal comparisons in map_contains_key, subqueries and plans") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      // map_contains_key never casts a key or a map key to a type it overflows, so it returns
+      // false without an error or a NULL.
+      checkAnswer(
+        sql("SELECT map_contains_key(map(CAST(1E32 AS DECIMAL(38, 3)), 1), " +
+          "CAST(1 AS DECIMAL(38, 6))), " +
+          "map_contains_key(map(CAST(1 AS DECIMAL(38, 6)), 1), CAST(1E32 AS DECIMAL(38, 3))), " +
+          "map_contains_key(map(CAST(1E18 AS BIGINT), 1), CAST(1.5 AS DECIMAL(38, 20))), " +
+          "map_contains_key(map(CAST(1E18 AS BIGINT), 1), CAST(1E18 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(1L, 1), CAST(9300000000000000000 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(CAST(1 AS DECIMAL(38, 20)), 1), -9223372036854775808L), " +
+          "map_contains_key(map(CAST(-9223372036854775808 AS DECIMAL(38, 19)), 1), " +
+          "-9223372036854775808L), " +
+          "map_contains_key(map(-9223372036854775808L, 1), " +
+          "CAST(-9223372036854775808 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(9223372036854775807L, 1), " +
+          "CAST(9223372036854775807 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(1L, 1), CAST(-9300000000000000000 AS DECIMAL(38, 19)))"),
+        Row(false, false, false, true, false, false, true, true, true, false))
+      checkAnswer(sql("SELECT map_contains_key(map(CAST(id AS DECIMAL(38, 6)), 1), " +
+        "CAST(id AS DECIMAL(38, 3))) FROM range(3)"), Seq.fill(3)(Row(true)))
+
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, a DECIMAL(38, 6), b DECIMAL(38, 3), " +
+          "m MAP<DECIMAL(38, 6), INT>) USING parquet")
+        sql("INSERT INTO t VALUES (0, 1.000500, 1.001, map(1.000500, 1)), " +
+          "(1, 1.001000, 1.001, map(1.001000, 1)), (2, NULL, 2.000, map(2.000000, 1)), " +
+          "(3, 2.000000, NULL, NULL)")
+        // The lookup is chosen during analysis, so a later change of the legacy common type
+        // does not change it.
+        val expected = Seq(Row(0, false), Row(1, true), Row(2, true), Row(3, null))
+        val lookup = sql("SELECT id, map_contains_key(m, b) FROM t")
+        lookup.queryExecution.analyzed
+        // A key of 10^32 overflows the legacy common type DECIMAL(38, 6), so a lookup chosen
+        // again under the legacy setting would not return false.
+        val largeKey = sql("SELECT map_contains_key(map(CAST(id AS DECIMAL(38, 6)), 1), " +
+          "CAST(1E32 AS DECIMAL(38, 3))) FROM range(1)")
+        assert(largeKey.queryExecution.analyzed.exists(_.expressions.exists(_.exists(
+          _.isInstanceOf[ExactDecimalComparison]))), largeKey.queryExecution.analyzed)
+        withView("v") {
+          sql("CREATE VIEW v AS SELECT id, map_contains_key(m, b) AS found FROM t")
+          withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "true") {
+            checkAnswer(lookup, expected)
+            checkAnswer(sql("SELECT * FROM v"), expected)
+            checkAnswer(largeKey, Row(false))
+          }
+        }
+        checkAnswer(lookup, expected)
+        assert(lookup.queryExecution.optimizedPlan.expressions.forall(!_.exists {
+          case _: ArrayFilter | _: ArrayTransform => true
+          case _ => false
+        }))
+
+        // An inequality with a subquery operand is rewritten: avg(a) is DECIMAL(38, 10), so the
+        // common type DECIMAL(38, 3) would round 1.0005 to 1.001.
+        checkAnswer(sql("SELECT id FROM t WHERE b > (SELECT avg(a) FROM t WHERE id = 0)"),
+          Seq(Row(0), Row(1), Row(2)))
+        checkAnswer(sql("SELECT id FROM t WHERE b <= (SELECT avg(a) FROM t WHERE id = 0)"), Nil)
+
+        // Unaliased correlated IN subqueries keep their names.
+        val names = sql("SELECT a IN (SELECT b FROM t r WHERE r.id = l.id), " +
+          "a NOT IN (SELECT b FROM t r WHERE r.id = l.id), " +
+          "b IN (SELECT a FROM t r WHERE r.id = l.id) FROM t l").columns.toSeq
+        assert(names == Seq("(a IN (listquery(id)))", "(NOT (a IN (listquery(id))))",
+          "(b IN (listquery(id)))"))
+
+        // The subquery checks recognize an exact equality as a correlated equality.
+        val correlatedIn = "SELECT id FROM t l WHERE l.id IN (SELECT max(r.id) FROM t r " +
+          "WHERE r.b = l.a)"
+        checkAnswer(sql(correlatedIn), Row(1))
+        withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "false") {
+          checkAnswer(sql(correlatedIn), Row(1))
+        }
+        val groupedScalar = "SELECT id, (SELECT sum(r.id) FROM t r WHERE r.b = l.a " +
+          "GROUP BY r.b) FROM t l"
+        val scalarRows = Seq(Row(0, null), Row(1, 1L), Row(2, null), Row(3, 2L))
+        checkAnswer(sql(groupedScalar), scalarRows)
+        withSQLConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN.key -> "false") {
+          checkAnswer(sql(groupedScalar), scalarRows)
+        }
+
+        // The optimizer infers that the rounded operand of a join key is not NULL.
+        val join = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a = r.b")
+        checkAnswer(join, Seq(Row(1, 0), Row(1, 1), Row(3, 2)))
+        assert(join.queryExecution.optimizedPlan.exists(_.expressions.exists(_.exists {
+          case IsNotNull(attribute: Attribute) => attribute.name == "a"
+          case _ => false
+        })))
+        // The exact equality has one equi-join key, the rounding cast of a, as the rounding
+        // equality had.
+        val joinKeys = join.queryExecution.optimizedPlan.collect {
+          case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) => (leftKeys, rightKeys)
+        }
+        assert(joinKeys.length == 1 && joinKeys.head._1.length == 1, joinKeys)
+        assert(joinKeys.head._1.head.exists {
+          case Cast(attribute: Attribute, DecimalType.Fixed(38, 3), _, _) => attribute.name == "a"
+          case _ => false
+        }, joinKeys)
+        // An IN between join sides adds no equi-join key, with one item or a repeated one.
+        Seq("l.a IN (r.b)", "l.a IN (r.b, r.b)").foreach { in =>
+          val inJoin = sql(s"SELECT l.id, r.id FROM t l JOIN t r ON l.id = r.id AND $in")
+          checkAnswer(inJoin, Row(1, 1))
+          val inJoinKeys = inJoin.queryExecution.optimizedPlan.collect {
+            case ExtractEquiJoinKeys(_, leftKeys, _, _, _, _, _, _) => leftKeys
+          }
+          assert(inJoinKeys.map(_.length) == Seq(1), inJoin.queryExecution.optimizedPlan)
+        }
+        // A broadcast range join takes the exact bound, not the relaxed cast comparison, as its
+        // range key.
+        withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+          val rangeJoin = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a < r.b")
+          checkAnswer(rangeJoin, Seq(Row(0, 0), Row(0, 1), Row(0, 2), Row(1, 2)))
+          val rangeKeys = rangeJoin.queryExecution.optimizedPlan.collect {
+            case ExtractRangeJoinKeys(leftKeys, _, _) => leftKeys
+          }
+          assert(rangeKeys.nonEmpty && rangeKeys.forall(_.exists(_.exists {
+            case _: ExactDecimalBound => true
+            case _ => false
+          })), rangeJoin.queryExecution.optimizedPlan)
+        }
+        // With ANSI mode off, constraint inference carries a filter on b across the cast
+        // equality to the rounded side, as it did for the rounding equality.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          val filtered = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a = r.b WHERE r.b > 1.5")
+          checkAnswer(filtered, Row(3, 2))
+          assert(filtered.queryExecution.optimizedPlan.exists {
+            case Filter(condition, _) => condition.exists {
+              case GreaterThan(Cast(attribute: Attribute, _, _, _), _) => attribute.name == "a"
+              case _ => false
+            }
+            case _ => false
+          }, filtered.queryExecution.optimizedPlan)
+        }
+        // A comparison of constants stays a constant during analysis.
+        checkAnswer(sql("SELECT sort_array(array(2, 1), " +
+          "CAST(1.0005 AS DECIMAL(38, 6)) < CAST(1.001 AS DECIMAL(38, 3)))"), Row(Seq(1, 2)))
+        checkAnswer(sql("SELECT * FROM range(5) " +
+          "LIMIT IF(CAST(2 AS DECIMAL(38, 6)) < CAST(1.001 AS DECIMAL(38, 3)), 1, 2)"),
+          Seq(Row(0L), Row(1L)))
+        checkAnswer(sql("SELECT * FROM range(5) LIMIT IF(CAST(1.0005 AS DECIMAL(38, 6)) " +
+          "IN (CAST(1.001 AS DECIMAL(38, 3)), 2), 1, 2)"), Seq(Row(0L), Row(1L)))
+        // Typed NULL items, which only the Dataset API produces, keep the NULL semantics of IN.
+        val typedNull = typedLit[java.math.BigDecimal](null)
+        checkAnswer(spark.table("t").select(col("b").isin(typedNull),
+          !col("b").isin(lit(BigDecimal("1.0005")), typedNull)), Seq.fill(4)(Row(null, null)))
+
+        // An IN that rounds only the value, of constant items, reads the floor of the value once,
+        // with no With and whatever spark.sql.alwaysInlineCommonExpr is, in a projection and in
+        // a filter.
+        def floors(df: DataFrame): Seq[Expression] =
+          df.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
+            case f @ ExactDecimalBound(_, _, false) => f
+          }))
+        Seq("true", "false").foreach { alwaysInline =>
+          withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
+            val constants = "(CAST(1.001 AS DECIMAL(38, 3)), 1.5)"
+            val in = sql(s"SELECT id, a IN $constants FROM t")
+            checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, false)))
+            assert(!in.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+              case _: With => true
+              case _ => false
+            })))
+            assert(floors(in).length == 1, in.queryExecution.optimizedPlan)
+            val filtered = sql(s"SELECT id FROM t WHERE a IN $constants")
+            checkAnswer(filtered, Row(1))
+            assert(floors(filtered).length == 1, filtered.queryExecution.optimizedPlan)
+          }
+        }
+        // With a column item, it compares the value with each item exactly.
+        checkAnswer(sql("SELECT id, a IN (b, 1.5), a NOT IN (b, 1.5) FROM t"),
+          Seq(Row(0, false, true), Row(1, true, false), Row(2, null, null),
+            Row(3, null, null)))
+        // A correlated subquery keeps an IN of an outer column among its predicates, so that
+        // decorrelation pulls it up into the join, with or without the decorrelation framework.
+        Seq("true", "false").foreach { decorrelate =>
+          withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> decorrelate) {
+            Seq(
+              "SELECT id FROM t l WHERE EXISTS " +
+                "(SELECT 1 FROM t r WHERE r.id = l.id AND l.a IN (r.b, 1.5))",
+              "SELECT id FROM t l WHERE l.id IN " +
+                "(SELECT r.id FROM t r WHERE r.id = l.id AND l.a IN (r.b, 1.5))"
+            ).foreach { query =>
+              val df = sql(query)
+              checkAnswer(df, Row(1))
+              assert(!df.queryExecution.optimizedPlan.exists {
+                case p: Project => p.projectList.exists(_.exists(_.isInstanceOf[ExactDecimalBound]))
+                case _ => false
+              }, df.queryExecution.optimizedPlan)
+            }
+          }
+        }
+        // Rewritten comparisons without the cast comparison, here with a scalar subquery
+        // operand, still give the rounded column an inferred IS NOT NULL filter.
+        val subqueryBound = sql("SELECT id FROM t WHERE a > (SELECT min(b) FROM t)")
+        checkAnswer(subqueryBound, Row(3))
+        assert(subqueryBound.queryExecution.optimizedPlan.exists(_.expressions.exists(_.exists {
+          case IsNotNull(attribute: Attribute) => attribute.name == "a"
+          case _ => false
+        })), subqueryBound.queryExecution.optimizedPlan)
+        // The scalar subquery checks of the single-pass resolver see the exact equality in a
+        // CTE body as a correlated equality.
+        withSQLConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN.key -> "false") {
+          val cteSubquery = withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            val df = sql("SELECT id, (WITH cte AS (SELECT r.b, count(*) AS cnt FROM t r " +
+              "WHERE r.b = l.a GROUP BY r.b) SELECT cnt FROM cte) FROM t l")
+            df.queryExecution.assertAnalyzed()
+            df
+          }
+          checkAnswer(cteSubquery, Seq(Row(0, null), Row(1, 2L), Row(2, null), Row(3, 1L)))
+        }
+        // The single-pass resolver resolves rewritten IN subqueries itself.
+        Seq(
+          "SELECT id FROM t WHERE a IN (SELECT b FROM t)" -> Seq(Row(1), Row(3)),
+          "SELECT id FROM t WHERE a NOT IN (SELECT b FROM t WHERE b IS NOT NULL)" -> Seq(Row(0)),
+          "SELECT id FROM t l WHERE l.a IN (SELECT r.b FROM t r WHERE r.id = l.id)" -> Seq(Row(1))
+        ).foreach { case (query, expectedRows) =>
+          val df = withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            val df = sql(query)
+            df.queryExecution.assertAnalyzed()
+            df
+          }
+          checkAnswer(df, expectedRows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62676: exact decimal comparisons take their nullability from their inputs") {
+    // ROLLUP and the outer joins of a Dataset make an operand nullable after type coercion.
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      Seq("true", "false").foreach { codegen =>
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+          val comparison = sql("SELECT d, d = CAST(0 AS DECIMAL(38, 3)), " +
+            "(d = CAST(0 AS DECIMAL(38, 3))) IS NULL " +
+            "FROM (SELECT CAST(id AS DECIMAL(38, 6)) AS d FROM range(1)) GROUP BY ROLLUP(d)")
+          assert(comparison.schema(1).nullable)
+          checkAnswer(comparison, Seq(Row(BigDecimal("0.000000"), true, false),
+            Row(null, null, true)))
+          checkAnswer(
+            sql("SELECT c, c IN (1.0005), c NOT IN (1.0005) " +
+              "FROM (SELECT CAST(id AS DECIMAL(38, 3)) AS c FROM range(1)) GROUP BY ROLLUP(c)"),
+            Seq(Row(BigDecimal("0.000"), false, true), Row(null, null, null)))
+          // Grouping by a literal item replaces it with a nullable column.
+          checkAnswer(
+            sql("SELECT a, b, a IN (b, 1.5) FROM VALUES " +
+              "(CAST(1.0005 AS DECIMAL(38, 6)), CAST(2 AS DECIMAL(38, 3))) AS v(a, b) " +
+              "GROUP BY ROLLUP(a, b, 1.5)"),
+            Seq(Row(BigDecimal("1.000500"), BigDecimal("2.000"), false),
+              Row(BigDecimal("1.000500"), BigDecimal("2.000"), null),
+              Row(BigDecimal("1.000500"), null, null), Row(null, null, null)))
+          // Also in an IN that rounds only the value, whose items are constants.
+          val valueRounded = sql("SELECT a, a IN (CAST(1.001 AS DECIMAL(38, 3)), 1.5) FROM " +
+            "VALUES (CAST(1.0005 AS DECIMAL(38, 6))) AS v(a) GROUP BY ROLLUP(a, 1.5)")
+          assert(valueRounded.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+            case EqualNullSafe(_: ExactDecimalBound, _: ExactDecimalBound) => true
+            case _ => false
+          })), valueRounded.queryExecution.analyzed)
+          checkAnswer(valueRounded, Seq(Row(BigDecimal("1.000500"), false),
+            Row(BigDecimal("1.000500"), null), Row(null, null)))
+          checkAnswer(
+            sql("SELECT c, c IN (1.0005) " +
+              "FROM (SELECT CAST(id AS DECIMAL(38, 3)) AS c FROM range(1)) " +
+              "GROUP BY ROLLUP(c, 1.0005)"),
+            Seq(Row(BigDecimal("0.000"), false), Row(BigDecimal("0.000"), null),
+              Row(null, null)))
+
+          val left = spark.createDataFrame(
+            java.util.Arrays.asList(Row(0L, new java.math.BigDecimal("1.000500")),
+              Row(1L, new java.math.BigDecimal("1.000500"))),
+            new StructType().add("id", LongType, nullable = false)
+              .add("d6", DecimalType(38, 6), nullable = false))
+          val right = spark.createDataFrame(
+            java.util.Arrays.asList(Row(0L, new java.math.BigDecimal("1.001"),
+              new java.math.BigDecimal("0.000500"),
+              Map(new java.math.BigDecimal("1.000500") -> 1))),
+            new StructType().add("id", LongType, nullable = false)
+              .add("d3", DecimalType(38, 3), nullable = false)
+              .add("r6", DecimalType(38, 6), nullable = false)
+              .add("m", MapType(DecimalType(38, 6), IntegerType), nullable = false))
+          val joined = left.join(right, left("id") === right("id"), "left_outer")
+          // The unmatched row's NULL item makes NOT IN NULL, so the filter drops it.
+          checkAnswer(joined.filter(!left("d6").isin(right("d3"))).select(left("id")), Row(0L))
+          val zero = lit(new java.math.BigDecimal("0.000")).cast(DecimalType(38, 3))
+          val bigKey = lit(new java.math.BigDecimal("100000000000000000000000000000000"))
+            .cast(DecimalType(38, 3))
+          checkAnswer(
+            joined.select(left("id"), right("r6") === zero, (right("r6") === zero).isNull,
+              map_contains_key(right("m"), bigKey)),
+            Seq(Row(0L, false, false, false), Row(1L, null, true, null)))
+        }
+      }
+    }
+  }
+
   test("SPARK-29239: Subquery should not cause NPE when eliminating subexpression") {
     withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
         SQLConf.SUBQUERY_REUSE_ENABLED.key -> "false",
@@ -3316,6 +3907,75 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           "FROM t1 WHERE t1a = 'val1c')")
         assert(df.collect().length == 0)
       }
+    }
+  }
+
+  test("SPARK-58211: subexpression elimination respects AND/OR short-circuit with chained ANDs") {
+    // A subexpression (1 / id) repeated inside a short-circuited operand of a chained AND/OR
+    // must not be hoisted and eagerly evaluated. For id = 0, `id != 0` is false, so the second
+    // operand should never be evaluated and no divide-by-zero should be raised. The subexpression
+    // is duplicated *inside* operand 2 (not split across operands 2 and 3) so the failure shape
+    // does not depend on how many operands the one-level peel happened to drop, and operand 3 is
+    // non-foldable to keep it in the plan. skipForShortcutExpr must peel every leading AND/OR
+    // operand, not just one, to make this hold for three or more operands. ANSI mode is pinned
+    // because that is what turns the extra evaluation into a failure: with it off the division
+    // returns null and both answers hold either way.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
+      val andQuery =
+        "select id != 0 and (1 / id + 1 / id) > 0 and id >= 0 from range(0, 1, 1, 1)"
+      checkAnswer(sql(andQuery), Row(false))
+
+      val orQuery =
+        "select id == 0 or (1 / id + 1 / id) > 0 or id < 0 from range(0, 1, 1, 1)"
+      checkAnswer(sql(orQuery), Row(true))
+    }
+  }
+
+  test("SPARK-59579: subexpression elimination respects a conditional the shortcut peel reaches") {
+    // The peel walks the leading AND operands to reach the CASE WHEN / IF, which is the one operand
+    // that is always evaluated. `1 / id` is repeated inside a single branch body, so it is shared
+    // with no other branch and runs only when that branch does. For id = 0 the other branch runs,
+    // so `1 / id` should never be computed. Recursing into every child of the expression the peel
+    // lands on hoisted it out of the branch, computing it for id = 0 and raising [DIVIDE_BY_ZERO].
+    // ANSI mode is pinned on because that is what turns the extra evaluation into a failure: with
+    // it off the division returns null, the branch still yields false, and the test would pass
+    // either way in the scheduled non-ANSI build.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
+      val caseWhenQuery = "select (case when id = 0 then false " +
+        "else (1 / id + 1 / id) > 0 end) and id >= 0 from range(0, 1, 1, 1)"
+      checkAnswer(sql(caseWhenQuery), Row(false))
+
+      val ifQuery =
+        "select if(id = 0, false, (1 / id + 1 / id) > 0) and id >= 0 from range(0, 1, 1, 1)"
+      checkAnswer(sql(ifQuery), Row(false))
+    }
+  }
+
+  test("SPARK-60418: subexpression elimination respects IN short-circuit") {
+    // `IN` evaluates the list elements until one matches, so an element past the match is never
+    // evaluated. `1 / id` is repeated inside such an element, so it is a common subexpression
+    // that only that element needs. For id = 0 the first element matches, so `1 / id` should
+    // never be computed; recursing into every child of the `IN` hoisted it out of the list and
+    // raised [DIVIDE_BY_ZERO]. The second query is the shape the JIRA reported, where two `IN`s
+    // share the element, so the element is common while neither `IN` is. ANSI mode is pinned on
+    // because that is what turns the extra evaluation into a failure: with it off the division
+    // returns null and both answers hold either way.
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_SKIP_FOR_SHORTCUT_EXPR.key -> "true") {
+      val inQuery = "select id in (id, 1 / id + 1 / id) from range(0, 1, 1, 1)"
+      checkAnswer(sql(inQuery), Row(true))
+
+      val sharedQuery = "select id in (id, 1 / id), id in (id, 1 / id, 7) " +
+        "from range(0, 1, 1, 1)"
+      checkAnswer(sql(sharedQuery), Row(true, true))
     }
   }
 
@@ -3747,17 +4407,18 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-33084: Add jar support Ivy URI in SQL") {
     val sc = spark.sparkContext
     // transitive=false, only download specified jar
-    sql(s"ADD JAR ivy://org.springframework:spring-core:6.1.6?transitive=false")
+    sql("ADD JAR " +
+      withAdditionalRemoteRepos("ivy://org.springframework:spring-core:6.1.6?transitive=false"))
     assert(sc.listJars().exists(_.contains("org.springframework_spring-core-6.1.6.jar")))
     assert(!sc.listJars().exists(_.contains("org.springframework_spring-jcl-6.1.6.jar")))
 
     // default transitive=true, test download ivy URL jar return multiple jars
-    sql("ADD JAR ivy://org.awaitility:awaitility:4.2.1")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.awaitility:awaitility:4.2.1"))
     assert(sc.listJars().exists(_.contains("org.awaitility_awaitility-4.2.1.jar")))
     assert(sc.listJars().exists(_.contains("org.hamcrest_hamcrest-2.1.jar")))
 
-    sql("ADD JAR ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
-      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true")
+    sql("ADD JAR " + withAdditionalRemoteRepos("ivy://org.junit.jupiter:junit-jupiter:5.10.2" +
+      "?exclude=org.junit.jupiter:junit-jupiter-engine&transitive=true"))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-api-5.10.2.jar")))
     assert(sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-params-5.10.2.jar")))
     assert(!sc.listJars().exists(_.contains("org.junit.jupiter_junit-jupiter-engine-5.10.2.jar")))
@@ -4657,6 +5318,35 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     }
   }
 
+  test("SPARK-60943: Don't eliminate a cast from DECIMAL(19, 0) to BIGINT which can overflow") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("dt") {
+        sql("create table dt using parquet as select 9999999999999999999BD as d")
+        val msg = intercept[SparkArithmeticException] {
+          sql("select cast(cast(d as bigint) as double) from dt").collect()
+        }.getMessage
+        assert(msg.contains("[CAST_OVERFLOW]"))
+      }
+    }
+  }
+
+  test("SPARK-60943: Don't unwrap a comparison on a cast from DECIMAL(19, 0) to BIGINT") {
+    withTable("dt") {
+      sql("create table dt using parquet as select 9999999999999999999BD as d")
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          checkAnswer(sql("select try_cast(d as bigint) is not null from dt"), Row(false))
+          val query = sql("select d from dt where cast(d as bigint) > 0")
+          if (ansi == "true") {
+            intercept[SparkArithmeticException](query.collect())
+          } else {
+            checkAnswer(query, Seq.empty)
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-40903: Don't reorder Add for canonicalize if it is decimal type") {
     val tableName = "decimalTable"
     withTable(tableName) {
@@ -4904,18 +5594,21 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-49659: Unsupported scalar subqueries in VALUES") {
-    checkError(
-      exception = intercept[AnalysisException](
-        sql("SELECT * FROM VALUES ((SELECT 1) + (SELECT 2))")
-      ),
-      condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_VALUES",
-      parameters = Map(),
-      context = ExpectedContext(
-        fragment = "VALUES ((SELECT 1) + (SELECT 2))",
-        start = 14,
-        stop = 45
+    withSQLConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](
+          sql("SELECT * FROM VALUES ((SELECT 1) + (SELECT 2))")
+        ),
+        condition = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.SCALAR_SUBQUERY_IN_VALUES",
+        parameters = Map(),
+        context = ExpectedContext(
+          fragment = "VALUES ((SELECT 1) + (SELECT 2))",
+          start = 14,
+          stop = 45
+        )
       )
-    )
+    }
+    checkAnswer(sql("SELECT * FROM VALUES ((SELECT 1) + (SELECT 2))"), Row(3))
   }
 
   test("SPARK-49743: OptimizeCsvJsonExpr does not change schema when pruning struct") {
@@ -4975,6 +5668,9 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   test("SPARK-52956: Preserve alias metadata when collapsing projects") {
     withTable("t1") {
       sql("CREATE TABLE t1(col1 TIMESTAMP);")
+      sql("INSERT INTO t1 VALUES (TIMESTAMP '2025-01-01 00:00:00');")
+      val ts = Timestamp.valueOf("2025-01-01 00:00:00")
+      val expected = Seq(Row(ts, ts), Row(ts, ts))
 
       val query = """WITH cte AS (
                     |      SELECT col1, col1 FROM t1
@@ -4991,27 +5687,32 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
         val finalPlan =
           basePlan.toDF("col_0", "col_1").select("col_0", "col_1").toDF("col1", "col1")
         finalPlan.queryExecution.assertOptimized()
+        assert(
+          finalPlan.queryExecution.optimizedPlan.exists {
+            case p: Project => p.projectList.exists(_.metadata.contains("__is_duplicate"))
+            case _ => false
+          }
+        )
+        checkAnswer(finalPlan, expected)
       }
 
       withSQLConf(
         SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
         SQLConf.PRESERVE_ALIAS_METADATA_WHEN_COLLAPSING_PROJECTS.key -> "false"
       ) {
-        // With the flag set to false, __is_duplicate metadata will not be preserved in Project
-        // nodes under Union. This will cause RemoveRedundantAliases to remove aliases of duplicate
-        // columns and leave Union unresolved.
-        val e = intercept[SparkException] {
-          val basePlan = sql(query)
-          val finalPlan =
-            basePlan.toDF("col_0", "col_1").select("col_0", "col_1").toDF("col1", "col1")
-          finalPlan.queryExecution.assertOptimized()
-        }
-        assert(e.getCondition.contains("PLAN_VALIDATION_FAILED_RULE_IN_BATCH"))
+        // With the flag set to false, __is_duplicate metadata is dropped when collapsing projects
+        // under Union, while RemoveRedundantAliases still keeps the Union branches resolved.
+        val basePlan = sql(query)
+        val finalPlan =
+          basePlan.toDF("col_0", "col_1").select("col_0", "col_1").toDF("col1", "col1")
+        finalPlan.queryExecution.assertOptimized()
         assert(
-          e.getMessage.contains(
-            "org.apache.spark.sql.catalyst.optimizer.RemoveRedundantAliases"
-          )
+          !finalPlan.queryExecution.optimizedPlan.exists {
+            case p: Project => p.projectList.exists(_.metadata.contains("__is_duplicate"))
+            case _ => false
+          }
         )
+        checkAnswer(finalPlan, expected)
       }
     }
   }
@@ -5027,7 +5728,11 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
 
       for (confValue <- Seq(false, true)) {
         withSQLConf(
-          SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> confValue.toString
+          SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> confValue.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> confValue.toString,
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"
         ) {
           val analyzedPlan = sql(
             """SELECT
@@ -5092,13 +5797,287 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     checkAnswer(df, Row(1))
   }
 
+  // Same-name aliases of each `Union` branch in the optimized plan. These are the aliases the
+  // rule keeps to keep a branch's output distinct.
+  private def unionBranchAliasNames(plan: LogicalPlan): Seq[Seq[String]] = {
+    val union = plan.collectFirst { case u: Union => u }.get
+    union.children.map { branch =>
+      branch.collect { case p: Project => p.projectList }.flatten.collect {
+        case Alias(attr: Attribute, name) if attr.name == name => name
+      }
+    }
+  }
+
+  test("SPARK-62383: identical Union branches that re-alias an output keep their exchange") {
+    // Both branches re-alias an output, so both are protected and already share the exchange;
+    // this guards that behavior, not a fix-specific regression.
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    val query =
+      s"""SELECT id, id AS id2 FROM ($repartitioned)
+         |UNION ALL
+         |SELECT id, id AS id2 FROM ($repartitioned)
+         |""".stripMargin
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      val df = sql(query)
+      checkAnswer(df, (0L until 100L).flatMap(i => Seq(Row(i, i), Row(i, i))))
+      // Both branches keep the same-name `id AS id` below their REPARTITION.
+      assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), df.queryExecution.optimizedPlan)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+    }
+  }
+
+  test("SPARK-62383: an alias-free first Union branch does not change the later branches") {
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      // The first branch has no alias, so the two later branches must both be handled as
+      // non-first and stay identical. Protecting the first branch that happens to carry an alias
+      // splits them and loses the exchange reuse.
+      val triple = sql(
+        s"""SELECT id FROM range(0, 5)
+           |UNION ALL
+           |SELECT id FROM ($repartitioned)
+           |UNION ALL
+           |SELECT id FROM ($repartitioned)
+           |""".stripMargin)
+      checkAnswer(triple,
+        (0L until 100L).flatMap(i => Seq(Row(i), Row(i))) ++ (0L until 5L).map(Row(_)))
+      // Both later branches strip their copy of `id AS id`, so they stay identical.
+      assert(unionBranchAliasNames(triple.queryExecution.optimizedPlan) ==
+        Seq(Seq(), Seq(), Seq()), triple.queryExecution.optimizedPlan)
+      val plan = triple.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+    }
+  }
+
+  test("SPARK-62383: RemoveRedundantAliases keeps Union valid with barriers and double aliases") {
+    withSQLConf(SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT 1L AS x, 2L AS id, 3L AS id
+            |UNION ALL
+            |(SELECT /*+ REPARTITION(2) */ 0L AS x, id, id AS id FROM range(10, 12))
+            |""".stripMargin),
+        Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT 1L AS x, 2L AS id, 3L AS id
+            |UNION ALL
+            |(SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
+            |""".stripMargin),
+        Seq(Row(1L, 2L, 3L), Row(0L, 10L, 10L), Row(0L, 11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT 1L AS id, 2L AS id
+            |UNION ALL
+            |SELECT id AS id, id AS id FROM range(10, 12)
+            |""".stripMargin),
+        Seq(Row(1L, 2L), Row(10L, 10L), Row(11L, 11L)))
+      checkAnswer(
+        sql(
+          """SELECT *, x + 1L AS x1 FROM (
+            |  (SELECT /*+ REPARTITION(2) */ 1L AS x, id, id AS id FROM range(1, 2))
+            |  UNION ALL
+            |  (SELECT 0L AS x, id, id AS id FROM range(10, 12) ORDER BY id)
+            |)
+            |""".stripMargin),
+        Seq(Row(1L, 1L, 1L, 2L), Row(0L, 10L, 10L, 1L), Row(0L, 11L, 11L, 1L)))
+    }
+  }
+
+  test("SPARK-62383: a plain Union branch after a re-aliasing first branch keeps the exchange") {
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      // The first branch re-aliases an output, so it does not consume the first-branch handling.
+      // The second branch gets it and keeps `id AS id` below its REPARTITION, so the two
+      // exchanges still match and the second branch reuses the first one.
+      Seq(
+        s"""SELECT id, id AS id2 FROM ($repartitioned)
+           |UNION ALL
+           |SELECT id, id + 1 AS id2 FROM ($repartitioned)
+           |""".stripMargin ->
+          (0L until 100L).flatMap(i => Seq(Row(i, i), Row(i, i + 1))),
+        s"""SELECT id, id + 1 AS id2 FROM ($repartitioned)
+           |UNION ALL
+           |SELECT id, id AS id2 FROM ($repartitioned)
+           |""".stripMargin ->
+          (0L until 100L).flatMap(i => Seq(Row(i, i + 1), Row(i, i)))
+      ).foreach { case (query, expected) =>
+        val df = sql(query)
+        checkAnswer(df, expected)
+        // Both branches keep the same-name `id AS id` below their REPARTITION.
+        assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+          Seq(Seq("id"), Seq("id")), df.queryExecution.optimizedPlan)
+        val plan = df.queryExecution.executedPlan
+        assert(plan.collect {
+          case s: ShuffleExchangeExec => s
+        }.size == 1, plan)
+        assert(plan.collect {
+          case r: ReusedExchangeExec => r
+        }.size == 1, plan)
+      }
+    }
+  }
+
+  test("SPARK-62383: a protected Union branch keeps its inner aliases") {
+    val s = "SELECT /*+ REPARTITION(4) */ id AS id, id % 3 AS v FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+      SQLConf.REMOVE_REDUNDANT_SORTS_ENABLED.key -> "true") {
+      // The second branch re-aliases `k`, so it is protected. It keeps the inner `id AS id` of
+      // its copy of `s` and still matches the first branch's copy, which the first-branch
+      // handling keeps.
+      val df = sql(
+        s"""SELECT id, id + 1 AS id2 FROM ($s)
+           |UNION ALL
+           |SELECT k, k AS k2 FROM (SELECT id % 10 AS k FROM ($s))
+           |""".stripMargin)
+      checkAnswer(df, (0L until 100L).flatMap(i => Seq(Row(i, i + 1), Row(i % 10, i % 10))))
+      // Both branches keep `id AS id` in their copy of `s`.
+      assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), df.queryExecution.optimizedPlan)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+
+      // No subtree is shared here. The protected branch keeps its aliases, so no shuffle or sort
+      // is introduced.
+      val ordered = sql(
+        """SELECT c, c AS c2 FROM (
+          |  SELECT id AS id, id + 1 AS c FROM (SELECT id FROM range(0, 6)) t5 ORDER BY id
+          |) q
+          |UNION ALL
+          |SELECT id, id FROM range(0, 3)
+          |""".stripMargin)
+      checkAnswer(ordered,
+        (0L until 6L).map(i => Row(i + 1, i + 1)) ++ (0L until 3L).map(i => Row(i, i)))
+      // The protected branch keeps `id AS id`.
+      assert(unionBranchAliasNames(ordered.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), ordered.queryExecution.optimizedPlan)
+      val orderedPlan = ordered.queryExecution.executedPlan
+      assert(orderedPlan.collect {
+        case s: ShuffleExchangeExec => s
+      }.isEmpty, orderedPlan)
+      assert(orderedPlan.collect {
+        case s: SortExec => s
+      }.isEmpty, orderedPlan)
+
+      // The other shared-subtree shape: both branches are protected.
+      val bothProtected = sql(
+        s"""SELECT id, id AS id2, v FROM ($s)
+           |UNION ALL
+           |SELECT v, v AS v2, id + 1 FROM ($s)
+           |""".stripMargin)
+      checkAnswer(bothProtected,
+        (0L until 100L).flatMap(i => Seq(Row(i, i, i % 3), Row(i % 3, i % 3, i + 1))))
+      assert(unionBranchAliasNames(bothProtected.queryExecution.optimizedPlan) ==
+        Seq(Seq("id"), Seq("id")), bothProtected.queryExecution.optimizedPlan)
+      val bothProtectedPlan = bothProtected.queryExecution.executedPlan
+      assert(bothProtectedPlan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 1, bothProtectedPlan)
+      assert(bothProtectedPlan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, bothProtectedPlan)
+    }
+  }
+
+  test("SPARK-62383: a nested Union under a protected branch keeps its exchange") {
+    val repartitioned = "SELECT /*+ REPARTITION(4) */ id AS id FROM range(0, 100)"
+    withSQLConf(
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+      SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      val df = sql(
+        s"""SELECT 1L AS id, 2L AS id2
+           |UNION ALL
+           |SELECT id, id AS id2 FROM (
+           |  SELECT id FROM ($repartitioned)
+           |  UNION ALL
+           |  SELECT id FROM ($repartitioned)
+           |) GROUP BY id
+           |""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 2L)) ++ (0L until 100L).map(i => Row(i, i)))
+      // The outer branch re-aliases `id`, so it and the inner Union are protected; the inner
+      // Union's two branches both keep `id AS id` and share one exchange.
+      assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+        Seq(Seq(), Seq("id", "id")), df.queryExecution.optimizedPlan)
+      val plan = df.queryExecution.executedPlan
+      assert(plan.collect {
+        case s: ShuffleExchangeExec => s
+      }.size == 2, plan)
+      assert(plan.collect {
+        case r: ReusedExchangeExec => r
+      }.size == 1, plan)
+    }
+  }
+
+  test("SPARK-62383: identical colliding Union branches keep their exchange") {
+    withTable("t62383") {
+      sql("CREATE TABLE t62383 (id LONG, z LONG) USING parquet")
+      sql("INSERT INTO t62383 VALUES (1L, 2L), (3L, 4L)")
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+        // Both branches repeat `id`, so the later one is redone with its whole output protected
+        // and keeps every output alias, exactly like the first branch.
+        val branch = "SELECT /*+ REPARTITION(2) */ 0L AS x, id, id AS id, z AS z FROM t62383"
+        val df = sql(s"$branch UNION ALL $branch")
+        checkAnswer(df, Seq(Row(0L, 1L, 1L, 2L), Row(0L, 3L, 3L, 4L),
+          Row(0L, 1L, 1L, 2L), Row(0L, 3L, 3L, 4L)))
+        // The later branch keeps both output aliases, exactly like the first branch.
+        assert(unionBranchAliasNames(df.queryExecution.optimizedPlan) ==
+          Seq(Seq("id", "z"), Seq("id", "z")), df.queryExecution.optimizedPlan)
+        val plan = df.queryExecution.executedPlan
+        assert(plan.collect {
+          case s: ShuffleExchangeExec => s
+        }.size == 1, plan)
+        assert(plan.collect {
+          case r: ReusedExchangeExec => r
+        }.size == 1, plan)
+      }
+    }
+  }
+
   test("SPARK-53734: Prefer table column over LCA when resolving array index") {
     val query = "SELECT 1 AS col1, col2[col1] FROM VALUES(0, ARRAY(1, 2));"
     withSQLConf(SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX.key -> "true") {
       checkAnswer(sql(query), Row(1, 1))
     }
 
-    withSQLConf(SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX.key -> "false") {
+    withSQLConf(
+      SQLConf.PREFER_COLUMN_OVER_LCA_IN_ARRAY_INDEX.key -> "false",
+      // Single-pass analyzer doesn't support this legacy behavior.
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"
+    ) {
       checkAnswer(sql(query), Row(1, 2))
     }
   }
@@ -5111,11 +6090,294 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
   }
 
   test("SPARK-56035: Introduce `AggregationValidator` for single-pass `Aggregate` validation") {
-    withSQLConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0") {
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY ALL")
       sql("SELECT col1 + rand() FROM VALUES(1) GROUP BY 1")
       sql("SELECT rand() FROM VALUES(1) GROUP BY ALL")
       sql("SELECT col1 - rand() FROM VALUES(1) GROUP BY ALL")
+    }
+  }
+
+  test("SPARK-57353: CUBE with ORDER BY - single pass resolver (tentative fallback)") {
+    // ORDER BY + grouping analytics throws ExplicitlyUnsupportedResolverFeature in pure
+    // single-pass (SPARK-57346). In tentative mode, the HybridAnalyzer falls back to legacy.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY s""".stripMargin),
+        Row(1, 30) :: Row(2, 30) :: Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: ROLLUP with HAVING - single pass resolver (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 30""".stripMargin),
+        Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: GROUPING SETS with ORDER BY - single pass resolver (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, b, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY a, b GROUPING SETS ((a, b), (a)) ORDER BY s""".stripMargin),
+        Row(1, 10, 10) :: Row(1, 20, 20) :: Row(1, null, 30) ::
+          Row(2, 30, 30) :: Row(2, null, 30) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: CUBE with NULL grouping columns - single pass resolver (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s FROM VALUES (1,10),(null,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY s""".stripMargin),
+        Row(1, 10) :: Row(null, 20) :: Row(2, 30) :: Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: ROLLUP with HAVING filtering all rows - single pass resolver" +
+      " (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 100""".stripMargin),
+        Nil)
+    }
+  }
+
+  test("SPARK-57353: CUBE with multiple aggregates in ORDER BY - single pass resolver" +
+      " (tentative fallback)") {
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s, COUNT(b) as c
+            |FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY COUNT(b), SUM(b)""".stripMargin),
+        Row(2, 30, 1) :: Row(1, 30, 2) :: Row(null, 60, 3) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: multi-column ROLLUP with HAVING - single pass resolver (tentative fallback" +
+      ", SPARK-57346)") {
+    // SPARK-57346: multi-column ROLLUP with HAVING previously produced wrong results (1 row
+    // instead of 4) in pure single-pass. Now throws ExplicitlyUnsupportedResolverFeature so
+    // tentative mode falls back to legacy for correct results.
+    val query =
+      """SELECT a, b, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+        |GROUP BY ROLLUP(a, b) HAVING SUM(b) > 25""".stripMargin
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      val legacyResult = withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      checkAnswer(sql(query), legacyResult)
+    }
+  }
+
+  test("SPARK-57353: missing-aggregation still detected after GROUPING SETS expansion") {
+    // Confirms aggregate-expression validation still fires: column 'b' is not in GROUP BY
+    // ROLLUP(a) and is not aggregated, so MISSING_AGGREGATION should be raised.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+      val ex = intercept[AnalysisException] {
+        sql(
+          """SELECT a, b, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 10""".stripMargin).collect()
+      }
+      assert(ex.getCondition === "MISSING_AGGREGATION")
+    }
+  }
+
+  test("SPARK-57353: LCA with GROUPING SETS - single pass resolver") {
+    // LCA + grouping analytics throws ExplicitlyUnsupportedResolverFeature in single-pass mode.
+    // In tentative mode, the HybridAnalyzer catches it and falls back to legacy for correct
+    // results.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as total, total + 1
+            |FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY total""".stripMargin),
+        Row(1, 30, 31) :: Row(2, 30, 31) :: Row(null, 60, 61) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: legacy analyzer handles CUBE/ROLLUP/GROUPING SETS correctly") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a) ORDER BY s""".stripMargin),
+        Row(1, 30) :: Row(2, 30) :: Row(null, 60) :: Nil)
+      checkAnswer(
+        sql(
+          """SELECT a, SUM(b) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY ROLLUP(a) HAVING SUM(b) > 30""".stripMargin),
+        Row(null, 60) :: Nil)
+    }
+  }
+
+  test("SPARK-57353: nested aggregate with GROUPING SETS is rejected") {
+    // Confirms aggregate-expression validation (nested agg check) still fires with grouping sets.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+      val ex = intercept[AnalysisException] {
+        sql(
+          """SELECT a, SUM(COUNT(b)) FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY CUBE(a)""".stripMargin).collect()
+      }
+      assert(ex.getCondition === "NESTED_AGGREGATE_FUNCTION")
+    }
+  }
+
+  test("SPARK-57353: GROUPING SETS with empty grouping list - all rows") {
+    // GROUPING SETS (()) produces a single grand-total row.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+      QueryTest.checkAnswer(
+        sql(
+          """SELECT SUM(b) as s FROM VALUES (1,10),(1,20),(2,30) AS t(a,b)
+            |GROUP BY a GROUPING SETS (())""".stripMargin),
+        Row(60) :: Nil,
+        checkToRDD = false)
+    }
+  }
+
+  test("SPARK-59019: BETWEEN succeeds when RewriteWithExpression is in excludedRules") {
+    // RewriteWithExpression is non-excludable, so adding it to excludedRules has no effect.
+    // Before the fix, this threw INTERNAL_ERROR because With nodes reached codegen.
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key ->
+      RewriteWithExpression.ruleName) {
+      checkAnswer(
+        sql("SELECT x BETWEEN 1 AND 2 AS in_range FROM (VALUES (1)) AS t(x)"),
+        Row(true))
+      checkAnswer(
+        sql("SELECT x BETWEEN 1 AND 2 AS in_range FROM (VALUES (3)) AS t(x)"),
+        Row(false))
+    }
+  }
+
+  test("SPARK-59044: OFFSET 0 succeeds when EliminateOffsets is in excludedRules") {
+    // EliminateOffsets normally removes an OFFSET 0 (a no-op) before physical planning. When the
+    // rule is excluded the Offset node survives; before the fix this failed the assertion in
+    // CollectLimitExec/GlobalLimitExec during physical planning.
+    withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> EliminateOffsets.ruleName) {
+      // Collected to the driver -> SpecialLimits -> CollectLimitExec path.
+      checkAnswer(sql("SELECT 1 AS x OFFSET 0"), Row(1))
+      // Non-terminal OFFSET 0 -> BasicOperators -> GlobalLimitExec path.
+      checkAnswer(
+        sql("SELECT * FROM (SELECT id FROM range(3) OFFSET 0) ORDER BY id"),
+        Seq(Row(0), Row(1), Row(2)))
+    }
+  }
+
+  // Runs a REPEATABLE sample over ORDER BY twice, and once as a CTE read twice in one query.
+  private def repeatableSampleOverOrderBy(): (Set[Long], Set[Long], Long) = {
+    var result: (Set[Long], Set[Long], Long) = null
+    withTable("t") {
+      spark.range(0, 20000, 1, 4).selectExpr("id AS k", "concat('v', id) AS v")
+        .write.format("parquet").saveAsTable("t")
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+          SQLConf.RANGE_EXCHANGE_SAMPLE_SIZE_PER_PARTITION.key -> "100") {
+        val sampled = "(SELECT * FROM (SELECT * FROM t ORDER BY k) " +
+          "TABLESAMPLE (10 PERCENT) REPEATABLE (42))"
+        def run(): Set[Long] = sql(s"SELECT k FROM $sampled").collect().map(_.getLong(0)).toSet
+        val leftover = sql(s"WITH s AS $sampled SELECT count(*) FROM " +
+          "(SELECT k FROM s EXCEPT SELECT k FROM s WHERE v IS NOT NULL)").head().getLong(0)
+        result = (run(), run(), leftover)
+      }
+    }
+    result
+  }
+
+  test("SPARK-61561: TABLESAMPLE REPEATABLE over ORDER BY returns the same rows " +
+      "on every execution") {
+    val (first, second, leftover) = repeatableSampleOverOrderBy()
+    assert(first.size > 1000 && first.size < 3000)
+    assert(first === second && leftover === 0L)
+  }
+
+  test("SPARK-61561: with the legacy RDD-id seed on, TABLESAMPLE REPEATABLE over ORDER BY " +
+      "can return different rows across executions") {
+    withSparkContextConf(LEGACY_RANGE_PARTITIONER_RDD_ID_SEED.key -> "true") {
+      val (first, second, leftover) = repeatableSampleOverOrderBy()
+      assert(first !== second)
+      assert(leftover > 0L)
+    }
+  }
+
+  test("SPARK-62092: a limit pushed into an outer join keeps the top rows of ORDER BY LIMIT") {
+    // sorted_t has four files of 250 values each, in descending order, so no file starts with 0
+    // to 4. A local limit in place of LIMIT 5 would keep the first rows of each file.
+    withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTable("sorted_t", "join_r") {
+        sql("CREATE TABLE sorted_t USING parquet AS SELECT id AS a FROM range(999, -1, -1, 4)")
+        sql("CREATE TABLE join_r USING parquet AS SELECT id AS b FROM range(0, 1000, 1, 4)")
+        val top5 = "(SELECT a FROM sorted_t ORDER BY a LIMIT 5)"
+        Seq(
+          s"SELECT l.a FROM $top5 l LEFT JOIN join_r r ON l.a = r.b LIMIT 3",
+          s"SELECT l.a FROM join_r r RIGHT JOIN $top5 l ON l.a = r.b LIMIT 3").foreach { query =>
+          val rows = sql(query).collect().map(_.getLong(0))
+          assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62964: signed zero array literals in subexpression elimination") {
+    withTempView("t") {
+      sql("""
+        |CREATE OR REPLACE TEMP VIEW t AS
+        |SELECT id, IF(id = 0, CAST(NULL AS DOUBLE), CAST(id AS DOUBLE)) AS y
+        |FROM range(2)
+        |""".stripMargin)
+      def arr(zero: String): String =
+        s"CAST(coalesce(IF(y IS NULL, NULL, array(y)), array($zero)) AS STRING)"
+      Seq("true", "false").foreach { wholeStage =>
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+          checkAnswer(
+            sql(s"""
+              |SELECT id,
+              |       concat(${arr("-0.0D")}, '|', ${arr("0.0D")}) AS a,
+              |       concat(${arr("0.0D")}, '|', ${arr("-0.0D")}) AS b
+              |FROM t
+              |""".stripMargin),
+            Row(0L, "[-0.0]|[0.0]", "[0.0]|[-0.0]") :: Row(1L, "[1.0]|[1.0]", "[1.0]|[1.0]") :: Nil)
+          checkAnswer(
+            sql(s"""
+              |SELECT id FROM t
+              |WHERE concat(${arr("-0.0D")}, ${arr("0.0D")}) = '[-0.0][0.0]'
+              |  AND concat(${arr("0.0D")}, ${arr("-0.0D")}) = '[0.0][-0.0]'
+              |""".stripMargin),
+            Row(0L) :: Nil)
+        }
+      }
     }
   }
 }

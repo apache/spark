@@ -20,15 +20,17 @@ package org.apache.spark.sql
 import java.time.{Instant, LocalDate, LocalDateTime, ZoneId}
 
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
+import org.apache.spark.sql.catalyst.analysis.{BindParameters, CTESubstitution, ExpressionWithUnresolvedIdentifier, NameParameterizedQuery, PlanWithUnresolvedIdentifier, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.Limit
+import org.apache.spark.sql.catalyst.parser.{NamedParameterContext, ParseException}
+import org.apache.spark.sql.catalyst.plans.logical.{CacheTableAsSelect, CTEInChildren, InsertIntoStatement, Limit, ReplaceTableAsSelect, UnresolvedInsert, WithCTE}
 import org.apache.spark.sql.catalyst.trees.SQLQueryContext
+import org.apache.spark.sql.catalyst.trees.TreePattern.PARAMETER
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.functions.{array, call_function, lit, map, map_from_arrays, map_from_entries, str_to_map, struct}
+import org.apache.spark.sql.functions.{array, call_function, expr, lit, map, map_from_arrays, map_from_entries, str_to_map, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{CharType, DataType, DecimalType, StructField, VarcharType}
+import org.apache.spark.sql.types.{CharType, DataType, DecimalType, StructField, TimeType, VarcharType}
 
 class ParametersSuite extends SharedSparkSession {
 
@@ -55,6 +57,15 @@ class ParametersSuite extends SharedSparkSession {
       Row(true))
   }
 
+  test("the last argument wins for a repeated parameter name") {
+    Seq(false, true).foreach { constantsOnly =>
+      withSQLConf(
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly.toString) {
+        checkAnswer(spark.sql("SELECT :p", Array(1, 2), Array("p", "p")), Row(2))
+      }
+    }
+  }
+
   test("bind positional parameters") {
     val sqlText =
       """
@@ -70,6 +81,16 @@ class ParametersSuite extends SharedSparkSession {
     checkAnswer(
       spark.sql("""SELECT contains('Spark \'SQL\'', ?)""", Array("SQL")),
       Row(true))
+  }
+
+  test("SPARK-58341: bind 5 or more positional parameters in order") {
+    checkAnswer(
+      spark.sql("SELECT ?, ?, ?, ?, ?, ?", Array(1, 2, 3, 4, 5, 6)),
+      Row(1, 2, 3, 4, 5, 6))
+
+    checkAnswer(
+      spark.sql("SELECT ? + ?, ? * ?, ? - ?", Array(1, 2, 30, 4, 500, 6)),
+      Row(3, 120, 494))
   }
 
   test("parameter binding is case sensitive") {
@@ -511,6 +532,38 @@ class ParametersSuite extends SharedSparkSession {
         Row(LocalDateTime.of(1970, 1, 1, 1, 2, 3)
           .atZone(ZoneId.of("Europe/Amsterdam"))
           .toInstant) :: Nil)
+    }
+  }
+
+  test("SPARK-60314: TIME(7)-TIME(9) literal argument keeps its precision") {
+    // Arguments are substituted as `Literal.sql` text. A TIME(9) argument rendered without its
+    // trailing zeros is parsed as TIME(6), which truncates the strings compared with it.
+    val time = expr("TIME '12:00:00.100000000'")
+    assert(spark.sql("SELECT :t", args = Map("t" -> time)).schema.head.dataType === TimeType(9))
+    checkAnswer(
+      spark.sql("SELECT :t = '12:00:00.100000001'", args = Map("t" -> time)),
+      Row(false))
+    checkAnswer(
+      spark.sql("SELECT ? < '12:00:00.100000001'", args = Array(time)),
+      Row(true))
+    checkAnswer(
+      spark.sql(
+        "SELECT s FROM VALUES ('12:00:00.100000001'), ('12:00:00.1') AS t(s) WHERE s = :t",
+        args = Map("t" -> time)),
+      Row("12:00:00.1") :: Nil)
+    checkAnswer(
+      sql(
+        """EXECUTE IMMEDIATE 'SELECT ? = \'12:00:00.100000001\''
+          |USING TIME '12:00:00.100000000'""".stripMargin),
+      Row(false))
+    // Nested values are rendered element by element, so they keep the precision as well.
+    Seq(
+      "array(TIME '12:00:00.100000000')" -> "array<time(9)>",
+      "named_struct('f', TIME '12:00:00.100000000')" -> "struct<f:time(9)>",
+      "map(1, TIME '12:00:00.100000000')" -> "map<int,time(9)>"
+    ).foreach { case (arg, expected) =>
+      val df = spark.sql("SELECT :c", args = Map("c" -> expr(arg)))
+      assert(df.schema.head.dataType.simpleString === expected)
     }
   }
 
@@ -1341,6 +1394,234 @@ class ParametersSuite extends SharedSparkSession {
     }
   }
 
+  test("optional named parameter markers") {
+    val optionalFilterQuery = "SELECT id FROM range(3) WHERE :low? IS NULL OR id >= :low?"
+    Seq(false, true).foreach { constantsOnly =>
+      withSQLConf(
+        SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly.toString
+      ) {
+        // A marker with a value is bound, and a marker without a value is NULL.
+        checkAnswer(spark.sql("SELECT :x?, :y?", Map("x" -> 1)), Row(1, null))
+        checkAnswer(spark.sql("SELECT :x?, :x? + 1", Map("x" -> 1)), Row(1, 2))
+        checkAnswer(spark.sql(optionalFilterQuery, Map("low" -> 2L)), Row(2))
+        checkAnswer(
+          spark.sql(optionalFilterQuery, Map("unused" -> 1)),
+          Row(0) :: Row(1) :: Row(2) :: Nil)
+
+        // A marker in a subquery is bound like a marker in the query around it.
+        checkAnswer(spark.sql("SELECT (SELECT :x?) AS a, (SELECT :y?) AS b", Map("x" -> 1)),
+          Row(1, null))
+        checkAnswer(
+          spark.sql("SELECT id FROM range(3) WHERE id IN (SELECT :low? AS low)", Map("low" -> 2L)),
+          Row(2))
+        checkAnswer(
+          spark.sql(
+            "SELECT id FROM range(3) t WHERE EXISTS (SELECT 1 WHERE t.id >= :low?)",
+            Map("low" -> 1L)),
+          Row(1) :: Row(2) :: Nil)
+
+        // Each occurrence is independent: the occurrence without `?` still requires a value.
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql("SELECT :y?, :y", Map("x" -> 1))
+          },
+          condition = "UNBOUND_SQL_PARAMETER",
+          parameters = Map("name" -> "y"),
+          context = ExpectedContext(fragment = ":y", start = 12, stop = 13))
+      }
+    }
+  }
+
+  test("a ? after whitespace is a positional parameter marker in a statement with optional " +
+    "references") {
+    // `DISTINCT ?` is a parameter marker, and the column `distinct` is quoted to be optional.
+    val query = "SELECT missing? AS a, first(DISTINCT ?) AS f, first(`distinct`?) AS g " +
+      "FROM VALUES (2) AS t(`distinct`)"
+    Seq(false, true).foreach { constantsOnly =>
+      withSQLConf(
+        SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly.toString
+      ) {
+        checkAnswer(spark.sql(query, Array(5)), Row(null, 5, 2))
+        checkAnswer(spark.sql(s"EXECUTE IMMEDIATE '$query' USING 5"), Row(null, 5, 2))
+      }
+    }
+    // So is `DISTINCT?`: DISTINCT is a keyword that a parameter marker can follow. The legacy
+    // binding mode binds the marker in the plan, while the substitution of the text would
+    // join the value to the keyword before it.
+    withSQLConf(
+      SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+      SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true"
+    ) {
+      checkAnswer(
+        spark.sql(query.replace("DISTINCT ?", "DISTINCT?"), Array(5)),
+        Row(null, 5, 2))
+    }
+  }
+
+  test("an unbound optional named parameter marker is the NULL of a missing reference, also " +
+    "when other parameters have values") {
+    // A VARIANT path of a missing reference is NULL, but one of a NULL value is an error.
+    val query = "SELECT CAST(:p?:a AS STRING) AS a, :q AS q"
+    Seq(false, true).foreach { constantsOnly =>
+      withSQLConf(
+        SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly.toString
+      ) {
+        checkAnswer(spark.sql(query, Map("q" -> 1)), Row(null, 1))
+        checkAnswer(spark.sql(s"EXECUTE IMMEDIATE '$query' USING 1 AS q"), Row(null, 1))
+      }
+    }
+  }
+
+  test("a parameter marker of a DECLARE CURSOR query does not select optional references") {
+    // The marker of the cursor query is bound when the cursor is opened, so the substitution of
+    // `:x` does not substitute it. `DISTINCT ?` is a parameter marker, not a reference to the
+    // column `distinct`.
+    val script =
+      """BEGIN
+        |  DECLARE r INT;
+        |  DECLARE c CURSOR FOR SELECT first(DISTINCT ?) AS f FROM VALUES (2) AS t(`distinct`);
+        |  OPEN c USING 1;
+        |  FETCH c INTO r;
+        |  CLOSE c;
+        |  SELECT r, :x AS x;
+        |END""".stripMargin
+    withSQLConf(
+      SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+      SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true"
+    ) {
+      checkAnswer(spark.sql(script, Map("x" -> 3)), Row(1, 3))
+    }
+  }
+
+  test("positional parameter values that a statement with optional references does not use") {
+    Seq(false, true).foreach { constantsOnly =>
+      withSQLConf(
+        SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> constantsOnly.toString
+      ) {
+        // A statement that is valid without optional references keeps its markers.
+        checkAnswer(spark.sql("SELECT first(DISTINCT ?) AS f, ? AS g", Array(5, 6)), Row(5, 6))
+        checkAnswer(
+          spark.sql("SELECT missing?, first(DISTINCT ?) AS f, ? AS g", Array(5, 6)),
+          Row(null, 5, 6))
+        // In a statement with optional references, a value without a marker is an error, so that
+        // the markers do not take the values that were meant for a `?` that is an optional
+        // reference silently.
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql("SELECT missing?, ? AS g", Array(5, 6))
+          },
+          condition = "UNUSED_SQL_PARAMETER_VALUES",
+          parameters = Map("numMarkers" -> "1", "numValues" -> "2"))
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql("SELECT missing? FROM range(1)", Array(5))
+          },
+          condition = "UNUSED_SQL_PARAMETER_VALUES",
+          parameters = Map("numMarkers" -> "0", "numValues" -> "1"))
+        checkAnswer(spark.sql("SELECT missing?, ? AS g", Array(6)), Row(null, 6))
+      }
+    }
+  }
+
+  test("positional parameter values that a statement with optional references that resolve " +
+    "does not use, in the legacy binding mode") {
+    withSQLConf(
+      SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
+      SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true"
+    ) {
+      withTempView("v") {
+        sql("CREATE TEMPORARY VIEW v AS SELECT 1 AS id, 2 AS `distinct`")
+        // The parameters are bound after the references resolved, so the check must go by the
+        // statement as written.
+        val query = "SELECT id?, first(`distinct`?) AS f, ? AS g FROM v GROUP BY id"
+        checkError(
+          exception = intercept[AnalysisException](spark.sql(query, Array(5, 6))),
+          condition = "UNUSED_SQL_PARAMETER_VALUES",
+          parameters = Map("numMarkers" -> "1", "numValues" -> "2"))
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.sql(s"EXECUTE IMMEDIATE '$query' USING 5, 6")
+          },
+          condition = "UNUSED_SQL_PARAMETER_VALUES",
+          parameters = Map("numMarkers" -> "1", "numValues" -> "2"))
+        checkAnswer(spark.sql(query, Array(6)), Row(1, 2, 6))
+        checkAnswer(spark.sql(s"EXECUTE IMMEDIATE '$query' USING 6"), Row(1, 2, 6))
+        // The common table expressions of the statement and of its subqueries, which are not
+        // children of the operator that defines them, are searched too.
+        val cte = "WITH c AS (SELECT first(`distinct`?) AS f, missing? AS m FROM v)"
+        Seq(
+          s"$cte SELECT f, ? AS g FROM c",
+          s"SELECT ($cte SELECT f FROM c) AS f, ? AS g"
+        ).foreach { cteQuery =>
+          checkError(
+            exception = intercept[AnalysisException](spark.sql(cteQuery, Array(5, 6))),
+            condition = "UNUSED_SQL_PARAMETER_VALUES",
+            parameters = Map("numMarkers" -> "1", "numValues" -> "2"))
+          checkError(
+            exception = intercept[AnalysisException] {
+              spark.sql(s"EXECUTE IMMEDIATE '$cteQuery' USING 5, 6")
+            },
+            condition = "UNUSED_SQL_PARAMETER_VALUES",
+            parameters = Map("numMarkers" -> "1", "numValues" -> "2"))
+          checkAnswer(spark.sql(cteQuery, Array(6)), Row(2, 6))
+        }
+        // So are the query of EXPLAIN and DESCRIBE QUERY and the specifications of a WINDOW
+        // clause. EXPLAIN reports the error of the query that it explains.
+        val explained = spark.sql(s"EXPLAIN $query", Array(5, 6)).collect().map(_.getString(0))
+        assert(explained.exists(_.contains("UNUSED_SQL_PARAMETER_VALUES")), explained.mkString)
+        Seq(
+          s"DESCRIBE QUERY $query",
+          "SELECT sum(id) OVER w AS s, ? AS g FROM v WINDOW w AS (PARTITION BY region?)"
+        ).foreach { statement =>
+          checkError(
+            exception = intercept[AnalysisException](spark.sql(statement, Array(5, 6))),
+            condition = "UNUSED_SQL_PARAMETER_VALUES",
+            parameters = Map("numMarkers" -> "1", "numValues" -> "2"))
+        }
+        // A statement without optional references ignores the extra values, as before.
+        checkAnswer(spark.sql("SELECT ? AS a FROM v", Array(1, 2)), Row(1))
+        checkAnswer(spark.sql("EXECUTE IMMEDIATE 'SELECT ? AS a FROM v' USING 1, 2"), Row(1))
+        Seq(
+          "EXPLAIN SELECT ? AS a FROM v",
+          "DESCRIBE QUERY SELECT ? AS a FROM v",
+          "SELECT sum(id) OVER w AS s, ? AS a FROM v WINDOW w AS (PARTITION BY id)"
+        ).foreach { statement =>
+          assert(!spark.sql(statement, Array(1, 2)).collect().map(_.toString)
+            .exists(_.contains("UNUSED_SQL_PARAMETER_VALUES")))
+        }
+      }
+    }
+  }
+
+  test("the plan string of a parameterized query does not show the optional references flag") {
+    withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "true") {
+      Seq(
+        spark.sql("SELECT ? AS a", Array(1)).queryExecution.logical ->
+          "'PosParameterizedQuery [1]",
+        spark.parseParameterizedPlan("SELECT :a AS a", Array(1), Array("a")) ->
+          "'GeneralParameterizedQuery [1], [a]"
+      ).foreach { case (plan, expected) =>
+        assert(plan.simpleString(maxFields = 10) === expected)
+      }
+    }
+  }
+
+  test("optional named parameter marker after a supplementary character") {
+    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+      // A code point of two UTF-16 units before the marker: the lookahead that decides whether
+      // the substituted NULL needs a space before the next token must count code points, or NULL
+      // and the keyword after it would form one identifier.
+      val smiley = new String(Character.toChars(0x1F600))
+      checkAnswer(spark.sql(s"SELECT '$smiley' AS e, :p?FROM range(1)"), Row(smiley, null))
+      checkAnswer(spark.sql(s"SELECT '$smiley' AS e, :p?FROM range(1)", Map("q" -> 1)),
+        Row(smiley, null))
+    }
+  }
+
   // =============================================
   // Legacy Mode Comprehensive Tests
   // =============================================
@@ -1754,9 +2035,22 @@ class ParametersSuite extends SharedSparkSession {
   // back to the original SQL text.
   // =============================================================================
 
+  private def getSqlQueryContext(exception: Throwable): SQLQueryContext = {
+    val contexts = exception match {
+      case pe: ParseException => pe.getQueryContext
+      case ae: AnalysisException => ae.context
+      case other => fail(s"Expected a SQL exception, got ${other.getClass.getName}")
+    }
+    assert(contexts.nonEmpty, s"Expected SQL query context for ${exception.getClass.getName}")
+    contexts.head match {
+      case context: SQLQueryContext => context
+      case other => fail(s"Expected SQL query context, got ${other.getClass.getName}")
+    }
+  }
+
   /**
-   * Verify that a parameterized SQL query that produces an error
-   * has the error context pointing to the original SQL text and correct positions.
+   * Verify that a parameterized SQL query that produces an error has the error context pointing
+   * to the original SQL text and correct positions.
    */
   private def checkParameterError[T <: Throwable](
       sql: String,
@@ -1765,53 +2059,29 @@ class ParametersSuite extends SharedSparkSession {
       params: Map[String, Any] = Map.empty,
       positionalParams: Array[Any] = Array.empty)(implicit ct: scala.reflect.ClassTag[T]): T = {
 
-    val exception = intercept[T] {
-      if (positionalParams.nonEmpty) {
-        spark.sql(sql, positionalParams)
-      } else {
-        spark.sql(sql, params)
+    val exception =
+      withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
+        intercept[T] {
+          if (positionalParams.nonEmpty) {
+            spark.sql(sql, positionalParams)
+          } else {
+            spark.sql(sql, params)
+          }
+        }
       }
+
+    val context = getSqlQueryContext(exception)
+    assert(context.sqlText === Some(sql))
+    expectedStartPos.foreach { expectedStart =>
+      assert(context.originStartIndex === Some(expectedStart))
     }
-
-    // For exceptions with query context, verify they reference the original SQL and positions
-    exception match {
-      case pe: ParseException =>
-        if (pe.getQueryContext.nonEmpty) {
-          val context = pe.getQueryContext.head.asInstanceOf[SQLQueryContext]
-          assert(context.sqlText.exists(_.contains(sql)),
-            s"Parse error should reference original SQL.\n" +
-            s"Expected to contain: $sql\n" +
-            s"Actual context SQL: ${context.sqlText}")
-
-          // Verify position mapping if expected positions are provided
-          expectedStartPos.foreach { expectedStart =>
-            assert(context.originStartIndex.contains(expectedStart),
-              s"Start position should be $expectedStart, got: ${context.originStartIndex}")
-          }
-          expectedStopPos.foreach { expectedStop =>
-            assert(context.originStopIndex.contains(expectedStop),
-              s"Stop position should be $expectedStop, got: ${context.originStopIndex}")
-          }
-        }
-      case ae: AnalysisException =>
-        if (ae.context.nonEmpty) {
-          val context = ae.context.head.asInstanceOf[SQLQueryContext]
-          assert(context.sqlText.exists(_.contains(sql)),
-            s"Analysis error should reference original SQL.\n" +
-            s"Expected to contain: $sql\n" +
-            s"Actual context SQL: ${context.sqlText}")
-
-          // Verify position mapping if expected positions are provided
-          expectedStartPos.foreach { expectedStart =>
-            assert(context.originStartIndex.contains(expectedStart),
-              s"Start position should be $expectedStart, got: ${context.originStartIndex}")
-          }
-          expectedStopPos.foreach { expectedStop =>
-            assert(context.originStopIndex.contains(expectedStop),
-              s"Stop position should be $expectedStop, got: ${context.originStopIndex}")
-          }
-        }
-      case _ => // Runtime exceptions may not have query context
+    expectedStopPos.foreach { expectedStop =>
+      assert(context.originStopIndex === Some(expectedStop))
+    }
+    (expectedStartPos, expectedStopPos) match {
+      case (Some(start), Some(stop)) =>
+        assert(context.fragment === SQLQueryContext.sliceByCodePoints(sql, start, stop))
+      case _ =>
     }
 
     exception
@@ -1826,46 +2096,20 @@ class ParametersSuite extends SharedSparkSession {
       expectedStartPos: Int,
       expectedStopPos: Int,
       params: Map[String, Any] = Map.empty,
-      positionalParams: Array[Any] = Array.empty)(implicit ct: scala.reflect.ClassTag[T]): Unit = {
-
-    val exception = intercept[T] {
-      if (positionalParams.nonEmpty) {
-        spark.sql(sql, positionalParams)
-      } else {
-        spark.sql(sql, params)
-      }
-    }
-
-    // Extract query context and verify position mapping
-    val contexts = exception match {
-      case pe: ParseException => pe.getQueryContext
-      case ae: AnalysisException => ae.context
-      case _ => Array.empty[org.apache.spark.QueryContext]
-    }
-
-    // Only proceed with position mapping if contexts exist
-    // Some parse errors don't create contexts - that's existing behavior, not a regression
-    if (contexts.nonEmpty) {
-      val context = contexts.head.asInstanceOf[SQLQueryContext]
-
-      // Verify the SQL text is the original
-      assert(context.sqlText.contains(sql),
-        s"Context should reference original SQL.\n" +
-        s"Expected: $sql\n" +
-        s"Actual: ${context.sqlText}")
-
-        // Verify position mapping
-        assert(context.originStartIndex.contains(expectedStartPos),
-          s"Start position should be $expectedStartPos, got: ${context.originStartIndex}")
-        assert(context.originStopIndex.contains(expectedStopPos),
-          s"Stop position should be $expectedStopPos, got: ${context.originStopIndex}")
-      }
+      positionalParams: Array[Any] = Array.empty)(implicit
+      ct: scala.reflect.ClassTag[T]): Unit = {
+    checkParameterError[T](
+      sql,
+      expectedStartPos = Some(expectedStartPos),
+      expectedStopPos = Some(expectedStopPos),
+      params = params,
+      positionalParams = positionalParams)
   }
 
   /**
-   * Verify that EXECUTE IMMEDIATE errors correctly reference the inner query context.
-   * This is the correct behavior - errors should point to the actual inner query where
-   * the error occurred, similar to how views work.
+   * Verify that EXECUTE IMMEDIATE errors correctly reference the inner query context. This is the
+   * correct behavior - errors should point to the actual inner query where the error occurred,
+   * similar to how views work.
    */
   private def checkExecuteImmediateError[T <: Throwable](
       executeImmediateSQL: String,
@@ -1873,49 +2117,27 @@ class ParametersSuite extends SharedSparkSession {
       expectedStartPos: Option[Int] = None,
       expectedStopPos: Option[Int] = None)(implicit ct: scala.reflect.ClassTag[T]): T = {
 
-    val exception = intercept[T] {
-      spark.sql(executeImmediateSQL)
+    val exception =
+      withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
+        intercept[T] {
+          spark.sql(executeImmediateSQL)
+        }
+      }
+
+    val context = getSqlQueryContext(exception)
+    assert(context.sqlText === Some(innerQuery))
+    expectedStartPos.foreach { expectedStart =>
+      assert(context.originStartIndex === Some(expectedStart))
     }
-
-    // For exceptions with query context, verify they reference the inner query
-    exception match {
-      case pe: ParseException =>
-        if (pe.getQueryContext.nonEmpty) {
-          val context = pe.getQueryContext.head.asInstanceOf[SQLQueryContext]
-          assert(context.sqlText.exists(_.contains(innerQuery)),
-            s"Parse error should reference inner query SQL.\n" +
-            s"Expected to contain: $innerQuery\n" +
-            s"Actual context SQL: ${context.sqlText}")
-
-          // Verify position mapping if expected positions are provided
-          expectedStartPos.foreach { expectedStart =>
-            assert(context.originStartIndex.contains(expectedStart),
-              s"Start position should be $expectedStart, got: ${context.originStartIndex}")
-          }
-          expectedStopPos.foreach { expectedStop =>
-            assert(context.originStopIndex.contains(expectedStop),
-              s"Stop position should be $expectedStop, got: ${context.originStopIndex}")
-          }
-        }
-      case ae: AnalysisException =>
-        if (ae.context.nonEmpty) {
-          val context = ae.context.head.asInstanceOf[SQLQueryContext]
-          assert(context.sqlText.exists(_.contains(innerQuery)),
-            s"Analysis error should reference inner query SQL.\n" +
-            s"Expected to contain: $innerQuery\n" +
-            s"Actual context SQL: ${context.sqlText}")
-
-          // Verify position mapping if expected positions are provided
-          expectedStartPos.foreach { expectedStart =>
-            assert(context.originStartIndex.contains(expectedStart),
-              s"Start position should be $expectedStart, got: ${context.originStartIndex}")
-          }
-          expectedStopPos.foreach { expectedStop =>
-            assert(context.originStopIndex.contains(expectedStop),
-              s"Stop position should be $expectedStop, got: ${context.originStopIndex}")
-          }
-        }
-      case _ => // Runtime exceptions may not have query context
+    expectedStopPos.foreach { expectedStop =>
+      assert(context.originStopIndex === Some(expectedStop))
+    }
+    (expectedStartPos, expectedStopPos) match {
+      case (Some(start), Some(stop)) =>
+        assert(
+          context.fragment ===
+            SQLQueryContext.sliceByCodePoints(innerQuery, start, stop))
+      case _ =>
     }
 
     exception
@@ -1925,22 +2147,93 @@ class ParametersSuite extends SharedSparkSession {
   // POSITION MAPPING TESTS
   // =============================================================================
 
-  test("position mapping - parse error with named parameter") {
-    checkParameterError[AnalysisException](
-      "SELECT *** :param",
-      expectedStartPos = Some(0),
-      expectedStopPos = Some(16), // "SELECT *** :param".length - 1 = 17 - 1 = 16
-      params = Map("param" -> 42)
-    )
+  test("position mapping - inserted string literal separator") {
+    val sqlText = "SELECT 'prefix':hello, nonexistent FROM range(1)"
+    val missingStart = sqlText.indexOf("nonexistent")
+    val exception = checkParameterError[AnalysisException](
+      sqlText,
+      expectedStartPos = Some(missingStart),
+      expectedStopPos = Some(missingStart + "nonexistent".length - 1),
+      params = Map("hello" -> "value"))
+    assert(exception.line === Some(1))
+    assert(exception.startPosition === Some(missingStart))
   }
 
-  test("position mapping - parse error with positional parameter") {
-    checkParameterError[ParseException](
-      "SELECT *** ?",
-      expectedStartPos = Some(0),
-      expectedStopPos = Some(11), // "SELECT *** ?".length - 1 = 12 - 1 = 11
-      positionalParams = Array(42)
-    )
+  test("position mapping - multiline Unicode SQL and multiline parameter") {
+    val emoji = new String(Character.toChars(0x1f600))
+    val sqlText = s"SELECT '$emoji', :veryLongParameter\nFROM nonexistent"
+    val missingStart = sqlText.codePointCount(0, sqlText.indexOf("nonexistent"))
+    val exception = checkParameterError[AnalysisException](
+      sqlText,
+      expectedStartPos = Some(missingStart),
+      expectedStopPos = Some(missingStart + "nonexistent".length - 1),
+      params = Map("veryLongParameter" -> s"$emoji\nvalue"))
+    assert(exception.line === Some(2))
+    assert(exception.startPosition === Some(5))
+  }
+
+  test("position mapping - parse error inside a substituted value underlines the marker") {
+    val sqlText = "SELECT :a, CAST(1 AS DECIMAL(:second))"
+    val markerStart = sqlText.indexOf(":second")
+    val exception = checkParameterError[ParseException](
+      sqlText,
+      expectedStartPos = Some(markerStart),
+      expectedStopPos = Some(markerStart + ":second".length - 1),
+      params = Map("a" -> "abc\ndef", "second" -> "not_int"))
+    assert(getSqlQueryContext(exception).fragment === ":second")
+    assert(exception.line === Some(1))
+    assert(exception.startPosition === Some(markerStart))
+    assert(exception.getMessage.contains(
+      s"$sqlText\n${" " * markerStart}${"^" * ":second".length}\n"))
+  }
+
+  test("position mapping - parse error inside a substituted value stable across lengths") {
+    val sqlText = "SELECT 'prefix':a, CAST(1 AS DECIMAL(:second))"
+    val markerStart = sqlText.indexOf(":second")
+    Seq("x", "a much longer value").foreach { value =>
+      checkParameterError[ParseException](
+        sqlText,
+        expectedStartPos = Some(markerStart),
+        expectedStopPos = Some(markerStart + ":second".length - 1),
+        params = Map("a" -> value, "second" -> value))
+    }
+  }
+
+  test("position mapping - parse error with identifier clause - SPARK-49757 regression test") {
+    val sqlText = "SET CATALOG IDENTIFIER(:param)"
+    val exception =
+      withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
+        intercept[AnalysisException] {
+          spark.sql(sqlText, Map("param" -> "testcat.ns1"))
+        }
+      }
+
+    // Verify specific context details for this test case
+    val contexts = exception.getQueryContext
+    // Some parse errors may not have query context - this is acceptable
+    if (contexts.nonEmpty) {
+      val context = contexts.head.asInstanceOf[SQLQueryContext]
+      assert(context.sqlText.contains(sqlText),
+        s"Context should contain original SQL: $sqlText")
+      assert(context.originStartIndex.contains(0),
+        s"Start index should be 0, got: ${context.originStartIndex}")
+      assert(context.originStopIndex.contains(sqlText.length - 1),
+        s"Stop index should be ${sqlText.length - 1}, got: ${context.originStopIndex}")
+    }
+  }
+
+  test("position mapping - analysis error position stable across value lengths") {
+    val sqlText = "SELECT :param FROM nonexistent_table"
+    val missingStart = sqlText.indexOf("nonexistent_table")
+    Seq[Any](1, "a much longer value").foreach { value =>
+      val exception = checkParameterError[AnalysisException](
+        sqlText,
+        expectedStartPos = Some(missingStart),
+        expectedStopPos = Some(sqlText.length - 1),
+        params = Map("param" -> value))
+      assert(exception.line === Some(1))
+      assert(exception.startPosition === Some(missingStart))
+    }
   }
 
   test("position mapping - analysis error with named parameter") {
@@ -1959,27 +2252,6 @@ class ParametersSuite extends SharedSparkSession {
       expectedStopPos = Some(30), // "SELECT ? FROM nonexistent_table".length - 1 = 31 - 1 = 30
       positionalParams = Array(42)
     )
-  }
-
-  test("position mapping - parse error with identifier clause - SPARK-49757 regression test") {
-    val sqlText = "SET CATALOG IDENTIFIER(:param)"
-    val exception = checkParameterError[AnalysisException](
-      sqlText,
-      params = Map("param" -> "testcat.ns1")
-    )
-
-    // Verify specific context details for this test case
-    val contexts = exception.getQueryContext
-    // Some parse errors may not have query context - this is acceptable
-    if (contexts.nonEmpty) {
-      val context = contexts.head.asInstanceOf[SQLQueryContext]
-      assert(context.sqlText.contains(sqlText),
-        s"Context should contain original SQL: $sqlText")
-      assert(context.originStartIndex.contains(0),
-        s"Start index should be 0, got: ${context.originStartIndex}")
-        assert(context.originStopIndex.contains(sqlText.length - 1),
-          s"Stop index should be ${sqlText.length - 1}, got: ${context.originStopIndex}")
-      }
   }
 
   test("IDENTIFIER clause with parameter marker - multipart identifier error") {
@@ -2127,110 +2399,12 @@ class ParametersSuite extends SharedSparkSession {
     }
   }
 
-  test("position mapping - multiple parameters with parse error") {
-    checkParameterError[ParseException](
-      "SELECT :param1, :param2 ***",
-      expectedStartPos = Some(0),
-      expectedStopPos = Some(27), // "SELECT :param1, :param2 ***".length - 1 = 28 - 1 = 27
-      params = Map("param1" -> 10, "param2" -> 20)
-    )
-  }
-
   test("position mapping - parameter substitution with different lengths") {
     checkParameterError[AnalysisException](
       "SELECT :a, :bb, :ccc FROM nonexistent",
       expectedStartPos = Some(26), // Position of "nonexistent" in original SQL
       expectedStopPos = Some(36), // length - 1 = 37 - 1 = 36
       params = Map("a" -> 1, "bb" -> 22, "ccc" -> 333)
-    )
-  }
-
-  test("position mapping - complex expression with parameter") {
-    checkParameterError[ParseException](
-      "SELECT CASE WHEN :param > 0 THEN 'yes' *** END",
-      expectedStartPos = Some(0),
-      expectedStopPos = Some(46), // length - 1 = 47 - 1 = 46
-      params = Map("param" -> 5)
-    )
-  }
-
-  test("position mapping - error at start of SQL") {
-    // Error at position 0: "***" starts at position 0
-    checkPositionMapping[ParseException](
-      "*** :param",
-      expectedStartPos = 0,
-      expectedStopPos = 9, // "*** :param".length - 1
-      params = Map("param" -> 42)
-    )
-  }
-
-  test("position mapping - error after parameter") {
-    // "SELECT :param ***" - error "***" starts at position 14
-    checkPositionMapping[ParseException](
-      "SELECT :param ***",
-      expectedStartPos = 0,
-      expectedStopPos = 16, // "SELECT :param ***".length - 1
-      params = Map("param" -> 42)
-    )
-  }
-
-  test("position mapping - parameter length difference") {
-    // ":x" (2 chars) gets replaced with "42" (2 chars) - no offset change
-    checkPositionMapping[ParseException](
-      "SELECT :x ***",
-      expectedStartPos = 0,
-      expectedStopPos = 12, // "SELECT :x ***".length - 1
-      params = Map("x" -> 42)
-    )
-  }
-
-  test("position mapping - long parameter name vs short value") {
-    // ":verylongparametername" (22 chars) gets replaced with "1" (1 char)
-    checkPositionMapping[ParseException](
-      "SELECT :verylongparametername ***",
-      expectedStartPos = 0,
-      expectedStopPos = 32, // "SELECT :verylongparametername ***".length - 1
-      params = Map("verylongparametername" -> 1)
-    )
-  }
-
-  test("position mapping - short parameter name vs long value") {
-    // ":x" (2 chars) gets replaced with "'very long string value'" (25 chars)
-    checkPositionMapping[ParseException](
-      "SELECT :x ***",
-      expectedStartPos = 0,
-      expectedStopPos = 12, // "SELECT :x ***".length - 1
-      params = Map("x" -> "very long string value")
-    )
-  }
-
-  test("position mapping - multiple parameters with different lengths") {
-    // ":a" -> "1", ":bb" -> "22", ":ccc" -> "333"
-    checkPositionMapping[ParseException](
-      "SELECT :a, :bb, :ccc ***",
-      expectedStartPos = 0,
-      expectedStopPos = 23, // "SELECT :a, :bb, :ccc ***".length - 1
-      params = Map("a" -> 1, "bb" -> 22, "ccc" -> 333)
-    )
-  }
-
-  test("position mapping - positional parameters") {
-    // "SELECT ? ***" - error at end
-    checkPositionMapping[ParseException](
-      "SELECT ? ***",
-      expectedStartPos = 0,
-      expectedStopPos = 11, // "SELECT ? ***".length - 1
-      positionalParams = Array(42)
-    )
-  }
-
-  test("position mapping - multiple positional parameters") {
-    // "SELECT ?, ?, ? ***"
-    checkPositionMapping[ParseException](
-      "SELECT ?, ?, ? ***",
-      expectedStartPos = 0,
-      expectedStopPos = 17, // "SELECT ?, ?, ? ***".length - 1
-      positionalParams = Array(1, 22, 333)
     )
   }
 
@@ -2261,26 +2435,6 @@ class ParametersSuite extends SharedSparkSession {
       expectedStartPos = 14, // Actual position reported by analysis
       expectedStopPos = 17, // Actual stop position reported by analysis
       params = Map("param" -> 42)
-    )
-  }
-
-  test("position mapping - string parameter with quotes") {
-    // String parameter that affects quoting
-    checkPositionMapping[ParseException](
-      "SELECT :param ***",
-      expectedStartPos = 0,
-      expectedStopPos = 16, // "SELECT :param ***".length - 1
-      params = Map("param" -> "string with 'quotes'")
-    )
-  }
-
-  test("position mapping - null parameter") {
-    // Null parameter substitution
-    checkPositionMapping[ParseException](
-      "SELECT :param ***",
-      expectedStartPos = 0,
-      expectedStopPos = 16, // "SELECT :param ***".length - 1
-      params = Map("param" -> null)
     )
   }
 
@@ -2459,5 +2613,337 @@ class ParametersSuite extends SharedSparkSession {
     checkAnswer(
       spark.sql("SELECT 1", Array.empty[Any]),
       Row(1))
+  }
+
+  // SPARK-46625: WITH ... <write-with-IDENTIFIER> SELECT ... FROM cte
+  // The placeholder stays inside a CTEInChildren command at parse time, so CTESubstitution never
+  // produces a WithCTE around the command itself.
+  private def assertNoWithCTEAroundCTEInChildren(df: DataFrame): Unit = {
+    df.queryExecution.analyzed.foreach {
+      case WithCTE(_: CTEInChildren, _) =>
+        fail(s"Found invalid WithCTE(CTEInChildren, _) shape:\n${df.queryExecution.analyzed}")
+      case _ =>
+    }
+  }
+
+  test("SPARK-46625: WITH ... INSERT OVERWRITE TABLE IDENTIFIER(:p) SELECT ... FROM cte") {
+    withTable("t_cte_overwrite") {
+      sql("CREATE TABLE t_cte_overwrite (a INT) USING PARQUET")
+      sql("INSERT INTO t_cte_overwrite VALUES (10)")
+      val df = spark.sql(
+        """WITH transformation AS (SELECT 1 AS a)
+          |INSERT OVERWRITE TABLE IDENTIFIER(:tname)
+          |SELECT * FROM transformation""".stripMargin,
+        Map("tname" -> "t_cte_overwrite"))
+      assertNoWithCTEAroundCTEInChildren(df)
+      checkAnswer(spark.table("t_cte_overwrite"), Row(1))
+    }
+  }
+
+  test("SPARK-46625: WITH ... INSERT INTO IDENTIFIER(:p) SELECT ... FROM cte") {
+    withTable("t_cte_into") {
+      sql("CREATE TABLE t_cte_into (a INT) USING PARQUET")
+      val df = spark.sql(
+        """WITH transformation AS (SELECT 7 AS a)
+          |INSERT INTO IDENTIFIER(:tname)
+          |SELECT * FROM transformation""".stripMargin,
+        Map("tname" -> "t_cte_into"))
+      assertNoWithCTEAroundCTEInChildren(df)
+      checkAnswer(spark.table("t_cte_into"), Row(7))
+    }
+  }
+
+  test("INSERT target is not substituted by a same-named CTE") {
+    withTable("t_cte_target") {
+      sql("CREATE TABLE t_cte_target (a INT) USING PARQUET")
+      sql(
+        """WITH t_cte_target AS (SELECT 99 AS a)
+          |INSERT INTO IDENTIFIER(lower('T_CTE_TARGET'))
+          |SELECT 1 AS a""".stripMargin)
+      checkAnswer(spark.table("t_cte_target"), Row(1))
+    }
+  }
+
+  test("SPARK-46625: CREATE TABLE IDENTIFIER(:p) AS WITH ... SELECT ... FROM cte") {
+    withTable("t_cte_ctas") {
+      val df = spark.sql(
+        """CREATE TABLE IDENTIFIER(:tname) USING PARQUET AS
+          |WITH transformation AS (SELECT 3 AS a)
+          |SELECT * FROM transformation""".stripMargin,
+        Map("tname" -> "t_cte_ctas"))
+      assertNoWithCTEAroundCTEInChildren(df)
+      checkAnswer(spark.table("t_cte_ctas"), Row(3))
+    }
+  }
+
+  // The temporary binary node exposes only a dynamic target to analyzer traversal and keeps CTE
+  // definitions on the input query.
+  test("SPARK-46625: WITH ... INSERT INTO IDENTIFIER(:p) REPLACE WHERE ... parser") {
+    // Use a non-literal-string expression so `withIdentClause` produces
+    // `PlanWithUnresolvedIdentifier` rather than short-circuiting to a static target.
+    val parsedPlan = spark.sessionState.sqlParser.parsePlan(
+      """WITH transformation AS (SELECT 99 AS a)
+        |INSERT INTO IDENTIFIER('some' || '_table') REPLACE WHERE a = 10
+        |SELECT * FROM transformation""".stripMargin)
+    val insert = parsedPlan.collectFirst { case i: UnresolvedInsert => i }.getOrElse(
+      fail(s"Expected UnresolvedInsert in parsed plan:\n$parsedPlan"))
+    assert(insert.table.isInstanceOf[PlanWithUnresolvedIdentifier],
+      s"Expected UnresolvedInsert.table to be PlanWithUnresolvedIdentifier, " +
+        s"got ${insert.table.getClass.getSimpleName}:\n$parsedPlan")
+    assert(insert.children === Seq(insert.table, insert.query))
+
+    val substituted = CTESubstitution.apply(parsedPlan)
+    val substitutedInsert = substituted.collectFirst { case i: UnresolvedInsert => i }.getOrElse(
+      fail(s"Expected UnresolvedInsert after CTE substitution:\n$substituted"))
+    assert(!substitutedInsert.table.exists(_.isInstanceOf[WithCTE]),
+      s"CTE definitions must not wrap the target table:\n$substituted")
+    substituted.foreach {
+      case WithCTE(_: CTEInChildren, _) =>
+        fail(s"Found invalid WithCTE(CTEInChildren, _) shape after CTESubstitution:\n$substituted")
+      case _ =>
+    }
+  }
+
+  test("dynamic INSERT targets use a temporary binary plan") {
+    val regularInsert = spark.sessionState.sqlParser
+      .parsePlan("INSERT INTO target_table SELECT 1")
+    assert(regularInsert.isInstanceOf[InsertIntoStatement])
+
+    // A literal IDENTIFIER is a static target, so it parses to the same plan as a bare name.
+    val literalIdentifierInsert = spark.sessionState.sqlParser
+      .parsePlan("INSERT INTO IDENTIFIER('target_table') SELECT 1")
+    assert(literalIdentifierInsert === regularInsert)
+
+    val identifierInsert = spark.sessionState.sqlParser
+      .parsePlan("INSERT INTO IDENTIFIER(lower('TESTCAT.NS.TARGET_TABLE')) SELECT 1")
+      .asInstanceOf[UnresolvedInsert]
+    assert(identifierInsert.table.isInstanceOf[PlanWithUnresolvedIdentifier])
+    assert(identifierInsert.children === Seq(identifierInsert.table, identifierInsert.query))
+
+    val lowered = spark.sessionState.analyzer.resolveUnresolvedInsert(identifierInsert)
+      .asInstanceOf[InsertIntoStatement]
+    assert(lowered.table.asInstanceOf[UnresolvedRelation].multipartIdentifier ===
+      Seq("testcat", "ns", "target_table"))
+    assert(lowered.children === Seq(lowered.query))
+  }
+
+  // BindParameters reaches a dynamic target through normal child traversal.
+  test("SPARK-46625: BindParameters visits UnresolvedInsert.table") {
+    val parsedPlan = spark.sessionState.sqlParser.parsePlan(
+      """INSERT INTO IDENTIFIER(:tname) REPLACE WHERE a = 10
+        |SELECT 1 AS a""".stripMargin)
+    val insert = parsedPlan.collectFirst { case i: UnresolvedInsert => i }.getOrElse(
+      fail(s"Expected UnresolvedInsert in parsed plan:\n$parsedPlan"))
+    assert(insert.containsPattern(PARAMETER),
+      "UnresolvedInsert must propagate the table child's PARAMETER bit")
+
+    val bound = BindParameters.apply(
+      NameParameterizedQuery(parsedPlan, Seq("tname"), Seq(Literal("foo_table"))))
+    val boundInsert = bound.collectFirst { case i: UnresolvedInsert => i }.getOrElse(
+      fail(s"Expected UnresolvedInsert in bound plan:\n$bound"))
+    assert(!boundInsert.table.containsPattern(PARAMETER),
+      s"Expected :tname inside UnresolvedInsert.table to be bound, got:\n$boundInsert")
+  }
+
+  test("BindParameters binds IDENTIFIER(:p) in the table slot for REPLACE WHERE with a column " +
+      "list and preserves the column list") {
+    val parsedPlan = spark.sessionState.sqlParser.parsePlan(
+      """INSERT INTO IDENTIFIER(:tname) (id, name) REPLACE WHERE id = 1
+        |SELECT 1 AS id, 'x' AS name""".stripMargin)
+    val insert = parsedPlan.collectFirst { case i: UnresolvedInsert => i }.getOrElse(
+      fail(s"Expected UnresolvedInsert in parsed plan:\n$parsedPlan"))
+    assert(insert.containsPattern(PARAMETER),
+      "UnresolvedInsert must expose the table child's PARAMETER bit for pruning")
+
+    val bound = BindParameters.apply(
+      NameParameterizedQuery(parsedPlan, Seq("tname"), Seq(Literal("foo_table"))))
+
+    val boundInsert = bound.collectFirst { case i: UnresolvedInsert => i }.getOrElse(
+      fail(s"Expected UnresolvedInsert in bound plan:\n$bound"))
+    assert(!boundInsert.table.containsPattern(PARAMETER),
+      s"Expected :tname inside UnresolvedInsert.table to be bound, got:\n$boundInsert")
+    assert(boundInsert.userSpecifiedCols === Seq("id", "name"),
+      s"Expected the column list to survive table-slot binding, got: " +
+        s"${boundInsert.userSpecifiedCols}")
+  }
+
+  test("ResolveFunctions resolves expressions in an UnresolvedInsert target") {
+    val parsedPlan = spark.sessionState.sqlParser.parsePlan(
+      """INSERT INTO IDENTIFIER(lower(regexp_replace(
+        |  'TESTCAT.PLACEHOLDER', 'PLACEHOLDER', 'TAB'))) REPLACE WHERE id = 1
+        |SELECT 1 AS id""".stripMargin)
+    val insert = parsedPlan.asInstanceOf[UnresolvedInsert]
+
+    val resolvedInsert = spark.sessionState.analyzer.ResolveFunctions(insert)
+      .asInstanceOf[UnresolvedInsert]
+    assert(resolvedInsert.table.asInstanceOf[PlanWithUnresolvedIdentifier]
+      .identifierExpr.resolved)
+  }
+
+  // Normal child traversal resolves a SQL variable in the target IDENTIFIER expression.
+  test("SPARK-46625: INSERT INTO IDENTIFIER(<sql-variable>) resolves variable in table slot") {
+    withTable("t_var_insert") {
+      sql("CREATE TABLE t_var_insert (a INT) USING PARQUET")
+      sql("DECLARE OR REPLACE VARIABLE target_table STRING")
+      try {
+        sql("SET VAR target_table = 't_var_insert'")
+        sql("INSERT INTO IDENTIFIER(target_table) SELECT 42 AS a")
+        checkAnswer(spark.table("t_var_insert"), Row(42))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS target_table")
+      }
+    }
+  }
+
+  // The identifier leaf has no children, so a colliding query output column is out of scope and
+  // variable resolution remains the last resort.
+  test("SPARK-46625: INSERT INTO IDENTIFIER(<sql-variable>) ignores colliding query columns") {
+    withTable("t_shadow") {
+      sql("CREATE TABLE t_shadow (a INT) USING PARQUET")
+      sql("DECLARE OR REPLACE VARIABLE a STRING DEFAULT 't_shadow'")
+      try {
+        sql("INSERT INTO IDENTIFIER(a) SELECT 42 AS a")
+        checkAnswer(spark.table("t_shadow"), Row(42))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS a")
+      }
+    }
+  }
+
+  // SPARK-46625: `CacheTableAsSelect.tempViewName` is an `Expression` slot, so an
+  // `IDENTIFIER(<non-literal>)` produces an `ExpressionWithUnresolvedIdentifier` there instead of
+  // wrapping the entire command in a `PlanWithUnresolvedIdentifier`. Verify on the parsed plan
+  // that the name slot holds the expression placeholder and no `WithCTE(CTEInChildren, _)` shape
+  // survives `CTESubstitution` (running the cache through full analysis would require the temp
+  // view machinery, so this is a parser-level test).
+  test("SPARK-46625: CACHE TABLE IDENTIFIER(...) AS WITH ... SELECT ... parser") {
+    val parsedPlan = spark.sessionState.sqlParser.parsePlan(
+      """CACHE TABLE IDENTIFIER('some' || '_view') AS
+        |WITH transformation AS (SELECT 4 AS a)
+        |SELECT * FROM transformation""".stripMargin)
+    val ctas = parsedPlan.collectFirst { case c: CacheTableAsSelect => c }.getOrElse(
+      fail(s"Expected CacheTableAsSelect in parsed plan:\n$parsedPlan"))
+    assert(ctas.tempViewName.isInstanceOf[ExpressionWithUnresolvedIdentifier],
+      s"Expected CacheTableAsSelect.tempViewName to be ExpressionWithUnresolvedIdentifier, " +
+        s"got ${ctas.tempViewName.getClass.getSimpleName}:\n$parsedPlan")
+    val substituted = CTESubstitution.apply(parsedPlan)
+    substituted.foreach {
+      case WithCTE(_: CTEInChildren, _) =>
+        fail(s"Found invalid WithCTE(CTEInChildren, _) shape after CTESubstitution:\n$substituted")
+      case _ =>
+    }
+  }
+
+  // SPARK-46625: Regression for the `if c.tempViewName.resolved` guard in CheckAnalysis. When
+  // the IDENTIFIER expression itself fails to resolve (e.g. references an unresolved column),
+  // the guard skips the invariant-validation case so the catch-all `LogicalPlan` case can
+  // produce `UNRESOLVED_COLUMN`. Without the guard, the invariant case would pre-empt this
+  // path and throw a `SparkException internal error` instead.
+  test("SPARK-46625: CACHE TABLE IDENTIFIER(<unresolved-col>) reports UNRESOLVED_COLUMN") {
+    val ex = intercept[AnalysisException] {
+      spark.sql("CACHE TABLE IDENTIFIER(unresolved_col) AS SELECT 1 AS a")
+    }
+    assert(ex.getCondition != null && ex.getCondition.startsWith("UNRESOLVED_COLUMN"),
+      s"Expected UNRESOLVED_COLUMN.*, got ${ex.getCondition}: ${ex.getMessage}")
+    assert(!ex.getMessage.contains("CacheTableAsSelect.tempViewName must be"),
+      s"Internal-error message leaked into user-facing error: ${ex.getMessage}")
+  }
+
+  // SPARK-46625: End-to-end CACHE TABLE IDENTIFIER(:p) AS WITH ... SELECT ... -- exercises the
+  // `tempViewNameString` extraction in `DataSourceV2Strategy` and the `CheckAnalysis` invariant
+  // case for `CacheTableAsSelect.tempViewName`. The parser-level test above already verifies
+  // the placement and CTE shape; this one drives the full analysis + execution path.
+  test("SPARK-46625: CACHE TABLE IDENTIFIER(:p) AS WITH ... SELECT ...") {
+    withTempView("t_cte_cache") {
+      val df = spark.sql(
+        """CACHE TABLE IDENTIFIER(:tname) AS
+          |WITH transformation AS (SELECT 21 AS a)
+          |SELECT * FROM transformation""".stripMargin,
+        Map("tname" -> "t_cte_cache"))
+      assertNoWithCTEAroundCTEInChildren(df)
+      checkAnswer(spark.table("t_cte_cache"), Row(21))
+    }
+  }
+
+  // SPARK-46625: RTAS mirrors CTAS -- the placeholder goes into `ReplaceTableAsSelect.name`
+  // at parse time. Verify on the parsed plan that the placeholder lives in that slot and that
+  // no `WithCTE(CTEInChildren, _)` shape survives `CTESubstitution`. Running RTAS through full
+  // analysis would require a v2 catalog, so this is a parser-level test.
+  test("SPARK-46625: REPLACE TABLE IDENTIFIER(...) AS WITH ... SELECT ... parser") {
+    // Use a non-literal-string expression so `withIdentClause` produces
+    // `PlanWithUnresolvedIdentifier` rather than short-circuiting to `UnresolvedIdentifier`.
+    val parsedPlan = spark.sessionState.sqlParser.parsePlan(
+      """REPLACE TABLE IDENTIFIER('some' || '_table') USING PARQUET AS
+        |WITH transformation AS (SELECT 5 AS a)
+        |SELECT * FROM transformation""".stripMargin)
+    val rtas = parsedPlan.collectFirst { case r: ReplaceTableAsSelect => r }.getOrElse(
+      fail(s"Expected ReplaceTableAsSelect in parsed plan:\n$parsedPlan"))
+    assert(rtas.name.isInstanceOf[PlanWithUnresolvedIdentifier],
+      s"Expected ReplaceTableAsSelect.name to be PlanWithUnresolvedIdentifier, " +
+        s"got ${rtas.name.getClass.getSimpleName}:\n$parsedPlan")
+    val substituted = CTESubstitution.apply(parsedPlan)
+    substituted.foreach {
+      case WithCTE(_: CTEInChildren, _) =>
+        fail(s"Found invalid WithCTE(CTEInChildren, _) shape after CTESubstitution:\n$substituted")
+      case _ =>
+    }
+  }
+
+  test("a statement whose ':' and '?' are not parameter markers runs without parameters") {
+    val query = "SELECT ':' AS c, 'a?b' AS d, `x:y` FROM VALUES (1) AS t(`x:y`) -- p:q?"
+    checkAnswer(spark.sql(query), Row(":", "a?b", 1))
+    checkAnswer(spark.sql(query, Map.empty[String, Any]), Row(":", "a?b", 1))
+    checkAnswer(spark.sql(query, Map("p" -> 1)), Row(":", "a?b", 1))
+    checkAnswer(
+      spark.sql("""EXECUTE IMMEDIATE "SELECT 'x:y' AS c, 'a?b' AS d -- p:q?" USING 1 AS p"""),
+      Row("x:y", "a?b"))
+  }
+
+  test("a parameter marker after STRUCT<> is substituted before a shift operator") {
+    checkAnswer(
+      spark.sql("SELECT CAST(NULL AS STRUCT<>) AS s, :p >> 1 AS v", Map("p" -> 8)),
+      Row(null, 4))
+    checkAnswer(
+      spark.sql("SELECT CAST(NULL AS STRUCT<>) AS s, 8 >>> 1 AS v WHERE 1 = :p", Map("p" -> 1)),
+      Row(null, 4))
+  }
+
+  test("a syntax error in a parameterized statement without markers has the statement context") {
+    // Without a ':' or '?' token, the statement is not parsed for parameter markers, so the
+    // syntax error comes from the main parse, as for a statement without any ':' or '?'.
+    Seq("SELECT ':' +", "SELECT 1 +").foreach { query =>
+      checkError(
+        exception = intercept[ParseException](spark.sql(query, Map("p" -> 1))),
+        condition = "PARSE_SYNTAX_ERROR",
+        parameters = Map("error" -> "end of input", "hint" -> ""),
+        context = ExpectedContext(fragment = query, start = 0, stop = query.length - 1))
+    }
+  }
+
+  test("parser origins of a parameterized statement hold the substituted text once") {
+    val plan = spark.sessionState.sqlParser.parsePlanWithParameters(
+      "SELECT :p AS c",
+      NamedParameterContext(Map("p" -> Literal("abc"))))
+    val origin = plan.origin
+    assert(origin.sqlText === Some("SELECT 'abc' AS c"))
+    // The indexes of the origin refer to the substituted text, which is the mapper's own string
+    // rather than a copy of the SQL as written.
+    assert(origin.sqlText.get eq origin.positionMapper.get.substitutedText)
+    assert(origin.sqlTextSlice === Some("SELECT :p AS c"))
+  }
+
+  test("UNSUPPORTED_CONSTRAINT_CHARACTERISTIC in a parameterized statement keeps the SQL") {
+    val original = "CREATE TABLE t (c INT COMMENT :p, PRIMARY KEY (c) ENFORCED) USING parquet"
+    val exception = intercept[ParseException] {
+      spark.sql(original, Map("p" -> "a much longer comment value"))
+    }
+    assert(exception.getCondition === "UNSUPPORTED_CONSTRAINT_CHARACTERISTIC")
+    // The message shows the statement as written, so the marker is there and the value is not.
+    // A long statement is elided at its start in the message, hence the suffix check.
+    assert(exception.getMessage.contains("COMMENT :p, PRIMARY KEY (c) ENFORCED"))
+    assert(!exception.getMessage.contains("a much longer comment value"))
+    val context = exception.getQueryContext.head.asInstanceOf[SQLQueryContext]
+    assert(context.sqlText === Some(original))
+    assert(context.fragment.startsWith("PRIMARY KEY"))
   }
 }

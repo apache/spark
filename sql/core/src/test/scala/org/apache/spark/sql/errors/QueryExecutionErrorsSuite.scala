@@ -18,8 +18,10 @@
 package org.apache.spark.sql.errors
 
 import java.io.{File, IOException}
+import java.lang.reflect.InvocationTargetException
 import java.net.{URI, URL}
 import java.sql.{Connection, DatabaseMetaData, Driver, DriverManager, PreparedStatement, ResultSet, ResultSetMetaData}
+import java.time.LocalDateTime
 import java.util.{Locale, Properties, ServiceConfigurationError}
 
 import scala.jdk.CollectionConverters._
@@ -37,7 +39,7 @@ import org.apache.spark.sql.catalyst.analysis.{NamedParameter, UnresolvedGenerat
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, RowEncoder}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Concat, CreateArray, EmptyRow, Expression, Flatten, Grouping, Literal, RowNumber, UnaryExpression, Years}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode._
-import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.objects.InitializeJavaBean
 import org.apache.spark.sql.catalyst.rules.RuleIdCollection
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
@@ -46,16 +48,35 @@ import org.apache.spark.sql.execution.datasources.jdbc.connection.ConnectionProv
 import org.apache.spark.sql.execution.datasources.orc.OrcTest
 import org.apache.spark.sql.execution.datasources.parquet.ParquetTest
 import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
-import org.apache.spark.sql.execution.streaming.checkpointing.FileSystemBasedCheckpointFileManager
-import org.apache.spark.sql.execution.vectorized.ConstantColumnVector
+import org.apache.spark.sql.execution.streaming.checkpointing.{
+  FileSystemBasedCheckpointFileManager,
+  HDFSMetadataLog}
+import org.apache.spark.sql.execution.vectorized.{
+  ColumnVectorUtils,
+  ConstantColumnVector,
+  MutableColumnarRow,
+  OnHeapColumnVector,
+  WritableColumnVector}
 import org.apache.spark.sql.functions.{lit, lower, struct, sum, udf}
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy.EXCEPTION
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.{JdbcDialect, JdbcDialects}
 import org.apache.spark.sql.streaming.StreamingQueryException
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DecimalType, IntegerType, LongType, MetadataBuilder, StructField, StructType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  BooleanType,
+  DataType,
+  DecimalType,
+  IntegerType,
+  LongType,
+  MetadataBuilder,
+  ObjectType,
+  StructField,
+  StructType,
+  TimestampNTZNanosType}
 import org.apache.spark.sql.vectorized.ColumnarArray
+import org.apache.spark.sql.vectorized.ColumnVector
 import org.apache.spark.unsafe.array.ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
 import org.apache.spark.util.ThreadUtils
 import org.apache.spark.util.Utils
@@ -65,7 +86,8 @@ class QueryExecutionErrorsSuite
   extends ParquetTest
   with OrcTest
   with SharedSparkSession
-  with DataTypeErrorsBase {
+  with DataTypeErrorsBase
+  with IntervalErrorContextTestUtils {
 
   import testImplicits._
 
@@ -208,6 +230,31 @@ class QueryExecutionErrorsSuite
       "CBC", "NoPadding")
   }
 
+  test("SPARK-58945: invalid file extension reports invalidValue") {
+    withTempDir { dir =>
+      val path = new File(dir, "data").getCanonicalPath
+      // Use a value that is unambiguously invalid so this test focuses on the
+      // rendered error message rather than the full extension validation matrix.
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          spark.range(1).write.option("extension", "12").csv(path)
+        },
+        condition = "INVALID_PARAMETER_VALUE.EXTENSION",
+        parameters = Map(
+          "functionName" -> "`csv`",
+          "parameter" -> "`extension`",
+          "invalidValue" -> "`12`"))
+    }
+  }
+
+  test("SPARK-58945: invalid writer commit message reports detail") {
+    checkError(
+      exception = QueryExecutionErrors.invalidWriterCommitMessageError("zero")
+        .asInstanceOf[SparkRuntimeException],
+      condition = "INVALID_WRITER_COMMIT_MESSAGE",
+      parameters = Map("detail" -> "zero"))
+  }
+
   test("UNSUPPORTED_FEATURE: unsupported types (map and struct) in lit()") {
     def checkUnsupportedTypeInLiteral(v: Any, literal: String, dataType: String): Unit = {
       checkError(
@@ -322,6 +369,53 @@ class QueryExecutionErrorsSuite
     }
   }
 
+  test("UNSUPPORTED_FEATURE - SPARK-57455: can't read nanos timestamp as micros timestamp") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      withTempPath { file =>
+        val df = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(LocalDateTime.of(1970, 1, 1, 0, 0, 0, 1)))),
+          new StructType().add("ts", TimestampNTZNanosType(9)))
+        df.write.orc(file.getCanonicalPath)
+        withAllNativeOrcReaders {
+          val ex = intercept[SparkException] {
+            spark.read.schema("ts timestamp_ntz").orc(file.getCanonicalPath).collect()
+          }
+          assert(ex.getCondition.startsWith("FAILED_READ_FILE"))
+          checkError(
+            exception = ex.getCause.asInstanceOf[SparkUnsupportedOperationException],
+            condition = "UNSUPPORTED_FEATURE.ORC_TYPE_CAST",
+            parameters = Map("orcType" -> "\"TIMESTAMP_NTZ(9)\"",
+              "toType" -> "\"TIMESTAMP_NTZ\""),
+            sqlState = "0A000")
+        }
+      }
+    }
+  }
+
+  test("UNSUPPORTED_FEATURE - SPARK-57455: nanos timestamp mismatch nested in array is caught") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      withTempPath { file =>
+        val df = spark.createDataFrame(
+          spark.sparkContext.parallelize(
+            Seq(Row(Seq(LocalDateTime.of(1970, 1, 1, 0, 0, 0, 1))))),
+          new StructType().add("ts", ArrayType(TimestampNTZNanosType(9))))
+        df.write.orc(file.getCanonicalPath)
+        withAllNativeOrcReaders {
+          val ex = intercept[SparkException] {
+            spark.read.schema("ts array<timestamp_ntz>").orc(file.getCanonicalPath).collect()
+          }
+          assert(ex.getCondition.startsWith("FAILED_READ_FILE"))
+          checkError(
+            exception = ex.getCause.asInstanceOf[SparkUnsupportedOperationException],
+            condition = "UNSUPPORTED_FEATURE.ORC_TYPE_CAST",
+            parameters = Map("orcType" -> "\"TIMESTAMP_NTZ(9)\"",
+              "toType" -> "\"TIMESTAMP_NTZ\""),
+            sqlState = "0A000")
+        }
+      }
+    }
+  }
+
   test("SPARK-42290: NotEnoughMemory error can't be create") {
     QueryExecutionErrors.notEnoughMemoryToBuildAndBroadcastTableError(new OutOfMemoryError(), Seq())
   }
@@ -352,6 +446,28 @@ class QueryExecutionErrorsSuite
       condition = "DATETIME_OVERFLOW",
       parameters = Map("operation" -> "add 1000000L YEAR to TIMESTAMP '2022-03-09 01:02:03'"),
       sqlState = "22008")
+  }
+
+  test("DATETIME_OVERFLOW: timestamp constructors overflow") {
+    Seq(
+      (
+        s"timestamp_seconds(CAST('${Long.MaxValue}' AS BIGINT))",
+        s"create a TIMESTAMP from ${Long.MaxValue}L seconds since the epoch"),
+      (
+        s"timestamp_millis(CAST('${Long.MaxValue}' AS BIGINT))",
+        s"create a TIMESTAMP from ${Long.MaxValue}L milliseconds since the epoch"),
+      (
+        s"timestamp_seconds(CAST('${"9".repeat(38)}' AS DECIMAL(38, 0)))",
+        s"create a TIMESTAMP from ${"9".repeat(38)}BD seconds since the epoch")
+    ).foreach { case (expression, operation) =>
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql(s"select $expression").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> operation),
+        sqlState = "22008")
+    }
   }
 
   test("CANNOT_PARSE_DECIMAL: unparseable decimal") {
@@ -411,16 +527,9 @@ class QueryExecutionErrorsSuite
     }}
     spark.udf.register("luckyCharOfWord", luckyCharOfWord)
 
-    val functionNameRegex = if (Utils.isJavaVersionAtLeast21) {
-      "`luckyCharOfWord \\(QueryExecutionErrorsSuite\\$\\$Lambda/\\w+\\)`"
-    } else {
-      "`luckyCharOfWord \\(QueryExecutionErrorsSuite\\$\\$Lambda\\$\\d+/\\w+\\)`"
-    }
-    val reason = if (Utils.isJavaVersionAtLeast21) {
+    val functionNameRegex = "`luckyCharOfWord \\(QueryExecutionErrorsSuite\\$\\$Lambda/\\w+\\)`"
+    val reason =
       "java.lang.StringIndexOutOfBoundsException: Range \\[5, 6\\) out of bounds for length 5"
-    } else {
-      "java.lang.StringIndexOutOfBoundsException: begin 5, end 6, length 5"
-    }
 
     checkError(
       exception = intercept[SparkException] {
@@ -442,16 +551,9 @@ class QueryExecutionErrorsSuite
     val luckyCharOfWord = udf { (word: String, index: Int) => {
       word.substring(index, index + 1)
     }}
-    val functionNameRegex = if (Utils.isJavaVersionAtLeast21) {
-      "`QueryExecutionErrorsSuite\\$\\$Lambda/\\w+`"
-    } else {
-      "`QueryExecutionErrorsSuite\\$\\$Lambda\\$\\d+/\\w+`"
-    }
-    val reason = if (Utils.isJavaVersionAtLeast21) {
+    val functionNameRegex = "`QueryExecutionErrorsSuite\\$\\$Lambda/\\w+`"
+    val reason =
       "java.lang.StringIndexOutOfBoundsException: Range \\[5, 6\\) out of bounds for length 5"
-    } else {
-      "java.lang.StringIndexOutOfBoundsException: begin 5, end 6, length 5"
-    }
 
     checkError(
       exception = intercept[SparkException] {
@@ -742,6 +844,50 @@ class QueryExecutionErrorsSuite
     }
   }
 
+  test("SPARK-61352: an interval error keeps its query context in non-ANSI mode") {
+    // The division and the `make_*_interval` functions raise in every mode. Without whole-stage
+    // codegen the projection is built on the executor from a deserialized copy of the expression.
+    // The expressions read a column, so that they are not constant-folded on the driver.
+    // `SimplifyCasts` replaces a cast to the type of the expression with the expression, which
+    // keeps its own context although the non-ANSI cast has none, and takes the context of a
+    // `try_cast`, which has one in every mode, as the ANSI expressions do.
+    def withSameTypeCast(expr: String, dataType: String): Seq[(String, String)] = {
+      val tryCast = s"try_cast($expr AS $dataType)"
+      Seq(expr -> expr, s"CAST($expr AS $dataType)" -> expr, tryCast -> tryCast)
+    }
+
+    val makeYM = "make_ym_interval(CAST(id AS INT) + 178956971, 0)"
+    val makeDT = "make_dt_interval(CAST(id AS INT) + 106751992)"
+    val cases = Seq(
+      (withSameTypeCast(ymDivide, "INTERVAL YEAR TO MONTH"),
+        "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION", "22015",
+        Map("functionName" -> "`try_divide`")),
+      (withSameTypeCast(dtDivide, "INTERVAL DAY TO SECOND"),
+        "INTERVAL_DIVIDED_BY_ZERO", "22012", Map.empty[String, String]),
+      (withSameTypeCast(makeYM, "INTERVAL YEAR TO MONTH"),
+        "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", "22015", Map.empty[String, String]),
+      (withSameTypeCast(makeDT, "INTERVAL DAY TO SECOND"),
+        "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION", "22015", Map.empty[String, String]))
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      Seq("true", "false").foreach { wholeStage =>
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          cases.foreach { case (queries, condition, sqlState, parameters) =>
+            queries.foreach { case (query, fragment) =>
+              checkError(
+                exception = intercept[SparkArithmeticException] {
+                  sql(s"SELECT $query FROM range(1)").collect()
+                },
+                condition = condition,
+                sqlState = sqlState,
+                parameters = parameters,
+                context = expectedContext(query, fragment))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("CANNOT_PARSE_STRING_AS_DATATYPE: parse string as float use from_json") {
     val jsonStr = """{"a": "str"}"""
     checkError(
@@ -821,6 +967,63 @@ class QueryExecutionErrorsSuite
       sqlState = "0A000")
   }
 
+  test("SPARK-57745: unsupported datatype in ColumnVectorUtils.appendValue") {
+    val objectType = ObjectType(classOf[java.lang.Integer])
+    val column = new OnHeapColumnVector(1, IntegerType)
+    try {
+      val appendValue = classOf[ColumnVectorUtils].getDeclaredMethod(
+        "appendValue",
+        classOf[WritableColumnVector],
+        classOf[DataType],
+        classOf[Object])
+      appendValue.setAccessible(true)
+
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          try {
+            appendValue.invoke(null, column, objectType, Integer.valueOf(1))
+          } catch {
+            case e: InvocationTargetException => throw e.getCause
+          }
+        },
+        condition = "UNSUPPORTED_DATATYPE",
+        parameters = Map("typeName" -> toSQLType(objectType)),
+        sqlState = "0A000")
+    } finally {
+      column.close()
+    }
+  }
+
+  test("SPARK-57745: unsupported datatype in MutableColumnarRow.get and update") {
+    val objectType = ObjectType(classOf[java.lang.Integer])
+    val column = new OnHeapColumnVector(1, IntegerType)
+    try {
+      val dataTypeField = classOf[ColumnVector].getDeclaredField("type")
+      dataTypeField.setAccessible(true)
+      dataTypeField.set(column, objectType)
+
+      val row = new MutableColumnarRow(Array[WritableColumnVector](column))
+
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          row.get(0, objectType)
+        },
+        condition = "UNSUPPORTED_DATATYPE",
+        parameters = Map("typeName" -> toSQLType(objectType)),
+        sqlState = "0A000")
+
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          row.update(0, Integer.valueOf(1))
+        },
+        condition = "UNSUPPORTED_DATATYPE",
+        parameters = Map("typeName" -> toSQLType(objectType)),
+        sqlState = "0A000")
+    } finally {
+      column.close()
+    }
+  }
+
   test("RENAME_SRC_PATH_NOT_FOUND: rename the file which source path does not exist") {
     withTempPath { p =>
       withSQLConf(
@@ -849,6 +1052,22 @@ class QueryExecutionErrorsSuite
           parameters = Map("sourcePath" -> s"$expectedPath.+")
         )
       }
+    }
+  }
+
+  test("SPARK-43940: BATCH_METADATA_NOT_FOUND") {
+    withTempDir { dir =>
+      val metadataLog = new HDFSMetadataLog[String](spark, dir.getAbsolutePath)
+      val e = intercept[SparkFileNotFoundException] {
+        metadataLog.applyFnToBatchByStream(0L) { _ => () }
+      }
+
+      val batchMetadataFile = new Path(dir.getAbsolutePath, "0").toString
+      checkError(
+        exception = e,
+        condition = "BATCH_METADATA_NOT_FOUND",
+        parameters = Map("batchMetadataFile" -> batchMetadataFile),
+        sqlState = "42K03")
     }
   }
 
@@ -1152,35 +1371,53 @@ class QueryExecutionErrorsSuite
   test("Elements exceed limit for concat()") {
     val array = new ColumnarArray(
       new ConstantColumnVector(Int.MaxValue, BooleanType), 0, Int.MaxValue)
+    val expr = Concat(Seq(Literal.create(array, ArrayType(BooleanType))))
 
-    checkError(
-      exception = intercept[SparkRuntimeException] {
-        Concat(Seq(Literal.create(array, ArrayType(BooleanType)))).eval(EmptyRow)
-      },
-      condition = "COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION",
-      parameters = Map(
-        "numberOfElements" -> Int.MaxValue.toString,
-        "maxRoundedArrayLength" -> MAX_ROUNDED_ARRAY_LENGTH.toString,
-        "functionName" -> toSQLId("concat")
+    // SPARK-59374: the generated code has to reject the length as well. Interpreted evaluation
+    // has always checked it, but codegen used to reach `ArrayData.allocateArrayData` and fail
+    // there with an internal error instead.
+    Seq(
+      () => expr.eval(EmptyRow),
+      () => GenerateUnsafeProjection.generate(Seq(expr)).apply(EmptyRow)
+    ).foreach { evaluate =>
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          evaluate()
+        },
+        condition = "COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION",
+        parameters = Map(
+          "numberOfElements" -> Int.MaxValue.toString,
+          "maxRoundedArrayLength" -> MAX_ROUNDED_ARRAY_LENGTH.toString,
+          "functionName" -> toSQLId("concat")
+        )
       )
-    )
+    }
   }
 
   test("Elements exceed limit for flatten()") {
     val array = new ColumnarArray(
       new ConstantColumnVector(Int.MaxValue, BooleanType), 0, Int.MaxValue)
+    val expr = Flatten(CreateArray(Seq(Literal.create(array, ArrayType(BooleanType)))))
 
-    checkError(
-      exception = intercept[SparkRuntimeException] {
-        Flatten(CreateArray(Seq(Literal.create(array, ArrayType(BooleanType))))).eval(EmptyRow)
-      },
-      condition = "COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION",
-      parameters = Map(
-        "numberOfElements" -> Int.MaxValue.toString,
-        "maxRoundedArrayLength" -> MAX_ROUNDED_ARRAY_LENGTH.toString,
-        "functionName" -> toSQLId("flatten")
+    // SPARK-59375: the generated code has to reject the length as well. Interpreted evaluation
+    // has always checked it, but codegen used to reach `ArrayData.allocateArrayData` and fail
+    // there with an internal error instead.
+    Seq(
+      () => expr.eval(EmptyRow),
+      () => GenerateUnsafeProjection.generate(Seq(expr)).apply(EmptyRow)
+    ).foreach { evaluate =>
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          evaluate()
+        },
+        condition = "COLLECTION_SIZE_LIMIT_EXCEEDED.FUNCTION",
+        parameters = Map(
+          "numberOfElements" -> Int.MaxValue.toString,
+          "maxRoundedArrayLength" -> MAX_ROUNDED_ARRAY_LENGTH.toString,
+          "functionName" -> toSQLId("flatten")
+        )
       )
-    )
+    }
   }
 
   test("Elements exceed limit for array_repeat()") {

@@ -19,12 +19,13 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 
+from pyspark.errors import AnalysisException, PySparkTypeError, PySparkValueError
 from pyspark.sql import Row
 from pyspark.sql.functions import lit
-from pyspark.sql.types import StructType, StructField, IntegerType, StringType, TimestampType
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType, TimestampType
 from pyspark.testing.sqlutils import ReusedSQLTestCase
-from pyspark.errors import PySparkTypeError, PySparkValueError
 
 
 class StreamingTestsMixin:
@@ -146,6 +147,15 @@ class StreamingTestsMixin:
             self.fail("Should have thrown an exception")
         except TypeError:
             pass
+
+        for arg_name in ("once", "availableNow"):
+            with self.assertRaises(PySparkValueError) as pe:
+                df.writeStream.trigger(**{arg_name: False})
+            self.check_error(
+                exception=pe.exception,
+                errorClass="VALUE_NOT_ALLOWED",
+                messageParameters={"arg_name": arg_name, "allowed_values": "[True]"},
+            )
 
     def test_stream_real_time_trigger(self):
         df = self.spark.readStream.format("text").load("python/test_support/sql/streaming")
@@ -324,11 +334,32 @@ class StreamingTestsMixin:
         )
         try:
             self.assertTrue(q.isActive)
-            try:
+            with self.assertRaises(PySparkTypeError) as pe:
                 q.awaitTermination("hello")
-                self.fail("Expected a value exception")
-            except ValueError:
-                pass
+            self.check_error(
+                pe.exception,
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "timeout",
+                    "expected_type": "float or int",
+                    "arg_type": "str",
+                },
+            )
+            with self.assertRaises(PySparkValueError) as pe:
+                q.awaitTermination(-1)
+            self.check_error(
+                pe.exception,
+                errorClass="VALUE_NOT_POSITIVE",
+                messageParameters={"arg_name": "timeout", "arg_value": "int"},
+            )
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(PySparkValueError) as pe:
+                    q.awaitTermination(value)
+                self.check_error(
+                    pe.exception,
+                    errorClass="VALUE_NOT_FINITE",
+                    messageParameters={"arg_name": "timeout", "arg_value": str(value)},
+                )
             now = time.time()
             # test should take at least 2 seconds
             res = q.awaitTermination(2.6)
@@ -355,8 +386,8 @@ class StreamingTestsMixin:
             finally:
                 sq.stop()
 
-            from pyspark.sql.functions import col, udf
             from pyspark.errors import StreamingQueryException
+            from pyspark.sql.functions import col, udf
 
             bad_udf = udf(lambda x: 1 / 0)
             sq = (
@@ -382,7 +413,7 @@ class StreamingTestsMixin:
         # SPARK-46873: There should not be a new StreamingQueryManager created every time
         # spark.streams is called.
         for i in range(5):
-            self.assertTrue(self.spark.streams == self.spark.streams)
+            self.assertEqual(self.spark.streams, self.spark.streams)
 
     def test_query_manager_get(self):
         df = self.spark.readStream.format("rate").load()
@@ -391,7 +422,7 @@ class StreamingTestsMixin:
         q = df.writeStream.format("noop").start()
 
         self.assertTrue(q.isActive)
-        self.assertTrue(q.id == self.spark.streams.get(q.id).id)
+        self.assertEqual(q.id, self.spark.streams.get(q.id).id)
 
         q.stop()
 
@@ -411,11 +442,32 @@ class StreamingTestsMixin:
         )
         try:
             self.assertTrue(q.isActive)
-            try:
+            with self.assertRaises(PySparkTypeError) as pe:
                 self.spark.streams.awaitAnyTermination("hello")
-                self.fail("Expected a value exception")
-            except ValueError:
-                pass
+            self.check_error(
+                pe.exception,
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "timeout",
+                    "expected_type": "float or int",
+                    "arg_type": "str",
+                },
+            )
+            with self.assertRaises(PySparkValueError) as pe:
+                self.spark.streams.awaitAnyTermination(-1)
+            self.check_error(
+                pe.exception,
+                errorClass="VALUE_NOT_POSITIVE",
+                messageParameters={"arg_name": "timeout", "arg_value": "int"},
+            )
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(PySparkValueError) as pe:
+                    self.spark.streams.awaitAnyTermination(value)
+                self.check_error(
+                    pe.exception,
+                    errorClass="VALUE_NOT_FINITE",
+                    messageParameters={"arg_name": "timeout", "arg_value": str(value)},
+                )
             now = time.time()
             # test should take at least 2 seconds
             res = self.spark.streams.awaitAnyTermination(2.6)
@@ -529,6 +581,56 @@ class StreamingTestsMixin:
                     self.assertTrue(
                         df.isStreaming, f"DataFrame should be streaming for name: {name}"
                     )
+
+    def test_name_with_table(self):
+        table_name = f"test_streaming_source_name_{uuid.uuid4().hex}"
+        config = "spark.sql.streaming.queryEvolution.enableSourceEvolution"
+        with self.table(table_name), tempfile.TemporaryDirectory() as tmpdir:
+            self.spark.range(1).write.format("parquet").saveAsTable(table_name)
+            with self.sql_conf({config: "true"}):
+                frame = self.spark.readStream.name("orders_source").table(table_name)
+                self.assertTrue(frame.isStreaming)
+                output_path = os.path.join(tmpdir, "output")
+                query = (
+                    frame.writeStream.format("parquet")
+                    .option("checkpointLocation", os.path.join(tmpdir, "checkpoint"))
+                    .trigger(availableNow=True)
+                    .start(output_path)
+                )
+                try:
+                    self.assertTrue(query.awaitTermination(60))
+                    self.assertEqual(self.spark.read.parquet(output_path).collect(), [Row(id=0)])
+                    with open(os.path.join(tmpdir, "checkpoint", "offsets", "0")) as offset_file:
+                        offset_lines = offset_file.read().splitlines()
+                    self.assertEqual(offset_lines[0], "v2")
+                    self.assertTrue(any(line.startswith("orders_source:") for line in offset_lines))
+                finally:
+                    query.stop()
+                    self.spark.streams.resetTerminated()
+
+                with self.assertRaises(AnalysisException) as context:
+                    self.spark.readStream.table(table_name).schema
+                self.check_error(
+                    context.exception,
+                    errorClass=(
+                        "STREAMING_QUERY_EVOLUTION_ERROR.UNNAMED_STREAMING_SOURCES_WITH_ENFORCEMENT"
+                    ),
+                    messageParameters={"sourceInfo": "Leaf position 0 - .*"},
+                    matchPVals=True,
+                )
+
+            with self.sql_conf({config: "false"}):
+                self.assertEqual(
+                    self.spark.readStream.table(table_name).schema,
+                    self.spark.table(table_name).schema,
+                )
+                with self.assertRaises(AnalysisException) as context:
+                    self.spark.readStream.name("orders_source").table(table_name).schema
+                self.check_error(
+                    context.exception,
+                    errorClass="STREAMING_QUERY_EVOLUTION_ERROR.SOURCE_NAMING_NOT_SUPPORTED",
+                    messageParameters={"name": "orders_source"},
+                )
 
     def test_name_method_chaining(self):
         """Test that name() returns the reader for method chaining."""
@@ -666,6 +768,26 @@ class StreamingTestsMixin:
         q1.stop()
         result = self.spark.sql("SELECT * FROM test_streaming_drop_duplicates_within_wm").collect()
         self.assertTrue(len(result) >= 6 and len(result) <= 9)
+
+    def test_stream_reader_option_none_chains_safely(self):
+        df = (
+            self.spark.readStream.format("rate")
+            .option("rowsPerSecond", None)
+            .options(numPartitions=None)
+            .option("rowsPerSecond", "5")
+            .load()
+        )
+        self.assertIsNotNone(df.schema)
+
+    def test_stream_writer_option_none_chains_safely(self):
+        df = self.spark.readStream.format("rate").option("rowsPerSecond", "5").load()
+        writer = (
+            df.writeStream.format("memory")
+            .queryName("opt_none_test")
+            .option("checkpointLocation", None)
+            .options(checkpointLocation=None)
+        )
+        self.assertIsNotNone(writer)
 
 
 class StreamingTests(StreamingTestsMixin, ReusedSQLTestCase):

@@ -17,7 +17,7 @@
 package org.apache.spark.sql.execution.datasources.v2.jdbc
 
 import java.sql.{Connection, DriverManager}
-import java.util.Properties
+import java.util.{Locale, Properties}
 
 import scala.jdk.CollectionConverters._
 
@@ -25,18 +25,23 @@ import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, TableAlreadyExistsException}
+import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.connector.catalog.{Identifier, TableSummary}
+import org.apache.spark.sql.connector.catalog.{Identifier, TableChange, TableSummary}
+import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.errors.DataTypeErrors.{toSQLConf, toSQLStmt}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.Utils
 
+@DataSourceV2Test
 class JDBCTableCatalogSuite extends SharedSparkSession {
 
   val tempDir = Utils.createTempDir()
@@ -65,6 +70,7 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
       jdbcClientType: String): Metadata = new MetadataBuilder()
     .putLong("scale", 0)
     .putBoolean("isTimestampNTZ", false)
+    .putBoolean("preferTimestampNanos", false)
     .putBoolean("isSigned", dataType.isInstanceOf[NumericType])
     .putString("jdbcClientType", jdbcClientType)
     .build()
@@ -103,6 +109,80 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
     checkAnswer(sql("SHOW TABLES IN h2.test"), Seq(Row("test", "people", false)))
     // Check not existing namespace
     checkAnswer(sql("SHOW TABLES IN h2.bad_test"), Seq())
+  }
+
+  test("SPARK-60420: JDBC builders preserve timestamp defaults and honor conversion overrides") {
+    val wallClockKey = JDBCOptions.JDBC_TIMESTAMP_NTZ_WALL_CLOCK
+    val zonelessKey = JDBCOptions.JDBC_ZONELESS_TIMESTAMP_AS_NTZ
+    val legacyKey = SQLConf.LEGACY_ORACLE_TIMESTAMP_NTZ_MAPPING_ENABLED.key
+    val schema = new StructType().add("t", TimestampNTZType)
+
+    def timestampOptions(
+        wallClock: Option[Boolean],
+        zoneless: Option[Boolean],
+        upperCase: Boolean): Map[String, String] = {
+      (wallClock.toSeq.map(wallClockKey -> _.toString) ++
+        zoneless.toSeq.map(zonelessKey -> _.toString)).map { case (key, value) =>
+        (if (upperCase) key.toUpperCase(Locale.ROOT) else key) -> value
+      }.toMap
+    }
+
+    for {
+      legacy <- Seq(false, true)
+      catalogWallClock <- Seq(None, Some(false), Some(true))
+      catalogZoneless <- Seq(None, Some(false), Some(true))
+      catalogUpperCase <- Seq(false, true)
+    } {
+      val table = withSQLConf(legacyKey -> legacy.toString) {
+        val parameters = Map(
+          "url" -> "jdbc:oracle:thin:@//host:1521/db",
+          "dbtable" -> "t",
+          "driver" -> "org.h2.Driver") ++
+          timestampOptions(catalogWallClock, catalogZoneless, catalogUpperCase)
+        JDBCTable(Identifier.of(Array.empty, "t"), schema, new JDBCOptions(parameters))
+      }
+      withSQLConf(legacyKey -> (!legacy).toString) {
+        for {
+          queryWallClock <- Seq(None, Some(false), Some(true))
+          queryZoneless <- Seq(None, Some(false), Some(true))
+          queryUpperCase <- Seq(false, true)
+        } {
+          val parameters = timestampOptions(queryWallClock, queryZoneless, queryUpperCase)
+          val queryOptions = new CaseInsensitiveStringMap(parameters.asJava)
+          val readOptions = table.newScanBuilder(queryOptions).jdbcOptions
+          val writeInfo = LogicalWriteInfoImpl("query-id", schema, queryOptions)
+          val writeOptions = table.newWriteBuilder(writeInfo).asInstanceOf[JDBCWriteBuilder].options
+          val clue = s"legacy=$legacy catalogWallClock=$catalogWallClock " +
+            s"catalogZoneless=$catalogZoneless catalogUpperCase=$catalogUpperCase " +
+            s"queryWallClock=$queryWallClock queryZoneless=$queryZoneless " +
+            s"queryUpperCase=$queryUpperCase"
+          withClue(clue) {
+            Seq(readOptions, writeOptions).foreach { options =>
+              assert(options.timestampNTZAsWallClock ===
+                queryWallClock.orElse(catalogWallClock).getOrElse(!legacy))
+              assert(options.zonelessTimestampAsNTZ === catalogZoneless.getOrElse(!legacy))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60420: JDBC builders preserve case-sensitive driver properties") {
+    val schema = new StructType().add("id", IntegerType)
+    val properties = Map("customKey" -> "catalog-value", "untouchedKey" -> "keep-value")
+    val parameters = Map("url" -> url, "dbtable" -> "t") ++ properties
+    val table = JDBCTable(Identifier.of(Array.empty, "t"), schema, new JDBCOptions(parameters))
+    Seq("customKey", "CUSTOMKEY").foreach { key =>
+      val overrides = Map(key -> "query-value")
+      val queryOptions = new CaseInsensitiveStringMap(overrides.asJava)
+      val readOptions = table.newScanBuilder(queryOptions).jdbcOptions
+      val writeInfo = LogicalWriteInfoImpl("query-id", schema, queryOptions)
+      val writeOptions = table.newWriteBuilder(writeInfo).asInstanceOf[JDBCWriteBuilder].options
+      Seq(readOptions, writeOptions).foreach { options =>
+        assert(options.asConnectionProperties.asScala.toMap === properties ++ overrides)
+      }
+    }
   }
 
   test("drop a table and test whether the table exists") {
@@ -226,6 +306,33 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
       }
       checkErrorTableNotFound(e, expected)
     }
+  }
+
+  test("SPARK-58945: H2 renameTable reports source table when it is missing") {
+    val e = intercept[NoSuchTableException] {
+      tableCatalog.renameTable(
+        Identifier.of(Array("test"), "not_existing_table"),
+        Identifier.of(Array("test"), "dst_table"))
+    }
+    checkErrorTableNotFoundWithSearchPath(
+      e,
+      "`test`.`not_existing_table`",
+      searchPath = "not available")
+  }
+
+  // `test`.`people` exists, so H2 reports `test`.`PEOPLE` as not found with candidates (42103).
+  // Only the parser's not-found path returns 42103. `renameTable` resolves the table in
+  // `AlterTable.update()`, which always returns 42102, so `alterTable` is needed here.
+  test("SPARK-58945: H2 alterTable reports source table when it is missing") {
+    val e = intercept[NoSuchTableException] {
+      tableCatalog.alterTable(
+        Identifier.of(Array("test"), "PEOPLE"),
+        TableChange.deleteColumn(Array("id"), false))
+    }
+    checkErrorTableNotFoundWithSearchPath(
+      e,
+      "`test`.`PEOPLE`",
+      searchPath = "not available")
   }
 
   test("create a table") {
@@ -773,6 +880,49 @@ class JDBCTableCatalogSuite extends SharedSparkSession {
     } finally {
       withConnection(
         _.prepareStatement("""DROP TABLE IF EXISTS "test"."char_tbl"""").executeUpdate())
+    }
+  }
+
+  test("a fresh read of a JDBC table cached as STRING restores its types only with scan reads") {
+    val table = "h2.test.cached_char"
+    withTable(table) {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        sql(s"CREATE TABLE $table (id INT, c CHAR(3), v VARCHAR(5))")
+        sql(s"INSERT INTO $table VALUES (1, 'a', 'b')")
+        val cached = spark.table(table).cache()
+        try {
+          assert(cached.schema("c").dataType === StringType)
+          checkAnswer(cached, Row(1, "a  ", "b"))
+          for (inScan <- Seq(false, true)) {
+            withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+                SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString) {
+              val fresh = sql(s"SELECT c, v FROM $table")
+              val relation = fresh.queryExecution.analyzed.collectFirst {
+                case r: DataSourceV2Relation => r
+              }.get
+              // Prove this read used the cached JDBC table, not a new H2 schema lookup.
+              assert(relation.table.columns().find(_.name() == "c").get.dataType() === StringType)
+              val declared = Seq(CharType(3), VarcharType(5))
+              val reader = if (inScan) declared else Seq(StringType, StringType)
+              assert(relation.output.filterNot(_.name == "id").map(_.dataType) === reader)
+              val output = fresh.queryExecution.optimizedPlan.collectFirst {
+                case r: DataSourceV2ScanRelation => r.output
+              }.get
+              assert(output.map(_.dataType) === reader)
+              // With the flag off, it is the check projection that exposes the declared types.
+              assert(fresh.schema.map(_.dataType) === declared)
+              checkAnswer(fresh, Row("a  ", "b"))
+            }
+          }
+        } finally {
+          cached.unpersist()
+        }
+      }
     }
   }
 

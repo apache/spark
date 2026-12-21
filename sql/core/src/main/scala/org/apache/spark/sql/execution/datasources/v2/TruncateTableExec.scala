@@ -21,25 +21,35 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.connector.catalog.TruncatableTable
 import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
  * Physical plan node for table truncation.
  */
 case class TruncateTableExec(
+    override val output: Seq[Attribute],
     table: TruncatableTable,
-    refreshCache: () => Unit)
+    refreshCache: () => Unit,
+    options: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty())
   extends LeafV2CommandExec
   with SupportsCustomDriverMetrics {
 
   override lazy val customMetrics: Map[String, SQLMetric] =
     createCustomMetrics(table.supportedCustomMetrics())
 
-  override def output: Seq[Attribute] = Seq.empty
-
   override protected def run(): Seq[InternalRow] = {
     try {
-      if (table.truncateTable()) refreshCache()
-      Seq.empty
+      if (table.truncateTable(options)) {
+        refreshCache()
+        // This exec also handles DELETE optimized as a truncate. After a successful truncate,
+        // DELETE has a non-empty output and reports -1 because TruncatableTable does not provide
+        // the affected row count, while an explicit TRUNCATE has no output rows.
+        if (output.nonEmpty) Seq(InternalRow(-1L)) else Seq.empty
+      } else {
+        // TODO(SPARK-58239): A DELETE executed as a truncate returns no row here, even though its
+        // output has num_affected_rows. Return the -1 row or fail the DELETE instead.
+        Seq.empty
+      }
     } finally {
       postDriverMetrics(table.reportDriverMetrics())
     }

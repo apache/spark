@@ -20,22 +20,26 @@ package org.apache.spark.sql
 import java.io.{File, FileNotFoundException}
 import java.net.URI
 import java.nio.file.{Files, StandardOpenOption}
+import java.time.{LocalDateTime, ZoneOffset}
 
 import scala.collection.mutable
+import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{LocalFileSystem, Path}
+import org.apache.parquet.io.ParquetDecodingException
 
-import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.TestingUDT.{IntervalUDT, NullData, NullUDT}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThan, Literal}
 import org.apache.spark.sql.catalyst.expressions.IntegralLiteralTestUtils.{negativeInt, positiveInt}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.execution.{FileSourceScanLike, SimpleMode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.datasources.FilePartition
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FilePartition}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, FileScan}
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -44,6 +48,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.util.HadoopFSUtils
 
 class FileBasedDataSourceSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
@@ -878,6 +883,29 @@ class FileBasedDataSourceSuite extends SharedSparkSession
     assert(fileList.toSet === expectedFileList.toSet)
   }
 
+  test("recursiveFileLookup with a partitioned catalog table is rejected") {
+    withTable("part_tbl") {
+      sql(
+        """
+          |CREATE TABLE part_tbl (id INT, value STRING)
+          |USING parquet
+          |PARTITIONED BY (year INT)
+          |""".stripMargin)
+      sql("INSERT INTO part_tbl PARTITION (year = 2024) VALUES (1, 'a')")
+      sql("INSERT INTO part_tbl PARTITION (year = 2025) VALUES (2, 'b')")
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read
+            .option("recursiveFileLookup", "true")
+            .table("part_tbl")
+            .collect()
+        },
+        condition = "RECURSIVE_FILE_LOOKUP_NOT_SUPPORTED_FOR_PARTITIONED_DATA_SOURCE",
+        parameters = Map.empty[String, String]
+      )
+    }
+  }
+
   test("Return correct results when data columns overlap with partition columns") {
     Seq("parquet", "orc", "json").foreach { format =>
       withTempPath { path =>
@@ -1012,7 +1040,7 @@ class FileBasedDataSourceSuite extends SharedSparkSession
           })
 
           val fileScan = df.queryExecution.executedPlan collectFirst {
-            case BatchScanExec(_, f: FileScan, _, _, _, _) => f
+            case BatchScanExec(_, f: FileScan, _, _, _, _, _, _, _, _, _) => f
           }
           assert(fileScan.nonEmpty)
           assert(fileScan.get.partitionFilters.nonEmpty)
@@ -1053,7 +1081,7 @@ class FileBasedDataSourceSuite extends SharedSparkSession
           assert(filterCondition.isDefined)
 
           val fileScan = df.queryExecution.executedPlan collectFirst {
-            case BatchScanExec(_, f: FileScan, _, _, _, _) => f
+            case BatchScanExec(_, f: FileScan, _, _, _, _, _, _, _, _, _) => f
           }
           assert(fileScan.nonEmpty)
           assert(fileScan.get.partitionFilters.isEmpty)
@@ -1306,6 +1334,622 @@ class FileBasedDataSourceSuite extends SharedSparkSession
                   "columnType" -> expectedType,
                   "format" -> formatMapping(format)))
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-60518: Geospatial types cannot be used as partition columns") {
+    // All of these file formats, including Parquet, do NOT support geospatial partition columns.
+    val dataSources = Seq("csv", "json", "orc", "parquet", "text", "xml")
+    // Test data: WKB representation of POINT(1 2).
+    val wkb = "0101000000000000000000F03F0000000000000040"
+    // Test GEOMETRY and GEOGRAPHY data types.
+    val geoTestCases = Seq(
+      (s"ST_GeomFromWKB(X'$wkb', 4326)", "GEOMETRY(4326)"),
+      (s"ST_GeogFromWKB(X'$wkb')", "GEOGRAPHY(4326)")
+    )
+    // Test both v1 and v2 data sources.
+    Seq(true, false).foreach { useV1 =>
+      val useV1List = if (useV1) {
+        dataSources.mkString(",")
+      } else {
+        ""
+      }
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> useV1List) {
+        dataSources.foreach { format =>
+          geoTestCases.foreach { case (expr, geoType) =>
+            def checkPartitionColumnError(f: => Unit): Unit = {
+              checkError(
+                exception = intercept[AnalysisException](f),
+                condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
+                parameters = Map("type" -> s""""$geoType""""))
+            }
+            // `TEXT` data source always has a single column whose name is `value`.
+            val query = s"SELECT 'a' AS value, $expr AS p"
+            withTable("t") {
+              checkPartitionColumnError {
+                sql(s"CREATE TABLE t (value STRING, p $geoType) USING $format PARTITIONED BY (p)")
+              }
+              checkPartitionColumnError {
+                sql(s"CREATE TABLE t USING $format PARTITIONED BY (p) AS $query")
+              }
+              checkPartitionColumnError {
+                sql(query).write.format(format).partitionBy("p").saveAsTable("t")
+              }
+            }
+            withTempPath { dir =>
+              checkPartitionColumnError {
+                sql(query).write.format(format).partitionBy("p").save(dir.getCanonicalPath)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-57166: ORC supports nanosecond timestamp types in v1 and v2") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      // Validate both v1 and v2 ORC paths.
+      Seq(true, false).foreach { useV1 =>
+        val useV1List = if (useV1) "orc" else ""
+        withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> useV1List) {
+          foreachNanosPrecision { precision =>
+            Seq(TimestampNTZNanosType(precision), TimestampLTZNanosType(precision)).foreach {
+              nanosType =>
+                withTempDir { dir =>
+                  // Build the row from an external java.time value; the column schema carries the
+                  // precision and truncates the sub-microsecond digits, matching the ORC suites.
+                  val wallClock = LocalDateTime.of(1970, 1, 1, 0, 20, 34, 567890123)
+                  val value: Any = nanosType match {
+                    case _: TimestampNTZNanosType => wallClock
+                    case _: TimestampLTZNanosType => wallClock.toInstant(ZoneOffset.UTC)
+                  }
+                  val df = spark.createDataFrame(
+                    spark.sparkContext.parallelize(Seq(Row(value))),
+                    new StructType().add("ts", nanosType))
+                  val path = new File(dir, s"orc_nanos_${nanosType.typeName}").getCanonicalPath
+                  df.write.format("orc").mode("overwrite").save(path)
+                  val readBack = spark.read.schema(new StructType().add("ts", nanosType))
+                    .format("orc").load(path)
+                  checkAnswer(readBack, df)
+                }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-57457: CSV supports nanosecond timestamp types in v1 and v2") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      Seq(true, false).foreach { useV1 =>
+        val useV1List = if (useV1) "csv" else ""
+        withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> useV1List) {
+          foreachNanosPrecision { precision =>
+            // CSV is text-based: the format string must carry enough fractional-second digits to
+            // represent the full precision. Use exactly `precision` S-characters so the emitted
+            // string is compact and unambiguously round-trips at the given precision.
+            val fracPat = "S" * precision
+            Seq(TimestampNTZNanosType(precision), TimestampLTZNanosType(precision)).foreach {
+              nanosType =>
+                withTempDir { dir =>
+                  val wallClock = LocalDateTime.of(1970, 1, 1, 0, 20, 34, 567890123)
+                  val value: Any = nanosType match {
+                    case _: TimestampNTZNanosType => wallClock
+                    case _: TimestampLTZNanosType => wallClock.toInstant(ZoneOffset.UTC)
+                  }
+                  val df = spark.createDataFrame(
+                    spark.sparkContext.parallelize(Seq(Row(value))),
+                    new StructType().add("ts", nanosType))
+                  val path = new File(dir, s"csv_nanos_${nanosType.typeName}").getCanonicalPath
+                  val (fmtKey, fmtVal) = nanosType match {
+                    case _: TimestampNTZNanosType =>
+                      ("timestampNTZFormat", s"yyyy-MM-dd'T'HH:mm:ss.$fracPat")
+                    case _: TimestampLTZNanosType =>
+                      ("timestampFormat", s"yyyy-MM-dd'T'HH:mm:ss.${fracPat}XXX")
+                  }
+                  df.write.format("csv").option(fmtKey, fmtVal).mode("overwrite").save(path)
+                  val readBack = spark.read
+                    .schema(new StructType().add("ts", nanosType))
+                    .option(fmtKey, fmtVal)
+                    .format("csv").load(path)
+                  checkAnswer(readBack, df)
+                }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-57456: JSON supports nanosecond timestamp types in v1 and v2") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      Seq(true, false).foreach { useV1 =>
+        val useV1List = if (useV1) "json" else ""
+        withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> useV1List) {
+          foreachNanosPrecision { precision =>
+            // JSON is text-based: the format string must carry enough fractional-second digits to
+            // represent the full precision. Use exactly `precision` S-characters.
+            val fracPat = "S" * precision
+            Seq(TimestampNTZNanosType(precision), TimestampLTZNanosType(precision)).foreach {
+              nanosType =>
+                withTempDir { dir =>
+                  val wallClock = LocalDateTime.of(1970, 1, 1, 0, 20, 34, 567890123)
+                  val value: Any = nanosType match {
+                    case _: TimestampNTZNanosType => wallClock
+                    case _: TimestampLTZNanosType => wallClock.toInstant(ZoneOffset.UTC)
+                  }
+                  val df = spark.createDataFrame(
+                    spark.sparkContext.parallelize(Seq(Row(value))),
+                    new StructType().add("ts", nanosType))
+                  val path = new File(dir, s"json_nanos_${nanosType.typeName}").getCanonicalPath
+                  val (fmtKey, fmtVal) = nanosType match {
+                    case _: TimestampNTZNanosType =>
+                      ("timestampNTZFormat", s"yyyy-MM-dd'T'HH:mm:ss.$fracPat")
+                    case _: TimestampLTZNanosType =>
+                      ("timestampFormat", s"yyyy-MM-dd'T'HH:mm:ss.${fracPat}XXX")
+                  }
+                  df.write.format("json").option(fmtKey, fmtVal).mode("overwrite").save(path)
+                  val readBack = spark.read
+                    .schema(new StructType().add("ts", nanosType))
+                    .option(fmtKey, fmtVal)
+                    .format("json").load(path)
+                  checkAnswer(readBack, df)
+                }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-57456: JSON supports nested nanosecond timestamp types in v1 and v2") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      Seq(true, false).foreach { useV1 =>
+        val useV1List = if (useV1) "json" else ""
+        withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> useV1List) {
+          foreachNanosPrecision { precision =>
+            val fracPat = "S" * precision
+            Seq(TimestampNTZNanosType(precision), TimestampLTZNanosType(precision)).foreach {
+              nanosType =>
+                withTempDir { dir =>
+                  val wallClock = LocalDateTime.of(1970, 1, 1, 0, 20, 34, 567890123)
+                  val leaf: Any = nanosType match {
+                    case _: TimestampNTZNanosType => wallClock
+                    case _: TimestampLTZNanosType => wallClock.toInstant(ZoneOffset.UTC)
+                  }
+                  // Embed the nanos leaf inside a struct, an array, and a map value. The guardrails
+                  // and Jackson read/write paths recurse into all three.
+                  val schema = new StructType()
+                    .add("s", new StructType().add("ts", nanosType))
+                    .add("a", ArrayType(nanosType))
+                    .add("m", MapType(StringType, nanosType))
+                  val row = Row(Row(leaf), Seq(leaf), Map("k" -> leaf))
+                  val df = spark.createDataFrame(
+                    spark.sparkContext.parallelize(Seq(row)), schema)
+                  val (fmtKey, fmtVal) = nanosType match {
+                    case _: TimestampNTZNanosType =>
+                      ("timestampNTZFormat", s"yyyy-MM-dd'T'HH:mm:ss.$fracPat")
+                    case _: TimestampLTZNanosType =>
+                      ("timestampFormat", s"yyyy-MM-dd'T'HH:mm:ss.${fracPat}XXX")
+                  }
+                  val path =
+                    new File(dir, s"json_nested_${nanosType.typeName}").getCanonicalPath
+                  df.write.format("json").option(fmtKey, fmtVal).mode("overwrite").save(path)
+                  val readBack = spark.read.schema(schema).option(fmtKey, fmtVal)
+                    .format("json").load(path)
+                  checkAnswer(readBack, df)
+                }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-57456: JSON rejects nanosecond timestamps under the LEGACY time parser policy") {
+    // The legacy timestamp formatter cannot represent sub-microsecond digits, so the nanos
+    // formatter methods raise TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER. Only the LTZ formatter is
+    // legacy under this policy (the NTZ formatter always uses the ISO-8601 path), so this covers
+    // TimestampLTZNanosType.
+    def rootNanosError(e: Throwable): SparkUnsupportedOperationException = {
+      var cause: Throwable = e
+      while (cause != null && !cause.isInstanceOf[SparkUnsupportedOperationException]) {
+        cause = cause.getCause
+      }
+      assert(cause != null,
+        s"Expected TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER, but got: ${e.getMessage}")
+      cause.asInstanceOf[SparkUnsupportedOperationException]
+    }
+
+    withSQLConf(
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+        SQLConf.LEGACY_TIME_PARSER_POLICY.key -> "LEGACY") {
+      val nanosType = TimestampLTZNanosType(9)
+      val schema = new StructType().add("ts", nanosType)
+      val expectedParameters =
+        Map("config" -> ("\"" + SQLConf.LEGACY_TIME_PARSER_POLICY.key + "\""))
+      Seq(true, false).foreach { useV1 =>
+        val useV1List = if (useV1) "json" else ""
+        withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> useV1List) {
+          withTempDir { dir =>
+            // Write path.
+            val df = spark.createDataFrame(
+              spark.sparkContext.parallelize(
+                Seq(Row(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 1).toInstant(ZoneOffset.UTC)))),
+              schema)
+            val writeDir = new File(dir, "write").getCanonicalPath
+            checkError(
+              exception = rootNanosError(intercept[SparkException] {
+                df.write.format("json").mode("overwrite").save(writeDir)
+              }),
+              condition = "UNSUPPORTED_FEATURE.TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER",
+              parameters = expectedParameters)
+
+            // Read path: write a benign file first so schema-driven parsing is what fails. Use
+            // FAILFAST so the unsupported-feature error surfaces instead of being turned into a
+            // null record by the permissive bad-record handling.
+            val readDir = new File(dir, "read").getCanonicalPath
+            Seq("a").toDF("ts").write.format("json").mode("overwrite").save(readDir)
+            checkError(
+              exception = rootNanosError(intercept[SparkException] {
+                spark.read.schema(schema).option("mode", "FAILFAST")
+                  .format("json").load(readDir).collect()
+              }),
+              condition = "UNSUPPORTED_FEATURE.TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER",
+              parameters = expectedParameters)
+          }
+        }
+      }
+    }
+  }
+
+  // Asserts the ignoredPathSegmentRegex contract for `format`: the default regex hides the
+  // '_'-prefixed file; a never-matching per-read option or session conf each surface it; the
+  // option overrides the conf.
+  private def checkIgnoredPathSegmentRegexContract(format: String, basePath: String): Unit = {
+    val defaultRegex = HadoopFSUtils.DEFAULT_IGNORED_PATH_SEGMENT_REGEX
+
+    // Default: the hidden file is filtered out.
+    checkAnswer(spark.read.format(format).load(basePath), Seq(Row("visible")))
+
+    // A never-matching per-read option surfaces the hidden data.
+    checkAnswer(
+      spark.read.option("ignoredPathSegmentRegex", "(?!)").format(format).load(basePath),
+      Seq(Row("visible"), Row("hidden")))
+
+    // A never-matching session conf surfaces the hidden data too.
+    withSQLConf(SQLConf.IGNORED_PATH_SEGMENT_REGEX.key -> "(?!)") {
+      checkAnswer(
+        spark.read.format(format).load(basePath),
+        Seq(Row("visible"), Row("hidden")))
+    }
+
+    // Precedence: the per-read option overrides the session conf in both directions.
+    withSQLConf(SQLConf.IGNORED_PATH_SEGMENT_REGEX.key -> defaultRegex) {
+      checkAnswer(
+        spark.read.option("ignoredPathSegmentRegex", "(?!)").format(format).load(basePath),
+        Seq(Row("visible"), Row("hidden")))
+    }
+    withSQLConf(SQLConf.IGNORED_PATH_SEGMENT_REGEX.key -> "(?!)") {
+      checkAnswer(
+        spark.read.option("ignoredPathSegmentRegex", defaultRegex).format(format).load(basePath),
+        Seq(Row("visible")))
+    }
+  }
+
+  test("Option ignoredPathSegmentRegex: surfaces hidden files only when relaxed - json") {
+    withTempDir { dir =>
+      val basePath = dir.getCanonicalPath
+      // Write JSON files directly: a visible record and a '_'-prefixed hidden record.
+      Files.write(new File(dir, "visible.json").toPath, """{"a":"visible"}""".getBytes)
+      Files.write(new File(dir, "_hidden.json").toPath, """{"a":"hidden"}""".getBytes)
+
+      checkIgnoredPathSegmentRegexContract("json", basePath)
+    }
+  }
+
+  test("Option ignoredPathSegmentRegex: surfaces hidden files only when relaxed - parquet") {
+    withTempDir { dir =>
+      // Copy only the part-*.parquet from a scratch write into basePath -- this drops Spark's own
+      // _SUCCESS / _temporary marker files, so a relaxed ignoredPathSegmentRegex surfaces only the
+      // intended hidden file. Flat layout (files directly under basePath) mirrors the JSON test.
+      val basePath = dir.getCanonicalPath
+
+      def copyPartFile(value: String, destName: String): Unit = {
+        withTempDir { scratch =>
+          // withTempDir pre-creates the directory, so overwrite to avoid PATH_ALREADY_EXISTS.
+          Seq(value).toDF("a").write.format("parquet").mode("overwrite")
+            .save(scratch.getCanonicalPath)
+          val partFile = scratch.listFiles()
+            .find(f => f.isFile && f.getName.startsWith("part-") && f.getName.endsWith(".parquet"))
+            .getOrElse(fail(s"no part file produced under ${scratch.getCanonicalPath}"))
+          Files.copy(partFile.toPath, new File(dir, destName).toPath)
+        }
+      }
+      copyPartFile("visible", "visible.parquet")
+      copyPartFile("hidden", "_hidden.parquet")
+
+      checkIgnoredPathSegmentRegexContract("parquet", basePath)
+    }
+  }
+
+  test("Option ignoredPathSegmentRegex: reads an unmodified Spark-written parquet dir") {
+    withTempDir { dir =>
+      // A normal Spark write leaves a zero-length _SUCCESS marker next to the part files. With
+      // a never-matching ignoredPathSegmentRegex, the marker is surfaced by listing but must
+      // neither be picked as a schema inference footer candidate nor scanned as data.
+      val basePath = dir.getCanonicalPath
+      // withTempDir pre-creates the directory, so overwrite to avoid PATH_ALREADY_EXISTS.
+      Seq("a", "b").toDF("col").write.mode("overwrite").parquet(basePath)
+      assert(new File(dir, "_SUCCESS").exists())
+
+      checkAnswer(
+        spark.read.option("ignoredPathSegmentRegex", "(?!)").parquet(basePath),
+        Seq(Row("a"), Row("b")))
+    }
+  }
+
+  test("Option ignoredPathSegmentRegex: reads a partitioned Spark-written parquet dir") {
+    withTempDir { dir =>
+      // partitionBy leaves the zero-length _SUCCESS marker at the table root next to the 'p='
+      // partition dirs. Under a never-matching ignoredPathSegmentRegex the marker survives listing,
+      // but partition discovery still works (parsePartition stops at the base path) and the
+      // zero-length marker is neither a schema inference footer candidate nor scanned as data.
+      val basePath = dir.getCanonicalPath
+      // withTempDir pre-creates the directory, so overwrite to avoid PATH_ALREADY_EXISTS.
+      Seq((1, "a"), (2, "b")).toDF("p", "v").write.mode("overwrite").partitionBy("p")
+        .parquet(basePath)
+      assert(new File(dir, "_SUCCESS").exists())
+
+      // The read-back schema appends the discovered partition column after the data column.
+      val expected = Seq(Row("a", 1), Row("b", 2))
+      checkAnswer(spark.read.parquet(basePath), expected)
+      checkAnswer(
+        spark.read.option("ignoredPathSegmentRegex", "(?!)").parquet(basePath),
+        expected)
+    }
+  }
+
+  test("Option ignoredPathSegmentRegex: custom regex replaces the default filter - json") {
+    withTempDir { dir =>
+      val basePath = dir.getCanonicalPath
+      // The default '^[._]' hides both the '_'- and '.'-prefixed files. A custom '^_' regex
+      // replaces it entirely: it keeps hiding the '_'-prefixed file but surfaces the
+      // '.'-prefixed one.
+      Files.write(new File(dir, "visible.json").toPath, """{"a":"visible"}""".getBytes)
+      Files.write(new File(dir, "_under.json").toPath, """{"a":"under"}""".getBytes)
+      Files.write(new File(dir, ".dot.json").toPath, """{"a":"dot"}""".getBytes)
+
+      checkAnswer(spark.read.format("json").load(basePath), Seq(Row("visible")))
+      checkAnswer(
+        spark.read.option("ignoredPathSegmentRegex", "^_").format("json").load(basePath),
+        Seq(Row("visible"), Row("dot")))
+    }
+  }
+
+  test("Option ignoredPathSegmentRegex: invalid regexes are rejected") {
+    withTempDir { dir =>
+      val basePath = dir.getCanonicalPath
+      Files.write(new File(dir, "visible.json").toPath, """{"a":"visible"}""".getBytes)
+
+      // An invalid per-read regex is surfaced as a clear IllegalArgumentException when the read
+      // resolves the relation, instead of a raw PatternSyntaxException deep in file listing.
+      val optionError = intercept[IllegalArgumentException] {
+        spark.read.option("ignoredPathSegmentRegex", "[").format("json").load(basePath)
+      }
+      assert(optionError.getMessage.contains("ignoredPathSegmentRegex"))
+
+      // The session conf rejects invalid values eagerly via checkValue.
+      val confError = intercept[IllegalArgumentException] {
+        spark.conf.set(SQLConf.IGNORED_PATH_SEGMENT_REGEX.key, "[")
+      }
+      assert(confError.getMessage.contains("valid Java regular expression"))
+    }
+  }
+
+  test("Option ignoredPathSegmentRegex: an empty value disables hidden-file filtering") {
+    withTempDir { dir =>
+      val basePath = dir.getCanonicalPath
+      Files.write(new File(dir, "visible.json").toPath, """{"a":"visible"}""".getBytes)
+      Files.write(new File(dir, "_hidden.json").toPath, """{"a":"hidden"}""".getBytes)
+
+      // The default '^[._]' hides the '_'-prefixed file.
+      checkAnswer(spark.read.format("json").load(basePath), Seq(Row("visible")))
+      // An empty per-read option disables the generic hidden-file filter and surfaces it.
+      checkAnswer(
+        spark.read.option("ignoredPathSegmentRegex", "").format("json").load(basePath),
+        Seq(Row("visible"), Row("hidden")))
+      // An empty session conf does too.
+      withSQLConf(SQLConf.IGNORED_PATH_SEGMENT_REGEX.key -> "") {
+        checkAnswer(spark.read.format("json").load(basePath), Seq(Row("visible"), Row("hidden")))
+      }
+    }
+  }
+
+  test("SPARK-57458: XML supports nanosecond timestamp types") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      foreachNanosPrecision { precision =>
+        Seq(TimestampNTZNanosType(precision), TimestampLTZNanosType(precision)).foreach {
+          nanosType =>
+            withTempDir { dir =>
+              val wallClock = LocalDateTime.of(1970, 1, 1, 0, 20, 34, 567890123)
+              val (value, fmtKey, fmtVal) = nanosType match {
+                case _: TimestampNTZNanosType =>
+                  (wallClock.asInstanceOf[Any],
+                    "timestampNTZFormat", "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSS")
+                case _: TimestampLTZNanosType =>
+                  (wallClock.toInstant(ZoneOffset.UTC).asInstanceOf[Any],
+                    "timestampFormat", "yyyy-MM-dd'T'HH:mm:ss.SSSSSSSSSXXX")
+              }
+              val df = spark.createDataFrame(
+                spark.sparkContext.parallelize(Seq(Row(value))),
+                new StructType().add("ts", nanosType))
+              val path = new File(dir, s"xml_nanos_${nanosType.typeName}").getCanonicalPath
+              df.write.format("xml").option("rowTag", "row")
+                .option(fmtKey, fmtVal).mode("overwrite").save(path)
+              val readBack = spark.read.schema(new StructType().add("ts", nanosType))
+                .format("xml").option("rowTag", "row").option(fmtKey, fmtVal).load(path)
+              checkAnswer(readBack, df)
+            }
+        }
+      }
+    }
+  }
+
+  test("SPARK-57458: XML rejects nanosecond timestamps under the LEGACY time parser policy") {
+    // The legacy timestamp formatter cannot represent sub-microsecond digits, so the nanos
+    // formatter methods raise TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER. Only the LTZ formatter
+    // is legacy under this policy (the NTZ formatter always uses the ISO-8601 path), so this
+    // covers TimestampLTZNanosType. XML is v1-only so there is no v1/v2 branching to test.
+    def rootNanosError(e: Throwable): SparkUnsupportedOperationException = {
+      var cause: Throwable = e
+      while (cause != null && !cause.isInstanceOf[SparkUnsupportedOperationException]) {
+        cause = cause.getCause
+      }
+      assert(cause != null,
+        s"Expected TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER, but got: ${e.getMessage}")
+      cause.asInstanceOf[SparkUnsupportedOperationException]
+    }
+
+    withSQLConf(
+        SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+        SQLConf.LEGACY_TIME_PARSER_POLICY.key -> "LEGACY") {
+      val nanosType = TimestampLTZNanosType(9)
+      val schema = new StructType().add("ts", nanosType)
+      val expectedParameters =
+        Map("config" -> ("\"" + SQLConf.LEGACY_TIME_PARSER_POLICY.key + "\""))
+      withTempDir { dir =>
+        // Write path.
+        val df = spark.createDataFrame(
+          spark.sparkContext.parallelize(
+            Seq(Row(LocalDateTime.of(2020, 1, 1, 0, 0, 0, 1).toInstant(ZoneOffset.UTC)))),
+          schema)
+        val writeDir = new File(dir, "write").getCanonicalPath
+        checkError(
+          exception = rootNanosError(intercept[SparkException] {
+            df.write.format("xml").option("rowTag", "row").mode("overwrite").save(writeDir)
+          }),
+          condition = "UNSUPPORTED_FEATURE.TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER",
+          parameters = expectedParameters)
+
+        // Read path: write a benign file first so schema-driven parsing is what fails. Use
+        // FAILFAST so the unsupported-feature error surfaces instead of being swallowed as a
+        // null record by the permissive bad-record handling.
+        val readDir = new File(dir, "read").getCanonicalPath
+        Seq("a").toDF("ts").write.format("xml").option("rowTag", "row")
+          .mode("overwrite").save(readDir)
+        checkError(
+          exception = rootNanosError(intercept[SparkException] {
+            spark.read.schema(schema).option("mode", "FAILFAST").option("rowTag", "row")
+              .format("xml").load(readDir).collect()
+          }),
+          condition = "UNSUPPORTED_FEATURE.TIMESTAMP_NANOS_WITH_LEGACY_TIME_PARSER",
+          parameters = expectedParameters)
+      }
+    }
+  }
+
+  test("SPARK-61585: ignoreCorruptFiles does not treat SparkUpgradeException as file corruption") {
+    val upgrade = DataSourceUtils.newRebaseExceptionInRead("Parquet")
+    val wrapped = new ParquetDecodingException("wrapped", upgrade)
+    Seq(upgrade, wrapped).foreach { e =>
+      // An upgrade error, also when a Parquet decoding error wraps it, is not file corruption, so
+      // ignoreCorruptFiles skips the rest of the file for it only under the legacy setting.
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = false))
+      assert(DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = true))
+    }
+    // A plain Parquet decoding error or other runtime error still counts as corruption.
+    Seq(new ParquetDecodingException("bad"), new RuntimeException("x")).foreach { e =>
+      Seq(false, true).foreach { skip =>
+        assert(DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors = skip))
+      }
+    }
+  }
+
+  /**
+   * Checks that, with ignoreCorruptFiles on, a scan whose file raises an upgrade error fails with
+   * it by default and, under the legacy setting, skips the rest of the file and returns
+   * `legacyRows`. The scan runs through a Dataset action and, with `outsideSqlConfPropagation`,
+   * also through an RDD action and `toLocalIterator`, whose jobs do not carry the session's SQL
+   * confs to the tasks.
+   */
+  private def checkUpgradeErrorUnderIgnoreCorruptFiles(
+      read: () => DataFrame,
+      legacyRows: Seq[Row],
+      outsideSqlConfPropagation: Boolean): Unit = {
+    def hasUpgradeError(e: Throwable): Boolean = Iterator.iterate(e)(_.getCause)
+      .takeWhile(_ != null).exists(_.isInstanceOf[SparkUpgradeException])
+    val datasetAction: (String, DataFrame => Seq[Row]) = "collect" -> (_.collect().toSeq)
+    val otherActions: Seq[(String, DataFrame => Seq[Row])] = Seq(
+      "rdd.collect" -> (_.rdd.collect().toSeq),
+      "toLocalIterator" -> (_.toLocalIterator().asScala.toSeq))
+    val actions = datasetAction +: (if (outsideSqlConfPropagation) otherActions else Nil)
+    actions.foreach { case (action, run) =>
+      withClue(s"$action: ") {
+        val e = intercept[Exception](run(read()))
+        assert(hasUpgradeError(e), e)
+        withSQLConf(SQLConf.LEGACY_IGNORE_CORRUPT_FILES_SKIPS_UPGRADE_ERRORS.key -> "true") {
+          assert(run(read()) === legacyRows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61585: reading a file that raises an upgrade error under ignoreCorruptFiles") {
+    // Spark 2.4.5 wrote these pre-1582 dates without rebase metadata, so reading them in the
+    // EXCEPTION rebase mode raises a SparkUpgradeException: thrown directly by the vectorized
+    // reader, wrapped in a ParquetDecodingException by the parquet-mr one.
+    val path = testFile("test-data/before_1582_date_v2_4_5.snappy.parquet")
+    for {
+      useV1SourceList <- Seq("parquet", "")
+      vectorized <- Seq("true", "false")
+    } {
+      withClue(s"V1 list '$useV1SourceList', vectorized $vectorized: ") {
+        withSQLConf(
+            SQLConf.USE_V1_SOURCE_LIST.key -> useV1SourceList,
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+            SQLConf.PARQUET_REBASE_MODE_IN_READ.key -> "EXCEPTION",
+            SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+          // The rebase mode is resolved with the scan, so the error is raised on every path.
+          checkUpgradeErrorUnderIgnoreCorruptFiles(
+            () => spark.read.parquet(path), Nil, outsideSqlConfPropagation = true)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61585: reading a CSV or JSON value that only the legacy parser accepts " +
+      "under ignoreCorruptFiles") {
+    // Under the EXCEPTION time parser policy, a value that only the legacy parser accepts raises a
+    // SparkUpgradeException, which the CSV and JSON parsers rethrow instead of reading the record
+    // as malformed. The rows around it have no timestamp, so they parse under either parser. The
+    // parsers read the policy on the task, so only a Dataset action carries it there.
+    val upgradeValue = "2020-01-27T20:06:11.847-08000"
+    val schema = new StructType().add("id", IntegerType).add("t", TimestampType)
+    withTempPath { dir =>
+      val csv = new File(dir, "csv").getCanonicalPath
+      val json = new File(dir, "json").getCanonicalPath
+      Seq("1,", s"2,$upgradeValue", "3,").toDF().coalesce(1).write.text(csv)
+      Seq("""{"id":1}""", s"""{"id":2,"t":"$upgradeValue"}""", """{"id":3}""").toDF()
+        .coalesce(1).write.text(json)
+      for {
+        useV1SourceList <- Seq("csv,json", "")
+        (format, path) <- Seq("csv" -> csv, "json" -> json)
+      } {
+        withClue(s"$format, V1 list '$useV1SourceList': ") {
+          withSQLConf(
+              SQLConf.USE_V1_SOURCE_LIST.key -> useV1SourceList,
+              SQLConf.LEGACY_TIME_PARSER_POLICY.key -> "EXCEPTION",
+              SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+            checkUpgradeErrorUnderIgnoreCorruptFiles(
+              () => spark.read.format(format).schema(schema)
+                .option("timestampFormat", "yyyy-MM-dd'T'HH:mm:ss.SSSz").load(path),
+              Seq(Row(1, null)),
+              outsideSqlConfPropagation = false)
           }
         }
       }

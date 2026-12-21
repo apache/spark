@@ -1,40 +1,40 @@
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 cast strings to intervals:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-prepare string w/ interval                          329            333           3          3.0         329.0       1.0X
-prepare string w/o interval                         319            320           1          3.1         318.9       1.0X
-1 units w/ interval                                 305            316          12          3.3         305.0       1.1X
-1 units w/o interval                                307            308           1          3.3         307.1       1.1X
-2 units w/ interval                                 507            515           9          2.0         506.9       0.6X
-2 units w/o interval                                493            494           1          2.0         493.0       0.7X
-3 units w/ interval                                1240           1246           5          0.8        1239.8       0.3X
-3 units w/o interval                               1210           1211           1          0.8        1209.9       0.3X
-4 units w/ interval                                1419           1432          14          0.7        1419.5       0.2X
-4 units w/o interval                               1393           1398           7          0.7        1392.6       0.2X
-5 units w/ interval                                1583           1586           4          0.6        1582.8       0.2X
-5 units w/o interval                               1559           1561           1          0.6        1559.3       0.2X
-6 units w/ interval                                1746           1748           4          0.6        1745.9       0.2X
-6 units w/o interval                               1727           1733           6          0.6        1727.3       0.2X
-7 units w/ interval                                2319           2324           6          0.4        2318.9       0.1X
-7 units w/o interval                               2315           2318           3          0.4        2315.4       0.1X
-8 units w/ interval                                2463           2466           3          0.4        2463.1       0.1X
-8 units w/o interval                               2445           2446           2          0.4        2444.8       0.1X
-9 units w/ interval                                2723           2726           3          0.4        2722.7       0.1X
-9 units w/o interval                               2714           2719           4          0.4        2714.3       0.1X
-10 units w/ interval                               2979           2981           2          0.3        2979.2       0.1X
-10 units w/o interval                              2965           2970           5          0.3        2965.1       0.1X
-11 units w/ interval                               3244           3250           6          0.3        3244.4       0.1X
-11 units w/o interval                              3242           3242           1          0.3        3241.8       0.1X
+prepare string w/ interval                          372            445         113          2.7         372.4       1.0X
+prepare string w/o interval                         347            374          30          2.9         346.7       1.1X
+1 units w/ interval                                 305            316          14          3.3         305.5       1.2X
+1 units w/o interval                                346            351           6          2.9         345.5       1.1X
+2 units w/ interval                                 488            490           2          2.0         488.2       0.8X
+2 units w/o interval                                467            471           5          2.1         466.8       0.8X
+3 units w/ interval                                1187           1192           6          0.8        1186.9       0.3X
+3 units w/o interval                               1183           1185           3          0.8        1183.5       0.3X
+4 units w/ interval                                1352           1365          19          0.7        1352.2       0.3X
+4 units w/o interval                               1346           1358          11          0.7        1346.1       0.3X
+5 units w/ interval                                1498           1504           5          0.7        1497.6       0.2X
+5 units w/o interval                               1503           1507           5          0.7        1503.2       0.2X
+6 units w/ interval                                1639           1651          12          0.6        1639.3       0.2X
+6 units w/o interval                               1658           1661           3          0.6        1658.3       0.2X
+7 units w/ interval                                1840           1855          13          0.5        1840.3       0.2X
+7 units w/o interval                               1838           1843           4          0.5        1837.6       0.2X
+8 units w/ interval                                2458           2468          12          0.4        2457.5       0.2X
+8 units w/o interval                               2462           2472          15          0.4        2461.7       0.2X
+9 units w/ interval                                2603           2610          10          0.4        2603.5       0.1X
+9 units w/o interval                               2608           2622          20          0.4        2608.0       0.1X
+10 units w/ interval                               2821           2832          10          0.4        2821.5       0.1X
+10 units w/o interval                              2812           2827          21          0.4        2811.8       0.1X
+11 units w/ interval                               3064           3070           7          0.3        3063.8       0.1X
+11 units w/o interval                              3053           3060           8          0.3        3053.4       0.1X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 make_interval():                            Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------
-prepare make_interval()                               338            341           3          3.0         338.2       1.0X
-make_interval(0, 1, 2, 3, 4, 5, 50.123456)             44             44           0         22.9          43.6       7.8X
-make_interval(*, *, 2, 3, 4, 5, 50.123456)             50             51           1         20.2          49.6       6.8X
-make_interval(0, 1, *, *, 4, 5, 50.123456)             48             49           0         20.7          48.3       7.0X
-make_interval(0, 1, 2, 3, *, *, *)                    315            317           1          3.2         315.0       1.1X
-make_interval(*, *, *, *, *, *, *)                    325            330           5          3.1         324.8       1.0X
+prepare make_interval()                               121            126           6          8.2         121.3       1.0X
+make_interval(0, 1, 2, 3, 4, 5, 50.123456)             43             46           4         23.3          42.9       2.8X
+make_interval(*, *, 2, 3, 4, 5, 50.123456)             52             54           1         19.1          52.5       2.3X
+make_interval(0, 1, *, *, 4, 5, 50.123456)             51             52           1         19.6          51.1       2.4X
+make_interval(0, 1, 2, 3, *, *, *)                    100            107           7         10.0         100.0       1.2X
+make_interval(*, *, *, *, *, *, *)                    110            114           4          9.1         109.8       1.1X
 

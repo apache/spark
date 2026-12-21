@@ -22,6 +22,7 @@ import java.lang.Thread.UncaughtExceptionHandler
 import java.lang.management.ManagementFactory
 import java.net.{URI, URL, URLClassLoader}
 import java.nio.ByteBuffer
+import java.time.{Duration => JDuration}
 import java.util.{Locale, Properties}
 import java.util.concurrent._
 import java.util.concurrent.atomic.AtomicBoolean
@@ -48,7 +49,7 @@ import org.apache.spark.internal.config.{EXECUTOR_USER_CLASS_PATH_FIRST => EXECU
 import org.apache.spark.internal.plugin.PluginContainer
 import org.apache.spark.memory.{SparkOutOfMemoryError, TaskMemoryManager}
 import org.apache.spark.metrics.source.JVMCPUSource
-import org.apache.spark.resource.ResourceInformation
+import org.apache.spark.resource.{CpuAmount, ResourceInformation}
 import org.apache.spark.rpc.RpcTimeout
 import org.apache.spark.scheduler._
 import org.apache.spark.serializer.SerializerHelper
@@ -151,7 +152,7 @@ private[spark] class IsolatedSessionState(
     val currentFiles: HashMap[String, Long],
     val currentJars: HashMap[String, Long],
     val currentArchives: HashMap[String, Long],
-    val replClassDirUri: Option[String]) extends Logging {
+    var replClassDirUri: Option[String]) extends Logging {
 
   // Reference count for the number of running tasks using this session.
   // Access is synchronized via `lock`.
@@ -391,7 +392,7 @@ private[spark] class Executor(
 
   val isolatedSessionCache: Cache[String, IsolatedSessionState] = CacheBuilder.newBuilder()
     .maximumSize(conf.get(EXECUTOR_ISOLATED_SESSION_CACHE_SIZE))
-    .expireAfterAccess(30, TimeUnit.MINUTES)
+    .expireAfterAccess(JDuration.ofMinutes(30))
     .removalListener(new RemovalListener[String, IsolatedSessionState]() {
       override def onRemoval(
           notification: RemovalNotification[String, IsolatedSessionState]): Unit = {
@@ -571,10 +572,18 @@ private[spark] class Executor(
         try {
           logError(log"Executor launch task ${MDC(TASK_NAME, taskDescription.name)} failed," +
             log" reason: ${MDC(REASON, t.getMessage)}")
+          // SPARK-57465: If the thread pool rejected the task because the executor is shutting
+          // down, report a non-counting failure so the task can be rescheduled elsewhere.
+          val reason: TaskFailedReason = t match {
+            case _: RejectedExecutionException if executorShutdown.get() =>
+              ExecutorShutdownFailure(executorId)
+            case _ =>
+              new ExceptionFailure(t, Seq.empty)
+          }
           context.statusUpdate(
             taskDescription.taskId,
             TaskState.FAILED,
-            env.closureSerializer.newInstance().serialize(new ExceptionFailure(t, Seq.empty)))
+            env.closureSerializer.newInstance().serialize(reason))
         } catch {
           case NonFatal(e) if env.isStopped =>
             logError(
@@ -759,8 +768,9 @@ private[spark] class Executor(
         t.metrics.setExecutorRunTime(TimeUnit.NANOSECONDS.toMillis(
           // SPARK-32898: it's possible that a task is killed when taskStartTimeNs has the initial
           // value(=0) still. In this case, the executorRunTime should be considered as 0.
-          if (taskStartTimeNs > 0) (System.nanoTime() - taskStartTimeNs) * taskDescription.cpus
-          else 0))
+          if (taskStartTimeNs > 0) {
+            Executor.cpuWeightedNanos(System.nanoTime() - taskStartTimeNs, taskDescription.cpus)
+          } else 0))
         t.metrics.setJvmGCTime(computeTotalGcTime() - startGCTime)
       })
 
@@ -816,7 +826,7 @@ private[spark] class Executor(
       }
 
       setMDCForTask(taskName, mdcProperties)
-      threadId = Thread.currentThread.getId
+      threadId = Thread.currentThread.threadId
       Thread.currentThread.setName(threadName)
       val threadMXBean = ManagementFactory.getThreadMXBean
       val taskMemoryManager = new TaskMemoryManager(env.memoryManager, taskId)
@@ -838,11 +848,21 @@ private[spark] class Executor(
         // requires access to properties contained within (e.g. for access control).
         Executor.taskDeserializationProps.set(taskDescription.properties)
 
+        // Apply user credentials from TaskDescription to the executor credential store.
+        // This ensures credentials are available before any task code runs, avoiding
+        // the race between RPC broadcast and task dispatch.
+        // Only apply if the version is newer than what the store already has, preventing
+        // a delayed TaskDescription from overwriting fresher credentials delivered via RPC.
+        taskDescription.userCredentials.foreach { case (version, creds) =>
+          VersionedCredentials.updateIfNewer(env.userCredentials, version, creds)
+        }
+
         updateDependencies(
           taskDescription.artifacts.files,
           taskDescription.artifacts.jars,
           taskDescription.artifacts.archives,
-          isolatedSession)
+          isolatedSession,
+          replClassDirUri = taskDescription.artifacts.state.flatMap(_.replClassDirUri))
         // Always reset the thread class loader to ensure if any updates, all threads (not only
         // the thread that updated the dependencies) can update to the new class loader.
         Thread.currentThread.setContextClassLoader(isolatedSession.replClassLoader)
@@ -950,10 +970,14 @@ private[spark] class Executor(
           (taskStartTimeNs - deserializeStartTimeNs) + task.executorDeserializeTimeNs))
         task.metrics.setExecutorDeserializeCpuTime(
           (taskStartCpu - deserializeStartCpuTime) + task.executorDeserializeCpuTime)
-        // We need to subtract Task.run()'s deserialization time to avoid double-counting
-        task.metrics.setExecutorRunTime(TimeUnit.NANOSECONDS.toMillis(
-          (taskFinishNs - taskStartTimeNs) * taskDescription.cpus
-            - task.executorDeserializeTimeNs))
+        // We need to subtract Task.run()'s deserialization time to avoid double-counting:
+        // remove the in-run deserialization interval from the elapsed time first, then weight
+        // the remaining run interval by the task's cpu amount. Clamp at zero to guard against
+        // clock anomalies.
+        task.metrics.setExecutorRunTime(math.max(0L, TimeUnit.NANOSECONDS.toMillis(
+          Executor.cpuWeightedNanos(
+            (taskFinishNs - taskStartTimeNs) - task.executorDeserializeTimeNs,
+            taskDescription.cpus))))
         task.metrics.setExecutorCpuTime(
           (taskFinishCpu - taskStartCpu) - task.executorDeserializeCpuTime)
         task.metrics.setJvmGCTime(computeTotalGcTime() - startGCTime)
@@ -1027,6 +1051,9 @@ private[spark] class Executor(
         setTaskFinishedAndClearInterruptStatus()
         plugins.foreach(_.onTaskSucceeded())
         execBackend.statusUpdate(taskId, TaskState.FINISHED, serializedResult)
+        Utils.tryLogNonFatalError {
+          task.context.invokePostStatusUpdateListeners()
+        }
       } catch {
         case t: TaskKilledException =>
           logInfo(log"Executor killed ${MDC(TASK_NAME, taskName)}," +
@@ -1431,7 +1458,8 @@ private[spark] class Executor(
       newArchives: immutable.Map[String, Long],
       state: IsolatedSessionState,
       testStartLatch: Option[CountDownLatch] = None,
-      testEndLatch: Option[CountDownLatch] = None): Unit = {
+      testEndLatch: Option[CountDownLatch] = None,
+      replClassDirUri: Option[String] = None): Unit = {
     var renewClassLoader = false;
     lazy val hadoopConf = SparkHadoopUtil.get.newConfiguration(conf)
     updateDependenciesLock.lockInterruptibly()
@@ -1508,6 +1536,13 @@ private[spark] class Executor(
         state.replClassLoader =
           addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
       }
+      val globalReplUri = conf.getOption("spark.repl.class.uri")
+      if (replClassDirUri.isDefined && replClassDirUri != state.replClassDirUri &&
+          replClassDirUri != globalReplUri) {
+        state.replClassDirUri = replClassDirUri
+        state.replClassLoader =
+          addReplClassLoaderIfNeeded(state.urlClassLoader, state.replClassDirUri, state.sessionUUID)
+      }
       // For testing, so we can simulate a slow file download:
       testEndLatch.foreach(_.await())
     } finally {
@@ -1578,6 +1613,20 @@ private[spark] class Executor(
 private[spark] object Executor extends Logging {
   val TASK_THREAD_NAME_PREFIX = "Executor task launch worker"
   val IDLE_TASK_THREAD_NAME = "Executor task idle worker"
+
+  /**
+   * Weights a measured task interval by the task's cpu reservation for `executorRunTime`
+   * (SPARK-51666), flooring the weight at 1: a sub-core weight would report a run time shorter
+   * than the elapsed interval, and UI/REST scheduler delay -- computed as wall-clock duration
+   * minus executorRunTime -- would misreport the un-consumed share of the core as scheduler
+   * delay. Relative comparisons for speculation are unaffected because all tasks of a stage
+   * share the same cpu amount. Trailing zeros are stripped from the scale-9 cpus so the
+   * product stays in BigDecimal's compact (long-backed) form instead of inflating a long
+   * duration into a BigInteger.
+   */
+  private[spark] def cpuWeightedNanos(intervalNs: Long, cpus: BigDecimal): Long = {
+    (BigDecimal(intervalNs) * CpuAmount.stripTrailingZeros(cpus.max(BigDecimal(1)))).toLong
+  }
 
   // This is reserved for internal use by components that need to read task properties before a
   // task is fully deserialized. When possible, the TaskContext.getLocalProperty call should be

@@ -23,25 +23,25 @@ object from MLlib or pass SciPy `scipy.sparse` column vectors if
 SciPy is available in their environment.
 """
 
-import sys
 import array
 import struct
+import sys
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
-    cast,
     Dict,
     Generic,
     Iterable,
     List,
     Optional,
-    overload,
     Sequence,
     Tuple,
     Type,
     TypeVar,
-    TYPE_CHECKING,
     Union,
+    cast,
+    overload,
 )
 
 import numpy as np
@@ -49,19 +49,21 @@ import numpy as np
 from pyspark import since
 from pyspark.ml import linalg as newlinalg
 from pyspark.sql.types import (
-    UserDefinedType,
-    StructField,
-    StructType,
     ArrayType,
+    BooleanType,
+    ByteType,
+    DataTypeSingleton,
     DoubleType,
     IntegerType,
-    ByteType,
-    BooleanType,
+    StructField,
+    StructType,
+    UserDefinedType,
 )
 
 if TYPE_CHECKING:
-    from pyspark.mllib._typing import VectorLike, NormType
     from numpy.typing import ArrayLike
+
+    from pyspark.mllib._typing import NormType, VectorLike
 
 
 QT = TypeVar("QT")
@@ -167,7 +169,7 @@ def _double_to_long_bits(value: float) -> int:
     return struct.unpack("Q", struct.pack("d", value))[0]
 
 
-class VectorUDT(UserDefinedType):
+class VectorUDT(UserDefinedType, metaclass=DataTypeSingleton):
     """
     SQL user-defined type (UDT) for Vector.
     """
@@ -222,7 +224,7 @@ class VectorUDT(UserDefinedType):
         return "vector"
 
 
-class MatrixUDT(UserDefinedType):
+class MatrixUDT(UserDefinedType, metaclass=DataTypeSingleton):
     """
     SQL user-defined type (UDT) for Matrix.
     """
@@ -730,11 +732,11 @@ class SparseVector(Vector):
             raise ValueError("Tuple should end with ')'")
         s = s[start + 1 : end].strip()
 
-        size = s[: s.find(",")]
+        size_str = s[: s.find(",")]
         try:
-            size = int(size)  # type: ignore[assignment]
+            size = int(size_str)
         except ValueError:
-            raise ValueError("Cannot parse size %s." % size)
+            raise ValueError("Cannot parse size %s." % size_str)
 
         ind_start = s.find("[")
         if ind_start == -1:
@@ -761,7 +763,7 @@ class SparseVector(Vector):
             values = [float(val) for val in val_list if val]
         except ValueError:
             raise ValueError("Unable to parse values from %s." % s)
-        return SparseVector(cast(int, size), indices, values)
+        return SparseVector(size, indices, values)
 
     def dot(self, other: "VectorLike") -> np.float64:
         """
@@ -1622,6 +1624,7 @@ class QRDecomposition(Generic[QT, RT]):
 
 def _test() -> None:
     import doctest
+
     import numpy
 
     try:

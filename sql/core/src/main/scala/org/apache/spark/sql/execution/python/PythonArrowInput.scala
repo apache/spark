@@ -19,19 +19,18 @@ package org.apache.spark.sql.execution.python
 import java.io.DataOutputStream
 import java.nio.channels.Channels
 
-import org.apache.arrow.compression.{Lz4CompressionCodec, ZstdCompressionCodec}
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.{VectorSchemaRoot, VectorUnloader}
-import org.apache.arrow.vector.compression.{CompressionCodec, NoCompressionCodec}
+import org.apache.arrow.vector.compression.CompressionCodec
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
 import org.apache.arrow.vector.ipc.WriteChannel
 import org.apache.arrow.vector.ipc.message.MessageSerializer
 
-import org.apache.spark.{SparkEnv, SparkException, TaskContext}
+import org.apache.spark.{SparkEnv, TaskContext, TaskKilledException}
 import org.apache.spark.api.python.{BasePythonRunner, PythonWorker}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.arrow
-import org.apache.spark.sql.execution.arrow.{ArrowWriter, ArrowWriterWrapper}
+import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter, ArrowWriterWrapper}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -69,23 +68,17 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
   }
 
   // Create compression codec based on config
-  protected def codec: CompressionCodec = SQLConf.get.arrowCompressionCodec match {
-    case "none" => NoCompressionCodec.INSTANCE
-    case "zstd" =>
-      val compressionLevel = SQLConf.get.arrowZstdCompressionLevel
-      val factory = CompressionCodec.Factory.INSTANCE
-      val codecType = new ZstdCompressionCodec(compressionLevel).getCodecType()
-      factory.createCodec(codecType)
-    case "lz4" =>
-      val factory = CompressionCodec.Factory.INSTANCE
-      val codecType = new Lz4CompressionCodec().getCodecType()
-      factory.createCodec(codecType)
-    case other =>
-      throw SparkException.internalError(
-        s"Unsupported Arrow compression codec: $other. Supported values: none, zstd, lz4")
-  }
+  protected def codec: CompressionCodec = ArrowCompressionUtils.createCompressionCodec(
+    SQLConf.get.arrowCompressionCodec, SQLConf.get.arrowZstdCompressionLevel)
 
   protected var writer: ArrowStreamWriter = _
+
+  // Input has one writer, but task completion can run on another thread.
+  private val arrowInputLock = new Object
+  private var inputWriteInProgress = false
+
+  // Whether `root` and `allocator` have been closed.
+  private var rootAndAllocatorClosed = false
 
   protected def close(): Unit = {
     Utils.tryWithSafeFinally {
@@ -94,6 +87,20 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
       // in the try block.
       writer.end()
     } {
+      closeRootAndAllocator()
+    }
+  }
+
+  /**
+   * Closes `root` and `allocator` if `writer` has been created, which creates them, and they are
+   * not closed yet. Besides `close()` at the end of the input, a task completion listener calls
+   * this when no input write is in progress. Otherwise, `writeNextInputToStream` calls it in its
+   * `finally` block as the active write exits. Both cover a task that completes before the input
+   * is exhausted, e.g. when it fails, is killed, or stops reading the output early.
+   */
+  private def closeRootAndAllocator(): Unit = arrowInputLock.synchronized {
+    if (writer != null && !rootAndAllocatorClosed) {
+      rootAndAllocatorClosed = true
       root.close()
       allocator.close()
     }
@@ -105,6 +112,16 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
       inputIterator: Iterator[IN],
       partitionIndex: Int,
       context: TaskContext): Writer = {
+    // A caller such as PipedRDD can consume input on a helper thread that outlives the task.
+    // Let an active write clean up when it exits, without waiting here for upstream I/O.
+    // Do not end the writer: its output stream may already be closed.
+    context.addTaskCompletionListener[Unit] { _ =>
+      arrowInputLock.synchronized {
+        if (!inputWriteInProgress) {
+          closeRootAndAllocator()
+        }
+      }
+    }
     new Writer(env, worker, inputIterator, partitionIndex, context) {
 
       protected override def writeCommand(dataOut: DataOutputStream): Unit = {
@@ -112,14 +129,28 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
       }
 
       override def writeNextInputToStream(dataOut: DataOutputStream): Boolean = {
-
-        if (writer == null) {
-          writer = new ArrowStreamWriter(root, null, dataOut)
-          writer.start()
+        arrowInputLock.synchronized {
+          if (context.isCompleted()) {
+            throw new TaskKilledException("Task completed before writing Python Arrow input")
+          }
+          inputWriteInProgress = true
         }
+        Utils.tryWithSafeFinally {
+          if (writer == null) {
+            writer = new ArrowStreamWriter(root, null, dataOut)
+            writer.start()
+          }
 
-        assert(writer != null)
-        writeNextBatchToArrowStream(root, writer, dataOut, inputIterator)
+          assert(writer != null)
+          writeNextBatchToArrowStream(root, writer, dataOut, inputIterator)
+        } {
+          arrowInputLock.synchronized {
+            inputWriteInProgress = false
+            if (context.isCompleted()) {
+              closeRootAndAllocator()
+            }
+          }
+        }
       }
     }
   }
@@ -128,7 +159,7 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
 private[python] trait BasicPythonArrowInput extends PythonArrowInput[Iterator[InternalRow]] {
   self: BasePythonRunner[Iterator[InternalRow], _] =>
   protected lazy val arrowWriter: arrow.ArrowWriter = ArrowWriter.create(root)
-  protected lazy val unloader = new VectorUnloader(root, true, codec, true)
+  protected lazy val unloader = ArrowCompressionUtils.createVectorUnloader(root, codec)
 
   protected val maxRecordsPerBatch: Int = {
     val v = SQLConf.get.arrowMaxRecordsPerBatch
@@ -275,20 +306,27 @@ private[python] trait GroupedPythonArrowInput { self: RowInputArrowPythonRunner 
         writeUDF(dataOut)
       }
 
+      private val arrowInput = new ArrowWriterWrapper.InputWriter(context)
       var writer: ArrowWriterWrapper = null
       // Marker inside the input iterator to indicate the start of the next batch.
       private var nextBatchStart: Iterator[InternalRow] = Iterator.empty
 
       override def writeNextInputToStream(dataOut: DataOutputStream): Boolean = {
+        arrowInput.withInputWrite {
+          writeNextBatch(dataOut)
+        }
+      }
+
+      private def writeNextBatch(dataOut: DataOutputStream): Boolean = {
         if (!nextBatchStart.hasNext) {
           if (inputIterator.hasNext) {
             dataOut.writeInt(1) // Notify that there is a group to read.
             assert(writer == null || writer.isClosed)
-            writer = ArrowWriterWrapper.createAndStartArrowWriter(
+            writer = arrowInput.createAndStartArrowWriter(
               schema, timeZoneId, pythonExec,
-              largeVarTypes, dataOut, context)
+              largeVarTypes, dataOut)
             // Set the unloader with compression after creating the writer
-            writer.unloader = new VectorUnloader(writer.root, true, self.codec, true)
+            writer.unloader = ArrowCompressionUtils.createVectorUnloader(writer.root, self.codec)
             nextBatchStart = inputIterator.next()
           }
         }
@@ -299,8 +337,7 @@ private[python] trait GroupedPythonArrowInput { self: RowInputArrowPythonRunner 
             writer.unloader, dataOut)
           if (!nextBatchStart.hasNext) {
             writer.streamWriter.end()
-            // We don't need a try catch block here as the close() method is registered with
-            // the TaskCompletionListener.
+            // The input writer retains the wrapper for task cleanup if end() fails.
             writer.close()
           }
           assert(0 < numRowsInBatch && numRowsInBatch <= maxRecordsPerBatch, numRowsInBatch)

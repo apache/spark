@@ -1,7 +1,6 @@
 ---
 layout: global
 title: SET
-displayTitle: SET
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -24,6 +23,8 @@ license: |
 The SET command sets a property, returns the value of an existing property or returns all SQLConf properties with value and meaning.
 
 To set SQL variables defined with [DECLARE VARIABLE](sql-ref-syntax-ddl-declare-variable.html) use [SET VAR](sql-ref-syntax-aux-set-var.html).
+
+To change the session SQL Path used for unqualified name resolution use [SET PATH](sql-ref-syntax-aux-conf-mgmt-set-path.html).
 
 ### Syntax
 
@@ -72,3 +73,4 @@ SET spark.sql.variable.substitute;
 
 * [RESET](sql-ref-syntax-aux-conf-mgmt-reset.html)
 * [SET VAR](sql-ref-syntax-aux-set-var.html)
+* [SET PATH](sql-ref-syntax-aux-conf-mgmt-set-path.html)

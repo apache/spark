@@ -1,5 +1,20 @@
 # Apache Spark
 
+## Agent Instructions in This Repo
+
+Each `AGENTS.md` is an index: what every task in its scope needs, plus pointers to detail in a
+`.agents/` directory beside it. When a pointer's condition matches your task, read the file it
+names before acting.
+
+When exploring or working in any directory, read and follow every `AGENTS.md` in that directory
+and its ancestors up to the repo root; instructions in a more specific directory take precedence
+for that directory's scope. A directory may carry these instructions as `CLAUDE.md` rather than
+`AGENTS.md`, so check **both** names. Where both exist, one is a symlink to the other, and reading
+either one is sufficient.
+
+Agent instructions go in `AGENTS.md` or the `.agents/` directory beside it. Before adding or
+editing them: read `.agents/agent-docs.md`.
+
 ## Pre-flight Checks
 
 Before the first code edit or running test in a session, ensure a clean working environment. DO NOT skip these checks:
@@ -9,122 +24,82 @@ Before the first code edit or running test in a session, ensure a clean working 
 3. If there are uncommitted changes (check with `git status`), ask the user to stash them before proceeding.
 4. Switch to the appropriate branch:
    - **Existing PR**: resolve the PR branch name via `gh api repos/apache/spark/pulls/<number> --jq '.head.ref'`, then look for a local branch matching that name. If found, switch to it and inform the user. If not found, ask whether to fetch it or if there is a local branch under a different name.
-   - **New edits**: ask the user to choose: create a new git worktree from `<upstream>/master` and work from there (recommended), or create and switch to a new branch from `<upstream>/master`.
+   - **New edits**: ask the user to choose: create a new git worktree from `<upstream>/master` with `--no-track` and work from there (recommended), or create and switch to a new branch from `<upstream>/master` with `--no-track`.
    - **Running tests**: use `<upstream>/master`.
-
-## Development Notes
-
-SQL golden file tests are managed by `SQLQueryTestSuite` and its variants. Read the class documentation before running or updating these tests. DO NOT edit the generated golden files (`.sql.out`) directly. Always regenerate them when needed, and carefully review the diff to make sure it's expected.
-
-Spark Connect protocol is defined in proto files under `sql/connect/common/src/main/protobuf/`. Read the README there before modifying proto definitions.
-
-Avoid introducing non-ASCII characters in code or comments. String literals may contain non-ASCII when the content requires it (error messages, test data, etc.). Identifiers are ASCII by convention. The common failure mode is typographic characters (em-dash, smart quotes, ellipsis, non-breaking space) sneaking into comments; scalastyle flags some of these. Spot-check before committing: `grep -rn -P "[^\x00-\x7F]" <files>`.
 
 ## Build and Test
 
-Build and tests can take a long time. If the user explicitly asked to run tests, run them. Otherwise (you are running tests on your own to verify a change), first ask the user if they have more changes to make.
+- Build and tests can take a long time, so prefer the narrowest relevant command. Prefer SBT over
+  Maven; module names are defined in `project/SparkBuild.scala`. Compile with
+  `build/sbt <module>/compile` (`<module>/Test/compile` for test code), and run a suite or test
+  case with `build/sbt '<module>/testOnly *MySuite -- -z "test name"'`.
+- Before running tests in an optional module, using SBT interactively, or running PySpark tests:
+  read `.agents/build-and-test.md`. For setup and local troubleshooting: `docs/building-spark.md`.
+- Before writing a new Scala or Python test suite: read `.agents/test-base-classes.md` and pick
+  the lowest base class that provides what the test actually needs.
+- When writing or changing a test, pin the configs its assertions depend on: runtime SQL configs
+  with `withSQLConf` (`self.sql_conf` in Python), static SQL and core configs in the suite's conf
+  (`sparkConf` in `SharedSparkSession` suites, `conf` in `SharedSparkContext` suites, `conf()` in
+  Python). Scheduled jobs rerun the suites with other defaults set through env vars: Non-ANSI
+  (`SPARK_ANSI_SQL_MODE=false`), UDS (`PYSPARK_UDS_MODE=true`), JDK codegen
+  (`SPARK_CODEGEN_COMPILER=jdk`) and RocksDB UI (`LIVE_UI_LOCAL_STORE_DIR=<dir>`). The RocksDB UI
+  job keeps the live UI store on disk, and no config switches it back to memory, so a UI or
+  listener test must pass with either store. When a result differs by ANSI mode and both matter,
+  assert both modes instead of pinning one. To check, rerun the suite with the job's env var set.
+- Never remove, skip or weaken a failing test (`ignore`, `assume(false)`, `@unittest.skip`, or an
+  expected value or golden file updated just to match), or mock the code under test, unless asked.
+  Explain each new mock in a code comment.
+- SQL golden file tests are managed by `SQLQueryTestSuite` and its variants. Read the class
+  documentation before running or updating these tests. DO NOT edit the generated golden files
+  (`.sql.out`) directly. Always regenerate them when needed, and carefully review the diff to make
+  sure it's expected.
+- When adding new SQL syntax or a user-visible SQL feature, follow the streaming test coverage
+  guidance in the `SQLQueryTestSuite` class documentation.
 
-Prefer SBT over Maven for faster incremental compilation. Module names are defined in `project/SparkBuild.scala`.
+## Code Standards
 
-Compile a single module:
+- Keep source lines within 100 characters; the linters enforce this for Scala, Java, and Python.
+  Avoid non-ASCII characters in code and comments (string literals may contain them when the
+  content requires it). When changing Scala, Java or Python code: read
+  `.agents/code-conventions.md`, and run its spot-checks before committing.
+- Every new text file that `dev/.rat-excludes` does not already match needs the Apache License
+  header, copied from a neighboring file of the same type and placed after the `#!` line of an
+  executable script; the license check in CI fails otherwise. If one cannot carry a header, such
+  as test data, add a `dev/.rat-excludes` entry that matches no other file or directory name: RAT
+  matches each entry against bare names anywhere in the tree. Binary files need neither.
+- Avoid committing large binaries such as test archives. Check their combined size; ask the user
+  before adding an exception.
+- When adding a member to an existing class or object, put it with the code it belongs with,
+  following the file's existing sectioning. Do not reorganize existing members unless the change
+  requires it.
+- Spark Connect protocol is defined in proto files under `sql/connect/common/src/main/protobuf/`.
+  Read the README there before modifying proto definitions.
+- A change that needs a version (`@since`, config `.version("...")`, a `MimaExcludes` entry): read
+  `.agents/versioning.md` first. It is usually not `master`'s version.
 
-    build/sbt <module>/compile
+## Pull Requests
 
-Compile test code for a single module:
+- Before creating a JIRA ticket or a PR, or writing a PR title or description: read
+  `.agents/pr-workflow.md`.
+- DO NOT push to the upstream repo. Always push to the personal fork. Open PRs against `master` on
+  the upstream repo.
+- DO NOT force push or use `--amend` on pushed commits unless the user explicitly asks. If the
+  remote branch has new commits, fetch and rebase before pushing.
+- Always get user approval before external operations such as pushing commits, creating PRs, or
+  posting comments. Use `gh pr create` to open PRs. If `gh` is not installed, generate the GitHub
+  PR URL for the user and recommend installing the GitHub CLI.
 
-    build/sbt <module>/Test/compile
+## Investigations
 
-Run test suites by wildcard or full class name:
+Read the runbook before starting:
 
-    build/sbt '<module>/testOnly *MySuite'
-    build/sbt '<module>/testOnly org.apache.spark.sql.MySuite'
+- A PR's CI failures: `.agents/pr-ci-failures.md`.
+- Whether, or to which branches, a PR was merged: `.agents/pr-merge-status.md`. Spark merges PRs
+  with `dev/merge_spark_pr.py`, so a merged PR shows up on GitHub as Closed, not Merged; do not
+  read a Closed PR as rejected.
 
-Run test cases matching a substring:
+## Security
 
-    build/sbt '<module>/testOnly *MySuite -- -z "test name"'
+Security model: [SECURITY.md](./SECURITY.md)
 
-For faster iteration, keep SBT open in interactive mode:
-
-    build/sbt
-    > project <module>
-    > testOnly *MySuite
-
-### PySpark Tests
-
-PySpark tests require building Spark with Hive support first:
-
-    build/sbt -Phive package
-
-Activate the virtual environment specified by the user, or default to `.venv`:
-
-    source <venv>/bin/activate
-
-If the default venv does not exist, create it:
-
-    python3 -m venv .venv
-    source .venv/bin/activate
-    pip install -r dev/requirements.txt
-
-Run a single test suite:
-
-    python/run-tests --testnames pyspark.sql.tests.arrow.test_arrow
-
-Run a single test case:
-
-    python/run-tests --testnames "pyspark.sql.tests.test_catalog CatalogTests.test_current_database"
-
-## Investigating PR CI Failures
-
-Do NOT download full job logs to grep for errors — they are very large and slow. Instead, use the test report annotations on the fork.
-
-Step 1 — Get the fork owner and the latest commit SHA of the PR:
-
-    gh api repos/apache/spark/pulls/<PR_NUMBER> --jq '{owner: .head.repo.owner.login, sha: .head.sha}'
-
-Step 2 — Find the "Report test results" check run on the fork's commit:
-
-    gh api repos/<OWNER>/spark/commits/<SHA>/check-runs \
-      --jq '.check_runs[] | select(.name == "Report test results") | {id: .id, annotations: .output.annotations_count}'
-
-Step 3 — Fetch failure annotations:
-
-    gh api repos/<OWNER>/spark/check-runs/<CHECK_RUN_ID>/annotations
-
-Each annotation contains the test class, test name, and failure message.
-
-## Pull Request Workflow
-
-PR title format is `[SPARK-xxxx][COMPONENT] Title`. The component tag is derived from the JIRA component name: take the last word and uppercase it (e.g. `Project Infra` → `[INFRA]`, `Spark Core` → `[CORE]`, `Structured Streaming` → `[STREAMING]`, `SQL` → `[SQL]`).
-
-Infer the PR title from the changes. If no ticket ID is given, create one using `dev/create_spark_jira.py`, using the PR title (without the JIRA ID and component tag) as the ticket title.
-
-    python3 dev/create_spark_jira.py "<title>" -c <component> { -t <type> | -p <parent-jira-id> }
-
-- **Component** (`-c`): the exact JIRA component name (not the PR title shorthand), e.g. "SQL", "Spark Core", "PySpark", "Connect". Run `python3 dev/create_spark_jira.py --list-components` for the full list.
-- **Issue type** (`-t`): "Bug", "Improvement", "New Feature", "Test", "Documentation", or "Dependency upgrade".
-- **Parent** (`-p`): if the user mentions a parent JIRA ticket (e.g., "this is a subtask of SPARK-12345"), pass it instead of `-t`. The issue type is automatically "Sub-task".
-
-The script sets the latest unreleased version as the default affected version.
-
-After creating a JIRA ticket, print a prominent notice so the user does not miss it:
-
-    ============================================================
-    JIRA ticket created: SPARK-XXXXX
-    https://issues.apache.org/jira/browse/SPARK-XXXXX
-
-    Title:              <title>
-    Component(s):       <component>
-    Issue type:         <type>
-    Affected version(s): <version>
-    Priority:           <priority>
-
-    Please review and adjust these fields if needed.
-    ============================================================
-
-Before writing the PR description, read `.github/PULL_REQUEST_TEMPLATE` and fill in every section from that file.
-
-DO NOT push to the upstream repo. Always push to the personal fork. Open PRs against `master` on the upstream repo.
-
-DO NOT force push or use `--amend` on pushed commits unless the user explicitly asks. If the remote branch has new commits, fetch and rebase before pushing.
-
-Always get user approval before external operations such as pushing commits, creating PRs, or posting comments. Use `gh pr create` to open PRs. If `gh` is not installed, generate the GitHub PR URL for the user and recommend installing the GitHub CLI.
+Agents that scan this repository should consult `SECURITY.md` for the project's threat model, in-scope / out-of-scope declarations, and known non-findings before reporting issues.

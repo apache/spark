@@ -19,12 +19,14 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeSet, Expression, Literal, Or, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeSet}
+import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, Or, SubqueryExpression}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.CTE
-import org.apache.spark.util.collection.Utils
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Infer predicates and column pruning for [[CTERelationDef]] from its reference points, and push
@@ -49,35 +51,50 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
       input: Seq[Expression],
       mapping: Map[Attribute, Expression]): Seq[Expression] = {
     input.map(e => e.transform {
-      case a: Attribute =>
-        mapping.keys.find(_.semanticEquals(a)).map(mapping).getOrElse(a)
+      case a: Attribute => mapping.getOrElse(a, a)
     })
   }
 
   /**
    * Gather all the predicates and referenced attributes on different points of CTE references
-   * using pattern `ScanOperation` (which takes care of determinism) and combine those predicates
-   * and attributes that belong to the same CTE definition.
-   * For the same CTE definition, if any of its references does not have predicates, the combined
-   * predicate will be a TRUE literal, which means there will be no predicate push-down.
+   * using pattern `PhysicalOperation` and combine those predicates and attributes that belong
+   * to the same CTE definition. `PhysicalOperation` still returns a single filter even when it
+   * is non-deterministic, so such predicates are excluded below.
+   * For the same CTE definition, if any of its references does not have pushable predicates, the
+   * combined predicate will be a TRUE literal, which means there will be no predicate push-down
+   * for that definition at all, including for its other references.
    */
   private def gatherPredicatesAndAttributes(plan: LogicalPlan, cteMap: CTEMap): Unit = {
     plan match {
       case WithCTE(child, cteDefs) =>
         cteDefs.zipWithIndex.foreach { case (cteDef, precedence) =>
           gatherPredicatesAndAttributes(cteDef.child, cteMap)
-          cteMap.put(cteDef.id, (cteDef, precedence, Seq.empty, AttributeSet.empty))
+          // Seed retained attributes with the forced-partitioning keys (if any) so column pruning
+          // never drops a partition key the pinned repartition depends on, even when no reference
+          // projects it. Only a pin that `ReplaceCTERefWithRepartition` honors, on a
+          // `forceSkipInline` definition with CTE reuse enabled, keeps its keys: an ignored pin
+          // must leave the plan as it is without the pin.
+          val forcedAttrs = cteDef.forcePartitioning match {
+            case Some(h: HashPartitioning) if cteDef.forceSkipInline &&
+                conf.getConf(SQLConf.REPLACE_CTE_REF_WITH_CTE_REUSE) =>
+              AttributeSet(h.expressions.flatMap(_.references))
+            case _ => AttributeSet.empty
+          }
+          cteMap.put(cteDef.id, (cteDef, precedence, Seq.empty, forcedAttrs))
         }
         gatherPredicatesAndAttributes(child, cteMap)
 
       case PhysicalOperation(projects, predicates, ref: CTERelationRef) =>
         val (cteDef, precedence, preds, attrs) = cteMap(ref.cteId)
-        val attrMapping = Utils.toMap(ref.output, cteDef.output)
+        val attrMapping = AttributeMap(ref.output.zip(cteDef.output))
         val newPredicates = if (isTruePredicate(preds)) {
           preds
         } else {
-          // Make sure we only push down predicates that do not contain forward CTE references.
-          val filteredPredicates = restoreCTEDefAttrs(predicates.filter(_.find {
+          // Only push down deterministic predicates that do not contain forward CTE references.
+          // A reference keeps its own predicates, so a non-deterministic one pushed into the
+          // shared definition as well would be evaluated a second time.
+          val deterministicPredicates = predicates.filter(_.deterministic)
+          val filteredPredicates = restoreCTEDefAttrs(deterministicPredicates.filter(_.find {
             case s: SubqueryExpression => s.plan.find {
               case r: CTERelationRef =>
                 // If the ref's ID does not exist in the map or if ref's corresponding precedence
@@ -122,7 +139,7 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
   private def pushdownPredicatesAndAttributes(
       plan: LogicalPlan,
       cteMap: CTEMap): LogicalPlan = plan.transformWithSubqueries {
-    case cteDef @ CTERelationDef(child, id, originalPlanWithPredicates, _, _) =>
+    case cteDef @ CTERelationDef(child, id, originalPlanWithPredicates, _, _, _, _, _) =>
       val (_, _, newPreds, newAttrSet) = cteMap(id)
       val originalPlan = originalPlanWithPredicates.map(_._1).getOrElse(child)
       val preds = originalPlanWithPredicates.map(_._2).getOrElse(Seq.empty)
@@ -134,9 +151,11 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
         } else {
           originalPlan
         }
-        CTERelationDef(Filter(newCombinedPred, newChild), id, Some((originalPlan, newPreds)))
+        cteDef.copy(child = Filter(newCombinedPred, newChild),
+          originalPlanWithPredicates = Some((originalPlan, newPreds)))
       } else if (needsPruning(cteDef.child, newAttrSet)) {
-        CTERelationDef(Project(newAttrSet.toSeq, cteDef.child), id, Some((originalPlan, preds)))
+        cteDef.copy(child = Project(newAttrSet.toSeq, cteDef.child),
+          originalPlanWithPredicates = Some((originalPlan, preds)))
       } else {
         cteDef
       }
@@ -170,7 +189,7 @@ object PushdownPredicatesAndPruneColumnsForCTEDef extends Rule[LogicalPlan] {
 object CleanUpTempCTEInfo extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan =
     plan.transformWithPruning(_.containsPattern(CTE)) {
-      case cteDef @ CTERelationDef(_, _, Some(_), _, _) =>
+      case cteDef @ CTERelationDef(_, _, Some(_), _, _, _, _, _) =>
         cteDef.copy(originalPlanWithPredicates = None)
     }
 }

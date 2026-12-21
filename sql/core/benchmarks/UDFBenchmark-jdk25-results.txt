@@ -2,58 +2,58 @@
 UDF with mixed input types
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 long/nullable int/string to string:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------
-long/nullable int/string to string wholestage off             41             42           1          2.4         408.7       1.0X
-long/nullable int/string to string wholestage on              37             44           7          2.7         374.0       1.1X
+long/nullable int/string to string wholestage off            119            154          49          0.8        1191.5       1.0X
+long/nullable int/string to string wholestage on              66             75           6          1.5         658.5       1.8X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 long/nullable int/string to option:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ---------------------------------------------------------------------------------------------------------------------------------
-long/nullable int/string to option wholestage off             26             26           0          3.8         261.1       1.0X
-long/nullable int/string to option wholestage on              27             32           6          3.7         273.5       1.0X
+long/nullable int/string to option wholestage off             47             62          22          2.1         469.2       1.0X
+long/nullable int/string to option wholestage on              41             52           9          2.4         413.9       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 long/nullable int/string to primitive:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------------
-long/nullable int/string to primitive wholestage off             23             23           0          4.4         226.3       1.0X
-long/nullable int/string to primitive wholestage on              27             28           1          3.7         268.0       0.8X
+long/nullable int/string to primitive wholestage off             34             36           3          2.9         339.5       1.0X
+long/nullable int/string to primitive wholestage on              31             38           6          3.2         313.6       1.1X
 
 
 ================================================================================================
 UDF with primitive types
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 long/nullable int to string:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------
-long/nullable int to string wholestage off             26             29           5          3.9         257.5       1.0X
-long/nullable int to string wholestage on              27             30           4          3.7         269.4       1.0X
+long/nullable int to string wholestage off             35             38           4          2.9         346.1       1.0X
+long/nullable int to string wholestage on              31             35           4          3.2         309.0       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 long/nullable int to option:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------
-long/nullable int to option wholestage off             26             28           3          3.9         258.2       1.0X
-long/nullable int to option wholestage on              21             21           1          4.8         206.9       1.2X
+long/nullable int to option wholestage off             24             29           6          4.1         244.4       1.0X
+long/nullable int to option wholestage on              25             34           9          4.0         246.9       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 long/nullable int to primitive:                Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 -----------------------------------------------------------------------------------------------------------------------------
-long/nullable int to primitive wholestage off             15             16           0          6.5         154.8       1.0X
-long/nullable int to primitive wholestage on              18             18           0          5.6         180.1       0.9X
+long/nullable int to primitive wholestage off             21             21           0          4.8         207.2       1.0X
+long/nullable int to primitive wholestage on              20             21           1          5.0         198.6       1.0X
 
-OpenJDK 64-Bit Server VM 25.0.2+10-LTS on Linux 6.14.0-1017-azure
-Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+OpenJDK 64-Bit Server VM 25.0.5.0.3+1-LTS on Linux 7.0.0-1019-azure
+AMD EPYC 7763 64-Core Processor
 UDF identity overhead:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Baseline                                             11             15           4          8.8         114.0       1.0X
-With identity UDF                                    15             16           1          6.8         146.8       0.8X
+Baseline                                             12             12           0          8.5         118.3       1.0X
+With identity UDF                                    19             20           1          5.3         190.2       0.6X
 
 

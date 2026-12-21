@@ -125,7 +125,7 @@ private[kafka010] class KafkaSource(
       val offsets = startingOffsets match {
         case EarliestOffsetRangeLimit => KafkaSourceOffset(kafkaReader.fetchEarliestOffsets())
         case LatestOffsetRangeLimit => KafkaSourceOffset(kafkaReader.fetchLatestOffsets(None))
-        case SpecificOffsetRangeLimit(p) => kafkaReader.fetchSpecificOffsets(p, reportDataLoss)
+        case o: SpecificOffsetRangeLimit => kafkaReader.fetchSpecificOffsets(o, reportDataLoss)
         case SpecificTimestampRangeLimit(p, strategy) =>
           kafkaReader.fetchSpecificTimestampBasedOffsets(p, isStartingOffsets = true, strategy)
         case GlobalTimestampRangeLimit(ts, strategy) =>
@@ -199,7 +199,15 @@ private[kafka010] class KafkaSource(
       // ReadAllAvailable has the highest priority
       latest
     } else {
-      val lowerLimit = limits.find(_.isInstanceOf[ReadMinRows]).map(_.asInstanceOf[ReadMinRows])
+      // Trigger.AvailableNow must process all the data available when the query started, so
+      // minOffsetsPerTrigger (and maxTriggerDelay) must not delay or skip any batch; otherwise
+      // the remaining offsets below the threshold would never be read and the query would
+      // terminate prematurely. maxOffsetsPerTrigger is still respected.
+      val lowerLimit = if (isTriggerAvailableNow) {
+        None
+      } else {
+        limits.find(_.isInstanceOf[ReadMinRows]).map(_.asInstanceOf[ReadMinRows])
+      }
       val upperLimit = limits.find(_.isInstanceOf[ReadMaxRows]).map(_.asInstanceOf[ReadMaxRows])
 
       lowerLimit.flatMap { limit =>

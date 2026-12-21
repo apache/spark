@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connect.service
 
 import java.nio.file.Path
+import java.time.Duration
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap, TimeUnit}
 
 import scala.collection.mutable
@@ -38,7 +39,7 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.IllegalStateErrors
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.config.Connect
-import org.apache.spark.sql.connect.ml.MLCache
+import org.apache.spark.sql.connect.ml.{MLCache, MLCacheStatus}
 import org.apache.spark.sql.connect.pipelines.DataflowGraphRegistry
 import org.apache.spark.sql.connect.planner.PythonStreamingQueryListener
 import org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper
@@ -89,6 +90,13 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   // Set only by close(), and only once.
   @volatile private var closedTimeMs: Option[Long] = None
 
+  /**
+   * Whether this session is closing or already closed. closedTimeMs is set at the very beginning
+   * of [[close]], before any session resources (e.g. running streaming queries) are cleaned up,
+   * so this can be used to detect a session shutdown that races with newly started operations.
+   */
+  private[connect] def isClosing: Boolean = closedTimeMs.isDefined
+
   // Custom timeout after a session expires due to inactivity.
   // Used by SparkConnectSessionManager instead of default timeout if set.
   // Setting it to -1 indicated forever.
@@ -98,14 +106,17 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   private val activeOperationIds: mutable.Set[String] = mutable.Set.empty
 
   // Cache of inactive operations for this session, either completed, interrupted or abandoned.
-  private lazy val inactiveOperations: Cache[String, TerminationInfo] =
+  private lazy val inactiveOperations: Cache[String, TerminationInfo] = {
+    val expirationMins =
+      SparkEnv.get.conf.get(Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS)
     CacheBuilder
       .newBuilder()
       .ticker(Ticker.systemTicker())
-      .expireAfterAccess(
-        SparkEnv.get.conf.get(Connect.CONNECT_INACTIVE_OPERATIONS_CACHE_EXPIRATION_MINS),
-        TimeUnit.MINUTES)
+      // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+      // the behavior of the old expireAfterAccess(duration, unit) overload.
+      .expireAfterAccess(Duration.ofNanos(TimeUnit.MINUTES.toNanos(expirationMins)))
       .build[String, TerminationInfo]()
+  }
 
   // The cache that maps an error id to a throwable. The throwable in cache is independent to
   // each other.
@@ -113,7 +124,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     .newBuilder()
     .ticker(Ticker.systemTicker())
     .maximumSize(ERROR_CACHE_SIZE)
-    .expireAfterAccess(ERROR_CACHE_TIMEOUT_SEC, TimeUnit.SECONDS)
+    .expireAfterAccess(Duration.ofSeconds(ERROR_CACHE_TIMEOUT_SEC))
     .build[String, Throwable]()
 
   val eventManager: SessionEventsManager = SessionEventsManager(this, new SystemClock())
@@ -124,8 +135,22 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   private[spark] lazy val dataFrameCache: ConcurrentMap[String, DataFrame] =
     new ConcurrentHashMap()
 
+  // Mapping from streaming query ID to the active cached DataFrame ID for that query.
+  // Used for foreachBatch to detect stale DataFrames from previous batches.
+  private[connect] lazy val dataFrameQueryIndex: ConcurrentMap[String, String] =
+    new ConcurrentHashMap()
+
   // ML model cache
-  private[connect] lazy val mlCache = new MLCache(this)
+  @volatile private var mlCacheInitialized = false
+  private[connect] lazy val mlCache = {
+    val cache = new MLCache(this)
+    mlCacheInitialized = true
+    cache
+  }
+
+  private[connect] def getMLCacheStatus: Option[MLCacheStatus] = {
+    if (mlCacheInitialized) Some(mlCache.getStatus) else None
+  }
 
   // Mapping from id to StreamingQueryListener. Used for methods like removeListener() in
   // StreamingQueryManager.

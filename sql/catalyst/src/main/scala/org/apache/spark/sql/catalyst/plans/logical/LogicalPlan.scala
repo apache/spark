@@ -27,10 +27,11 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.{AliasAwareQueryOutputOrdering, QueryPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.LogicalPlanStats
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TreeNodeTag, UnaryLike}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LOGICAL_QUERY_STAGE, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CTE_REUSE, LOGICAL_QUERY_STAGE, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructType}
 
 
@@ -79,6 +80,17 @@ abstract class LogicalPlan
   /** Returns true if this subtree has data from a streaming data source. */
   def isStreaming: Boolean = _isStreaming
   private[this] lazy val _isStreaming = children.exists(_.isStreaming)
+
+  /**
+   * Whether this node is a stateful operator -- i.e. one that becomes an operator
+   * that leverage state store to maintain state across microbatches.
+   */
+  def isStateful: Boolean = false
+
+  /** Whether this plan or any of its descendants is a stateful operator ([[isStateful]]). */
+  def containsStatefulOperator: Boolean = _containsStatefulOperator
+  private[this] lazy val _containsStatefulOperator =
+    isStateful || children.exists(_.containsStatefulOperator)
 
   override def verboseStringWithSuffix(maxFields: Int): String = {
     super.verboseString(maxFields) + statsCache.map(", " + _.toString).getOrElse("")
@@ -139,8 +151,8 @@ abstract class LogicalPlan
           a.withMetadata(field.metadata)
         case _ => throw QueryExecutionErrors.resolveCannotHandleNestedSchema(this)
       }.getOrElse {
-        throw QueryCompilationErrors.cannotResolveAttributeError(
-          field.name, output.map(_.name).mkString(", "))
+        throw QueryCompilationErrors.unresolvedColumnError(
+          Seq(field.name), output.map(_.name).toArray)
       }
     }
   }
@@ -161,8 +173,18 @@ abstract class LogicalPlan
   def resolveChildren(
       nameParts: Seq[String],
       resolver: Resolver): Option[NamedExpression] =
-    childAttributes.resolve(nameParts, resolver)
-      .orElse(childMetadataAttributes.resolve(nameParts, resolver))
+    resolveChildren(nameParts, resolver, optionalNamePartIndices = Set.empty[Int])
+
+  /**
+   * Same as `resolveChildren(nameParts, resolver)`, where `optionalNamePartIndices` are the indices
+   * of the name parts of `nameParts` that are optional references.
+   */
+  def resolveChildren(
+      nameParts: Seq[String],
+      resolver: Resolver,
+      optionalNamePartIndices: Set[Int]): Option[NamedExpression] =
+    childAttributes.resolve(nameParts, resolver, optionalNamePartIndices)
+      .orElse(childMetadataAttributes.resolve(nameParts, resolver, optionalNamePartIndices))
 
   /**
    * Optionally resolves the given strings to a [[NamedExpression]] based on the output of this
@@ -172,8 +194,18 @@ abstract class LogicalPlan
   def resolve(
       nameParts: Seq[String],
       resolver: Resolver): Option[NamedExpression] =
-    outputAttributes.resolve(nameParts, resolver)
-      .orElse(outputMetadataAttributes.resolve(nameParts, resolver))
+    resolve(nameParts, resolver, optionalNamePartIndices = Set.empty[Int])
+
+  /**
+   * Same as `resolve(nameParts, resolver)`, where `optionalNamePartIndices` are the indices of the
+   * name parts of `nameParts` that are optional references.
+   */
+  def resolve(
+      nameParts: Seq[String],
+      resolver: Resolver,
+      optionalNamePartIndices: Set[Int]): Option[NamedExpression] =
+    outputAttributes.resolve(nameParts, resolver, optionalNamePartIndices)
+      .orElse(outputMetadataAttributes.resolve(nameParts, resolver, optionalNamePartIndices))
 
   /**
    * Given an attribute name, split it to name parts by dot, but
@@ -228,6 +260,44 @@ trait LeafNode extends LogicalPlan with LeafLike[LogicalPlan] {
   /** Leaf nodes that can survive analysis must define their own statistics. */
   def computeStats(): Statistics =
     throw new SparkUnsupportedOperationException("_LEGACY_ERROR_TEMP_3114")
+}
+
+/**
+ * A single observation of a fully materialized leaf's current cache generation.
+ */
+private[sql] case class MaterializedLeafMetadata(
+    rowCount: BigInt,
+    sizeInBytes: BigInt,
+    isOutputRepeatable: Boolean,
+    isDurable: Boolean) {
+  def statsAvailable: Boolean = isOutputRepeatable && isDurable
+}
+
+/**
+ * A leaf node that exposes materialization metadata used by
+ * [[org.apache.spark.sql.catalyst.optimizer.InjectRuntimeFilter]] to determine whether its output
+ * can be scanned again safely and profitably to build a runtime filter.
+ */
+private[sql] trait MaterializedLeafNode extends LeafNode {
+  /** A complete, generation-consistent snapshot, if the leaf is fully materialized. */
+  def materializedMetadata: Option[MaterializedLeafMetadata]
+
+  /** Cheap prerequisite for reading potentially usable materialization metadata. */
+  def mayHaveUsableMaterializedStats: Boolean
+
+  /**
+   * Whether the current materialized output has complete, accurate statistics and durable storage
+   * for another scan. This excludes memory-only storage levels, whose blocks may be discarded
+   * under memory pressure and recomputed.
+   */
+  def statsAvailable: Boolean =
+    mayHaveUsableMaterializedStats && materializedMetadata.exists(_.statsAvailable)
+
+  /** Whether scanning the materialized output again returns the same rows. */
+  def isOutputRepeatable: Boolean = materializedMetadata.exists(_.isOutputRepeatable)
+
+  /** Whether the original plan contains a predicate that is likely to be selective. */
+  def hasSelectivePredicate: Boolean
 }
 
 /**
@@ -426,6 +496,59 @@ object LogicalPlanIntegrity {
   }
 
   /**
+   * This method validates that no operator references one of its child's output attributes with a
+   * narrower nullability than the child produces -- declaring the attribute non-nullable while the
+   * child produces it as nullable. Such a mismatch (for example, an outer-join-widened column that
+   * a synthesized operator references with its original non-nullable metadata) is a latent
+   * plan-integrity defect: the rows are unchanged, so result-equivalence reasoning and
+   * `validateSchemaOutput` (which compares types `asNullable`) both miss it, yet a later
+   * optimization that trusts the non-nullable declaration may drop a null check and produce wrong
+   * results. Declaring a reference *wider* (nullable over a non-nullable child) is safe and is not
+   * flagged. References whose `ExprId` is not produced by any child (e.g. outer references) are
+   * ignored.
+   *
+   * Scope limitations:
+   *  - Only top-level `AttributeReference.nullable` is compared. Nested nullability (struct
+   *    fields, array elements, map values) is not validated, so a child producing
+   *    `struct<a: long /* nullable */>` referenced as `struct<a: long /* non-null */>` keeps the
+   *    same top-level `nullable` and passes. This mirrors `validateSchemaOutput`, which compares
+   *    types `asNullable`.
+   *  - The check is strictly local: it compares a parent operator against its immediate children
+   *    over `p.expressions`. A narrowing introduced at a pure pass-through boundary (an operator
+   *    that narrows an attribute it only forwards via `output`, without re-referencing it in
+   *    `expressions`) is not flagged at that node, and the parent then treats the already-narrowed
+   *    value as the child's truth. The targeted SPARK-56395 shape is caught because the synthesized
+   *    references appear in `expressions`.
+   *  - Subquery plans are not reached by `plan.collect` (they live inside expressions, not as
+   *    children), so narrowing inside a subquery is not validated.
+   *
+   * The check is disabled unless `spark.sql.planChangeValidation.nullability` is set, because not
+   * all rules maintain precise nullability today; it is intended to be enabled by targeted suites.
+   * Returns the error message if the check does not pass, or None otherwise.
+   */
+  def validateNullability(plan: LogicalPlan): Option[String] = {
+    if (!SQLConf.get.getConf(SQLConf.PLAN_CHANGE_VALIDATION_NULLABILITY)) {
+      return None
+    }
+    plan.collect {
+      case p if p.childrenResolved =>
+        val childNullable = p.children.flatMap(_.output).groupBy(_.exprId).map {
+          // If multiple child attributes share an ExprId, treat the column as nullable if any is.
+          case (exprId, attrs) => exprId -> attrs.exists(_.nullable)
+        }
+        p.expressions.flatMap(_.collect {
+          case ref: AttributeReference
+              if !ref.nullable && childNullable.getOrElse(ref.exprId, false) =>
+            s"${p.nodeName} references ${ref.name}#${ref.exprId.id} as non-nullable but its " +
+              "child produces it as nullable"
+        })
+    }.flatten.headOption.map { mismatch =>
+      "The plan declares an attribute non-nullable while its child produces it as nullable, " +
+        s"which is a plan-integrity defect: $mismatch. The plan:\n${plan.treeString}"
+    }
+  }
+
+  /**
    * Validate the structural integrity of an optimized plan.
    * For example, we can check after the execution of each rule that each plan:
    * - is still resolved
@@ -433,7 +556,13 @@ object LogicalPlanIntegrity {
    * - has globally-unique attribute IDs
    * - has the same result schema as the previous plan
    * - has no dangling attribute references
+   * - has valid aggregate expressions
+   * - references each child output attribute with consistent (or wider) nullability
+   *   (only when `spark.sql.planChangeValidation.nullability` is enabled)
    * If `lightweight` is true, we only run the first check above.
+   *
+   * Note that these checks run only during plan-change validation around the optimizer, so defects
+   * introduced during analysis (rather than optimization) are not caught here.
    */
   def validateOptimizedPlan(
       previousPlan: LogicalPlan,
@@ -463,9 +592,49 @@ object LogicalPlanIntegrity {
       .orElse(LogicalPlanIntegrity.validateSchemaOutput(previousPlan, currentPlan))
       .orElse(LogicalPlanIntegrity.validateNoDanglingReferences(currentPlan))
       .orElse(LogicalPlanIntegrity.validateAggregateExpressions(currentPlan))
+      .orElse(LogicalPlanIntegrity.validateNullability(currentPlan))
+      .orElse(LogicalPlanIntegrity.validateCTEReuseRelations(currentPlan))
       .map(err => s"${err}\nPrevious schema:${previousPlan.output.mkString(", ")}" +
         s"\nPrevious plan: ${previousPlan.treeString}")
     validation
+  }
+
+  /**
+   * Validates that [[CTEReuseRelation]] nodes sharing a `cteId` have semantically equivalent shared
+   * subplans (the same canonicalized form), descending into nested `sharedSubplan`s so nested
+   * same-id reuse relations are checked too.
+   *
+   * Returns an error message if the check fails, or None if it succeeds.
+   */
+  def validateCTEReuseRelations(plan: LogicalPlan): Option[String] = {
+    if (!plan.containsPattern(CTE_REUSE)) {
+      None
+    } else {
+      // CTEReuseRelation is a leaf whose sharedSubplan is metadata (not a child), so
+      // collectWithSubqueries stops at it. Descend into sharedSubplan explicitly so nested
+      // same-id reuse relations are validated too, not just the top-level ones.
+      val cteReuses = mutable.ArrayBuffer.empty[CTEReuseRelation]
+      def collectDeep(p: LogicalPlan): Unit = p.foreachWithSubqueries {
+        case r: CTEReuseRelation =>
+          cteReuses += r
+          collectDeep(r.sharedSubplan)
+        case _ =>
+      }
+      collectDeep(plan)
+      if (cteReuses.isEmpty) {
+        None
+      } else {
+        // Check: same cteId must have same canonicalized sharedSubplan.
+        val grouped = cteReuses.groupBy(_.cteId)
+        grouped.collectFirst {
+          case (id, group) if group.map(_.sharedSubplan.canonicalized).distinct.size > 1 =>
+            val canonicals = group.map(_.sharedSubplan.canonicalized).distinct
+            s"CTEReuseRelation nodes with cteId=$id have " +
+              s"${canonicals.size} distinct canonical forms, expected 1.\n" +
+              s"Full plan:\n${plan.treeString}"
+        }
+      }
+    }
   }
 }
 

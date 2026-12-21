@@ -17,10 +17,11 @@
 
 package org.apache.spark.scheduler
 
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import com.codahale.metrics.{Gauge, Timer}
+import com.google.common.util.concurrent.Uninterruptibles
 
 import org.apache.spark.{SparkConf, SparkContext}
 import org.apache.spark.internal.Logging
@@ -80,6 +81,7 @@ private class AsyncEventQueue(
 
   private val started = new AtomicBoolean(false)
   private val stopped = new AtomicBoolean(false)
+  private val pillDropped = new AtomicBoolean(false)
 
   private val droppedEvents = metrics.metricRegistry.counter(s"queue.$name.numDroppedEvents")
   private val processingTime = metrics.metricRegistry.timer(s"queue.$name.listenerProcessingTime")
@@ -100,7 +102,7 @@ private class AsyncEventQueue(
 
   private def dispatch(): Unit = LiveListenerBus.withinListenerThread.withValue(true) {
     var next: SparkListenerEvent = eventQueue.take()
-    while (next != POISON_PILL) {
+    while (next != null && next != POISON_PILL) {
       val ctx = processingTime.time()
       try {
         super.postToAll(next)
@@ -108,7 +110,8 @@ private class AsyncEventQueue(
         ctx.stop()
       }
       eventCount.decrementAndGet()
-      next = eventQueue.take()
+      // The poison pill may not fit in a full queue, so do not wait for events in that case.
+      next = if (pillDropped.get()) eventQueue.poll() else eventQueue.take()
     }
     eventCount.decrementAndGet()
   }
@@ -141,7 +144,16 @@ private class AsyncEventQueue(
     }
     if (stopped.compareAndSet(false, true)) {
       eventCount.incrementAndGet()
-      eventQueue.put(POISON_PILL)
+      // Do not wait for room in a full queue: only the dispatch thread makes room, and it may be
+      // this thread, dead, or stuck in a listener beyond the exit timeout below. If the poison
+      // pill does not fit, the dispatch thread exits when it finds the queue empty, as it stops
+      // waiting for events once `pillDropped` is set. `offer` also works on an interrupted thread.
+      if (!eventQueue.offer(POISON_PILL)) {
+        pillDropped.set(true)
+        // The dispatch thread may have drained the queue and blocked in `take` before it saw
+        // the flag, so offer the pill once more.
+        eventQueue.offer(POISON_PILL)
+      }
     }
     // This thread might be trying to stop itself as part of error handling -- we can't join
     // in that case.
@@ -151,7 +163,19 @@ private class AsyncEventQueue(
       // By default, the `waitingTimeMs` is set to 0,
       // which means it will wait until all events are drained.
       val exitTimeoutMs = conf.get(LISTENER_BUS_EXIT_TIMEOUT)
-      dispatchThread.join(exitTimeoutMs)
+      // Finish waiting despite interruption while preserving the configured timeout.
+      // Uninterruptibles restores the caller's interrupt status before returning.
+      if (exitTimeoutMs == 0) {
+        Uninterruptibles.joinUninterruptibly(dispatchThread)
+      } else {
+        Uninterruptibles.joinUninterruptibly(dispatchThread, exitTimeoutMs, TimeUnit.MILLISECONDS)
+      }
+      // Nothing takes the poison pill once the dispatch thread has ended: the thread may have
+      // died, or found the queue empty and exited before the pill was enqueued. Remove the pill
+      // so that the queue size metric does not count it.
+      if (!dispatchThread.isAlive) {
+        eventQueue.remove(POISON_PILL)
+      }
     }
   }
 
@@ -174,7 +198,7 @@ private class AsyncEventQueue(
         log"This likely means one of the listeners is too slow and cannot keep up with " +
         log"the rate at which tasks are being started by the scheduler.")
     }
-    logTrace(s"Dropping event $event")
+    logTrace(s"Dropping event ${Utils.getFormattedClassName(event)}")
 
     val droppedEventsCount = droppedEventsCounter.get
     val droppedCountIncreased = droppedEventsCount - lastDroppedEventsCounter

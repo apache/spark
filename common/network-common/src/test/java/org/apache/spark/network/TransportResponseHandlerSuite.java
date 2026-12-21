@@ -21,13 +21,18 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.local.LocalChannel;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
+import org.apache.spark.network.buffer.ManagedBuffer;
 import org.apache.spark.network.buffer.NioManagedBuffer;
 import org.apache.spark.network.client.ChunkReceivedCallback;
 import org.apache.spark.network.client.MergedBlockMetaResponseCallback;
@@ -172,6 +177,30 @@ public class TransportResponseHandlerSuite {
   }
 
   @Test
+  public void failStreamCallbackWhenInstallingInterceptorFails() throws Exception {
+    // With no TransportFrameDecoder in the pipeline, the decoder lookup in the StreamResponse
+    // branch returns null and installing the interceptor throws. The handler must fail the
+    // callback (so the caller does not hang) and close the channel rather than reuse a
+    // connection it can no longer decode.
+    Channel c = mock(Channel.class);
+    ChannelPipeline pipeline = mock(ChannelPipeline.class);
+    when(c.pipeline()).thenReturn(pipeline);
+    when(pipeline.get(TransportFrameDecoder.HANDLER_NAME)).thenReturn(null);
+    TransportResponseHandler handler = new TransportResponseHandler(c);
+
+    StreamCallback cb = mock(StreamCallback.class);
+    handler.addStreamCallback("stream", cb);
+    assertEquals(1, handler.numOutstandingRequests());
+
+    // byteCount > 0 so the handler takes the interceptor-installation path.
+    handler.handle(new StreamResponse("stream", 1234L, null));
+
+    verify(cb, times(1)).onFailure(eq("stream"), isA(NullPointerException.class));
+    verify(c, times(1)).close();
+    assertEquals(0, handler.numOutstandingRequests());
+  }
+
+  @Test
   public void handleSuccessfulMergedBlockMeta() throws Exception {
     TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
     MergedBlockMetaResponseCallback callback = mock(MergedBlockMetaResponseCallback.class);
@@ -205,5 +234,156 @@ public class TransportResponseHandlerSuite {
     handler.handle(new RpcFailure(51, "failed"));
     verify(callback, times(1)).onFailure(any());
     assertEquals(0, handler.numOutstandingRequests());
+  }
+
+  // A success callback that throws has already been removed from the outstanding requests, so a
+  // later connection close cannot fail it. The handler must fail it itself, release the body, and
+  // rethrow so the connection is still torn down.
+
+  @Test
+  public void failFetchWhenSuccessCallbackThrows() throws Exception {
+    for (Throwable error : new Throwable[] {
+        new RuntimeException("boom"), new OutOfMemoryError("Direct buffer memory")}) {
+      StreamChunkId streamChunkId = new StreamChunkId(1, 3);
+      TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
+      ChunkReceivedCallback callback = mock(ChunkReceivedCallback.class);
+      doThrow(error).when(callback).onSuccess(anyInt(), any());
+      handler.addFetchRequest(streamChunkId, callback);
+      ManagedBuffer body = spy(new NioManagedBuffer(ByteBuffer.allocate(8)));
+
+      Throwable thrown = assertThrows(Throwable.class,
+        () -> handler.handle(new ChunkFetchSuccess(streamChunkId, body)));
+      assertSame(error, thrown);
+      verify(callback, times(1)).onFailure(eq(3), same(error));
+      verify(body, times(1)).release();
+      assertEquals(0, handler.numOutstandingRequests());
+    }
+  }
+
+  /**
+   * What onFailure throws in the tests below: an Exception, an Error, or the success-callback
+   * error itself. Either way the success-callback error must be the one rethrown.
+   */
+  private static Throwable[] failureCallbackErrors(Throwable successCallbackError) {
+    return new Throwable[] {
+      new RuntimeException("onFailure"), new OutOfMemoryError("onFailure"), successCallbackError};
+  }
+
+  private static void assertSuppressedFailureCallbackError(
+      Throwable successCallbackError, Throwable failureCallbackError) {
+    Throwable[] expected = failureCallbackError == successCallbackError ?
+      new Throwable[0] : new Throwable[] {failureCallbackError};
+    assertArrayEquals(expected, successCallbackError.getSuppressed());
+  }
+
+  @Test
+  public void rethrowSuccessCallbackErrorWhenFailureCallbackAlsoThrows() throws Exception {
+    for (int i = 0; i < 3; i++) {
+      StreamChunkId streamChunkId = new StreamChunkId(1, 0);
+      TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
+      ChunkReceivedCallback callback = mock(ChunkReceivedCallback.class);
+      RuntimeException error = new RuntimeException("onSuccess");
+      Throwable failureError = failureCallbackErrors(error)[i];
+      doThrow(error).when(callback).onSuccess(anyInt(), any());
+      doThrow(failureError).when(callback).onFailure(anyInt(), any());
+      handler.addFetchRequest(streamChunkId, callback);
+      ManagedBuffer body = spy(new NioManagedBuffer(ByteBuffer.allocate(8)));
+
+      assertSame(error, assertThrows(RuntimeException.class,
+        () -> handler.handle(new ChunkFetchSuccess(streamChunkId, body))));
+      assertSuppressedFailureCallbackError(error, failureError);
+      verify(body, times(1)).release();
+    }
+  }
+
+  @Test
+  public void failRpcWhenSuccessCallbackThrows() throws Exception {
+    for (Throwable error : new Throwable[] {
+        new RuntimeException("boom"), new OutOfMemoryError("Java heap space")}) {
+      TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
+      RpcResponseCallback callback = mock(RpcResponseCallback.class);
+      doThrow(error).when(callback).onSuccess(any());
+      handler.addRpcRequest(12345, callback);
+      ManagedBuffer body = spy(new NioManagedBuffer(ByteBuffer.allocate(8)));
+
+      assertSame(error, assertThrows(Throwable.class,
+        () -> handler.handle(new RpcResponse(12345, body))));
+      verify(callback, times(1)).onFailure(same(error));
+      verify(body, times(1)).release();
+      assertEquals(0, handler.numOutstandingRequests());
+    }
+  }
+
+  @Test
+  public void rethrowRpcSuccessCallbackErrorWhenFailureCallbackAlsoThrows() throws Exception {
+    for (int i = 0; i < 3; i++) {
+      TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
+      RpcResponseCallback callback = mock(RpcResponseCallback.class);
+      RuntimeException error = new RuntimeException("onSuccess");
+      Throwable failureError = failureCallbackErrors(error)[i];
+      doThrow(error).when(callback).onSuccess(any());
+      doThrow(failureError).when(callback).onFailure(any());
+      handler.addRpcRequest(12345, callback);
+      ManagedBuffer body = spy(new NioManagedBuffer(ByteBuffer.allocate(8)));
+
+      assertSame(error, assertThrows(RuntimeException.class,
+        () -> handler.handle(new RpcResponse(12345, body))));
+      assertSuppressedFailureCallbackError(error, failureError);
+      verify(body, times(1)).release();
+    }
+  }
+
+  @Test
+  public void failMergedBlockMetaWhenSuccessCallbackThrows() throws Exception {
+    for (Throwable error : new Throwable[] {
+        new RuntimeException("boom"), new OutOfMemoryError("Java heap space")}) {
+      TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
+      MergedBlockMetaResponseCallback callback = mock(MergedBlockMetaResponseCallback.class);
+      doThrow(error).when(callback).onSuccess(anyInt(), any());
+      handler.addRpcRequest(13, callback);
+      ManagedBuffer body = spy(new NioManagedBuffer(ByteBuffer.allocate(8)));
+
+      assertSame(error, assertThrows(Throwable.class,
+        () -> handler.handle(new MergedBlockMetaSuccess(13, 2, body))));
+      verify(callback, times(1)).onFailure(same(error));
+      verify(body, times(1)).release();
+      assertEquals(0, handler.numOutstandingRequests());
+    }
+  }
+
+  @Test
+  public void rethrowMergedBlockMetaSuccessCallbackErrorWhenFailureCallbackAlsoThrows()
+      throws Exception {
+    for (int i = 0; i < 3; i++) {
+      TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
+      MergedBlockMetaResponseCallback callback = mock(MergedBlockMetaResponseCallback.class);
+      RuntimeException error = new RuntimeException("onSuccess");
+      Throwable failureError = failureCallbackErrors(error)[i];
+      doThrow(error).when(callback).onSuccess(anyInt(), any());
+      doThrow(failureError).when(callback).onFailure(any());
+      handler.addRpcRequest(13, callback);
+      ManagedBuffer body = spy(new NioManagedBuffer(ByteBuffer.allocate(8)));
+
+      assertSame(error, assertThrows(RuntimeException.class,
+        () -> handler.handle(new MergedBlockMetaSuccess(13, 2, body))));
+      assertSuppressedFailureCallbackError(error, failureError);
+      verify(body, times(1)).release();
+    }
+  }
+
+  @Test
+  public void failEmptyStreamWhenCompletionCallbackThrows() throws Exception {
+    for (Throwable error : new Throwable[] {
+        new IOException("boom"), new OutOfMemoryError("Java heap space")}) {
+      TransportResponseHandler handler = new TransportResponseHandler(new LocalChannel());
+      StreamCallback callback = mock(StreamCallback.class);
+      doThrow(error).when(callback).onComplete("stream");
+      handler.addStreamCallback("stream", callback);
+
+      assertSame(error, assertThrows(Throwable.class,
+        () -> handler.handle(new StreamResponse("stream", 0L, null))));
+      verify(callback, times(1)).onFailure(eq("stream"), same(error));
+      assertEquals(0, handler.numOutstandingRequests());
+    }
   }
 }

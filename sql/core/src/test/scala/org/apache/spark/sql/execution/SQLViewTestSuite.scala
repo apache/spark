@@ -21,19 +21,21 @@ import java.util
 
 import scala.jdk.CollectionConverters._
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.CatalogFunction
 import org.apache.spark.sql.catalyst.catalog.CatalogTable._
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.plans.logical.Repartition
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.withDefaultTimeZone
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{CharType, IntegerType, StructField, StructType, VarcharType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -478,6 +480,69 @@ abstract class SQLViewTestSuite extends QueryTest {
       assert(df.schema == dfFromView.schema)
     }
   }
+
+  test("SPARK-62512: view column with a comment keeps the CHAR/VARCHAR type") {
+    withSQLConf(
+        LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        CHAR_AS_VARCHAR.key -> "false",
+        PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t(c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql("INSERT INTO t VALUES ('ab', 'xy')")
+        val viewName = createView("v1", "SELECT c, v FROM t",
+          Seq("k COMMENT 'char column'", "w COMMENT 'varchar column'"))
+        withView(viewName) {
+          Seq("true", "false").foreach { readSidePadding =>
+            withSQLConf(READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+              checkAnswer(sql(s"SELECT k FROM $viewName WHERE k = 'ab'"), Row("ab   "))
+            }
+          }
+          val schema = spark.table(viewName).schema
+          assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+          assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+          assert(schema(0).getComment() === Some("char column"))
+          assert(schema(1).getComment() === Some("varchar column"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62512: CTAS from a view column with a comment keeps the CHAR/VARCHAR type") {
+    withSQLConf(
+        LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        CHAR_AS_VARCHAR.key -> "false",
+        PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("t", "ct", "ct_save", "ct_str") {
+        sql("CREATE TABLE t(c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql("INSERT INTO t VALUES ('ab', 'xy')")
+        val viewName = createView("v1", "SELECT c, v FROM t",
+          Seq("k COMMENT 'char column'", "w COMMENT 'varchar column'"))
+        val strViewName = createView("v2", "SELECT CAST(c AS STRING) AS c FROM t",
+          Seq("k COMMENT 'string column'"))
+        withView(viewName, strViewName) {
+          sql(s"CREATE TABLE ct USING parquet AS SELECT k, w FROM $viewName")
+          spark.table(viewName).write.format("parquet").saveAsTable("ct_save")
+          Seq("ct", "ct_save").foreach { table =>
+            val schema = spark.table(table).schema
+            assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+            assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+            checkAnswer(sql(s"SELECT k FROM $table WHERE k = 'ab'"), Row("ab   "))
+            checkError(
+              exception = intercept[SparkRuntimeException] {
+                sql(s"INSERT INTO $table VALUES ('abcdefgh', 'xy')")
+              },
+              condition = "EXCEED_LIMIT_LENGTH",
+              parameters = Map("limit" -> "5"))
+          }
+          // A cast in the view query keeps STRING.
+          sql(s"CREATE TABLE ct_str USING parquet AS SELECT k FROM $strViewName")
+          assert(CharVarcharUtils.getRawType(spark.table("ct_str").schema.head.metadata).isEmpty)
+        }
+      }
+    }
+  }
 }
 
 abstract class TempViewTestSuite extends SQLViewTestSuite {
@@ -624,6 +689,54 @@ class PersistedViewTestSuite extends SQLViewTestSuite with SharedSparkSession {
       )
       sql("CREATE VIEW v AS SELECT * FROM (SELECT a + b AS col FROM VALUES (1, 2) t(a, b))")
       checkAnswer(sql("SELECT * FROM v"), Seq(Row(3)))
+    }
+  }
+
+  test("SPARK-60876: allow an explicit alias over an outer auto gen alias column") {
+    withView("v") {
+      sql("CREATE VIEW v AS SELECT l.x FROM (SELECT count(*) FROM VALUES (1), (2) t(a)) a, " +
+        "LATERAL (SELECT a.`count(1)` AS x) l")
+      checkAnswer(sql("SELECT * FROM v"), Seq(Row(2)))
+    }
+  }
+
+  test("SPARK-60876: view over an outer CHAR/VARCHAR column keeps the CHAR/VARCHAR type") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t(c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql("INSERT INTO t VALUES ('ab', 'xy')")
+        sql("CREATE VIEW v AS SELECT l.k, l.w FROM t, LATERAL (SELECT t.c AS k, t.v AS w) l")
+        val schema = spark.table("v").schema
+        assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+        assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+        checkAnswer(sql("SELECT k FROM v WHERE k = 'ab'"), Row("ab   "))
+      }
+    }
+  }
+
+  test("SPARK-62512: a CHAR column with a comment follows CHAR_AS_VARCHAR with first-class " +
+      "CHAR/VARCHAR types") {
+    Seq(PRESERVE_CHAR_VARCHAR_TYPE_INFO.key, CHAR_VARCHAR_STANDARD_SEMANTICS.key).foreach {
+      firstClassKey =>
+        val firstClassConfs = Map(
+          PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+          CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") + (firstClassKey -> "true")
+        withSQLConf((Seq(
+            LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            CHAR_AS_VARCHAR.key -> "false") ++ firstClassConfs): _*) {
+          withTable("t") {
+            withView("v") {
+              sql("CREATE TABLE t(c CHAR(5)) USING parquet")
+              withSQLConf(CHAR_AS_VARCHAR.key -> "true") {
+                sql("CREATE VIEW v (k COMMENT 'char column', n) AS SELECT c, c AS c2 FROM t")
+              }
+              val stored = spark.sessionState.catalog.externalCatalog.getTable(db, "v").schema
+              assert(stored.map(_.dataType) === Seq(VarcharType(5), VarcharType(5)),
+                firstClassKey)
+              assert(stored(0).getComment() === Some("char column"))
+            }
+          }
+        }
     }
   }
 
@@ -833,7 +946,7 @@ class PersistedViewTestSuite extends SQLViewTestSuite with SharedSparkSession {
       condition = "INVALID_TEMP_OBJ_REFERENCE",
       parameters = Map(
         "obj" -> "VIEW",
-        "objName" -> "`unknown`",
+        "objName" -> "`spark_catalog`.`default`.`v_table_3`",
         "tempObj" -> "VARIABLE",
         "tempObjName" -> "`table_name`"
       )
@@ -848,7 +961,7 @@ class PersistedViewTestSuite extends SQLViewTestSuite with SharedSparkSession {
       condition = "INVALID_TEMP_OBJ_REFERENCE",
       parameters = Map(
         "obj" -> "VIEW",
-        "objName" -> "`unknown`",
+        "objName" -> "`v_table_4`",
         "tempObj" -> "VARIABLE",
         "tempObjName" -> "`table_name`"
       )
@@ -877,163 +990,6 @@ class PersistedViewTestSuite extends SQLViewTestSuite with SharedSparkSession {
         assert(updatedTable.properties.get(VIEW_SCHEMA_MODE) === Some("EVOLUTION"))
         assert(!updatedTable.properties.exists(_._1.startsWith(VIEW_QUERY_OUTPUT_PREFIX)))
         assert(!updatedTable.properties.exists(_._1.startsWith(VIEW_QUERY_OUTPUT_NUM_COLUMNS)))
-      }
-    }
-  }
-
-  test("Schema evolution views should preserve manually set comments") {
-    withTable("t") {
-      withView("v") {
-        // Create table with comments.
-        sql("CREATE TABLE t (c1 INT COMMENT " +
-          "'table comment 1', c2 STRING COMMENT 'table comment 2')")
-        sql("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
-
-        // Create view with schema evolution (no column list) - initially adopts table comments.
-        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
-
-        // Verify initial comments from table are adopted.
-        val descInitial = sql("DESCRIBE EXTENDED v").collect()
-        val c1CommentInitial = descInitial.filter(r => r.getString(0) == "c1")
-        val c2CommentInitial = descInitial.filter(r => r.getString(0) == "c2")
-        assert(c1CommentInitial.nonEmpty && c1CommentInitial(0).getString(2) == "table comment 1",
-          "Initial c1 comment should be 'table comment 1' from table")
-        assert(c2CommentInitial.nonEmpty && c2CommentInitial(0).getString(2) == "table comment 2",
-          "Initial c2 comment should be 'table comment 2' from table")
-
-        // Simulate user manually changing view comments (via UI or ALTER COLUMN).
-        val catalog = spark.sessionState.catalog
-        val viewMeta = catalog.getTableMetadata(TableIdentifier("v"))
-        val newSchema = StructType(Seq(
-          StructField("c1", IntegerType, nullable = true).withComment("user comment 1"),
-          StructField("c2", StringType, nullable = true).withComment("user comment 2")
-        ))
-        catalog.alterTable(viewMeta.copy(schema = newSchema))
-
-        // Verify manually set comments.
-        val descManual = sql("DESCRIBE EXTENDED v").collect()
-        val c1CommentManual = descManual.filter(r => r.getString(0) == "c1")
-        val c2CommentManual = descManual.filter(r => r.getString(0) == "c2")
-        assert(c1CommentManual.nonEmpty && c1CommentManual(0).getString(2) == "user comment 1",
-          "c1 comment should be 'user comment 1'")
-        assert(c2CommentManual.nonEmpty && c2CommentManual(0).getString(2) == "user comment 2",
-          "c2 comment should be 'user comment 2'")
-
-        // SELECT from view (triggers ViewSyncSchemaToMetaStore).
-        checkAnswer(sql("SELECT * FROM v"), Seq(Row(1, "a"), Row(2, "b"), Row(3, "c")))
-
-        // Verify manually set comments are PRESERVED (not reverted to table comments).
-        val descAfterSelect = sql("DESCRIBE EXTENDED v").collect()
-        val c1CommentAfter = descAfterSelect.filter(r => r.getString(0) == "c1")
-        val c2CommentAfter = descAfterSelect.filter(r => r.getString(0) == "c2")
-        assert(c1CommentAfter.nonEmpty && c1CommentAfter(0).getString(2) == "user comment 1",
-          "c1 comment should still be 'user comment 1' after SELECT (bug: was reverted)")
-        assert(c2CommentAfter.nonEmpty && c2CommentAfter(0).getString(2) == "user comment 2",
-          "c2 comment should still be 'user comment 2' after SELECT (bug: was reverted)")
-
-        // Verify that type changes are still adopted.
-        sql("DROP TABLE t")
-        sql("CREATE TABLE t (c1 BIGINT COMMENT 'table comment changed', " +
-          "c2 DOUBLE COMMENT 'table comment changed 2')")
-        sql("INSERT INTO t VALUES (4, 5.0), (6, 7.0)")
-
-        // SELECT from view - should adopt new types but preserve view comments.
-        checkAnswer(sql("SELECT * FROM v"), Seq(Row(4, 5.0), Row(6, 7.0)))
-
-        // Verify types changed but comments preserved.
-        val descAfterTypeChange = sql("DESCRIBE EXTENDED v").collect()
-        val c1Final = descAfterTypeChange.filter(r => r.getString(0) == "c1")
-        val c2Final = descAfterTypeChange.filter(r => r.getString(0) == "c2")
-        assert(c1Final.nonEmpty && c1Final(0).getString(1) == "bigint",
-          "c1 type should be updated to bigint")
-        assert(c2Final.nonEmpty && c2Final(0).getString(1) == "double",
-          "c2 type should be updated to double")
-        assert(c1Final.nonEmpty && c1Final(0).getString(2) == "user comment 1",
-          "c1 comment should still be 'user comment 1' (preserved)")
-        assert(c2Final.nonEmpty && c2Final(0).getString(2) == "user comment 2",
-          "c2 comment should still be 'user comment 2' (preserved)")
-      }
-    }
-  }
-
-  test("Schema evolution comments legacy behavior with preserveUserComments=false") {
-    withSQLConf(VIEW_SCHEMA_EVOLUTION_PRESERVE_USER_COMMENTS.key -> "false") {
-      withTable("t") {
-        withView("v") {
-          // Create table with comments.
-          sql("CREATE TABLE t (c1 INT COMMENT " +
-            "'table comment 1', c2 STRING COMMENT 'table comment 2')")
-          sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')")
-
-          // Create view with schema evolution.
-          sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
-
-          // User manually changes view comments.
-          val catalog = spark.sessionState.catalog
-          val viewMeta = catalog.getTableMetadata(TableIdentifier("v"))
-          val newSchema = StructType(Seq(
-            StructField("c1", IntegerType, nullable = true).withComment("user comment 1"),
-            StructField("c2", StringType, nullable = true).withComment("user comment 2")
-          ))
-          catalog.alterTable(viewMeta.copy(schema = newSchema))
-
-          // Verify manually set comments.
-          val descManual = sql("DESCRIBE EXTENDED v").collect()
-          val c1CommentManual = descManual.filter(r => r.getString(0) == "c1")
-          val c2CommentManual = descManual.filter(r => r.getString(0) == "c2")
-          assert(c1CommentManual.nonEmpty && c1CommentManual(0).getString(2) == "user comment 1")
-          assert(c2CommentManual.nonEmpty && c2CommentManual(0).getString(2) == "user comment 2")
-
-          // SELECT from view (triggers ViewSyncSchemaToMetaStore).
-          checkAnswer(sql("SELECT * FROM v"), Seq(Row(1, "a"), Row(2, "b")))
-
-          // With flag=false, comments should REVERT to table comments (legacy behavior).
-          val descAfterSelect = sql("DESCRIBE EXTENDED v").collect()
-          val c1CommentAfter = descAfterSelect.filter(r => r.getString(0) == "c1")
-          val c2CommentAfter = descAfterSelect.filter(r => r.getString(0) == "c2")
-          assert(c1CommentAfter.nonEmpty && c1CommentAfter(0).getString(2) == "table comment 1",
-            "c1 comment should revert to 'table comment 1' (legacy behavior)")
-          assert(c2CommentAfter.nonEmpty && c2CommentAfter(0).getString(2) == "table comment 2",
-            "c2 comment should revert to 'table comment 2' (legacy behavior)")
-        }
-      }
-    }
-  }
-
-  test("Comments are preserved when table comment changes with preserveUserComments=true") {
-    withTable("t") {
-      withView("v") {
-        // Create table with initial comment.
-        sql("CREATE TABLE t (c1 INT COMMENT 'original table comment')")
-        sql("INSERT INTO t VALUES (1), (2)")
-
-        // Create view with schema evolution - inherits table comment.
-        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
-
-        // Verify view has inherited the table comment.
-        val descInitial = sql("DESCRIBE EXTENDED v").collect()
-        val c1Initial = descInitial.filter(r => r.getString(0) == "c1")
-        assert(c1Initial.nonEmpty && c1Initial(0).getString(2) == "original table comment",
-          "View should inherit table comment")
-
-        // Change the table comment.
-        sql("ALTER TABLE t CHANGE COLUMN c1 c1 INT COMMENT 'new table comment'")
-
-        // Verify table comment changed.
-        val descTable = sql("DESCRIBE EXTENDED t").collect()
-        val c1Table = descTable.filter(r => r.getString(0) == "c1")
-        assert(c1Table.nonEmpty && c1Table(0).getString(2) == "new table comment",
-          "Table comment should be updated")
-
-        // SELECT from view (triggers ViewSyncSchemaToMetaStore).
-        checkAnswer(sql("SELECT * FROM v"), Seq(Row(1), Row(2)))
-
-        // Verify view still has the original inherited comment (frozen).
-        val descAfterSelect = sql("DESCRIBE EXTENDED v").collect()
-        val c1AfterSelect = descAfterSelect.filter(r => r.getString(0) == "c1")
-        assert(c1AfterSelect.nonEmpty &&
-          c1AfterSelect(0).getString(2) == "original table comment",
-          "View should preserve inherited comment even when table comment changes")
       }
     }
   }

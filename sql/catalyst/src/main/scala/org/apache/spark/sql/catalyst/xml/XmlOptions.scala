@@ -34,7 +34,10 @@ class XmlOptions(
     val parameters: CaseInsensitiveMap[String],
     private val defaultTimeZoneId: String,
     private val defaultColumnNameOfCorruptRecord: String,
-    private val rowTagRequired: Boolean)
+    private val rowTagRequired: Boolean,
+    // Set internally (e.g. by `from_xml` with a Variant schema) to parse each record as a
+    // root Variant value. Not a user-facing option.
+    val rootVariantType: Boolean)
   extends FileSourceOptions(parameters) with Logging {
 
   import XmlOptions._
@@ -43,12 +46,14 @@ class XmlOptions(
       parameters: Map[String, String] = Map.empty,
       defaultTimeZoneId: String = SQLConf.get.sessionLocalTimeZone,
       defaultColumnNameOfCorruptRecord: String = SQLConf.get.columnNameOfCorruptRecord,
-      rowTagRequired: Boolean = false) = {
+      rowTagRequired: Boolean = false,
+      rootVariantType: Boolean = false) = {
     this(
       CaseInsensitiveMap(parameters),
       defaultTimeZoneId,
       defaultColumnNameOfCorruptRecord,
-      rowTagRequired)
+      rowTagRequired,
+      rootVariantType)
   }
 
 
@@ -58,7 +63,8 @@ class XmlOptions(
       parameters != null && parameters == other.parameters) &&
       defaultTimeZoneId == other.defaultTimeZoneId &&
       defaultColumnNameOfCorruptRecord == other.defaultColumnNameOfCorruptRecord &&
-      rowTagRequired == other.rowTagRequired
+      rowTagRequired == other.rowTagRequired &&
+      rootVariantType == other.rootVariantType
     case _ => false
   }
 
@@ -67,19 +73,20 @@ class XmlOptions(
     result = 31 * result + defaultTimeZoneId.hashCode()
     result = 31 * result + defaultColumnNameOfCorruptRecord.hashCode()
     result = 31 * result + (if (rowTagRequired) 1 else 0)
+    result = 31 * result + (if (rootVariantType) 1 else 0)
     result
   }
 
   private def getBool(paramName: String, default: Boolean = false): Boolean = {
-    val param = parameters.getOrElse(paramName, default.toString)
-    if (param == null) {
-      default
-    } else if (param.toLowerCase(Locale.ROOT) == "true") {
-      true
-    } else if (param.toLowerCase(Locale.ROOT) == "false") {
-      false
-    } else {
-      throw QueryExecutionErrors.paramIsNotBooleanValueError(paramName)
+    val paramValue = parameters.get(paramName)
+    paramValue match {
+      case None => default
+      case Some(null) => default
+      case Some(value) => value.toLowerCase(Locale.ROOT) match {
+        case "true" => true
+        case "false" => false
+        case _ => throw QueryExecutionErrors.paramIsNotBooleanValueError(paramName)
+      }
     }
   }
 
@@ -117,7 +124,6 @@ class XmlOptions(
   val ignoreSurroundingSpaces = getBool(IGNORE_SURROUNDING_SPACES, true)
   val parseMode = ParseMode.fromString(parameters.getOrElse(MODE, PermissiveMode.name))
   val inferSchema = getBool(INFER_SCHEMA, true)
-  val respectVariantInferSchema = SQLConf.get.xmlVariantRespectInferSchema
   val rowValidationXSDPath = parameters.get(ROW_VALIDATION_XSD_PATH).orNull
   val wildcardColName =
     parameters.getOrElse(WILDCARD_COL_NAME, XmlOptions.DEFAULT_WILDCARD_COL_NAME)
@@ -193,6 +199,19 @@ class XmlOptions(
   // E.g. spark.read.format("xml").option("singleVariantColumn", "colName")
   val singleVariantColumn = parameters.get(SINGLE_VARIANT_COLUMN)
 
+  // The value of the `variantPrimitivesAsString` option, or None if the user did not set it.
+  val variantPrimitivesAsStringOpt: Option[Boolean] =
+    parameters.get(VARIANT_PRIMITIVES_AS_STRING).flatMap(Option(_))
+      .map(_ => getBool(VARIANT_PRIMITIVES_AS_STRING))
+
+  // When true, XML text, attribute and value tag values read into a VARIANT are stored as strings
+  // instead of a type inferred from their text. See
+  // `DataSourceOptions.VARIANT_PRIMITIVES_AS_STRING`. When the option is not set, it falls back to
+  // the deprecated `spark.sql.xml.variant.respectInferSchema` SQL conf, which keeps values as
+  // strings only together with `inferSchema=false`.
+  val variantPrimitivesAsString: Boolean = variantPrimitivesAsStringOpt.getOrElse(
+    !inferSchema && SQLConf.get.xmlVariantRespectInferSchema)
+
   // When set to true, use the legacy XML parser for parsing XML files.
   // Compared to the default parser, the legacy parser has less stringent validation checks for
   // malformed content, but it's less memory-efficient
@@ -232,6 +251,7 @@ object XmlOptions extends DataSourceOptions {
   val MODE = newOption("mode")
   val LOCALE = newOption("locale")
   val COMPRESSION = newOption("compression")
+  val DECOMPRESSION = newOption(DataSourceOptions.DECOMPRESSION)
   val MULTI_LINE = newOption("multiLine")
   val SAMPLING_RATIO = newOption("samplingRatio")
   val COLUMN_NAME_OF_CORRUPT_RECORD = newOption(DataSourceOptions.COLUMN_NAME_OF_CORRUPT_RECORD)
@@ -244,6 +264,7 @@ object XmlOptions extends DataSourceOptions {
   val PREFERS_DECIMAL = newOption("prefersDecimal")
   val VALIDATE_NAME = newOption("validateName")
   val SINGLE_VARIANT_COLUMN = newOption("singleVariantColumn")
+  val VARIANT_PRIMITIVES_AS_STRING = newOption(DataSourceOptions.VARIANT_PRIMITIVES_AS_STRING)
   val USE_LEGACY_XML_PARSER = newOption("useLegacyXMLParser")
   // Options with alternative
   val ENCODING = "encoding"

@@ -19,8 +19,6 @@ package org.apache.spark.sql.connector
 
 import java.util.Collections
 
-import org.scalatest.BeforeAndAfterEach
-
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.catalog.{
@@ -31,6 +29,7 @@ import org.apache.spark.sql.connector.catalog.Changelog.{
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{LongType, StringType}
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -54,9 +53,7 @@ import org.apache.spark.unsafe.types.UTF8String
  * netChanges sees them. Output assertions stay identical because both paths produce
  * the same `_change_type` labels at the netChanges input.
  */
-trait ResolveChangelogTableNetChangesTestsBase
-    extends SharedSparkSession
-    with BeforeAndAfterEach {
+trait ResolveChangelogTableNetChangesTestsBase extends SharedSparkSession {
 
   /**
    * Value of the user-facing CDC option `computeUpdates` that this test run
@@ -403,6 +400,7 @@ trait ResolveChangelogTableNetChangesTestsBase
  * `existedBefore=true, existsAfter=true` partitions emit `update_preimage` +
  * `update_postimage`.
  */
+@DataSourceV2Test
 class ResolveChangelogTableNetChangesWithComputeUpdatesSuite
     extends ResolveChangelogTableNetChangesTestsBase {
   override protected def computeUpdates: Boolean = true
@@ -413,6 +411,7 @@ class ResolveChangelogTableNetChangesWithComputeUpdatesSuite
  * `existedBefore=true, existsAfter=true` partitions emit `delete` + `insert`
  * (per SQL Ref Spec footnote).
  */
+@DataSourceV2Test
 class ResolveChangelogTableNetChangesWithoutComputeUpdatesSuite
     extends ResolveChangelogTableNetChangesTestsBase {
   override protected def computeUpdates: Boolean = false
@@ -426,6 +425,7 @@ class ResolveChangelogTableNetChangesWithoutComputeUpdatesSuite
  * `delete` / `insert` events that update detection relabels back to update pre/post
  * before netChanges sees them, so the same expected outputs hold.
  */
+@DataSourceV2Test
 class ResolveChangelogTableNetChangesWithUpdateDetectionSuite
     extends ResolveChangelogTableNetChangesTestsBase {
   override protected def computeUpdates: Boolean = true
