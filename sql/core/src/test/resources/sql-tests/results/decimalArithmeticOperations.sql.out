@@ -811,6 +811,43 @@ struct<(10123456789012345678901234567890.123456 / 10.0):decimal(38,7)>
 
 
 -- !query
+select cast(1.0005 as decimal(38, 6)) = cast(1.001 as decimal(38, 3)),
+  cast(1.0005 as decimal(38, 6)) < cast(1.001 as decimal(38, 3)),
+  cast(1.0005 as decimal(38, 6)) >= cast(1.001 as decimal(38, 3))
+-- !query schema
+struct<(CAST(1.0005 AS DECIMAL(38,6)) = CAST(1.001 AS DECIMAL(38,3))):boolean,(CAST(1.0005 AS DECIMAL(38,6)) < CAST(1.001 AS DECIMAL(38,3))):boolean,(CAST(1.0005 AS DECIMAL(38,6)) >= CAST(1.001 AS DECIMAL(38,3))):boolean>
+-- !query output
+false	true	false
+
+
+-- !query
+select cast(1.0005 as decimal(38, 6)) in (cast(1.001 as decimal(38, 3)), null),
+  cast(1.0005 as decimal(38, 6)) not in (cast(1.001 as decimal(38, 3)), 2)
+-- !query schema
+struct<(CAST(1.0005 AS DECIMAL(38,6)) IN (CAST(1.001 AS DECIMAL(38,3)), NULL)):boolean,(NOT (CAST(1.0005 AS DECIMAL(38,6)) IN (CAST(1.001 AS DECIMAL(38,3)), 2))):boolean>
+-- !query output
+NULL	true
+
+
+-- !query
+select cast(5 as bigint) = cast(5.00000000000000000001 as decimal(38, 20)),
+  cast(5 as bigint) < cast(5.00000000000000000001 as decimal(38, 20))
+-- !query schema
+struct<(CAST(5 AS BIGINT) = CAST(5.00000000000000000001 AS DECIMAL(38,20))):boolean,(CAST(5 AS BIGINT) < CAST(5.00000000000000000001 AS DECIMAL(38,20))):boolean>
+-- !query output
+false	true
+
+
+-- !query
+select map_contains_key(map(cast(1.0005 as decimal(38, 6)), 0), cast(1.001 as decimal(38, 3))),
+  map_contains_key(map(cast(1.001 as decimal(38, 3)), 0), cast(1.0005 as decimal(38, 6)))
+-- !query schema
+struct<map_contains_key(map(CAST(1.0005 AS DECIMAL(38,6)), 0), CAST(1.001 AS DECIMAL(38,3))):boolean,map_contains_key(map(CAST(1.001 AS DECIMAL(38,3)), 0), CAST(1.0005 AS DECIMAL(38,6))):boolean>
+-- !query output
+false	false
+
+
+-- !query
 drop table decimals_test
 -- !query schema
 struct<>

@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{BooleanSimplification, DecorrelateInnerQuery}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.trees.TreePattern.RUNTIME_REPLACEABLE
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
@@ -154,9 +155,12 @@ object ValidateSubqueryExpression
 
         if (outerAttrs.nonEmpty) {
           if (!SQLConf.get.getConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN)) {
-            cleanQueryInScalarSubquery(query) match {
-              case a: Aggregate => checkAggregateInScalarSubquery(outerAttrs, query, a)
-              case Filter(_, a: Aggregate) => checkAggregateInScalarSubquery(outerAttrs, query, a)
+            val exactQuery = replaceExactDecimalComparisons(query)
+            cleanQueryInScalarSubquery(exactQuery) match {
+              case a: Aggregate =>
+                checkAggregateInScalarSubquery(outerAttrs, exactQuery, a)
+              case Filter(_, a: Aggregate) =>
+                checkAggregateInScalarSubquery(outerAttrs, exactQuery, a)
               case p: LogicalPlan if p.maxRows.exists(_ <= 1) => // Ok
               case other =>
                 expr.failAnalysis(
@@ -548,9 +552,20 @@ object ValidateSubqueryExpression
 
     // Simplify the predicates before validating any unsupported correlation patterns in the plan.
     AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      checkPlan(BooleanSimplification(sub))
+      checkPlan(BooleanSimplification(replaceExactDecimalComparisons(sub)))
     }
   }
+
+  /**
+   * Replaces each [[ExactDecimalComparison]] with the comparisons it stands for, which the
+   * correlation checks recognize, e.g. as correlated equalities.
+   */
+  private def replaceExactDecimalComparisons(plan: LogicalPlan): LogicalPlan =
+    AnalysisHelper.allowInvokingTransformsInAnalyzer {
+      plan.transformAllExpressionsWithPruning(_.containsPattern(RUNTIME_REPLACEABLE)) {
+        case e: ExactDecimalComparison => e.replacement
+      }
+    }
 
   private def exprsToString(exprs: Seq[Expression]): String = {
     val result = exprs.map(_.toString).mkString("\n")

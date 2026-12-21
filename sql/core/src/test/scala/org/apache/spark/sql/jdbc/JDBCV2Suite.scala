@@ -1541,6 +1541,41 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df18, Seq(Row("abc\\def@gmail.com")))
   }
 
+  test("SPARK-62676: exact decimal comparisons keep a pushed rounding cast comparison") {
+    withConnection { conn =>
+      conn.prepareStatement(
+        "CREATE TABLE \"test\".\"decimal_compare\" (id INTEGER, a NUMERIC(38, 6), " +
+          "b NUMERIC(38, 3))").executeUpdate()
+      conn.prepareStatement("INSERT INTO \"test\".\"decimal_compare\" VALUES " +
+        "(0, 1.000500, 1.001), (1, 1.001000, 1.001), (2, 1.500000, 1.000), " +
+        "(3, 2.000000, 2.500)").executeUpdate()
+    }
+    try {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+        Seq(
+          ("a = b", Seq(1), "CAST(A AS decimal(38,3)) = B"),
+          ("a < b", Seq(0, 3), "CAST(A AS decimal(38,3)) <= B"),
+          ("a > b", Seq(2), "CAST(A AS decimal(38,3)) >= B"),
+          ("a = CAST(1.5 AS DECIMAL(38, 2))", Seq(2), "CAST(A AS decimal(38,2)) = 1.50"),
+          ("a IN (CAST(1.5 AS DECIMAL(38, 2)), CAST(2.5 AS DECIMAL(38, 2)))", Seq(2),
+            "CAST(A AS decimal(38,2)) IN (1.50, 2.50)"),
+          ("a IN (b, 1.5)", Seq(1, 2), "CAST(A AS decimal(38,3)) IN (B, 1.500)")
+        ).foreach { case (predicate, ids, pushed) =>
+          val df = sql(s"SELECT id FROM h2.test.decimal_compare WHERE $predicate")
+          checkAnswer(df, ids.map(Row(_)))
+          // The source evaluates the rounding cast comparison, and Spark the exact one.
+          checkFiltersRemoved(df, removed = false)
+          checkPushedInfo(df, pushed)
+        }
+      }
+    } finally {
+      withConnection { conn =>
+        conn.prepareStatement("DROP TABLE \"test\".\"decimal_compare\"").executeUpdate()
+      }
+    }
+  }
+
   test("scan with filter push-down with ansi mode") {
     Seq(false, true).foreach { ansiMode =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiMode.toString) {
