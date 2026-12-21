@@ -20,7 +20,6 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
-  AliasHelper,
   And,
   Attribute,
   AttributeSet,
@@ -33,6 +32,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   If,
   Literal,
   NamedExpression,
+  Or,
+  PredicateHelper,
   RuntimeReplaceableAggregate,
   SortOrder,
   UserDefinedExpression
@@ -61,7 +62,7 @@ import org.apache.spark.sql.types.StringType
  * Object used to transform [[Pivot]] node into a [[Project]] or [[Aggregate]] (based on the tree
  * structure below the [[Pivot]]).
  */
-object PivotTransformer extends AliasHelper with SQLConfHelper {
+object PivotTransformer extends PredicateHelper with SQLConfHelper {
 
   /**
    * Transform a pivot operation into an [[Aggregate]] or a combination of [[Aggregate]]s and
@@ -166,6 +167,9 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       }
       Project(groupByExpressionsAttributes ++ pivotOutputs, secondAgg)
     } else {
+      // Shared by the DISTINCT copies, see guardArguments.
+      lazy val listedCondition = buildBalancedPredicate(
+        pivotValues.map(pivotValueCondition(pivotColumn, _)), Or)
       val pivotAggregates: Seq[NamedExpression] = pivotValues.flatMap { value =>
         aggregates.map { aggregate =>
           val filteredAggregate = aggregate
@@ -180,7 +184,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
                   // becomes a declarative one such as First, whose buffer is tied to its instance.
                   aggregateFunction = guardArguments(
                     aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
-                    condition),
+                    condition,
+                    if (aggregateExpression.isDistinct) listedCondition else condition),
                   filter = Some(aggregateExpression.filter.map(And(_, condition))
                     .getOrElse(condition)))
               // Already restricted by the FILTER added above.
@@ -275,14 +280,21 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
   /**
    * Wraps the arguments and ORDER BY keys of `function` that can fail or are not deterministic in
    * `If(condition, argument, NULL)`, as the If alone did: some plans evaluate them outside the
-   * FILTER, such as the Expand of a DISTINCT aggregate. A cast of the only ORDER BY key gets the
-   * If inside it, as the key does, so that listagg's DISTINCT check still sees a cast of the key.
+   * FILTER, such as the Expand of a DISTINCT aggregate. A deterministic one is wrapped in
+   * `If(deterministicCondition, argument, NULL)` instead: a DISTINCT copy passes the condition that
+   * the pivot column has one of the listed pivot values, so that its copies share one distinct
+   * group. A cast of the only ORDER BY key gets the If inside it, as the key does, so that
+   * listagg's DISTINCT check still sees a cast of the key.
    */
   private def guardArguments(
       function: AggregateFunction,
-      condition: Expression): AggregateFunction = {
+      condition: Expression,
+      deterministicCondition: Expression): AggregateFunction = {
     def isSafe(e: Expression): Boolean = e.foldable || ExprUtils.canEvaluateUnconditionally(e)
-    def guard(e: Expression): Expression = If(condition, e, Literal.create(null, e.dataType))
+    def guard(e: Expression): Expression = If(
+      if (e.deterministic) deterministicCondition else condition,
+      e,
+      Literal.create(null, e.dataType))
     val castKey = function.children.collect { case order: SortOrder => order.child } match {
       case Seq(key) => function.children.collectFirst {
         case cast: Cast if cast.child.semanticEquals(key) && !(isSafe(cast) && isSafe(key)) => key

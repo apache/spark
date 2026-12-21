@@ -20,7 +20,7 @@ package org.apache.spark.sql
 import java.time.LocalDateTime
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.expressions.If
+import org.apache.spark.sql.catalyst.expressions.{EqualNullSafe, Expression, If, Or}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, PivotFirst}
 import org.apache.spark.sql.catalyst.plans.logical.Expand
 import org.apache.spark.sql.expressions.Aggregator
@@ -327,7 +327,8 @@ class DataFramePivotSuite extends SharedSparkSession {
       1L, 2.0))
   }
 
-  test("SPARK-62803: PIVOT evaluates an argument that can fail only on its pivot value's rows") {
+  test("SPARK-62803: PIVOT evaluates an argument that can fail only on rows of the listed " +
+      "pivot values") {
     withSQLConf(
         SQLConf.ANSI_ENABLED.key -> "true",
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
@@ -349,6 +350,28 @@ class DataFramePivotSuite extends SharedSparkSession {
         assert(aggregate.filter.isDefined, aggregate)
         assert(!aggregate.aggregateFunction.exists(_.isInstanceOf[If]), aggregate)
       }
+      def guards(df: DataFrame): Seq[Expression] =
+        pivotAggregates(df).flatMap(_.aggregateFunction.collect { case i: If => i.predicate })
+      // The DISTINCT copies share the guard of the listed pivot values, so one distinct group.
+      val distinct = pivoted("collect_list(DISTINCT a DIV b) RESPECT NULLS")
+      assert(guards(distinct).map(_.getClass) == Seq(classOf[Or], classOf[Or]))
+      assert(distinct.queryExecution.optimizedPlan.collect {
+        case e: Expand => e.projections.size
+      } == Seq(1))
+      // A non-distinct copy, and a single pivot value, keep the copy's own pivot value.
+      assert(guards(pivoted("collect_list(a DIV b) RESPECT NULLS")).map(_.getClass) ==
+        Seq(classOf[EqualNullSafe], classOf[EqualNullSafe]))
+      val single = df.groupBy().pivot("k", Seq(1))
+        .agg(expr("collect_list(DISTINCT a DIV b) RESPECT NULLS"))
+      assert(guards(single).map(_.getClass) == Seq(classOf[EqualNullSafe]))
+      checkAnswer(single, Row(Seq(2L)))
+      // The shared guard keeps the rows of a NULL pivot value.
+      val withNull = Seq[(Integer, Int, Int)]((1, 4, 2), (null, 9, 3), (3, 1, 0))
+        .toDF("k", "a", "b")
+      checkAnswer(
+        withNull.groupBy().pivot("k", Seq(1, null))
+          .agg(expr("collect_list(DISTINCT a DIV b) RESPECT NULLS")),
+        Row(Seq(2L), Seq(3L)))
     }
   }
 
