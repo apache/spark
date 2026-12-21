@@ -1,5 +1,6 @@
 --SET spark.sql.cteRecursionLevelLimit=25
 --SET spark.sql.cteRecursionRowLimit=50
+--SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
 --SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true
 
 -- fails due to recursion isn't allowed without RECURSIVE keyword
@@ -647,6 +648,14 @@ WITH RECURSIVE tmp(x) AS (
     SELECT x + 1, x FROM rcte WHERE x < 5
 )
 SELECT * FROM rcte;
+
+-- Recursive CTE with a filter on a subquery alias that LIMIT keeps on top of the recursion
+WITH RECURSIVE r(k, lvl) AS (
+    SELECT id, 0 FROM range(5)
+    UNION ALL
+    SELECT * FROM (SELECT k, lvl + 1 AS lvl FROM r LIMIT 100) t WHERE t.lvl < 3
+)
+SELECT count(*), max(lvl) FROM r;
 
 SET spark.sql.cteRecursionAnchorRowsLimitToConvertToLocalRelation=100;
 

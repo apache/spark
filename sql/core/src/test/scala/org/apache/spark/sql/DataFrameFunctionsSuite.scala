@@ -23,15 +23,16 @@ import java.sql.{Date, Timestamp}
 import scala.reflect.runtime.universe.runtimeMirror
 import scala.util.Random
 
-import org.apache.spark.{QueryContextType, SPARK_DOC_ROOT, SparkArrayIndexOutOfBoundsException, SparkException, SparkRuntimeException}
+import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, Expression, Literal, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, Expression, Literal, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
-import org.apache.spark.sql.execution.WholeStageCodegenExec
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -394,6 +395,60 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62540: nullifzero evaluates a nondeterministic input once") {
+    // Reading the input twice, once to compare it with zero and once to return it, gave each read
+    // its own identically seeded generator. The second read skips a draw on every row where the
+    // first is zero, so the two fall out of step and 0 comes back. A single partition makes both
+    // queries draw the same sequence, and `id` is selected alongside because `checkAnswer` compares
+    // rows as a bag. The interpreted path and both code generation paths have code of their own.
+    Seq(("false", "NO_CODEGEN"), ("false", "CODEGEN_ONLY"), ("true", "CODEGEN_ONLY")).foreach {
+      case (wholeStage, factoryMode) =>
+        withSQLConf(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode,
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+          val df = spark.range(0, 20, 1, 1)
+          val draws = df.selectExpr("id", "CAST(rand(0) * 2 AS INT)").collect()
+          checkAnswer(
+            df.selectExpr("id", "nullifzero(CAST(rand(0) * 2 AS INT))"),
+            draws.map(r => Row(r.getLong(0), if (r.getInt(1) == 0) null else r.getInt(1))).toSeq)
+          // Two calls on inputs of one type compare them alike, which subexpression elimination
+          // must not share, and an input that reads a lambda variable is read once too.
+          val calls = df.selectExpr(
+            "nullifzero(CAST(rand(1) * 2 AS INT))",
+            "nullifzero(CAST(rand(2) * 2 AS INT))",
+            "transform(sequence(1, 20), x -> nullifzero(CAST(rand(3) * 2 AS INT) + x * 0))")
+          calls.collect().foreach { r =>
+            assert(r.get(0) != 0 && r.get(1) != 0 && !r.getSeq[Any](2).contains(0), r)
+          }
+        }
+    }
+  }
+
+  test("SPARK-62540: nullifzero on a nondeterministic input keeps the other filters pushed down") {
+    // The input is read where the function is evaluated. Evaluating it in a projection under the
+    // filter instead would make that projection nondeterministic, and `p = 1` would no longer
+    // reach the scan as a partition filter.
+    withTable("t") {
+      sql("CREATE TABLE t (v INT, p INT) USING parquet PARTITIONED BY (p)")
+      val df = sql(
+        "SELECT v FROM t WHERE p = 1 AND nullifzero(CAST(rand(0) * 2 AS INT)) IS NOT NULL")
+      val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
+      assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
+    }
+  }
+
+  test("SPARK-62540: nullifzero reads a nondeterministic scalar subquery once") {
+    // The two copies of the subquery get different expression IDs in analysis. Inlined as its
+    // expression, the subquery is evaluated on every row, where two reads fall out of step.
+    withSQLConf(SQLConf.OPTIMIZE_ONE_ROW_RELATION_SUBQUERY.key -> "true") {
+      checkAnswer(
+        sql("SELECT count(*) FROM (SELECT nullifzero((SELECT CAST(rand(0) * 2 AS INT))) AS v " +
+          "FROM range(0, 1000, 1, 1)) WHERE v = 0"),
+        Row(0))
+    }
+  }
+
   test("equal_null function") {
     val df = Seq[(Integer, Integer)]((null, 8)).toDF("a", "b")
     checkAnswer(df.selectExpr("equal_null(a, b)"), Seq(Row(false)))
@@ -548,6 +603,108 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         callSitePattern = "",
         startIndex = 0,
         stopIndex = 0))
+  }
+
+  test("uniform with integral bounds includes both ends of the range") {
+    def stats(): DataFrame = spark.range(1000)
+      .select(uniform(lit(-1), lit(1), lit(0)).alias("x"))
+      .selectExpr("min(x)", "max(x)", "count(DISTINCT x)")
+    // The flag is captured when the DataFrame is analyzed, not when it runs. Build both
+    // DataFrames in each pass, so that each pass optimizes them under its own flag value.
+    Seq("false", "true").foreach { flag =>
+      val closed = stats()
+      val legacy = withSQLConf(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key -> "true") {
+        stats()
+      }
+      withSQLConf(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key -> flag) {
+        checkAnswer(closed, Row(-1, 1, 3))
+        checkAnswer(legacy, Row(0, 0, 1))
+      }
+    }
+  }
+
+  test("uniform reads its bounds after the optimizer gives them their query values") {
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        Seq("CAST", "try_cast").foreach { castFunction =>
+          val bound = s"datediff($castFunction('today' AS DATE), DATE'2020-01-01')"
+          checkAnswer(sql(s"SELECT uniform(0, $bound, 0) IS NOT NULL"), Row(true))
+        }
+      }
+    }
+  }
+
+  test("uniform with a typed NULL bound folds to NULL") {
+    def draws(df: DataFrame): Int = df.queryExecution.optimizedPlan.flatMap { p =>
+      p.expressions.flatMap(_.collect { case _: UniformIntegralDraw => 1 })
+    }.sum
+    // A filter on the NULL draw prunes the scan.
+    val filtered = sql("SELECT * FROM range(10) WHERE uniform(CAST(NULL AS INT), 10, 0) > 5")
+    assert(draws(filtered) == 0)
+    assert(filtered.queryExecution.optimizedPlan.isInstanceOf[LocalRelation],
+      filtered.queryExecution.optimizedPlan)
+    checkAnswer(filtered, Seq.empty)
+    // A projection of the NULL draw is deterministic, so a filter above it is pushed below it.
+    val projected = sql(
+      "SELECT * FROM (SELECT id, uniform(CAST(NULL AS INT), 10, 0) AS u FROM range(10)) " +
+        "WHERE id = 1")
+    assert(draws(projected) == 0)
+    assert(projected.queryExecution.optimizedPlan.collectFirst {
+      case Project(_, _: Filter) => true
+    }.isDefined, projected.queryExecution.optimizedPlan)
+    checkAnswer(projected, Row(1L, null))
+    // The NULL bound folds the call before constant folding evaluates the failing bound.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      checkAnswer(sql("SELECT uniform(CAST(NULL AS INT), 1 DIV 0, 0)"), Row(null))
+    }
+  }
+
+  test("uniform with a bound that overflows fails when the query runs") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val df = sql("SELECT uniform(0, 2147483647 + 1, 0) AS u")
+      checkError(
+        exception = intercept[SparkArithmeticException](df.collect()),
+        condition = "ARITHMETIC_OVERFLOW",
+        parameters = Map(
+          "message" -> "overflow",
+          "alternative" -> " Use 'try_add' to tolerate overflow and return NULL instead.",
+          "config" -> "\"spark.sql.ansi.enabled\""),
+        context = ExpectedContext(fragment = "2147483647 + 1", start = 18, stop = 31))
+    }
+  }
+
+  test("uniform with a current-time bound reads cached data") {
+    val query = "SELECT uniform(0, unix_timestamp(), 7) AS u FROM range(100)"
+    val cached = sql(query)
+    cached.cache()
+    try {
+      assert(spark.sharedState.cacheManager.lookupCachedData(sql(query)).isDefined)
+    } finally {
+      cached.unpersist(blocking = true)
+    }
+  }
+
+  test("uniform cached under one legacy flag value is not reused under the other") {
+    val query = "SELECT uniform(1, 10, 42) AS u FROM range(100)"
+    def maxOf(df: DataFrame): DataFrame = df.agg(max("u"))
+    Seq(("true", 9, 10), ("false", 10, 9)).foreach { case (cachedFlag, cachedMax, otherMax) =>
+      val otherFlag = (!cachedFlag.toBoolean).toString
+      val cached = withSQLConf(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key -> cachedFlag) {
+        spark.sql(query)
+      }
+      cached.cache()
+      try {
+        checkAnswer(maxOf(cached), Row(cachedMax))
+        withSQLConf(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key -> otherFlag) {
+          checkAnswer(maxOf(spark.sql(query)), Row(otherMax))
+        }
+        val otherSession = spark.newSession()
+        otherSession.conf.set(SQLConf.LEGACY_UNIFORM_INTEGRAL_TRUNCATE.key, otherFlag)
+        checkAnswer(maxOf(otherSession.sql(query)), Row(otherMax))
+      } finally {
+        cached.unpersist(blocking = true)
+      }
+    }
   }
 
   test("uniform function") {
@@ -728,6 +885,25 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     checkAnswer(
       df.selectExpr("xxh3_128(a)", "xxh3_128(b)"),
       Row("9e947f00ecd6acb2244da40f405c870e", "866737830f560dbf3e1f439d2d785f44"))
+  }
+
+  test("SPARK-61770: misc farm_fingerprint function") {
+    val df = Seq(("ABC", Array[Byte](1, 2, 3, 4, 5, 6)), (null, null))
+      .toDF("a", "b")
+    val expected = Seq(Row(228873345217803866L, 8673355959317488908L), Row(null, null))
+    checkAnswer(df.select(farm_fingerprint($"a"), farm_fingerprint($"b")), expected)
+    checkAnswer(df.selectExpr("farm_fingerprint(a)", "farm_fingerprint(b)"), expected)
+    // A string and its UTF-8 bytes produce the same fingerprint.
+    checkAnswer(
+      df.filter($"a".isNotNull).select(farm_fingerprint($"a".cast("binary"))),
+      Row(228873345217803866L))
+    // Non-ASCII text is hashed as UTF-8: the CJK string U+6570 U+636E, same value as its bytes.
+    val cjk = new String(Array(0x6570, 0x636e), 0, 2)
+    checkAnswer(Seq(cjk).toDF("s").select(farm_fingerprint($"s")), Row(-7555523796863189993L))
+    // Collation is ignored: 'ABC' under UTF8_LCASE hashes like plain 'ABC', not like 'abc'.
+    checkAnswer(
+      sql("SELECT farm_fingerprint('ABC' COLLATE UTF8_LCASE), farm_fingerprint('abc')"),
+      Row(228873345217803866L, 2640714258260161385L))
   }
 
   test("misc aes function") {
@@ -1432,6 +1608,94 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     assert(fieldNames.toSeq === Seq("arr_1", "arr_2"))
 
     checkAnswer(res, Row(Seq(Row(1, 3), Row(2, 4))))
+  }
+
+  testWithWholeStageCodegenOnAndOff("arrays_zip with map key expressions") { codegen =>
+    val factoryMode = if (codegen.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode) {
+      def checkZip(result: DataFrame, names: Seq[String], expected: Seq[Row]): Unit = {
+        val fields = names.map(StructField(_, IntegerType, nullable = true))
+        val expectedSchema = StructType(Seq(StructField(
+          "zipped", ArrayType(StructType(fields), containsNull = false), nullable = true)))
+        assert(result.schema === expectedSchema)
+        checkAnswer(result, expected)
+      }
+
+      // Range keeps the map values and key selection from becoming a local relation.
+      val df = spark.range(2).selectExpr(
+        "map('temp', array(cast(id as int) + 1, cast(id as int) + 2), " +
+          "'hum', array(3, 4)) as readings",
+        "if(id = 0, 'temp', 'hum') as metric")
+      val dynamicRows = Seq(
+        Row(Seq(Row(1, 3), Row(2, 4))),
+        Row(Seq(Row(3, 3), Row(4, 4))))
+      val tempRows = Seq(
+        Row(Seq(Row(1, 3), Row(2, 4))),
+        Row(Seq(Row(2, 3), Row(3, 4))))
+
+      checkZip(
+        df.selectExpr("arrays_zip(readings[metric], readings['hum']) as zipped"),
+        Seq("0", "hum"), dynamicRows)
+      checkZip(
+        df.selectExpr("arrays_zip(readings[concat('te', 'mp')], readings['hum']) as zipped"),
+        Seq("0", "hum"), tempRows)
+      checkZip(
+        df.selectExpr("arrays_zip(readings[cast(null as string)], readings['hum']) as zipped"),
+        Seq("0", "hum"), Seq(Row(null), Row(null)))
+      checkZip(
+        df.selectExpr("arrays_zip(readings['temp'], readings.hum) as zipped"),
+        Seq("temp", "hum"), tempRows)
+      checkZip(
+        df.select(arrays_zip(expr("readings[metric]").as("selected"),
+          expr("readings['hum']")).as("zipped")),
+        Seq("selected", "hum"), dynamicRows)
+
+      val typedKeyRows = Seq(
+        Row(Seq(Row(1), Row(2))),
+        Row(Seq(Row(2), Row(3))))
+      Seq("1", "DATE '2020-01-02'", "TIMESTAMP '2020-01-02 03:04:05'", "X'CAFE'")
+        .foreach { key =>
+          withClue(s"map key: $key") {
+            val typedMap = spark.range(2).selectExpr(
+              s"map($key, array(cast(id as int) + 1, cast(id as int) + 2)) as readings")
+            checkZip(typedMap.selectExpr(s"arrays_zip(readings[$key]) as zipped"),
+              Seq("0"), typedKeyRows)
+          }
+        }
+    }
+  }
+
+  test("arrays_zip with implicitly collated map keys in views") {
+    withSQLConf(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTable("arrays_zip_names_table") {
+        sql("CREATE TABLE arrays_zip_names_table " +
+          "(m MAP<STRING COLLATE UTF8_BINARY, ARRAY<INT>>) USING parquet")
+        sql("INSERT INTO arrays_zip_names_table VALUES (map('a', array(1)))")
+        // The view's default collation adds a cast even to the direct literal key.
+        withView("arrays_zip_names_view") {
+          sql("CREATE VIEW arrays_zip_names_view DEFAULT COLLATION UTF8_LCASE AS " +
+            "SELECT to_json(arrays_zip(m['a'])) AS x FROM arrays_zip_names_table")
+          Seq((false, false), (false, true), (true, false)).foreach {
+            case (singlePass, tentative) =>
+              withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key ->
+                  tentative.toString) {
+                withClue(s"singlePass=$singlePass, tentative=$tentative") {
+                  // Forced single-pass analysis does not support RDD deserialization.
+                  QueryTest.checkAnswer(
+                    sql("SELECT x FROM arrays_zip_names_view"),
+                    Row("""[{"0":1}]""") :: Nil,
+                    checkToRDD = false)
+                }
+              }
+          }
+        }
+      }
+    }
   }
 
   def testSizeOfMap(sizeOfNull: Any): Unit = {
@@ -5914,11 +6178,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.selectExpr("zip_with(a1, a2, (acc, x) -> x, (acc, x) -> x)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("zip_with"),
         "expectedNum" -> "3",
         "actualNum" -> "4",
-        "docroot" -> SPARK_DOC_ROOT),
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot),
       context = ExpectedContext(
         fragment = "zip_with(a1, a2, (acc, x) -> x, (acc, x) -> x)",
         start = 0,
@@ -6015,12 +6280,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.select(coalesce())
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`coalesce`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6028,12 +6293,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.selectExpr("coalesce()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`coalesce`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6041,12 +6306,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.select(hash())
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`hash`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6054,12 +6319,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.selectExpr("hash()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`hash`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6067,12 +6332,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.select(xxhash64())
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`xxhash64`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6080,12 +6345,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.selectExpr("xxhash64()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`xxhash64`",
         "expectedNum" -> "> 0",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6093,12 +6358,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.select(greatest())
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`greatest`",
         "expectedNum" -> "> 1",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6106,12 +6371,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.selectExpr("greatest()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`greatest`",
         "expectedNum" -> "> 1",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6119,12 +6384,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.select(least())
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`least`",
         "expectedNum" -> "> 1",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     checkError(
@@ -6132,12 +6397,12 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         df.selectExpr("least()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
-      sqlState = None,
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`least`",
         "expectedNum" -> "> 1",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
   }
 

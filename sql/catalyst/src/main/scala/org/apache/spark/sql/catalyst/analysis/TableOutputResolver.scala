@@ -119,11 +119,12 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         AnsiStoreAssignmentCastCheck.DEFAULT): LogicalPlan = {
     resolveOutputColumnsInternal(
       tableName, expected, query, byName, conf, defaultValueFillMode,
-      ansiStoreAssignmentCastCheck, CatalystSqlParser.parseExpression)._1
+      ansiStoreAssignmentCastCheck, readGenerationExpression)._1
   }
 
   /**
-   * @param readGenerationExpr reads the stored text of a generation expression.
+   * @param readGenerationExpr returns a deferred reader for a target column's generation expression
+   *                           if present, so presence checks do not parse or convert the expression
    * @return a tuple of:
    *   - the resolved write plan (same as [[resolveOutputColumns]]); and
    *   - the names of the generated columns that were auto-filled, i.e. computed from their
@@ -137,7 +138,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       conf: SQLConf,
       defaultValueFillMode: DefaultValueFillMode.Value = NONE,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression
+      readGenerationExpr: Attribute => Option[() => Expression]
   ): (LogicalPlan, Set[String]) = {
     resolveOutputColumnsInternal(
       tableName, expected, query, byName, conf, defaultValueFillMode,
@@ -152,7 +153,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       conf: SQLConf,
       defaultValueFillMode: DefaultValueFillMode.Value,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression
+      readGenerationExpr: Attribute => Option[() => Expression]
   ): (LogicalPlan, Set[String]) = {
 
     if (expected.size < query.output.size) {
@@ -378,7 +379,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       defaultExpr: Expression,
       expectedCol: Attribute,
       conf: SQLConf): NamedExpression = {
-    val rawType = CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+    val rawType = CharVarcharUtils.getRawType(expectedCol.dataType, expectedCol.metadata)
+      .getOrElse(expectedCol.dataType)
     val checked = if (CharVarcharUtils.hasCharVarchar(rawType) &&
         CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
       val value = defaultExpr match {
@@ -421,7 +423,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       defaultValueFillMode: DefaultValueFillMode.Value,
       enforceFullOutput: Boolean = false,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression = CatalystSqlParser.parseExpression
+      readGenerationExpr: Attribute => Option[() => Expression] = readGenerationExpression
   ): (Seq[NamedExpression], Set[String]) = {
     // Names of generated columns that were auto-filled (not provided by the user). Only populated
     // for top-level columns, since generated columns cannot be nested.
@@ -433,16 +435,16 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       if (matched.isEmpty) {
         // Check for generated column expression first, before falling back to defaults,
         // since getDefaultValueExprOrNullLit may return null for nullable columns.
-        GeneratedColumn.getGenerationExpression(expectedCol.metadata) match {
-          case Some(genExprSql) =>
+        readGenerationExpr(expectedCol) match {
+          case Some(readExpr) =>
             autoFilledGenCols += expectedCol.name
             // The references are left unresolved here. `resolveOutputColumnsInternal` resolves them
             // against the stored columns, so the generated value is computed from the values as
             // they will be written. References to other generated columns are not allowed.
-            val genExpr = readGenerationExpr(genExprSql)
-            Some(applyColumnMetadata(genExpr, expectedCol))
+            Some(applyColumnMetadata(readExpr(), expectedCol))
           case None =>
-            val useNullAsDefault = useNullAsDefaultForMissingColumn(expectedCols, conf)
+            val useNullAsDefault =
+              useNullAsDefaultForMissingColumn(expectedCols, conf, readGenerationExpr)
             val defaultExpr = if (Set(FILL, RECURSE).contains(defaultValueFillMode)) {
               getDefaultValueExprOrNullLit(expectedCol, useNullAsDefault)
             } else {
@@ -464,7 +466,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         matchedCols += matched.head.name
         val matchedCol = matched.head
         val actualExpectedCol = expectedCol.withDataType {
-          CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+          CharVarcharUtils.getRawTypeWithNullability(expectedCol).getOrElse(expectedCol.dataType)
         }
         val childFillDefaultValue = defaultValueFillMode == RECURSE
         (matchedCol.dataType, actualExpectedCol.dataType) match {
@@ -525,13 +527,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       colPath: Seq[String] = Nil,
       fillDefaultValue: Boolean = false,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression = CatalystSqlParser.parseExpression
+      readGenerationExpr: Attribute => Option[() => Expression] = readGenerationExpression
   ): (Seq[NamedExpression], Set[String]) = {
     // Names of generated columns that were auto-filled (not provided by the user). Only populated
     // for top-level columns, since generated columns cannot be nested.
     val autoFilledGenCols = mutable.Set.empty[String]
     val actualExpectedCols = expectedCols.map { attr =>
-      attr.withDataType { CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType) }
+      attr.withDataType {
+        CharVarcharUtils.getRawTypeWithNullability(attr).getOrElse(attr.dataType)
+      }
     }
     if (inputCols.size > actualExpectedCols.size) {
       val extraColsStr = inputCols.takeRight(inputCols.size - actualExpectedCols.size)
@@ -586,7 +590,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     val trailingCols = actualExpectedCols.drop(inputCols.size)
     if (colPath.isEmpty &&
-        trailingCols.exists(col => GeneratedColumn.isGeneratedColumn(col.metadata))) {
+        trailingCols.exists(col => readGenerationExpr(col).isDefined)) {
       throw QueryCompilationErrors.cannotWriteNotEnoughColumnsToTableError(
         tableName, actualExpectedCols.map(_.name), inputCols.map(_.toAttribute))
     }
@@ -594,15 +598,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     val defaults = if (fillDefaultValue || trailingCols.nonEmpty) {
       trailingCols.map { expectedCol =>
         // Check for generated column expression first, before falling back to defaults.
-        GeneratedColumn.getGenerationExpression(expectedCol.metadata) match {
-          case Some(genExprSql) =>
+        readGenerationExpr(expectedCol) match {
+          case Some(readExpr) =>
             autoFilledGenCols += expectedCol.name
             // The references are resolved as in the by-name path. The stored columns have the
             // names of the table columns, even when the query uses different names.
-            val genExpr = readGenerationExpr(genExprSql)
-            applyColumnMetadata(genExpr, expectedCol)
+            applyColumnMetadata(readExpr(), expectedCol)
           case None =>
-            val useNullAsDefault = useNullAsDefaultForMissingColumn(actualExpectedCols, conf)
+            val useNullAsDefault =
+              useNullAsDefaultForMissingColumn(actualExpectedCols, conf, readGenerationExpr)
             val defaultExpr = if (fillDefaultValue) {
               getDefaultValueExprOrNullLit(
                 expectedCol, useNullAsDefault)
@@ -665,8 +669,19 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       enforceFullOutput: Boolean,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
+    // Under LEGACY store assignment policy, `requiresNullChecks` skips `AssertNotNull`, which
+    // would otherwise downgrade a NOT NULL field inside a nullable struct to nullable via
+    // `GetStructField`. Since `struct` is only evaluated in the non-null branch of
+    // `If(IsNull(nullCheckedInput), ...)`, wrap `nullCheckedInput` in `KnownNotNull` there.
+    val structInput =
+      if (conf.storeAssignmentPolicy == StoreAssignmentPolicy.LEGACY &&
+          nullCheckedInput.nullable && inputType.fields.exists(!_.nullable)) {
+        KnownNotNull(nullCheckedInput)
+      } else {
+        nullCheckedInput
+      }
     val fields = inputType.zipWithIndex.map { case (f, i) =>
-      Alias(GetStructField(nullCheckedInput, i, Some(f.name)), f.name)()
+      Alias(GetStructField(structInput, i, Some(f.name)), f.name)()
     }
     val defaultValueMode = if (fillDefaultValue) RECURSE else NONE
     // Generated columns cannot be nested, so the auto-filled set is always empty here.
@@ -816,10 +831,16 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
   private def useNullAsDefaultForMissingColumn(
       expectedCols: Seq[Attribute],
-      conf: SQLConf): Boolean = {
+      conf: SQLConf,
+      readGenerationExpr: Attribute => Option[() => Expression]): Boolean = {
     conf.useNullsForMissingDefaultColumnValues &&
       (conf.generatedColumnAllowNullableIngest ||
-        !expectedCols.exists(c => GeneratedColumn.isGeneratedColumn(c.metadata)))
+        !expectedCols.exists(c => readGenerationExpr(c).isDefined))
+  }
+
+  private def readGenerationExpression(attr: Attribute): Option[() => Expression] = {
+    GeneratedColumn.getGenerationExpression(attr.metadata)
+      .map(sql => () => CatalystSqlParser.parseExpression(sql))
   }
 
   // For table insertions, capture the overflow errors and show proper message.
@@ -952,10 +973,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         checkCastOverflowInTableInsert(cast, colName)
 
       case StoreAssignmentPolicy.LEGACY =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        val cast =
+          Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
 
       case _ =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
     }
   }
 }

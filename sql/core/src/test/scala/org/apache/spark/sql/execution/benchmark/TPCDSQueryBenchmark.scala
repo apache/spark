@@ -101,8 +101,8 @@ object TPCDSQueryBenchmark extends SqlBasedBenchmark with Logging {
           queryRelations.add(alias.name)
         case LogicalRelationWithTable(_, Some(catalogTable)) =>
           queryRelations.add(catalogTable.identifier.table)
-        case HiveTableRelation(tableMeta, _, _, _, _) =>
-          queryRelations.add(tableMeta.identifier.table)
+        case r: HiveTableRelation =>
+          queryRelations.add(r.tableMeta.identifier.table)
         case _ =>
       }
       val numRows = queryRelations.map(tableSizes.getOrElse(_, 0L)).sum

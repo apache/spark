@@ -17,11 +17,15 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.Files
+
 import org.apache.hadoop.fs.Path
 import org.scalatest.Tag
 
 import org.apache.spark.SparkIllegalArgumentException
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
@@ -31,7 +35,8 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
+import org.apache.spark.util.Utils
 
 /**
  * Trait that overrides test execution to run with state format version 4.
@@ -54,12 +59,94 @@ trait TestWithV4StateFormat extends StreamingJoinSuite {
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingInnerJoinV4Suite
   extends StreamingInnerJoinBase
   with TestWithV4StateFormat {
 
   import testImplicits._
+
+  test("SPARK-62479: V4 retains an end-first window in a join key") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val endFirst = struct(
+        (timestamp_seconds($"t") + expr("INTERVAL 10 SECONDS")).as("end"),
+        timestamp_seconds($"t").as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", endFirst.as("lw"))
+        .withWatermark("lw", "15 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", endFirst.as("rw"))
+        .withWatermark("rw", "15 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, 100001)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 100012)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 100012)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, 100001)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
+
+  test("SPARK-62479: V4 retains a join key with a null window end") {
+    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val end = when($"t" < 0, lit(null).cast("timestamp")).otherwise(timestamp_seconds($"t"))
+      val window = struct(end.as("end"), timestamp_seconds(lit(100)).as("start"))
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", window.as("lw"))
+        .withWatermark("lw", "10 seconds")
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", window.as("rw"))
+        .withWatermark("rw", "10 seconds")
+      val joined = left.join(right, expr("lk = rk AND lw = rw")).select($"lk", $"rk")
+
+      testStream(joined)(
+        AddData(leftInput, (1, -1)),
+        CheckNewAnswer(),
+        AddData(rightInput, (9, 1000)),
+        CheckNewAnswer(),
+        AddData(leftInput, (8, 1000)),
+        CheckNewAnswer(),
+        AddData(rightInput, (1, -1)),
+        CheckNewAnswer((1, 1)))
+    }
+  }
+
+  Seq("inner", "left_semi").foreach { joinType =>
+    testWithVirtualColumnFamilyJoins(
+        s"V4 reusable probes keep the $joinType join matches across batches and a restart") {
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val left = leftInput.toDF().toDF("leftKey", "time")
+        .select($"leftKey", timestamp_seconds($"time").as("leftTime"))
+        .withWatermark("leftTime", "1 hour")
+      val right = rightInput.toDF().toDF("rightKey", "time")
+        .select($"rightKey", timestamp_seconds($"time").as("rightTime"))
+        .withWatermark("rightTime", "1 hour")
+      val joined = left.join(right,
+        expr("leftKey = rightKey AND leftTime >= rightTime - INTERVAL 5 SECONDS " +
+          "AND leftTime <= rightTime + INTERVAL 5 SECONDS"), joinType).select($"leftKey")
+      val matches = if (joinType == "inner") Seq(Row(3), Row(3), Row(3), Row(3))
+        else Seq(Row(3), Row(3))
+      withSQLConf(SQLConf.STATE_STORE_ROCKSDB_REUSE_JOIN_PROBE_ITERATORS.key -> "true") {
+        testStream(joined)(
+          AddData(leftInput, (3, 10), (1, 10), (3, 11)), CheckNewAnswer(),
+          AddData(rightInput, (3, 10), (3, 11)), CheckNewAnswer(matches: _*),
+          StopStream, StartStream(),
+          AddData(rightInput, (1, 10)), CheckNewAnswer(Row(1)),
+          AddData(leftInput, (3, 12)),
+          CheckNewAnswer((if (joinType == "inner") Seq(Row(3), Row(3)) else Seq(Row(3))): _*)
+        )
+      }
+    }
+  }
 
   test("SPARK-55628: V4 state format is active in execution plan") {
     val input1 = MemoryStream[Int]
@@ -410,9 +497,9 @@ class StreamingInnerJoinV4Suite
   }
 
   test("prevStateWatermark must be None in the first batch") {
-    // Regression test for the IncrementalExecution guard: in the first batch
-    // prevOffsetSeqMetadata is None, so eventTimeWatermarkForLateEvents must NOT
-    // be passed to getStateWatermarkPredicates.  Without the guard the watermark
+    // Regression test for the IncrementalExecution guard: in the first batch of a run
+    // isFirstBatch is true, so eventTimeWatermarkForLateEvents must NOT be passed to
+    // getStateWatermarkPredicates.  Without the guard the watermark
     // propagation framework yields Some(0) even in batch 0, which would cause
     // scanEvictedKeys to skip state entries at timestamp 0.
     val input1 = MemoryStream[(Int, Int)]
@@ -522,9 +609,9 @@ class StreamingInnerJoinV4Suite
         MultiAddData(input1, (1, 5))(input2, (1, 5)),
         CheckNewAnswer((1, 5, 2, 3)),
 
-        // Batch 2+: even though prevOffsetSeqMetadata is now defined, legacy mode
-        // must keep prevStateWatermark = None to avoid collapsing the eviction scan
-        // range.
+        // Batch 2+: even though this is no longer the first batch of the run, legacy
+        // mode must keep prevStateWatermark = None to avoid collapsing the eviction
+        // scan range.
         MultiAddData(input1, (2, 30))(input2, (2, 30)),
         CheckNewAnswer((2, 30, 4, 6)),
         Execute { q =>
@@ -540,7 +627,7 @@ class StreamingInnerJoinV4Suite
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingOuterJoinV4Suite
   extends StreamingOuterJoinBase
   with TestWithV4StateFormat {
@@ -588,14 +675,87 @@ class StreamingOuterJoinV4Suite
       }
     }
   }
+
+  // Spark 4.3.0 wrote this checkpoint with state format 4, the RocksDB state store and 1 shuffle
+  // partition, in two micro-batches of the left input: key 1 at t + 1, then key 2 at t + 5,
+  // where t = 1700000000. Its window struct has end first, as JSON schema inference orders the
+  // fields, and 4.3.0 indexed each row by the second field, start. Its offset log has no
+  // readWindowEnd, so the restart reads false, keeps that index and gives the 4.3.0 answer: both
+  // keys match. Reading the window end instead would look the rows up by end, miss both matches
+  // and later emit all four rows as unmatched.
+  test("SPARK-62947: a join on an end-first window struct restarts from a Spark 4.3.0 " +
+      "checkpoint as Spark 4.3.0 does") {
+    val t = 1700000000
+    withTempDir { checkpoint =>
+      val resource = getClass.getResource(
+        "/structured-streaming/checkpoint-version-4.3.0-window-watermark-join-v4-end-first/").toURI
+      Utils.copyDirectory(new File(resource), checkpoint)
+      // The bundled operator metadata names its state schema file under the placeholder directory
+      // /checkpoint. Point it at the schema file of the copy, so that the restart checks the state
+      // against the Spark 4.3.0 schema.
+      val root = new Path(checkpoint.toURI).toString.stripSuffix("/")
+      val bundledSchema =
+        s"$root/state/0/_stateSchema/default/0_f594a6a0-bed7-4176-a7ac-f935c6fef388"
+      val metadataDir = new File(checkpoint, "state/0/_metadata/v2")
+      def metadataFiles: Seq[File] =
+        metadataDir.listFiles().filter(f => f.isFile && !f.getName.startsWith(".")).toSeq
+      metadataFiles.foreach { file =>
+        val metadata = new String(Files.readAllBytes(file.toPath), UTF_8)
+        val updated = metadata.replace("file:/checkpoint/", s"$root/")
+        assert(updated != metadata, s"No state schema file is named in $file")
+        Files.write(file.toPath, updated.getBytes(UTF_8))
+      }
+      // Each operator metadata file names exactly the bundled state schema file.
+      def assertBundledSchema(): Unit = metadataFiles.foreach { file =>
+        val metadata = new String(Files.readAllBytes(file.toPath), UTF_8)
+        val schemaFiles = """"stateSchemaFilePaths":\[([^\]]*)\]""".r
+          .findAllMatchIn(metadata).flatMap(_.group(1).split(",")).map(_.trim.stripPrefix("\"")
+          .stripSuffix("\"")).toSeq
+        assert(schemaFiles == Seq(bundledSchema), s"$file names $schemaFiles")
+      }
+      assertBundledSchema()
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      def side(input: MemoryStream[(Int, Int)], p: String): DataFrame = {
+        val start = timestamp_seconds($"t" - $"t" % 10)
+        input.toDF().toDF(s"${p}k", "t")
+          .select($"${p}k", struct((start + expr("INTERVAL 10 SECONDS")).as("end"),
+            start.as("start")).as(s"${p}w"), $"t".as(s"${p}t"))
+          .withWatermark(s"${p}w", "20 seconds")
+      }
+      val joined = side(leftInput, "l").join(side(rightInput, "r"),
+          expr("lk = rk AND lw = rw"), "full_outer")
+        .select($"lk", $"lt", $"rk", $"rt")
+      leftInput.addData((1, t + 1))
+      leftInput.addData((2, t + 5))
+      testStream(joined)(
+        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+        AddData(rightInput, (1, t + 3), (2, t + 7)),
+        CheckNewAnswer(Row(1, t + 1, 1, t + 3), Row(2, t + 5, 2, t + 7)),
+        MultiAddData(leftInput, (9, t + 100))(rightInput, (8, t + 100)),
+        CheckNewAnswer(),
+        AddData(leftInput, (7, t + 101)),
+        CheckNewAnswer(),
+        AddData(leftInput, (6, t + 300)),
+        CheckNewAnswer(),
+        Execute { q =>
+          val metadata = q.offsetLog.getLatest().get._2.metadataOpt.get
+          assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key)
+            .contains("false"))
+        },
+        StopStream)
+      // The restart kept the bundled schema, as the state is unchanged since Spark 4.3.0.
+      assertBundledSchema()
+    }
+  }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingFullOuterJoinV4Suite
   extends StreamingFullOuterJoinBase
   with TestWithV4StateFormat
 
-@SlowSQLTest
+@StreamingSQLTest
 class StreamingLeftSemiJoinV4Suite
   extends StreamingLeftSemiJoinBase
     with TestWithV4StateFormat

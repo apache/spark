@@ -59,22 +59,14 @@ RUN apt-get update && apt-get install -y \
     python3.12-venv \
     qpdf \
     tzdata \
-    r-base \
     software-properties-common \
+    unzip \
     wget \
     zlib1g-dev \
     zstd \
     && apt-get autoremove --purge -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
-
-RUN Rscript -e "install.packages(c('remotes', 'knitr', 'markdown', 'rmarkdown', 'testthat'), repos='https://cloud.r-project.org/')" \
-    && Rscript -e "remotes::install_version('pkgdown', version='2.0.1', repos='https://cloud.r-project.org')" \
-    && Rscript -e "remotes::install_version('preferably', version='0.4', repos='https://cloud.r-project.org')" \
-    && Rscript -e "remotes::install_version('lintr', version='2.0.1', repos='https://cloud.r-project.org')"
-
-# See more in SPARK-39735
-ENV R_LIBS_SITE="/usr/local/lib/R/site-library:${R_LIBS_SITE}:/usr/lib/R/library"
 
 # Setup virtual environment
 ENV VIRTUAL_ENV=/opt/spark-venv
@@ -88,3 +80,9 @@ RUN python3.12 -m pip install -U pip
 RUN python3.12 -m pip install --group ml_torch --index-url https://download.pytorch.org/whl/cpu && \
     python3.12 -m pip install --group ci_lint && \
     python3.12 -m pip cache purge
+
+# Install actionlint for linting GitHub Actions workflows
+# See https://github.com/rhysd/actionlint/blob/main/docs/install.md#download-script
+ARG ACTIONLINT_VERSION="1.7.12"
+RUN bash -euo pipefail -c \
+    'curl -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/v${ACTIONLINT_VERSION}/scripts/download-actionlint.bash" | bash -s -- "${ACTIONLINT_VERSION}" /usr/local/bin'

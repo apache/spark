@@ -25,10 +25,9 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructType, UserDefinedType}
 import org.apache.spark.sql.types.DataType.equalsIgnoreCompatibleCollation
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -72,8 +71,9 @@ private[spark] class BatchIterator[T](iter: Iterator[T], batchSize: Int)
  *   <li> SQL_SCALAR_ARROW_ITER_UDF for Scalar Iterator Arrow UDF
  *   <li> SQL_SCALAR_PANDAS_UDF for Scalar Pandas UDF
  *   <li> SQL_SCALAR_PANDAS_ITER_UDF for Scalar Iterator Pandas UDF
- *   <li> SQL_ARROW_ELEMENTWISE_UDF for a row-at-a-time UDF lifted out of a higher-order function's
- *        lambda (see ExtractPythonUDFFromLambda)
+ *   <li> SQL_ARROW_ELEMENTWISE_UDF for an Arrow Optimized Python UDF lifted out of a
+ *        higher-order function's lambda (see ExtractPythonUDFFromLambda)
+ *   <li> SQL_BATCHED_ELEMENTWISE_UDF for a pickled Python UDF lifted out of such a lambda
  *   <li> SQL_SCALAR_PANDAS_ELEMENTWISE_UDF for a Scalar Pandas UDF lifted out of such a lambda
  *   <li> SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF for a Scalar Iterator Pandas UDF lifted out of one
  *   <li> SQL_SCALAR_ARROW_ELEMENTWISE_UDF for a Scalar Arrow UDF lifted out of such a lambda
@@ -83,27 +83,18 @@ private[spark] class BatchIterator[T](iter: Iterator[T], batchSize: Int)
  */
 case class ArrowEvalPythonExec(
     udfs: Seq[PythonUDF],
+    requiredChildOutput: Seq[Attribute],
     resultAttrs: Seq[Attribute],
     child: SparkPlan,
-    evalType: Int) extends EvalPythonExec with PythonSQLMetrics {
+    evalType: Int,
+    override val evalCondition: Option[Expression] = None)(
+    val columnarInputEnabled: Boolean) extends EvalPythonExec with PythonPhaseMetrics {
   if (!supportedPythonEvalTypes.contains(evalType)) {
     throw SparkException.internalError(s"Unexpected eval type $evalType")
   }
 
-  override protected def additionalMetrics: Map[String, SQLMetric] = {
-    if (evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF &&
-        !conf.legacyPandasConversionUDF && conf.pythonUDFDetailedTimingEnabled) {
-      createPythonPhaseMetrics()
-    } else {
-      Map.empty
-    }
-  }
-
-  // SQL metrics are fixed with the plan; use that decision if the session setting changes later.
   private def pythonRunnerConfMap: Map[String, String] =
-    ArrowPythonRunner.getPythonRunnerConfMap(conf).updated(
-      SQLConf.PYTHON_UDF_DETAILED_TIMING_ENABLED.key,
-      pythonMetrics.contains("pythonNumTimingReports").toString)
+    ArrowPythonRunner.getPythonRunnerConfMap(conf)
 
   private[this] val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
   private[this] val sessionUUID = {
@@ -113,17 +104,50 @@ case class ArrowEvalPythonExec(
     }
   }
 
-  // When the child supports columnar output (e.g., Arrow-backed DSv2 connectors),
-  // accept columnar input to avoid the ColumnarToRow -> ArrowWriter round-trip.
-  // The Arrow FieldVectors are extracted directly from ArrowColumnVector and
-  // serialized to IPC, bypassing the row-based ArrowWriter conversion.
-  // This node then outputs only columnar batches, so the planner inserts a
-  // ColumnarToRowExec above it for a row-based parent, which releases each
-  // batch once its rows are consumed. Otherwise it reads rows from its child,
-  // even from one that also supports columnar, such as the scan of the Arrow
-  // cache. Either way, the choice is fixed when the plan is built.
+  // When the child supports columnar output (e.g., Arrow-backed DSv2 connectors)
+  // and columnar input is enabled, accept columnar input: the UDF inputs of a
+  // batch whose columns are ArrowColumnVectors are serialized to IPC directly,
+  // bypassing the ColumnarToRow -> ArrowWriter round-trip. Each input batch is
+  // released once it has been written to Python. Without pass-through columns,
+  // the result batches from Python are the output batches, which a row-based
+  // parent reads through a ColumnarToRowExec, fused into its whole-stage codegen
+  // stage. Otherwise the pass-through columns are copied as rows and joined with
+  // the results, and this node also supports row-based output: a row-based parent
+  // gets the joined rows as they are, with no ColumnarToRowExec in between, and a
+  // columnar parent, i.e. a stacked evaluation, gets them converted back to
+  // columnar batches.
+  // Otherwise it reads rows from its child, even from one that also supports
+  // columnar, such as the scan of the Arrow cache.
+  // Whether columnar input is enabled is fixed when the node is planned, and
+  // carried over to its copies, so that any copy, including one that a rule makes
+  // after the transitions are inserted, reads its child in the format the planner
+  // prepared it for, even if the configuration changes before the plan is executed.
+  // When a per-row evaluation condition is present (see `EvalOnlyWhen`), the row
+  // path is used so that the condition can skip rows, so columnar input is off.
+  // The columnar writer sends an entire reader batch, even when re-encoding its values.
+  // Widened CHAR values can exceed the configured byte limit; use the bounded row writer.
+  private lazy val readsNormalizedBatches = FileSourceScanExec.mayForwardNormalizedBatch(child)
   override def supportsColumnar: Boolean =
-    child.supportsColumnar && conf.arrowPySparkUDFColumnarInputEnabled
+    columnarInputEnabled && evalCondition.isEmpty && child.supportsColumnar &&
+      !readsNormalizedBatches
+
+  override def supportsRowBased: Boolean = !supportsColumnar || requiredChildOutput.nonEmpty
+
+  override protected def doExecute(): RDD[InternalRow] = {
+    if (supportsColumnar) {
+      val inputRDD = child.executeColumnar()
+      val rowEvaluatorFactory = columnarEvaluatorFactory.rowOutput
+      if (conf.usePartitionEvaluator) {
+        inputRDD.mapPartitionsWithEvaluator(rowEvaluatorFactory)
+      } else {
+        inputRDD.mapPartitionsWithIndexInternal { (index, iter) =>
+          rowEvaluatorFactory.createEvaluator().eval(index, iter)
+        }
+      }
+    } else {
+      super.doExecute()
+    }
+  }
 
   override protected def doExecuteColumnar(): RDD[ColumnarBatch] = {
     val inputRDD = child.executeColumnar()
@@ -140,9 +164,10 @@ case class ArrowEvalPythonExec(
     new ColumnarArrowEvalPythonEvaluatorFactory(
       child.output,
       udfs,
-      output,
-      output.toStructType,
+      requiredChildOutput,
+      resultAttrs,
       conf.arrowMaxRecordsPerBatch,
+      conf.arrowMaxBytesPerBatch,
       evalType,
       conf.sessionLocalTimeZone,
       conf.arrowUseLargeVarTypes,
@@ -155,7 +180,8 @@ case class ArrowEvalPythonExec(
     new ArrowEvalPythonEvaluatorFactory(
       child.output,
       udfs,
-      output,
+      requiredChildOutput,
+      resultAttrs,
       conf.arrowMaxRecordsPerBatch,
       evalType,
       conf.sessionLocalTimeZone,
@@ -166,13 +192,21 @@ case class ArrowEvalPythonExec(
       sessionUUID)
   }
 
+  override def withRequiredChildOutput(
+      requiredChildOutput: Seq[Attribute]): ArrowEvalPythonExec =
+    copy(requiredChildOutput = requiredChildOutput)(columnarInputEnabled)
+
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
-    copy(child = newChild)
+    copy(child = newChild)(columnarInputEnabled)
+
+  override protected def otherCopyArgs: Seq[AnyRef] =
+    Seq(columnarInputEnabled.asInstanceOf[java.lang.Boolean])
 
   private def supportedPythonEvalTypes: Array[Int] =
     Array(
       PythonEvalType.SQL_ARROW_BATCHED_UDF,
       PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
+      PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF,
@@ -186,7 +220,8 @@ case class ArrowEvalPythonExec(
 class ArrowEvalPythonEvaluatorFactory(
     childOutput: Seq[Attribute],
     udfs: Seq[PythonUDF],
-    output: Seq[Attribute],
+    passThroughOutput: Seq[Attribute],
+    resultOutput: Seq[Attribute],
     batchSize: Int,
     evalType: Int,
     sessionLocalTimeZone: String,
@@ -195,7 +230,7 @@ class ArrowEvalPythonEvaluatorFactory(
     pythonMetrics: Map[String, SQLMetric],
     jobArtifactUUID: Option[String],
     sessionUUID: Option[String])
-  extends EvalPythonEvaluatorFactory(childOutput, udfs, output) {
+  extends EvalPythonEvaluatorFactory(childOutput, udfs, passThroughOutput, resultOutput) {
 
   override def evaluate(
       funcs: Seq[(ChainedPythonFunctions, Long)],
@@ -204,7 +239,7 @@ class ArrowEvalPythonEvaluatorFactory(
       schema: StructType,
       context: TaskContext): Iterator[InternalRow] = {
 
-    val outputTypes = output.drop(childOutput.length).map(_.dataType.transformRecursively {
+    val outputTypes = resultOutput.map(_.dataType.transformRecursively {
       case udt: UserDefinedType[_] => udt.sqlType
     })
 

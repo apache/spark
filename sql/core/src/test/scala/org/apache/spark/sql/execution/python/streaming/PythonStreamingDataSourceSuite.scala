@@ -17,19 +17,25 @@
 package org.apache.spark.sql.execution.python.streaming
 
 import java.io.File
+import java.nio.file.{Files, Paths}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.concurrent.duration._
 
-import org.apache.spark.SparkException
+import org.apache.logging.log4j.Level
+
+import org.apache.spark.{JobArtifactSet, JobArtifactState, SparkException}
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.connector.catalog.TableCapability
 import org.apache.spark.sql.connector.read.streaming.ReadLimit
 import org.apache.spark.sql.execution.datasources.v2.python.{PythonDataSourceV2, PythonMicroBatchStream, PythonMicroBatchStreamWithAdmissionControl, PythonStreamingSourceOffset, PythonStreamingSourceReadLimit}
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.execution.streaming.ProcessingTimeTrigger
 import org.apache.spark.sql.execution.streaming.checkpointing.{CommitLog, OffsetSeqLog}
-import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingV2ScanPushDown}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -168,6 +174,59 @@ class PythonStreamingDataSourceSimpleSuite extends PythonDataSourceSuiteBase {
       stopSignal.await()
       q.stop()
       q.awaitTermination()
+    }
+  }
+
+  test("SPARK-61959: Simple stream reader reads the files of the session on the driver") {
+    assume(shouldTestPandasUDFs)
+    val fileName = "simple_stream_reader_session_file.txt"
+    val moduleName = "simple_stream_reader_session_module"
+    val sourceName = "SessionFileSimpleDataSource"
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, SimpleDataSourceStreamReader
+         |
+         |class FileSimpleStreamReader(SimpleDataSourceStreamReader):
+         |    def initialOffset(self):
+         |        return {"offset": 0}
+         |    def read(self, start: dict):
+         |        return (self.readBetweenOffsets(start, {"offset": 1}), {"offset": 1})
+         |    def readBetweenOffsets(self, start: dict, end: dict):
+         |        from pyspark import SparkFiles
+         |        import $moduleName
+         |        if start["offset"] == end["offset"]:
+         |            return iter([])
+         |        with open(SparkFiles.get("$fileName")) as f:
+         |            return iter([(f.read() + $moduleName.suffix,)])
+         |
+         |class $sourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "value STRING"
+         |    def simpleStreamReader(self, schema):
+         |        return FileSimpleStreamReader()
+         |""".stripMargin
+    // A new session, so that its files are not visible to the other tests. The fix needs artifact
+    // isolation and the propagation of the artifact state, so the test pins both.
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "true")
+    session.conf.set(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, "true")
+    withTempDir { dir =>
+      val file = new File(dir, fileName)
+      Files.writeString(file.toPath, "session file")
+      val module = new File(dir, s"$moduleName.py")
+      Files.writeString(module.toPath, "suffix = '!!'")
+      session.artifactManager.addArtifact(Paths.get(s"files/$fileName"), file.toPath, None)
+      session.artifactManager.addArtifact(Paths.get(s"pyfiles/$moduleName.py"), module.toPath, None)
+      session.dataSource.registerPython(
+        sourceName, createUserDefinedPythonDataSource(sourceName, dataSourceScript))
+      val q = session.readStream.format(sourceName).load()
+        .writeStream.format("memory").queryName("simple_stream_reader_session_file").start()
+      try {
+        q.processAllAvailable()
+      } finally {
+        q.stop()
+      }
+      checkAnswer(session.table("simple_stream_reader_session_file"), Row("session file!!"))
     }
   }
 
@@ -581,6 +640,185 @@ class PythonStreamingDataSourceSuite extends PythonDataSourceSuiteBase {
     assert(q.recentProgress.forall(_.numInputRows == 2))
     q.stop()
     q.awaitTermination()
+  }
+
+  /**
+   * Reads a file of a new session with the executor-side reader of a streaming Python data
+   * source, and returns the rows that the query wrote.
+   */
+  private def readSessionFileWithStreamReader(propagateArtifactState: Boolean): Seq[Row] = {
+    val fileName = "stream_reader_session_file.txt"
+    val sourceName = "SessionFileDataSource"
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+         |
+         |class FileStreamReader(DataSourceStreamReader):
+         |    def initialOffset(self):
+         |        return {"offset": 0}
+         |    def latestOffset(self):
+         |        return {"offset": 1}
+         |    def partitions(self, start: dict, end: dict):
+         |        return [InputPartition(i) for i in range(start["offset"], end["offset"])]
+         |    def commit(self, end: dict):
+         |        pass
+         |    def read(self, partition):
+         |        from pyspark import SparkFiles
+         |        with open(SparkFiles.get("$fileName")) as f:
+         |            yield (f.read(),)
+         |
+         |class $sourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "value STRING"
+         |    def streamReader(self, schema):
+         |        return FileStreamReader()
+         |""".stripMargin
+    // A new session, so that its file is not visible to the other tests.
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "true")
+    session.conf.set(
+      SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, propagateArtifactState.toString)
+    var rows: Seq[Row] = Nil
+    withTempDir { dir =>
+      val file = new File(dir, fileName)
+      Files.writeString(file.toPath, "session file")
+      session.artifactManager.addArtifact(Paths.get(s"files/$fileName"), file.toPath, None)
+      session.dataSource.registerPython(
+        sourceName, createUserDefinedPythonDataSource(sourceName, dataSourceScript))
+      val q = session.readStream.format(sourceName).load()
+        .writeStream.format("memory").queryName("stream_reader_session_file").start()
+      try {
+        q.processAllAvailable()
+      } finally {
+        q.stop()
+      }
+      rows = session.table("stream_reader_session_file").collect().toSeq
+    }
+    rows
+  }
+
+  test("SPARK-61959: Stream reader reads the files of the session") {
+    assume(shouldTestPandasUDFs)
+    assert(readSessionFileWithStreamReader(propagateArtifactState = true) ===
+      Seq(Row("session file")))
+  }
+
+  test("SPARK-61959: Stream reader misses the files of the session without propagation") {
+    assume(shouldTestPandasUDFs)
+    // The previous behavior: the reader looks in the default files directory.
+    val e = intercept[StreamingQueryException] {
+      readSessionFileWithStreamReader(propagateArtifactState = false)
+    }
+    assert(e.getMessage.contains("FileNotFoundError"), e.getMessage)
+  }
+
+  test("SPARK-61959: Driver-side worker of a stream reader uses the current artifact state") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceStreamReader
+         |
+         |class RootDirectoryStreamReader(DataSourceStreamReader):
+         |    def initialOffset(self):
+         |        import os
+         |        from pyspark import SparkFiles
+         |        return {"root": SparkFiles.getRootDirectory(), "cwd": os.getcwd()}
+         |    def latestOffset(self):
+         |        return self.initialOffset()
+         |    def partitions(self, start: dict, end: dict):
+         |        return []
+         |    def read(self, partition):
+         |        yield (0,)
+         |
+         |class $dataSourceName(DataSource):
+         |    def streamReader(self, schema):
+         |        return RootDirectoryStreamReader()
+         |""".stripMargin
+    spark.dataSource.registerPython(
+      dataSourceName, createUserDefinedPythonDataSource(dataSourceName, dataSourceScript))
+    val pythonDs = new PythonDataSourceV2
+    pythonDs.setShortName(dataSourceName)
+    // The files root and the working directory of the driver-side worker.
+    def directoriesOfDriverWorker(): (String, String) = {
+      val runner = PythonMicroBatchStream.createPythonStreamingSourceRunner(
+        pythonDs, dataSourceName, StructType.fromDDL("id INT"), CaseInsensitiveStringMap.empty())
+      runner.init()
+      try {
+        val offset = runner.initialOffset()
+        def field(name: String): String =
+          s""""$name": "([^"]*)"""".r.findFirstMatchIn(offset).get.group(1)
+        (field("root"), field("cwd"))
+      } finally {
+        runner.stop()
+      }
+    }
+    JobArtifactSet.withActiveJobArtifactState(JobArtifactState("spark-61959-state", None)) {
+      withSQLConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key -> "true") {
+        val (root, cwd) = directoriesOfDriverWorker()
+        assert(root.endsWith(s"${File.separator}spark-61959-state"))
+        assert(cwd.endsWith(s"${File.separator}spark-61959-state"))
+      }
+      // The previous behavior: a fixed directory, whatever the artifact state.
+      withSQLConf(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key -> "false") {
+        val (root, cwd) = directoriesOfDriverWorker()
+        assert(root.endsWith(s"${File.separator}streaming_job"))
+        assert(!cwd.endsWith(s"${File.separator}spark-61959-state"))
+      }
+    }
+  }
+
+  test("Filter the stream of a data source without a batch reader") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource
+         |$testDataStreamReaderScript
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |    def streamReader(self, schema):
+         |        return TestDataStreamReader()
+         |""".stripMargin
+
+    val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+    // A Python data source pushes filters down with its batch reader, which this one does not
+    // have. Its table does not have the capability STREAMING_FILTER_PUSHDOWN, so the filters of
+    // a streaming query are not pushed down to it, also with the filter pushdown enabled.
+    withSQLConf(SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "true",
+        SQLConf.STREAMING_V2_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+      val df = spark.readStream.format(dataSourceName).load().where("id > 1")
+      val table = df.queryExecution.analyzed.collectFirst {
+        case relation: StreamingRelationV2 => relation.table
+      }.get
+      assert(!table.capabilities().contains(TableCapability.STREAMING_FILTER_PUSHDOWN))
+      // The answer is the same whether the filter is pushed down or not, and a failure of the
+      // pushdown falls back to the scan of all the columns with no filter, which is logged.
+      val logs = new LogAppender("the fallback of a streaming scan")
+      val stopSignal = new CountDownLatch(1)
+      val query = df.writeStream
+        .foreachBatch((df: DataFrame, batchId: Long) => {
+          df.cache()
+          val expected = if (batchId == 0) Nil else Seq(Row(batchId * 2), Row(batchId * 2 + 1))
+          checkAnswer(df, expected)
+          if (batchId > 3) stopSignal.countDown()
+        })
+        .trigger(ProcessingTimeTrigger(0))
+      withLogAppender(logs,
+          loggerNames = Seq(StreamingV2ScanPushDown.getClass.getName.stripSuffix("$")),
+          level = Some(Level.WARN)) {
+        val q = query.start()
+        try {
+          assert(stopSignal.await(waitTimeout.toMillis, TimeUnit.MILLISECONDS), q.exception)
+        } finally {
+          q.stop()
+          q.awaitTermination()
+        }
+      }
+      assert(!logs.loggingEvents.exists(_.getMessage.getFormattedMessage
+        .contains("could not be built with")))
+    }
   }
 
   // Verify that socket between python runner and JVM doesn't timeout with large trigger interval.
@@ -1313,6 +1551,74 @@ class PythonStreamingDataSourceWriteSuite extends PythonDataSourceSuiteBase {
         assert(q.exception.isEmpty)
       }
     }
+  }
+
+  /**
+   * Writes one row of a new session with the streaming writer of a Python data source that reads
+   * a file of the session, and returns what the writer wrote.
+   */
+  private def writeWithSessionFile(): Seq[String] = {
+    val fileName = "stream_writer_session_file.txt"
+    val sourceName = "SessionFileStreamWriterDataSource"
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceStreamWriter
+         |from pyspark.sql.datasource import WriterCommitMessage
+         |
+         |class FileStreamWriter(DataSourceStreamWriter):
+         |    def __init__(self, options):
+         |        self.options = options
+         |    def write(self, iterator):
+         |        import os
+         |        from pyspark import SparkFiles, TaskContext
+         |        rows = list(iterator)
+         |        if rows:
+         |            with open(SparkFiles.get("$fileName")) as f:
+         |                content = f.read()
+         |            name = f"{TaskContext.get().partitionId()}.txt"
+         |            with open(os.path.join(self.options["path"], name), "w") as out:
+         |                out.write(content)
+         |        return WriterCommitMessage()
+         |
+         |class $sourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "value INT"
+         |    def streamWriter(self, schema, overwrite):
+         |        return FileStreamWriter(self.options)
+         |""".stripMargin
+    // A new session, so that its file is not visible to the other tests. The fix needs artifact
+    // isolation and the propagation of the artifact state, so the test pins both.
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "true")
+    session.conf.set(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, "true")
+    var written: Seq[String] = Nil
+    withTempDir { dir =>
+      val file = new File(dir, fileName)
+      Files.writeString(file.toPath, "session file")
+      session.artifactManager.addArtifact(Paths.get(s"files/$fileName"), file.toPath, None)
+      session.dataSource.registerPython(
+        sourceName, createUserDefinedPythonDataSource(sourceName, dataSourceScript))
+      val outputDir = new File(dir, "output")
+      outputDir.mkdir()
+      val inputData = MemoryStream[Int](session)
+      val q = inputData.toDF().writeStream
+        .format(sourceName)
+        .option("checkpointLocation", new File(dir, "checkpoint").getAbsolutePath)
+        .start(outputDir.getAbsolutePath)
+      try {
+        inputData.addData(1)
+        q.processAllAvailable()
+      } finally {
+        q.stop()
+      }
+      written = outputDir.listFiles().toSeq.map(f => Files.readString(f.toPath))
+    }
+    written
+  }
+
+  test("SPARK-61959: Stream writer reads the files of the session") {
+    assume(shouldTestPandasUDFs)
+    assert(writeWithSessionFile() === Seq("session file"))
   }
 
   // Verify that commit runner work correctly with large timeout interval.
