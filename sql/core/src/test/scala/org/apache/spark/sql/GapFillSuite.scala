@@ -1262,6 +1262,36 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("bins of a day or more on a grid of exact time are the linear grid") {
+    // A TIMESTAMP_NTZ grid, and a TIMESTAMP grid in UTC, whose days are 24 hours. ALIGN TO is not
+    // at midnight, the first row is one microsecond before a bin start, before 1970, and the
+    // second row is on a bin start, after 1970.
+    def query(timeType: String, binWidth: String, second: String): String =
+      s"SELECT CAST(ts AS STRING), v, CAST(bin_start AS STRING), is_generated FROM VALUES " +
+        s"($timeType '1969-12-30 05:59:59.999999', 1), ($timeType '$second', 2) AS t(ts, v) " +
+        s"GAP FILL (ORDER BY ts BIN WIDTH $binWidth " +
+        s"ALIGN TO $timeType '1969-12-29 06:00:00' BIN_START IS_GENERATED)"
+    def added(time: String): Row = Row(time, null, time, true)
+    val first = Row("1969-12-30 05:59:59.999999", 1, "1969-12-29 06:00:00", false)
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      codegenModes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          Seq("TIMESTAMP_NTZ", "TIMESTAMP").foreach { timeType =>
+            checkAnswer(sql(query(timeType, "INTERVAL 1 DAY", "1970-01-02 06:00:00")), Seq(
+              added("1969-12-29 06:00:00"), first, added("1969-12-30 06:00:00"),
+              added("1969-12-31 06:00:00"), added("1970-01-01 06:00:00"),
+              Row("1970-01-02 06:00:00", 2, "1970-01-02 06:00:00", false)))
+            checkAnswer(sql(query(timeType, "INTERVAL 7 DAYS", "1970-01-12 06:00:00")), Seq(
+              added("1969-12-29 06:00:00"), first, added("1970-01-05 06:00:00"),
+              Row("1970-01-12 06:00:00", 2, "1970-01-12 06:00:00", false)))
+          }
+        }
+      }
+    }
+  }
+
   test("a bin start that two bin numbers share in a skipped day is added once") {
     // Pacific/Apia skipped 2011-12-30.
     withSQLConf(
@@ -1334,9 +1364,10 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   }
 
   test("a bin start far from ALIGN TO is added while its number times the width is not a long") {
-    // ALIGN TO one microsecond after the smallest long. The bin start after the row fits in a long,
-    // but its bin number times the width does not, and with 1 microsecond bins neither does its
-    // bin number. Each grid has the same bin starts as one with ALIGN TO on the row.
+    // ALIGN TO one microsecond after the smallest long. With 15 minute bins, the bin start after
+    // the row fits in a long, but its bin number times the width does not. With 1 microsecond
+    // bins, only the bin starts 1 and 2 have bin numbers that do not fit in a long. Each grid has
+    // the same bin starts as one with ALIGN TO on the row.
     def query(binWidth: String, row: Long, rangeEnd: Long, alignTo: Long): String =
       "SELECT unix_micros(ts), is_generated FROM VALUES " +
         s"(timestamp_micros($row)) AS t(ts) GAP FILL (ORDER BY ts BIN WIDTH $binWidth " +
@@ -1896,6 +1927,23 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           s"BIN WIDTH INTERVAL 1 DAY RANGE BETWEEN $lastDay " +
           "AND TIMESTAMP_NTZ '9999-12-31 23:59:59.999999' BIN_START)"),
         Row("p", ntz("9999-12-31 00:00:00"), ntz("9999-12-31 00:00:00")))
+      // On a calendar-day grid only the check of the last bin start of a run rejects
+      // 10000-01-01: the first bin start after the row, 9999-12-31 00:00 local time, is in range.
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+        checkOverflow("SELECT * FROM VALUES (TIMESTAMP '9999-12-30 00:00:00'), " +
+          "(TIMESTAMP '9999-12-30 00:00:00' + INTERVAL 3 DAYS) AS t(ts) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 DAY)")
+      }
+      // On an exact grid of whole days, the start of the bin after a time must fit in a long, as
+      // TIME_BUCKET finds it. In the second query no bin start of the late row is output or
+      // checked: MAX GAP drops the gap before it, and it is neither first nor followed by a row.
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        checkOverflow("SELECT * FROM VALUES (timestamp_micros(9223372036854775806)) AS t(ts) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 DAY)")
+        checkOverflow("SELECT * FROM VALUES (TIMESTAMP '2026-01-01 00:00:00'), " +
+          "(timestamp_micros(9223372036854775806)) AS t(ts) " +
+          "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 1 DAY MAX GAP INTERVAL 1 DAY)")
+      }
     }
   }
 

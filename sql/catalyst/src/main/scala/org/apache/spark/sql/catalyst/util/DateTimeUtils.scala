@@ -1560,23 +1560,54 @@ object DateTimeUtils extends SparkDateTimeUtils {
       timeBucketFromIndexDTInterval(bucketMicros, kk, originMicros, zoneId)
 
     if (bucketMicros / MICROS_PER_DAY != 0) {
-      // Multi-day: calendar-day arithmetic makes boundaries drift off the linear grid as offset
-      // shifts accumulate between origin and ts. A DST shift (e.g. Pacific/Los_Angeles) is 1h, so
-      // the estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a
-      // full bucket, so it can be off by more than one. Step the index until the bucket contains
-      // ts: the first loop walks down while the start is past ts, the second walks up while the
-      // next start is not, landing on boundary(k) <= ts < boundary(k + 1).
-      var adjusted = k
-      while (boundary(adjusted) > tsMicros) {
-        adjusted = MathUtils.subtractExact(adjusted, 1L)
-      }
-      while (boundary(MathUtils.addExact(adjusted, 1L)) <= tsMicros) {
-        adjusted = MathUtils.addExact(adjusted, 1L)
-      }
-      return (adjusted, boundary(adjusted))
+      val (index, start, _) =
+        timeBucketAndNextFromTimestampDTInterval(bucketMicros, tsMicros, originMicros, zoneId)
+      return (index, start)
     }
     // Sub-day: pure UTC arithmetic, the linear estimate is exact.
     (k, boundary(k))
+  }
+
+  /**
+   * The bucket of a day or more containing `tsMicros`, as `(index, startBoundary, nextBoundary)`,
+   * where `nextBoundary` is the start of bucket `index + 1`. The search computes it, so a caller
+   * that walks to the next bucket need not compute it again. It makes the same calls and throws
+   * the same exceptions as [[timeBucketFromTimestampDTInterval]].
+   *
+   * @param bucketMicros bucket size in microseconds, at least one day.
+   * @param tsMicros     timestamp to bucket, in microseconds since the epoch (UTC).
+   * @param originMicros grid alignment anchor, in microseconds since the epoch (UTC).
+   * @param zoneId       zone in which calendar-day arithmetic is performed.
+   */
+  def timeBucketAndNextFromTimestampDTInterval(
+      bucketMicros: Long,
+      tsMicros: Long,
+      originMicros: Long,
+      zoneId: ZoneId): (Long, Long, Long) = {
+    require(bucketMicros >= MICROS_PER_DAY,
+      s"A bucket of $bucketMicros microseconds is under a day")
+    val diff = MathUtils.subtractExact(tsMicros, originMicros)
+    val k = MathUtils.floorDiv(diff, bucketMicros)
+
+    def boundary(kk: Long): Long =
+      timeBucketFromIndexDTInterval(bucketMicros, kk, originMicros, zoneId)
+
+    // Calendar-day arithmetic makes boundaries drift off the linear grid as offset shifts
+    // accumulate between origin and ts. A DST shift (e.g. Pacific/Los_Angeles) is 1h, so the
+    // estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a full
+    // bucket, so it can be off by more than one. Step the index until the bucket contains ts: the
+    // first loop walks down while the start is past ts, the second walks up while the next start
+    // is not, landing on boundary(k) <= ts < boundary(k + 1).
+    var adjusted = k
+    while (boundary(adjusted) > tsMicros) {
+      adjusted = MathUtils.subtractExact(adjusted, 1L)
+    }
+    var next = boundary(MathUtils.addExact(adjusted, 1L))
+    while (next <= tsMicros) {
+      adjusted = MathUtils.addExact(adjusted, 1L)
+      next = boundary(MathUtils.addExact(adjusted, 1L))
+    }
+    (adjusted, boundary(adjusted), next)
   }
 
   /**

@@ -77,11 +77,42 @@ class GapFillBins(
       if (isDate) {
         val index = Math.floorDiv(Math.subtractExact(time, origin), width)
         (index, binStart(index))
+      } else if (exactBins && binWidth >= MICROS_PER_DAY) {
+        // On an exact grid a day is 24 hours, so the bin is the one of the linear grid, which
+        // the calendar search of TIME_BUCKET would also find. The start of the next bin is
+        // computed as that search computes it, so the same times raise DATETIME_OVERFLOW.
+        val index = Math.floorDiv(Math.subtractExact(time, origin), width)
+        Math.addExact(origin, Math.multiplyExact(Math.addExact(index, 1L), width))
+        (index, Math.addExact(origin, Math.multiplyExact(index, width)))
       } else {
         DateTimeUtils.timeBucketFromTimestampDTInterval(binWidth, time, origin, zone)
       }
     } catch {
       case _: ArithmeticException => throw QueryExecutionErrors.gapFillOverflowError(context)
+    }
+  }
+
+  /**
+   * Returns the number and the start of the bin that holds `time`, as [[binOf]] does, and the
+   * first bin start after it. On a grid whose bins are not exact time apart, that start comes
+   * from the same search, so it is not computed again. On an exact grid it is the start plus the
+   * width, or Long.MaxValue when that does not fit in a long, which comes after every row.
+   */
+  def binAndNextOf(time: Long): (Long, Long, Long) = {
+    if (exactBins) {
+      val (index, start) = binOf(time)
+      val next = try {
+        Math.addExact(start, width)
+      } catch {
+        case _: ArithmeticException => Long.MaxValue
+      }
+      (index, start, next)
+    } else {
+      try {
+        DateTimeUtils.timeBucketAndNextFromTimestampDTInterval(binWidth, time, origin, zone)
+      } catch {
+        case _: ArithmeticException => throw QueryExecutionErrors.gapFillOverflowError(context)
+      }
     }
   }
 
@@ -100,7 +131,8 @@ class GapFillBins(
    * Checks the rows that GAP FILL adds next to a row at `time` before any of them is written: the
    * rows before it when `first` is true, and the rows after it, until `next`, the time of the next
    * row of its series, unless `isLast`. `timeBin` is the number and the start of the bin of
-   * `time`, as [[binOf]] returns them. It returns the rows before and the rows after the row, in
+   * `time`, and the first bin start after it, as [[binAndNextOf]] returns them. It returns the
+   * rows before and the rows after the row, in
    * this order. The first and the last bin start of each run must be between the years 1 and
    * 9999. Each next bin start of a run is larger than the one before, and none comes after the
    * last one, so all of them are in these years and a [[Cursor]] does not check them again. Then
@@ -109,7 +141,7 @@ class GapFillBins(
    */
   def checkAddedRows(
       time: Long,
-      timeBin: (Long, Long),
+      timeBin: (Long, Long, Long),
       first: Boolean,
       next: Long,
       isLast: Boolean): (Run, Run) = {
@@ -132,8 +164,9 @@ class GapFillBins(
 
   /** Goes through the bin starts of a [[GapFillBins.Run]] of this grid in increasing order. */
   final class Cursor {
-    // The next bin start, its number, and the end of the run. No bin start is left when the next
-    // one is at the end or after it.
+    // The next bin start, its number, which is kept only on a grid whose bins are not exact time
+    // apart, and the end of the run. No bin start is left when the next one is at the end or after
+    // it.
     private var index = 0L
     private var start = 0L
     private var until = 0L
@@ -274,16 +307,19 @@ class GapFillBins(
   }
 
   // Returns the run of the bin starts in [from, to) as `runOf` does, where `from` is right after
-  // a time whose bin is `timeBin`. That bin holds the time, so the bin start after it is the first
-  // one at or after `from`, and the grid is not searched again. When that bin start or its number
-  // does not fit in a long, `runOf` searches the grid, so the bin starts and the errors stay the
-  // ones of `runOf`.
-  private def runAfterBin(timeBin: (Long, Long), from: Long, to: Long): Run = {
+  // a time whose bin and next bin start are `timeBin`, from `binAndNextOf`. That bin holds the
+  // time, so the bin start after it is the first one at or after `from`, and the grid is not
+  // searched or stepped again. On a grid whose bins are not exact, its number is one more than the
+  // number of that bin. When that bin start does not fit in a long, `runOf` searches the grid, so
+  // the bin starts and the errors stay the ones of `runOf`.
+  private def runAfterBin(timeBin: (Long, Long, Long), from: Long, to: Long): Run = {
+    val (index, _, next) = timeBin
     if (from >= to) {
       EMPTY_RUN
+    } else if (next == Long.MaxValue) {
+      runOf(from, to)
     } else {
-      val run = runAfter(timeBin._1, timeBin._2, to)
-      if (run.start == Long.MaxValue) runOf(from, to) else run
+      Run(if (exactBins) index else index + 1, next, to)
     }
   }
 
@@ -371,9 +407,9 @@ object GapFillBins {
   val MAX_ADDED_ROWS: Long = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
 
   /**
-   * The bin starts of the rows that GAP FILL adds on one side of a row: those from `start`, the
-   * start of bin number `index`, to before `until`. Only a grid whose bins are not exact time
-   * apart reads `index`.
+   * The bin starts of the rows that GAP FILL adds on one side of a row: those from `start` to
+   * before `until`. Only on a grid whose bins are not exact time apart is `index` the number of
+   * the bin that starts at `start`, and only such a grid reads it.
    */
   final case class Run(index: Long, start: Long, until: Long) {
     def isEmpty: Boolean = start >= until
