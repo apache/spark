@@ -44,6 +44,14 @@ object CollationTypeCoercion extends SQLConfHelper {
     expr.containsTag(COLLATION_CONTEXT_TAG)
   }
 
+  /**
+   * Removes the collation context cached on each node of `expr`, so that the next collation type
+   * coercion finds the context of each node again.
+   */
+  private[analysis] def removeCollationContexts(expr: Expression): Unit = {
+    expr.foreach(_.unsetTagValue(COLLATION_CONTEXT_TAG))
+  }
+
   def apply(expression: Expression): Expression = expression match {
     case expr if shouldFailWithIndeterminateCollation(expr) =>
       expr.failAnalysis(
