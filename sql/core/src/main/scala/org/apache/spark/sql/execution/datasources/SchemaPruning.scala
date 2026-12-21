@@ -140,9 +140,7 @@ object SchemaPruning extends Rule[LogicalPlan] {
     // the flags are checked by GeneratorsOverScan, which matched `op`
     try {
       // e.g. the `size(arr) > 0` filters inferred for a non-outer explode
-      op.transformAllExpressions {
-        case s @ Size(child, _) => s.copy(child = lengthOnly(child))
-      } match {
+      op.transformAllExpressions(lengthOnlySize) match {
         case sized @ GeneratorsOverScan(segments, generators, _) =>
           pruneThroughGeneratorsImpl(sized, segments, generators, scanRelation)(pruneScan)
         case _ => None
@@ -159,6 +157,14 @@ object SchemaPruning extends Rule[LogicalPlan] {
         None
     }
   }
+
+  private val lengthOnlySize: PartialFunction[Expression, Expression] = {
+    case s @ Size(child, _) => s.copy(child = lengthOnly(child))
+  }
+
+  /** `condition` with the `size` rewrite that [[pruneThroughGenerators]] applies to the plan. */
+  private[sql] def lengthOnlySizes(condition: Expression): Expression =
+    condition.transform(lengthOnlySize)
 
   /**
    * The size of an array only needs its length. Returns an array of the same length that reads

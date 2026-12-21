@@ -1150,8 +1150,15 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       var builderUsed = false
       SchemaPruning.pruneThroughGenerators(op, sHolder) { (scan, otherProjects, inputRootFields) =>
         builderUsed = true
-        Some(pruneScan(scan.projects, scan.filtersStayUp, scan.filtersPushDown, sHolder,
-          Some(otherProjects), inputRootFields))
+        // Compare the restored order with the filters as `pruneThroughGenerators` rewrote them.
+        val original = sHolder.originalFilterCondition
+        sHolder.originalFilterCondition = original.map(SchemaPruning.lengthOnlySizes)
+        try {
+          Some(pruneScan(scan.projects, scan.filtersStayUp, scan.filtersPushDown, sHolder,
+            Some(otherProjects), inputRootFields))
+        } finally {
+          sHolder.originalFilterCondition = original
+        }
       }.getOrElse {
         if (builderUsed) {
           val bottom = generators.last.child
@@ -1177,7 +1184,9 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       sHolder: ScanBuilderHolder,
       isSubquery: Boolean): LogicalPlan = {
     val relation = sHolder.relation
-    val pushable = (sHolder.pushedFilterExpressions ++ scan.filtersPushDown).reduceOption(And)
+    // the condition as written, if recorded, so that the new builder records it as written too
+    val pushable = sHolder.originalFilterCondition
+      .orElse((sHolder.pushedFilterExpressions ++ scan.filtersPushDown).reduceOption(And))
       .map(Filter(_, relation)).getOrElse(relation)
     // one Filter per condition, in order: combining them could evaluate a condition that an
     // earlier one would have skipped (e.g. a cast that fails under ANSI)

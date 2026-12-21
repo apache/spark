@@ -56,6 +56,7 @@ class SchemaPruningThroughGenerateV2BuilderSuite extends QueryTest with SharedSp
 
       Seq(false, true).foreach { reject =>
         withSQLConf(
+            SQLConf.NESTED_SCHEMA_PRUNING_THROUGH_GENERATE_ENABLED.key -> "true",
             SQLConf.NESTED_SCHEMA_PRUNING_THROUGH_GENERATE_REJECT_FOR_TESTING.key ->
               reject.toString) {
           NarrowOnlyParquetSource.pruneCalls.clear()
@@ -127,6 +128,36 @@ class SchemaPruningThroughGenerateV2BuilderSuite extends QueryTest with SharedSp
               checkAnswer(
                 sql("select item.a, item.c from t lateral view outer explode(items) e as item"),
                 Row(7, 21) :: Nil)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-47230: the generator path keeps the written filter order") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // `RewriteSizeOfArrayStruct` picks `t` for `size(items)`, the generator path picks `a`
+      sql("select id, if(id = 1, '5', 'bad') as s, array(named_struct('a', cast(id as int), " +
+        "'b', 2, 'c', id * 10, 't', named_struct('x', cast(1 as tinyint)))) as items " +
+        "from range(1, 3)").write.parquet(s"$path/t")
+      spark.range(1, 2).write.parquet(s"$path/ok")
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "", SQLConf.ANSI_ENABLED.key -> "true") {
+        Seq(false, true).foreach { reject =>
+          withSQLConf(
+              SQLConf.NESTED_SCHEMA_PRUNING_THROUGH_GENERATE_ENABLED.key -> "true",
+              SQLConf.NESTED_SCHEMA_PRUNING_THROUGH_GENERATE_REJECT_FOR_TESTING.key ->
+                reject.toString) {
+            withTempView("t", "ok") {
+              spark.read.parquet(s"$path/t").createOrReplaceTempView("t")
+              spark.read.parquet(s"$path/ok").createOrReplaceTempView("ok")
+              // the cast fails for s = 'bad', which the subquery guard written before it skips
+              checkAnswer(
+                sql("""select item.a, item.c from (
+                  |  select * from t where id = (select max(id) from ok) and cast(s as int) > 0
+                  |) lateral view explode(items) e as item""".stripMargin),
+                Row(1, 10) :: Nil)
             }
           }
         }

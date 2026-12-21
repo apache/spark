@@ -1915,7 +1915,9 @@ abstract class SchemaPruningSuite
    */
   protected def checkGeneratorScan(df: DataFrame, expectedSchemaCatalogStrings: String*): Unit = {
     if (prunesThroughGenerators) {
-      checkScan(df, expectedSchemaCatalogStrings: _*)
+      withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_THROUGH_GENERATE_ENABLED.key -> "true") {
+        checkScan(df, expectedSchemaCatalogStrings: _*)
+      }
     } else {
       def scanSchemata(plan: SparkPlan): Seq[StructType] = collect(plan) {
         case scan: FileSourceScanExec => scan.requiredSchema
