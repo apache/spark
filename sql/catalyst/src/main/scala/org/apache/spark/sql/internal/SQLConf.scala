@@ -8441,7 +8441,8 @@ object SQLConf {
       "a CALENDAR INTERVAL. It also applies in a cast from VARIANT to a map whose key " +
       "collation can make distinct strings equal, such as UTF8_LCASE, and in variant_get and " +
       "try_variant_get with such a map type. EXCEPTION fails the query " +
-      "when duplicate keys are detected. LAST_WIN makes the last inserted key take precedence.")
+      "when duplicate keys are detected. LAST_WIN keeps the first of the equal keys with the " +
+      "last inserted value.")
     .version("3.0.0")
     .enumConf(MapKeyDedupPolicy)
     .createWithDefault(MapKeyDedupPolicy.EXCEPTION)

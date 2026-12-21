@@ -460,4 +460,38 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
       }
     }
   }
+
+  testWithTempPath("SPARK-62948: a pushed map with collated keys keeps the planned legacy " +
+      "config") { path =>
+    // {"a":1,"A":2}, whose keys are equal under UTF8_LCASE, and {"a":3,"b":4}.
+    writeRows(path, "v struct<metadata binary, value binary, typed_value struct<" +
+      "a struct<value binary, typed_value int>>>",
+      Row(metadata(Seq("a", "A")), shreddedValue("""{"A": 2}""", Seq("a", "A")),
+        Row(Row(null, 1))),
+      Row(metadata(Seq("a", "b")), shreddedValue("""{"b": 4}""", Seq("a", "b")),
+        Row(Row(null, 3))))
+    val mapType = "map<string collate utf8_lcase, int>"
+    Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')").foreach { strict =>
+      // The query casts only the row with a field b.
+      val query = s"case when variant_get(v, '$$.b', 'int') is not null then $strict end"
+      val expected = Seq(Row(null), Row(Map("a" -> 3, "b" -> 4)))
+      withAllParquetReaders {
+        withSQLConf(
+            SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true",
+            SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+            SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+          // With the legacy config set, the map keeps duplicate keys, so the strict cast is pushed
+          // into the scan also while cast errors are deferred.
+          assert(readsMapInScan(path, query) == isPushEnabled, query)
+          val df = read(path).selectExpr(query)
+          checkAnswer(df, expected)
+          // The same plan, run again after the config changes, reads the map as it was planned,
+          // so the scan does not fail on the row that the query does not cast.
+          withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "false") {
+            checkAnswer(df, expected)
+          }
+        }
+      }
+    }
+  }
 }

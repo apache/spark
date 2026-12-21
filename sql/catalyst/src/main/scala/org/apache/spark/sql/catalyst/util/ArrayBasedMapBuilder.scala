@@ -38,10 +38,11 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 
   private val hashesKeys = ArrayBasedMapBuilder.hashesKeys(keyType)
 
-  private lazy val keyToIndex: java.util.Map[Any, Int] = if (hashesKeys) {
-    new java.util.HashMap[Any, Int]()
+  // The values are boxed, so that `putIfAbsent` returns null for an absent key, see `put`.
+  private lazy val keyToIndex: java.util.Map[Any, java.lang.Integer] = if (hashesKeys) {
+    new java.util.HashMap[Any, java.lang.Integer]()
   } else {
-    new java.util.TreeMap[Any, Int](TypeUtils.getInterpretedOrdering(keyType))
+    new java.util.TreeMap[Any, java.lang.Integer](TypeUtils.getInterpretedOrdering(keyType))
   }
 
   // TODO: specialize it
@@ -70,12 +71,15 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
     }
 
     val keyNormalized = keyNormalizer(key)
-    val index = keyToIndex.getOrDefault(keyNormalized, -1)
-    if (index == -1) {
-      if (size >= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH) {
-        throw QueryExecutionErrors.exceedMapSizeLimitError(size)
-      }
-      keyToIndex.put(keyNormalized, values.length)
+    // A new key past the size limit must not enter the index, so only a full builder looks the key
+    // up before inserting it.
+    if (size >= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH &&
+        !keyToIndex.containsKey(keyNormalized)) {
+      throw QueryExecutionErrors.exceedMapSizeLimitError(size)
+    }
+    // One lookup finds the key or inserts it.
+    val index = keyToIndex.putIfAbsent(keyNormalized, values.length)
+    if (index == null) {
       keys.append(keyNormalized)
       values.append(value)
     } else {
@@ -83,7 +87,7 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
         throw QueryExecutionErrors.duplicateMapKeyFoundError(key)
       } else if (mapKeyDedupPolicy == SQLConf.MapKeyDedupPolicy.LAST_WIN) {
         // Overwrite the previous value, as the policy is last wins.
-        values(index) = value
+        values(index.intValue()) = value
       } else {
         throw SparkException.internalError("Unknown map key dedup policy: " + mapKeyDedupPolicy)
       }
@@ -113,13 +117,16 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
   // Clearing a hash map walks its whole table, which never shrinks, so a builder reused across
   // maps would pay for the largest map it built on every later one. So once the builder has held
   // more than `ArrayBasedMapBuilder.SmallMapMinLargestSize` keys and the map just built holds
-  // less than a quarter of them, this removes only that map's keys, which `keys` lists, from the
-  // hash index instead of clearing it. The index and the buffers keep the size they grew to, so a
-  // large map after a small one does not grow them again.
+  // less than a twentieth of them, this removes only that map's keys, which `keys` lists, from
+  // the hash index instead of clearing it. Each removal looks its key up once more, in place of
+  // the lookup that `put` saves by inserting with `putIfAbsent`, and below a twentieth of the
+  // largest map the removals cost less than clearing a table sized for it. The index and the
+  // buffers keep the size they grew to, so a large map after a small one does not grow them
+  // again.
   private def reset(): Unit = {
     val mapSize = keys.size
     if (hashesKeys && largestSize > ArrayBasedMapBuilder.SmallMapMinLargestSize &&
-        mapSize < largestSize / 4) {
+        mapSize < largestSize / 20) {
       var i = 0
       while (i < mapSize) {
         keyToIndex.remove(keys(i))

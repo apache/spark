@@ -28,9 +28,11 @@ private[sql] object UpCastRule {
   /**
    * Returns true iff we can safely up-cast the `from` type to `to` type without any truncating or
    * precision lose or possible runtime failures. For example, long to int, string to int are not
-   * up-casts. One exception: a map up-cast whose key cast can merge distinct keys, e.g.
-   * MAP<BIGINT, INT> to MAP<DOUBLE, INT>, can fail at runtime on a duplicate map key under
-   * `spark.sql.mapKeyDedupPolicy`.
+   * up-casts. Some up-casts can still fail at runtime, also inside an array, map or struct: a DATE
+   * far from the epoch cast to a timestamp type, a conversion between the TIMESTAMP and
+   * TIMESTAMP_NTZ families, at any fractional-second precision, near an end of their range, and a
+   * map up-cast whose key cast can merge distinct keys, e.g. MAP<BIGINT, INT> to
+   * MAP<DOUBLE, INT>, on a duplicate map key under `spark.sql.mapKeyDedupPolicy`.
    */
   def canUpCast(from: DataType, to: DataType): Boolean = (from, to) match {
     case _ if from == to => true

@@ -31,7 +31,6 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors
 import org.apache.spark.sql.execution.RowToColumnConverter
 import org.apache.spark.sql.execution.datasources.VariantMetadata
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant._
 import org.apache.spark.types.variant.VariantUtil.Type
@@ -778,8 +777,6 @@ case object SparkShreddingUtils {
     targetType match {
       case _: VariantType => null
       case s: StructType if VariantMetadata.isVariantStruct(s) =>
-        val allowDuplicateMapKeys =
-          SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
         // Companions are identified by their `castErrorFor` metadata key. The key's value is the
         // NAME of the paired data field, so the pairing is stable across any field renaming or
         // reordering that the scan layer might apply.
@@ -825,7 +822,7 @@ case object SparkShreddingUtils {
               metadata.failOnError,
               Some(metadata.timeZoneId),
               DateTimeUtils.getZoneId(metadata.timeZoneId),
-              allowDuplicateMapKeys),
+              metadata.allowDuplicateMapKeys),
               isTopLevelUnshredded = schemaPath.isEmpty && inputSchema.isUnshredded)
             val castErrorOrdinal = companionIdxByDataName.getOrElse(f.name, -1)
             if (castErrorOrdinal >= 0) {

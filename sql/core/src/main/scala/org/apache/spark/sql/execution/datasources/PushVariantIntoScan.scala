@@ -49,10 +49,15 @@ case class VariantMetadata(
     // reordering of struct fields preserves names but may shift positions.
     castErrorFor: Option[String] = None,
     // Path parser mode captured from the originating VariantGet.
-    legacyPathBackslashAsLiteral: Boolean = false) {
+    legacyPathBackslashAsLiteral: Boolean = false,
+    // The value of `spark.sql.legacy.castMapAllowDuplicateKeys` when the extraction was pushed,
+    // which also decided whether it was pushed, see `VariantInRelation.isPushableTarget`. The
+    // reader uses it, so that both decide from one value whether a map deduplicates its keys.
+    allowDuplicateMapKeys: Boolean = false) {
   // Produce a metadata contain one key-value pair. The key is the special `METADATA_KEY`.
   // The value contains key-value pairs for `path`, `failOnError`, `timeZoneId`,
-  // `legacyPathBackslashAsLiteral`, and -- for companion fields only -- `castErrorFor`.
+  // `legacyPathBackslashAsLiteral`, `allowDuplicateMapKeys`, and -- for companion fields only --
+  // `castErrorFor`.
   def toMetadata: Metadata = {
     val inner = new MetadataBuilder()
       .putString(VariantMetadata.PATH_KEY, path)
@@ -60,6 +65,7 @@ case class VariantMetadata(
       .putString(VariantMetadata.TIME_ZONE_ID_KEY, timeZoneId)
       .putBoolean(
         VariantMetadata.LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY, legacyPathBackslashAsLiteral)
+      .putBoolean(VariantMetadata.ALLOW_DUPLICATE_MAP_KEYS_KEY, allowDuplicateMapKeys)
     castErrorFor.foreach { name =>
       inner.putString(VariantMetadata.CAST_ERROR_FOR_KEY, name)
     }
@@ -80,6 +86,7 @@ object VariantMetadata {
   val FAIL_ON_ERROR_KEY = "failOnError"
   val TIME_ZONE_ID_KEY = "timeZoneId"
   val LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY = "legacyPathBackslashAsLiteral"
+  val ALLOW_DUPLICATE_MAP_KEYS_KEY = "allowDuplicateMapKeys"
   // Optional metadata key marking a struct field as a synthetic cast-error companion. When
   // present, the value is the NAME of the paired data field in the same variant struct. We tag
   // in metadata (rather than by a field-name convention or sentinel path) so the marker can't
@@ -128,7 +135,8 @@ object VariantMetadata {
       value.getBoolean(FAIL_ON_ERROR_KEY),
       value.getString(TIME_ZONE_ID_KEY),
       castErrorFor,
-      value.getBoolean(LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY)
+      value.getBoolean(LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY),
+      value.getBoolean(ALLOW_DUPLICATE_MAP_KEYS_KEY)
     )
   }
 }
@@ -141,16 +149,20 @@ object RequestedVariantField {
   def fullVariant: RequestedVariantField =
     RequestedVariantField(VariantMetadata("$", failOnError = true, "UTC"), VariantType)
 
-  def apply(v: VariantGet): RequestedVariantField = {
+  // `allowDuplicateMapKeys` is the value of `spark.sql.legacy.castMapAllowDuplicateKeys` that
+  // decided whether the extraction is pushed, see `VariantMetadata`.
+  def apply(v: VariantGet, allowDuplicateMapKeys: Boolean): RequestedVariantField = {
     assert(v.path.foldable)
     RequestedVariantField(
       VariantMetadata(v.path.eval().toString, v.failOnError, v.timeZoneId.get,
-        legacyPathBackslashAsLiteral = v.legacyPathBackslashAsLiteral), v.dataType)
+        legacyPathBackslashAsLiteral = v.legacyPathBackslashAsLiteral,
+        allowDuplicateMapKeys = allowDuplicateMapKeys), v.dataType)
   }
 
-  def apply(c: Cast): RequestedVariantField =
+  def apply(c: Cast, allowDuplicateMapKeys: Boolean): RequestedVariantField =
     RequestedVariantField(
-      VariantMetadata("$", c.evalMode != EvalMode.TRY, c.timeZoneId.get), c.dataType)
+      VariantMetadata("$", c.evalMode != EvalMode.TRY, c.timeZoneId.get,
+        allowDuplicateMapKeys = allowDuplicateMapKeys), c.dataType)
 }
 
 // Extract a nested struct access path. Return the (root attribute id, a sequence of ordinals to
@@ -309,10 +321,10 @@ class VariantInRelation {
   def collectRequestedFields(expr: Expression): Unit = expr match {
     case v@VariantGet(StructPathToVariant(fields), path, _, _, _, _)
         if path.foldable && isPushableTarget(v.dataType, v.failOnError) =>
-      addField(fields, RequestedVariantField(v))
+      addField(fields, RequestedVariantField(v, allowDuplicateMapKeys))
     case c@Cast(StructPathToVariant(fields), _, _, _)
         if isPushableTarget(c.dataType, c.evalMode != EvalMode.TRY) =>
-      addField(fields, RequestedVariantField(c))
+      addField(fields, RequestedVariantField(c, allowDuplicateMapKeys))
     case IsNotNull(StructPath(_, _)) | IsNull(StructPath(_, _)) =>
     case StructPath(attrId, path) =>
       mapping.get(attrId) match {
@@ -369,10 +381,12 @@ class VariantInRelation {
           if path.foldable && isPushableTarget(g.dataType, g.failOnError) =>
         // Rewrite the attribute in advance, rather than depending on the last branch to rewrite it.
         // Ww need to avoid the `v@StructPathToVariant(fields)` branch to rewrite the child again.
-        accessRequestedField(fields, RequestedVariantField(g), rewriteAttribute(v))
+        accessRequestedField(
+          fields, RequestedVariantField(g, allowDuplicateMapKeys), rewriteAttribute(v))
       case c@Cast(v@StructPathToVariant(fields), _, _, _)
           if isPushableTarget(c.dataType, c.evalMode != EvalMode.TRY) =>
-        accessRequestedField(fields, RequestedVariantField(c), rewriteAttribute(v))
+        accessRequestedField(
+          fields, RequestedVariantField(c, allowDuplicateMapKeys), rewriteAttribute(v))
       case i@IsNotNull(StructPath(_, _)) => rewriteAttribute(i)
       case i@IsNull(StructPath(_, _)) => rewriteAttribute(i)
       case v@StructPathToVariant(fields) =>

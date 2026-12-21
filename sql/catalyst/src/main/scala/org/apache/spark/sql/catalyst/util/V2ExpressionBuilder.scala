@@ -222,12 +222,13 @@ class V2ExpressionBuilder(
     // Only `SpecialDatetimeValues` gives such a cast its value, so a cast left here has no V2
     // form, like `current_date()`. `build` gives a cast of 'epoch' its value first if it can.
     case c: Cast if c.specialDatetimeValue.isDefined => None
-    // A TRY up-cast holding a map cast that can fail on a duplicate key returns NULL for it, which
-    // a pushed cast would not.
+    // A cast that can apply `spark.sql.mapKeyDedupPolicy` to a map it returns, in any eval mode,
+    // e.g. MAP<BIGINT, INT> to MAP<DOUBLE, INT> or VARIANT to MAP<STRING COLLATE UTF8_LCASE, INT>,
+    // stays in Spark, as the connector form carries no dedup policy.
+    case Cast(child, dataType, _, _) if Cast.mayApplyMapKeyDedupPolicy(child.dataType, dataType) =>
+      None
     case Cast(child, dataType, _, evalMode)
-        if evalMode == EvalMode.ANSI || (Cast.canUpCast(child.dataType, dataType) &&
-          !(evalMode == EvalMode.TRY &&
-            Cast.containsMapCastThatMayFailOnDuplicateKey(child.dataType, dataType))) =>
+        if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))
     case AggregateExpression(aggregateFunction, Complete, isDistinct, None, _) =>
       generateAggregateFunc(aggregateFunction, isDistinct)
@@ -421,7 +422,7 @@ class V2ExpressionBuilder(
       }
     // An extraction into a map whose key collation lacks binary equality applies
     // `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`, which the connector form does not
-    // carry, as for a TRY up-cast holding a map cast that can fail on a duplicate key.
+    // carry, as for a cast that can apply it, see `Cast.mayApplyMapKeyDedupPolicy`.
     case v: VariantGet if v.targetType.existsRecursively {
         case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
         case _ => false

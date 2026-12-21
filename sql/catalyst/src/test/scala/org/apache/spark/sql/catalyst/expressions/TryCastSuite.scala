@@ -125,6 +125,31 @@ class TryCastSuite extends CastWithAnsiOnSuite {
     assert(Cast.canTryCast(ArrayType(structKeys, false), ArrayType(castStructKeys, false)))
   }
 
+  test("TRY_CAST typing of map casts does not depend on the map configs") {
+    // Both configs are read when the cast runs, after nullability is fixed at analysis, so the
+    // typing of a map cast that can fail on a duplicate map key, with each cast built under the
+    // setting, gives the answers of the defaults.
+    val longKeys = Literal.create(Map(1L -> 1), MapType(LongType, IntegerType, false))
+    assert(!longKeys.nullable)
+    val mapOfLongKeys = MapType(LongType, IntegerType, false)
+    val mapOfDoubleKeys = MapType(DoubleType, IntegerType, false)
+    val from = new StructType().add("m", mapOfLongKeys, nullable = false)
+    Seq(
+      ("false", "EXCEPTION"),
+      ("true", "EXCEPTION"),
+      ("false", "LAST_WIN")).foreach { case (allowDuplicates, policy) =>
+      withSQLConf(
+          SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> allowDuplicates,
+          SQLConf.MAP_KEY_DEDUP_POLICY.key -> policy) {
+        val setting = s"allowDuplicates=$allowDuplicates policy=$policy"
+        assert(cast(longKeys, mapOfDoubleKeys).nullable, setting)
+        assert(!Cast.canTryCast(from, new StructType().add("m", mapOfDoubleKeys, nullable = false)),
+          setting)
+        assert(Cast.canTryCast(from, new StructType().add("m", mapOfDoubleKeys)), setting)
+      }
+    }
+  }
+
   test("TRY_CAST of nested maps that fail on a duplicate map key") {
     val mapOfLongKeys = MapType(LongType, IntegerType, false)
     val mapOfDoubleKeys = MapType(DoubleType, IntegerType, false)

@@ -224,17 +224,18 @@ object Cast extends QueryErrorsBase {
   def canTryCast(from: DataType, to: DataType): Boolean =
     !tryCastNullsNotNullSlot(from, to) && canTryCastInternal(from, to)
 
-  // Whether TRY_CAST can put NULL in an array element, map value or struct field that is not
-  // nullable, at any depth, in one of the two cases below, where `forceNullable` does not say so,
-  // as the other modes fail instead of returning NULL; `canTryCast` rejects such a cast. TRY_CAST
-  // catches the errors of each nested cast, so a slot becomes NULL only for a failure of its own
-  // cast. This does not cover other nested casts that `forceNullable` does not flag and that TRY
+  // Whether a TRY_CAST holds one of the two casts below in an array element, map value or struct
+  // field that is not nullable, at any depth, where `forceNullable` does not say that the cast can
+  // return NULL, as the other modes fail instead; `canTryCast` rejects such a cast. Both fail with
+  // an error, which under TRY is caught only where the slot it fills can hold NULL, and otherwise
+  // reaches the nearest enclosing value that can, or the result, as the comment above `cast`
+  // says. This does not cover other nested casts that `forceNullable` does not flag and that TRY
   // turns into NULL, such as BIGINT to INT on overflow, which LEGACY wraps, or an INTERVAL SECOND
-  // to INT overflow, which fails in every other mode. The two cases:
-  // - a struct without a uri casts to a NULL FILE. A map key cannot be a FILE in any mode, see
-  //   `castsToFile`.
-  // - a map cast that fails on a duplicate map key returns NULL, see `mayFailOnDuplicateMapKey`.
-  //   A map key cannot hold a map.
+  // to INT overflow, which fails in every other mode. The two casts:
+  // - a struct cast to a FILE, which fails on a struct without a uri. A map key cannot be a FILE
+  //   in any mode, see `castsToFile`.
+  // - a map cast that can fail on a duplicate map key, see `mayFailOnDuplicateMapKey`. A map key
+  //   cannot hold a map.
   private def tryCastNullsNotNullSlot(from: DataType, to: DataType): Boolean = {
     def slotMayBeNull(from: DataType, to: DataType): Boolean =
       (from.isInstanceOf[StructType] && to.isInstanceOf[FileType]) ||
@@ -642,9 +643,12 @@ object Cast extends QueryErrorsBase {
   /**
    * Returns true iff we can safely up-cast the `from` type to `to` type without any truncating or
    * precision lose or possible runtime failures. For example, long -> int, string -> int are not
-   * up-cast. One exception: a map up-cast whose key cast can merge distinct keys, e.g.
-   * MAP<BIGINT, INT> to MAP<DOUBLE, INT>, can fail at runtime on a duplicate map key, see
-   * `containsMapCastThatMayFailOnDuplicateKey`.
+   * up-cast. Some up-casts can still fail at runtime, also inside an array, map or struct: a DATE
+   * far from the epoch cast to a timestamp type, a conversion between the TIMESTAMP and
+   * TIMESTAMP_NTZ families, at any fractional-second precision, near an end of their range, see
+   * `tryUpCastCanOverflow`, and a map up-cast whose key cast can merge distinct keys, e.g.
+   * MAP<BIGINT, INT> to MAP<DOUBLE, INT>, on a duplicate map key under
+   * `spark.sql.mapKeyDedupPolicy`, see `containsMapCastThatMayFailOnDuplicateKey`.
    */
   def canUpCast(from: DataType, to: DataType): Boolean = UpCastRule.canUpCast(from, to)
 
@@ -931,8 +935,8 @@ object Cast extends QueryErrorsBase {
    * key, as its keys need deduplication, see `mapKeyCastNeedsDeduplication`. TRY_CAST returns NULL
    * for such a failure, also when the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to
    * MAP<DOUBLE, INT>. A nested map that fails becomes NULL in its own array element, map value or
-   * struct field, as TRY_CAST catches the errors of each nested cast, so this does not look inside
-   * `from`. This does not read the configs that make the cast keep duplicate keys or the last
+   * struct field, as `canTryCast` rejects such a map cast in one that is not nullable, so this
+   * does not look inside `from`. This does not read the configs that make the cast keep duplicate keys or the last
    * entry, as they are read when the cast runs, after nullability is fixed at analysis.
    */
   private[sql] def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean =
@@ -960,6 +964,33 @@ object Cast extends QueryErrorsBase {
         }
       case _ => false
     })
+
+  /**
+   * Returns whether a cast of `from` to `to` can apply `spark.sql.mapKeyDedupPolicy` to a map it
+   * returns, in any eval mode: it holds a map cast that can fail on a duplicate map key, see
+   * `containsMapCastThatMayFailOnDuplicateKey`, or it casts a VARIANT, itself or in an array
+   * element, map value or struct field at any depth, to a type holding a map whose keys
+   * `VariantGet.deduplicatesMapKeys`. Like `mayFailOnDuplicateMapKey`, this decides from the types
+   * alone and does not read `spark.sql.legacy.castMapAllowDuplicateKeys`.
+   */
+  private[sql] def mayApplyMapKeyDedupPolicy(from: DataType, to: DataType): Boolean =
+    containsMapCastThatMayFailOnDuplicateKey(from, to) || castsVariantToDedupMap(from, to)
+
+  private def castsVariantToDedupMap(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (VariantType, _) => to.existsRecursively {
+      case m: MapType => variant.VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
+      case _ => false
+    }
+    case (ArrayType(fromType, _), ArrayType(toType, _)) => castsVariantToDedupMap(fromType, toType)
+    // A map key cannot hold a VARIANT.
+    case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
+      castsVariantToDedupMap(fromValue, toValue)
+    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+      fromFields.zip(toFields).exists { case (fromField, toField) =>
+        castsVariantToDedupMap(fromField.dataType, toField.dataType)
+      }
+    case _ => false
+  }
 
   // A cast from VARIANT returns NULL for a struct field whose key is missing, and for an array
   // element or map value whose JSON value is null, unless that element or value is itself a

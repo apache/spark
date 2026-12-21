@@ -345,39 +345,61 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     }
   }
 
-  test("TRY_CAST of a map up-cast that can fail on a duplicate key is not translated") {
-    // BIGINT to DOUBLE is an up-cast, but it can merge map keys, e.g. 2^53 and 2^53 + 1, and
-    // TRY_CAST returns NULL for such a map where a pushed cast would not.
+  private def isNullOfCast(
+      child: Expression, to: DataType, evalMode: EvalMode.Value): Option[V2Expression] =
+    new V2ExpressionBuilder(IsNull(Cast(child, to, None, evalMode)), true).build()
+
+  private def isNullOfV2Cast(column: String, from: DataType, to: DataType): Option[V2Expression] =
+    Some(new Predicate("IS_NULL",
+      Array[V2Expression](new V2Cast(FieldReference(column), from, to))))
+
+  test("A map cast that applies the map key dedup policy is not translated") {
+    // BIGINT to DOUBLE is an up-cast, but it can merge map keys, e.g. 2^53 and 2^53 + 1, so in
+    // every eval mode the cast applies spark.sql.mapKeyDedupPolicy, which a pushed cast does not
+    // carry.
     val longKeys = MapType(LongType, IntegerType)
     val doubleKeys = MapType(DoubleType, IntegerType)
     val m = AttributeReference("m", longKeys)()
-    val struct = AttributeReference("s", new StructType().add("m", longKeys))()
-    def isNullOfCast(
-        child: Expression, to: DataType, evalMode: EvalMode.Value): Option[V2Expression] =
-      new V2ExpressionBuilder(IsNull(Cast(child, to, None, evalMode)), true).build()
-    def isNullOfV2Cast(column: String, from: DataType, to: DataType): Option[V2Expression] = Some(
-      new Predicate("IS_NULL", Array[V2Expression](new V2Cast(FieldReference(column), from, to))))
-    assert(isNullOfCast(m, doubleKeys, EvalMode.TRY).isEmpty)
-    assert(isNullOfCast(struct, new StructType().add("m", doubleKeys), EvalMode.TRY).isEmpty)
-    // The ANSI cast fails on such a map, as a pushed cast does.
-    assert(isNullOfCast(m, doubleKeys, EvalMode.ANSI) ==
-      isNullOfV2Cast("m", longKeys, doubleKeys))
-    // Also for such a map in an array element or a map value.
-    Seq(
-      ArrayType(longKeys) -> ArrayType(doubleKeys),
-      MapType(IntegerType, longKeys) -> MapType(IntegerType, doubleKeys)).foreach {
-      case (from, to) =>
-        val nested = AttributeReference("n", from)()
-        assert(Cast.canUpCast(from, to), from.sql)
-        assert(isNullOfCast(nested, to, EvalMode.TRY).isEmpty, from.sql)
-        assert(isNullOfCast(nested, to, EvalMode.ANSI) == isNullOfV2Cast("n", from, to), from.sql)
+    Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY).foreach { evalMode =>
+      assert(isNullOfCast(m, doubleKeys, evalMode).isEmpty, evalMode)
+      // Also for such a map in a struct field, an array element or a map value.
+      Seq(
+        new StructType().add("m", longKeys) -> new StructType().add("m", doubleKeys),
+        ArrayType(longKeys) -> ArrayType(doubleKeys),
+        MapType(IntegerType, longKeys) -> MapType(IntegerType, doubleKeys)).foreach {
+        case (from, to) =>
+          val nested = AttributeReference("n", from)()
+          assert(Cast.canUpCast(from, to), from.sql)
+          assert(isNullOfCast(nested, to, evalMode).isEmpty, s"${from.sql} $evalMode")
+      }
     }
-    // TRY up-casts that can not fail on a duplicate key keep their translation.
+    // Casts that can not fail on a duplicate key keep their translation.
     val intKeys = MapType(IntegerType, IntegerType)
     val i = AttributeReference("i", intKeys)()
-    assert(isNullOfCast(i, longKeys, EvalMode.TRY) == isNullOfV2Cast("i", intKeys, longKeys))
     val c = AttributeReference("c", IntegerType)()
-    assert(isNullOfCast(c, LongType, EvalMode.TRY) == isNullOfV2Cast("c", IntegerType, LongType))
+    Seq(EvalMode.ANSI, EvalMode.LEGACY, EvalMode.TRY).foreach { evalMode =>
+      assert(isNullOfCast(i, longKeys, evalMode) == isNullOfV2Cast("i", intKeys, longKeys),
+        evalMode)
+      assert(isNullOfCast(c, LongType, evalMode) == isNullOfV2Cast("c", IntegerType, LongType),
+        evalMode)
+    }
+  }
+
+  test("A cast of a VARIANT into a map with collated keys is not translated") {
+    // Such a cast applies spark.sql.mapKeyDedupPolicy to field names that are equal under the
+    // collation, as variant_get does, which a pushed cast does not carry.
+    val v = AttributeReference("v", VariantType)()
+    val lcaseKeys = MapType(StringType("UTF8_LCASE"), IntegerType)
+    Seq(lcaseKeys, ArrayType(lcaseKeys), new StructType().add("m", lcaseKeys)).foreach { to =>
+      assert(isNullOfCast(v, to, EvalMode.ANSI).isEmpty, to.sql)
+    }
+    // Also for a VARIANT in a struct field.
+    val s = AttributeReference("s", new StructType().add("v", VariantType))()
+    assert(isNullOfCast(s, new StructType().add("v", lcaseKeys), EvalMode.ANSI).isEmpty)
+    // A cast of a VARIANT into a map whose keys have binary equality keeps its translation.
+    val plainKeys = MapType(StringType, IntegerType)
+    assert(isNullOfCast(v, plainKeys, EvalMode.ANSI) ==
+      isNullOfV2Cast("v", VariantType, plainKeys))
   }
 
   test("SPARK-36644: Push down boolean column filter") {
