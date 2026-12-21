@@ -214,6 +214,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.STREAMING_JOIN_LEGACY_EVICT_BY_EVENT_TIME.key).contains("false"))
   }
 
+  test("SPARK-63143: old checkpoints keep removing streaming limits by the max rows") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63143: new checkpoints keep streaming limits") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_REMOVE_STREAMING_LIMIT_BY_MAX_ROWS.key).contains("false"))
+  }
+
   test("SPARK-62246: old checkpoints keep both key columns of a DataFrame ASOF join") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
