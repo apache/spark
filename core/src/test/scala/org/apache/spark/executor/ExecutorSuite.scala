@@ -377,9 +377,15 @@ class ExecutorSuite extends SparkFunSuite
   }
 
   test("executor source accumulates disk spill write time across tasks in nanoseconds") {
-    sc = new SparkContext("local", "executor suite test")
-    val source = sc.env.metricsSystem.getSourcesByName("executor").head
-    val counter = source.metricRegistry.getCounters.get("diskSpillWriteTime")
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("executor disk spill write time test")
+    sc = new SparkContext(conf)
+
+    val sources = sc.env.metricsSystem.getSourcesByName("executor")
+    assert(sources.size === 1)
+    val counter = sources.head.metricRegistry.getCounters.get("diskSpillWriteTime")
+    assert(counter != null, "diskSpillWriteTime counter was not registered")
     assert(counter.getCount === 0L)
 
     sc.parallelize(Seq(123L, 456L), 2).foreach { nanos =>
