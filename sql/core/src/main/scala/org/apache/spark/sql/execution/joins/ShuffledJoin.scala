@@ -367,8 +367,8 @@ trait ShuffledJoin extends JoinCodegenSupport {
     lazy val rightInputs = keyedInputs(rightMembers, right.outputSet, rightDist)
     if (leftInputs.isEmpty || rightInputs.isEmpty) return Nil
     // All grouped members on each side share a layout, so compare the partition keys once.
-    val leftLayout = leftInputs.head.spec.partitioning.layout
-    val rightLayout = rightInputs.head.spec.partitioning.layout
+    val leftLayout = leftInputs.head.layout
+    val rightLayout = rightInputs.head.layout
     if (!leftLayout.isAlignedWith(rightLayout)) return Nil
     // FULL OUTER retains unmatched rows, including undeclared keys from either side.
     val layout = leftLayout.copy(
@@ -392,7 +392,9 @@ trait ShuffledJoin extends JoinCodegenSupport {
 }
 
 object ShuffledJoin {
-  private case class KeyedInput(spec: KeyedShuffleSpec, attributes: Seq[Attribute])
+  private case class KeyedInput(spec: KeyedShuffleSpec, attributes: Seq[Attribute]) {
+    def layout: KeyLayout = spec.partitioning.layout
+  }
 
   /**
    * Whether replicating the right side over splits of the left cannot change the result. The
