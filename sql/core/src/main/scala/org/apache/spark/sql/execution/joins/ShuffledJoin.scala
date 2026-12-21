@@ -210,8 +210,8 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * A null-aware side may have spread its NULL-keyed rows, and each of those has a NULL in its
    * coalesced key, so the output is null-aware whenever either side is.
    *
-   * Every sound pair of the children's members is reported, each in the two argument orders of
-   * `coalescedKeys`, in a `PartitioningCollection`.
+   * Report each sound pair of child partitionings in two orders, with all coalesced keys
+   * left first or all right first.
    */
   private lazy val fullOuterOutputPartitioning: Partitioning = {
     val leftPartitioning = left.outputPartitioning
@@ -250,6 +250,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
       leftDist: ClusteredDistribution,
       rightPartitioning: HashPartitioningLike,
       rightDist: ClusteredDistribution): Seq[Partitioning] = {
+
     // Compatibility pairs the i-th expressions of the two sides by join key position, and for a
     // coalesced pair also requires the same reducer boundaries.
     val compatible = leftPartitioning.createShuffleSpec(leftDist)
@@ -264,21 +265,13 @@ trait ShuffledJoin extends JoinCodegenSupport {
       case _ => return Nil
     }
     val keyPairs = leftPartitioning.expressions.zip(rightPartitioning.expressions)
-    coalescedKeys(keyPairs).map { keys =>
+    val coalesced = coalescedKeyPairs(keyPairs)
+    if (coalesced.isEmpty) return Nil
+
+    val (leftFirst, rightFirst) = coalesced.unzip
+    Seq(leftFirst, rightFirst).map { keys =>
       candidatePartitioning.withNewChildren(keys).asInstanceOf[Partitioning]
     }
-  }
-
-  /**
-   * Report only the two uniform partitionings, with every key left first or every key
-   * right first.
-   */
-  protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
-    val pairs = coalescedKeyPairs(keyPairs)
-    if (pairs.isEmpty) return Nil
-
-    val (leftFirst, rightFirst) = pairs.unzip
-    Seq(leftFirst, rightFirst)
   }
 
   /**
