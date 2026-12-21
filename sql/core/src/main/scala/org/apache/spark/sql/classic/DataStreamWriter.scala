@@ -157,7 +157,8 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
     // on analyzer to resolve it. Directly lookup only for temp view to provide clearer message.
     // TODO (SPARK-27484): we should add the writing node before the plan is analyzed.
     if (ds.sparkSession.sessionState.catalog.isTempView(originalMultipartIdentifier)) {
-      throw QueryCompilationErrors.tempViewNotSupportStreamingWriteError(tableName)
+      throw QueryCompilationErrors.writeIntoTempViewNotAllowedError(
+        originalMultipartIdentifier.quoted)
     }
 
     if (!catalog.asTableCatalog.tableExists(identifier)) {
@@ -198,12 +199,12 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
 
     def writeToV1Table(table: CatalogTable): StreamingQuery = {
       if (table.isViewLike) {
-        throw QueryCompilationErrors.streamingIntoViewNotSupportedError(tableName)
+        throw QueryCompilationErrors.writeIntoViewNotAllowedError(table.fullIdent)
       }
       require(table.provider.isDefined)
       if (source != table.provider.get) {
-        throw QueryCompilationErrors.inputSourceDiffersFromDataSourceProviderError(
-          source, tableName, table)
+        throw QueryCompilationErrors.mismatchedTableFormatError(
+          table.fullIdent, table.provider.get, source)
       }
       // Like a batch append, the specified partitioning should match that of the table. An empty
       // `partitionBy()` is the same as no `partitionBy`, which is all Spark Connect can send.
@@ -213,7 +214,7 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
           table.qualifiedName, table.schema.map(_.name), cols, resolver)
         if (specifiedPartCols != table.partitionColumnNames) {
           throw QueryCompilationErrors.mismatchedTablePartitionColumnError(
-            table.qualifiedName, specifiedPartCols, table.partitionColumnNames.mkString(", "))
+            table.fullIdent, specifiedPartCols, table.partitionColumnNames)
         }
       }
       format(table.provider.get).startInternal(
@@ -228,7 +229,8 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
         writeToV1Table(t.v1Table)
       case t: V1Table =>
         writeToV1Table(t.v1Table)
-      case t => throw QueryCompilationErrors.tableNotSupportStreamingWriteError(tableName, t)
+      case _ => throw QueryCompilationErrors.unsupportedTableOperationError(
+        catalog, identifier, "streaming write")
     }
   }
 

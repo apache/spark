@@ -261,14 +261,16 @@ class MemorySinkSuite extends StreamTest with BeforeAndAfter {
   }
 
   test("error when no name is specified") {
-    val error = intercept[AnalysisException] {
-      val input = MemoryStream[Int]
-      val query = input.toDF().writeStream
+    checkError(
+      exception = intercept[AnalysisException] {
+        val input = MemoryStream[Int]
+        input.toDF().writeStream
           .format("memory")
           .start()
-    }
-
-    assert(error.message contains "queryName must be specified")
+      },
+      condition = "MEMORY_SINK_QUERY_NAME_MISSING",
+      sqlState = "42601",
+      parameters = Map.empty[String, String])
   }
 
   test("error if attempting to resume specific checkpoint") {

@@ -2500,19 +2500,21 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   test("SPARK-58968: a transform position is kept when its reference is a cluster key") {
-    // `positionsCoveringClusterKeys` keeps a position two ways. The other tests all keep plain
+    // `positionsCoveringClusterKeys` keeps a position three ways. The other tests all keep plain
     // attributes, which the expression-level test matches on its own, so this is the one that
-    // turns on the reference-level test: `bucket(4, a)` is not a cluster key, its reference `a` is.
+    // turns on the reference-level test: `bucket(4, exprA + 1)` is not a cluster key, and neither
+    // is its argument `exprA + 1`, but its reference `exprA` is.
     //
-    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch requires
-    // every expression to have a single reference, so a kept expression is a function of one
-    // cluster key, and coalescing on the projected keys cannot separate rows sharing that key.
+    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch keeps
+    // only a position whose expression is a function of the cluster keys (see
+    // `isFunctionOfClusterKeys`), so coalescing on the projected keys cannot separate rows
+    // sharing a key.
     //
     // Two of the three buckets carry the same value, so projecting to position 0 merges them,
     // which is what keeps this out of the needs-no-node case.
     val child = new DummySparkPlanWithBatchScanChild(
       outputPartitioning = KeyedPartitioning(
-        Seq(bucket(4, exprA), exprB),
+        Seq(bucket(4, Add(exprA, Literal(1))), exprB),
         Seq(InternalRow(1, 10), InternalRow(1, 20), InternalRow(2, 30))))
     val parent = parentRequiring(child, ClusteredDistribution(Seq(exprA)))
 
@@ -3639,6 +3641,98 @@ class EnsureRequirementsSuite extends SharedSparkSession {
         "a key that already equals the other side's must not be re-keyed")
       assert(ValidateRequirements.validate(planned),
         "the planned tree has to satisfy its requirements")
+    }
+  }
+
+  /**
+   * The shuffles `EnsureRequirements` plans for a join of two sides partitioned by functions that
+   * share a canonical name and a bucket count, so `isSameFunction` holds, with result types that
+   * differ, `BIGINT` and `INT`, so the two sides' keys cannot be read as they stand. The `BIGINT`
+   * side has a reducer that casts its keys onto the `INT` side's. The `INT` side implements no
+   * reducer back, or answers `null` with `answersNull`.
+   */
+  private def sameNameTwoResultTypesShuffles(answersNull: Boolean, longSideFirst: Boolean): Int = {
+    val castingBucket = new ScalarFunction[Long] with ReducibleFunction[Long, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Long =
+        Math.floorMod(input.getLong(1), input.getInt(0).toLong)
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[Long, Int] = new Reducer[Long, Int] {
+        override def reduce(bucket: Long): Int = bucket.toInt
+        override def resultType(): DataType = IntegerType
+      }
+    }
+    val intBucket = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Int =
+        Math.floorMod(input.getLong(1), input.getInt(0))
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[Int, Int] =
+        if (answersNull) null else throw new UnsupportedOperationException()
+    }
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", LongType)()
+    val longSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(castingBucket, Seq(a), Some(4))),
+      Seq(InternalRow(0L), InternalRow(1L), InternalRow(2L))))
+    val intSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(intBucket, Seq(b), Some(4))),
+      Seq(InternalRow(0), InternalRow(1))))
+    val smj =
+      if (longSideFirst) SortMergeJoinExec(Seq(a), Seq(b), Inner, None, longSide, intSide)
+      else SortMergeJoinExec(Seq(b), Seq(a), Inner, None, intSide, longSide)
+    EnsureRequirements.apply(smj).collect { case s: ShuffleExchangeExec => s }.size
+  }
+
+  test("SPARK-62858: a same-function pair of two result types shuffles without a usable reducer") {
+    // When the `INT` side implements no reducer, Spark cannot tell the cast from a two-sided
+    // reducer, so it does not use it, `isCompatible` refuses the pair, and both sides shuffle. When
+    // the `INT` side answers `null`, the reducer is one-sided and the `BIGINT` side is reduced.
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      Seq(true, false).foreach { longSideFirst =>
+        assert(sameNameTwoResultTypesShuffles(answersNull = false, longSideFirst) == 2,
+          s"no usable reducer, long side first: $longSideFirst")
+        assert(sameNameTwoResultTypesShuffles(answersNull = true, longSideFirst) == 0,
+          s"a one-sided reducer, long side first: $longSideFirst")
+      }
+    }
+  }
+
+  test("SPARK-62877: a same-function pair of two result types shuffles when nothing reduces") {
+    // Without compatible transforms, or under partial clustering, nothing reduces the keys, so the
+    // pair is read as it stands only if its result types compare alike. These differ, so both sides
+    // shuffle, whatever the `INT` side answers, rather than failing with
+    // STORAGE_PARTITION_JOIN_INCOMPATIBLE_REDUCED_TYPES.
+    Seq(
+      "no compatible transforms" -> Seq(
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "false",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false"),
+      "partial clustering" -> Seq(
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true")
+    ).foreach { case (mode, confs) =>
+      withSQLConf((Seq(
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true") ++ confs): _*) {
+        for (answersNull <- Seq(false, true); longSideFirst <- Seq(true, false)) {
+          assert(sameNameTwoResultTypesShuffles(answersNull, longSideFirst) == 2,
+            s"$mode, answers null: $answersNull, long side first: $longSideFirst")
+        }
+      }
     }
   }
 

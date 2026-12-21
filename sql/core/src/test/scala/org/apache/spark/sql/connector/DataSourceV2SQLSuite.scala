@@ -421,10 +421,9 @@ class DataSourceV2SQLSuiteV1Filter
       sql(s"CREATE TABLE $t (d struct<a: INT, b: INT>) USING foo")
       checkError(
         exception = analysisException(s"describe $t d.a"),
-        condition = "_LEGACY_ERROR_TEMP_1060",
-        parameters = Map(
-          "command" -> "DESC TABLE COLUMN",
-          "column" -> "d.a"))
+        condition = "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`d`.`a`"))
     }
   }
 
@@ -574,14 +573,32 @@ class DataSourceV2SQLSuiteV1Filter
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id int, value interval) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`value`", "columnType" -> "\"INTERVAL\""))
 
       checkError(
         exception = analysisException(
           s"$action TABLE table_name (id array<interval>) USING $v2Format"),
-        condition = "_LEGACY_ERROR_TEMP_1183",
-        parameters = Map.empty)
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`id`", "columnType" -> "\"ARRAY<INTERVAL>\""))
+    }
+  }
+
+  test("CreateTable/ReplaceTable: PARTITIONED BY, CLUSTERED BY and CLUSTER BY need a schema") {
+    Seq(
+      "PARTITIONED BY (id)" -> "SPECIFY_PARTITION_IS_NOT_ALLOWED",
+      "CLUSTERED BY (id) INTO 4 BUCKETS" -> "SPECIFY_BUCKETING_IS_NOT_ALLOWED",
+      "CLUSTER BY (id)" -> "SPECIFY_CLUSTER_BY_IS_NOT_ALLOWED"
+    ).foreach { case (clause, condition) =>
+      Seq("CREATE", "REPLACE").foreach { action =>
+        checkError(
+          exception = analysisException(s"$action TABLE table_name USING $v2Format $clause"),
+          condition = condition,
+          sqlState = "42601",
+          parameters = Map.empty[String, String])
+      }
     }
   }
 
@@ -591,14 +608,20 @@ class DataSourceV2SQLSuiteV1Filter
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select interval 1 day"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`INTERVAL '1 days'`",
+            "columnType" -> "\"INTERVAL\""))
 
         checkError(
           exception = analysisException(
             s"$action TABLE table_name USING $v2Format as select array(interval 1 day)"),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty)
+          condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+          sqlState = "0A000",
+          parameters = Map(
+            "columnName" -> "`array(INTERVAL '1 days')`",
+            "columnType" -> "\"ARRAY<INTERVAL>\""))
       }
     }
   }
@@ -3152,14 +3175,89 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62892: UPDATE and MERGE INTO TABLE: v1 table with a CHAR column") {
+    withTable("tbl") {
+      sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("UPDATE tbl SET id = 1")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "UPDATE TABLE"))
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          sql("MERGE INTO tbl USING source ON tbl.id = source.id WHEN MATCHED THEN DELETE")
+        },
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`tbl`",
+          "operation" -> "MERGE INTO TABLE"))
+    }
+  }
+
+  test("SPARK-62892: UPDATE TABLE: view renaming a column of a table with a CHAR column") {
+    withTable("tbl") {
+      withTempView("v") {
+        sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+        sql("CREATE TEMPORARY VIEW v AS SELECT id AS pk, c FROM tbl")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("UPDATE v SET pk = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map("tableName" -> "`unknown`", "operation" -> "UPDATE TABLE"))
+      }
+    }
+  }
+
+  test("SPARK-62892: UPDATE TABLE: view computing or reordering columns of a table with a " +
+    "CHAR column") {
+    withTable("tbl") {
+      withTempView("v1", "v2") {
+        sql("CREATE TABLE tbl (id bigint, c char(3)) USING parquet")
+        sql("CREATE TEMPORARY VIEW v1 AS SELECT id + 1 AS id, c FROM tbl")
+        sql("CREATE TEMPORARY VIEW v2 AS SELECT c, id FROM tbl")
+        Seq("v1", "v2").foreach { v =>
+          checkError(
+            exception = intercept[SparkUnsupportedOperationException] {
+              sql(s"UPDATE $v SET id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map("tableName" -> "`unknown`", "operation" -> "UPDATE TABLE"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62892: UPDATE TABLE: v1 table with a CHAR column in a nested namespace") {
+    withSQLConf("spark.sql.catalog.relcat" -> classOf[InMemoryRelationCatalog].getName) {
+      withTable("relcat.ns1.ns2.tbl") {
+        sql("CREATE TABLE relcat.ns1.ns2.tbl (id bigint, c char(3)) USING parquet")
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException] {
+            sql("UPDATE relcat.ns1.ns2.tbl SET id = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`relcat`.`ns1`.`ns2`.`tbl`",
+            "operation" -> "UPDATE TABLE"))
+      }
+    }
+  }
+
   test("rename table by ALTER VIEW") {
     withTable("testcat.ns1.new") {
       sql("CREATE TABLE testcat.ns1.ns2.old USING foo AS SELECT id, data FROM source")
       checkAnswer(sql("SHOW TABLES FROM testcat.ns1.ns2"), Seq(Row("ns1.ns2", "old", false)))
       checkError(
         exception = analysisException("ALTER VIEW testcat.ns1.ns2.old RENAME TO ns1.new"),
-        condition = "_LEGACY_ERROR_TEMP_1123",
-        parameters = Map.empty)
+        condition = "EXPECT_VIEW_NOT_TABLE.USE_ALTER_TABLE",
+        parameters = Map(
+          "operation" -> "ALTER VIEW",
+          "tableName" -> "`testcat`.`ns1`.`ns2`.`old`"),
+        sqlState = "42809")
     }
   }
 
@@ -4599,6 +4697,25 @@ class DataSourceV2SQLSuiteV1Filter
         },
         condition = "INVALID_TIME_TRAVEL_SPEC")
 
+      // A timestamp that reads a file is rejected, as the analyzer reads no file, and the file
+      // is not looked up or opened.
+      withSQLConf(FileTypeDriverAccessFileSystem.conf) {
+        FileTypeDriverAccessFileSystem.clear()
+        val missing = FileTypeDriverAccessFileSystem.uriOf(new java.io.File("/no/such/dir/ts.txt"))
+        val file = s"CAST(named_struct('uri', '$missing', 'offset', CAST(NULL AS BIGINT), " +
+          "'size', CAST(NULL AS BIGINT), 'content_type', CAST(NULL AS STRING), " +
+          "'checksum', CAST(NULL AS STRING)) AS FILE)"
+        val query = s"SELECT * FROM t TIMESTAMP AS OF CAST($file AS STRING)"
+        val e = analysisException(query)
+        assert(e.getCondition === "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE")
+        // EXPLAIN reports a planning error in its output instead of throwing it.
+        val explain = sql(s"EXPLAIN $query").collect().map(_.getString(0)).mkString("\n")
+        assert(explain.contains("Error occurred during query planning"))
+        assert(explain.contains("INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE"))
+        assert(FileTypeDriverAccessFileSystem.driverAccesses.isEmpty)
+        FileTypeDriverAccessFileSystem.clear()
+      }
+
       checkError(
         exception = analysisException("SELECT * FROM t TIMESTAMP AS OF current_user()"),
         condition = "INVALID_TIME_TRAVEL_TIMESTAMP_EXPR.UNEVALUABLE",
@@ -5557,6 +5674,65 @@ class DataSourceV2SQLSuiteV1Filter
       "spark.sql.catalog.testcat3" -> classOf[V2CatalogSupportBuiltinDataSource].getName) {
       withTempPath { path =>
         checkCTAS(table2.toString, path.getAbsolutePath)
+      }
+    }
+  }
+
+  test("DELETE FROM a v2 table that supports truncation but not deletes") {
+    withSQLConf(
+      "spark.sql.catalog.truncate_only" -> classOf[InMemoryTruncatableOnlyTableCatalog].getName) {
+      withTable("truncate_only.ns.t") {
+        sql("CREATE TABLE truncate_only.ns.t (id INT) USING foo")
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql("DELETE FROM truncate_only.ns.t WHERE id = 1")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          sqlState = "0A000",
+          parameters = Map("tableName" -> "`truncate_only`.`ns`.`t`", "operation" -> "deletes"))
+      }
+    }
+  }
+
+  test("TRUNCATE TABLE on a v2 table that does not support truncation") {
+    withSQLConf(
+      "spark.sql.catalog.testcat3" -> classOf[V2CatalogSupportBuiltinDataSource].getName) {
+      withTempPath { path =>
+        withTable("testcat3.default.t") {
+          sql(s"CREATE TABLE testcat3.default.t (id INT) USING PARQUET LOCATION '$path'")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("TRUNCATE TABLE testcat3.default.t")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            sqlState = "0A000",
+            parameters = Map(
+              "tableName" -> "`default`.`t`",
+              "operation" -> "truncates"))
+        }
+      }
+    }
+  }
+
+  test("DELETE FROM a file source table whose name is not an identifier") {
+    withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      withTempDir { dir =>
+        // The name of a file source table holds its paths, which need not parse as an identifier.
+        val path = dir.getCanonicalPath + "/data..parquet"
+        spark.range(3).write.parquet(path)
+        withTempView("v") {
+          spark.read.parquet(path).createOrReplaceTempView("v")
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("DELETE FROM v WHERE id = 1")
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            sqlState = Some("0A000"),
+            parameters = Map(
+              "tableName" -> "`parquet .*/data\\.\\.parquet`",
+              "operation" -> "deletes"),
+            matchPVals = true)
+        }
       }
     }
   }
