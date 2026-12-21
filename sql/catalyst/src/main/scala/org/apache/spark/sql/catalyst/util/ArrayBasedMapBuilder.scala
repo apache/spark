@@ -115,17 +115,16 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
   }
 
   // Clearing a hash map walks its whole table, which never shrinks, so a builder reused across
-  // maps would pay for the largest map it built on every later one. So once the builder has held
-  // more than `ArrayBasedMapBuilder.SmallMapMinLargestSize` keys and the map just built holds
-  // less than a twentieth of them, this removes only that map's keys, which `keys` lists, from
-  // the hash index instead of clearing it. Each removal looks its key up once more, in place of
-  // the lookup that `put` saves by inserting with `putIfAbsent`, so such a map costs less than
-  // looking each key up twice and clearing the index. The index and the buffers keep the size
-  // they grew to, so a large map after a small one does not grow them again.
+  // maps would pay for the largest map it built on every later one. So when the map just built
+  // holds less than a twentieth of the most keys the builder has held, this removes only that
+  // map's keys, which `keys` lists, from the hash index instead of clearing it. Each removal looks
+  // its key up once more, in place of the lookup that `put` saves by inserting with
+  // `putIfAbsent`, so such a map costs less than looking each key up twice and clearing the
+  // index. The index and the buffers keep the size they grew to, so a large map after a small one
+  // does not grow them again.
   private def reset(): Unit = {
     val mapSize = keys.size
-    if (hashesKeys && largestSize > ArrayBasedMapBuilder.SmallMapMinLargestSize &&
-        mapSize < largestSize / 20) {
+    if (hashesKeys && mapSize < largestSize / 20) {
       var i = 0
       while (i < mapSize) {
         keyToIndex.remove(keys(i))
@@ -184,9 +183,6 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 }
 
 object ArrayBasedMapBuilder {
-  // See `reset`: a builder that has held at most this many keys clears its whole key index.
-  private val SmallMapMinLargestSize = 128
-
   // Whether the builder finds duplicate keys of `keyType` by hashing; otherwise it orders them.
   private def hashesKeys(keyType: DataType): Boolean = keyType match {
     // StringType binary equality support implies hashing support

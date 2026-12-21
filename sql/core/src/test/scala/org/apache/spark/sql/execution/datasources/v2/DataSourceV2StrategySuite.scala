@@ -393,11 +393,20 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     Seq(lcaseKeys, ArrayType(lcaseKeys), new StructType().add("m", lcaseKeys)).foreach { to =>
       assert(isNullOfCast(v, to, EvalMode.ANSI).isEmpty, to.sql)
     }
-    // Also for a VARIANT in a struct field.
-    val s = AttributeReference("s", new StructType().add("v", VariantType))()
-    assert(isNullOfCast(s, new StructType().add("v", lcaseKeys), EvalMode.ANSI).isEmpty)
-    // A cast of a VARIANT into a map whose keys have binary equality keeps its translation.
+    // Also for a VARIANT in a struct field, an array element or a map value.
     val plainKeys = MapType(StringType, IntegerType)
+    Seq[(DataType, DataType => DataType)](
+      new StructType().add("v", VariantType) -> (m => new StructType().add("v", m)),
+      ArrayType(VariantType) -> (m => ArrayType(m)),
+      MapType(IntegerType, VariantType) -> (m => MapType(IntegerType, m))).foreach {
+      case (from, toWith) =>
+        val nested = AttributeReference("n", from)()
+        assert(isNullOfCast(nested, toWith(lcaseKeys), EvalMode.ANSI).isEmpty, from.sql)
+        // With keys of binary equality, the same cast keeps its translation.
+        assert(isNullOfCast(nested, toWith(plainKeys), EvalMode.ANSI) ==
+          isNullOfV2Cast("n", from, toWith(plainKeys)), from.sql)
+    }
+    // A cast of a VARIANT into a map whose keys have binary equality keeps its translation.
     assert(isNullOfCast(v, plainKeys, EvalMode.ANSI) ==
       isNullOfV2Cast("v", VariantType, plainKeys))
   }
@@ -1096,6 +1105,56 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       val expected = new Predicate("IS_NULL", Array[V2Expression](
         new V2VariantGet(FieldReference("v"), "$", targetType, false, "UTC")))
       assert(isNullOfGet(targetType, failOnError = false) == Some(expected), targetType.sql)
+    }
+  }
+
+  test("A variant extraction into a map with collated keys is not offered to a DSv2 scan") {
+    // Spark applies spark.sql.mapKeyDedupPolicy to field names that are equal under the
+    // collation, see `VariantGet.buildMap`, which a pushed extraction does not carry.
+    val lcaseKeys = MapType(StringType("UTF8_LCASE"), IntegerType)
+    val dedupTargets = Seq[DataType](
+      lcaseKeys,
+      ArrayType(lcaseKeys),
+      new StructType().add("m", lcaseKeys),
+      MapType(StringType, lcaseKeys))
+    val otherTargets = Seq[DataType](MapType(StringType, IntegerType), IntegerType)
+    // The target types of the extractions that a scan builder accepting every extraction is
+    // offered for a query extracting each of `targets` from a VARIANT column, with variant_get,
+    // try_variant_get, a cast and a TRY cast.
+    def offeredTypes(targets: Seq[DataType]): Seq[DataType] = {
+      val table = new RecordingVariantPushdownTable(new StructType().add("v", VariantType))
+      val relation =
+        DataSourceV2Relation.create(table, None, None, CaseInsensitiveStringMap.empty)
+      val v = relation.output.head
+      val extractions = targets.zipWithIndex.flatMap { case (target, i) =>
+        Seq(
+          VariantGet(v, Literal(s"$$.f$i"), target, failOnError = true, timeZoneId = Some("UTC")),
+          VariantGet(v, Literal(s"$$.f$i"), target, failOnError = false, timeZoneId = Some("UTC")),
+          Cast(v, target, Some("UTC"), EvalMode.ANSI),
+          Cast(v, target, Some("UTC"), EvalMode.TRY))
+      }
+      V2ScanRelationPushDown(
+        Project(extractions.zipWithIndex.map { case (e, i) => Alias(e, s"e$i")() }, relation))
+      assert(table.builder != null && table.builder.offered.nonEmpty,
+        "the scan builder was offered no variant extraction")
+      table.builder.offered.map(_.expectedDataType())
+    }
+    withSQLConf(
+        SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
+        SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false",
+        SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "false") {
+      val offered = offeredTypes(dedupTargets ++ otherTargets)
+      // The other extractions are offered, so the pushdown ran.
+      otherTargets.foreach(t => assert(offered.contains(t), s"${t.sql} in $offered"))
+      dedupTargets.foreach(t => assert(!offered.contains(t), s"${t.sql} in $offered"))
+    }
+    // With the legacy config set, such a map keeps every field, so the extraction is offered.
+    withSQLConf(
+        SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
+        SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false",
+        SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+      val offered = offeredTypes(dedupTargets)
+      dedupTargets.foreach(t => assert(offered.contains(t), s"${t.sql} in $offered"))
     }
   }
 
@@ -2901,24 +2960,71 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
 
     override def pushVariantExtractions(extractions: Array[VariantExtraction]): Array[Boolean] = {
       variantPushed = true
-      val extractionsByColumn = extractions.groupBy(_.columnName().head)
-      scanSchema = StructType(tableSchema.fields.map { field =>
-        extractionsByColumn.get(field.name) match {
-          case Some(columnExtractions) =>
-            val extractedFields = columnExtractions.zipWithIndex.map { case (extraction, index) =>
-              StructField(
-                index.toString,
-                extraction.expectedDataType(),
-                nullable = true,
-                extraction.metadata())
-            }
-            field.copy(dataType = StructType(extractedFields))
-          case None =>
-            field
-        }
-      })
+      scanSchema = withVariantExtractions(tableSchema, extractions)
       Array.fill(extractions.length)(true)
     }
+  }
+
+  // A table whose scan builder accepts every variant extraction and records the ones it is
+  // offered.
+  private class RecordingVariantPushdownTable(tableSchema: StructType)
+    extends Table with SupportsRead {
+
+    var builder: RecordingVariantPushdownScanBuilder = _
+
+    override def name(): String = "recording-variant-pushdown-table"
+
+    override def schema(): StructType = tableSchema
+
+    override def capabilities(): java.util.Set[TableCapability] =
+      EnumSet.of(TableCapability.BATCH_READ)
+
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      builder = new RecordingVariantPushdownScanBuilder(tableSchema)
+      builder
+    }
+  }
+
+  private class RecordingVariantPushdownScanBuilder(tableSchema: StructType)
+    extends ScanBuilder
+    with SupportsPushDownVariantExtractions {
+
+    var offered: Seq[VariantExtraction] = Nil
+    private var scanSchema: StructType = tableSchema
+
+    override def build(): Scan = new Scan {
+      override def readSchema(): StructType = scanSchema
+
+      override def toBatch: Batch = emptyBatch
+    }
+
+    override def pushVariantExtractions(extractions: Array[VariantExtraction]): Array[Boolean] = {
+      offered = extractions.toSeq
+      scanSchema = withVariantExtractions(tableSchema, extractions)
+      Array.fill(extractions.length)(true)
+    }
+  }
+
+  // The read schema of a scan that accepted every one of `extractions`.
+  private def withVariantExtractions(
+      tableSchema: StructType,
+      extractions: Array[VariantExtraction]): StructType = {
+    val extractionsByColumn = extractions.groupBy(_.columnName().head)
+    StructType(tableSchema.fields.map { field =>
+      extractionsByColumn.get(field.name) match {
+        case Some(columnExtractions) =>
+          val extractedFields = columnExtractions.zipWithIndex.map { case (extraction, index) =>
+            StructField(
+              index.toString,
+              extraction.expectedDataType(),
+              nullable = true,
+              extraction.metadata())
+          }
+          field.copy(dataType = StructType(extractedFields))
+        case None =>
+          field
+      }
+    })
   }
 
   /**

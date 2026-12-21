@@ -894,9 +894,13 @@ object Cast extends QueryErrorsBase {
    * Returns whether casting map keys from `from` to `to` can turn distinct keys into equal ones,
    * e.g. DOUBLE to INT turns 1.2 and 1.7 into 1, so the cast map has to apply
    * `spark.sql.mapKeyDedupPolicy`. Conservative: returns false only for casts known to be
-   * one-to-one. A false positive costs the duplicate-key check on every map the cast builds, and,
-   * through `mayFailOnDuplicateMapKey`, makes a TRY_CAST of the map nullable and rejected in an
-   * array element, map value or struct field declared NOT NULL.
+   * one-to-one. For keys that [[ArrayBasedMapBuilder]] can compare, a false positive costs the
+   * duplicate-key check on every map the cast builds while
+   * `spark.sql.legacy.castMapAllowDuplicateKeys` is false, keeps a cast holding the map cast out of
+   * DSv2 translation, and, through `mayFailOnDuplicateMapKey`, makes a TRY_CAST whose result is
+   * the map nullable and makes `canTryCast` reject a TRY_CAST that puts the map in an array
+   * element, map value or struct field declared NOT NULL when every slot around it up to the
+   * result is declared NOT NULL as well.
    */
   private[sql] def mapKeyCastMayMergeKeys(from: DataType, to: DataType): Boolean =
     (from, to) match {

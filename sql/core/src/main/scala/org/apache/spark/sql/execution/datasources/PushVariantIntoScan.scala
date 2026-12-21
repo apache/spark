@@ -185,7 +185,10 @@ object StructPath {
 // 3. Call `rewriteType` to produce a new output schema for the relation.
 // 4. Call `rewriteExpr` to rewrite the previously visited expressions by replacing variant
 // extractions with struct accessed.
-class VariantInRelation {
+// `forDataSourceV2` is true when the requested fields are offered to a DSv2 scan builder through
+// `SupportsPushDownVariantExtractions`, rather than to Spark's own file-source Parquet reader, see
+// `isPushableTarget`.
+class VariantInRelation(forDataSourceV2: Boolean = false) {
   // First level key: root attribute id.
   // Second level key: struct access paths to the variant type.
   // Third level key: requested fields of a variant type.
@@ -299,18 +302,21 @@ class VariantInRelation {
     SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
 
   // The Parquet variant readers cannot produce a FILE, so an extraction whose type contains one
-  // reads the whole variant and is evaluated above the scan, in `VariantGet.cast`. So does a
-  // strict extraction whose type contains a map that fails on a duplicate key, see
-  // `VariantGet.buildMap`, when cast errors are deferred: the deferral covers only an invalid
-  // cast, so in the scan the error would also fail rows that the query does not cast. The same
-  // check is applied in `collectRequestedFields` and `rewriteExpr`, as the rewrite looks up the
-  // field that collection requested.
+  // reads the whole variant and is evaluated above the scan, in `VariantGet.cast`. So does an
+  // extraction whose type contains a map that applies `spark.sql.mapKeyDedupPolicy` to its keys,
+  // see `VariantGet.buildMap`, when it would be offered to a DSv2 scan builder, as the connector
+  // form carries no dedup policy. Spark's own file-source reader applies the policy, so such an
+  // extraction stays above that scan only when it is strict and cast errors are deferred: the
+  // deferral covers only an invalid cast, so in the scan the error would also fail rows that the
+  // query does not cast. The same check is applied in `collectRequestedFields` and `rewriteExpr`,
+  // as the rewrite looks up the field that collection requested.
   private def isPushableTarget(dataType: DataType, failOnError: Boolean): Boolean =
     !dataType.existsRecursively(_.isInstanceOf[FileType]) &&
-      !(failOnError && deferCastErrorEnabled && dataType.existsRecursively {
-        case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys)
-        case _ => false
-      })
+      !((forDataSourceV2 || (failOnError && deferCastErrorEnabled)) &&
+        dataType.existsRecursively {
+          case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys)
+          case _ => false
+        })
 
   // Update `mapping` with any access to a variant. Add the requested fields of each variant and
   // potentially remove non-eligible variants.
