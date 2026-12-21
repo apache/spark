@@ -44,6 +44,28 @@ SELECT id FROM row_values WHERE (w, b) IS NOT NULL ORDER BY id;
 SELECT id FROM VALUES (1, NULL, NULL), (2, 1, NULL), (3, 1, 2) AS v(id, w, b)
 WHERE (w, b) IS NULL;
 
+-- A query that groups by a row value as a whole compares and null-tests that row field by field,
+-- reading the fields from the grouping expression, also in HAVING and ORDER BY and under ROLLUP
+-- and GROUPING SETS. A column of the row on its own, or another row of the same columns, is not
+-- grouped.
+CREATE TEMPORARY VIEW row_value_groups AS
+SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b);
+SELECT (a, b), (a, b) = (1, 2), (a, b) <> (1, 2), (a, b) < (1, 3), (a, b) IS NULL,
+  (a, b) IS NOT NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) ORDER BY 1;
+SELECT struct(a, b), (a, b) = (1, 2), (1, 3) > (a, b), count(*)
+FROM row_value_groups GROUP BY struct(a, b) ORDER BY 1;
+SELECT (a, b) AS r, (a, b) = (1, 2), count(*) FROM row_value_groups GROUP BY r ORDER BY 1;
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) <> (1, 2);
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) IS NOT NULL;
+SELECT (a, b) FROM row_value_groups GROUP BY (a, b) ORDER BY (a, b) < (1, 3), 1;
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) WITH ROLLUP ORDER BY 1;
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY GROUPING SETS (((a, b))) ORDER BY 1;
+SELECT a, count(*) FROM row_value_groups GROUP BY (a, b);
+SELECT (a, b) = (b, a), count(*) FROM row_value_groups GROUP BY (a, b);
+
 -- Unchanged: null-safe equality, STRUCT values, IN lists, different degrees, and the inner fields
 -- of nested rows, which compare as structs while the outer row compares field by field.
 SELECT id, (w, b) <=> (1, CAST(NULL AS INT)) FROM row_values ORDER BY id;
@@ -160,6 +182,8 @@ SELECT (NULL, NULL) IS NULL, (1, NULL) IS NOT NULL;
 SELECT (rand(0) * 0, 1) < (0, CAST(NULL AS INT));
 SELECT id, (r.*, 0) IS NOT NULL FROM row_values r ORDER BY id;
 SELECT id FROM row_values r WHERE (r.*, 0) = (1, 1, CAST(NULL AS INT), 0) ORDER BY id;
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) ORDER BY 1;
 SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a;
 SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
   s < named_struct('w', 1, 'b', 3), s >= named_struct('w', 1, 'b', 3),
@@ -167,6 +191,7 @@ SELECT id, s = named_struct('w', 1, 'b', 2), s <> named_struct('w', 1, 'b', 2),
 FROM row_structs ORDER BY id;
 SET spark.sql.legacy.compareRowValuesAsStructs=false;
 
+DROP VIEW row_value_groups;
 DROP TABLE row_value_one;
 DROP TABLE row_structs;
 DROP TABLE row_values;

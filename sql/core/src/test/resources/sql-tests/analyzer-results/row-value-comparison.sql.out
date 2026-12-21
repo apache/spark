@@ -212,6 +212,159 @@ Project [id#x]
 
 
 -- !query
+CREATE TEMPORARY VIEW row_value_groups AS
+SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b)
+-- !query analysis
+CreateViewCommand `row_value_groups`, SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [a#x, b#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) <> (1, 2), (a, b) < (1, 3), (a, b) IS NULL,
+  (a, b) IS NOT NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) ORDER BY 1
+-- !query analysis
+Sort [named_struct(a, a, b, b)#x ASC NULLS FIRST], true
++- Aggregate [named_struct(a, a#x, b, b#x)], [named_struct(a, a#x, b, b#x) AS named_struct(a, a, b, b)#x, ((named_struct(a, a#x, b, b#x).a = 1) AND (named_struct(a, a#x, b, b#x).b = 2)) AS ((a = 1) AND (b = 2))#x, NOT ((named_struct(a, a#x, b, b#x).a = 1) AND (named_struct(a, a#x, b, b#x).b = 2)) AS (NOT ((a = 1) AND (b = 2)))#x, ((named_struct(a, a#x, b, b#x).a, named_struct(a, a#x, b, b#x).b) < (1, 3)) AS ((a, b) < (1, 3))#x, (isnull(named_struct(a, a#x, b, b#x).a) AND isnull(named_struct(a, a#x, b, b#x).b)) AS ((a IS NULL) AND (b IS NULL))#x, (isnotnull(named_struct(a, a#x, b, b#x).a) AND isnotnull(named_struct(a, a#x, b, b#x).b)) AS ((a IS NOT NULL) AND (b IS NOT NULL))#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias row_value_groups
+      +- View (`row_value_groups`, [a#x, b#x])
+         +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+            +- Project [a#x, b#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT struct(a, b), (a, b) = (1, 2), (1, 3) > (a, b), count(*)
+FROM row_value_groups GROUP BY struct(a, b) ORDER BY 1
+-- !query analysis
+Sort [struct(a, b)#x ASC NULLS FIRST], true
++- Aggregate [struct(a, a#x, b, b#x)], [struct(a, a#x, b, b#x) AS struct(a, b)#x, ((struct(a, a#x, b, b#x).a = 1) AND (struct(a, a#x, b, b#x).b = 2)) AS ((a = 1) AND (b = 2))#x, ((1, 3) > (struct(a, a#x, b, b#x).a, struct(a, a#x, b, b#x).b)) AS ((1, 3) > (a, b))#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias row_value_groups
+      +- View (`row_value_groups`, [a#x, b#x])
+         +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+            +- Project [a#x, b#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT (a, b) AS r, (a, b) = (1, 2), count(*) FROM row_value_groups GROUP BY r ORDER BY 1
+-- !query analysis
+Sort [r#x ASC NULLS FIRST], true
++- Aggregate [named_struct(a, a#x, b, b#x)], [named_struct(a, a#x, b, b#x) AS r#x, ((named_struct(a, a#x, b, b#x).a = 1) AND (named_struct(a, a#x, b, b#x).b = 2)) AS ((a = 1) AND (b = 2))#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias row_value_groups
+      +- View (`row_value_groups`, [a#x, b#x])
+         +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+            +- Project [a#x, b#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) <> (1, 2)
+-- !query analysis
+Project [count(1)#xL]
++- Filter cast(NOT ((named_struct(a, a, b, b)#x.a = 1) AND (named_struct(a, a, b, b)#x.b = 2)) as boolean)
+   +- Aggregate [named_struct(a, a#x, b, b#x)], [count(1) AS count(1)#xL, named_struct(a, a#x, b, b#x) AS named_struct(a, a, b, b)#x]
+      +- SubqueryAlias row_value_groups
+         +- View (`row_value_groups`, [a#x, b#x])
+            +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+               +- Project [a#x, b#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) IS NOT NULL
+-- !query analysis
+Project [count(1)#xL]
++- Filter cast((isnotnull(named_struct(a, a, b, b)#x.a) AND isnotnull(named_struct(a, a, b, b)#x.b)) as boolean)
+   +- Aggregate [named_struct(a, a#x, b, b#x)], [count(1) AS count(1)#xL, named_struct(a, a#x, b, b#x) AS named_struct(a, a, b, b)#x]
+      +- SubqueryAlias row_value_groups
+         +- View (`row_value_groups`, [a#x, b#x])
+            +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+               +- Project [a#x, b#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT (a, b) FROM row_value_groups GROUP BY (a, b) ORDER BY (a, b) < (1, 3), 1
+-- !query analysis
+Sort [((named_struct(a, a#x, b, b#x).a, named_struct(a, a#x, b, b#x).b) < (1, 3)) ASC NULLS FIRST, named_struct(a, a, b, b)#x ASC NULLS FIRST], true
++- Aggregate [named_struct(a, a#x, b, b#x)], [named_struct(a, a#x, b, b#x) AS named_struct(a, a, b, b)#x]
+   +- SubqueryAlias row_value_groups
+      +- View (`row_value_groups`, [a#x, b#x])
+         +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+            +- Project [a#x, b#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) WITH ROLLUP ORDER BY 1
+-- !query analysis
+Sort [named_struct(a, a, b, b)#x ASC NULLS FIRST], true
++- Aggregate [named_struct(a, a, b, b)#x, spark_grouping_id#xL], [named_struct(a, a, b, b)#x AS named_struct(a, a, b, b)#x, ((named_struct(a, a, b, b)#x.a = 1) AND (named_struct(a, a, b, b)#x.b = 2)) AS ((a = 1) AND (b = 2))#x, (isnull(named_struct(a, a, b, b)#x.a) AND isnull(named_struct(a, a, b, b)#x.b)) AS ((a IS NULL) AND (b IS NULL))#x, count(1) AS count(1)#xL]
+   +- Expand [[a#x, b#x, named_struct(a, a, b, b)#x, 0], [a#x, b#x, null, 1]], [a#x, b#x, named_struct(a, a, b, b)#x, spark_grouping_id#xL]
+      +- Project [a#x, b#x, named_struct(a, a#x, b, b#x) AS named_struct(a, a, b, b)#x]
+         +- SubqueryAlias row_value_groups
+            +- View (`row_value_groups`, [a#x, b#x])
+               +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+                  +- Project [a#x, b#x]
+                     +- SubqueryAlias t
+                        +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY GROUPING SETS (((a, b))) ORDER BY 1
+-- !query analysis
+Sort [named_struct(a, a, b, b)#x ASC NULLS FIRST], true
++- Aggregate [named_struct(a, a, b, b)#x, spark_grouping_id#xL], [named_struct(a, a, b, b)#x AS named_struct(a, a, b, b)#x, ((named_struct(a, a, b, b)#x.a = 1) AND (named_struct(a, a, b, b)#x.b = 2)) AS ((a = 1) AND (b = 2))#x, (isnull(named_struct(a, a, b, b)#x.a) AND isnull(named_struct(a, a, b, b)#x.b)) AS ((a IS NULL) AND (b IS NULL))#x, count(1) AS count(1)#xL]
+   +- Expand [[a#x, b#x, named_struct(a, a, b, b)#x, 0]], [a#x, b#x, named_struct(a, a, b, b)#x, spark_grouping_id#xL]
+      +- Project [a#x, b#x, named_struct(a, a#x, b, b#x) AS named_struct(a, a, b, b)#x]
+         +- SubqueryAlias row_value_groups
+            +- View (`row_value_groups`, [a#x, b#x])
+               +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+                  +- Project [a#x, b#x]
+                     +- SubqueryAlias t
+                        +- LocalRelation [a#x, b#x]
+
+
+-- !query
+SELECT a, count(*) FROM row_value_groups GROUP BY (a, b)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"a\"",
+    "expressionAnyValue" : "\"any_value(a)\""
+  }
+}
+
+
+-- !query
+SELECT (a, b) = (b, a), count(*) FROM row_value_groups GROUP BY (a, b)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"b\"",
+    "expressionAnyValue" : "\"any_value(b)\""
+  }
+}
+
+
+-- !query
 SELECT id, (w, b) <=> (1, CAST(NULL AS INT)) FROM row_values ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
@@ -316,7 +469,7 @@ SELECT id, (r.*, 0) IS NOT NULL, (r.*, 0) IS NULL, NOT ((r.*, 0) IS NULL) FROM r
 ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, (((isnotnull(id#x) AND isnotnull(w#x)) AND isnotnull(b#x)) AND isnotnull(0)) AS ((((id IS NOT NULL) AND (w IS NOT NULL)) AND (b IS NOT NULL)) AND (0 IS NOT NULL))#x, (((isnull(id#x) AND isnull(w#x)) AND isnull(b#x)) AND isnull(0)) AS ((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL))#x, NOT (((isnull(id#x) AND isnull(w#x)) AND isnull(b#x)) AND isnull(0)) AS (NOT ((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL)))#x]
++- Project [id#x, ((isnotnull(id#x) AND isnotnull(w#x)) AND (isnotnull(b#x) AND isnotnull(0))) AS (((id IS NOT NULL) AND (w IS NOT NULL)) AND ((b IS NOT NULL) AND (0 IS NOT NULL)))#x, ((isnull(id#x) AND isnull(w#x)) AND (isnull(b#x) AND isnull(0))) AS (((id IS NULL) AND (w IS NULL)) AND ((b IS NULL) AND (0 IS NULL)))#x, NOT ((isnull(id#x) AND isnull(w#x)) AND (isnull(b#x) AND isnull(0))) AS (NOT (((id IS NULL) AND (w IS NULL)) AND ((b IS NULL) AND (0 IS NULL))))#x]
    +- SubqueryAlias r
       +- SubqueryAlias spark_catalog.default.row_values
          +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
@@ -327,7 +480,7 @@ SELECT id FROM row_values r WHERE (r.*, 0) IS NOT NULL ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
 +- Project [id#x]
-   +- Filter (((isnotnull(id#x) AND isnotnull(w#x)) AND isnotnull(b#x)) AND isnotnull(0))
+   +- Filter ((isnotnull(id#x) AND isnotnull(w#x)) AND (isnotnull(b#x) AND isnotnull(0)))
       +- SubqueryAlias r
          +- SubqueryAlias spark_catalog.default.row_values
             +- Relation spark_catalog.default.row_values[id#x,w#x,b#x] parquet
@@ -747,6 +900,20 @@ Sort [id#x ASC NULLS FIRST], true
 
 
 -- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) ORDER BY 1
+-- !query analysis
+Sort [named_struct(a, a, b, b)#x ASC NULLS FIRST], true
++- Aggregate [named_struct(a, a#x, b, b#x)], [named_struct(a, a#x, b, b#x) AS named_struct(a, a, b, b)#x, (named_struct(a, a#x, b, b#x) = named_struct(col1, 1, col2, 2)) AS (named_struct(a, a, b, b) = named_struct(col1, 1, col2, 2))#x, isnull(named_struct(a, a#x, b, b#x)) AS (named_struct(a, a, b, b) IS NULL)#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias row_value_groups
+      +- View (`row_value_groups`, [a#x, b#x])
+         +- Project [cast(a#x as int) AS a#x, cast(b#x as int) AS b#x]
+            +- Project [a#x, b#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [a#x, b#x]
+
+
+-- !query
 SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a
 -- !query analysis
 Sort [a#x ASC NULLS FIRST], true
@@ -773,6 +940,12 @@ Sort [id#x ASC NULLS FIRST], true
 SET spark.sql.legacy.compareRowValuesAsStructs=false
 -- !query analysis
 SetCommand (spark.sql.legacy.compareRowValuesAsStructs,Some(false))
+
+
+-- !query
+DROP VIEW row_value_groups
+-- !query analysis
+DropTempViewCommand row_value_groups, false
 
 
 -- !query

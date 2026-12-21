@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   BinaryComparison,
   Expression,
   ExprUtils,
+  GroupedRowField,
   In,
   InSubquery,
   ListQuery,
@@ -50,6 +51,15 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /** The column that a field of a row value an aggregate groups by reads. */
+  private object GroupedRowFieldColumn {
+    def unapply(e: Expression): Option[Attribute] = e match {
+      case GroupedRowField(a: Attribute, _) => Some(a)
+      case GroupedRowField(TempResolvedColumn(a: Attribute, _, _), _) => Some(a)
       case _ => None
     }
   }
@@ -107,6 +117,25 @@ object ApplyCharTypePaddingHelper {
             b.withNewChildren(newChildren.reverse)
           }
           .getOrElse(b)
+
+      // A field of a row value that an aggregate groups by, which reads its column from the
+      // grouping expression (see `GroupedRowField`), is padded as a comparison of the column is.
+      case b @ BinaryComparison(left, right)
+          if Seq(left, right).exists(GroupedRowFieldColumn.unapply(_).isDefined) =>
+        val columns = Seq(left, right).map {
+          case GroupedRowFieldColumn(column) => column
+          case other => other
+        }
+        val unpadded = b.withNewChildren(columns)
+        singleNodePaddingForStringComparison(unpadded, padCharCol) match {
+          case padded: BinaryComparison if !padded.fastEquals(unpadded) =>
+            padded.withNewChildren(padded.children.zip(Seq(left, right)).map {
+              case (child, field @ GroupedRowFieldColumn(column)) =>
+                child.transformUp { case a: Attribute if a.semanticEquals(column) => field }
+              case (child, _) => child
+            })
+          case _ => b
+        }
 
       // `value IN (e1, e2, ...)` returns what `value = e1 OR value = e2 OR ...` returns, and each
       // of these comparisons pads its sides on its own. The two `In` cases below pad the value

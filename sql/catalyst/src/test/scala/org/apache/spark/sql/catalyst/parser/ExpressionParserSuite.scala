@@ -606,13 +606,14 @@ class ExpressionParserSuite extends AnalysisTest {
       def internal(name: String, fields: Expression*): Expression =
         UnresolvedFunction(Seq(name), fields, isDistinct = false, isInternal = true)
       def ordering(name: String, fields: Expression*): Expression = internal(name, fields: _*)
-      // Each pair of `=` and `<>` is compared once its fields are resolved.
-      def eq(l: Expression, r: Expression): Expression = internal("row_value_field_eq", l, r)
-      assertEqual("(a, b) = (x, y)", eq($"a", $"x") && eq($"b", $"y"))
-      assertEqual("(a, b) == (x, y)", eq($"a", $"x") && eq($"b", $"y"))
-      assertEqual("(a, b) <> (x, y)", !(eq($"a", $"x") && eq($"b", $"y")))
-      assertEqual("(a, b) != (x, y)", !(eq($"a", $"x") && eq($"b", $"y")))
-      assertEqual("(a, b, c) = (x, y, z)", eq($"a", $"x") && eq($"b", $"y") && eq($"c", $"z"))
+      // `=` and `<>` are compared once their fields are resolved, keeping both rows.
+      def eq(fields: Expression*): Expression = internal("row_value_eq", fields: _*)
+      def ne(fields: Expression*): Expression = internal("row_value_ne", fields: _*)
+      assertEqual("(a, b) = (x, y)", eq($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) == (x, y)", eq($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) <> (x, y)", ne($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b) != (x, y)", ne($"a", $"b", $"x", $"y"))
+      assertEqual("(a, b, c) = (x, y, z)", eq($"a", $"b", $"c", $"x", $"y", $"z"))
       assertEqual("(a, b) < (x, y)", ordering("row_value_lt", $"a", $"b", $"x", $"y"))
       assertEqual("(a, b) <= (x, y)", ordering("row_value_le", $"a", $"b", $"x", $"y"))
       assertEqual("(a, b) > (x, y)", ordering("row_value_gt", $"a", $"b", $"x", $"y"))
@@ -620,11 +621,11 @@ class ExpressionParserSuite extends AnalysisTest {
       assertEqual("(a, b, c) < (x, y, z)",
         ordering("row_value_lt", $"a", $"b", $"c", $"x", $"y", $"z"))
       // Aliases and redundant parentheses do not hide a row value constructor.
-      assertEqual("(a AS p, b AS q) = (x, y)", eq($"a", $"x") && eq($"b", $"y"))
-      assertEqual("((a, b)) = (((x, y)))", eq($"a", $"x") && eq($"b", $"y"))
+      assertEqual("(a AS p, b AS q) = (x, y)", eq($"a", $"b", $"x", $"y"))
+      assertEqual("((a, b)) = (((x, y)))", eq($"a", $"b", $"x", $"y"))
       // The inner fields of a nested row value are compared as structs.
       assertEqual("((a, b), c) = ((x, y), z)",
-        eq(CreateStruct(Seq($"a", $"b")), CreateStruct(Seq($"x", $"y"))) && eq($"c", $"z"))
+        eq(CreateStruct(Seq($"a", $"b")), $"c", CreateStruct(Seq($"x", $"y")), $"z"))
 
       // Null-safe equality, different degrees and STRUCT-typed values compare structs.
       assertEqual("(a, b) <=> (x, y)",
@@ -672,12 +673,18 @@ class ExpressionParserSuite extends AnalysisTest {
   test("row value IS [NOT] NULL checks every field") {
     // These expect the default field-by-field semantics.
     withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
-      assertEqual("(a, b) is null", $"a".isNull && $"b".isNull)
-      assertEqual("(a, b) is not null", $"a".isNotNull && $"b".isNotNull)
-      assertEqual("(a, b, c) is null", $"a".isNull && $"b".isNull && $"c".isNull)
-      assertEqual("((a, b)) is not null", $"a".isNotNull && $"b".isNotNull)
-      assertEqual("not ((a, b) is null)", !($"a".isNull && $"b".isNull))
-      assertEqual("((a, b), c) is null", CreateStruct(Seq($"a", $"b")).isNull && $"c".isNull)
+      // Tested once the fields are resolved, keeping the row.
+      def isNull(fields: Expression*): Expression = UnresolvedFunction(
+        Seq("row_value_fields_is_null"), fields, isDistinct = false, isInternal = true)
+      def isNotNull(fields: Expression*): Expression = UnresolvedFunction(
+        Seq("row_value_fields_is_not_null"), fields, isDistinct = false, isInternal = true)
+      assertEqual("(a, b) is null", isNull($"a", $"b"))
+      assertEqual("(a, b) is not null", isNotNull($"a", $"b"))
+      assertEqual("(a, b, c) is null", isNull($"a", $"b", $"c"))
+      assertEqual("((a, b)) is not null", isNotNull($"a", $"b"))
+      assertEqual("(a AS p, b) is null", isNull($"a", $"b"))
+      assertEqual("not ((a, b) is null)", !isNull($"a", $"b"))
+      assertEqual("((a, b), c) is null", isNull(CreateStruct(Seq($"a", $"b")), $"c"))
       assertEqual("s is null", $"s".isNull)
       val starRow = CreateStruct(Seq(UnresolvedStar(Some(Seq("t"))), $"c"))
       assertEqual("(t.*, c) is not null", UnresolvedFunction(Seq("row_value_is_not_null"),

@@ -1233,8 +1233,8 @@ class PlanParserSuite extends AnalysisTest {
   }
 
   test("asof join - row value match condition stays a struct comparison") {
-    def fieldEq(l: Expression, r: Expression): Expression = UnresolvedFunction(
-      Seq("row_value_field_eq"), Seq(l, r), isDistinct = false, isInternal = true)
+    def rowValueFunction(name: String, fields: Expression*): Expression = UnresolvedFunction(
+      Seq(name), fields, isDistinct = false, isInternal = true)
     withSQLConf(
         SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
         SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
@@ -1253,7 +1253,7 @@ class PlanParserSuite extends AnalysisTest {
             CreateStruct(Seq($"t.a", $"t.b")),
             GreaterThanOrEqualOp,
             CreateStruct(Seq($"u.a", $"u.b")),
-            Some(fieldEq($"t.c", $"u.c") && fieldEq($"t.d", $"u.d")),
+            Some(rowValueFunction("row_value_eq", $"t.c", $"t.d", $"u.c", $"u.d")),
             Inner).select(star()))
       }
       // Row values anywhere in the match condition's operands keep struct semantics too, and
@@ -1271,7 +1271,7 @@ class PlanParserSuite extends AnalysisTest {
             $"t.k" + 2, $"t.k"),
           GreaterThanOrEqualOp,
           $"u.k",
-          Some($"t.c".isNotNull && $"t.d".isNotNull),
+          Some(rowValueFunction("row_value_fields_is_not_null", $"t.c", $"t.d")),
           Inner).select(star()))
     }
   }

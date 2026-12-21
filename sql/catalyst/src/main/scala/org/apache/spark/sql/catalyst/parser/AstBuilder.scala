@@ -3860,7 +3860,7 @@ class AstBuilder extends DataTypeAstBuilder
           isInternal = true)
       case op if rowValues.exists { case (l, r) => l.valExprs.length == r.valExprs.length } =>
         compareRowValues(
-          RowValueComparison.fields(rowValues.get._1), op,
+          RowValueComparison.fields(rowValues.get._1), comparisonSymbol(op),
           RowValueComparison.fields(rowValues.get._2))
       case SqlBaseParser.EQ =>
         EqualTo(left, right)
@@ -3937,33 +3937,21 @@ class AstBuilder extends DataTypeAstBuilder
   /**
    * Compares row values field by field (ISO/IEC 9075-2 8.2), so that a NULL field makes the
    * result unknown unless another field decides it: `(a, b) = (x, y)` is `a = x AND b = y`, and
-   * `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueComparison]]).
+   * `(a, b) < (x, y)` is `a < x OR (a = x AND b < y)` (see [[RowValueComparison]]). The
+   * comparison is built once the fields are resolved, so that each pair is coerced as an ordering
+   * of the pair would be (see `RowValueComparison.fieldEquality`), and it keeps the fields of both
+   * rows until an aggregate that groups by one of them reads it (see `RowValuePredicate`).
    *
    * TODO: the inner fields of nested row values, row value IN lists (SPARK-24395),
    * BETWEEN and `CASE (a, b) WHEN` still compare row values as structs.
    */
   private def compareRowValues(
       left: Seq[Expression],
-      operator: Int,
+      symbol: String,
       right: Seq[Expression]): Expression = {
-    def ordering(symbol: String): Expression = UnresolvedFunction(
-      Seq(RowValueComparison.orderingFunctionNames(symbol)), left ++ right, isDistinct = false,
+    UnresolvedFunction(
+      Seq(RowValueComparison.comparisonFunctionNames(symbol)), left ++ right, isDistinct = false,
       isInternal = true)
-    // Each pair is compared once its fields are resolved, so that it is coerced as an ordering of
-    // the pair would be (see RowValueComparison.fieldEquality).
-    def equal(l: Expression, r: Expression): Expression = UnresolvedFunction(
-      Seq(RowValueComparison.fieldEqualityFunctionName), Seq(l, r), isDistinct = false,
-      isInternal = true)
-    operator match {
-      case SqlBaseParser.EQ =>
-        left.zip(right).map { case (l, r) => equal(l, r) }.reduce[Expression](And(_, _))
-      case SqlBaseParser.NEQ | SqlBaseParser.NEQJ =>
-        Not(compareRowValues(left, SqlBaseParser.EQ, right))
-      case SqlBaseParser.LT => ordering("<")
-      case SqlBaseParser.LTE => ordering("<=")
-      case SqlBaseParser.GT => ordering(">")
-      case SqlBaseParser.GTE => ordering(">=")
-    }
   }
 
   /**
@@ -4137,7 +4125,16 @@ class AstBuilder extends DataTypeAstBuilder
               RowValueComparison.isNotNullFunctionName
             }
             UnresolvedFunction(Seq(name), Seq(r), isDistinct = false, isInternal = true)
-          case Some(r) => RowValueComparison.nullTest(isNull, r)
+          // Built once the fields are resolved, so that an aggregate that groups by the row can
+          // read it (see `RowValuePredicate`).
+          case Some(r) =>
+            val name = if (isNull) {
+              RowValueComparison.fieldsIsNullFunctionName
+            } else {
+              RowValueComparison.fieldsIsNotNullFunctionName
+            }
+            UnresolvedFunction(Seq(name), RowValueComparison.fields(r), isDistinct = false,
+              isInternal = true)
           case None => if (isNull) IsNull(e) else IsNotNull(e)
         }
       case SqlBaseParser.TRUE => withNot match {

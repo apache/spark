@@ -25,7 +25,7 @@ import java.nio.file.{Files, Paths}
 import java.sql.{Date, Timestamp}
 import java.time.{Duration, Period}
 import java.util.Locale
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 
 import scala.collection.mutable
 
@@ -6381,12 +6381,19 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
           checkAnswer(df, Row(1000))
         }
-        // Also in the right row, and at a leading position after the first.
+        // Also in the right row, at a leading position after the first, in the last position
+        // and in `=` and `<>`, which read every nondeterministic field through the definition too.
         Seq(
           "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (id, 1) > (next_call(), 0)",
-          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call(), 0) < (0, id, 1)"
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call(), 0) < (0, id, 1)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call()) <= (0, id)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (next_call(), 0) = (id, 0)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE NOT ((0, next_call()) <> (0, id))"
         ).foreach { query =>
-          checkAnswer(sql(query), Row(1000))
+          val df = sql(query)
+          assert(df.queryExecution.optimizedPlan.flatMap(
+            _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
+          checkAnswer(df, Row(1000))
         }
       }
       // A nondeterministic last field: (0, v) <= (0, true) holds for any boolean v.
@@ -6486,7 +6493,39 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
               "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
             Row(false, true, true) :: Nil,
             checkToRDD = false)
+          // So is a nanosecond TIMESTAMP_LTZ, which a scalar = compares as a timestamp too.
+          withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+            QueryTest.checkAnswer(
+              sql("SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ(9)), 0), " +
+                "('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ(9)), 0), " +
+                "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ(9)), 0)"),
+              Row(false, true, true) :: Nil,
+              checkToRDD = false)
+          }
         }
+        // With ANSI on the legacy setting does not apply, and every comparison of the pair,
+        // = included, compares it as timestamps.
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(true, false, false) :: Nil,
+            checkToRDD = false)
+        }
+        // A nondeterministic DECIMAL(38, 6) field is compared exactly with a DECIMAL(38, 3) field
+        // in every position and in =, where their common type would round 1.0005 to 1.001, so
+        // exactly one of <, = and > holds.
+        val d = "IF(rand(0) < 2, d0, d0)"
+        QueryTest.checkAnswer(
+          sql(s"SELECT ($d, 0) = (x, 0), ($d, 0) <> (x, 0), ($d, 0) < (x, 0), " +
+            s"($d, 0) >= (x, 0), (0, $d) < (0, x), (0, $d) >= (0, x) " +
+            "FROM VALUES (CAST(1.0005 AS DECIMAL(38, 6)), CAST(1.001 AS DECIMAL(38, 3))) " +
+            "AS v(d0, x)"),
+          Row(false, true, true, false, true, false) :: Nil,
+          checkToRDD = false)
       }
     }
   }
@@ -6545,6 +6584,17 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           rowValuesReadOnce("SELECT c > 'a', (rand() * 0, c) > (0, 'a'), " +
             "(rand() * 0, c, b) < (0, 'a', 5) FROM row_value_char", comparisons = 2),
           Row(false, false, null))
+        // The pair is padded as a comparison of the field alone is, which a struct comparison is
+        // not, as the migration guide says.
+        val equal = "SELECT (c, 1) = ('a', 1) FROM row_value_char"
+        checkAnswer(sql(equal), Row(true))
+        withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+          checkAnswer(sql(equal), Row(false))
+        }
+        // Also when an aggregate groups by the row and the field is read from it.
+        checkAnswer(
+          sql("SELECT (c, 1) = ('a', 1), ('a', 1) = (c, 1) FROM row_value_char GROUP BY (c, 1)"),
+          Row(true, true))
       }
     }
   }
@@ -6610,6 +6660,119 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             "s = named_struct('w', 1, 'b', CAST(NULL AS INT))", "s IS NULL", "s IS NOT NULL"),
           expected)
       }
+    }
+  }
+
+  test("SPARK-62678: an aggregate that groups by a row value compares it field by field") {
+    // The tentative single-pass resolver leaves these queries to the fixed-point Analyzer.
+    Seq("true", "false").foreach { tentative =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> tentative,
+          SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+        withTempView("row_value_groups") {
+          sql("CREATE TEMPORARY VIEW row_value_groups AS " +
+            "SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b)")
+          val df = sql("SELECT (a, b) = (1, 2), (a, b) < (1, 3), (a, b) IS NULL, count(*) " +
+            "FROM row_value_groups GROUP BY (a, b)")
+          checkAnswer(df, Seq(Row(true, true, false, 1), Row(null, null, false, 1)))
+          // A column is named after its predicate, as outside an aggregate.
+          assert(df.columns.toSeq.init == Seq(
+            "((a = 1) AND (b = 2))", "((a, b) < (1, 3))", "((a IS NULL) AND (b IS NULL))"))
+          checkAnswer(
+            sql("SELECT (a, b) <> (1, 2), count(*) FROM row_value_groups GROUP BY struct(a, b)"),
+            Seq(Row(false, 1), Row(null, 1)))
+          checkAnswer(
+            sql("SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) <> (1, 2)"),
+            Nil)
+          checkAnswer(
+            sql("SELECT (a, b) FROM row_value_groups GROUP BY (a, b) ORDER BY (a, b) < (1, 3)"),
+            Seq(Row(Row(1, null)), Row(Row(1, 2))))
+          checkAnswer(
+            sql("SELECT (a, b) = (1, 2), (a, b) IS NULL, count(*) " +
+              "FROM row_value_groups GROUP BY (a, b) WITH ROLLUP"),
+            Seq(Row(true, false, 1), Row(null, false, 1), Row(null, true, 2)))
+          checkAnswer(
+            sql("SELECT (a, b) IS NULL, count(*) " +
+              "FROM row_value_groups GROUP BY GROUPING SETS (((a, b)))"),
+            Seq(Row(false, 1), Row(false, 1)))
+          // A column of the row on its own, and another row of its columns, are not grouped.
+          Seq(
+            "SELECT a, count(*) FROM row_value_groups GROUP BY (a, b)",
+            "SELECT (a, b) = (b, a), count(*) FROM row_value_groups GROUP BY (a, b)"
+          ).foreach { query =>
+            val e = intercept[AnalysisException](sql(query))
+            assert(e.getCondition == "MISSING_AGGREGATION", query)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62678: row value predicates return what their field-wise definitions do") {
+    // Every combination of 0, 1 and NULL in two rows of degree 2 and 3, against
+    // `a < x OR (a = x AND b < y)` and the like (ISO/IEC 9075-2 8.2 and 8.8), interpreted and
+    // generated.
+    Seq(2, 3).foreach { degree =>
+      val left = (1 to degree).map(i => s"l$i")
+      val right = (1 to degree).map(i => s"r$i")
+      val columns = (left ++ right).zipWithIndex.map { case (column, i) =>
+        s"nullif(CAST(floor(id / ${math.pow(3, i).toLong}) % 3 AS INT), 2) AS $column"
+      }
+      def ordering(op: String, strict: String, pairs: Seq[(String, String)]): String =
+        pairs match {
+          case Seq((l, r)) => s"($l $op $r)"
+          case (l, r) +: rest => s"($l $strict $r OR ($l = $r AND ${ordering(op, strict, rest)}))"
+        }
+      val pairs = left.zip(right)
+      val equal = pairs.map { case (l, r) => s"$l = $r" }.mkString("(", " AND ", ")")
+      val (leftRow, rightRow) = (left.mkString("(", ", ", ")"), right.mkString("(", ", ", ")"))
+      val definitions = Seq(
+        s"$leftRow = $rightRow" -> equal,
+        s"$leftRow <> $rightRow" -> s"NOT $equal",
+        s"$leftRow < $rightRow" -> ordering("<", "<", pairs),
+        s"$leftRow <= $rightRow" -> ordering("<=", "<", pairs),
+        s"$leftRow > $rightRow" -> ordering(">", ">", pairs),
+        s"$leftRow >= $rightRow" -> ordering(">=", ">", pairs),
+        s"$leftRow IS NULL" -> left.map(c => s"$c IS NULL").mkString("(", " AND ", ")"),
+        s"$leftRow IS NOT NULL" -> left.map(c => s"$c IS NOT NULL").mkString("(", " AND ", ")"))
+      val agree = definitions.map { case (p, definition) => s"(($p) <=> $definition)" }
+      Seq(
+        ("true", CodegenObjectFactoryMode.CODEGEN_ONLY),
+        ("false", CodegenObjectFactoryMode.NO_CODEGEN)).foreach { case (wholeStage, mode) =>
+        withSQLConf(
+            SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString) {
+          checkAnswer(
+            sql(s"SELECT * FROM (SELECT ${columns.mkString(", ")} " +
+              s"FROM range(${math.pow(3, 2 * degree).toLong})) " +
+              s"WHERE NOT (${agree.mkString(" AND ")})"),
+            Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62678: row value predicates of many fields analyze with a small stack") {
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      val columns = (1 to 3000).map(i => s"c$i")
+      val row = columns.mkString("(", ", ", ")")
+      val query = s"SELECT $row < $row, $row = $row, $row <> $row, $row IS NULL " +
+        s"FROM VALUES (${columns.map(_ => "1").mkString(", ")}) AS t(${columns.mkString(", ")})"
+      // A thread's default stack, 1 MB, where predicates whose depth grows with their degree
+      // overflow during analysis.
+      val result = new AtomicReference[Either[Throwable, Seq[Row]]]()
+      val thread = new Thread(null, () => {
+        val outcome = try {
+          Right(sql(query).collect().toSeq)
+        } catch {
+          case e: Throwable => Left(e)
+        }
+        result.set(outcome)
+      }, "row-value-predicates", 1L << 20)
+      thread.start()
+      thread.join()
+      assert(result.get == Right(Seq(Row(false, true, false, false))), result.get)
     }
   }
 

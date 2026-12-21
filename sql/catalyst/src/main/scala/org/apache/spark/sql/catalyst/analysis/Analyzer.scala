@@ -961,6 +961,9 @@ class Analyzer(
       ExtractGenerator ::
       ResolveGenerate ::
       ResolveFunctions ::
+      // Right after ResolveFunctions, which builds the row value predicates that it replaces, so
+      // that the rules below see the predicates of their fields.
+      ResolveRowValuePredicates ::
       ResolveProcedures ::
       BindProcedures ::
       ResolveTableSpec ::
@@ -1171,7 +1174,13 @@ class Analyzer(
         groupByExprs: Seq[Expression],
         aggregationExprs: Seq[NamedExpression],
         child: LogicalPlan): LogicalPlan = {
-      val aggregationExprsNoAlias = aggregationExprs.map(trimNonTopLevelAliases)
+      // A row value comparison or null test of a row the aggregate groups by reads the row from
+      // its grouping expression, which the expansion replaces with its column below, also where
+      // the grouping is resolved only after `ResolveRowValuePredicates` ran.
+      val aggregationExprsNoAlias = aggregationExprs.map { e =>
+        trimNonTopLevelAliases(
+          ResolveRowValuePredicates.readGroupedRows(e, groupByExprs).asInstanceOf[NamedExpression])
+      }
 
       if (groupByExprs.size > GroupingID.dataType.defaultSize * 8) {
         throw QueryCompilationErrors.groupingSizeTooLargeError(GroupingID.dataType.defaultSize * 8)
@@ -1215,9 +1224,12 @@ class Analyzer(
       // and subqueries of UnresolvedHaving so that the rewrite works in most cases.
       // TODO: mark Aggregate as resolved even if it has GROUPING SETS. We can expand it at the end
       //       of the analysis phase.
+      // A row value predicate is built here too: unlike the struct comparison it replaces, it is
+      // a function, which would otherwise resolve only after the aggregate is expanded below,
+      // too late to read a row the aggregate groups by from the grouping expression.
       val colResolved = h.mapExpressions { e =>
-        resolveExpressionByPlanOutput(
-          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true)
+        ResolveRowValuePredicates.buildFunctions(resolveExpressionByPlanOutput(
+          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true))
       }
       val cond = if (SubqueryExpression.hasSubquery(colResolved.havingCondition)) {
         val fake = Project(Alias(colResolved.havingCondition, "fake")() :: Nil, aggregate.child)
@@ -1231,7 +1243,8 @@ class Analyzer(
 
       // Try resolving the condition of the filter as though it is in the aggregate clause
       val (extraAggExprs, Seq(resolvedHavingCond)) =
-        ResolveAggregateFunctions.resolveExprsWithAggregate(Seq(cond), aggForResolving)
+        ResolveAggregateFunctions.resolveExprsWithAggregate(
+          Seq(ResolveRowValuePredicates.readGroupedRows(cond, groupByExprs)), aggForResolving)
 
       // Push the aggregate expressions into the aggregate (if any).
       val newChild = constructAggregate(h, selectedGroupByExprs, groupByExprs,

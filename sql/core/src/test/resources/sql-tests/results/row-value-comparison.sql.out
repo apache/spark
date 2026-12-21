@@ -200,6 +200,123 @@ struct<id:int>
 
 
 -- !query
+CREATE TEMPORARY VIEW row_value_groups AS
+SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) <> (1, 2), (a, b) < (1, 3), (a, b) IS NULL,
+  (a, b) IS NOT NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) ORDER BY 1
+-- !query schema
+struct<named_struct(a, a, b, b):struct<a:int,b:int>,((a = 1) AND (b = 2)):boolean,(NOT ((a = 1) AND (b = 2))):boolean,((a, b) < (1, 3)):boolean,((a IS NULL) AND (b IS NULL)):boolean,((a IS NOT NULL) AND (b IS NOT NULL)):boolean,count(1):bigint>
+-- !query output
+{"a":1,"b":null}	NULL	NULL	NULL	false	false	1
+{"a":1,"b":2}	true	false	true	false	true	1
+
+
+-- !query
+SELECT struct(a, b), (a, b) = (1, 2), (1, 3) > (a, b), count(*)
+FROM row_value_groups GROUP BY struct(a, b) ORDER BY 1
+-- !query schema
+struct<struct(a, b):struct<a:int,b:int>,((a = 1) AND (b = 2)):boolean,((1, 3) > (a, b)):boolean,count(1):bigint>
+-- !query output
+{"a":1,"b":null}	NULL	NULL	1
+{"a":1,"b":2}	true	true	1
+
+
+-- !query
+SELECT (a, b) AS r, (a, b) = (1, 2), count(*) FROM row_value_groups GROUP BY r ORDER BY 1
+-- !query schema
+struct<r:struct<a:int,b:int>,((a = 1) AND (b = 2)):boolean,count(1):bigint>
+-- !query output
+{"a":1,"b":null}	NULL	1
+{"a":1,"b":2}	true	1
+
+
+-- !query
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) <> (1, 2)
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+
+
+
+-- !query
+SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) IS NOT NULL
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+1
+
+
+-- !query
+SELECT (a, b) FROM row_value_groups GROUP BY (a, b) ORDER BY (a, b) < (1, 3), 1
+-- !query schema
+struct<named_struct(a, a, b, b):struct<a:int,b:int>>
+-- !query output
+{"a":1,"b":null}
+{"a":1,"b":2}
+
+
+-- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) WITH ROLLUP ORDER BY 1
+-- !query schema
+struct<named_struct(a, a, b, b):struct<a:int,b:int>,((a = 1) AND (b = 2)):boolean,((a IS NULL) AND (b IS NULL)):boolean,count(1):bigint>
+-- !query output
+NULL	NULL	true	2
+{"a":1,"b":null}	NULL	false	1
+{"a":1,"b":2}	true	false	1
+
+
+-- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY GROUPING SETS (((a, b))) ORDER BY 1
+-- !query schema
+struct<named_struct(a, a, b, b):struct<a:int,b:int>,((a = 1) AND (b = 2)):boolean,((a IS NULL) AND (b IS NULL)):boolean,count(1):bigint>
+-- !query output
+{"a":1,"b":null}	NULL	false	1
+{"a":1,"b":2}	true	false	1
+
+
+-- !query
+SELECT a, count(*) FROM row_value_groups GROUP BY (a, b)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"a\"",
+    "expressionAnyValue" : "\"any_value(a)\""
+  }
+}
+
+
+-- !query
+SELECT (a, b) = (b, a), count(*) FROM row_value_groups GROUP BY (a, b)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"b\"",
+    "expressionAnyValue" : "\"any_value(b)\""
+  }
+}
+
+
+-- !query
 SELECT id, (w, b) <=> (1, CAST(NULL AS INT)) FROM row_values ORDER BY id
 -- !query schema
 struct<id:int,(named_struct(w, w, b, b) <=> named_struct(col1, 1, col2, CAST(NULL AS INT))):boolean>
@@ -307,7 +424,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 SELECT id, (r.*, 0) IS NOT NULL, (r.*, 0) IS NULL, NOT ((r.*, 0) IS NULL) FROM row_values r
 ORDER BY id
 -- !query schema
-struct<id:int,((((id IS NOT NULL) AND (w IS NOT NULL)) AND (b IS NOT NULL)) AND (0 IS NOT NULL)):boolean,((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL)):boolean,(NOT ((((id IS NULL) AND (w IS NULL)) AND (b IS NULL)) AND (0 IS NULL))):boolean>
+struct<id:int,(((id IS NOT NULL) AND (w IS NOT NULL)) AND ((b IS NOT NULL) AND (0 IS NOT NULL))):boolean,(((id IS NULL) AND (w IS NULL)) AND ((b IS NULL) AND (0 IS NULL))):boolean,(NOT (((id IS NULL) AND (w IS NULL)) AND ((b IS NULL) AND (0 IS NULL)))):boolean>
 -- !query output
 1	false	false	true
 2	true	false	true
@@ -765,6 +882,16 @@ struct<id:int>
 
 
 -- !query
+SELECT (a, b), (a, b) = (1, 2), (a, b) IS NULL, count(*)
+FROM row_value_groups GROUP BY (a, b) ORDER BY 1
+-- !query schema
+struct<named_struct(a, a, b, b):struct<a:int,b:int>,(named_struct(a, a, b, b) = named_struct(col1, 1, col2, 2)):boolean,(named_struct(a, a, b, b) IS NULL):boolean,count(1):bigint>
+-- !query output
+{"a":1,"b":null}	false	false	1
+{"a":1,"b":2}	true	false	1
+
+
+-- !query
 SELECT a FROM row_value_one t WHERE (t.* EXCEPT (a), a) = (t.* EXCEPT (a), a) ORDER BY a
 -- !query schema
 struct<a:int>
@@ -793,6 +920,14 @@ SET spark.sql.legacy.compareRowValuesAsStructs=false
 struct<key:string,value:string>
 -- !query output
 spark.sql.legacy.compareRowValuesAsStructs	false
+
+
+-- !query
+DROP VIEW row_value_groups
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query
