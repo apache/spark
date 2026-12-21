@@ -20,15 +20,19 @@ package org.apache.spark.sql.catalyst.expressions
 import java.math.{BigDecimal => JavaBigDecimal}
 import java.util.IllegalFormatConversionException
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, InvalidFormat}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.Cast._
-import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateUnsafeProjection}
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.CharsetProvider
 import org.apache.spark.sql.catalyst.util.CollationFactory
+import org.apache.spark.sql.catalyst.util.ToNumberParser
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.errors.QueryExecutionErrors.toSQLId
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
@@ -161,22 +165,24 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         Elt(Seq.empty).checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`elt`",
         "expectedNum" -> "> 1",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
     checkError(
       exception = intercept[AnalysisException] {
         Elt(Seq(Literal(1))).checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`elt`",
         "expectedNum" -> "> 1",
         "actualNum" -> "1",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
     assert(Elt(Seq(Literal(1), Literal("A"))).checkInputDataTypes().isSuccess)
     assert(Elt(Seq(Literal(1), Literal(2))).checkInputDataTypes() ==
@@ -339,7 +345,35 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Substring(bytes, -2147483647, Int.MinValue), Array.empty[Byte])
     checkEvaluation(Substring(bytes, Int.MinValue, 2), Array.empty[Byte])
     checkEvaluation(Substring(bytes, 1, Int.MaxValue), Array[Byte](1, 2, 3, 4))
-    checkEvaluation(Substring(bytes, Int.MinValue, Int.MaxValue), Array[Byte](1, 2, 3))
+    checkEvaluation(Substring(bytes, Int.MinValue, Int.MaxValue), Array[Byte](1, 2, 3, 4))
+  }
+
+  test("SPARK-62933: substring without a length from Int.MinValue keeps the last element") {
+    val str = "AB-1234"
+    val s = $"a".string.at(0)
+    val row = create_row(str)
+    val bytes = Literal(Array[Byte](1, 2, 3, 4))
+    // The no-length form, and the explicit (Int.MinValue, Int.MaxValue) pair it stands for, run
+    // to the end of the input. Both used to drop the last character or byte.
+    checkEvaluation(new Substring(s, Literal(Int.MinValue)), str, row)
+    checkEvaluation(new Substring(Literal(str), Literal(Int.MinValue)), str)
+    // scalastyle:off nonascii
+    checkEvaluation(new Substring(Literal("caf\u00e9"), Literal(Int.MinValue)), "caf\u00e9")
+    // scalastyle:on nonascii
+    checkEvaluation(new Substring(Literal(""), Literal(Int.MinValue)), "")
+    checkEvaluation(new Substring(bytes, Literal(Int.MinValue)), Array[Byte](1, 2, 3, 4))
+    checkEvaluation(new Substring(Literal(Array.empty[Byte]), Literal(Int.MinValue)),
+      Array.empty[Byte])
+    checkEvaluation(Substring(s, $"b".int.at(1), $"c".int.at(2)), str,
+      create_row(str, Int.MinValue, Int.MaxValue))
+    // Neighbouring positions and lengths keep their results.
+    checkEvaluation(new Substring(s, Literal(Int.MinValue + 1)), str, row)
+    checkEvaluation(Substring(s, Literal(Int.MinValue), Literal(Int.MaxValue - 1)), "AB-12", row)
+    checkEvaluation(new Substring(s, Literal(-3)), "234", row)
+    checkEvaluation(new Substring(bytes, Literal(Int.MinValue + 1)), Array[Byte](1, 2, 3, 4))
+    checkEvaluation(Substring(bytes, Literal(Int.MinValue), Literal(Int.MaxValue - 1)),
+      Array[Byte](1, 2))
+    checkEvaluation(new Substring(bytes, Literal(-2)), Array[Byte](3, 4))
   }
 
   test("string substring_index function") {
@@ -868,16 +902,13 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Literal.create(Int.MinValue, IntegerType), Literal.create(1, IntegerType)), "_Spark SQL")
     checkEvaluation(new Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType)), "_Spark SQL")
-    // SPARK-58713: with a zero length the tail starts at `Int.MinValue` itself. `substringSQL`
-    // only treats an end offset of exactly `Int.MaxValue` as the rest of the input, so without
-    // clamping the tail position this dropped the last character and disagreed with the binary
-    // overload below.
+    // SPARK-58713: with a zero length the tail starts at `Int.MinValue` itself. This used to
+    // drop the last character and disagree with the binary overload below.
     checkEvaluation(Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType), Literal.create(0, IntegerType)), "_Spark SQL")
     checkEvaluation(Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue + 1, IntegerType), Literal.create(0, IntegerType)), "_Spark SQL")
-    // The tail position is clamped in characters, so a multi-byte input keeps every character,
-    // and an empty input has no tail to keep.
+    // A multi-byte input keeps every character, and an empty input has no tail to keep.
     // scalastyle:off nonascii
     checkEvaluation(Overlay(Literal("caf\u00e9 SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType), Literal.create(0, IntegerType)), "_caf\u00e9 SQL")
@@ -1640,6 +1671,54 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Literal.create(null, IntegerType), Literal.create(null, IntegerType)), null)
   }
 
+  for ((expression, expected) <- Seq(
+      (ToNumber(Literal("12"), Literal("99")), Decimal(12)),
+      (TryToNumber(Literal("12"), Literal("99")), Decimal(12)),
+      (ToCharacter(Literal(Decimal(12)), Literal("99")), "12"))) {
+    test(s"number format evaluator copies isolate parser state: ${expression.prettyName}") {
+      checkEvaluation(expression, expected)
+      val first = expression.freshCopyIfContainsStatefulExpression()
+      val second = expression.freshCopyIfContainsStatefulExpression()
+      assert(first ne expression)
+      assert(second ne first)
+      checkEvaluation(first, expected)
+      checkEvaluation(second, expected)
+      val contexts = Seq(first, second).map { copy =>
+        val context = new CodegenContext
+        copy.genCode(context)
+        context.references.collect { case parser: ToNumberParser => parser }.toSeq
+      }
+      assert(contexts.forall(_.size == 1))
+      assert(contexts.head.head ne contexts.last.head)
+      checkEvaluation(expression.withNewChildren(Seq(
+        Literal.create(null, expression.children.head.dataType), Literal("99"))), null)
+    }
+
+    test(s"number format expressions preserve constant folding: ${expression.prettyName}") {
+      val copies = Seq(expression,
+        expression.freshCopyIfContainsStatefulExpression(),
+        expression.freshCopyIfContainsStatefulExpression())
+      copies.foreach { copy =>
+        assert(copy.foldable)
+        val project = Project(Seq(Alias(copy, "result")()), OneRowRelation())
+        val optimized = ConstantFolding(project).asInstanceOf[Project]
+        assert(optimized.projectList.head.asInstanceOf[Alias].child ==
+          Literal.create(expected, expression.dataType))
+      }
+
+      val input = AttributeReference("input", expression.children.head.dataType)()
+      val nonFoldable = expression.withNewChildren(Seq(input, Literal("99")))
+      val nonFoldableCopies = Seq(nonFoldable,
+        nonFoldable.freshCopyIfContainsStatefulExpression(),
+        nonFoldable.freshCopyIfContainsStatefulExpression())
+      nonFoldableCopies.foreach { copy =>
+        assert(!copy.foldable)
+        val project = Project(Seq(Alias(copy, "result")()), LocalRelation(input))
+        assert(ConstantFolding(project) === project)
+      }
+    }
+  }
+
   test("ToNumber: positive tests") {
     Seq(
       ("$345", "S$999,099.99") -> Decimal(345),
@@ -2276,6 +2355,47 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("ToCharacter: zero value with no digits after the decimal point") {
+    def toChar(decimal: Decimal, format: String): Expression = {
+      val expr = ToCharacter(Literal(decimal), Literal(format))
+      assert(expr.checkInputDataTypes() == TypeCheckResult.TypeCheckSuccess)
+      expr
+    }
+    // (input, format, result, result with the legacy config)
+    Seq(
+      (Decimal(0), "9", "0", " "),
+      (Decimal(0), "999", "  0", "   "),
+      (Decimal("0.00"), "999", "  0", "   "),
+      (Decimal(0), "9G999", "    0", "     "),
+      (Decimal(0), "$999", "$  0", "$   "),
+      (Decimal(0), "999S", "  0+", "+   "),
+      (Decimal(0), "S999", "  +0", "   +"),
+      (Decimal(0), "999MI", "  0 ", "    "),
+      (Decimal(0), "999PR", "  0  ", "     "),
+      // These formats already rendered the zero, so the legacy config does not change them.
+      (Decimal(0), "099", "000", "000"),
+      (Decimal(0), "999.", "  0 ", "  0 "),
+      (Decimal(0), "999.9", "  0.0", "  0.0")
+    ).foreach { case (decimal, format, expected, expectedLegacy) =>
+      checkEvaluation(toChar(decimal, format), expected)
+      withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "true") {
+        checkEvaluation(toChar(decimal, format), expectedLegacy)
+      }
+    }
+    val legacyExpr = withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "true") {
+      toChar(Decimal(0), "999")
+    }
+    // The config value is captured when the expression is built, not when it is evaluated.
+    checkEvaluation(legacyExpr, "   ")
+    val rebuilt = legacyExpr.withNewChildren(
+      Seq(Literal(Decimal(0), DecimalType(20, 0)), legacyExpr.children(1)))
+    assert(rebuilt ne legacyExpr)
+    checkEvaluation(rebuilt, "   ")
+    val defaultExpr = toChar(Decimal(0), "999")
+    assert(!defaultExpr.semanticEquals(legacyExpr))
+    assert(defaultExpr.toString == legacyExpr.toString)
+  }
+
   test("find in set") {
     checkEvaluation(
       FindInSet(Literal.create(null, StringType), Literal.create(null, StringType)), null)
@@ -2332,11 +2452,12 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         ParseUrl(Seq(Literal("1"))).checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`parse_url`",
         "expectedNum" -> "[2, 3]",
         "actualNum" -> "1",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
     checkError(
       exception = intercept[AnalysisException] {
@@ -2344,11 +2465,12 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
           Literal("4"))).checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`parse_url`",
         "expectedNum" -> "[2, 3]",
         "actualNum" -> "4",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
     assert(ParseUrl(Seq(Literal("1"), Literal(2))).checkInputDataTypes() == DataTypeMismatch(
       errorSubClass = "UNEXPECTED_INPUT_TYPE",
@@ -2460,11 +2582,12 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
         expr1.checkInputDataTypes()
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`elt`",
         "expectedNum" -> "> 1",
         "actualNum" -> "1",
-        "docroot" -> SPARK_DOC_ROOT)
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot)
     )
 
     // first input to function etl should have IntegerType

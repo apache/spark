@@ -206,6 +206,24 @@ class BroadcastSuite extends SparkFunSuite with LocalSparkContext with Encryptio
     }
   }
 
+  test("SPARK-62646: Destroying a broadcast frees its storage memory in the status store") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+      // Write every update of the driver to the status store.
+      .set(config.Status.LIVE_ENTITY_UPDATE_PERIOD, 0L)
+    sc = new SparkContext(conf)
+    val broadcast = sc.broadcast(Array.fill(1024)(1))
+    sc.listenerBus.waitUntilEmpty()
+    assert(sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER).memoryUsed > 0)
+
+    broadcast.destroy(blocking = true)
+    sc.listenerBus.waitUntilEmpty()
+    val driver = sc.statusStore.executorSummary(SparkContext.DRIVER_IDENTIFIER)
+    assert(driver.memoryUsed === 0)
+    assert(driver.memoryMetrics.get.usedOnHeapStorageMemory === 0)
+  }
+
   /**
    * Verify the persistence of state associated with a TorrentBroadcast in a local-cluster.
    *

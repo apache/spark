@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.expressions.st.STExpressionUtils.isGeoSpatialType
+import org.apache.spark.sql.catalyst.optimizer.SpecialDatetimeValues
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.{PhysicalFractionalType, PhysicalIntegralType, PhysicalNumericType}
@@ -97,6 +98,11 @@ object Cast extends QueryErrorsBase {
     // Geospatial types cannot be cast to/from other data types.
     case (fromType, toType) if isGeoSpatialType(fromType) != isGeoSpatialType(toType) => false
 
+    // A cast of a FILE to STRING or BINARY reads its bytes, so `Cast` does not accept it: only a
+    // cast that the user wrote reads, and FileCastCoercion rewrites it to a cast of the bytes. This
+    // keeps implicit coercion and store assignment from reading files.
+    case (fromType, _: StringType) if fromType.existsRecursively(_.isInstanceOf[FileType]) =>
+      false
     case (_, _: StringType) => true
 
     case (_: StringType, _: BinaryType) => true
@@ -149,7 +155,9 @@ object Cast extends QueryErrorsBase {
     case (BooleanType, _: NumericType) => true
     case (TimestampType, _: NumericType) => true
 
-    case (VariantType, _) => variant.VariantGet.checkDataType(to)
+    case (VariantType, _) =>
+      !variantFileInNotNullSlot(to) && variant.VariantGet.checkDataType(to, allowFileType = true) &&
+        !variantCastTargetRejected(to)
     // Structs and Maps can't be cast to Variants since the Variant spec does not yet contain
     // lossless equivalents for these types. The `to_variant_object` expression can be used instead
     // to convert data of these types to Variant Objects.
@@ -175,7 +183,8 @@ object Cast extends QueryErrorsBase {
 
     // non-null variants can generate nulls even in ANSI mode
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-      canAnsiCast(fromKey, toKey) && canAnsiCast(fromValue, toValue) &&
+      !castsToFile(fromKey, toKey) &&
+        canAnsiCast(fromKey, toKey) && canAnsiCast(fromValue, toValue) &&
         resolvableNullability(fn || (fromValue == VariantType), tn)
 
     // non-null variants can generate nulls even in ANSI mode
@@ -189,6 +198,10 @@ object Cast extends QueryErrorsBase {
         }
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
+    // A FILE casts to a FILE of unknown mode: the value does not change.
+    case (_: FileType, FileType(FileTypeMode.UNKNOWN)) => true
+    // A struct of the FILE fields casts to a FILE of unknown mode.
+    case (s: StructType, FileType(FileTypeMode.UNKNOWN)) => canCastToFileType(s, canAnsiCast)
 
     // Casts from concrete GEOGRAPHY(srid) to mixed GEOGRAPHY(ANY) is allowed.
     case (gt1: GeographyType, gt2: GeographyType) if !gt1.isMixedSrid && gt2.isMixedSrid =>
@@ -208,13 +221,73 @@ object Cast extends QueryErrorsBase {
 
   // If the target data type is a complex type which can't have Null values, we should guarantee
   // that the casting between the element types won't produce Null results.
-  def canTryCast(from: DataType, to: DataType): Boolean = (from, to) match {
+  def canTryCast(from: DataType, to: DataType): Boolean =
+    !tryCastPutsFileInNotNullSlot(from, to) && canTryCastInternal(from, to)
+
+  // Under TRY, a struct without a uri casts to a NULL FILE, so a FILE cast from a struct cannot
+  // fill a slot that is not nullable, at any depth. `forceNullable` does not say so, as the other
+  // modes fail on such a struct instead of returning NULL. A map key cannot be a FILE in any
+  // mode, see `castsToFile`.
+  private def tryCastPutsFileInNotNullSlot(from: DataType, to: DataType): Boolean = {
+    def structToFile(from: DataType, to: DataType): Boolean =
+      from.isInstanceOf[StructType] && to.isInstanceOf[FileType]
+    (from, to) match {
+      case (ArrayType(fromType, _), ArrayType(toType, toNull)) =>
+        (!toNull && structToFile(fromType, toType)) ||
+          tryCastPutsFileInNotNullSlot(fromType, toType)
+      case (MapType(_, fromValue, _), MapType(_, toValue, toNull)) =>
+        (!toNull && structToFile(fromValue, toValue)) ||
+          tryCastPutsFileInNotNullSlot(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+        fromFields.zip(toFields).exists { case (fromField, toField) =>
+          (!toField.nullable && structToFile(fromField.dataType, toField.dataType)) ||
+            tryCastPutsFileInNotNullSlot(fromField.dataType, toField.dataType)
+        }
+      case _ => false
+    }
+  }
+
+  // A cast from a VARIANT leaves a missing key as NULL in every mode, and under TRY also an
+  // invalid FILE object, so it cannot fill a FILE slot that is not nullable, at any depth.
+  private def variantFileInNotNullSlot(to: DataType): Boolean = to match {
+    case ArrayType(elementType, containsNull) =>
+      (!containsNull && elementType.isInstanceOf[FileType]) ||
+        variantFileInNotNullSlot(elementType)
+    case MapType(keyType, valueType, valueContainsNull) =>
+      (!valueContainsNull && valueType.isInstanceOf[FileType]) ||
+        variantFileInNotNullSlot(keyType) || variantFileInNotNullSlot(valueType)
+    case StructType(fields) =>
+      fields.exists { field =>
+        (!field.nullable && field.dataType.isInstanceOf[FileType]) ||
+          variantFileInNotNullSlot(field.dataType)
+      }
+    case _ => false
+  }
+
+  // Whether the cast turns a value that is not a FILE into a FILE, at any depth. A map key cannot
+  // be a FILE, so a cast does not build a map with such keys, as the map constructors do not; a
+  // map that already has FILE keys still casts.
+  private def castsToFile(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: FileType, _) => false
+    case (_, _: FileType) => true
+    case (ArrayType(fromType, _), ArrayType(toType, _)) => castsToFile(fromType, toType)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      castsToFile(fromKey, toKey) || castsToFile(fromValue, toValue)
+    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+      fromFields.zip(toFields).exists { case (fromField, toField) =>
+        castsToFile(fromField.dataType, toField.dataType)
+      }
+    case _ => to.existsRecursively(_.isInstanceOf[FileType])
+  }
+
+  private def canTryCastInternal(from: DataType, to: DataType): Boolean = (from, to) match {
     case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
       canCast(fromType, toType) &&
         resolvableNullability(fn || forceNullable(fromType, toType), tn)
 
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-      canCast(fromKey, toKey) &&
+      !castsToFile(fromKey, toKey) &&
+        canCast(fromKey, toKey) &&
         (!forceNullable(fromKey, toKey)) &&
         canCast(fromValue, toValue) &&
         resolvableNullability(fn || forceNullable(fromValue, toValue), tn)
@@ -234,14 +307,65 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
+   * Whether a TRY cast of a value that is not NULL can return NULL although `to` is an up-cast of
+   * `from`. A DATE far from the epoch overflows the microseconds of a timestamp, and the
+   * conversion between the TIMESTAMP and TIMESTAMP_NTZ families shifts the value by the time
+   * zone's offset, which overflows near an end of the range. Such a conversion in an array
+   * element, map key or value, or struct field that `to` declares NOT NULL fails the enclosing
+   * value instead of leaving NULL in the slot, so it counts too when every slot enclosing it is
+   * NOT NULL as well.
+   */
+  private def tryUpCastCanOverflow(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (DateType, TimestampType | TimestampNTZType | _: AnyTimestampNanoType) => true
+    case _ if TimestampFamily.isLtz(from) && TimestampFamily.isNtz(to) ||
+        TimestampFamily.isNtz(from) && TimestampFamily.isLtz(to) => true
+    case (ArrayType(fromType, _), ArrayType(toType, false)) =>
+      tryUpCastCanOverflow(fromType, toType)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, valueContainsNull)) =>
+      tryUpCastCanOverflow(fromKey, toKey) ||
+        (!valueContainsNull && tryUpCastCanOverflow(fromValue, toValue))
+    case (StructType(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+      fromFields.zip(toFields).exists { case (fromField, toField) =>
+        !toField.nullable && tryUpCastCanOverflow(fromField.dataType, toField.dataType)
+      }
+    case _ => false
+  }
+
+  /**
    * A tag to identify if a CAST added by the table insertion resolver.
    */
   val BY_TABLE_INSERTION = TreeNodeTag[Unit]("by_table_insertion")
 
   /**
+   * Whether a cast that stores a value of type `from` in a table column of type `to` is valid.
+   * Such a cast also turns a FILE of any mode into the FILE EXTERNAL of the column, which an
+   * explicit cast does not: the value does not change, and the file becomes external to the
+   * table that stores it.
+   */
+  private def canCastForTableInsertion(
+      from: DataType,
+      to: DataType,
+      canCast: (DataType, DataType) => Boolean): Boolean = {
+    canCast(from, to) || (to.existsRecursively(_.isInstanceOf[FileType]) &&
+      canCast(from, to.transformRecursively { case _: FileType => FileType() }))
+  }
+
+  /**
    * A tag to decide if a CAST is specified by user.
    */
   val USER_SPECIFIED_CAST = new TreeNodeTag[Unit]("user_specified_cast")
+
+  /**
+   * Marks a user CAST that `ApplyDefaultCollation` rebuilt without [[USER_SPECIFIED_CAST]], so it
+   * is still told apart from a cast the analyzer added.
+   */
+  val RECOLORED_USER_CAST = new TreeNodeTag[Unit]("recolored_user_cast")
+
+  /**
+   * Marks a cast built by a type-name function, without changing its naming or collation.
+   * FileCastCoercion uses this tag to recognize explicit function casts of FILE values.
+   */
+  val FUNCTION_CAST = new TreeNodeTag[Unit]("function_cast")
 
   /**
    * Returns true iff we can cast `from` type to `to` type.
@@ -254,6 +378,11 @@ object Cast extends QueryErrorsBase {
     // Geospatial types cannot be cast to/from other data types.
     case (fromType, toType) if isGeoSpatialType(fromType) != isGeoSpatialType(toType) => false
 
+    // A cast of a FILE to STRING or BINARY reads its bytes, so `Cast` does not accept it: only a
+    // cast that the user wrote reads, and FileCastCoercion rewrites it to a cast of the bytes. This
+    // keeps implicit coercion and store assignment from reading files.
+    case (fromType, _: StringType) if fromType.existsRecursively(_.isInstanceOf[FileType]) =>
+      false
     case (_, _: StringType) => true
 
     case (_: StringType, BinaryType) => true
@@ -313,7 +442,9 @@ object Cast extends QueryErrorsBase {
     case (TimestampType, _: NumericType) => true
     case (_: NumericType, _: NumericType) => true
 
-    case (VariantType, _) => variant.VariantGet.checkDataType(to)
+    case (VariantType, _) =>
+      !variantFileInNotNullSlot(to) && variant.VariantGet.checkDataType(to, allowFileType = true) &&
+        !variantCastTargetRejected(to)
     // Structs and Maps can't be cast to Variants since the Variant spec does not yet contain
     // lossless equivalents for these types. The `to_variant_object` expression can be used instead
     // to convert data of these types to Variant Objects.
@@ -338,7 +469,8 @@ object Cast extends QueryErrorsBase {
         resolvableNullability(fn || forceNullable(fromType, toType), tn)
 
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-      canCast(fromKey, toKey) &&
+      !castsToFile(fromKey, toKey) &&
+        canCast(fromKey, toKey) &&
         (!forceNullable(fromKey, toKey)) &&
         canCast(fromValue, toValue) &&
         resolvableNullability(fn || forceNullable(fromValue, toValue), tn)
@@ -354,6 +486,10 @@ object Cast extends QueryErrorsBase {
         }
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
+    // A FILE casts to a FILE of unknown mode: the value does not change.
+    case (_: FileType, FileType(FileTypeMode.UNKNOWN)) => true
+    // A struct of the FILE fields casts to a FILE of unknown mode.
+    case (s: StructType, FileType(FileTypeMode.UNKNOWN)) => canCastToFileType(s, canCast)
 
     // Casts from concrete GEOGRAPHY(srid) to mixed GEOGRAPHY(ANY) is allowed.
     case (gt1: GeographyType, gt2: GeographyType) if !gt1.isMixedSrid && gt2.isMixedSrid =>
@@ -372,6 +508,22 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
+   * Whether a struct casts to a FILE. It must have the fields of [[FileType.PUBLIC_FIELDS]], in
+   * that order, with names matched by the resolver and types that `canCastField` casts to the
+   * types of the FILE fields. The internal `inline` field cannot be set this way.
+   */
+  private def canCastToFileType(
+      from: StructType,
+      canCastField: (DataType, DataType) => Boolean): Boolean = {
+    val resolver = SQLConf.get.resolver
+    from.fields.length == FileType.PUBLIC_FIELDS.length &&
+      from.fields.zip(FileType.PUBLIC_FIELDS).forall { case (fromField, fileField) =>
+        resolver(fromField.name, fileField.name) &&
+          canCastField(fromField.dataType, fileField.dataType)
+      }
+  }
+
+  /**
    * Return true if we need to use the `timeZone` information casting `from` type to `to` type.
    * The patterns matched reflect the current implementation in the Cast node and must stay in sync
    * with it: a conversion needs the session time zone exactly when its `castTo*` / `castTo*Code`
@@ -380,8 +532,8 @@ object Cast extends QueryErrorsBase {
    * (micro and nanosecond), TIME -> TIMESTAMP_NTZ (whose date fields come from CURRENT_DATE), and
    * both directions of TIME <-> TIMESTAMP_LTZ (the LTZ value is an absolute instant, so extracting
    * its time-of-day and attaching CURRENT_DATE to a TIME both depend on the session time zone).
-   * A cast to STRING is zone-dependent whenever one of those timestamps appears anywhere in the
-   * source type, including under ARRAY/MAP/STRUCT.
+   * A cast to STRING is zone-dependent whenever one of those timestamps, or a VARIANT, appears
+   * anywhere in the source type, including under ARRAY/MAP/STRUCT.
    */
   def needsTimeZone(from: DataType, to: DataType): Boolean = (from, to) match {
     case (VariantType, _) => true
@@ -431,8 +583,10 @@ object Cast extends QueryErrorsBase {
           case (fromField, toField) =>
             needsTimeZone(fromField.dataType, toField.dataType)
         }
-    // `castToString` recurses into ARRAY/MAP/STRUCT and formats each LTZ leaf with `zoneId`, while
-    // the complex-to-complex cases above only match a target of the same shape.
+    // A struct casts to a FILE field by field, as to a struct of the public FILE fields.
+    case (s: StructType, _: FileType) => needsTimeZone(s, StructType(FileType.PUBLIC_FIELDS))
+    // `castToString` recurses into ARRAY/MAP/STRUCT and formats each LTZ or VARIANT leaf with
+    // `zoneId`, while the complex-to-complex cases above only match a target of the same shape.
     case (from, _: StringType) => from.existsRecursively(needsTimeZoneToString)
     case _ => false
   }
@@ -442,13 +596,11 @@ object Cast extends QueryErrorsBase {
    * ARRAY/MAP/STRUCT nodes return false; the caller uses `existsRecursively` to inspect
    * nested types, while Python UDTs recursively check their `sqlType`.
    *
-   * Only the LTZ families carry an absolute instant that has to be localized;
-   * TIMESTAMP_NTZ, DATE and TIME render on a fixed grid, and a nested VARIANT renders
-   * through `VariantVal.toString` at UTC (only a top-level VARIANT reads the zone,
-   * via the `(VariantType, _)` arm).
+   * Only the LTZ families and VARIANT (which can hold a TIMESTAMP) carry an absolute instant that
+   * has to be localized; TIMESTAMP_NTZ, DATE and TIME render on a fixed grid.
    */
   private def needsTimeZoneToString(dt: DataType): Boolean = dt match {
-    case TimestampType | _: TimestampLTZNanosType => true
+    case TimestampType | _: TimestampLTZNanosType | VariantType => true
     // A Python UDT renders through its `sqlType`; a Scala UDT through its `stringifyValue`.
     case pudt: PythonUserDefinedType => pudt.sqlType.existsRecursively(needsTimeZoneToString)
     case _ => false
@@ -594,7 +746,141 @@ object Cast extends QueryErrorsBase {
     case _ => false
   }
 
+  /**
+   * Returns true if a LEGACY cast from `from` type to `to` type never fails at runtime. Among
+   * numeric, boolean and string types, except to CHAR/VARCHAR, it wraps around or saturates on
+   * overflow, or returns null, instead of failing. Returns false for other LEGACY casts, some of
+   * which can fail, for example from an interval to a number, from a string to an interval, and
+   * to CHAR/VARCHAR. The patterns matched reflect the current implementation in the Cast node and
+   * must stay in sync with it.
+   */
+  def isNoThrowLegacyCast(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: NumericType | BooleanType | _: StringType, _: NumericType | BooleanType) => true
+    case _ => isToPlainString(from, to)
+  }
+
+  /**
+   * Returns true if a cast from `from` type to `to` type in `evalMode` is total, as
+   * [[Expression.isTotal]] defines it: it never fails at runtime, and it gives equal results for
+   * equal values. The patterns matched reflect the current implementation in the Cast node and
+   * must stay in sync with it.
+   *
+   * A cast of a value with a FLOAT or DOUBLE in it to a type with a STRING or a VARIANT in it is
+   * left out whether or not it can fail, as it tells -0.0 from 0.0, which are equal. So is every
+   * cast from or to a type with a UDT in it, which renders its value with its own
+   * `stringifyValue`, or a Python UDT as its `sqlType`, which can tell apart values that are
+   * equal, and the checks here do not look inside it. The target is checked too, defensively,
+   * although only a UDT or a NULL can be cast to one.
+   *
+   * Among the other casts, the result is the union of the ones that can not fail in any eval mode
+   * and of the ones that can not fail in `evalMode`, so it does not depend on the order of the
+   * checks.
+   */
+  def isTotalCast(from: DataType, to: DataType, evalMode: EvalMode.Value): Boolean = {
+    // Whether a decimal of a negative scale (`spark.sql.legacy.allowNegativeScaleOfDecimal`) is
+    // cast from or to.
+    val negativeScale = TypeUtils.hasNegativeScale(from) || TypeUtils.hasNegativeScale(to)
+    !tellsSignedZeros(from, to) && !hasUserDefinedType(from) && !hasUserDefinedType(to) &&
+      (cannotFailInAnyMode(from, to, negativeScale) ||
+        cannotFailInMode(from, to, evalMode, negativeScale))
+  }
+
+  // Whether the source type has a FLOAT or DOUBLE and the target type a STRING or VARIANT in it,
+  // so that the cast may keep the sign of a zero, e.g. -0.0 as '-0.0'. A FILE counts as holding a
+  // STRING, as its uri, content_type and checksum are. This is conservative: it does not match
+  // the fields of the types.
+  private def tellsSignedZeros(from: DataType, to: DataType): Boolean =
+    from.existsRecursively(t => t == FloatType || t == DoubleType) &&
+      to.existsRecursively(t =>
+        t.isInstanceOf[StringType] || t == VariantType || t.isInstanceOf[FileType])
+
+  // `existsRecursively` does not look inside a UDT, so neither does this.
+  private def hasUserDefinedType(dt: DataType): Boolean =
+    dt.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
+
+  // The casts that can not fail in any eval mode, also in ANSI mode.
+  private def cannotFailInAnyMode(
+      from: DataType, to: DataType, negativeScale: Boolean): Boolean =
+    // A numeric up-cast holds also from or to a decimal of a negative scale, as a widening between
+    // decimals never calls `Decimal.toLong`; a change to a negative scale only checks that
+    // `spark.sql.legacy.allowNegativeScaleOfDecimal` is on. So does a decimal to a FLOAT or a
+    // DOUBLE. The other ones do not: `Decimal.toLong` raises for a decimal of a negative scale.
+    isNumericUpCast(from, to) || isDecimalToFloatOrDouble(from, to) ||
+      (!negativeScale && (isTimestampToDate(from, to) || isToPlainString(from, to)))
+
+  // The casts that can not fail in the given eval mode but can in another one: outside ANSI mode,
+  // the casts that return NULL, wrap or clamp for a value they can not convert.
+  private def cannotFailInMode(
+      from: DataType,
+      to: DataType,
+      evalMode: EvalMode.Value,
+      negativeScale: Boolean): Boolean = evalMode match {
+    // TRY mode catches the errors of the cast, but not from a string, which runs the LEGACY cast,
+    // and that one raises for a decimal of a negative scale.
+    case EvalMode.TRY => !negativeScale || !from.isInstanceOf[StringType]
+    // A cast of a date to a timestamp is left out also in LEGACY mode, as converting a date far
+    // from the epoch to microseconds overflows there.
+    case EvalMode.LEGACY =>
+      !negativeScale && (isStringToDatetime(from, to) || isNoThrowLegacyCast(from, to))
+    case EvalMode.ANSI => false
+  }
+
+  // Only the numeric pairs are taken from `canUpCast`, which also covers e.g. DATE to TIMESTAMP,
+  // which can overflow, and casts between complex types. Among the numeric ones, it only takes a
+  // decimal to an integral type whose values all fit.
+  private def isNumericUpCast(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: NumericType, _: NumericType) => canUpCast(from, to)
+    case _ => false
+  }
+
+  // `Decimal.toDouble` and `Decimal.toFloat` round through a `BigDecimal`, also for a negative
+  // scale, and do not check the range in ANSI mode.
+  private def isDecimalToFloatOrDouble(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: DecimalType, FloatType | DoubleType) => true
+    case _ => false
+  }
+
+  private def isTimestampToDate(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (TimestampType | TimestampNTZType, DateType) => true
+    case _ => false
+  }
+
+  // A CHAR or VARCHAR target checks the length of the string. A string to a STRING of another
+  // collation, as `CollationTypeCoercion` adds for an explicit `COLLATE`, keeps the value.
+  private def isToPlainString(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: NumericType | BooleanType | _: StringType, s: StringType) =>
+      StringHelper.isPlainString(s)
+    case _ => false
+  }
+
+  // A string to a date or a timestamp does not raise in LEGACY mode: the parsers catch the errors
+  // and return None, which becomes NULL. `isNoThrowLegacyCast` does not cover it.
+  private def isStringToDatetime(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: StringType, DateType | TimestampType | TimestampNTZType) => true
+    case _ => false
+  }
+
   def resolvableNullability(from: Boolean, to: Boolean): Boolean = !from || to
+
+  // A cast from VARIANT returns NULL for a struct field whose key is missing, and for an array
+  // element or map value whose JSON value is null, unless that element or value is itself a
+  // VARIANT, which holds a variant null instead. So, as `resolvableNullability` does for a
+  // nullable source slot, reject a target with a non-nullable slot the cast can fill with NULL.
+  private def variantCastTargetRejected(to: DataType): Boolean =
+    hasNonNullableSlotCastCanFillWithNull(to) &&
+      !SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET)
+
+  private def hasNonNullableSlotCastCanFillWithNull(dt: DataType): Boolean = dt match {
+    case StructType(fields) =>
+      fields.exists(f => !f.nullable || hasNonNullableSlotCastCanFillWithNull(f.dataType))
+    case ArrayType(elementType, containsNull) =>
+      (!containsNull && elementType != VariantType) ||
+        hasNonNullableSlotCastCanFillWithNull(elementType)
+    case MapType(_, valueType, valueContainsNull) =>
+      (!valueContainsNull && valueType != VariantType) ||
+        hasNonNullableSlotCastCanFillWithNull(valueType)
+    case _ => false
+  }
 
   /**
    * We process literals such as 'Infinity', 'Inf', '-Infinity' and 'NaN' etc in case
@@ -720,6 +1006,8 @@ case class Cast(
 
   override protected def withNewChildInternal(newChild: Expression): Cast = copy(child = newChild)
 
+  override def isTotal: Boolean = Cast.isTotalCast(child.dataType, dataType, evalMode)
+
   // CAST_TO_TIMESTAMP must be set on a superset of the targets accepted by
   // Cast.isTimeToTimestampNTZ / isTimeToTimestampLTZ. ComputeCurrentTime relies on
   // this bit to reach TIME->TIMESTAMP rewrites; if narrowed, those casts silently
@@ -736,8 +1024,16 @@ case class Cast(
   }
 
   override def contextIndependentFoldable: Boolean = {
-    child.contextIndependentFoldable && !Cast.needsTimeZone(child.dataType, dataType)
+    child.contextIndependentFoldable && !Cast.needsTimeZone(child.dataType, dataType) &&
+      specialDatetimeValue.isEmpty
   }
+
+  /**
+   * The special value that this casts, such as 'today' or 'epoch', which `SpecialDatetimeValues`
+   * replaces with its value. Evaluating the cast does not give that value.
+   */
+  private[sql] lazy val specialDatetimeValue: Option[UTF8String] =
+    SpecialDatetimeValues.specialValueOf(this)
 
   def ansiEnabled: Boolean = {
     evalMode == EvalMode.ANSI || (evalMode == EvalMode.TRY && !canUseLegacyCastForTryCast)
@@ -749,6 +1045,15 @@ case class Cast(
   }
 
   private def typeCheckFailureInCast: DataTypeMismatch = evalMode match {
+    case _ if child.dataType == VariantType && !Cast.variantFileInNotNullSlot(dataType) &&
+        variant.VariantGet.checkDataType(dataType, allowFileType = true) &&
+        Cast.variantCastTargetRejected(dataType) =>
+      DataTypeMismatch(
+        errorSubClass = "CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+        messageParameters = Map(
+          "srcType" -> toSQLType(child.dataType),
+          "targetType" -> toSQLType(dataType),
+          "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
     case EvalMode.ANSI =>
       if (containsTag(Cast.BY_TABLE_INSERTION)) {
         Cast.typeCheckFailureMessage(child.dataType, dataType,
@@ -781,13 +1086,18 @@ case class Cast(
 
   override def checkInputDataTypes(): TypeCheckResult = {
     TypeUtils.failUnsupportedDataType(dataType, SQLConf.get)
-    val canCast = evalMode match {
-      case EvalMode.LEGACY => Cast.canCast(child.dataType, dataType)
-      case EvalMode.ANSI => Cast.canAnsiCast(child.dataType, dataType)
-      case EvalMode.TRY => Cast.canTryCast(child.dataType, dataType)
+    val canCastFn: (DataType, DataType) => Boolean = evalMode match {
+      case EvalMode.LEGACY => Cast.canCast
+      case EvalMode.ANSI => Cast.canAnsiCast
+      case EvalMode.TRY => Cast.canTryCast
       case other => throw new SparkIllegalArgumentException(
         errorClass = "_LEGACY_ERROR_TEMP_3232",
         messageParameters = Map("other" -> other.toString))
+    }
+    val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
+      Cast.canCastForTableInsertion(child.dataType, dataType, canCastFn)
+    } else {
+      canCastFn(child.dataType, dataType)
     }
     if (canCast) {
       TypeCheckResult.TypeCheckSuccess
@@ -801,10 +1111,8 @@ case class Cast(
   } else {
     (child.dataType, dataType) match {
       case (_: StringType, BinaryType) => child.nullable
-      // TODO: Implement a more accurate method for checking whether a decimal value can be cast
-      //       as integral types without overflow. Currently, the cast can overflow even if
-      //       "Cast.canUpCast" method returns true.
-      case (_: DecimalType, _: IntegralType) => true
+      // An up-cast that can still overflow, and the TRY cast returns NULL for it.
+      case (from, to) if Cast.tryUpCastCanOverflow(from, to) => true
       case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType)
     }
   }
@@ -1270,6 +1578,8 @@ case class Cast(
       b => CastUtils.floatToShortExact(b.asInstanceOf[Float])
     case DoubleType if ansiEnabled =>
       b => CastUtils.doubleToShortExact(b.asInstanceOf[Double])
+    case _: DecimalType if ansiEnabled =>
+      b => b.asInstanceOf[Decimal].roundToShort()
     case x: NumericType if ansiEnabled =>
       val exactNumeric = PhysicalNumericType.exactNumeric(x)
       b =>
@@ -1336,6 +1646,8 @@ case class Cast(
       b => CastUtils.floatToByteExact(b.asInstanceOf[Float])
     case DoubleType if ansiEnabled =>
       b => CastUtils.doubleToByteExact(b.asInstanceOf[Double])
+    case _: DecimalType if ansiEnabled =>
+      b => b.asInstanceOf[Decimal].roundToByte()
     case x: NumericType if ansiEnabled =>
       val exactNumeric = PhysicalNumericType.exactNumeric(x)
       b =>
@@ -1510,8 +1822,9 @@ case class Cast(
       identity
   }
 
-  private[this] def castArray(fromType: DataType, toType: DataType): Any => Any = {
-    val elementCast = cast(fromType, toType)
+  private[this] def castArray(
+      fromType: DataType, toType: DataType, toContainsNull: Boolean): Any => Any = {
+    val elementCast = cast(fromType, toType, toContainsNull)
     // TODO: Could be faster?
     buildCast[ArrayData](_, array => {
       val values = new Array[Any](array.numElements())
@@ -1527,8 +1840,9 @@ case class Cast(
   }
 
   private[this] def castMap(from: MapType, to: MapType): Any => Any = {
-    val keyCast = castArray(from.keyType, to.keyType)
-    val valueCast = castArray(from.valueType, to.valueType)
+    // A map key cannot be NULL.
+    val keyCast = castArray(from.keyType, to.keyType, toContainsNull = false)
+    val valueCast = castArray(from.valueType, to.valueType, to.valueContainsNull)
     buildCast[MapData](_, map => {
       val keys = keyCast(map.keyArray()).asInstanceOf[ArrayData]
       val values = valueCast(map.valueArray()).asInstanceOf[ArrayData]
@@ -1538,7 +1852,7 @@ case class Cast(
 
   private[this] def castStruct(from: StructType, to: StructType): Any => Any = {
     val castFuncs: Array[(Any) => Any] = from.fields.zip(to.fields).map {
-      case (fromField, toField) => cast(fromField.dataType, toField.dataType)
+      case (fromField, toField) => cast(fromField.dataType, toField.dataType, toField.nullable)
     }
     // TODO: Could be faster?
     buildCast[InternalRow](_, row => {
@@ -1594,19 +1908,39 @@ case class Cast(
         case _: GeographyType => castToGeography(from)
         case _: GeometryType => castToGeometry(from)
         case array: ArrayType =>
-          castArray(from.asInstanceOf[ArrayType].elementType, array.elementType)
+          castArray(from.asInstanceOf[ArrayType].elementType, array.elementType,
+            array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
           identity[Any]
+        case ft: FileType if ft.acceptsType(from) =>
+          identity[Any]
+        case _: FileType => castToFileType(from)
         case _: UserDefinedType[_] =>
           throw QueryExecutionErrors.cannotCastError(from, to)
       }
     }
   }
 
-  private def cast(from: DataType, to: DataType): Any => Any = {
-    if (!isTryCast || canUseLegacyCastForTryCast) {
+  // Casts a struct of the FILE fields to a FILE. The struct cast gives the public fields, the
+  // internal `inline` field is appended as NULL, and the value is validated.
+  private[this] def castToFileType(from: DataType): Any => Any = from match {
+    case s: StructType =>
+      castStruct(s, StructType(FileType.PUBLIC_FIELDS)).andThen { row =>
+        val withInline = FileTypeCastUtils.appendInlineField(row.asInstanceOf[InternalRow])
+        FileTypeCastUtils.validateFileTypeRow(withInline, s)
+      }
+    case _ =>
+      throw QueryExecutionErrors.cannotCastError(from, FileType())
+  }
+
+  // Under TRY, a conversion that fails gives NULL in the value it fills: the result, an array
+  // element, a map value or a struct field. An element, value or field that the target type
+  // declares NOT NULL, or a map key, cannot hold NULL (`toNullable` is false), so its failure
+  // reaches the conversion of the nearest enclosing value that can, or the result.
+  private def cast(from: DataType, to: DataType, toNullable: Boolean): Any => Any = {
+    if (!isTryCast || canUseLegacyCastForTryCast || !toNullable) {
       castInternal(from, to)
     } else {
       (input: Any) =>
@@ -1633,7 +1967,7 @@ case class Cast(
     }
   }
 
-  protected[this] lazy val cast: Any => Any = cast(child.dataType, dataType)
+  protected[this] lazy val cast: Any => Any = cast(child.dataType, dataType, toNullable = true)
 
   protected override def nullSafeEval(input: Any): Any = cast(input)
 
@@ -1655,8 +1989,8 @@ case class Cast(
     val eval = child.genCode(ctx)
     val nullSafeCast = nullSafeCastFunction(child.dataType, dataType, ctx)
 
-    ev.copy(code = eval.code +
-      castCode(ctx, eval.value, eval.isNull, ev.value, ev.isNull, dataType, nullSafeCast))
+    ev.copy(code = eval.code + castCode(ctx, eval.value, eval.isNull, ev.value, ev.isNull,
+      dataType, nullSafeCast, resultNullable = true))
   }
 
   // The function arguments are: `input`, `result` and `resultIsNull`. We don't need `inputIsNull`
@@ -1711,21 +2045,46 @@ case class Cast(
     case _: GeometryType => castToGeometryCode(from)
 
     case array: ArrayType =>
-      castArrayCode(from.asInstanceOf[ArrayType].elementType, array.elementType, ctx)
+      castArrayCode(
+        from.asInstanceOf[ArrayType].elementType, array.elementType, array.containsNull, ctx)
     case map: MapType => castMapCode(from.asInstanceOf[MapType], map, ctx)
     case struct: StructType => castStructCode(from.asInstanceOf[StructType], struct, ctx)
     case udt: UserDefinedType[_] if udt.acceptsType(from) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
+    case ft: FileType if ft.acceptsType(from) =>
+      (c, evPrim, evNull) => code"$evPrim = $c;"
+    case _: FileType => castToFileTypeCode(from, ctx)
     case _: UserDefinedType[_] =>
       throw QueryExecutionErrors.cannotCastError(from, to)
   }
 
+  // The generated version of `castToFileType`.
+  private[this] def castToFileTypeCode(from: DataType, ctx: CodegenContext): CastFunction =
+    from match {
+      case s: StructType =>
+        val helperCls = FileTypeCastUtils.getClass.getName.stripSuffix("$")
+        val sourceType = ctx.addReferenceObj("sourceType", s)
+        val structCast = castStructCode(s, StructType(FileType.PUBLIC_FIELDS), ctx)
+        (input, result, resultIsNull) =>
+          code"""
+            ${structCast(input, result, resultIsNull)}
+            $result = $helperCls.appendInlineField($result);
+            $result = $helperCls.validateFileTypeRow($result, $sourceType);
+          """
+      case _ =>
+        throw QueryExecutionErrors.cannotCastError(from, FileType())
+    }
+
   // Since we need to cast input expressions recursively inside ComplexTypes, such as Map's
   // Key and Value, Struct's field, we need to name out all the variable names involved in a cast.
+  // Under TRY, only a result that can be NULL (`resultNullable`) catches the failure of its
+  // conversion, as in the interpreted `cast`.
   protected[this] def castCode(ctx: CodegenContext, input: ExprValue, inputIsNull: ExprValue,
-    result: ExprValue, resultIsNull: ExprValue, resultType: DataType, cast: CastFunction): Block = {
+    result: ExprValue, resultIsNull: ExprValue, resultType: DataType, cast: CastFunction,
+    resultNullable: Boolean): Block = {
     val javaType = JavaCode.javaType(resultType)
-    val castCodeWithTryCatchIfNeeded = if (!isTryCast || canUseLegacyCastForTryCast) {
+    val catchesFailure = isTryCast && !canUseLegacyCastForTryCast && resultNullable
+    val castCodeWithTryCatchIfNeeded = if (!catchesFailure) {
       s"${cast(input, result, resultIsNull)}"
     } else {
       s"""
@@ -2742,7 +3101,10 @@ case class Cast(
   }
 
   private[this] def castArrayCode(
-      fromType: DataType, toType: DataType, ctx: CodegenContext): CastFunction = {
+      fromType: DataType,
+      toType: DataType,
+      toContainsNull: Boolean,
+      ctx: CodegenContext): CastFunction = {
     val elementCast = nullSafeCastFunction(fromType, toType, ctx)
     val arrayClass = JavaCode.javaType(classOf[GenericArrayData])
     val fromElementNull = ctx.freshVariable("feNull", BooleanType)
@@ -2765,8 +3127,8 @@ case class Cast(
             boolean $fromElementNull = false;
             $javaType $fromElementPrim =
               ${CodeGenerator.getValue(c, fromType, j)};
-            ${castCode(ctx, fromElementPrim,
-              fromElementNull, toElementPrim, toElementNull, toType, elementCast)}
+            ${castCode(ctx, fromElementPrim, fromElementNull, toElementPrim, toElementNull,
+              toType, elementCast, resultNullable = toContainsNull)}
             if ($toElementNull) {
               $values[$j] = null;
             } else {
@@ -2779,8 +3141,9 @@ case class Cast(
   }
 
   private[this] def castMapCode(from: MapType, to: MapType, ctx: CodegenContext): CastFunction = {
-    val keysCast = castArrayCode(from.keyType, to.keyType, ctx)
-    val valuesCast = castArrayCode(from.valueType, to.valueType, ctx)
+    // A map key cannot be NULL.
+    val keysCast = castArrayCode(from.keyType, to.keyType, toContainsNull = false, ctx)
+    val valuesCast = castArrayCode(from.valueType, to.valueType, to.valueContainsNull, ctx)
 
     val mapClass = JavaCode.javaType(classOf[ArrayBasedMapData])
 
@@ -2796,10 +3159,10 @@ case class Cast(
       code"""
         final ArrayData $keys = $c.keyArray();
         final ArrayData $values = $c.valueArray();
-        ${castCode(ctx, keys, FalseLiteral,
-          convertedKeys, convertedKeysNull, ArrayType(to.keyType), keysCast)}
-        ${castCode(ctx, values, FalseLiteral,
-          convertedValues, convertedValuesNull, ArrayType(to.valueType), valuesCast)}
+        ${castCode(ctx, keys, FalseLiteral, convertedKeys, convertedKeysNull,
+          ArrayType(to.keyType), keysCast, resultNullable = false)}
+        ${castCode(ctx, values, FalseLiteral, convertedValues, convertedValuesNull,
+          ArrayType(to.valueType), valuesCast, resultNullable = false)}
 
         $evPrim = new $mapClass($convertedKeys, $convertedValues);
       """
@@ -2829,8 +3192,8 @@ case class Cast(
         } else {
           $fromType $fromFieldPrim =
             ${CodeGenerator.getValue(tmpInput, from.fields(i).dataType, i.toString)};
-          ${castCode(ctx, fromFieldPrim,
-            fromFieldNull, toFieldPrim, toFieldNull, to.fields(i).dataType, cast)}
+          ${castCode(ctx, fromFieldPrim, fromFieldNull, toFieldPrim, toFieldNull,
+            to.fields(i).dataType, cast, resultNullable = to.fields(i).nullable)}
           if ($toFieldNull) {
             $tmpResult.setNullAt($i);
           } else {

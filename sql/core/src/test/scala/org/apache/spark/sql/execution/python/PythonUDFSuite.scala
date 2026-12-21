@@ -17,16 +17,19 @@
 
 package org.apache.spark.sql.execution.python
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
 import org.apache.arrow.memory.BufferAllocator
 
-import org.apache.spark.{SparkEnv, SparkException}
+import org.apache.spark.{SparkEnv, SparkException, TaskContext}
+import org.apache.spark.api.python.{ChainedPythonFunctions, PythonException, PythonRunner, PythonUtils}
 import org.apache.spark.internal.config.Python.PYTHON_UDF_PIPELINED_EXECUTION
 import org.apache.spark.sql.{AnalysisException, DataFrame, IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.functions.{aggregate, array, avg, col, count, lit, transform}
+import org.apache.spark.sql.functions.{aggregate, array, assert_true, avg, col, count, lit, transform}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{LongType, StringType, StructType}
@@ -185,6 +188,20 @@ class PythonUDFSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63031: Python UDFs on both join sides that read a UDF with no input give the " +
+    "right rows") {
+    assume(shouldTestPythonUDFs)
+    val l = Seq((1, 10), (2, 20), (3, 30)).toDF("id", "v")
+    val r = Seq((1, 20), (2, 20), (3, 5)).toDF("id", "v")
+    val one = pythonTestUDF(lit(1))
+    val condition = l("id") === r("id") &&
+      pythonTestUDF(one + l("v")) > 15 && pythonTestUDF(one + r("v")) > 15
+    // Only id 2 passes both checks: id 1 fails the left check and id 3 the right check.
+    checkAnswer(
+      l.join(r, condition, "full_outer").select(l("id"), r("id")),
+      Seq(Row(2, 2), Row(1, null), Row(3, null), Row(null, 1), Row(null, 3)))
+  }
+
   test("SPARK-53311: Nondeterministic Python UDF pull out in aggregate with grouping") {
     assume(shouldTestPythonUDFs)
 
@@ -251,6 +268,28 @@ class PythonUDFSuite extends SharedSparkSession {
       s"pythonTotalTime should be > 0, but was $pythonTotalTime")
   }
 
+  test("default compute does not pull row input when worker initialization fails") {
+    assume(shouldTestPythonUDFs)
+    // A real worker rejects the empty pickled command during initialization.
+    val function = PythonUtils.createPythonFunction(Array.emptyByteArray)
+    val runner = new PythonRunner(Seq(ChainedPythonFunctions(Seq(function))), None)
+    val context = TaskContext.empty()
+    val inputPulls = new AtomicInteger(0)
+    val input = Iterator.single(Array[Byte](1)).map { row =>
+      inputPulls.incrementAndGet()
+      row
+    }
+    try {
+      val error = intercept[PythonException] {
+        runner.compute(input, 0, context).hasNext
+      }
+      assert(error.getMessage.contains("EOFError"))
+      assert(inputPulls.get() == 0)
+    } finally {
+      context.markTaskCompleted(None)
+    }
+  }
+
   test("reused Python worker initialization excludes pre-task idle time") {
     assume(shouldTestPythonUDFs)
 
@@ -274,8 +313,8 @@ class PythonUDFSuite extends SharedSparkSession {
       val totalTime = pythonExec.metrics("pythonTotalTime").value
 
       assert(bootTime === 0L, s"expected a reused Python worker, but boot time was $bootTime ms")
-      assert(initTime <= totalTime,
-        s"initialization time $initTime ms exceeded total worker time $totalTime ms")
+      assert(initTime >= 0L && initTime <= totalTime,
+        s"initialization time $initTime ms fell outside the worker's $totalTime ms")
     }
   }
 
@@ -405,6 +444,29 @@ class PythonUDFSuite extends SharedSparkSession {
         }
       } finally {
         SparkEnv.get.conf.remove(PYTHON_UDF_PIPELINED_EXECUTION)
+      }
+    }
+  }
+
+  test("SPARK-60633: a throwable filter condition is not pushed below a Python UDF " +
+    "evaluation ahead of its order") {
+    assume(shouldTestPythonUDFs)
+    val udfs = Seq(pythonTestUDF) ++ (if (shouldTestPandasUDFs) {
+      Seq(TestScalarPandasUDF(name = "pandasUDF", Some(LongType)))
+    } else {
+      Nil
+    })
+    udfs.foreach { testUDF =>
+      // `assert_true(id > 5)` only holds for the rows `f > 5` keeps. Once the UDF is extracted
+      // into its own operator, `f > 5` cannot be pushed below it. The query is built inside the
+      // config loop, so it is planned under that config.
+      def df(): DataFrame = spark.range(0, 10, 1, 1)
+        .select($"id", testUDF($"id") as "f")
+        .where($"f" > 5 && assert_true($"id" > 5).isNull)
+      Seq(true, false).foreach { avoid =>
+        withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> avoid.toString) {
+          checkAnswer(df(), (6L until 10L).map(i => Row(i, i)))
+        }
       }
     }
   }

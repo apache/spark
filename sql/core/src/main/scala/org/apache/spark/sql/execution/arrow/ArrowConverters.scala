@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -99,7 +100,7 @@ private[sql] object ArrowConverters extends Logging {
     // Create compression codec based on config
     private val codec = ArrowCompressionUtils.createCompressionCodec(
       SQLConf.get.arrowCompressionCodec, SQLConf.get.arrowZstdCompressionLevel)
-    protected val unloader = new VectorUnloader(root, true, codec, true)
+    protected val unloader = ArrowCompressionUtils.createVectorUnloader(root, codec)
     protected val arrowWriter = ArrowWriter.create(root)
     protected def maxBytesPerBatch: Long = -1L
 
@@ -591,9 +592,12 @@ private[sql] object ArrowConverters extends Logging {
       arrowBatches: Iterator[Array[Byte]],
       schemaString: String,
       session: SparkSession): DataFrame = {
+    val schema = DataType.fromJson(schemaString).asInstanceOf[StructType]
+    // A FILE in Python local data needs the same flag as in a query.
+    TypeUtils.failIfFileTypeDisabled(schema, session.sessionState.conf)
     toDataFrame(
       arrowBatches,
-      DataType.fromJson(schemaString).asInstanceOf[StructType],
+      schema,
       session,
       session.sessionState.conf.sessionLocalTimeZone,
       false,

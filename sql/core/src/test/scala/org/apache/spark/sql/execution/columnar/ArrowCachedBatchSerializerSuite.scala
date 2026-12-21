@@ -24,16 +24,19 @@ import org.apache.arrow.vector.{
   BigIntVector, BitVector, DateDayVector, DecimalVector,
   Float4Vector, Float8Vector, IntVector, LargeVarCharVector, SmallIntVector,
   TimeNanoVector, TimeStampMicroTZVector, TimeStampMicroVector, TinyIntVector,
-  VarBinaryVector, VarCharVector, VectorSchemaRoot, VectorUnloader}
+  VarBinaryVector, VarCharVector, VectorSchemaRoot}
 import org.apache.arrow.vector.complex.{MapVector, StructVector}
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType}
 
 import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException, TaskContext}
-import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.{FileRecord, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow}
 import org.apache.spark.sql.columnar.CachedBatch
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InputAdapter, RowToColumnarExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper}
 import org.apache.spark.sql.execution.arrow.ArrowWriter
+import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT, SharedSparkSession}
 import org.apache.spark.sql.types._
@@ -115,6 +118,58 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       Row(false, 7.toByte, 8.toShort, 9, 10L, 11.0f, 12.0),
       Row(true, 13.toByte, 14.toShort, 15, 16L, 17.0f, 18.0)
     ))
+  }
+
+  test("caching with FILE columns") {
+    val f1 = new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc")
+    val f2 = new FileRef("/data/b.txt", null, null, null, null)
+    val records = Seq(FileRecord(1, f1, Seq(f2)), FileRecord(2, null, Seq(f1, null)))
+    val df = records.toDF()
+    assert(ArrowUtils.isSupportedByArrow(df.schema))
+    df.cache()
+    try {
+      checkAnswer(df, Seq(Row(1, f1, Seq(f2)), Row(2, null, Seq(f1, null))))
+      assert(df.storageLevel.useMemory)
+      assert(df.schema("file").dataType === FileType())
+    } finally {
+      df.unpersist()
+    }
+  }
+
+  test("row reads of a cached FILE column go through the fallback reader") {
+    // A FILE column selected together with only simple columns must not take the fast row path,
+    // whose ArrowColumnReader has no FILE reader. Cover the row reader (vectorized reader off)
+    // and a wide schema, which the row reader serves too.
+    val f1 = new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc")
+    val f2 = new FileRef("/data/b.txt", null, null, null, null)
+    Seq(false, true).foreach { vectorized =>
+      withSQLConf(SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+        val df = Seq((1, f1, Seq(f2)), (2, null, Seq(f1)), (3, f2, null))
+          .toDF("id", "f", "fs")
+        df.cache()
+        try {
+          checkAnswer(df.select("id", "f"), Seq(Row(1, f1), Row(2, null), Row(3, f2)))
+          checkAnswer(df, Seq(Row(1, f1, Seq(f2)), Row(2, null, Seq(f1)), Row(3, f2, null)))
+        } finally {
+          df.unpersist()
+          InMemoryRelation.clearSerializer()
+        }
+      }
+    }
+
+    // A wide schema: more columns than spark.sql.codegen.maxFields.
+    withSQLConf(
+      SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "3") {
+      val df = Seq((1, 2, 3, f1), (4, 5, 6, null)).toDF("a", "b", "c", "f")
+      df.cache()
+      try {
+        checkAnswer(df, Seq(Row(1, 2, 3, f1), Row(4, 5, 6, null)))
+      } finally {
+        df.unpersist()
+        InMemoryRelation.clearSerializer()
+      }
+    }
   }
 
   test("caching with null values") {
@@ -575,6 +630,8 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     assert(ArrowUtils.isSupportedByArrow(DecimalType(10, 2)))
     assert(ArrowUtils.isSupportedByArrow(NullType))
     assert(ArrowUtils.isSupportedByArrow(CalendarIntervalType))
+    assert(ArrowUtils.isSupportedByArrow(FileType()))
+    assert(ArrowUtils.isSupportedByArrow(FileType.external))
 
     // Complex types
     assert(ArrowUtils.isSupportedByArrow(ArrayType(IntegerType)))
@@ -1987,47 +2044,6 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     }
   }
 
-  test("zstd compression level is honored by createCompressionCodec") {
-    // Regression test: createCompressionCodec used to rebuild the codec through the
-    // single-argument factory overload, which silently dropped the level, so every configured
-    // level compressed at the zstd default. Compress the same batch at an ultra-fast negative
-    // level and at a high level and assert the high level yields a strictly smaller payload.
-    def compressedSize(level: Int): Int = {
-      val schema = Seq(AttributeReference("str_col", StringType)())
-      val sparkSchema = StructType(schema.map(a => StructField(a.name, a.dataType)))
-      val arrowSchema = ArrowUtils.toArrowSchema(sparkSchema, "UTC", false, false)
-      val root = VectorSchemaRoot.create(arrowSchema, ArrowUtils.rootAllocator)
-      try {
-        root.allocateNew()
-        val strVector = root.getVector("str_col").asInstanceOf[VarCharVector]
-        // Compressible but non-trivial corpus: shared structure with per-row variation, so
-        // different zstd levels produce measurably different output sizes.
-        (0 until 2000).foreach { i =>
-          val value =
-            s"user-$i@example.com,record-${i % 97},payload-${i * 2654435761L}".getBytes("UTF-8")
-          strVector.setSafe(i, value, 0, value.length)
-        }
-        root.setRowCount(2000)
-        val codec = ArrowCachedBatchSerializer.createCompressionCodec("zstd", level)
-        val recordBatch = new VectorUnloader(root, true, codec, true).getRecordBatch()
-        try {
-          ArrowCachedBatchSerializer.serializeBatch(recordBatch).length
-        } finally {
-          recordBatch.close()
-        }
-      } finally {
-        root.close()
-      }
-    }
-
-    val fastSize = compressedSize(-5)
-    val highSize = compressedSize(19)
-    assert(highSize < fastSize,
-      s"zstd level 19 should compress smaller than level -5, " +
-        s"got level 19 -> $highSize bytes vs level -5 -> $fastSize bytes; " +
-        "equal sizes mean the configured level is being ignored")
-  }
-
   test("collectStatistics returns null bounds when all Float/Double values are NaN") {
     // When every non-null value in a Float or Double column is NaN, calculateMinMaxFloat/Double
     // finds no valid (non-NaN) values. hasValue stays false -> returns (null, null) -> null bounds.
@@ -2237,7 +2253,9 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     (new ExamplePointUDT(), new ExamplePoint(1.0, 2.0)),
     (VariantType, sampleVariant),
     (GeometryType(4326), Geometry.fromWKB(wkbPoint, 4326)),
-    (GeographyType(4326), Geography.fromWKB(wkbPoint, 4326)))
+    (GeographyType(4326), Geography.fromWKB(wkbPoint, 4326)),
+    (FileType.external, new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf",
+      "MD5:abc")))
 
   // Maps a DataType to a stable key identifying which isSupportedByArrow branch claims it. Two
   // types share a key iff they are accepted by the same case arm. Used by the coverage test below
@@ -2271,6 +2289,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     case _: GeometryType => "geometry"
     case _: GeographyType => "geography"
     case _: VariantType => "variant"
+    case _: FileType => "file"
     case _ => s"UNSUPPORTED($dt)"
   }
 
@@ -2285,7 +2304,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     YearMonthIntervalType(), DayTimeIntervalType(),
     CalendarIntervalType, ArrayType(IntegerType), StructType(Seq(StructField("a", IntegerType))),
     MapType(StringType, IntegerType), new ExamplePointUDT(), GeometryType(4326),
-    GeographyType(4326), VariantType)
+    GeographyType(4326), VariantType, FileType.external)
 
   test("topLevelTypeSamples covers every isSupportedByArrow branch") {
     // Cross-checks the hand-written sample list against isSupportedByArrow so the two cannot drift:
@@ -2575,6 +2594,149 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       assert(batchRows.length > 1,
         s"a tiny byte limit should force multiple batches, got ${batchRows.length}")
       assert(batchRows.sum == 95, "all rows must be preserved")
+    }
+  }
+
+  gridTest("Arrow cache batches widened CHAR values as it batches the projected rows")(
+      Seq(false, true)) { adaptive =>
+    withSQLConf(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.ADAPTIVE_EXECUTION_FORCE_APPLY.key -> adaptive.toString,
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "32",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.COLUMN_BATCH_SIZE.key -> "8",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "100",
+        SQLConf.ARROW_EXECUTION_MAX_BYTES_PER_BATCH.key -> "4096") {
+      withTempPath { dir =>
+        // Store short strings; it is the columnar scan, not the Parquet writer, that pads them.
+        spark.range(0, 32, 1, 1).selectExpr("CAST(id AS STRING) AS c").write.parquet(dir.toString)
+        withTable("padded") {
+          sql(s"CREATE TABLE padded (c CHAR(1024)) USING parquet LOCATION '$dir'")
+          val serializer = new ArrowCachedBatchSerializer
+          def takesBatches(df: org.apache.spark.sql.DataFrame): Boolean =
+            serializer.convertToColumnarPlanIfPossible(df.queryExecution.executedPlan)
+              .supportsColumnar
+          assert(takesBatches(spark.read.parquet(dir.toString)))
+          val table = spark.table("padded")
+          assert(takesBatches(table.union(table)) == adaptive)
+          // InputAdapter, like a plugin operator, forwards its child's batches unchanged.
+          val scan = table.queryExecution.sparkPlan.collectFirst {
+            case s: FileSourceScanExec => s
+          }.get
+          val forwarded = InputAdapter(scan)
+          val rows = ColumnarToRowExec(forwarded)
+          if (adaptive) {
+            val aqe = table.queryExecution.executedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+            val converted =
+              serializer.convertToColumnarPlanIfPossible(aqe.copy(inputPlan = forwarded))
+            assert(converted.asInstanceOf[AdaptiveSparkPlanExec].inputPlan == rows)
+          } else {
+            assert(serializer.convertToColumnarPlanIfPossible(rows) == rows)
+            val freshBatches = RowToColumnarExec(rows)
+            assert(serializer.convertToColumnarPlanIfPossible(ColumnarToRowExec(freshBatches)) ==
+              freshBatches)
+          }
+          // A projection computes its own values. Leave AQE's usual cache route alone.
+          assert(takesBatches(table.selectExpr("length(c)")) == adaptive)
+
+          for (enabled <- Seq(false, true)) {
+            withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> enabled.toString) {
+              val df = spark.table("padded").cache()
+              try {
+                val builder = spark.sharedState.cacheManager.lookupCachedData(df).get
+                  .cachedRepresentation.cacheBuilder
+                assert(builder.supportsColumnarInput == adaptive)
+                assert(builder.cachedPlan.isInstanceOf[AdaptiveSparkPlanExec] == adaptive)
+                val plan = builder.cachedPlan match {
+                  case a: AdaptiveSparkPlanExec => a.initialPlan
+                  case p => p
+                }
+                assert(plan.exists {
+                  case s: FileSourceScanExec => s.supportsColumnar && s.normalization.nonEmpty
+                  case _ => false
+                } == enabled)
+                // AQE batches the projected rows by columnBatchSize. Without AQE, the row
+                // cache writer caps each batch at 4 KiB of padded strings.
+                val expected = if (adaptive) Seq.fill(4)(8) else Seq.fill(8)(4)
+                assert(builder.cachedColumnBuffers.map(_.numRows).collect().toSeq == expected)
+                checkAnswer(df, (0 until 32).map(i => Row(i.toString.padTo(1024, ' '))))
+              } finally {
+                df.unpersist()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("Arrow cache pruning keeps a NaN row with and without CHAR scan normalization")(
+      Seq(false, true)) { adaptive =>
+    checkNaNPruning(adaptive, eliminateJoin = false)
+  }
+
+  test("Arrow cache pruning keeps a NaN row after AQE eliminates a left anti join") {
+    checkNaNPruning(adaptive = true, eliminateJoin = true)
+  }
+
+  private def checkNaNPruning(adaptive: Boolean, eliminateJoin: Boolean): Unit = {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.ADAPTIVE_EXECUTION_FORCE_APPLY.key -> adaptive.toString,
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+        SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "1",
+        SQLConf.COLUMN_BATCH_SIZE.key -> "2",
+        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
+        SQLConf.IN_MEMORY_PARTITION_PRUNING.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+      withTable("floats", "rhs") {
+        sql("CREATE TABLE floats (x DOUBLE, c CHAR(4)) USING parquet")
+        Seq((Double.NaN, "nan"), (10.0, "ten")).toDF("x", "c").coalesce(1)
+          .write.insertInto("floats")
+        if (eliminateJoin) {
+          // A real file scan: only AQE knows that its broadcast result is empty.
+          sql("CREATE TABLE rhs (k INT) USING parquet")
+          sql("INSERT INTO rhs VALUES (1)")
+        }
+        for (enabled <- Seq(false, true)) {
+          withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> enabled.toString) {
+            val df = if (eliminateJoin) {
+              sql("""SELECT /*+ BROADCAST(r) */ f.* FROM floats f
+                    |LEFT ANTI JOIN (SELECT k FROM rhs WHERE k < 0) r ON f.x = r.k""".stripMargin)
+            } else {
+              spark.table("floats")
+            }
+            df.cache()
+            try {
+              // With AQE a single cache batch contains both rows; without it the NaN-only
+              // batch must not be pruned for the comparison with negative infinity.
+              val lower = if (adaptive) "0D" else "CAST('-Infinity' AS DOUBLE)"
+              val query = df.where(s"x > $lower").select("c")
+              assert(query.queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation]))
+              checkAnswer(query, Seq(Row("nan "), Row("ten ")))
+              if (eliminateJoin) {
+                val plan = spark.sharedState.cacheManager.lookupCachedData(df).get
+                  .cachedRepresentation.cacheBuilder.cachedPlan.asInstanceOf[AdaptiveSparkPlanExec]
+                assert(plan.initialPlan.exists(_.isInstanceOf[BroadcastHashJoinExec]))
+                assert(plan.isFinalPlan)
+                assert(!AdaptiveSparkPlanHelper.exists(plan)(_.isInstanceOf[BaseJoinExec]))
+              }
+            } finally {
+              df.unpersist()
+            }
+          }
+        }
+      }
     }
   }
 

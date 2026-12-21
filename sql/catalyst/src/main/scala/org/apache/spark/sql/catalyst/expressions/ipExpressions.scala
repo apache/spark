@@ -24,77 +24,35 @@ import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
-/**
- * Utility methods for IPv4 address processing.
- * All methods use pure integer arithmetic - no JNI, no java.net.InetAddress.
- */
 object Ipv4Utils {
 
-  /**
-   * Convert IPv4 string to Long.
-   * Returns None if the input is not a valid IPv4 address.
-   *
-   * Validation rules (Flink-compatible):
-   * - Accepts 1-4 dot-separated parts (short-form IP support)
-   * - Each part must be an integer 0-255
-   * - Leading zeros are parsed as decimal (not octal), matching MySQL/Flink behavior
-   * - No non-digit characters (except '.')
-   * - No empty segments, no leading/trailing dots, no whitespace
-   * - No negative numbers
-   *
-   * Short-form assembly (Flink-compatible):
-   * - 1 part:  n        -> 0.0.0.n  (value = n)
-   * - 2 parts: a.b      -> a.0.0.b  (value = (a<<24) | b)
-   * - 3 parts: a.b.c    -> a.b.0.c  (value = (a<<24) | (b<<16) | c)
-   * - 4 parts: a.b.c.d  -> direct mapping (value = (a<<24) | (b<<16) | (c<<8) | d)
-   */
+  // Each dot fixes the preceding octet from the left. The last octet always occupies
+  // the low byte, so short forms such as a.b.c expand to a.b.0.c.
   def ipv4ToLong(ipv4: String): Option[Long] = {
-    if (ipv4 == null || ipv4.isEmpty) return None
+    if (ipv4 == null) return None
+    var address = 0L
+    var shift = 24
+    var octet = 0
+    var start = 0
     var i = 0
     while (i < ipv4.length) {
       val c = ipv4.charAt(i)
-      if (c != '.' && (c < '0' || c > '9')) return None
-      i += 1
-    }
-    // Use split with -1 limit to preserve trailing empty strings.
-    // This ensures "192.168.1." -> ["192","168","1",""] (4 parts, last empty)
-    val parts = ipv4.split("\\.", -1)
-    // Check for leading dot (split gives empty first element)
-    if (parts(0).isEmpty) return None
-    val numParts = parts.length
-    if (numParts > 4) return None
-    val segments = new Array[Long](numParts)
-    i = 0
-    while (i < numParts) {
-      val part = parts(i)
-      // Empty segment check (e.g., "192..1" or trailing "192.168.1.")
-      if (part.isEmpty) return None
-      try {
-        val value = part.toLong
-        // Check for out-of-range
-        if (value > 255) return None
-        // Leading zeros are accepted and parsed as decimal,
-        // matching MySQL and Flink behavior (not octal like POSIX inet_aton).
-        segments(i) = value
-      } catch {
-        case _: NumberFormatException => return None
+      if (c >= '0' && c <= '9') {
+        octet = octet * 10 + (c - '0')
+        if (octet > 255) return None
+      } else if (c == '.' && i > start && shift > 0) {
+        address |= octet.toLong << shift
+        shift -= 8
+        octet = 0
+        start = i + 1
+      } else {
+        return None
       }
       i += 1
     }
-    val result = numParts match {
-      case 1 => segments(0)
-      case 2 => (segments(0) << 24) | segments(1)
-      case 3 => (segments(0) << 24) | (segments(1) << 16) | segments(2)
-      case 4 =>
-        (segments(0) << 24) | (segments(1) << 16) | (segments(2) << 8) | segments(3)
-    }
-    Some(result)
+    if (i == start) None else Some(address | octet.toLong)
   }
 
-  /**
-   * Convert Long to IPv4 dotted-decimal string.
-   * Returns None if value is out of range (<0 or >0xFFFFFFFF).
-   */
   def longToIpv4(value: Long): Option[String] = {
     if (value < 0 || value > 0xFFFFFFFFL) return None
     val a = (value >> 24) & 0xFF
@@ -131,7 +89,7 @@ object Ipv4Utils {
     In ANSI mode, an invalid IPv4 address string raises an error.
     Use try_inet_aton to return NULL for invalid inputs instead.
   """,
-  since = "5.0.0",
+  since = "4.5.0",
   group = "misc_funcs")
 // scalastyle:on line.size.limit
 case class InetAton(child: Expression, failOnError: Boolean = SQLConf.get.ansiEnabled)
@@ -142,11 +100,7 @@ case class InetAton(child: Expression, failOnError: Boolean = SQLConf.get.ansiEn
   override def prettyName: String = "inet_aton"
   override def nullIntolerant: Boolean = true
   override def nullable: Boolean = true
-  // Override foldable to false: failOnError defaults to SQLConf.get.ansiEnabled,
-  // so the expression is context-dependent. ConstantFolding must not evaluate it
-  // during planning (e.g. doc generation), as it would throw for invalid inputs
-  // when failOnError is true. This trades a minor constant-folding opportunity
-  // (valid literal inputs won't be pre-evaluated) for safety.
+  // Defer ANSI errors for invalid literals to evaluation.
   override def foldable: Boolean = false
 
   override def inputTypes: Seq[AbstractDataType] =
@@ -166,12 +120,11 @@ case class InetAton(child: Expression, failOnError: Boolean = SQLConf.get.ansiEn
     val errors = QueryExecutionErrors.getClass.getName.stripSuffix("$")
     val resultVar = ctx.freshName("result")
     nullSafeCodeGen(ctx, ev, input => {
-      val failExpr = if (failOnError) "true" else "false"
       s"""
         |scala.Option $resultVar = $utils.ipv4ToLong($input.toString());
         |if ($resultVar.isDefined()) {
         |  ${ev.value} = ((java.lang.Long) $resultVar.get()).longValue();
-        |} else if ($failExpr) {
+        |} else if ($failOnError) {
         |  throw $errors.invalidIpv4AddressError($input);
         |} else {
         |  ${ev.isNull} = true;
@@ -205,7 +158,7 @@ case class InetAton(child: Expression, failOnError: Boolean = SQLConf.get.ansiEn
   note = """
     In ANSI mode, a value outside the valid IPv4 range (0 to 4294967295) raises an error.
   """,
-  since = "5.0.0",
+  since = "4.5.0",
   group = "misc_funcs")
 // scalastyle:on line.size.limit
 case class InetNtoa(child: Expression, failOnError: Boolean = SQLConf.get.ansiEnabled)
@@ -218,7 +171,6 @@ case class InetNtoa(child: Expression, failOnError: Boolean = SQLConf.get.ansiEn
   override def prettyName: String = "inet_ntoa"
   override def nullIntolerant: Boolean = true
   override def nullable: Boolean = true
-  // Override foldable to false: same reason as InetAton.
   override def foldable: Boolean = false
 
   override def inputTypes: Seq[AbstractDataType] = Seq(LongType)
@@ -236,12 +188,11 @@ case class InetNtoa(child: Expression, failOnError: Boolean = SQLConf.get.ansiEn
     val errors = QueryExecutionErrors.getClass.getName.stripSuffix("$")
     val resultVar = ctx.freshName("result")
     nullSafeCodeGen(ctx, ev, input => {
-      val failExpr = if (failOnError) "true" else "false"
       s"""
         |scala.Option $resultVar = $utils.longToIpv4($input);
         |if ($resultVar.isDefined()) {
         |  ${ev.value} = UTF8String.fromString((String) $resultVar.get());
-        |} else if ($failExpr) {
+        |} else if ($failOnError) {
         |  throw $errors.invalidIpv4LongError($input);
         |} else {
         |  ${ev.isNull} = true;
@@ -271,7 +222,7 @@ case class InetNtoa(child: Expression, failOnError: Boolean = SQLConf.get.ansiEn
       > SELECT _FUNC_('invalid');
        NULL
   """,
-  since = "5.0.0",
+  since = "4.5.0",
   group = "misc_funcs")
 // scalastyle:on line.size.limit
 case class TryInetAton(expr: Expression, replacement: Expression)
@@ -304,7 +255,7 @@ case class TryInetAton(expr: Expression, replacement: Expression)
       > SELECT _FUNC_(-1);
        NULL
   """,
-  since = "5.0.0",
+  since = "4.5.0",
   group = "misc_funcs")
 // scalastyle:on line.size.limit
 case class TryInetNtoa(expr: Expression, replacement: Expression)

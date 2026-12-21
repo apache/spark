@@ -165,6 +165,13 @@ public final class UnsafeExternalRowSorter {
     return sorter.getSortTimeNanos();
   }
 
+  /**
+   * Return the total memory spilled by this sorter, in bytes.
+   */
+  public long getSpillSize() {
+    return sorter.getSpillSize();
+  }
+
   public void cleanupResources() {
     isReleased = true;
     sorter.cleanupResources();

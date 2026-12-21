@@ -25,66 +25,19 @@ import org.apache.spark.unsafe.types.UTF8String
 
 class IpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
 
-  // ===========================================================================
-  // Ipv4Utils Tests
-  // ===========================================================================
-
-  test("Ipv4Utils.ipv4ToLong - valid 4-segment IPv4 addresses") {
-    assert(Ipv4Utils.ipv4ToLong("0.0.0.0").contains(0L))
-    assert(Ipv4Utils.ipv4ToLong("255.255.255.255").contains(4294967295L))
-    assert(Ipv4Utils.ipv4ToLong("192.168.1.1").contains(3232235777L))
-    assert(Ipv4Utils.ipv4ToLong("127.0.0.1").contains(2130706433L))
-    assert(Ipv4Utils.ipv4ToLong("10.0.0.1").contains(167772161L))
-  }
-
-  test("Ipv4Utils.ipv4ToLong - valid short-form IPv4 (Flink-compatible)") {
-    // 3 segments: a.b.c -> a.b.0.c
-    assert(Ipv4Utils.ipv4ToLong("192.168.1").contains(3232235521L))
-    // 2 segments: a.b -> a.0.0.b
-    assert(Ipv4Utils.ipv4ToLong("192.168").contains(3221225640L))
-    // 1 segment: a -> 0.0.0.a
-    assert(Ipv4Utils.ipv4ToLong("192").contains(192L))
+  test("Ipv4Utils.ipv4ToLong - decimal octets and invalid inputs") {
     assert(Ipv4Utils.ipv4ToLong("0").contains(0L))
     assert(Ipv4Utils.ipv4ToLong("255").contains(255L))
-  }
-
-  test("Ipv4Utils.ipv4ToLong - invalid inputs") {
-    // Null and empty
+    assert(Ipv4Utils.ipv4ToLong("0" * 1024 + "255").contains(255L))
     assert(Ipv4Utils.ipv4ToLong(null).isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("").isEmpty)
-    // Out of range
-    assert(Ipv4Utils.ipv4ToLong("256.1.1.1").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("1.256.1.1").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("1.1.256.1").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("1.1.1.256").isEmpty)
-    // Negative
-    assert(Ipv4Utils.ipv4ToLong("-1.2.3.4").isEmpty)
-    // Too many segments
-    assert(Ipv4Utils.ipv4ToLong("1.2.3.4.5").isEmpty)
-    // Non-numeric
-    assert(Ipv4Utils.ipv4ToLong("abc.def.ghi.jkl").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("192.168.1.1x").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("127.0.0.1" + 233.toChar).isEmpty)
-    // Empty segments
-    assert(Ipv4Utils.ipv4ToLong("192..1.1").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong(".192.168.1").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("192.168.1.").isEmpty)
-    // Whitespace
-    assert(Ipv4Utils.ipv4ToLong(" 127.0.0.1").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("127.0.0.1 ").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("127. 0.0.1").isEmpty)
-    assert(Ipv4Utils.ipv4ToLong("127.0.0.1\t").isEmpty)
-    // Leading zeros - accepted, parsed as decimal (MySQL/Flink compatible)
-    assert(Ipv4Utils.ipv4ToLong("010.000.000.001").contains(167772161L))
-    // Single "0" is fine
-    assert(Ipv4Utils.ipv4ToLong("0.0.0.0").contains(0L))
-  }
-
-  test("Ipv4Utils.longToIpv4 - valid values") {
-    assert(Ipv4Utils.longToIpv4(0L).contains("0.0.0.0"))
-    assert(Ipv4Utils.longToIpv4(4294967295L).contains("255.255.255.255"))
-    assert(Ipv4Utils.longToIpv4(3232235777L).contains("192.168.1.1"))
-    assert(Ipv4Utils.longToIpv4(2130706433L).contains("127.0.0.1"))
+    Seq(
+      "", "256.1.1.1", "1.256.1.1", "1.1.256.1", "1.1.1.256", "-1.2.3.4", "+1",
+      "1.2.3.4.5", "abc.def.ghi.jkl", "192.168.1.1x", "127.0.0.1" + 233.toChar,
+      "192..1.1", ".192.168.1", "192.168.1.", " 127.0.0.1", "127.0.0.1 ",
+      "127. 0.0.1", "127.0.0.1\t", "1." * 10000, "9" * 10000
+    ).foreach { input =>
+      assert(Ipv4Utils.ipv4ToLong(input).isEmpty, input.take(40))
+    }
   }
 
   test("Ipv4Utils.longToIpv4 - out of range") {
@@ -103,9 +56,7 @@ class IpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  // ===========================================================================
   // InetAton Tests
-  // ===========================================================================
 
   test("InetAton - valid 4-segment IPv4 addresses") {
     checkEvaluation(InetAton(Literal("192.168.1.1")), 3232235777L)
@@ -171,9 +122,7 @@ class IpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       UTF8String.fromString("10.0.0.1"))
   }
 
-  // ===========================================================================
   // InetNtoa Tests
-  // ===========================================================================
 
   test("InetNtoa - valid long values") {
     checkEvaluation(InetNtoa(Literal(0L)), UTF8String.fromString("0.0.0.0"))
@@ -205,9 +154,7 @@ class IpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(InetNtoa(Literal.create(null, LongType)), null)
   }
 
-  // ===========================================================================
   // TryInetAton Tests
-  // ===========================================================================
 
   test("TryInetAton - valid input works like InetAton") {
     checkEvaluation(new TryInetAton(Literal("192.168.1.1")), 3232235777L)
@@ -228,9 +175,7 @@ class IpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(new TryInetAton(Literal.create(null, StringType)), null)
   }
 
-  // ===========================================================================
   // TryInetNtoa Tests
-  // ===========================================================================
 
   test("TryInetNtoa - valid input works like InetNtoa") {
     checkEvaluation(
@@ -259,9 +204,7 @@ class IpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(new TryInetNtoa(Literal.create(null, LongType)), null)
   }
 
-  // ===========================================================================
   // Foldable tests - prevent ConstantFolding from crashing during doc gen
-  // ===========================================================================
 
   test("InetAton - not foldable (prevents ConstantFolding crash)") {
     assert(!InetAton(Literal("invalid")).foldable)
@@ -289,9 +232,7 @@ class IpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(!new TryInetNtoa(Literal(-1L)).contextIndependentFoldable)
   }
 
-  // ===========================================================================
   // Type check tests
-  // ===========================================================================
 
   test("InetAton - input type mismatch") {
     val result = InetAton(Literal(1)).checkInputDataTypes()

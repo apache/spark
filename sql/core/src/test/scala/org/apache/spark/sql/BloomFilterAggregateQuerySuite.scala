@@ -28,6 +28,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
 import org.apache.spark.tags.ExtendedSQLTest
+import org.apache.spark.util.sketch.{BloomFilter, BloomFilterFolding}
 
 /**
  * Query tests for the Bloom filter aggregate and filter function.
@@ -121,7 +122,7 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
               condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
               parameters = Map(
                 "exprName" -> "estimatedNumItems",
-                "valueRange" -> "[0, positive]",
+                "valueRange" -> s"(0, ${Long.MaxValue}]",
                 "currentValue" -> toSQLValue(numEstimatedItems, LongType),
                 "sqlExpr" -> (s""""bloom_filter_agg(col, CAST($numEstimatedItems AS BIGINT), """ +
                   s"""CAST($numBits AS BIGINT))"""")),
@@ -146,7 +147,7 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
               condition = "DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE",
               parameters = Map(
                 "exprName" -> "numBits",
-                "valueRange" -> "[0, positive]",
+                "valueRange" -> s"(0, ${Long.MaxValue}]",
                 "currentValue" -> toSQLValue(numBits, LongType),
                 "sqlExpr" -> (s""""bloom_filter_agg(col, CAST($numEstimatedItems AS BIGINT), """ +
                   s"""CAST($numBits AS BIGINT))"""")),
@@ -325,6 +326,79 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
       Row(false))
   }
 
+  test("Test that might_contain can take a constant value input (V3)") {
+    // A V3 bloom filter of the values 1 to 10.
+    val bloom =
+      "X'000000030000000D0000000000000003BCA1BEA6303CE97B9E04A02633051A3A396061BBE7689C56'"
+    checkAnswer(
+      spark.sql(s"SELECT might_contain($bloom, 5L), might_contain($bloom, 201L)"),
+      Row(true, false))
+  }
+
+  test("SPARK-62421: bloom_filter_agg builds the version that the legacy conf sets") {
+    // The filter `BloomFilter.create` builds of 0 to 9, with `version`, the sizes and seed 0.
+    def filterOf(version: BloomFilter.Version, numItems: Long, numBits: Long): BloomFilter = {
+      val filter = BloomFilter.create(version, numItems, numBits, 0)
+      (0L until 10L).foreach(filter.putLong)
+      filter
+    }
+    def check(version: BloomFilter.Version): Unit = {
+      // Without sizes, `bloom_filter_agg` takes the default ones.
+      val bytes = spark.sql("SELECT bloom_filter_agg(CAST(id AS LONG)) FROM range(10)")
+        .head().getAs[Array[Byte]](0)
+      assert(BloomFilter.readFrom(bytes) == filterOf(version,
+        conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS),
+        conf.getConf(SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS)))
+      assert(spark.range(10).stat.bloomFilter("id", 10, 0.03) ==
+        filterOf(version, 10, BloomFilter.optimalNumOfBits(10, 0.03)))
+    }
+    check(BloomFilter.Version.V3)
+    withSQLConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
+      check(BloomFilter.Version.V2)
+    }
+  }
+
+  // A bloom filter aggregate for folding to 0.01, under a max number of bits of `maxNumBits`.
+  private def foldingAggregateOf(
+      numItems: Long,
+      share: Long,
+      maxNumBits: Long = 1L << 26): BloomFilterAggregate =
+    withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_MAX_NUM_BITS.key -> maxNumBits.toString) {
+      BloomFilterAggregate.forFolding(AttributeReference("id", LongType)(), numItems, share, 0.01)
+    }
+
+  test("SPARK-62688: a bloom filter aggregate for folding gets the bits its items need, within " +
+      "what serialize takes") {
+    // 9585 bits for 1000 items, rounded up to 256 words.
+    val aggregate = foldingAggregateOf(1000, 10)
+    assert(aggregate.numBitsExpression == Literal(16384L))
+    assert(aggregate.estimatedNumItemsExpression ==
+      Literal(BloomFilterFolding.numItemsAtFpp(16384, 0.01)))
+    // The max number of items would raise the number of hash functions of a large filter.
+    assert(!aggregate.capped)
+    // A share of a million items overfills 2^20 bits at 0.01, so it sets the hash functions.
+    assert(foldingAggregateOf(1L << 30, 1000000, 1L << 20).estimatedNumItemsExpression ==
+      Literal(1000000L))
+    // 2^33 bits at most, the largest power of 2 that `serialize` takes.
+    assert(foldingAggregateOf(Long.MaxValue, 1, Long.MaxValue).numBitsExpression ==
+      Literal(1L << 33))
+  }
+
+  test("SPARK-62688: a bloom filter aggregate for folding builds version 3 bloom filters, " +
+      "whatever the version where it runs, and folds its result") {
+    val aggregate = foldingAggregateOf(1000, 10)
+    val buffer = withSQLConf(SQLConf.LEGACY_BLOOM_FILTER_AGGREGATE_VERSION.key -> "2") {
+      aggregate.createAggregationBuffer()
+    }
+    assert(buffer == BloomFilter.create(BloomFilter.Version.V3,
+      BloomFilterFolding.numItemsAtFpp(16384, 0.01), 16384, 0))
+    (0L until 10L).foreach(buffer.putLong)
+    val result =
+      BloomFilterAggregate.deserialize(aggregate.eval(buffer).asInstanceOf[Array[Byte]])
+    // 10 items need far fewer than the 16384 bits it starts with.
+    assert(result.bitSize() < 16384 && result == BloomFilterFolding.foldToFpp(buffer, 0.01))
+  }
+
   test("Test that bloom_filter_agg produces a NULL with empty input") {
     checkAnswer(
       spark.sql("""SELECT bloom_filter_agg(cast(id as long)) from range(1, 1)"""),
@@ -340,6 +414,16 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
          |            null) null_value
          """.stripMargin),
       Row(null, null, null))
+  }
+
+  test("SPARK-62593: might_contain with a negative or NULL BIGINT literal value") {
+    // The scalar subquery keeps the call from folding, so the literal reaches codegen.
+    checkAnswer(
+      spark.sql(
+        """SELECT might_contain((SELECT bloom_filter_agg(id) FROM range(-5, 5)), -1L),
+          |  might_contain((SELECT bloom_filter_agg(id) FROM range(-5, 5)), CAST(NULL AS BIGINT))
+          |""".stripMargin),
+      Row(true, null))
   }
 
   test("Test that a query with bloom_filter_agg has partial aggregates") {

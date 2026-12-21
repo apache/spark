@@ -25,7 +25,7 @@ import java.util.Locale
 
 import org.apache.commons.text.StringEscapeUtils
 
-import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.{QueryContext, SparkException, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, FunctionRegistry, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
@@ -93,9 +93,8 @@ trait TimestampFormatterHelper extends TimeZoneAwareExpression {
   protected def forTimestampNTZ: Boolean = false
 
   @transient final protected lazy val formatterOption: Option[TimestampFormatter] =
-    if (formatString.foldable) {
-      Option(formatString.eval()).map(fmt => getFormatter(fmt.toString))
-    } else None
+    ExprUtils.tryEvalFoldable(formatString).flatMap(Option(_))
+      .map(fmt => getFormatter(fmt.toString))
 
   final protected def getFormatter(fmt: String): TimestampFormatter = {
     TimestampFormatter(
@@ -508,10 +507,25 @@ case class CurrentBatchTimestamp(
 }
 
 /**
+ * A date arithmetic expression that raises its overflow error in every evaluation mode, so it has
+ * a query context in every mode. With ANSI mode off, `d + 1` and `d1 - d2` are first analyzed
+ * into an `Add` and a `Subtract`, which have no query context as they cannot fail, and the
+ * expression that replaces them keeps its own, as `SupportQueryContext.copyTagsFrom` copies only
+ * a context with an origin.
+ */
+trait DateArithmeticQueryContext extends SupportQueryContext {
+  override def initQueryContext(): Option[QueryContext] = Some(origin.context)
+}
+
+/**
  * Adds a number of days to startdate.
  */
 @ExpressionDescription(
-  usage = "_FUNC_(start_date, num_days) - Returns the date that is `num_days` after `start_date`.",
+  usage = """_FUNC_(start_date, num_days) - Returns the date that is `num_days` after `start_date`.
+      If the result is earlier than the minimum DATE `-5877641-06-23` or later than the maximum
+      DATE `+5881580-07-11`, the function fails with `DATETIME_OVERFLOW` regardless of
+      `spark.sql.ansi.enabled`.
+      """,
   arguments = """
     Arguments:
       * start_date - The starting date.
@@ -526,9 +540,12 @@ case class CurrentBatchTimestamp(
   """,
   group = "datetime_funcs",
   since = "1.5.0")
-case class DateAdd(startDate: Expression, days: Expression)
-  extends BinaryExpression with ExpectsInputTypes {
+case class DateAdd(startDate: Expression, days: Expression, nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with ExpectsInputTypes with DateArithmeticQueryContext {
   override def nullIntolerant: Boolean = true
+
+  def this(startDate: Expression, days: Expression) = this(startDate, days, false)
+
   override def left: Expression = startDate
   override def right: Expression = days
   override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
@@ -539,16 +556,19 @@ case class DateAdd(startDate: Expression, days: Expression)
   override def dataType: DataType = DateType
 
   override def nullSafeEval(start: Any, d: Any): Any = {
-    start.asInstanceOf[Int] + d.asInstanceOf[Number].intValue()
+    DateTimeUtils.dateAddDays(
+      start.asInstanceOf[Int], d.asInstanceOf[Number].intValue(), getContextOrNull())
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    nullSafeCodeGen(ctx, ev, (sd, d) => {
-      s"""${ev.value} = $sd + $d;"""
-    })
+    val dtu = DateTimeUtils.getClass.getName.stripSuffix("$")
+    val errorContext = getContextOrNullCode(ctx)
+    defineCodeGen(ctx, ev, (sd, d) => s"$dtu.dateAddDays($sd, $d, $errorContext)")
   }
 
   override def prettyName: String = "date_add"
+
+  override protected def stringArgs: Iterator[Any] = Iterator(startDate, days)
 
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): DateAdd = copy(startDate = newLeft, days = newRight)
@@ -558,7 +578,11 @@ case class DateAdd(startDate: Expression, days: Expression)
  * Subtracts a number of days to startdate.
  */
 @ExpressionDescription(
-  usage = "_FUNC_(start_date, num_days) - Returns the date that is `num_days` before `start_date`.",
+  usage = """_FUNC_(start_date, num_days) - Returns the date that is `num_days` before `start_date`.
+      If the result is earlier than the minimum DATE `-5877641-06-23` or later than the maximum
+      DATE `+5881580-07-11`, the function fails with `DATETIME_OVERFLOW` regardless of
+      `spark.sql.ansi.enabled`.
+      """,
   arguments = """
     Arguments:
       * start_date - The starting date.
@@ -573,9 +597,12 @@ case class DateAdd(startDate: Expression, days: Expression)
   """,
   group = "datetime_funcs",
   since = "1.5.0")
-case class DateSub(startDate: Expression, days: Expression)
-  extends BinaryExpression with ExpectsInputTypes {
+case class DateSub(startDate: Expression, days: Expression, nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with ExpectsInputTypes with DateArithmeticQueryContext {
   override def nullIntolerant: Boolean = true
+
+  def this(startDate: Expression, days: Expression) = this(startDate, days, false)
+
   override def left: Expression = startDate
   override def right: Expression = days
   override def contextIndependentFoldable: Boolean = children.forall(_.contextIndependentFoldable)
@@ -586,16 +613,19 @@ case class DateSub(startDate: Expression, days: Expression)
   override def dataType: DataType = DateType
 
   override def nullSafeEval(start: Any, d: Any): Any = {
-    start.asInstanceOf[Int] - d.asInstanceOf[Number].intValue()
+    DateTimeUtils.dateSubtractDays(
+      start.asInstanceOf[Int], d.asInstanceOf[Number].intValue(), getContextOrNull())
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    nullSafeCodeGen(ctx, ev, (sd, d) => {
-      s"""${ev.value} = $sd - $d;"""
-    })
+    val dtu = DateTimeUtils.getClass.getName.stripSuffix("$")
+    val errorContext = getContextOrNullCode(ctx)
+    defineCodeGen(ctx, ev, (sd, d) => s"$dtu.dateSubtractDays($sd, $d, $errorContext)")
   }
 
   override def prettyName: String = "date_sub"
+
+  override protected def stringArgs: Iterator[Any] = Iterator(startDate, days)
 
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): DateSub = copy(startDate = newLeft, days = newRight)
@@ -624,7 +654,8 @@ trait GetTimeField extends UnaryExpression
   }
 }
 
-case class Hour(child: Expression, timeZoneId: Option[String] = None) extends GetTimeField {
+case class Hour(child: Expression, timeZoneId: Option[String] = None)
+  extends GetTimeField with NoThrow {
   def this(child: Expression) = this(child, None)
   override def withTimeZone(timeZoneId: String): Hour = copy(timeZoneId = Option(timeZoneId))
   override val func = DateTimeUtils.getHours
@@ -641,7 +672,8 @@ case class Hour(child: Expression, timeZoneId: Option[String] = None) extends Ge
   """,
   group = "datetime_funcs",
   since = "1.5.0")
-case class Minute(child: Expression, timeZoneId: Option[String] = None) extends GetTimeField {
+case class Minute(child: Expression, timeZoneId: Option[String] = None)
+  extends GetTimeField with NoThrow {
   def this(child: Expression) = this(child, None)
   override def withTimeZone(timeZoneId: String): Minute = copy(timeZoneId = Option(timeZoneId))
   override val func = DateTimeUtils.getMinutes
@@ -658,7 +690,8 @@ case class Minute(child: Expression, timeZoneId: Option[String] = None) extends 
   """,
   group = "datetime_funcs",
   since = "1.5.0")
-case class Second(child: Expression, timeZoneId: Option[String] = None) extends GetTimeField {
+case class Second(child: Expression, timeZoneId: Option[String] = None)
+  extends GetTimeField with NoThrow {
   def this(child: Expression) = this(child, None)
   override def withTimeZone(timeZoneId: String): Second = copy(timeZoneId = Option(timeZoneId))
   override val func = DateTimeUtils.getSeconds
@@ -668,7 +701,7 @@ case class Second(child: Expression, timeZoneId: Option[String] = None) extends 
 }
 
 case class SecondWithFraction(child: Expression, timeZoneId: Option[String] = None)
-  extends GetTimeField {
+  extends GetTimeField with NoThrow {
   def this(child: Expression) = this(child, None)
   // 2 digits for seconds, and 6 digits for the fractional part with microsecond precision.
   override def dataType: DataType = DecimalType(8, 6)
@@ -776,7 +809,7 @@ trait GetDateField extends UnaryExpression with ImplicitCastInputTypes {
   group = "datetime_funcs",
   since = "1.5.0")
 // scalastyle:on line.contains.tab
-case class DayOfYear(child: Expression) extends GetDateField {
+case class DayOfYear(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getDayInYear
   override val funcName = "getDayInYear"
   override protected def withNewChildInternal(newChild: Expression): DayOfYear =
@@ -1395,14 +1428,14 @@ case class UnixNanos(child: Expression)
   group = "datetime_funcs",
   since = "1.5.0")
 // scalastyle:on line.contains.tab
-case class Year(child: Expression) extends GetDateField {
+case class Year(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getYear
   override val funcName = "getYear"
   override protected def withNewChildInternal(newChild: Expression): Year =
     copy(child = newChild)
 }
 
-case class YearOfWeek(child: Expression) extends GetDateField {
+case class YearOfWeek(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getWeekBasedYear
   override val funcName = "getWeekBasedYear"
   override protected def withNewChildInternal(newChild: Expression): YearOfWeek =
@@ -1429,7 +1462,7 @@ case class YearOfWeek(child: Expression) extends GetDateField {
   group = "datetime_funcs",
   since = "1.5.0")
 // scalastyle:on line.contains.tab
-case class Quarter(child: Expression) extends GetDateField {
+case class Quarter(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getQuarter
   override val funcName = "getQuarter"
   override protected def withNewChildInternal(newChild: Expression): Quarter =
@@ -1456,7 +1489,7 @@ case class Quarter(child: Expression) extends GetDateField {
   group = "datetime_funcs",
   since = "1.5.0")
 // scalastyle:on line.contains.tab
-case class Month(child: Expression) extends GetDateField {
+case class Month(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getMonth
   override val funcName = "getMonth"
   override protected def withNewChildInternal(newChild: Expression): Month = copy(child = newChild)
@@ -1482,7 +1515,7 @@ case class Month(child: Expression) extends GetDateField {
   group = "datetime_funcs",
   since = "1.5.0")
 // scalastyle:on line.contains.tab
-case class DayOfMonth(child: Expression) extends GetDateField {
+case class DayOfMonth(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getDayOfMonth
   override val funcName = "getDayOfMonth"
   override protected def withNewChildInternal(newChild: Expression): DayOfMonth =
@@ -1509,7 +1542,7 @@ case class DayOfMonth(child: Expression) extends GetDateField {
   group = "datetime_funcs",
   since = "2.3.0")
 // scalastyle:on line.size.limit line.contains.tab
-case class DayOfWeek(child: Expression) extends GetDateField {
+case class DayOfWeek(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getDayOfWeek
   override val funcName = "getDayOfWeek"
   override protected def withNewChildInternal(newChild: Expression): DayOfWeek =
@@ -1536,7 +1569,7 @@ case class DayOfWeek(child: Expression) extends GetDateField {
   group = "datetime_funcs",
   since = "2.4.0")
 // scalastyle:on line.size.limit line.contains.tab
-case class WeekDay(child: Expression) extends GetDateField {
+case class WeekDay(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getWeekDay
   override val funcName = "getWeekDay"
   override protected def withNewChildInternal(newChild: Expression): WeekDay =
@@ -1563,7 +1596,7 @@ case class WeekDay(child: Expression) extends GetDateField {
   group = "datetime_funcs",
   since = "1.5.0")
 // scalastyle:on line.size.limit line.contains.tab
-case class WeekOfYear(child: Expression) extends GetDateField {
+case class WeekOfYear(child: Expression) extends GetDateField with NoThrow {
   override val func = DateTimeUtils.getWeekOfYear
   override val funcName = "getWeekOfYear"
   override protected def withNewChildInternal(newChild: Expression): WeekOfYear =
@@ -1590,7 +1623,8 @@ case class WeekOfYear(child: Expression) extends GetDateField {
   group = "datetime_funcs",
   since = "4.0.0")
 // scalastyle:on line.contains.tab
-case class MonthName(child: Expression) extends GetDateField with DefaultStringProducingExpression {
+case class MonthName(child: Expression)
+  extends GetDateField with DefaultStringProducingExpression with NoThrow {
   override val func = DateTimeUtils.getMonthName
   override val funcName = "getMonthName"
   override protected def withNewChildInternal(newChild: Expression): MonthName =
@@ -1617,7 +1651,8 @@ case class MonthName(child: Expression) extends GetDateField with DefaultStringP
   group = "datetime_funcs",
   since = "4.0.0")
 // scalastyle:on line.contains.tab
-case class DayName(child: Expression) extends GetDateField with DefaultStringProducingExpression {
+case class DayName(child: Expression)
+  extends GetDateField with DefaultStringProducingExpression with NoThrow {
   override val func = DateTimeUtils.getDayName
   override val funcName = "getDayName"
 
@@ -1693,8 +1728,9 @@ case class DateFormatClass(left: Expression, right: Expression, timeZoneId: Opti
   }
 
   @transient private lazy val timeFormatterOption: Option[TimeFormatter] =
-    if (left.dataType.isInstanceOf[TimeType] && right.foldable) {
-      Option(right.eval()).map(fmt => TimeFormatter(fmt.toString, isParsing = false))
+    if (left.dataType.isInstanceOf[TimeType]) {
+      ExprUtils.tryEvalFoldable(right).flatMap(Option(_))
+        .map(fmt => TimeFormatter(fmt.toString, isParsing = false))
     } else None
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
@@ -2548,7 +2584,10 @@ case class FromUnixTime(sec: Expression, format: Expression, timeZoneId: Option[
  * Returns the last day of the month which the date belongs to.
  */
 @ExpressionDescription(
-  usage = "_FUNC_(date) - Returns the last day of the month which the date belongs to.",
+  usage = """_FUNC_(date) - Returns the last day of the month which the date belongs to.
+      If that day is later than the maximum DATE `+5881580-07-11`, the function fails with
+      `DATETIME_OVERFLOW` regardless of `spark.sql.ansi.enabled`.
+      """,
   arguments = """
     Arguments:
       * date - The date whose month's last day is returned.
@@ -2600,6 +2639,7 @@ case class LastDay(startDate: Expression)
       The function returns NULL if at least one of the input parameters is NULL.
       When both of the input parameters are not NULL and day_of_week is an invalid input,
       the function throws SparkIllegalArgumentException if `spark.sql.ansi.enabled` is set to true, otherwise NULL.
+      If the result is later than the maximum DATE `+5881580-07-11`, the function fails with `DATETIME_OVERFLOW` regardless of `spark.sql.ansi.enabled`.
       """,
   arguments = """
     Arguments:
@@ -2639,6 +2679,7 @@ case class NextDay(
       DateTimeExpressionUtils.getNextDateExact(
         start.asInstanceOf[Int], dayOfW.asInstanceOf[UTF8String])
     } else {
+      // NULL only for an invalid day of week; DATETIME_OVERFLOW propagates in both modes.
       try {
         val dow = DateTimeUtils.getDayOfWeekFromString(dayOfW.asInstanceOf[UTF8String])
         DateTimeUtils.getNextDateForDayOfWeek(start.asInstanceOf[Int], dow)
@@ -2656,9 +2697,9 @@ case class NextDay(
       sd: String,
       dowS: String): String = {
     if (failOnError) {
-      // In ANSI mode the only exception (SparkIllegalArgumentException for an
-      // invalid day-of-week) must propagate, so the previous catch merely
-      // rethrew it. Delegate to the helper and drop the no-op try/catch.
+      // In ANSI mode an invalid day-of-week (SparkIllegalArgumentException) must
+      // propagate like the overflow error, so the previous catch merely rethrew
+      // it. Delegate to the helper and drop the no-op try/catch.
       val utils = classOf[DateTimeExpressionUtils].getName
       s"${ev.value} = $utils.getNextDateExact($sd, $dowS);"
     } else {
@@ -2676,8 +2717,9 @@ case class NextDay(
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     nullSafeCodeGen(ctx, ev, (sd, dowS) => {
       val dayOfWeekTerm = ctx.freshName("dayOfWeek")
-      if (dayOfWeek.foldable) {
-        val input = dayOfWeek.eval().asInstanceOf[UTF8String]
+      val foldableDayOfWeek = ExprUtils.tryEvalFoldable(dayOfWeek)
+      if (foldableDayOfWeek.isDefined) {
+        val input = foldableDayOfWeek.get.asInstanceOf[UTF8String]
         if (input eq null) {
           s"""${ev.isNull} = true;"""
         } else {
@@ -2707,8 +2749,9 @@ case class NextDay(
 case class TimestampAddInterval(
     start: Expression,
     interval: Expression,
-    timeZoneId: Option[String] = None)
-  extends BinaryExpression with TimeZoneAwareExpression with ExpectsInputTypes {
+    timeZoneId: Option[String] = None,
+    nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with TimeZoneAwareExpression with ExpectsInputTypes {
   override def nullIntolerant: Boolean = true
 
   def this(start: Expression, interval: Expression) = this(start, interval, None)
@@ -2843,8 +2886,9 @@ case class DateAddInterval(
     start: Expression,
     interval: Expression,
     timeZoneId: Option[String] = None,
-    ansiEnabled: Boolean = SQLConf.get.ansiEnabled)
-  extends BinaryExpression with ExpectsInputTypes with TimeZoneAwareExpression {
+    ansiEnabled: Boolean = SQLConf.get.ansiEnabled,
+    nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with ExpectsInputTypes with TimeZoneAwareExpression {
   override def nullIntolerant: Boolean = true
 
   override def left: Expression = start
@@ -2941,8 +2985,9 @@ sealed trait UTCTimestamp extends BinaryExpression with ImplicitCastInputTypes {
     val tnv = classOf[TimestampNanosVal].getName
     val javaType = CodeGenerator.javaType(dataType)
     val defaultValue = CodeGenerator.defaultValue(dataType)
-    if (right.foldable) {
-      val tz = right.eval().asInstanceOf[UTF8String]
+    val foldableTz = ExprUtils.tryEvalFoldable(right)
+    if (foldableTz.isDefined) {
+      val tz = foldableTz.get.asInstanceOf[UTF8String]
       if (tz == null) {
         ev.copy(code = code"""
            |boolean ${ev.isNull} = true;
@@ -3121,7 +3166,8 @@ case class AddMonths(startDate: Expression, numMonths: Expression) extends AddMo
 }
 
 // Adds the year-month interval to the date
-case class DateAddYMInterval(date: Expression, interval: Expression) extends AddMonthsBase {
+case class DateAddYMInterval(date: Expression, interval: Expression, nullOnError: Boolean = false)
+  extends AddMonthsBase with NullOnErrorBinaryExpression {
   override def left: Expression = date
   override def right: Expression = interval
 
@@ -3139,8 +3185,9 @@ case class DateAddYMInterval(date: Expression, interval: Expression) extends Add
 case class TimestampAddYMInterval(
     timestamp: Expression,
     interval: Expression,
-    timeZoneId: Option[String] = None)
-  extends BinaryExpression with TimeZoneAwareExpression with ExpectsInputTypes {
+    timeZoneId: Option[String] = None,
+    nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with TimeZoneAwareExpression with ExpectsInputTypes {
   override def nullIntolerant: Boolean = true
 
   def this(timestamp: Expression, interval: Expression) = this(timestamp, interval, None)
@@ -3548,7 +3595,8 @@ trait TruncInstant extends BinaryExpression with ImplicitCastInputTypes {
     val dtu = DateTimeUtils.getClass.getName.stripSuffix("$")
 
     val javaType = CodeGenerator.javaType(dataType)
-    if (format.foldable) {
+    // `truncLevel` evaluates the format, so use it only if the format evaluates without an error.
+    if (ExprUtils.tryEvalFoldable(format).isDefined) {
       if (truncLevel < minLevel) {
         ev.copy(code = code"""
           boolean ${ev.isNull} = true;
@@ -3593,6 +3641,7 @@ trait TruncInstant extends BinaryExpression with ImplicitCastInputTypes {
 @ExpressionDescription(
   usage = """
     _FUNC_(date, fmt) - Returns `date` with the time portion of the day truncated to the unit specified by the format model `fmt`.
+      If the result is earlier than the minimum DATE `-5877641-06-23`, the function fails with `DATETIME_OVERFLOW` regardless of `spark.sql.ansi.enabled`.
   """,
   arguments = """
     Arguments:
@@ -3751,7 +3800,10 @@ case class TruncTimestamp(
  * Returns the number of days from startDate to endDate.
  */
 @ExpressionDescription(
-  usage = "_FUNC_(endDate, startDate) - Returns the number of days from `startDate` to `endDate`.",
+  usage = """_FUNC_(endDate, startDate) - Returns the number of days from `startDate` to `endDate`.
+      If that number does not fit in an INT, the function fails with `DATETIME_OVERFLOW`
+      regardless of `spark.sql.ansi.enabled`.
+      """,
   arguments = """
     Arguments:
       * endDate - The end date to count days up to.
@@ -3770,7 +3822,7 @@ case class TruncTimestamp(
   group = "datetime_funcs",
   since = "1.5.0")
 case class DateDiff(endDate: Expression, startDate: Expression)
-  extends BinaryExpression with ImplicitCastInputTypes {
+  extends BinaryExpression with ImplicitCastInputTypes with DateArithmeticQueryContext {
   override def nullIntolerant: Boolean = true
 
   override def left: Expression = endDate
@@ -3779,11 +3831,13 @@ case class DateDiff(endDate: Expression, startDate: Expression)
   override def dataType: DataType = IntegerType
 
   override def nullSafeEval(end: Any, start: Any): Any = {
-    end.asInstanceOf[Int] - start.asInstanceOf[Int]
+    DateTimeUtils.daysBetween(end.asInstanceOf[Int], start.asInstanceOf[Int], getContextOrNull())
   }
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
-    defineCodeGen(ctx, ev, (end, start) => s"$end - $start")
+    val dtu = DateTimeUtils.getClass.getName.stripSuffix("$")
+    val errorContext = getContextOrNullCode(ctx)
+    defineCodeGen(ctx, ev, (end, start) => s"$dtu.daysBetween($end, $start, $errorContext)")
   }
 
   override protected def withNewChildrenInternal(
@@ -3871,22 +3925,27 @@ case class MakeDate(
     copy(year = newFirst, month = newSecond, day = newThird)
 }
 
-case class MakeTimestampNTZ(left: Expression, right: Expression)
+case class MakeTimestampNTZ(left: Expression, right: Expression, nullOnError: Boolean = false)
   extends BinaryExpression
   with RuntimeReplaceable
   with ExpectsInputTypes {
 
+  // With `nullOnError`, for `try_make_timestamp_ntz`, a timestamp that overflows gives NULL.
   override def replacement: Expression = StaticInvoke(
     classOf[DateTimeUtils.type],
     TimestampNTZType,
-    "makeTimestampNTZ",
+    if (nullOnError) "makeTimestampNTZOrNull" else "makeTimestampNTZ",
     Seq(left, right),
     Seq(left.dataType, right.dataType)
   )
 
   override def inputTypes: Seq[AbstractDataType] = Seq(DateType, AnyTimeType)
 
-  override def prettyName: String = "make_timestamp_ntz"
+  // `try_make_timestamp_ntz` sets its own name as the alias.
+  override def prettyName: String =
+    getTagValue(FunctionRegistry.FUNC_ALIAS).getOrElse("make_timestamp_ntz")
+
+  override protected def stringArgs: Iterator[Any] = Iterator(left, right)
 
   override protected def withNewChildrenInternal(
     newLeft: Expression, newRight: Expression): Expression = {
@@ -4121,7 +4180,7 @@ object TryMakeTimestampNTZExpressionBuilder extends ExpressionBuilder {
   override def build(funcName: String, expressions: Seq[Expression]): Expression = {
     val numArgs = expressions.length
     if (numArgs == 2) {
-      TryEval(MakeTimestampNTZ(expressions(0), expressions(1)))
+      MakeTimestampNTZ(expressions(0), expressions(1), nullOnError = true)
     } else if (numArgs == 6) {
       MakeTimestamp(
         expressions(0),
@@ -4954,8 +5013,9 @@ case class SubtractTimestamps(
     left: Expression,
     right: Expression,
     legacyInterval: Boolean,
-    timeZoneId: Option[String] = None)
-  extends BinaryExpression
+    timeZoneId: Option[String] = None,
+    nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression
   with TimeZoneAwareExpression
   with ExpectsInputTypes {
   override def nullIntolerant: Boolean = true
@@ -5044,8 +5104,10 @@ object SubtractTimestamps {
 case class SubtractDates(
     left: Expression,
     right: Expression,
-    legacyInterval: Boolean)
-  extends BinaryExpression with ImplicitCastInputTypes {
+    legacyInterval: Boolean,
+    nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with ImplicitCastInputTypes
+  with DateArithmeticQueryContext {
   override def nullIntolerant: Boolean = true
 
   def this(left: Expression, right: Expression) =
@@ -5063,7 +5125,7 @@ case class SubtractDates(
     (leftDays: Int, rightDays: Int) => subtractDates(leftDays, rightDays)
   } else {
     (leftDays: Int, rightDays: Int) =>
-      Math.multiplyExact(Math.subtractExact(leftDays, rightDays), MICROS_PER_DAY)
+      subtractDatesToMicros(leftDays, rightDays, getContextOrNull())
   }
 
   override def nullSafeEval(leftDays: Any, rightDays: Any): Any = {
@@ -5076,9 +5138,11 @@ case class SubtractDates(
       s"$dtu.subtractDates($leftDays, $rightDays)"
     })
   } else {
-    val m = classOf[Math].getName
-    defineCodeGen(ctx, ev, (leftDays, rightDays) =>
-      s"$m.multiplyExact($m.subtractExact($leftDays, $rightDays), ${MICROS_PER_DAY}L)")
+    val errorContext = getContextOrNullCode(ctx)
+    defineCodeGen(ctx, ev, (leftDays, rightDays) => {
+      val dtu = DateTimeUtils.getClass.getName.stripSuffix("$")
+      s"$dtu.subtractDatesToMicros($leftDays, $rightDays, $errorContext)"
+    })
   }
 
   override def toString: String = s"($left - $right)"
@@ -5087,6 +5151,12 @@ case class SubtractDates(
   override protected def withNewChildrenInternal(
       newLeft: Expression, newRight: Expression): SubtractDates =
     copy(left = newLeft, right = newRight)
+
+  override def initQueryContext(): Option[QueryContext] = if (legacyInterval) {
+    None
+  } else {
+    Some(origin.context)
+  }
 }
 
 object SubtractDates {

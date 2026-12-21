@@ -304,14 +304,24 @@ class ReadwriterTestsMixin:
             self.spark.read.schema("id LONG, data STRING").option("startingVersion", "1").changes(
                 "nonexistent_table"
             )
-        self.assertIn("changes", str(ctx.exception))
+        self.check_error(
+            exception=ctx.exception,
+            errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+            messageParameters={"operation": "changes"},
+        )
+        self.assertEqual(ctx.exception.getSqlState(), "0A000")
 
     def test_streaming_changes_rejects_user_schema(self):
         with self.assertRaises(AnalysisException) as ctx:
             self.spark.readStream.schema("id LONG, data STRING").option(
                 "startingVersion", "1"
             ).changes("nonexistent_table")
-        self.assertIn("changes", str(ctx.exception))
+        self.check_error(
+            exception=ctx.exception,
+            errorClass="USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+            messageParameters={"operation": "changes"},
+        )
+        self.assertEqual(ctx.exception.getSqlState(), "0A000")
 
     def test_option_none_is_filtered(self):
         with tempfile.TemporaryDirectory() as d:
@@ -419,6 +429,34 @@ class ReadwriterV2TestsMixin:
         df = self.df
         with self.assertRaisesRegex(AnalysisException, "TABLE_OR_VIEW_NOT_FOUND"):
             df.writeTo("test_table").overwrite(lit(True))
+
+    def test_write_modes_with_options_and_properties(self):
+        with self.sql_conf(
+            {"spark.sql.catalog.testcat": "org.apache.spark.sql.connector.catalog.InMemoryCatalog"}
+        ):
+            tbl = "testcat.pyspark_writer_v2_modes"
+            with self.table(tbl):
+                df = self.spark.range(3)
+                with self.assertRaisesRegex(AnalysisException, "TABLE_OR_VIEW_NOT_FOUND"):
+                    df.writeTo(tbl).replace()
+
+                df.writeTo(tbl).tableProperty("prop", "value").createOrReplace()
+                self.assertEqual(3, self.spark.table(tbl).count())
+                props = self.spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()
+                self.assertIn(("prop", "value"), [tuple(r) for r in props])
+
+                with self.assertRaisesRegex(AnalysisException, "TABLE_OR_VIEW_ALREADY_EXISTS"):
+                    df.writeTo(tbl).create()
+
+                df.writeTo(tbl).append()
+                self.assertEqual(6, self.spark.table(tbl).count())
+                # The in-memory table fails any write that carries this write option.
+                writer = df.writeTo(tbl).option("spark.sql.test.simulateFailedWrite", "true")
+                with self.assertRaisesRegex(Exception, "Manual write to table failure"):
+                    writer.append()
+                self.assertEqual(6, self.spark.table(tbl).count())
+                self.spark.range(2).writeTo(tbl).overwritePartitions()
+                self.assertEqual(2, self.spark.table(tbl).count())
 
     def test_cluster_by(self):
         data = [

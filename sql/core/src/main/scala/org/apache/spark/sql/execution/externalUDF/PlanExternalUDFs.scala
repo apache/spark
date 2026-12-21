@@ -57,6 +57,10 @@ private[sql] object PlanExternalUDFs
       preparedPlan.transformUpWithPruning(_.containsPattern(EXTERNAL_UDF)) {
         // These nodes already own their external UDF expressions.
         case udfPlan: ExternalUDF => udfPlan
+        case d: DeleteFromTable => d
+        // A row-level write never evaluates its condition. The planner plans only its query, which
+        // evaluates the condition itself.
+        case w: RowLevelWrite => w
         case other => extract(other)
       }
   }
@@ -248,9 +252,16 @@ private[sql] object PlanExternalUDFs
         }
 
         val resultAttr = AttributeReference("externalUDF", udf.dataType)()
+        // Evaluate the UDF only for the rows that need it (see `EvalOnlyWhen`).
+        val evalCondition = EvalOnlyWhen.udfConditions(
+          plan.expressions,
+          _.isInstanceOf[ExternalUserDefinedFunction],
+          _.asInstanceOf[ExternalUserDefinedFunction].resultId)
+          .getOrElse(udf.resultId, None)
+          .filter(_.references.subsetOf(plan.children(childIndex).outputSet))
         val newChildren = plan.children.zipWithIndex.map { case (child, index) =>
           if (index == childIndex) {
-            ExecuteExternalUDF(udf, resultAttr, child)
+            ExecuteExternalUDF(udf, resultAttr, child, evalCondition)
           } else {
             child
           }

@@ -17,8 +17,10 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{AliasHelper, EvalHelper, Expression}
+import org.apache.spark.sql.catalyst.expressions.{AliasHelper, EvalHelper, Expression, SubqueryExpression, VariableReference}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.types.StringType
 
 object IdentifierResolution extends AliasHelper with EvalHelper {
@@ -47,5 +49,45 @@ object IdentifierResolution extends AliasHelper with EvalHelper {
             CatalystSqlParser.parseMultipartIdentifier(other.toString)
         }
     }
+  }
+
+  /**
+   * Builds the expression hidden behind `expressionWithUnresolvedIdentifier` by invoking its
+   * expression builder with `identifierParts`. The built expression inherits the origin and the
+   * tags of the placeholder.
+   */
+  def buildExpressionFromIdentifierParts(
+      expressionWithUnresolvedIdentifier: ExpressionWithUnresolvedIdentifier,
+      identifierParts: Seq[String]): Expression = {
+    val builtExpression = withOrigin(expressionWithUnresolvedIdentifier.origin) {
+      expressionWithUnresolvedIdentifier.exprBuilder(
+        identifierParts,
+        expressionWithUnresolvedIdentifier.otherExprs
+      )
+    }
+    builtExpression.copyTagsFrom(expressionWithUnresolvedIdentifier)
+    builtExpression
+  }
+
+  /**
+   * Collects distinct original name parts of session and SQL-script local variable references
+   * from a plan, including its subqueries.
+   */
+  def collectTemporaryVariablesInLogicalPlan(plan: LogicalPlan): Seq[Seq[String]] = {
+    plan.flatMap { operator =>
+      operator.expressions.flatMap(collectTemporaryVariablesInExpressionTree)
+    }.distinct
+  }
+
+  /**
+   * Collects distinct original name parts of session and SQL-script local variable references
+   * from an expression, including its root and subqueries.
+   */
+  def collectTemporaryVariablesInExpressionTree(expression: Expression): Seq[Seq[String]] = {
+    expression.flatMap {
+      case subquery: SubqueryExpression => collectTemporaryVariablesInLogicalPlan(subquery.plan)
+      case variable: VariableReference => Seq(variable.originalNameParts)
+      case _ => Seq.empty
+    }.distinct
   }
 }

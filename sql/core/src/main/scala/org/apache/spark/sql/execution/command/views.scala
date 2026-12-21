@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, 
 import org.apache.spark.sql.catalyst.analysis.V2Reference
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, TemporaryViewRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, SubqueryExpression, VariableReference}
-import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, AnalysisOnlyCommand, CreateTempView, CreateView, CTEInChildren, CTERelationDef, LogicalPlan, Project, View, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, AnalysisOnlyCommand, CreateTempView, CreateView, CTEInChildren, CTERelationDef, DefinesView, LogicalPlan, Project, View, WithCTE}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogPlugin, Identifier, ViewCatalog}
@@ -38,6 +38,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{IdentifierHelp
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.metricview.logical.{MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.{MetadataBuilder, StructType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -89,7 +90,8 @@ case class CreateViewCommand(
   extends RunnableCommand
   with AnalysisOnlyCommand
   with CTEInChildren
-  with CreateTempView {
+  with CreateTempView
+  with DefinesView {
 
   import ViewHelper._
 
@@ -255,7 +257,7 @@ case class AlterViewAsCommand(
     isAnalyzed: Boolean = false,
     referredTempFunctions: Seq[String] = Seq.empty,
     referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
-  extends RunnableCommand with AnalysisOnlyCommand with CTEInChildren {
+  extends RunnableCommand with AnalysisOnlyCommand with CTEInChildren with DefinesView {
 
   import ViewHelper._
 
@@ -385,13 +387,29 @@ case class AlterViewSchemaBindingCommand(name: TableIdentifier, viewSchemaMode: 
     logDebug(s"Try to uncache ${viewIdent.quotedString} before replacing.")
     CommandUtils.uncacheTableOrView(session, viewIdent)
 
+    // EVOLUTION views no longer store query column names, but names written by older versions
+    // can remain, and may be stale if a schema sync from before SPARK-62261 kept them. Rebuild
+    // such names from the schema when their count differs; names with a matching count may
+    // belong to a column list, so keep them (see the TODO in ViewSyncSchemaToMetaStore).
+    val schemaFieldNames = viewMeta.schema.fieldNames
+    val storedColumnNames = viewMeta.viewQueryColumnNames
+    val queryColumnNames =
+      if (viewMeta.viewSchemaMode == SchemaEvolution && storedColumnNames.nonEmpty &&
+          storedColumnNames.length != schemaFieldNames.length) {
+        schemaFieldNames
+      } else {
+        storedColumnNames.toArray
+      }
+
     val newProperties = generateViewProperties(
       viewMeta.properties,
       session,
-      viewMeta.viewQueryColumnNames.toArray,
-      viewMeta.schema.fieldNames,
+      queryColumnNames,
+      schemaFieldNames,
       viewSchemaMode,
-      captureNewPath = false)
+      captureNewPath = false,
+      preserveCapturedContext =
+        !session.sessionState.conf.getConf(SQLConf.VIEW_SCHEMA_MODE_CHANGE_RECAPTURES_CONTEXT))
 
     val updatedViewMeta = viewMeta.copy(properties = newProperties)
 
@@ -535,8 +553,12 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
    * @param stripSystemSessionFromStoredPath when true (persisted views), omit `system.session`
    *                                           from [[VIEW_RESOLUTION_PATH]]; temporary views keep
    *                                           it so nested temp resolution still works.
+   * @param preserveCapturedContext when true (the view text is unchanged, e.g. ALTER VIEW ... WITH
+   *                                SCHEMA), keep the stored default catalog/namespace and SQL
+   *                                configs instead of capturing the current session's.
    * @return new view properties including view default database and query column names properties.
    */
+  // scalastyle:off argcount
   def generateViewProperties(
       properties: Map[String, String],
       session: SparkSession,
@@ -547,7 +569,9 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       tempFunctionNames: Seq[String] = Seq.empty,
       tempVariableNames: Seq[Seq[String]] = Seq.empty,
       stripSystemSessionFromStoredPath: Boolean = true,
-      captureNewPath: Boolean = true): Map[String, String] = {
+      captureNewPath: Boolean = true,
+      preserveCapturedContext: Boolean = false): Map[String, String] = {
+    // scalastyle:on argcount
 
     val conf = session.sessionState.conf
 
@@ -584,11 +608,19 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       }
     }
 
-    removeResolutionPath(
-      removeReferredTempNames(removeSQLConfigs(removeQueryColumnNames(properties)))) ++
+    // The stored catalog/namespace properties are never removed below, only overwritten, so
+    // keeping the captured context only needs the stored SQL configs added back.
+    val capturedContextProps = if (preserveCapturedContext) {
+      properties.filter { case (key, _) => key.startsWith(VIEW_SQL_CONFIG_PREFIX) }
+    } else {
       catalogAndNamespaceToProps(
         manager.currentCatalog.name, manager.currentNamespace.toImmutableArraySeq) ++
-      sqlConfigsToProps(conf, VIEW_SQL_CONFIG_PREFIX) ++
+        sqlConfigsToProps(conf, VIEW_SQL_CONFIG_PREFIX)
+    }
+
+    removeResolutionPath(
+      removeReferredTempNames(removeSQLConfigs(removeQueryColumnNames(properties)))) ++
+      capturedContextProps ++
       queryColumnNameProps ++
       referredTempNamesToProps(tempViewNames, tempFunctionNames, tempVariableNames) ++
       viewSchemaModeToProps(viewSchemaMode) ++
@@ -616,20 +648,27 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       plan: LogicalPlan,
       path: Seq[Seq[String]],
       viewIdent: Seq[String]): Unit = {
-    plan match {
-      case v: View =>
-        val ident = v.desc.fullIdent
+    // A metric view read by the plan is a `ResolvedMetricView`, or a `MetricViewPlaceholder`
+    // when it is the source of another metric view, not a `View`.
+    val viewRef = plan match {
+      case v: View => Some(v.desc.fullIdent)
+      case mv: ResolvedMetricView => Some(mv.identifier)
+      case mv: MetricViewPlaceholder => Some(mv.metadata.fullIdent)
+      case _ => None
+    }
+    viewRef match {
+      case Some(ident) =>
         val newPath = path :+ ident
         // If the table identifier equals to the `viewIdent`, current view node is the same with
         // the altered view. We detect a view reference cycle, should throw an AnalysisException.
         if (ident == viewIdent) {
           throw QueryCompilationErrors.recursiveViewDetectedError(viewIdent, newPath)
         } else {
-          v.children.foreach { child =>
+          plan.children.foreach { child =>
             checkCyclicViewReference(child, newPath, viewIdent)
           }
         }
-      case _ =>
+      case None =>
         plan.children.foreach(child => checkCyclicViewReference(child, path, viewIdent))
     }
 
@@ -936,6 +975,10 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
    * already preserves `attr.metadata` transitively via `child.metadata` on the new `Alias`;
    * the comment branch needs an explicit merge because it sets `explicitMetadata` to a
    * freshly constructed metadata object.
+   *
+   * When `retainMetadata` is false, the comment branch still keeps the raw CHAR/VARCHAR type of
+   * the analyzed attribute, so that a column with a comment keeps its CHAR/VARCHAR type as a
+   * column without a comment does.
    */
   def aliasPlan(
       session: SparkSession,
@@ -951,6 +994,13 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
           val builder = new MetadataBuilder()
           if (retainMetadata) {
             builder.withMetadata(attr.metadata)
+          } else {
+            // Unless CHAR/VARCHAR are first-class types, the declared type of a CHAR/VARCHAR
+            // column is kept only in this entry. In every mode, getRawSchema reads the entry
+            // to apply CHAR_AS_VARCHAR, so the comment must not replace it.
+            CharVarcharUtils.getRawTypeString(attr.metadata).foreach { rawType =>
+              builder.putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType)
+            }
           }
           val meta = builder.putString("comment", colComment).build()
           Alias(attr, colName)(explicitMetadata = Some(meta))
@@ -1019,9 +1069,8 @@ object CheckViewReferences extends (LogicalPlan => Unit) {
       }
 
     case av: AlterViewAs if av.isAnalyzed =>
-      // No capability check here: `Analyzer.lookupTableOrView(identifier, viewOnly=true)`
-      // already rejects non-ViewCatalog catalogs upstream for `UnresolvedView`, so by the time
-      // an AlterViewAs reaches this rule the catalog is guaranteed to be a ViewCatalog.
+      // `RelationResolution.lookupTableOrView(identifier, viewOnly = true)` rejects catalogs
+      // without view support for `UnresolvedView`, so no capability check is needed here.
       val fullIdent = fullIdentFor(av.child)
       verifyTemporaryObjectsNotExists(
         isTemporary = false, fullIdent, av.query, av.referredTempFunctions,
