@@ -264,8 +264,12 @@ class ProcedureParserSuite extends AnalysisTest {
     ).foreach { case (clause, expected) =>
       intercept(s"CREATE PROCEDURE p() $clause BEGIN SELECT 1; END", expected)
     }
-    intercept("CREATE PROCEDURE p() SQL SECURITY DEFINER BEGIN SELECT 1; END",
-      "SQL stored procedure with SQL SECURITY DEFINER is not supported")
+    val definer = intercept[ParseException] {
+      parsePlan("CREATE PROCEDURE p() SQL SECURITY DEFINER BEGIN SELECT 1; END")
+    }
+    assert(definer.getCondition == "INVALID_STATEMENT_OR_CLAUSE")
+    assert(definer.getSqlState == "42601")
+    assert(definer.getMessage.contains("CREATE PROCEDURE ... SQL SECURITY DEFINER"))
   }
 
   test("DEFAULT COLLATION characteristic") {

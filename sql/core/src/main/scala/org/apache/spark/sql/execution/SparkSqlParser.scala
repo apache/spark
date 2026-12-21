@@ -1170,23 +1170,24 @@ class SparkSqlAstBuilder extends AstBuilder {
   }
 
   /**
-   * The body is stored as text before parameter substitution and a CALL cannot bind its markers.
-   * With the legacy constants-only substitution the markers are parsed instead of substituted, so
-   * reject them here, as CREATE VIEW does. A cursor query binds its own markers at OPEN ... USING.
+   * In the default mode, parameter values given with the statement are substituted into the SQL
+   * text before parsing. With the legacy constants-only substitution the markers are parsed
+   * instead and would stay in the stored body text, where a CALL cannot bind them, so reject
+   * them here, as CREATE VIEW does. A cursor query binds its own markers at OPEN ... USING.
    */
   private def checkParameterMarkersInProcedureBody(tree: ParseTree): Unit = {
+    def walk(node: ParseTree): Unit = node match {
+      case _: DeclareCursorStatementContext =>
+      case c @ (_: PosParameterLiteralContext | _: NamedParameterLiteralContext) =>
+        val origin = withOrigin(c.asInstanceOf[ParserRuleContext]) { CurrentOrigin.get }
+        throw QueryParsingErrors.parameterMarkerNotAllowed(
+          "the body of CREATE PROCEDURE", origin)
+      case _ =>
+        (0 until node.getChildCount).foreach(i => walk(node.getChild(i)))
+    }
+    // The setting is read once for the statement, not at every node of the body.
     if (conf.legacyParameterSubstitutionConstantsOnly) {
-      tree match {
-        case _: DeclareCursorStatementContext =>
-        case c @ (_: PosParameterLiteralContext | _: NamedParameterLiteralContext) =>
-          val origin = withOrigin(c.asInstanceOf[ParserRuleContext]) { CurrentOrigin.get }
-          throw QueryParsingErrors.parameterMarkerNotAllowed(
-            "the body of CREATE PROCEDURE", origin)
-        case _ =>
-          (0 until tree.getChildCount).foreach { i =>
-            checkParameterMarkersInProcedureBody(tree.getChild(i))
-          }
-      }
+      walk(tree)
     }
   }
 
@@ -1238,9 +1239,7 @@ class SparkSqlAstBuilder extends AstBuilder {
     }
     ctx.rightsClause().asScala.headOption.foreach { c =>
       if (c.DEFINER() != null) {
-        operationNotAllowed(
-          "SQL stored procedure with SQL SECURITY DEFINER is not supported; " +
-            "only SQL SECURITY INVOKER is supported", c)
+        invalidStatement("CREATE PROCEDURE ... SQL SECURITY DEFINER", c)
       }
     }
     val deterministic = ctx.deterministic().asScala.headOption.map { c =>
