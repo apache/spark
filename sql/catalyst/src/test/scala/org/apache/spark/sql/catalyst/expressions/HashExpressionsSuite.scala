@@ -25,7 +25,7 @@ import scala.language.implicitConversions
 
 import org.scalatest.exceptions.TestFailedException
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.{ExamplePointUDT, ExpressionEncoder}
@@ -1083,6 +1083,26 @@ class HashExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkResult(VariantType, null)
     checkResult(ArrayType(VariantType), new GenericArrayData(Array(v, null, v)))
     checkResult(new StructType().add("v", VariantType), InternalRow(v))
+  }
+
+  test("HiveHash rejects Variant in interpreted and generated projections") {
+    def checkUnsupported(dt: DataType, value: Any): Unit = {
+      val hash = HiveHash(Seq(BoundReference(0, dt, nullable = true)))
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException](hash.eval(InternalRow(value))),
+        condition = "UNSUPPORTED_DATATYPE",
+        parameters = Map("typeName" -> "\"VARIANT\""))
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException](
+          GenerateMutableProjection.generate(Seq(hash))),
+        condition = "UNSUPPORTED_DATATYPE",
+        parameters = Map("typeName" -> "\"VARIANT\""))
+    }
+
+    val v = VariantExpressionEvalUtils.parseJson("""{"a":1}""")
+    checkUnsupported(VariantType, v)
+    checkUnsupported(ArrayType(VariantType), new GenericArrayData(Array(v, null, v)))
+    checkUnsupported(new StructType().add("v", VariantType), InternalRow(v))
   }
 
   private def testHash(inputSchema: StructType): Unit = {

@@ -1250,21 +1250,19 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
       checkAnswer(numbers.selectExpr("size(collect_set(named_struct('v', v)))"), Row(2))
       checkAnswer(numbers.selectExpr("size(collect_set(v) OVER ())"), Seq.fill(5)(Row(2)))
       checkAnswer(numbers.selectExpr("to_json(mode(v))"), Row("1"))
+      checkAnswer(numbers.selectExpr("approx_count_distinct(v)"), Row(2))
+      checkAnswer(numbers.selectExpr("approx_count_distinct(array(v))"), Row(2))
+      checkAnswer(numbers.selectExpr("approx_count_distinct(named_struct('v', v))"), Row(2))
       checkAnswer(objects.selectExpr("size(collect_set(v))"), Row(1))
+      checkAnswer(objects.selectExpr("approx_count_distinct(v)"), Row(1))
       // The collected elements are returned in their canonical encoding.
       checkAnswer(
         numbers.selectExpr(sorted("collect_set(v)", "schema_of_variant")),
         Row(Seq("BIGINT", "BIGINT")))
       // Mixing a comparing DISTINCT aggregate with another DISTINCT on the same input must keep
-      // a single distinct group through physical planning. Use a coalesced RDD so the plan does
-      // not shuffle on Variant before hash support is enabled.
-      val singlePartitionNumbers = spark.sparkContext
-        .parallelize(Seq("1", "1.0", "1.00", "2", "2"))
-        .toDF("json")
-        .selectExpr("parse_json(json) AS v")
-        .coalesce(1)
+      // a single distinct group through physical planning.
       checkAnswer(
-        singlePartitionNumbers.selectExpr(
+        numbers.selectExpr(
           "size(collect_union(DISTINCT array(v)))", "count(DISTINCT array(v))"),
         Row(2, 2))
       // An aggregate that does not compare its inputs keeps every value as it was written.
@@ -1275,7 +1273,9 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     withSQLConf(SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key -> "false") {
       checkAnswer(numbers.selectExpr("size(collect_set(v))"), Row(4))
       checkAnswer(numbers.selectExpr("to_json(mode(v))"), Row("2"))
+      checkAnswer(numbers.selectExpr("approx_count_distinct(v)"), Row(4))
       checkAnswer(objects.selectExpr("size(collect_set(v))"), Row(2))
+      checkAnswer(objects.selectExpr("approx_count_distinct(v)"), Row(2))
     }
   }
 
@@ -1340,6 +1340,14 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         df.selectExpr("size(collect_union(array(parse_json('1'), parse_json('1.0'))))"),
         Row(1))
     }
+  }
+
+  test("approx_count_distinct ignores SQL nulls and counts Variant nulls") {
+    val df = Seq(null, null, "null", "1").toDF("json").selectExpr("parse_json(json) AS v")
+    val expr = "approx_count_distinct(v)"
+    checkAnswer(df.limit(0).selectExpr(expr), Row(0))
+    checkAnswer(df.where("v IS NULL").selectExpr(expr), Row(0))
+    checkAnswer(df.selectExpr(expr), Row(2))
   }
 
   test("group/order/join variant are disabled") {

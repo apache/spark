@@ -750,6 +750,13 @@ abstract class InterpretedHashFunction {
 
   protected def hashUnsafeBytes(base: AnyRef, offset: Long, length: Int, seed: Long): Long
 
+  protected def hashVariant(v: VariantVal, seed: Long): Long = {
+    val bytes = v.getValue
+    val metadata = v.getMetadata
+    val valueHash = hashUnsafeBytes(bytes, Platform.BYTE_ARRAY_OFFSET, bytes.length, seed)
+    hashUnsafeBytes(metadata, Platform.BYTE_ARRAY_OFFSET, metadata.length, valueHash)
+  }
+
   /**
    * This method is intended for callers using the old hash API and preserves compatibility for
    * supported data types. It must only be used for data types that do not include collated strings
@@ -806,11 +813,6 @@ abstract class InterpretedHashFunction {
       case t: TimestampNanosVal => hashInt(t.nanosWithinMicro, hashLong(t.epochMicros, seed))
       case a: Array[Byte] =>
         hashUnsafeBytes(a, Platform.BYTE_ARRAY_OFFSET, a.length, seed)
-      case v: VariantVal =>
-        val bytes = v.getValue
-        val metadata = v.getMetadata
-        val valueHash = hashUnsafeBytes(bytes, Platform.BYTE_ARRAY_OFFSET, bytes.length, seed)
-        hashUnsafeBytes(metadata, Platform.BYTE_ARRAY_OFFSET, metadata.length, valueHash)
       case s: UTF8String =>
         val st = dataType.asInstanceOf[StringType]
         if (st.supportsBinaryEquality) {
@@ -902,6 +904,8 @@ abstract class InterpretedHashFunction {
           i += 1
         }
         result
+
+      case v: VariantVal => hashVariant(v, seed)
     }
   }
 }
@@ -1287,6 +1291,10 @@ object HiveHashFunction extends InterpretedHashFunction {
     HiveHasher.hashUnsafeBytes(base, offset, len)
   }
 
+  override protected def hashVariant(v: VariantVal, seed: Long): Long = {
+    throw QueryExecutionErrors.unsupportedDataTypeError(VariantType)
+  }
+
   private val HIVE_DECIMAL_MAX_PRECISION = 38
   private val HIVE_DECIMAL_MAX_SCALE = 38
 
@@ -1451,7 +1459,6 @@ object HiveHashFunction extends InterpretedHashFunction {
       case timestamp: Long if dataType.isInstanceOf[TimestampType] => hashTimestamp(timestamp)
       case timestampNanos: TimestampNanosVal => hashTimestampNanos(timestampNanos)
       case calendarInterval: CalendarInterval => hashCalendarInterval(calendarInterval)
-      case _: VariantVal => throw QueryExecutionErrors.unsupportedDataTypeError(VariantType)
       case _ => super.hash(value, dataType, 0, isCollationAware, legacyCollationAwareHashing)
     }
   }
