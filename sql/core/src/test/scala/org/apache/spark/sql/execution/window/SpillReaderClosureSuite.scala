@@ -42,9 +42,12 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false)
 
-  Seq(LeftSemi, LeftAnti, ExistenceJoin(AttributeReference("exists", BooleanType)())).foreach {
-    joinType =>
-      testWithWholeStageCodegenOnAndOff(s"SPARK-61251: $joinType closes an early scan") {
+  Seq(
+    "LeftSemi" -> LeftSemi,
+    "LeftAnti" -> LeftAnti,
+    "ExistenceJoin" -> ExistenceJoin(AttributeReference("exists", BooleanType)())).foreach {
+    case (name, joinType) =>
+      testWithWholeStageCodegenOnAndOff(s"SPARK-61251: $name closes an early scan") {
         codegenEnabled =>
           withSQLConf(
               SQLConf.SHUFFLE_PARTITIONS.key -> "1",
@@ -71,9 +74,12 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
       }
   }
 
-  Seq(LeftOuter, LeftAnti, ExistenceJoin(AttributeReference("exists", BooleanType)())).foreach {
-    joinType =>
-      testWithWholeStageCodegenOnAndOff(s"SPARK-61251: $joinType skips a guarded scan") { _ =>
+  Seq(
+    "LeftOuter" -> LeftOuter,
+    "LeftAnti" -> LeftAnti,
+    "ExistenceJoin" -> ExistenceJoin(AttributeReference("exists", BooleanType)())).foreach {
+    case (name, joinType) =>
+      testWithWholeStageCodegenOnAndOff(s"SPARK-61251: $name skips a guarded scan") { _ =>
         withSQLConf(
             SQLConf.SHUFFLE_PARTITIONS.key -> "1",
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
@@ -98,6 +104,80 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
           checkFilesAndRows(plan, expected)
         }
       }
+  }
+
+  private def testPartitionCursor(name: String, expression: String)(
+      expected: (Long, Long) => Any): Unit = {
+    Seq(4, 16).foreach { partitions =>
+      test(s"SPARK-61251: $name closes cursors across $partitions spilled partitions") {
+        withSQLConf(
+            SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+            SQLConf.WINDOW_SEGMENT_TREE_ENABLED.key -> "false",
+            SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
+            SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "10") {
+          // Four spills and a one-row tail leave the penultimate row on disk. The aggregate
+          // frames read one row past the upper bound, so stop them three rows before the end.
+          val rowsPerPartition = 41L
+          val numRows = partitions * rowsPerPartition
+          val df = spark.range(0, numRows, 1, 1)
+            .selectExpr(s"id DIV $rowsPerPartition AS k", "id AS v")
+            .selectExpr("v", expression)
+          val rows = (0L until numRows).map { v =>
+            val start = v - v % rowsPerPartition
+            Row(v, expected(v, start))
+          }
+          // The frame and output cursors can each have four readers on the current partition.
+          checkFilesAndRows(df.queryExecution.executedPlan, rows, maxOpenFiles = 10)
+        }
+      }
+    }
+  }
+
+  testPartitionCursor("nth_value", "nth_value(v, 1) OVER (PARTITION BY k ORDER BY v " +
+    "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)") { (_, start) => start }
+
+  testPartitionCursor("running nth_value", "nth_value(v, 2) OVER (PARTITION BY k ORDER BY v " +
+    "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)") { (v, start) =>
+    if (v == start) null else start + 1
+  }
+
+  testPartitionCursor("lag", "lag(v, 2) OVER (PARTITION BY k ORDER BY v)") { (v, start) =>
+    if (v < start + 2) null else v - 2
+  }
+
+  testPartitionCursor("sliding sum", "sum(v) OVER (PARTITION BY k ORDER BY v " +
+    "ROWS BETWEEN 4 PRECEDING AND 3 PRECEDING)") { (v, start) =>
+    if (v < start + 3) null else (math.max(start, v - 4) to (v - 3)).sum
+  }
+
+  testPartitionCursor("running sum", "sum(v) OVER (PARTITION BY k ORDER BY v " +
+    "ROWS BETWEEN UNBOUNDED PRECEDING AND 3 PRECEDING)") { (v, start) =>
+    if (v < start + 3) null else (start to (v - 3)).sum
+  }
+
+  test("SPARK-61251: segment tree releases the sliding cursor when dropping a fallback") {
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WINDOW_SEGMENT_TREE_ENABLED.key -> "true",
+        SQLConf.WINDOW_SEGMENT_TREE_MIN_PARTITION_ROWS.key -> "42",
+        SQLConf.WINDOW_SEGMENT_TREE_BLOCK_SIZE.key -> "16",
+        SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
+        SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "10") {
+      // Alternate fallback and tree partitions so the sliding frame is discarded, not reused.
+      val data = (0 until 32).flatMap(k => (0 until (41 + k % 2)).map(v => (k, v)))
+      val df = spark.sparkContext.parallelize(data, 1).toDF("k", "v").selectExpr("k", "v",
+        "sum(v) OVER (PARTITION BY k ORDER BY v ROWS BETWEEN 4 PRECEDING AND 3 PRECEDING)")
+      val expected = data.map { case (k, v) =>
+        Row(k, v, if (v < 3) null else (math.max(0, v - 4) to (v - 3)).sum.toLong)
+      }
+      val plan = df.queryExecution.executedPlan
+      checkFilesAndRows(plan, expected, maxOpenFiles = 10)
+      val window = plan.collectFirst { case w: WindowExec => w }.get
+      assert(window.metrics("numSegmentTreeFrames").value == 16)
+      assert(window.metrics("numSegmentTreeFallbackFrames").value == 16)
+    }
   }
 
   testWithWholeStageCodegenOnAndOff("SPARK-61251: following window closes duplicate-key scans") {
@@ -140,9 +220,12 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  Seq(LeftSemi, LeftAnti, ExistenceJoin(AttributeReference("exists", BooleanType)())).foreach {
-    joinType =>
-      testWithWholeStageCodegenOnAndOff(s"SPARK-61251: $joinType closes failed scans") { _ =>
+  Seq(
+    "LeftSemi" -> LeftSemi,
+    "LeftAnti" -> LeftAnti,
+    "ExistenceJoin" -> ExistenceJoin(AttributeReference("exists", BooleanType)())).foreach {
+    case (name, joinType) =>
+      testWithWholeStageCodegenOnAndOff(s"SPARK-61251: $name closes failed scans") { _ =>
         assume(openFileCount().isDefined, "needs a JVM that counts its open files")
         withSQLConf(
             SQLConf.SHUFFLE_PARTITIONS.key -> "1",
@@ -217,7 +300,8 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
   private def checkFilesAndRows(
       plan: SparkPlan,
       expected: Seq[Row],
-      segmentTree: Boolean = false): Unit = SQLExecution.withSQLConfPropagated(spark) {
+      segmentTree: Boolean = false,
+      maxOpenFiles: Int = 7): Unit = SQLExecution.withSQLConfPropagated(spark) {
     assume(openFileCount().isDefined, "needs a JVM that counts its open files")
     // Warm code generation and class loading before measuring file descriptors.
     plan.executeCollect()
@@ -250,7 +334,7 @@ class SpillReaderClosureSuite extends QueryTest with SharedSparkSession {
       assert(windows.forall(_.metrics("numSegmentTreeFallbackFrames").value == 0))
     }
     // Observe within the task, before its completion listeners close abandoned readers.
-    assert(openedFiles < 8, s"the operator left $openedFiles more files open")
+    assert(openedFiles <= maxOpenFiles, s"the operator left $openedFiles more files open")
   }
 }
 
