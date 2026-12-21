@@ -59,6 +59,7 @@ import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.unsafe.types.CalendarInterval
 
 abstract class KeyGroupedPartitioningSuiteBase extends DistributionAndOrderingSuiteBase {
 
@@ -2953,6 +2954,106 @@ class KeyGroupedPartitioningSuite
     }
     assert(mixedKeyGroupPartitions(a1, dt1, o1).canonicalized ==
       mixedKeyGroupPartitions(a2, dt2, o2).canonicalized)
+  }
+
+  test("SPARK-63144: a scan by a transform of an unorderable result reports no partitioning") {
+    // `plain_tag(id)` returns a `VARIANT`, which the ordering of the reported partition keys cannot
+    // compare, and a scan sorts those keys. The two splits report the distinct keys 1 and 2, so
+    // the sort compares them. The scan reports no partitioning, and the query runs.
+    withFunction(PlainTagFunction) {
+      createTable("tagged", Array(Column.create("id", IntegerType)),
+        Array(Expressions.apply("plain_tag", Expressions.column("id"))))
+      sql("INSERT INTO testcat.ns.tagged VALUES (1), (2)")
+      // Under the production default codegen mode. Without the check, the query fails with an
+      // error that depends on the mode, and the key ordering is cached per type list, so one
+      // mode is checked.
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.CODEGEN_FACTORY_MODE.key -> "FALLBACK") {
+          val df = sql("SELECT id, count(*) OVER (PARTITION BY id) FROM testcat.ns.tagged")
+          checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+          checkAnswer(sql("SELECT id FROM testcat.ns.tagged"), Seq(Row(1), Row(2)))
+          val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
+          assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+            KeyedPartitioning]), s"AQE $aqe")
+        }
+      }
+    }
+  }
+
+  test("SPARK-63144: a scan partitioned by a map column keeps its partitioning") {
+    // `ORDER BY` cannot sort a map, but the sort of the reported partition keys compares one entry
+    // by entry, so the scan still reports its partitioning and an aggregate on `id` does not
+    // shuffle.
+    val cols = Array(
+      Column.create("id", IntegerType), Column.create("m", MapType(IntegerType, IntegerType)))
+    createTable("mapped", cols, Array(identity("id"), identity("m")))
+    sql("INSERT INTO testcat.ns.mapped VALUES (1, map(1, 10)), (2, map(2, 20))")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.mapped GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          s"AQE $aqe:\n${df.queryExecution.executedPlan}")
+      }
+    }
+  }
+
+  test("SPARK-63144: a single-split scan over a VARIANT key reports no partitioning") {
+    // The check reads types only, so one split, whose one key the key sort would neither compare
+    // nor hash, is refused too, and the aggregate shuffles.
+    val cols = Array(Column.create("id", IntegerType), Column.create("v", VariantType))
+    createTable("one_variant", cols, Array(identity("id"), identity("v")))
+    sql("INSERT INTO testcat.ns.one_variant VALUES (1, parse_json('1'))")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "FALLBACK") {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.one_variant GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).size == 1, s"AQE $aqe")
+      }
+    }
+  }
+
+  test("SPARK-63144: a scan partitioned by a calendar interval column keeps its partitioning") {
+    // `ORDER BY` cannot sort a `CALENDAR INTERVAL`, but the sort and the hash of the reported
+    // partition keys handle one, so the scan still reports its partitioning and an aggregate on
+    // `id` does not shuffle. Spark's DDL and writes refuse an interval column, so the table is
+    // filled through the catalog.
+    val cols = Array(Column.create("id", IntegerType), Column.create("i", CalendarIntervalType))
+    createTable("intervals", cols, Array(identity("id"), identity("i")))
+    val schema = StructType(Seq(
+      StructField("id", IntegerType), StructField("i", CalendarIntervalType)))
+    catalog.loadTable(Identifier.of(Array("ns"), "intervals")).asInstanceOf[InMemoryBaseTable]
+      .withData(Seq(1, 2).map { n =>
+        new BufferedRows(Seq.empty, schema).withRow(InternalRow(n, new CalendarInterval(0, n, 0)))
+      }.toArray)
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.intervals GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+        assert(collectAllShuffles(df.queryExecution.executedPlan).isEmpty,
+          s"AQE $aqe:\n${df.queryExecution.executedPlan}")
+      }
+    }
+  }
+
+  test("SPARK-63144: a scan partitioned by a column of an unorderable type reports nothing") {
+    // An identity partition column of a type the key sort cannot compare, a `VARIANT`, is refused
+    // as a transform returning one is: the scan reports no partitioning, and the query runs.
+    val cols = Array(Column.create("id", IntegerType), Column.create("v", VariantType))
+    createTable("varianted", cols, Array(identity("id"), identity("v")))
+    sql("INSERT INTO testcat.ns.varianted VALUES (1, parse_json('1')), (2, parse_json('2'))")
+    Seq("false", "true").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        val df = sql("SELECT id, count(*) FROM testcat.ns.varianted GROUP BY id")
+        checkAnswer(df, Seq(Row(1, 1L), Row(2, 1L)))
+        val scans = collect(df.queryExecution.executedPlan) { case s: BatchScanExec => s }
+        assert(scans.nonEmpty && scans.forall(!_.outputPartitioning.isInstanceOf[
+          KeyedPartitioning]), s"AQE $aqe")
+      }
+    }
   }
 
   test("SPARK-59688: an identity side and a compatible transform whose reported keys coincide") {

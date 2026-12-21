@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, LOAD_FILE_CONTENT, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
@@ -133,7 +134,9 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
    * the scan's column and the scan. Defined when:
    *  - V2 bucketing is on;
    *  - `key` is one of the scan's columns, followed down through `plan`;
-   *  - the scan reports a keyed partitioning by a single transform of that column;
+   *  - the scan reports a keyed partitioning by a single transform of that column, which passes
+   *    the physical scan's check of its partition expressions, types included
+   *    (`KeyedPartitioning.supportsExpressions`);
    *  - the transform is deterministic, since the aggregate of the creation side groups by it;
    *  - Spark can evaluate the transform (`TransformExpression.evaluableFunction`).
    */
@@ -148,7 +151,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
           scan.keyGroupedPartitioning.collect {
             case Seq(t @ TransformExpression(_, Seq(child), _, _, _))
                 if child.semanticEquals(column) && t.function.isDeterministic &&
-                  t.evaluableFunction.isDefined =>
+                  t.evaluableFunction.isDefined && KeyedPartitioning.supportsExpressions(Seq(t)) =>
               (t.copy(children = Seq(key)), column, scan)
           }
         case _ => None

@@ -25,11 +25,12 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
+import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, CalendarIntervalType, DataType, DataTypeTestUtils, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FileType, FloatType, GeographyType, GeometryType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TimestampFamily, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VarcharType, VariantType, VectorDataType, YearMonthIntervalType}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 
 class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
@@ -59,6 +60,53 @@ class TransformExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   private def bucket(function: BoundFunction, child: Expression, numBuckets: Int = 4) =
     TransformExpression(function, Seq(child), Some(numBuckets))
+
+  test("SPARK-63144: a scan reports a layout over keys the key ordering can compare") {
+    // The scan sorts the reported keys with `groupedKeyRowOrdering`, which compares a map entry by
+    // entry, a `CALENDAR INTERVAL` in generated code, and an array, struct or UDT by what it holds.
+    // So a key over a type that holds a map, or an interval, is reported, and the ordering can
+    // compare two values of each type that is. A key that holds a `VARIANT`, a `GEOMETRY`, a
+    // `GEOGRAPHY`, a `VECTOR` or a `FILE` anywhere, whose values the key ordering or the key hash
+    // cannot handle, is not, even as either field of a struct, a map's key or a UDT's `sqlType`.
+    val mapType = MapType(IntegerType, IntegerType)
+    val mapUdt = new UserDefinedType[Map[Int, Int]] {
+      override def sqlType: DataType = mapType
+      override def serialize(m: Map[Int, Int]): Any = ArrayBasedMapData(m)
+      override def deserialize(datum: Any): Map[Int, Int] = Map.empty
+      override def userClass: Class[Map[Int, Int]] = classOf[Map[Int, Int]]
+    }
+    def map(k: Int, v: Int): Any = ArrayBasedMapData(Map(k -> v))
+    Seq[(DataType, Any, Any)](
+      (mapType, map(1, 10), map(1, 20)),
+      (ArrayType(mapType), new GenericArrayData(Array(map(1, 10))),
+        new GenericArrayData(Array(map(2, 10)))),
+      (StructType(Seq(StructField("x", mapType))), InternalRow(map(1, 10)),
+        InternalRow(map(1, 11))),
+      (mapUdt, map(1, 10), map(3, 10)),
+      (CalendarIntervalType, new CalendarInterval(0, 1, 0),
+        new CalendarInterval(0, 2, 0))).foreach { case (dataType, lo, hi) =>
+      val key = AttributeReference("k", dataType)()
+      assert(KeyedPartitioning.supportsExpressions(Seq(key)), dataType)
+      val ordering = KeyedPartitioning.groupedKeyRowOrdering(Seq(dataType))
+      assert(ordering.compare(InternalRow(lo), InternalRow(hi)) < 0, dataType)
+    }
+    val variantUdt = new UserDefinedType[Any] {
+      override def sqlType: DataType = VariantType
+      override def serialize(obj: Any): Any = obj
+      override def deserialize(datum: Any): Any = datum
+      override def userClass: Class[Any] = classOf[Any]
+    }
+    val refused = Seq[DataType](VariantType, MapType(IntegerType, VariantType),
+      ArrayType(VariantType), StructType(Seq(StructField("x", MapType(IntegerType, VariantType)))),
+      StructType(Seq(StructField("a", IntegerType), StructField("b", VariantType))),
+      StructType(Seq(StructField("a", VariantType), StructField("b", IntegerType))),
+      MapType(VariantType, IntegerType), variantUdt, GeometryType(4326), GeographyType(4326),
+      ArrayType(GeometryType(4326)), VectorDataType(FloatType, 3), FileType())
+    refused.foreach { dataType =>
+      assert(!KeyedPartitioning.supportsExpressions(Seq(AttributeReference("k", dataType)())),
+        dataType)
+    }
+  }
 
   test("SPARK-58769: expression equality follows the function's own equals") {
     // Spark does not derive transform identity itself -- it defers to the connector, because only

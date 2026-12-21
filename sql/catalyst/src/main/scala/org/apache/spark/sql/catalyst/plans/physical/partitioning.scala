@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparabl
 import org.apache.spark.sql.connector.catalog.functions.Reducer
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, IntegerType, MapType, StructType, UserDefinedType}
 import org.apache.spark.util.TransientBestEffortLazyVal
 
 /**
@@ -1385,6 +1385,25 @@ object KeyedPartitioning {
       unknownKeysOrigin = routing))
   }
 
+  /**
+   * Whether the ordering the reported partition keys are sorted with (`groupedKeyRowOrdering`), and
+   * the hash their wrappers are grouped by, can handle values of `dataType`. The ordering compares
+   * a map entry by entry and, in generated code, a `CALENDAR INTERVAL` by its fields, and the hash
+   * reads both, though `RowOrdering.isOrderable`, the rule of `ORDER BY`, refuses both. The
+   * interpreted ordering (`NO_CODEGEN`) cannot compare an interval, so there a scan whose key sort
+   * reaches one fails. The hash cannot handle e.g. a `GEOMETRY` or a `FILE`, and neither can handle
+   * a `VARIANT`, so a scan never reports a layout over one, even with a single split, whose one key
+   * would be neither compared nor hashed: the check reads types only.
+   */
+  private def canSortKeys(dataType: DataType): Boolean = dataType match {
+    case CalendarIntervalType => true
+    case MapType(keyType, valueType, _) => canSortKeys(keyType) && canSortKeys(valueType)
+    case ArrayType(elementType, _) => canSortKeys(elementType)
+    case struct: StructType => struct.fields.forall(f => canSortKeys(f.dataType))
+    case udt: UserDefinedType[_] => canSortKeys(udt.sqlType)
+    case other => RowOrdering.isOrderable(other)
+  }
+
   def supportsExpressions(expressions: Seq[Expression]): Boolean = {
     def isSupportedTransform(transform: TransformExpression): Boolean = {
       transform.children.size == 1 && isReference(transform.children.head)
@@ -1397,7 +1416,9 @@ object KeyedPartitioning {
       case _ => false
     }
 
-    expressions.forall {
+    // The scan sorts and groups the reported partition keys, so each expression's result has to be
+    // a type those handle (`canSortKeys`): a transform or a column may be e.g. a `VARIANT`.
+    expressions.forall(e => canSortKeys(e.dataType)) && expressions.forall {
       case t: TransformExpression if isSupportedTransform(t) => true
       case e: Expression if isReference(e) => true
       case _ => false
