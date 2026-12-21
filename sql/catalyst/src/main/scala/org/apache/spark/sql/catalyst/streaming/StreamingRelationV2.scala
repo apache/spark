@@ -24,8 +24,9 @@ import org.apache.spark.sql.catalyst.util.{CharPaddingMetadata, CharVarcharReadM
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, SupportsMetadataColumns, Table, TableProvider}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, StructField}
+import org.apache.spark.sql.types.{CharType, MetadataBuilder, StructField, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.util.ArrayImplicits._
 
 // We have to pack in the V1 data source as a shim, for the case when a source implements
 // continuous processing (which is always V2) but only has V1 microbatch support. We don't
@@ -76,10 +77,33 @@ case class StreamingRelationV2(
 
   // A V1 fallback with no V2 policy reads the V1 batch as-is, so it must keep its policy in
   // the key. Without fallback only the effective normalization determines the results.
-  override def doCanonicalize(): StreamingRelationV2 =
-    super.doCanonicalize().asInstanceOf[StreamingRelationV2]
-      .copy(charVarcharRead =
-        charVarcharRead.copy(policy = readPolicy.filter(_ => v1Relation.nonEmpty)))
+  override def doCanonicalize(): StreamingRelationV2 = {
+    val canonical = super.doCanonicalize().asInstanceOf[StreamingRelationV2]
+    val canonicalPolicy = readPolicy.filter(_ => v1Relation.nonEmpty)
+    readNormalization match {
+      case Some(normalization) =>
+        // AttributeReference.canonicalized drops metadata. In a STRING output, only the
+        // declaration at each normalized ordinal distinguishes e.g. CHAR(2) from VARCHAR(2).
+        val attrs = canonical.output.toArray
+        normalization.columns.foreach { column =>
+          // A nested VARCHAR beside a padded CHAR is still untouched in padding mode.
+          val declaration = normalization.mode match {
+            case CharVarcharReadMode.Padding =>
+              column.rawType.transformRecursively { case v: VarcharType => v.toStringType }
+            case CharVarcharReadMode.Check => column.rawType
+          }
+          val metadata = new MetadataBuilder().putString(
+            CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, declaration.sql)
+          attrs(column.ordinal) = attrs(column.ordinal).withMetadata(metadata.build())
+        }
+        canonical.copy(
+          output = attrs.toImmutableArraySeq,
+          charVarcharRead = charVarcharRead.copy(policy = canonicalPolicy))
+      case None =>
+        canonical.copy(charVarcharRead =
+          StreamingRelationV2.CharVarcharRead(None, trustNestedNotNull = true, canonicalPolicy))
+    }
+  }
 
   override def failableOutputAttributes: AttributeSet =
     AttributeSet(readNormalization.toSeq.flatMap(_.failableColumns).map(c => output(c.ordinal)))
@@ -96,13 +120,7 @@ case class StreamingRelationV2(
   def withMetadataColumns(): StreamingRelationV2 = {
     val newMetadata = metadataOutput.filterNot(outputSet.contains)
     if (newMetadata.nonEmpty) {
-      val newOutput = output ++ newMetadata
-      // The metadata columns can be the first to need normalization, with the captured policy.
-      val read = readPolicy.fold(charVarcharRead)(p => charVarcharRead.copy(
-        mode = CharVarcharReadNormalization.ofRelation(p.mode, newOutput, p.trustNestedNotNull)
-          .map(_.mode),
-        trustNestedNotNull = p.trustNestedNotNull))
-      preserveAnalysis(copy(output = newOutput, charVarcharRead = read))
+      preserveAnalysis(copy(output = output ++ newMetadata))
     } else {
       this
     }
@@ -200,14 +218,11 @@ object StreamingRelationV2 {
     val policy = Option.when(conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED))(
       CharVarcharReadPolicy.fromConf(conf))
     val analyzedOutput = readOutput(output, policy)
-    val normalization = CharVarcharReadNormalization.ofRelation(policy.flatMap(_.mode),
-      analyzedOutput, policy.forall(_.trustNestedNotNull))
     val retainedPolicy = policy.filter(_ =>
       v1Relation.nonEmpty || table.isInstanceOf[SupportsMetadataColumns])
     new StreamingRelationV2(source, sourceName, table, extraOptions, analyzedOutput,
       catalog, identifier, v1Relation, sourceIdentifyingName,
-      CharVarcharRead(normalization.map(_.mode), normalization.forall(_.trustNestedNotNull),
-        retainedPolicy))
+      CharVarcharRead(policy.flatMap(_.mode), policy.forall(_.trustNestedNotNull), retainedPolicy))
   }
 
   private def readOutput(
