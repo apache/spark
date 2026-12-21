@@ -2559,8 +2559,8 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
     // pushes the ones before the first conjunct on an expensive column (it runs before this rule,
     // so those are already below unless it is excluded) and the ones after it that are not
     // `throwable` (ANSI arithmetic errors do not count), so that the in-lined filter would not
-    // take them into a scan where they prune partitions or are pushed to the source. No conjunct may hold a subquery, which can stop that
-    // rule from pushing any of them. Nor is any added with
+    // take them into a scan where they prune partitions or are pushed to the source. No conjunct
+    // may hold a subquery, which can stop that rule from pushing any of them. Nor is any added with
     // `spark.sql.legacy.inferFailableFiltersFromConstraints`, with which a filter that this rule
     // infers above, e.g. from a join, can be `throwable` and be combined with this one later.
     case filter @ Filter(condition, child) =>
