@@ -1834,6 +1834,153 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     )
   }
 
+  test("SPARK-62941: HAVING coerces a name re-resolved to a SELECT alias for the alias type") {
+    def havingCondition(query: String): Expression = {
+      getAnalyzer.execute(parsePlan(query)).collectFirst {
+        case Filter(condition, _: Aggregate) => condition
+      }.get
+    }
+
+    // The condition compares the alias of type `aliasType`, and nothing but string literals is cast
+    // for the INT column the name also refers to.
+    def assertComparesAlias(
+        query: String,
+        aliasName: String = "v",
+        aliasType: DataType = DoubleType): Unit = {
+      val condition = havingCondition(query)
+      assert(condition.references.exists(a => a.name == aliasName && a.dataType == aliasType),
+        condition)
+      assert(!condition.exists {
+        case Cast(Literal(_, _: StringType), _, _, _) => false
+        case c: Cast =>
+          c.dataType.isInstanceOf[IntegralType] || c.dataType.isInstanceOf[DecimalType]
+        case _ => false
+      }, condition)
+    }
+    val input = "FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)"
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5")
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING abs(v + '0') >= 2.5")
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k, v > 0 HAVING v >= 2.5")
+    assertComparesAlias(
+      s"SELECT k, avg(v) AS v $input GROUP BY k HAVING ifnull(v >= 2.5, false)")
+    // The name twice in one condition, also with a subquery that is resolved after the condition
+    // is recorded.
+    assertComparesAlias(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5 AND v < 10")
+    assertComparesAlias(s"SELECT k, CAST(k AS DOUBLE) / 2 AS v $input GROUP BY k " +
+      "HAVING v >= 0.5 AND v < (SELECT max(a) FROM VALUES (10) AS s(a))")
+    assertComparesAlias(
+      """
+        |SELECT k, map(1, avg(v)) AS m
+        |FROM VALUES (1, 2, map(1, 0)), (1, 3, map(1, 0)), (2, 4, map(1, 0)) AS t(k, v, m)
+        |GROUP BY k HAVING m.`1` >= 2.5""".stripMargin,
+      aliasName = "m",
+      aliasType = MapType(IntegerType, DoubleType))
+
+    havingCondition(
+      """
+        |SELECT k, max(ts) AS d
+        |FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00') AS t(k, d, ts)
+        |GROUP BY k
+        |HAVING d > '2024-01-01 09:00:00'""".stripMargin) match {
+      case GreaterThan(d: AttributeReference, Cast(_: Literal, TimestampType, _, _)) =>
+        assert(d.name == "d" && d.dataType == TimestampType)
+      case other => fail(s"Unexpected HAVING condition: $other")
+    }
+
+    withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "true") {
+      val condition = havingCondition(s"SELECT k, avg(v) AS v $input GROUP BY k HAVING v >= 2.5")
+      assert(condition.exists {
+        case c @ Cast(v: AttributeReference, _, _, _) =>
+          v.name == "v" && v.dataType == DoubleType &&
+            (c.dataType.isInstanceOf[IntegralType] || c.dataType.isInstanceOf[DecimalType])
+        case _ => false
+      }, condition)
+    }
+  }
+
+  test("SPARK-62941: going back to HAVING before type coercion doesn't analyze a subquery again") {
+    Seq("k AS v", "CAST(k AS DOUBLE) AS v").foreach { alias =>
+      val tracker = new QueryPlanningTracker
+      val analyzer = getAnalyzer
+      val analyzed = analyzer.executeAndTrack(parsePlan(
+        s"""
+          |SELECT k, $alias FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+          |GROUP BY k HAVING v > (SELECT max(a) FROM VALUES (1), (2) AS s(a))""".stripMargin),
+        tracker)
+      val condition = analyzed.collectFirst { case Filter(condition, _: Aggregate) => condition }
+      assert(condition.exists(_.references.exists(_.name == "v")), analyzed)
+      assert(tracker.rules(analyzer.ResolveSubquery.ruleName).numEffectiveInvocations == 1, alias)
+    }
+  }
+
+  test("SPARK-62941: HAVING over grouping sets extracts from a re-resolved name for its type") {
+    // Runs the fixed-point analyzer, which `executeAndCheck` may leave to the single-pass one.
+    def havingCondition(query: String): Expression = {
+      val analyzer = getAnalyzer
+      val analyzed = analyzer.execute(parsePlan(query))
+      analyzer.checkAnalysis(analyzed)
+      analyzed.collectFirst { case Filter(condition, _: Aggregate) => condition }.get
+    }
+    // The name of the field that `s['a']` reads. The fields of the alias come in another order
+    // than those of the column.
+    val struct = "SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM VALUES " +
+      "(1, 10, named_struct('a', 1, 'b', 2)), (2, 30, named_struct('a', 1, 'b', 2)) AS t(k, x, s)"
+    def fieldRead(condition: String, groupBy: String = "ROLLUP(k)"): String = {
+      val analyzed = havingCondition(s"$struct GROUP BY $groupBy HAVING $condition")
+      analyzed.collectFirst {
+        case g: GetStructField => g.childSchema(g.ordinal).name
+      }.getOrElse(fail(s"No field extraction in $analyzed"))
+    }
+    // An array column shadowed by a map alias.
+    val map = "SELECT k, map(0, avg(v)) AS m FROM VALUES (1, 2, array(5)), (2, 4, array(5)) " +
+      "AS t(k, v, m) GROUP BY ROLLUP(k) HAVING m[0] = 4"
+    val legacyKey = SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key
+
+    withSQLConf(legacyKey -> "false") {
+      Seq("ROLLUP(k)", "CUBE(k)", "GROUPING SETS ((k), ())").foreach { groupBy =>
+        assert(fieldRead("s['a'] = 30", groupBy) == "a", groupBy)
+      }
+      assert(fieldRead("s['a'] = (SELECT max(c) FROM VALUES (30) AS y(c))") == "a")
+      val condition = havingCondition(map)
+      assert(condition.exists(_.isInstanceOf[GetMapValue]), condition)
+    }
+    withSQLConf(legacyKey -> "true") {
+      assert(fieldRead("s['a'] = 30") == "b")
+      val e = intercept[AnalysisException](havingCondition(map))
+      assert(e.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", e)
+    }
+  }
+
+  test("SPARK-62941: going back to HAVING over grouping sets doesn't analyze a subquery again") {
+    val input = "FROM VALUES (1, 10, named_struct('a', 1, 'b', 2)), " +
+      "(2, 30, named_struct('a', 1, 'b', 2)) AS t(k, x, s) GROUP BY ROLLUP(k)"
+    val subquery = "(SELECT max(c) FROM VALUES (30) AS y(c))"
+    withSQLConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION.key -> "false") {
+      Seq(
+        s"SELECT k, max(x) AS x $input HAVING x = $subquery" -> Nil,
+        s"SELECT k, named_struct('b', min(x), 'a', max(x)) AS s $input " +
+          s"HAVING s['a'] = $subquery" -> Seq("a")
+      ).foreach { case (query, fieldsRead) =>
+        val tracker = new QueryPlanningTracker
+        val analyzer = getAnalyzer
+        val analyzed = analyzer.executeAndTrack(parsePlan(query), tracker)
+        analyzer.checkAnalysis(analyzed)
+        assert(analyzed.exists(_.isInstanceOf[Expand]), analyzed)
+        // The condition is analyzed again for the alias: `s['a']` reads the field `a` of the
+        // alias, not the field of the column at the same position.
+        val condition = analyzed.collectFirst { case Filter(c, _: Aggregate) => c }.get
+        assert(condition.collect {
+          case g: GetStructField => g.childSchema(g.ordinal).name
+        } == fieldsRead, analyzed)
+        // `ResolveGroupingAnalytics` analyzes the subquery by calling `ResolveSubquery` directly,
+        // which the tracker doesn't count as a rule run, and keeps it when it leaves the condition
+        // to `ResolveAggregateFunctions`, so no run of the rule analyzes it again.
+        assert(tracker.rules.get(analyzer.ResolveSubquery.ruleName)
+          .forall(_.numEffectiveInvocations == 0), query)
+      }
+    }
+  }
+
   test("SPARK-39354: should be [TABLE_OR_VIEW_NOT_FOUND]") {
     assertAnalysisErrorCondition(parsePlan(
       s"""
