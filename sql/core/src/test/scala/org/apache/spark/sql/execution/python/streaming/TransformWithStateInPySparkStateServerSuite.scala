@@ -35,6 +35,7 @@ import com.google.protobuf.ByteString
 import org.mockito.ArgumentMatchers.{any, argThat}
 import org.mockito.Mockito.{mock, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
+import org.mockito.stubbing.Answer
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.concurrent.Eventually.{eventually, timeout}
 
@@ -47,9 +48,9 @@ import org.apache.spark.sql.execution.streaming.state.StateMessage
 import org.apache.spark.sql.execution.streaming.state.StateMessage.{AppendList, AppendValue, Clear, ContainsKey, DeleteTimer, Exists, ExpiryTimerRequest, Get, GetProcessingTime, GetValue, GetWatermark, HandleState, Keys, ListStateCall, ListStateGet, ListStatePut, ListTimers, MapStateCall, ParseStringSchema, RegisterTimer, RemoveKey, SetHandleState, StateCallCommand, StatefulProcessorCall, TimerRequest, TimerStateCallCommand, TimerValueRequest, UpdateValue, UtilsRequest, Values, ValueStateCall, ValueStateUpdate}
 import org.apache.spark.sql.streaming.{ListState, MapState, TTLConfig, ValueState}
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithStateInPySparkStateServerSuite extends SparkFunSuite with BeforeAndAfterEach {
   val stateName = "test"
   val iteratorId = "testId"
@@ -148,6 +149,48 @@ class TransformWithStateInPySparkStateServerSuite extends SparkFunSuite with Bef
     stateServer.run()
 
     verify(acceptedSocket).close()
+  }
+
+  // Makes the channel serve `bytes` once to a reader and then report EOF, and lets any
+  // writer flush fully, so the request loop can run over scripted input.
+  private def serveBytes(socket: SocketChannel, bytes: Array[Byte]): Unit = {
+    var remaining = bytes
+    when(socket.read(any(classOf[ByteBuffer]))).thenAnswer(new Answer[Int] {
+      override def answer(invocation: InvocationOnMock): Int = {
+        val dst = invocation.getArgument(0, classOf[ByteBuffer])
+        if (remaining.isEmpty) {
+          -1
+        } else {
+          val n = math.min(remaining.length, dst.remaining())
+          dst.put(remaining.take(n))
+          remaining = remaining.drop(n)
+          n
+        }
+      }
+    })
+    when(socket.write(any(classOf[ByteBuffer]))).thenAnswer(new Answer[Int] {
+      override def answer(invocation: InvocationOnMock): Int = {
+        val src = invocation.getArgument(0, classOf[ByteBuffer])
+        val n = src.remaining()
+        src.position(src.limit())
+        n
+      }
+    })
+  }
+
+  test("run handles an unexpected protocol version on the error path") {
+    val acceptedSocket = mock(classOf[SocketChannel])
+    when(serverSocket.accept()).thenReturn(acceptedSocket)
+    when(acceptedSocket.socket()).thenReturn(mock(classOf[Socket]))
+    when(acceptedSocket.isConnected).thenReturn(true)
+    when(acceptedSocket.blockingLock()).thenReturn(new Object)
+    when(acceptedSocket.isBlocking).thenReturn(true)
+    serveBytes(acceptedSocket, ByteBuffer.allocate(4).putInt(1).array())
+
+    stateServer.run()
+
+    verify(acceptedSocket).close()
+    verify(statefulProcessorHandle).setHandleState(StatefulProcessorHandleState.CLOSED)
   }
 
   test("set handle state") {

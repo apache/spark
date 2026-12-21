@@ -1,7 +1,6 @@
 ---
 layout: global
 title: SQL Syntax
-displayTitle: SQL Syntax
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -95,6 +94,7 @@ ability to generate logical and physical plan for a given query using
    * [CASE Clause](sql-ref-syntax-qry-select-case.html)
    * [PIVOT Clause](sql-ref-syntax-qry-select-pivot.html)
    * [UNPIVOT Clause](sql-ref-syntax-qry-select-unpivot.html)
+   * [BIN BY Clause](sql-ref-syntax-qry-select-bin-by.html)
    * [LATERAL VIEW Clause](sql-ref-syntax-qry-select-lateral-view.html)
    * [LATERAL SUBQUERY](sql-ref-syntax-qry-select-lateral-subquery.html)
    * [TRANSFORM Clause](sql-ref-syntax-qry-select-transform.html)

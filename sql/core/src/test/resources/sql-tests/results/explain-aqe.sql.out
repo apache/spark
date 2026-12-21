@@ -994,12 +994,12 @@ AdaptiveSparkPlan (17)
 Output [2]: [key#x, val#x]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/explain_temp1]
-PushedFilters: [IsNotNull(key), GreaterThan(key,10), Or(GreaterThan(key,20),LessThan(key,15))]
+PushedFilters: [GreaterThan(key,10), IsNotNull(key), Or(GreaterThan(key,20),LessThan(key,15))]
 ReadSchema: struct<key:int,val:int>
 
 (2) Filter
 Input [2]: [key#x, val#x]
-Condition : ((isnotnull(key#x) AND (key#x > 10)) AND ((key#x > 20) OR (key#x < 15)))
+Condition : (((key#x > 10) AND isnotnull(key#x)) AND ((key#x > 20) OR (key#x < 15)))
 
 (3) HashAggregate
 Input [2]: [key#x, val#x]
@@ -1031,12 +1031,12 @@ Condition : (isnotnull(key#x) AND (key#x > 20))
 Output [2]: [key#x, val#x]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/explain_temp1]
-PushedFilters: [IsNotNull(key), GreaterThan(key,10), Or(GreaterThan(key,20),LessThan(key,15))]
+PushedFilters: [GreaterThan(key,10), IsNotNull(key), Or(GreaterThan(key,20),LessThan(key,15))]
 ReadSchema: struct<key:int,val:int>
 
 (9) Filter
 Input [2]: [key#x, val#x]
-Condition : ((isnotnull(key#x) AND (key#x > 10)) AND ((key#x > 20) OR (key#x < 15)))
+Condition : (((key#x > 10) AND isnotnull(key#x)) AND ((key#x > 20) OR (key#x < 15)))
 
 (10) HashAggregate
 Input [2]: [key#x, val#x]

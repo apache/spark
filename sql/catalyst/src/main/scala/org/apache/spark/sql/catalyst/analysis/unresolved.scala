@@ -27,10 +27,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, LeafNode
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
-import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
+import org.apache.spark.sql.catalyst.util.TypeUtils.{toSQLId, toSQLType}
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.types.{DataType, Metadata, StructType}
+import org.apache.spark.sql.types.{DataType, FileType, Metadata, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.ArrayImplicits._
@@ -161,6 +161,9 @@ case class UnresolvedRelation(
   def tableName: String = multipartIdentifier.quoted
 
   override def name: String = tableName
+
+  /** Whether this relation is the target of a write, i.e. it requires write privileges. */
+  def isWriteTarget: Boolean = options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
 
   def requireWritePrivileges(privileges: Set[TableWritePrivilege]): UnresolvedRelation = {
     if (privileges.nonEmpty) {
@@ -632,8 +635,8 @@ trait UnresolvedStarBase extends Star with Unevaluable {
             Alias(extract, f.name)()
         }
 
-        case _ =>
-          throw QueryCompilationErrors.starExpandDataTypeNotSupportedError(target.get)
+        case other =>
+          throw QueryCompilationErrors.starExpandDataTypeNotSupportedError(target.get, other)
       }
     } else {
       val from = parameters.suggestedAttributes.map(_.name).map(toSQLId).mkString(", ")
@@ -742,12 +745,19 @@ case class UnresolvedStarExceptOrReplace(
     @scala.annotation.tailrec
     def getRootColumn(expr: Expression, nestedColumn: Seq[String] = Nil)
       : (NamedExpression, Seq[String]) = expr match {
+      // A field of a FILE is read through a GetStructField, but a FILE is not a struct whose
+      // fields can be removed.
+      case GetStructField(fileExpr, _, _) if fileExpr.dataType.isInstanceOf[FileType] =>
+        throw new AnalysisException(
+          errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+          messageParameters = Map(
+            "columnName" -> fileExpr.sql, "dataType" -> toSQLType(fileExpr.dataType)))
       case GetStructField(fieldExpr, _, Some(fieldName)) =>
         getRootColumn(fieldExpr, fieldName +: nestedColumn)
       case e: NamedExpression => e -> nestedColumn
       case other: ExtractValue => throw new AnalysisException(
         errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
-        messageParameters = Map("columnName" -> other.sql, "dataType" -> other.dataType.toString))
+        messageParameters = Map("columnName" -> other.sql, "dataType" -> toSQLType(other.dataType)))
     }
     // An exceptPair represents the column in expandedCols along with the path of a nestedColumn
     // that should be except-ed. Consider two examples:
@@ -839,8 +849,21 @@ case class UnresolvedStarExceptOrReplace(
                   col.toAttribute -> nestedExcept.tail
               }.get
           }
-          Alias(CreateStruct(
-            filterColumns(extractedFields.toImmutableArraySeq, newExcepts)), col.name)()
+          val newFields = filterColumns(extractedFields.toImmutableArraySeq, newExcepts)
+          val newStruct = CreateStruct(newFields)
+          // Dropping a nested field must not change the nullness of the enclosing struct.
+          // CreateStruct is never nullable, so a NULL struct would otherwise be rebuilt as a
+          // non-NULL struct whose remaining fields are NULL. Guard it the same way UpdateFields
+          // does for DropField. Excluding every field is the exception: the result is an empty
+          // struct, which carries nothing from the input, so it is produced unconditionally.
+          // TODO(SPARK-62637): guard a struct that grouping analytics later makes nullable.
+          // TODO(SPARK-62638): let the optimizer see through the guard.
+          val newCol = if (col.nullable && newFields.nonEmpty) {
+            If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
+          } else {
+            newStruct
+          }
+          Alias(newCol, col.name)()
         // if there are multiple nestedExcepts but one is empty we must have overlapping except
         // columns. throw an error.
         case (_, Some(nestedExcepts)) if nestedExcepts.size > 1 =>
@@ -1351,7 +1374,60 @@ case class TempResolvedColumn(
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
   final override val nodePatterns: Seq[TreePattern] = Seq(TEMP_RESOLVED_COLUMN)
+
+  /**
+   * This column as it was created, before type coercion, and the expression hosting it then. Type
+   * coercion casts the expressions around the column for its type, but if
+   * `ResolveAggregateFunctions` marks it as tried, `ResolveReferences` can re-resolve the name to
+   * an expression of another type, e.g. a SELECT alias in HAVING, an outer reference or a session
+   * variable. `ResolveAggregateFunctions` then goes back to that expression, with the same columns
+   * marked as tried, so that type coercion runs again after they are re-resolved. Copies of the
+   * column, e.g. when type coercion changes its child, keep it. It is not a tree node tag, as tags
+   * are also copied to the expression that replaces the column.
+   *
+   * The record is taken when `resolveColWithAgg` creates the column, for `ResolveReferences` or,
+   * for HAVING over grouping sets, `ResolveGroupingAnalytics`, so going back undoes every rewrite
+   * of the expression made after that, not only type coercion. Each rule that can run between the
+   * record and the decision must run again, cheaply, on the expression the analyzer goes back to,
+   * or be handled or named here:
+   *  - A subquery that `ResolveSubquery` resolves after the record is carried into it, so that it
+   *    is not analyzed again, by a rule that runs directly after `ResolveSubquery`, before any
+   *    type coercion rule can cast the subquery for the column's type.
+   *  - Collation type coercion caches the collation context of each node in a tree node tag,
+   *    which copies of the column keep. Going back removes these tags, so the re-resolved name
+   *    gets its own context.
+   *  - `BindParameters` binds parameter markers only once, so nothing is recorded while the
+   *    expression holds one, which happens whenever the analyzer rather than the parser binds
+   *    them, e.g. under `spark.sql.legacy.parameterSubstitution.constantsOnly` or for the
+   *    deferred `OPEN ... USING` arguments of `parse_sql`'s cursor analysis.
+   *  - The record keeps the expression IDs of when it was taken. `DeduplicateRelations` can renew
+   *    them in between, e.g. for a subtree on both sides of a join, so going back takes the
+   *    current IDs from the copies of the columns and from the current expression, also for the
+   *    outer references inside the plans of its subqueries. When an attribute is still not
+   *    current, or the outer references inside a subquery's plan to attributes outside of it
+   *    don't match those of the current expression's subquery, the analyzer keeps the expression
+   *    after type coercion instead.
+   *  - The 'Resolve Optional References' batch replaces an optional reference to a missing column,
+   *    such as `x?`, with a NULL and runs the Resolution batch again. Going back brings the
+   *    reference back, so that batch replaces it again and runs the Resolution batch once more.
+   */
+  @transient private[analysis] var beforeTypeCoercion:
+    Option[TempResolvedColumnBeforeTypeCoercion] = None
+
+  override def copyTagsFrom(other: Expression): Unit = {
+    super.copyTagsFrom(other)
+    other match {
+      case t: TempResolvedColumn if beforeTypeCoercion.isEmpty =>
+        beforeTypeCoercion = t.beforeTypeCoercion
+      case _ =>
+    }
+  }
 }
+
+/** See `TempResolvedColumn.beforeTypeCoercion`. `column` is a node of `host`. */
+private[analysis] case class TempResolvedColumnBeforeTypeCoercion(
+    host: Expression,
+    column: TempResolvedColumn)
 
 /**
  * A place holder expression used in inverse distribution functions,
