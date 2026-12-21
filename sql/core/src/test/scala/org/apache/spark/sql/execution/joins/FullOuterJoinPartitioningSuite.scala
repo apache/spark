@@ -443,21 +443,32 @@ class FullOuterJoinPartitioningSuite
 
   test("broadcast expansion skips incompatible struct fields in a full outer join key") {
     withSQLConf(baseConfs ++ Seq(
+        SQLConf.CASE_SENSITIVE.key -> "true",
         SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false",
         SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8"): _*) {
       val left = spark.range(0, 2, 1, 2).selectExpr("named_struct('a', id) AS lk")
       val right = spark.range(1, 3, 1, 2).selectExpr("named_struct('a', id) AS rk")
-      val dim = spark.range(0, 2).selectExpr("named_struct('b', id) AS dk")
       // Cache so the inner join's null filter cannot eliminate the full outer join.
       val joined = left.join(right, col("lk") === col("rk"), "full_outer").cache()
       try {
-        val df = joined.join(dim.hint("broadcast"), col("lk") === col("dk")).select("dk", "rk")
-        val plan = df.queryExecution.executedPlan
-        val broadcasts = collect(plan) { case j: BroadcastHashJoinExec => j }
-        assert(broadcasts.size == 1 && members(broadcasts.head.outputPartitioning).size == 2)
-        // Only substituting dk for lk would make the partitioning survive this projection.
-        assert(plan.outputPartitioning == UnknownPartitioning(numShufflePartitions), plan)
-        checkAnswer(df.localCheckpoint(), Seq(Row(Row(0L), null), Row(Row(1L), Row(1L))))
+        Seq("b", "A").foreach { field =>
+          val dim = spark.range(0, 2).selectExpr(s"named_struct('$field', id) AS dk")
+          val df = joined.join(dim.hint("broadcast"), col("lk") === col("dk")).select("dk", "rk")
+          // Analyze case-sensitively to avoid casting A to a, then expand before checkpointing.
+          val partitioning = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+            df.queryExecution.executedPlan.outputPartitioning
+          }
+          checkAnswer(df.localCheckpoint(), Seq(Row(Row(0L), null), Row(Row(1L), Row(1L))))
+          val plan = df.queryExecution.executedPlan
+          val broadcasts = collect(plan) { case j: BroadcastHashJoinExec => j }
+          assert(broadcasts.size == 1, plan)
+          val join = broadcasts.head
+          val streamed = join.left.outputPartitioning
+          assert(members(streamed).size == 2)
+          assert(join.outputPartitioning == streamed)
+          // Only substituting dk for lk would make the partitioning survive this projection.
+          assert(partitioning == UnknownPartitioning(numShufflePartitions), plan)
+        }
       } finally {
         joined.unpersist()
       }
