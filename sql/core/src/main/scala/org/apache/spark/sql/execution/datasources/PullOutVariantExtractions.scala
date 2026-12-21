@@ -120,11 +120,11 @@ import org.apache.spark.sql.types.VariantType
  * does not always evaluate -- a branch of a [[ConditionalExpression]] (`CASE WHEN`, `IF`,
  * `COALESCE`, ...), an operand of a short-circuiting `AND`/`OR` other than the first, an `IN` list,
  * a lambda function of a [[HigherOrderFunction]], or the function of an aggregate with a `FILTER`
- * clause -- or the child of a [[TryEval]] (behind `try_add` of a date, for example), which returns
- * null when its child fails. The hoisted `Project` evaluates the extraction on every row and lets
- * it fail, so a guard such as `max(CASE WHEN k = 'int' THEN cast(v AS int) END)` would no longer
- * protect the rows it skips, and the query would fail on them. Such an extraction stays in place
- * and its variant is read whole.
+ * clause -- or the child of a [[TryEval]], which returns null when its child fails. The hoisted
+ * `Project` evaluates the extraction on every row and lets it fail, so a guard such as
+ * `max(CASE WHEN k = 'int' THEN cast(v AS int) END)` would no longer protect the rows it skips,
+ * and the query would fail on them. Such an extraction stays in place and its variant is read
+ * whole.
  */
 object PullOutVariantExtractions extends Rule[LogicalPlan] {
 

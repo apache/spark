@@ -17,17 +17,16 @@
 
 package org.apache.spark.sql.execution.datasources
 
-import java.sql.Date
-
 import org.apache.spark.{SparkConf, SparkRuntimeException}
-import org.apache.spark.sql.{QueryTest, Row}
+import org.apache.spark.sql.{Column, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.classic.{DataFrame, Dataset, ExpressionUtils}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
+import org.apache.spark.sql.functions.{col, expr, max}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -141,6 +140,10 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     }
     assert(readsWholeBlob, s"$clue: expected the variant read as a whole blob, but got $dataType")
   }
+
+  // A `TryEval` of the SQL expression `sqlExpr`, which returns null when `sqlExpr` fails.
+  protected def tryEval(sqlExpr: String): Column =
+    ExpressionUtils.column(TryEval(ExpressionUtils.expression(expr(sqlExpr))))
 
   protected def localTimeZone = spark.sessionState.conf.sessionLocalTimeZone
 
@@ -644,13 +647,17 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
     // rows: in a CASE WHEN or IF branch, after the first COALESCE argument, past the first operand
     // of a short-circuiting AND/OR, in an IN list past the first match, under a FILTER clause, or
     // in a lambda function that an empty array never calls. Or it returns null when the extraction
-    // fails, in the TryEval behind `try_add` of a date. The second row holds a string, which fails
-    // the cast. Hoisting the extraction below the aggregate would evaluate it on every row, outside
-    // its guard, and raise INVALID_VARIANT_CAST, so it stays in place and `v` is read whole.
+    // fails, in a TryEval. The second row holds a string, which fails the cast. Hoisting the
+    // extraction below the aggregate would evaluate it on every row, outside its guard, and raise
+    // INVALID_VARIANT_CAST, so it stays in place and `v` is read whole.
     withVariantParquetData(
       "k string, n int, a array<int>, v variant",
       "('int', null, array(1), parse_json('1'))",
       "('str', 0, cast(array() as array<int>), parse_json('\"a\"'))") {
+      def check(df: DataFrame, expected: Int, clue: String): Unit = {
+        checkAnswer(df, Row(expected))
+        assertReadsWholeBlob(scanColumnType(df.queryExecution.optimizedPlan, "v"), clue)
+      }
       Seq(
         "max(case when k = 'int' then cast(v as int) end)" -> 1,
         "max(if(k = 'int', variant_get(v, '$', 'int'), null))" -> 1,
@@ -661,13 +668,13 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
         "max(if(k in ('int') and cast(v as int) in (1), 1, 0))" -> 1,
         "max(if(0 in (n, cast(v as int)), 1, 0))" -> 1,
         "max(cast(v as int)) filter (where k = 'int')" -> 1,
-        "max(aggregate(a, 0, (acc, x) -> acc + x + cast(v as int)))" -> 2,
-        "max(try_add(date'2012-01-01', cast(v as int)))" -> Date.valueOf("2012-01-02")
+        "max(aggregate(a, 0, (acc, x) -> acc + x + cast(v as int)))" -> 2
       ).foreach { case (agg, expected) =>
-        val df = sql(s"select $agg from T")
-        checkAnswer(df, Row(expected))
-        assertReadsWholeBlob(scanColumnType(df.queryExecution.optimizedPlan, "v"), agg)
+        check(sql(s"select $agg from T"), expected, agg)
       }
+      // `TryEval` is applied directly because the `try_*` functions do not catch their arguments'
+      // errors.
+      check(spark.table("T").select(max(tryEval("cast(v as int)"))), 1, "max(tryeval(cast))")
     }
   }
 
@@ -694,24 +701,34 @@ trait PushVariantIntoScanSuiteBase extends SharedSparkSession {
   test("strict extraction that a projection above a join guards stays above it") {
     // The projection above the join casts `ss.data` only on the row whose dimension name is 'y',
     // in a CASE WHEN branch or past the first operand of an AND, or it returns null when the cast
-    // fails, in the TryEval behind `try_add` of a date. The other row holds a string, which fails
-    // the cast. Pushing the cast through the join to the SS scan would evaluate it on every SS row,
-    // outside its guard, and raise INVALID_VARIANT_CAST.
+    // fails, in a TryEval. The other row holds a string, which fails the cast. Pushing the cast
+    // through the join to the SS scan would evaluate it on every SS row, outside its guard, and
+    // raise INVALID_VARIANT_CAST.
     withVariantParquetTables(
       VariantTable(
         "SS", "k int, data variant",
         Seq("(1, parse_json('\"hello\"'))", "(2, parse_json('42'))")),
       VariantTable("DIM", "k int, name string", Seq("(1, 'x')", "(2, 'y')"))) {
+      def check(df: DataFrame, expected: Seq[Row], clue: String): Unit = {
+        checkAnswer(df, expected)
+        assertReadsWholeBlob(scanColumnType(df.queryExecution.optimizedPlan, "data"), clue)
+      }
       Seq(
         "case when d.name = 'y' then cast(ss.data as int) end" -> Seq(Row(1, null), Row(2, 42)),
-        "d.name = 'y' and cast(ss.data as int) > 0" -> Seq(Row(1, false), Row(2, true)),
-        "try_add(date'2012-01-01', cast(ss.data as int))" ->
-          Seq(Row(1, null), Row(2, Date.valueOf("2012-02-12")))
+        "d.name = 'y' and cast(ss.data as int) > 0" -> Seq(Row(1, false), Row(2, true))
       ).foreach { case (projection, expected) =>
-        val df = sql(s"select ss.k, $projection as c from SS ss join DIM d on ss.k = d.k")
-        checkAnswer(df, expected)
-        assertReadsWholeBlob(scanColumnType(df.queryExecution.optimizedPlan, "data"), projection)
+        check(
+          sql(s"select ss.k, $projection as c from SS ss join DIM d on ss.k = d.k"),
+          expected,
+          projection)
       }
+      // `TryEval` is applied directly because the `try_*` functions do not catch their arguments'
+      // errors.
+      val joined = sql("select * from SS ss join DIM d on ss.k = d.k")
+      check(
+        joined.select(col("ss.k"), tryEval("cast(ss.data as int)").as("c")),
+        Seq(Row(1, null), Row(2, 42)),
+        "tryeval(cast)")
     }
   }
 
