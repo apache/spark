@@ -43,7 +43,7 @@ file is a Markdown file directly in a .agents/ directory; subdirectories such as
             agent reads a detail file only by following a pointer to it.
 
 Known failures that cannot be fixed yet (e.g. vendored third-party docs) can be exempted in
-an optional exceptions file, dev/agent_docs_lint_exceptions.txt by default. Each line is
+an optional exceptions file, dev/lint/agent_docs/exceptions.txt by default. Each line is
 `<check> <subject>`, where the subject is what the error names: the directory for pairing,
 the file where truncation starts for codex-cap, `<file> <target>` for pointers, and the
 detail file for orphans. `#` starts a comment. Exempted errors are still reported but do not
@@ -53,8 +53,8 @@ shrinks as files are fixed.
 Report-only by default; pass --strict to exit non-zero on errors (not on budget warnings).
 CI runs it with --strict.
 
-    $ dev/agent_docs_lint.py
-    $ dev/agent_docs_lint.py --strict --only codex-cap
+    $ dev/lint/agent_docs/agent_docs_lint.py
+    $ dev/lint/agent_docs/agent_docs_lint.py --strict --only codex-cap
 """
 
 import argparse
@@ -69,7 +69,9 @@ ROOT_BUDGET = 8 * 1024
 NESTED_BUDGET = 4 * 1024
 CHECKS = ("pairing", "codex-cap", "budget", "pointers", "orphans")
 EXEMPTIBLE = ("pairing", "codex-cap", "pointers", "orphans")
-EXCEPTIONS_FILE = "dev/agent_docs_lint_exceptions.txt"
+EXCEPTIONS_FILE = "dev/lint/agent_docs/exceptions.txt"
+# NAMES and is_detail_file: keep in sync with lint_agent_docs and ignored_file_patterns in
+# dev/sparktestsupport/modules.py.
 NAMES = ("AGENTS.md", "CLAUDE.md", "AGENTS.override.md")
 POINTER_RE = re.compile(r"`((?:[\w.-]+/)*(?:\.agents/[\w./-]+\.md|AGENTS\.md|CLAUDE\.md))`")
 

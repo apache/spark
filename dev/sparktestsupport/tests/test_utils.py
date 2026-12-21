@@ -55,6 +55,7 @@ class DetermineModulesForFilesTests(unittest.TestCase):
                 modules.lint_js,
                 modules.lint_java,
                 modules.lint_workflows,
+                modules.lint_agent_docs,
             },
             "ui-test/tests/utils.test.js": {modules.lint_js, modules.ui_test},
             "ui-test/tests/__snapshots__/utils.test.js.snap": {modules.ui_test},
@@ -91,6 +92,29 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
 
+    def test_lint_agent_docs_module_selection(self):
+        self.assertIn(
+            modules.ShellScriptTestGoal("dev/lint-agent-docs"),
+            determine_shell_script_test_goals([modules.root], modules.TestStage.PRE_BUILD),
+        )
+        cases = {
+            # Agent docs and the lint select only this module. A nested doc does not also select
+            # the module that owns its directory.
+            "AGENTS.md": {modules.lint_agent_docs},
+            "python/pyspark/ml/connect/CLAUDE.md": {modules.lint_agent_docs},
+            "sql/core/.agents/x.md": {modules.lint_agent_docs},
+            "dev/lint-agent-docs": {modules.lint_agent_docs},
+            "dev/lint/agent_docs/agent_docs_lint.py": {modules.lint_agent_docs},
+            # Similar non-agent-doc paths do not select this module.
+            "docs/NOT_AGENTS.md": {modules.docs},
+            "sql/core/.agents/skills/foo/SKILL.md": {modules.sql},
+            # Other ignored files still select nothing, even inside a module's directory.
+            "sql/core/README.md": set(),
+        }
+        for filename, expected in cases.items():
+            with self.subTest(filename=filename):
+                self.assertEqual(determine_modules_for_files([filename]), expected)
+
     def test_ui_test_module_selection(self):
         cases = {
             "ui-test/package.json": {modules.ui_test},
@@ -101,14 +125,29 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             },
             "project/SparkBuild.scala": {modules.build, modules.ui_test},
             "docs/css/custom.css": {modules.docs, modules.ui_test},
+            # csp-compliance.test.js scans every Scala file outside `src/test/`.
+            "core/src/main/scala/org/apache/spark/ui/UIUtils.scala": {
+                modules.core,
+                modules.ui_test,
+            },
+            "sql/core/src/main/scala/org/apache/spark/sql/execution/ui/ExecutionPage.scala": {
+                modules.sql,
+                modules.ui_test,
+            },
+            "mysrc/test/A.scala": {modules.ui_test},
+            "src/testing/A.scala": {modules.ui_test},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
-        self.assertNotIn(
-            modules.ui_test,
-            determine_modules_for_files(["python/pyspark/sql/dataframe.py"]),
-        )
+        for filename in (
+            "python/pyspark/sql/dataframe.py",
+            # csp-compliance.test.js does not scan Scala files under `src/test/`.
+            "sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala",
+            "src/test/A.scala",
+        ):
+            with self.subTest(filename=filename):
+                self.assertNotIn(modules.ui_test, determine_modules_for_files([filename]))
 
     def test_build_module_selection(self):
         for filename in (
@@ -248,6 +287,32 @@ class DetermineModulesToTestTests(unittest.TestCase):
         }
         result = determine_modules_to_test([modules.sql, modules.core], deduplicated=False)
         self.assertCountEqual([module.name for module in result], expected)
+
+    def test_empty_input_returns_empty_list(self):
+        self.assertEqual(determine_modules_to_test([]), [])
+
+    def test_topological_order_and_tie_breaking(self):
+        # Construct an isolated graph to verify topological ordering and alphabetical tie-breaking.
+        with mock.patch.object(modules, "all_modules", []):
+            base = modules.Module("base", [], [])
+            mid_b = modules.Module("mid-b", [base], [])
+            mid_a = modules.Module("mid-a", [base], [])
+            leaf = modules.Module("leaf", [mid_b, mid_a], [])
+            self.assertEqual(
+                determine_modules_to_test([base]),
+                [base, mid_a, mid_b, leaf],
+            )
+
+        sql_order = determine_modules_to_test([modules.sql])
+        positions = {module: index for index, module in enumerate(sql_order)}
+        for module in sql_order:
+            for dependency in module.dependencies:
+                if dependency in positions:
+                    self.assertLess(
+                        positions[dependency],
+                        positions[module],
+                        f"{dependency.name} should appear before {module.name}",
+                    )
 
 
 class ParseTestModulesTests(unittest.TestCase):

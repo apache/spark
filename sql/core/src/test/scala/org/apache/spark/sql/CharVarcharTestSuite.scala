@@ -1079,6 +1079,144 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62939: char type comparison: IN subquery returning a CHAR column") {
+    // `v IN (SELECT c FROM ...)` must return what `EXISTS (SELECT 1 FROM ... WHERE c = v)` returns,
+    // where the equality pads the shorter CHAR column to the length of the longer one. A STRING
+    // column returned by the subquery is compared unpadded, as `c = s` is. Each IN query is
+    // checked against its EXISTS query, with <IN> and <EXISTS> both negated or neither. No column
+    // holds NULL, so NOT IN returns what NOT EXISTS returns.
+    val inAndExists: Seq[(String, String)] = Seq(
+      // A CHAR(5) value and a CHAR(8) column, and the other way around.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT c8 FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5)",
+      "SELECT id FROM t8 WHERE c8 <IN> (SELECT c5 FROM t5)" ->
+        "SELECT id FROM t8 WHERE <EXISTS> (SELECT 1 FROM t5 WHERE t5.c5 = t8.c8)",
+      // Multiple columns, each padded with the column at its position.
+      "SELECT id FROM t5 WHERE (c5, s) <IN> (SELECT c8, s FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5 AND t8.s = t5.s)",
+      "SELECT id FROM t8 WHERE (s, c8) <IN> (SELECT s, c5 FROM t5)" ->
+        "SELECT id FROM t8 WHERE <EXISTS> (SELECT 1 FROM t5 WHERE t5.s = t8.s AND t5.c5 = t8.c8)",
+      "SELECT id FROM t5 WHERE (c5, c5) <IN> (SELECT c8, k FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5 AND t8.k = t5.c5)",
+      // A correlated subquery.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT c8 FROM t8 WHERE t8.id = t5.id)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.id = t5.id AND t8.c8 = t5.c5)",
+      // A correlated subquery whose correlation reads the padded column.
+      "SELECT id FROM t8 WHERE c8 <IN> (SELECT c5 FROM t5 WHERE t5.c5 = t8.c8)" ->
+        "SELECT id FROM t8 WHERE <EXISTS> (SELECT 1 FROM t5 WHERE t5.c5 = t8.c8)",
+      // A value that is an outer reference.
+      ("SELECT id FROM t5 WHERE EXISTS (SELECT 1 FROM t8 WHERE t8.id = t5.id AND " +
+        "t5.c5 <IN> (SELECT c8 FROM t8))") ->
+        ("SELECT id FROM t5 WHERE EXISTS (SELECT 1 FROM t8 WHERE t8.id = t5.id) AND " +
+        "<EXISTS> (SELECT 1 FROM t8 WHERE t8.c8 = t5.c5)"),
+      // A STRING column, compared unpadded.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT k FROM t8)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t8 WHERE t8.k = t5.c5)",
+      // A CHAR column of the same length.
+      "SELECT id FROM t5 WHERE c5 <IN> (SELECT c5 FROM t5 x WHERE x.id = 1)" ->
+        "SELECT id FROM t5 WHERE <EXISTS> (SELECT 1 FROM t5 x WHERE x.id = 1 AND x.c5 = t5.c5)")
+
+    Seq("true", "false").foreach { readSidePadding =>
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+        withTable("t5", "t8") {
+          sql(s"CREATE TABLE t5(id INT, c5 CHAR(5), s STRING) USING $format")
+          sql("INSERT INTO t5 VALUES (1, 'AB1', 'x'), (2, 'CD22', 'y'), (3, 'EF333', 'z')")
+          sql(s"CREATE TABLE t8(id INT, c8 CHAR(8), s STRING, k STRING) USING $format")
+          sql("INSERT INTO t8 VALUES (1, 'AB1', 'x', 'AB1  '), (2, 'EF333', 'q', 'CD22'), " +
+            "(3, 'EF333', 'z', 'EF333'), (4, 'ZZ9', 'w', 'ZZ9')")
+
+          checkAnswer(sql("SELECT id FROM t5 WHERE c5 IN (SELECT c8 FROM t8)"), Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id FROM t5 WHERE c5 NOT IN (SELECT c8 FROM t8)"), Row(2))
+          checkAnswer(sql("SELECT id FROM t8 WHERE c8 IN (SELECT c5 FROM t5)"),
+            Seq(Row(1), Row(2), Row(3)))
+          checkAnswer(sql("SELECT id FROM t8 WHERE c8 NOT IN (SELECT c5 FROM t5)"), Row(4))
+          checkAnswer(sql("SELECT id FROM t5 WHERE (c5, s) IN (SELECT c8, s FROM t8)"),
+            Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id FROM t5 WHERE c5 IN (SELECT k FROM t8)"), Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id, c5 IN (SELECT c8 FROM t8) FROM t5"),
+            Seq(Row(1, true), Row(2, false), Row(3, true)))
+
+          inAndExists.foreach { case (in, exists) =>
+            Seq(("IN", "EXISTS"), ("NOT IN", "NOT EXISTS")).foreach { case (inKw, existsKw) =>
+              checkAnswer(
+                sql(in.replace("<IN>", inKw)),
+                sql(exists.replace("<EXISTS>", existsKw)))
+            }
+          }
+
+          // The single-pass resolver pads the same way: the dual run fails if the plans of the
+          // two analyzers differ.
+          withSQLConf(
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+              SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+            inAndExists.map(_._1.replace("<IN>", "IN")).foreach { query =>
+              val parsed = spark.sessionState.sqlParser.parsePlan(query)
+              val unsupportedReason = new ResolverGuard(spark.sessionState.catalogManager)
+                .apply(parsed).planUnsupportedReason
+              assert(unsupportedReason.isEmpty, s"$query: $unsupportedReason")
+              sql(query).collect()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62939: char type comparison: IN subquery over CHAR values stored without padding") {
+    // Values stored without padding, as another writer may store them, are padded when they are
+    // compared, also with read-side padding off, where both CHAR columns of a comparison are
+    // padded. Each IN query is checked against its EXISTS query, as in the test above.
+    val inAndExists: Seq[(String, String)] = Seq(
+      // CHAR columns of the same length, the value stored without padding.
+      "SELECT id FROM u5 WHERE c5 <IN> (SELECT c5 FROM p5)" ->
+        "SELECT id FROM u5 WHERE <EXISTS> (SELECT 1 FROM p5 WHERE p5.c5 = u5.c5)",
+      // A longer subquery column stored without padding.
+      "SELECT id FROM p5 WHERE c5 <IN> (SELECT c8 FROM u8)" ->
+        "SELECT id FROM p5 WHERE <EXISTS> (SELECT 1 FROM u8 WHERE u8.c8 = p5.c5)",
+      // A longer value stored without padding.
+      "SELECT id FROM u8 WHERE c8 <IN> (SELECT c5 FROM p5)" ->
+        "SELECT id FROM u8 WHERE <EXISTS> (SELECT 1 FROM p5 WHERE p5.c5 = u8.c8)")
+
+    Seq("true", "false").foreach { readSidePadding =>
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+        withTable("u5", "p5", "u8") {
+          sql(s"CREATE TABLE u5(id INT, c5 CHAR(5)) USING $format")
+          sql(s"CREATE TABLE p5(id INT, c5 CHAR(5)) USING $format")
+          sql(s"CREATE TABLE u8(id INT, c8 CHAR(8)) USING $format")
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            sql("INSERT INTO u5 VALUES (1, 'AB1'), (2, 'CD22')")
+            sql("INSERT INTO u8 VALUES (1, 'AB1'), (2, 'ZZ9')")
+          }
+          sql("INSERT INTO u5 VALUES (3, 'AB1')")
+          sql("INSERT INTO p5 VALUES (1, 'AB1'), (2, 'EF333')")
+
+          checkAnswer(sql("SELECT id FROM u5 WHERE c5 IN (SELECT c5 FROM p5)"), Seq(Row(1), Row(3)))
+          checkAnswer(sql("SELECT id FROM u5 WHERE c5 NOT IN (SELECT c5 FROM p5)"), Row(2))
+          checkAnswer(sql("SELECT id FROM p5 WHERE c5 IN (SELECT c8 FROM u8)"), Row(1))
+          checkAnswer(sql("SELECT id FROM p5 WHERE c5 NOT IN (SELECT c8 FROM u8)"), Row(2))
+          checkAnswer(sql("SELECT id FROM u8 WHERE c8 IN (SELECT c5 FROM p5)"), Row(1))
+          checkAnswer(sql("SELECT id FROM u8 WHERE c8 NOT IN (SELECT c5 FROM p5)"), Row(2))
+
+          inAndExists.foreach { case (in, exists) =>
+            Seq(("IN", "EXISTS"), ("NOT IN", "NOT EXISTS")).foreach { case (inKw, existsKw) =>
+              checkAnswer(
+                sql(in.replace("<IN>", inKw)),
+                sql(exists.replace("<EXISTS>", existsKw)))
+            }
+          }
+
+          // Checked last: a read with the legacy config would change how these queries read the
+          // tables.
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            checkAnswer(sql("SELECT c5 FROM u5"), Seq(Row("AB1"), Row("CD22"), Row("AB1  ")))
+            checkAnswer(sql("SELECT c8 FROM u8"), Seq(Row("AB1"), Row("ZZ9")))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60876: char type comparison: outer reference returned by a LATERAL subquery") {
     withTable("t1", "t2") {
       sql(s"CREATE TABLE t1(c CHAR(5), s STRING, v VARCHAR(3)) USING $format")
@@ -1625,7 +1763,10 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
         val recursive = "WITH RECURSIVE r(s, n) AS (SELECT s, CAST(0 AS BIGINT) FROM t1 " +
           "UNION ALL SELECT t2.s, 1 FROM t2 JOIN r ON r.n < 1) SELECT s FROM r"
         Seq("false", "true").foreach { singlePass =>
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+          withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
             assert(declared(union) === Seq(Some("struct<x:varchar(10)>"), None), singlePass)
           }
         }
@@ -3091,13 +3232,14 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
   }
 
   test("SPARK-58802: single-pass resolver agrees with fixed-point under standardSemantics") {
-    // Dual run defaults to on under tests, but pin it explicitly so this coverage cannot be
-    // silently lost: the HybridAnalyzer compares output schema and normalized plan across the
+    // Pin dual run explicitly so this coverage cannot be silently lost: the HybridAnalyzer
+    // compares output schema and normalized plan across the
     // two analyzers and fails with HYBRID_ANALYZER_EXCEPTION on any divergence. Resolver has no
     // Char/Varchar-specific logic; it inherits Expression.dataType and shared TypeCoercion, so
     // this matrix is the proof that least common type, CAST, and promotion stay aligned.
     withSQLConf(
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
         SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
         SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
         SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
@@ -5028,7 +5170,7 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-      withTable("t3", "t10", "ts", "w3", "w10") {
+      withTable("t3", "t10", "ts", "tu", "w3", "w10") {
         sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
         sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
         sql(s"CREATE TABLE ts (v STRING) USING $format")
@@ -5038,13 +5180,16 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         sql("INSERT INTO t10 VALUES ('abcdefgh')")
         sql("INSERT INTO ts VALUES ('abcdefghijklmnop')")
 
-        // V2 writes check the lengths only when the declared types of the query and the table
-        // differ. The union now declares VARCHAR(10), so writing it into VARCHAR(3) checks them.
-        assertLengthCheckFailure(
-          () => sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10"), limit = 3)
-        withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> "true") {
-          sql("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10")
-          checkAnswer(spark.table("w3"), Seq(Row("xy"), Row("abcdefgh")))
+        // V2 writes check the lengths even when the declared types of the query and the table
+        // match. The union now declares VARCHAR(10), and the legacy union keeps the first
+        // SELECT's VARCHAR(3), which matches the column but does not bound 'abcdefgh'.
+        val union = "SELECT v FROM t3 UNION ALL SELECT v FROM t10"
+        Seq("false" -> "varchar(10)", "true" -> "varchar(3)").foreach { case (legacy, declared) =>
+          withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> legacy) {
+            assert(CharVarcharUtils.getRawTypeString(
+              sql(union).queryExecution.analyzed.output.head.metadata) === Some(declared))
+            assertLengthCheckFailure(() => sql(s"INSERT INTO w3 $union"), limit = 3)
+          }
         }
 
         // A union with a STRING SELECT keeps the first SELECT's VARCHAR(3) however it is nested,
@@ -5057,6 +5202,11 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         def col(table: String): DataFrame = spark.table(table).select("v")
         assertLengthCheckFailure(
           () => col("t3").union(col("ts")).union(col("t10")).writeTo("w10").append(), limit = 10)
+
+        // A V2 CTAS checks the lengths too, so a V2 table created from a union with a STRING
+        // SELECT cannot declare VARCHAR(3) and hold a longer value.
+        assertLengthCheckFailure(() => sql(s"CREATE TABLE tu USING $format AS " +
+          "SELECT v FROM t3 UNION ALL SELECT v FROM ts"), limit = 3)
       }
     }
   }
@@ -5067,7 +5217,8 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
         SQLConf.CHAR_AS_VARCHAR.key -> "false",
         SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
-      withTable("t3", "t10", "t10s", "ts", "tu", "w3", "w10", "t1", "t2", "w1") {
+      val tu = "spark_catalog.default.tu"
+      withTable("t3", "t10", "t10s", "ts", tu, "w3", "w10", "t1", "t2", "w1") {
         withView("spark_catalog.default.vm") {
           sql(s"CREATE TABLE t3 (v VARCHAR(3)) USING $format")
           sql(s"CREATE TABLE t10 (v VARCHAR(10)) USING $format")
@@ -5078,8 +5229,10 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           sql("INSERT INTO t10s VALUES ('abc')")
           sql("INSERT INTO ts VALUES ('abcdefghijklmnop')")
           // A table and a view created from a union with a STRING SELECT declare VARCHAR(3) but
-          // hold a longer value.
-          sql(s"CREATE TABLE tu USING $format AS SELECT v FROM t3 UNION ALL SELECT v FROM ts")
+          // hold a longer value. The table is a file source table, since a V2 CTAS checks the
+          // lengths.
+          sql(s"CREATE TABLE $tu USING parquet AS " +
+            "SELECT v FROM testcat.t3 UNION ALL SELECT v FROM testcat.ts")
           sql("CREATE VIEW spark_catalog.default.vm AS " +
             "SELECT v FROM testcat.t3 UNION ALL SELECT v FROM testcat.ts")
           sql(s"CREATE TABLE t1 (s STRUCT<x: VARCHAR(3)>, i INT) USING $format")
@@ -5110,7 +5263,7 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
                 Seq(Row(Row("ab"), 1L), Row(Row("abc"), 2L)))
               // The declared VARCHAR(3) of tu and vm does not bound their values, so writing a
               // union over them into VARCHAR(10) checks the lengths.
-              Seq("tu", "spark_catalog.default.vm").foreach { source =>
+              Seq(tu, "spark_catalog.default.vm").foreach { source =>
                 assertLengthCheckFailure(() => sql(
                   s"INSERT INTO w10 SELECT v FROM $source UNION ALL SELECT v FROM t10"),
                   limit = 10)
@@ -5146,15 +5299,15 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
           }
           Seq("false", "true").foreach { legacy =>
             withSQLConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH.key -> legacy) {
-              // A union with a STRING SELECT keeps the first SELECT's VARCHAR(3), which matches
-              // the column, so it gets no projection, as before.
-              assert(!projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM ts"))
-              // A union whose first SELECT is the widest matches VARCHAR(10).
-              assert(!projected("INSERT INTO w10 SELECT v FROM t10 UNION ALL SELECT v FROM t3"))
-              // A widened union always gets the projection; the legacy union keeps VARCHAR(3),
-              // which matches the column.
-              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10") ===
-                (legacy == "false"))
+              // A write into a CHAR/VARCHAR column always gets the projection, also when the
+              // union declares the column's type: a union with a STRING SELECT keeps the first
+              // SELECT's VARCHAR(3), a union whose first SELECT is the widest has VARCHAR(10),
+              // and the legacy union keeps VARCHAR(3).
+              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM ts"))
+              assert(projected("INSERT INTO w10 SELECT v FROM t10 UNION ALL SELECT v FROM t3"))
+              assert(projected("INSERT INTO w3 SELECT v FROM t3 UNION ALL SELECT v FROM t10"))
+              // A write into a STRING column of a union of STRING columns gets none.
+              assert(!projected("INSERT INTO ts SELECT v FROM ts UNION ALL SELECT v FROM ts"))
               // The legacy union is pruned, as before. The widened union keeps its empty SELECT,
               // whose removal would change its declared type.
               val emptySelect = sql("SELECT v FROM t3 UNION ALL SELECT v FROM t10 WHERE false")

@@ -264,6 +264,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     taskContext.taskMetrics().incMemoryBytesSpilled(spillSize);
     taskContext.taskMetrics().incDiskBytesSpilled(writeMetrics.bytesWritten());
+    taskContext.taskMetrics().incDiskSpillWriteTime(writeMetrics.writeTime());
     totalSpillBytes += spillSize;
     return spillSize;
   }
@@ -797,6 +798,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
           inMemSorter = null;
           taskContext.taskMetrics().incMemoryBytesSpilled(released);
           taskContext.taskMetrics().incDiskBytesSpilled(writeMetrics.bytesWritten());
+          taskContext.taskMetrics().incDiskSpillWriteTime(writeMetrics.writeTime());
           totalSpillBytes += released;
           return released;
         }

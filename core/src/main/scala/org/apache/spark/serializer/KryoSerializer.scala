@@ -50,6 +50,7 @@ import org.apache.spark.storage._
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.{BoundedPriorityQueue, ByteBufferInputStream, NextIterator, SerializableConfiguration, SerializableJobConf, Utils}
 import org.apache.spark.util.collection.{BitSet, CompactBuffer}
+import org.apache.spark.util.collection.streamlib.stream.cardinality.HyperLogLogPlus
 import org.apache.spark.util.io.ChunkedByteBuffer
 
 /**
@@ -568,6 +569,19 @@ private[serializer] object KryoSerializer {
         val ret = new RoaringBitmap
         ret.deserialize(new KryoInputObjectInputBridge(kryo, input))
         ret
+      }
+    },
+    classOf[HyperLogLogPlus] -> new KryoClassSerializer[HyperLogLogPlus]() {
+      override def write(kryo: Kryo, output: KryoOutput, hll: HyperLogLogPlus): Unit = {
+        val bytes = hll.getBytes
+        output.writeInt(bytes.length, true)
+        output.writeBytes(bytes)
+      }
+      override def read(
+          kryo: Kryo,
+          input: KryoInput,
+          cls: Class[HyperLogLogPlus]): HyperLogLogPlus = {
+        HyperLogLogPlus.Builder.build(input.readBytes(input.readInt(true)))
       }
     }
   )

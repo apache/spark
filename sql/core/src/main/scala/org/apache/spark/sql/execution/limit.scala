@@ -23,6 +23,7 @@ import org.apache.spark.serializer.Serializer
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, LazilyGeneratedOrdering}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
@@ -318,7 +319,15 @@ case class TakeOrderedAndProjectExec(
     projectList.map(_.toAttribute)
   }
 
-  override def executeCollect(): Array[InternalRow] = executeQuery {
+  // A sort order that reads a file is compared only in tasks: the merge of `takeOrdered` runs on
+  // the scheduler's thread, which neither has the session's SQL configuration nor should read
+  // files. A read in a subquery of the sort order runs in the subquery's own plan.
+  private lazy val sortOrderReadsFile =
+    sortOrder.exists(o => LoadFileContent.readsFileInExpression(o))
+
+  override def executeCollect(): Array[InternalRow] = if (sortOrderReadsFile) {
+    super.executeCollect()
+  } else executeQuery {
     val orderingSatisfies = SortOrder.orderingSatisfies(child.outputOrdering, sortOrder)
     val ord = new LazilyGeneratedOrdering(sortOrder, child.output)
     val limited = if (orderingSatisfies) {

@@ -32,7 +32,7 @@ import org.apache.hadoop.mapreduce.Job
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.{InternalRow, NoopFilters, OrderedFilters}
+import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow, NoopFilters, OrderedFilters}
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FileFormat, OutputWriterFactory, PartitionedFile, SupportsArchiveFormat}
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources.{DataSourceRegister, Filter}
@@ -59,7 +59,7 @@ private[sql] class AvroFileFormat extends FileFormat
       spark: SparkSession,
       options: Map[String, String],
       files: Seq[FileStatus]): Option[StructType] = {
-    AvroUtils.inferSchema(spark, options, files, supportsArchiveScan = true)
+    AvroUtils.inferSchema(spark, options, files)
   }
 
   override def shortName(): String = "avro"
@@ -70,8 +70,10 @@ private[sql] class AvroFileFormat extends FileFormat
       sparkSession: SparkSession,
       options: Map[String, String],
       path: Path): Boolean = {
-    val parsedOptions = new AvroOptions(options, sparkSession.sessionState.newHadoopConf())
-    if (parsedOptions.archiveFormatEnabled && SupportsArchiveFormat.isArchivePath(path)) {
+    // Runs for every file on the driver, so it skips AvroOptions: building them here would copy
+    // the session's Hadoop conf, and they parse any `avroSchema` or read any `avroSchemaUrl` file.
+    if (SupportsArchiveFormat.isArchivePath(path) &&
+        new FileSourceOptions(options).archiveFormatEnabled) {
       // An archive is read whole by one reader, entry by entry, so it is never split.
       return false
     }
