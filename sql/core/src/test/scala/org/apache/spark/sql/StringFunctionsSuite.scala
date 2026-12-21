@@ -203,6 +203,37 @@ class StringFunctionsSuite extends SharedSparkSession {
   }
 
   // scalastyle:on nonascii
+
+  test("SPARK-60844: RLIKE alternation preserves nullability under IS NOT NULL") {
+    val df = Seq[String]("foo", "bar", "baz", null).toDF("value")
+    Seq(false, true).foreach { simplificationEnabled =>
+      withSQLConf(
+          SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> simplificationEnabled.toString,
+          SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+        val filtered = df.filter(rlike($"value", lit("foo|bar")).isNotNull)
+        val optimizedExpressions = filtered.queryExecution.optimizedPlan.expressions
+
+        // Prove that the enabled path exercises the OR rewrite rather than passing through RLIKE.
+        if (simplificationEnabled) {
+          assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[Contains])))
+          assert(!optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+        } else {
+          assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+        }
+
+        val filter = filtered.queryExecution.executedPlan.collectFirst {
+          case f: FilterExec => f
+        }.getOrElse(fail(s"FilterExec not found in ${filtered.queryExecution.executedPlan}"))
+
+        // False matches are also non-null, so "baz" survives with a non-nullable input.
+        assert(filter.output.find(_.name == "value").exists(!_.nullable),
+          s"Nullable FilterExec output with simplification=$simplificationEnabled")
+        checkAnswer(filtered, Seq(Row("foo"), Row("bar"), Row("baz")))
+      }
+    }
+  }
+
   test("string regexp_count") {
     val df = Seq(
       ("1a 2b 14m", "\\d+"),
