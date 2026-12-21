@@ -19,8 +19,6 @@ lexer grammar SqlBaseLexer;
 @header {
 import java.util.ArrayDeque;
 import java.util.Deque;
-
-import org.apache.spark.sql.internal.SqlApiConf;
 }
 
 @members {
@@ -145,6 +143,12 @@ import org.apache.spark.sql.internal.SqlApiConf;
    * QUESTION_WITH_OPTIONAL_REFERENCES token while optional references are enabled.
    */
   public boolean double_quoted_identifiers = false;
+
+  /**
+   * When true, OBJECT<...> type syntax is enabled and `OBJECT` followed by `<` increments
+   * `complex_type_level_counter`.
+   */
+  public boolean object_type_enabled = false;
 
   /**
    * The keywords after which a `?` stays a positional parameter marker, see
@@ -547,7 +551,7 @@ NULLS: 'NULLS';
 NUMERIC: 'NUMERIC';
 NORELY: 'NORELY';
 OBJECT: 'OBJECT' {
-  if (SqlApiConf.get().objectTypeEnabled()) {
+  if (object_type_enabled) {
     incComplexTypeLevelCounterIfTypeParameters();
   }
 };
