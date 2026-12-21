@@ -10243,7 +10243,7 @@ def current_time(precision: Optional[int] = None) -> Column:
     Parameters
     ----------
     precision: literal int, optional
-        number in the range [0..6], indicating how many fractional digits of seconds to include.
+        number in the range [0..9], indicating how many fractional digits of seconds to include.
         If omitted, the default is 6.
 
     Returns
