@@ -1333,6 +1333,12 @@ object GapFillNeighbors {
   def firstValueFields(fillMethods: Seq[GapFillMethod]): Array[Int] =
     fillMethods.scanLeft(FIRST_FIELD + 1)((field, method) => field + numFields(method)).init.toArray
 
+  /**
+   * Whether a value column that `method` fills has fields in the [[GapFillNeighbors]] struct, so
+   * that the window function reads its values around each row.
+   */
+  def hasValueFields(method: GapFillMethod): Boolean = numFields(method) > 0
+
   // Returns the number of fields of a value column that `method` fills. The number does not
   // depend on the types, so any types give it.
   private def numFields(method: GapFillMethod): Int =

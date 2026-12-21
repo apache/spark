@@ -968,9 +968,11 @@ final class GapFillNeighborsWindowFunctionFrame(
   // The first field of each value column in the result struct.
   private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)
 
-  // The time and every value of a row, in the layout of a row that GapFillRows makes: the time at
-  // GapFillRows.TIME_FIELD and each value at GapFillRows.valueField. The time of the row ahead is
-  // also at GapFillRows.TIME_FIELD.
+  // The time and the value of each column of this frame, with the time first: the time at
+  // GapFillRows.TIME_FIELD and value column `column` at GapFillRows.valueField(column). These are
+  // the positions of a row that GapFillRows makes, but this frame has only the columns that the
+  // struct reads, so a value is not at the position of its column in that row. The time of the
+  // row ahead is also at GapFillRows.TIME_FIELD.
   private[this] val rowInputs =
     newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
   private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)

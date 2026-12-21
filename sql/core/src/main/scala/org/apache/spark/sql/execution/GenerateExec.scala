@@ -518,7 +518,7 @@ case class GenerateExec(
          |private void $loadName(InternalRow $loadRow) {
          |  $readInputColumns
          |  ${data.code}
-         |  $rows = ${data.value}.toIterator();
+         |  $rows = ${data.value};
          |}
        """.stripMargin)
     val numOutput = metricTerm(ctx, "numOutputRows")

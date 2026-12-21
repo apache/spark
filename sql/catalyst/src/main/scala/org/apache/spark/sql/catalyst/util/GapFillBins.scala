@@ -132,12 +132,11 @@ class GapFillBins(
    * rows before it when `first` is true, and the rows after it, until `next`, the time of the next
    * row of its series, unless `isLast`. `timeBin` is the number and the start of the bin of
    * `time`, and the first bin start after it, as [[binAndNextOf]] returns them. It returns the
-   * rows before and the rows after the row, in
-   * this order. The first and the last bin start of each run must be between the years 1 and
-   * 9999. Each next bin start of a run is larger than the one before, and none comes after the
-   * last one, so all of them are in these years and a [[Cursor]] does not check them again. Then
-   * the bins of both runs, counted by their numbers, can be at most [[MAX_ADDED_ROWS]], or
-   * GAP_FILL_TOO_MANY_ROWS is raised.
+   * rows before and the rows after the row, in this order. The first and the last bin start of
+   * each run must be between the years 1 and 9999. Each next bin start of a run is larger than the
+   * one before, and none comes after the last one, so all of them are in these years and a
+   * [[Cursor]] does not check them again. Then the bins of both runs, counted by their numbers,
+   * can be at most [[MAX_ADDED_ROWS]], or GAP_FILL_TOO_MANY_ROWS is raised.
    */
   def checkAddedRows(
       time: Long,

@@ -1560,9 +1560,26 @@ object DateTimeUtils extends SparkDateTimeUtils {
       timeBucketFromIndexDTInterval(bucketMicros, kk, originMicros, zoneId)
 
     if (bucketMicros / MICROS_PER_DAY != 0) {
-      val (index, start, _) =
-        timeBucketAndNextFromTimestampDTInterval(bucketMicros, tsMicros, originMicros, zoneId)
-      return (index, start)
+      // Multi-day: calendar-day arithmetic makes boundaries drift off the linear grid as offset
+      // shifts accumulate between origin and ts. A DST shift (e.g. Pacific/Los_Angeles) is 1h, so
+      // the estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a
+      // full bucket, so it can be off by more than one. Step the index until the bucket contains
+      // ts: the first loop walks down while the start is past ts, the second walks up while the
+      // next start is not, landing on boundary(k) <= ts < boundary(k + 1). The start of the last
+      // step is kept, so it is not computed again.
+      var adjusted = k
+      var start = boundary(adjusted)
+      while (start > tsMicros) {
+        adjusted = MathUtils.subtractExact(adjusted, 1L)
+        start = boundary(adjusted)
+      }
+      var next = boundary(MathUtils.addExact(adjusted, 1L))
+      while (next <= tsMicros) {
+        adjusted = MathUtils.addExact(adjusted, 1L)
+        start = next
+        next = boundary(MathUtils.addExact(adjusted, 1L))
+      }
+      return (adjusted, start)
     }
     // Sub-day: pure UTC arithmetic, the linear estimate is exact.
     (k, boundary(k))
@@ -1571,8 +1588,9 @@ object DateTimeUtils extends SparkDateTimeUtils {
   /**
    * The bucket of a day or more containing `tsMicros`, as `(index, startBoundary, nextBoundary)`,
    * where `nextBoundary` is the start of bucket `index + 1`. The search computes it, so a caller
-   * that walks to the next bucket need not compute it again. It makes the same calls and throws
-   * the same exceptions as [[timeBucketFromTimestampDTInterval]].
+   * that walks to the next bucket need not compute it again. It is the search of
+   * [[timeBucketFromTimestampDTInterval]] for a bucket of a day or more, so it finds the same
+   * bucket and throws the same exceptions.
    *
    * @param bucketMicros bucket size in microseconds, at least one day.
    * @param tsMicros     timestamp to bucket, in microseconds since the epoch (UTC).
@@ -1597,17 +1615,21 @@ object DateTimeUtils extends SparkDateTimeUtils {
     // estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a full
     // bucket, so it can be off by more than one. Step the index until the bucket contains ts: the
     // first loop walks down while the start is past ts, the second walks up while the next start
-    // is not, landing on boundary(k) <= ts < boundary(k + 1).
+    // is not, landing on boundary(k) <= ts < boundary(k + 1). The start of the last step is
+    // kept, so it is not computed again.
     var adjusted = k
-    while (boundary(adjusted) > tsMicros) {
+    var start = boundary(adjusted)
+    while (start > tsMicros) {
       adjusted = MathUtils.subtractExact(adjusted, 1L)
+      start = boundary(adjusted)
     }
     var next = boundary(MathUtils.addExact(adjusted, 1L))
     while (next <= tsMicros) {
       adjusted = MathUtils.addExact(adjusted, 1L)
+      start = next
       next = boundary(MathUtils.addExact(adjusted, 1L))
     }
-    (adjusted, boundary(adjusted), next)
+    (adjusted, start, next)
   }
 
   /**

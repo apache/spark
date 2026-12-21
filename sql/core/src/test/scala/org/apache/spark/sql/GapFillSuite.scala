@@ -1264,27 +1264,37 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
 
   test("bins of a day or more on a grid of exact time are the linear grid") {
     // A TIMESTAMP_NTZ grid, and a TIMESTAMP grid in UTC, whose days are 24 hours. ALIGN TO is not
-    // at midnight, the first row is one microsecond before a bin start, before 1970, and the
-    // second row is on a bin start, after 1970.
-    def query(timeType: String, binWidth: String, second: String): String =
+    // at midnight. The first row is before ALIGN TO, so its bin number is negative and rounds
+    // down. The second row is before 1970, and with 1 day bins it is one microsecond before a bin
+    // start. The last row is on a bin start, after 1970.
+    def query(timeType: String, binWidth: String, last: String): String =
       s"SELECT CAST(ts AS STRING), v, CAST(bin_start AS STRING), is_generated FROM VALUES " +
-        s"($timeType '1969-12-30 05:59:59.999999', 1), ($timeType '$second', 2) AS t(ts, v) " +
+        s"($timeType '1969-12-20 12:00:00', 0), " +
+        s"($timeType '1969-12-30 05:59:59.999999', 1), ($timeType '$last', 2) AS t(ts, v) " +
         s"GAP FILL (ORDER BY ts BIN WIDTH $binWidth " +
         s"ALIGN TO $timeType '1969-12-29 06:00:00' BIN_START IS_GENERATED)"
     def added(time: String): Row = Row(time, null, time, true)
-    val first = Row("1969-12-30 05:59:59.999999", 1, "1969-12-29 06:00:00", false)
+    def days(from: Int, to: Int): Seq[Row] =
+      (from to to).map(day => added(f"1969-12-$day%02d 06:00:00"))
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
       codegenModes.foreach { mode =>
         withSQLConf(mode: _*) {
           Seq("TIMESTAMP_NTZ", "TIMESTAMP").foreach { timeType =>
-            checkAnswer(sql(query(timeType, "INTERVAL 1 DAY", "1970-01-02 06:00:00")), Seq(
-              added("1969-12-29 06:00:00"), first, added("1969-12-30 06:00:00"),
-              added("1969-12-31 06:00:00"), added("1970-01-01 06:00:00"),
-              Row("1970-01-02 06:00:00", 2, "1970-01-02 06:00:00", false)))
+            checkAnswer(sql(query(timeType, "INTERVAL 1 DAY", "1970-01-02 06:00:00")),
+              Seq(added("1969-12-20 06:00:00"),
+                Row("1969-12-20 12:00:00", 0, "1969-12-20 06:00:00", false)) ++ days(21, 29) ++
+              Seq(Row("1969-12-30 05:59:59.999999", 1, "1969-12-29 06:00:00", false),
+                added("1969-12-30 06:00:00"), added("1969-12-31 06:00:00"),
+                added("1970-01-01 06:00:00"),
+                Row("1970-01-02 06:00:00", 2, "1970-01-02 06:00:00", false)))
             checkAnswer(sql(query(timeType, "INTERVAL 7 DAYS", "1970-01-12 06:00:00")), Seq(
-              added("1969-12-29 06:00:00"), first, added("1970-01-05 06:00:00"),
+              added("1969-12-15 06:00:00"),
+              Row("1969-12-20 12:00:00", 0, "1969-12-15 06:00:00", false),
+              added("1969-12-22 06:00:00"), added("1969-12-29 06:00:00"),
+              Row("1969-12-30 05:59:59.999999", 1, "1969-12-29 06:00:00", false),
+              added("1970-01-05 06:00:00"),
               Row("1970-01-12 06:00:00", 2, "1970-01-12 06:00:00", false)))
           }
         }
@@ -1390,6 +1400,36 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
           }
         }
       }
+    }
+  }
+
+  test("FFILL takes the value before a gap also from across a gap longer than MAX GAP") {
+    // A fill method skips NULL values when it looks for the value before or after a gap, and MAX
+    // GAP only keeps rows from being added in a gap longer than it. So in the second series the
+    // row added at 01:15 takes the value 1 of 00:00, from before the 60 minute gap that MAX GAP
+    // leaves unfilled.
+    withSQLConf(SQLConf.GAP_FILL_ENABLED.key -> "true") {
+      def query(rows: String): String = "SELECT ts, v, is_generated FROM VALUES " + rows +
+        " AS t(ts, v) GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES " +
+        "MAX GAP INTERVAL 40 MINUTES FILL (v FFILL) IS_GENERATED)"
+      checkAnswer(
+        sql(query("(TIMESTAMP_NTZ '2026-01-01 00:00:00', 1), " +
+          "(TIMESTAMP_NTZ '2026-01-01 00:30:00', CAST(NULL AS INT)), " +
+          "(TIMESTAMP_NTZ '2026-01-01 01:30:00', 9)")),
+        Seq(
+          Row(ntz("2026-01-01 00:00:00"), 1, false),
+          Row(ntz("2026-01-01 00:15:00"), 1, true),
+          Row(ntz("2026-01-01 00:30:00"), null, false),
+          Row(ntz("2026-01-01 01:30:00"), 9, false)))
+      checkAnswer(
+        sql(query("(TIMESTAMP_NTZ '2026-01-01 00:00:00', 1), " +
+          "(TIMESTAMP_NTZ '2026-01-01 01:00:00', CAST(NULL AS INT)), " +
+          "(TIMESTAMP_NTZ '2026-01-01 01:30:00', 5)")),
+        Seq(
+          Row(ntz("2026-01-01 00:00:00"), 1, false),
+          Row(ntz("2026-01-01 01:00:00"), null, false),
+          Row(ntz("2026-01-01 01:15:00"), 1, true),
+          Row(ntz("2026-01-01 01:30:00"), 5, false)))
     }
   }
 
