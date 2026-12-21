@@ -124,12 +124,15 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
       }
     }
 
-    // We first drop all leading static partitions using dropWhile and check if there is
-    // any static partition appear after dynamic partitions.
-    partitionList.dropWhile(_.isDefined).collectFirst {
-      case Some(_) =>
+    // A static partition may not follow the first dynamic partition.
+    val firstDynamic = partitionList.indexWhere(_.isEmpty)
+    if (firstDynamic >= 0) {
+      val staticAfterDynamic = partitionList.indexWhere(_.isDefined, firstDynamic)
+      if (staticAfterDynamic >= 0) {
         throw QueryCompilationErrors.invalidOrderingForConstantValuePartitionColumnError(
-          targetPartitionSchema)
+          targetPartitionSchema.fields(staticAfterDynamic).name,
+          targetPartitionSchema.fields(firstDynamic).name)
+      }
     }
 
     assert(partitionList.take(staticPartitions.size).forall(_.isDefined))
@@ -307,7 +310,7 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       i.copy(table = DDLUtils.readHiveTable(tableMeta))
 
     case append @ AppendData(
-        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _, _) if !append.isByName =>
+        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _, _, _) if !append.isByName =>
       InsertIntoStatement(UnresolvedCatalogRelation(table),
         table.partitionColumnNames.map(name => name -> None).toMap,
         Seq.empty, append.query, false, append.isByName)

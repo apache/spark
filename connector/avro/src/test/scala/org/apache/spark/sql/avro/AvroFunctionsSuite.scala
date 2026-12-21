@@ -1050,6 +1050,19 @@ class AvroFunctionsSuite extends SharedSparkSession {
       s"Should not throw NPE, but got: ${ex.getClass.getName}: ${ex.getMessage}")
   }
 
+  test("SPARK-63047: from_avro accepts the datetimeRebaseMode option in any case") {
+    withSQLConf(SQLConf.AVRO_REBASE_MODE_IN_WRITE.key -> "CORRECTED") {
+      val df = Seq("1001-01-01").toDF("s").select(to_avro($"s".cast("date")).as("avro"))
+      val schema = """[{"type": "int", "logicalType": "date"}, "null"]"""
+      def decode(mode: String): String = df.select(from_avro($"avro", schema,
+        Map("mode" -> "PERMISSIVE", "datetimeRebaseMode" -> mode).asJava).cast("string"))
+        .head().getString(0)
+      assert(decode("corrected") === "1001-01-01")
+      assert(decode("Legacy") === decode("LEGACY"))
+      assert(decode("legacy") !== decode("corrected"))
+    }
+  }
+
   private val avroIntSchema = """{"type": "int"}"""
 
   private def avroExpression(

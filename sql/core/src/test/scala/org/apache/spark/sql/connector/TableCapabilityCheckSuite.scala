@@ -143,8 +143,13 @@ class TableCapabilityCheckSuite extends AnalysisTest with SharedSparkSession {
     val e = intercept[AnalysisException] {
       TableCapabilityCheck.apply(Union(microBatchOnly, continuousOnly))
     }
-    assert(e.getMessage.contains(
-      "The streaming sources in a query do not have a common supported execution mode"))
+    checkError(
+      exception = e,
+      condition = "UNSUPPORTED_FEATURE.MIXED_STREAMING_SOURCE_EXECUTION_MODES",
+      parameters = Map(
+        "microBatchSources" -> "[`capability_test_table`]",
+        "continuousSources" -> "[`capability_test_table`]"),
+      sqlState = "0A000")
   }
 
   test("AppendData: check missing capabilities") {
