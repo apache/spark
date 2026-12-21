@@ -936,8 +936,9 @@ object Cast extends QueryErrorsBase {
    * for such a failure, also when the cast is otherwise an up-cast, e.g. MAP<BIGINT, INT> to
    * MAP<DOUBLE, INT>. A nested map that fails becomes NULL in its own array element, map value or
    * struct field, as `canTryCast` rejects such a map cast in one that is not nullable, so this
-   * does not look inside `from`. This does not read the configs that make the cast keep duplicate keys or the last
-   * entry, as they are read when the cast runs, after nullability is fixed at analysis.
+   * does not look inside `from`. This does not read the configs that make the cast keep duplicate
+   * keys or the last entry, as they are read when the cast runs, after nullability is fixed at
+   * analysis.
    */
   private[sql] def mayFailOnDuplicateMapKey(from: DataType, to: DataType): Boolean =
     (from, to) match {
