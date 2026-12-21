@@ -141,7 +141,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     val mayEncodeChar = if (holder.builder.isInstanceOf[SupportsPushDownRequiredColumns]) {
       conf.charVarcharFirstClassTypes
     } else {
-      holder.relation.readPolicy.tableFirstClassTypes
+      holder.relation.readPolicy.firstClassTypes
     }
     def requiresSpark(e: Expression): Boolean = e match {
       // Neither padding nor the Row encoder changes whether the column is null.
@@ -520,7 +520,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       filters: Seq[Expression],
       sHolder: ScanBuilderHolder,
       builder: SupportsPushDownVariantExtractions): LogicalPlan = {
-    val variants = new VariantInRelation
+    val variants = new VariantInRelation(forDataSourceV2 = true)
 
     // Extract schema attributes from scan builder holder
     val schemaAttributes = sHolder.output
