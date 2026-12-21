@@ -23,7 +23,6 @@ import scala.collection.mutable
 import scala.collection.mutable.ListBuffer
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.{SqlScriptingExecutionContextExtension, VariableDefinitionBase}
 import org.apache.spark.sql.catalyst.expressions.{CursorDefinition, VariableReference}
 import org.apache.spark.sql.scripting.SqlScriptingFrameType.SqlScriptingFrameType
@@ -55,14 +54,18 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
   def currentScope: SqlScriptingExecutionScope = currentFrame.currentScope
 
   /**
-   * Generic method to search for an object across all frames respecting scope visibility rules.
+   * Generic method to search for an object across the frames a lookup can reach, respecting
+   * scope visibility rules.
    * This encapsulates the common pattern used by both variable and cursor resolution.
    *
    * The search follows these rules:
    * 1. Search current frame first
-   * 2. Search previous frames in reverse order (newest to oldest)
-   * 3. For each previous frame, only search scopes that were visible where the current
-   *    frame (handler) was defined - respects lexical scoping
+   * 2. Follow the `invokedFrom` chain of the current frame: a handler frame continues in the frame
+   *    it was invoked from, nearest first. Procedure and script frames have no parent, so a
+   *    procedure body does not see the variables or cursors of its caller, and the handler
+   *    frames suspended in between are skipped
+   * 3. In each frame on the chain, only search the scopes that were visible where the handler
+   *    was declared - respects lexical scoping
    *
    * @param searchInCurrentFrame Function to search within the current frame
    * @param searchInScopes Function to search within a list of candidate scopes
@@ -145,8 +148,9 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
    * Find a cursor by its normalized name in the current scope and parent scopes.
    * Implementation of SqlScriptingExecutionContextExtension API.
    *
-   * Searches through all frames in reverse order (current to oldest), respecting scope
-   * visibility rules. This matches the behavior of variable resolution to ensure consistency.
+   * Searches the current frame, then the scopes visible along the `invokedFrom` chain, nearest
+   * first, ending at a stored procedure or script frame. This matches the behavior of variable
+   * resolution to ensure consistency.
    * Cursors declared in handlers shadow cursors with the same name in outer scopes.
    */
   override def findCursorByName(normalizedName: String): Option[CursorDefinition] = {
@@ -160,9 +164,9 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
    * Find a cursor in a specific labeled scope.
    * Implementation of SqlScriptingExecutionContextExtension API.
    *
-   * Searches through all frames in reverse order, respecting scope visibility rules.
-   * For qualified cursor references (label.cursor), this finds the cursor in the
-   * specific labeled scope across all accessible frames.
+   * Searches the current frame, then the scopes visible along the `invokedFrom` chain, nearest
+   * first, ending at a stored procedure or script frame. For qualified cursor references
+   * (label.cursor), this finds the cursor in the specific labeled scope among them.
    */
   override def findCursorInScope(
       normalizedScopeLabel: String,
@@ -175,9 +179,10 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
   }
 
   /**
-   * Get cursor state across all frames.
-   * Searches through all frames in reverse order, respecting scope visibility rules.
-   * This matches the cursor definition lookup behavior.
+   * Get cursor state across the frames a lookup can reach.
+   * Searches the current frame, then the scopes visible along the `invokedFrom` chain, nearest
+   * first, ending at a stored procedure or script frame. This matches the cursor definition
+   * lookup behavior.
    */
   def getCursorState(normalizedName: String, scopeLabel: Option[String]): Option[CursorState] = {
     searchAcrossFrames(
@@ -202,7 +207,7 @@ class SqlScriptingExecutionContext extends SqlScriptingExecutionContextExtension
   }
 
   /**
-   * Update cursor state across all frames.
+   * Update cursor state in the frame that holds the cursor (see [[searchAcrossFrames]]).
    * Uses shared frame/scope search logic to find the cursor, then updates its state.
    */
   def updateCursorState(
@@ -305,8 +310,7 @@ object SqlScriptingFrameType extends Enumeration {
 class SqlScriptingExecutionFrame(
     val executionPlan: CompoundBodyExec,
     val frameType: SqlScriptingFrameType,
-    val scopeLabel: Option[String] = None,
-    val procedureIdentifier: Option[FunctionIdentifier] = None)
+    val scopeLabel: Option[String] = None)
   extends Iterator[CompoundStatementExec] {
 
   // List of scopes that are currently active.
@@ -316,6 +320,9 @@ class SqlScriptingExecutionFrame(
   private[scripting] var setOutputParameters = true
   private[scripting] var scalarCallerVariables: Map[String, VariableReference] = Map.empty
   private[scripting] var leaveStatementInjected = false
+  // Set when an EXIT handler's completion leaves this frame through its outermost label, so that
+  // nothing resumes in it.
+  private[scripting] var abandoned = false
 
   /**
    * Find a cursor by its normalized name in the current scope and parent scopes.

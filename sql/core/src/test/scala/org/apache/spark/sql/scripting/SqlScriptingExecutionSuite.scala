@@ -30,6 +30,7 @@ import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.exceptions.SqlScriptingException
+import org.apache.spark.sql.execution.CommandExecutionMode
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -91,11 +92,12 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
   private def procedureSpec(
       mode: Mode,
       value: Int,
-      target: Option[VariableReference] = None): SqlStoredProcedureFrameSpec = {
+      target: Option[VariableReference] = None,
+      procedure: FunctionIdentifier = FunctionIdentifier("proc")): SqlStoredProcedureFrameSpec = {
     val identifier = Identifier.of(Array("proc"), "p")
     val parameter = SQLStoredProcedureVariableDefinition(identifier, "0", Literal(value), mode)
     SqlStoredProcedureFrameSpec(
-      FunctionIdentifier("proc"), "proc", Map("p" -> parameter),
+      procedure, "proc", Map("p" -> parameter),
       target.map(t => Map("p" -> t)).getOrElse(Map.empty))
   }
 
@@ -134,13 +136,18 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
 
   test("procedure nesting counts procedure frames and enforces the hard cap") {
     assert(SQLConf.SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT.defaultValue.contains(64))
-    Seq((2, 2), (0, 64), (-1, 64), (128, 64)).foreach { case (configured, expected) =>
+    // The error names the procedure as a quoted identifier with every part of its name.
+    val procedures = Seq(
+      FunctionIdentifier("proc") -> "`proc`",
+      FunctionIdentifier("proc", Some("db"), Some("cat")) -> "`cat`.`db`.`proc`")
+    val limits = Seq((2, 2), (0, 64), (-1, 64), (128, 64))
+    for ((configured, expected) <- limits; (procedure, quoted) <- procedures) {
       withSQLConf(SQLConf.SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT.key -> configured.toString) {
         val context = new SqlScriptingExecutionContext
         val body = procedureBody("BEGIN SELECT 1; END")
         val interpreter = SqlScriptingInterpreter(spark)
         def plan(): CompoundBodyExec = interpreter.buildExecutionPlan(body, Map.empty, context)
-        val spec = procedureSpec(Mode.IN, 0)
+        val spec = procedureSpec(Mode.IN, 0, procedure = procedure)
         (0 until expected).foreach { index =>
           SqlScriptingExecution.appendStoredProcedureFrame(spark, context, plan(), spec)
           if (index == 0) {
@@ -157,7 +164,7 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
           },
           condition = "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED",
           sqlState = "54000",
-          parameters = Map("procedureName" -> "proc", "limit" -> expected.toString))
+          parameters = Map("procedureName" -> quoted, "limit" -> expected.toString))
         assert(context.frames.size == size)
       }
     }
@@ -214,8 +221,8 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     try {
       val target = sessionTarget("frame_output")
       val spec = procedureSpec(Mode.INOUT, 3, Some(target))
-      val execution = new SqlStoredProcedureExecution(
-        procedureBody("BEGIN SET p = 8; SELECT p; END"), spark, Map.empty, spec)
+      val execution = new SqlScriptingExecution(
+        procedureBody("BEGIN SET p = 8; SELECT p; END"), spark, Map.empty, Some(spec))
       execution.withContextManager {
         val context = SqlScriptingContextManager.get().get.getContext
           .asInstanceOf[SqlScriptingExecutionContext]
@@ -459,6 +466,116 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     verifySqlScriptResult(sqlScript, Seq(Seq(Row(11))))
   }
 
+  test("a completed CONTINUE handler does not interrupt a conditional of a suspended invoker") {
+    // Both handlers are invoked from the script frame. The EXIT handler is suspended in a
+    // conditional while the CONTINUE handler completes: only the EXIT handler's frame, which
+    // raised the condition, resumes, and the EXIT handler still leaves its block afterwards.
+    val sqlScript =
+      """
+        |BEGIN
+        |  DECLARE c INT DEFAULT 0;
+        |  DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT SET c = c + 1;
+        |  b: BEGIN
+        |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |    BEGIN
+        |      SELECT CAST('bad' AS INT);
+        |      SET c = c + 10;
+        |    END;
+        |    IF 1 / 0 = 0 THEN SET c = c + 100; END IF;
+        |    SET c = c + 1000;
+        |  END;
+        |  SELECT c;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(sqlScript, Seq(Seq(Row(11))))
+  }
+
+  test("a completed CONTINUE handler does not abandon the frame an inner EXIT handler resumes") {
+    // The inner EXIT handler is invoked from the outer handler's frame and the CONTINUE handler
+    // from the script frame, so the CONTINUE completion crosses the outer handler's frame while
+    // the inner EXIT handler is active above it. That frame resumes after the nested block.
+    val sqlScript =
+      """
+        |BEGIN
+        |  DECLARE c INT DEFAULT 0;
+        |  DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT SET c = c + 1;
+        |  b: BEGIN
+        |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |    BEGIN
+        |      blk: BEGIN
+        |        DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |        BEGIN
+        |          SELECT CAST('bad' AS INT);
+        |          SET c = c + 10;
+        |        END;
+        |        SELECT 1 / 0;
+        |      END;
+        |      SET c = c + 100;
+        |    END;
+        |    SELECT 1 / 0;
+        |  END;
+        |  SELECT c;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(sqlScript, Seq(Seq(Row(111))))
+  }
+
+  test("an EXIT handler that abandons a CONTINUE handler keeps its LEAVE") {
+    // The EXIT handler's completion leaves the frame of the CONTINUE handler it abandons. The
+    // evaluation state of the FOR query and of the case variable stays set after the failed
+    // evaluation, so interrupting the invoker when the abandoned frame pops would drop the LEAVE.
+    val conditionals = Seq(
+      "FOR r AS SELECT CAST('bad' AS INT) AS x DO SET c = c + 100; END FOR;",
+      "CASE CAST('bad' AS INT) WHEN 1 THEN SET c = c + 100; END CASE;",
+      "IF CAST('bad' AS INT) = 1 THEN SET c = c + 100; END IF;")
+    conditionals.foreach { conditional =>
+      val sqlScript =
+        s"""
+          |BEGIN
+          |  DECLARE c INT DEFAULT 0;
+          |  outer_blk: BEGIN
+          |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SET c = c + 10;
+          |    inner_blk: BEGIN
+          |      DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT
+          |      BEGIN
+          |        SELECT 1 / 0;
+          |        SET c = c + 1;
+          |      END;
+          |      $conditional
+          |      SET c = c + 1000;
+          |    END;
+          |    SET c = c + 10000;
+          |  END;
+          |  SELECT c;
+          |END
+          |""".stripMargin
+      verifySqlScriptResult(sqlScript, Seq(Seq(Row(10))))
+    }
+  }
+
+  test("a completed CONTINUE handler skips the conditional that raised its condition") {
+    val conditionals = Seq(
+      "IF CAST('bad' AS INT) = 1 THEN SET c = c + 100; END IF;",
+      "WHILE CAST('bad' AS INT) = 1 DO SET c = c + 100; END WHILE;",
+      "CASE CAST('bad' AS INT) WHEN 1 THEN SET c = c + 100; END CASE;",
+      "FOR r AS SELECT CAST('bad' AS INT) AS x DO SET c = c + 100; END FOR;")
+    conditionals.foreach { conditional =>
+      val sqlScript =
+        s"""
+          |BEGIN
+          |  DECLARE c INT DEFAULT 0;
+          |  BEGIN
+          |    DECLARE CONTINUE HANDLER FOR CAST_INVALID_INPUT SET c = c + 1;
+          |    $conditional
+          |    SET c = c + 1000;
+          |  END;
+          |  SELECT c;
+          |END
+          |""".stripMargin
+      verifySqlScriptResult(sqlScript, Seq(Seq(Row(1001))))
+    }
+  }
+
   test("a handler resolves a local that shadows a parameter before the parameter") {
     sql("DECLARE OR REPLACE VARIABLE frame_in INT DEFAULT 4")
     sql("DECLARE OR REPLACE VARIABLE frame_seen INT DEFAULT 0")
@@ -577,6 +694,75 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     }
   }
 
+  // Plans a FETCH of a cursor into the session variables, redeclares them, then runs the plan.
+  private def fetchIntoRedeclared(
+      query: String,
+      targets: String,
+      redeclare: Seq[String]): Unit = {
+    val body = procedureBody(s"BEGIN DECLARE c CURSOR FOR $query; OPEN c; SELECT 0; END")
+    val sse = new SqlScriptingExecution(body, spark, Map.empty)
+    sse.withContextManager {
+      assert(sse.getNextResult.get.collect().toSeq == Seq(Row(0)))
+      val fetch = spark.sessionState.sqlParser.parsePlan(s"FETCH c INTO $targets")
+      val planned = spark.sessionState.executePlan(fetch, CommandExecutionMode.SKIP).executedPlan
+      // A scripting context rejects DECLARE OR REPLACE of a session variable except from
+      // EXECUTE IMMEDIATE.
+      redeclare.foreach(text => sql(s"EXECUTE IMMEDIATE '${text.replace("'", "''")}'"))
+      planned.executeCollect()
+    }
+  }
+
+  test("FETCH INTO a session variable replaced with another type is rejected") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      sql("DECLARE OR REPLACE VARIABLE frame_a INT DEFAULT 1")
+      sql("DECLARE OR REPLACE VARIABLE frame_b INT DEFAULT 2")
+      sql("DECLARE OR REPLACE VARIABLE frame_s STRUCT<x: INT, y: INT> DEFAULT struct(1, 2)")
+      try {
+        // Separate variables: none of them changes.
+        val error = intercept[SparkException] {
+          fetchIntoRedeclared("SELECT 10, 20", "session.frame_a, session.frame_b",
+            Seq("DECLARE OR REPLACE VARIABLE session.frame_b TINYINT DEFAULT 9"))
+        }
+        assert(error.getCondition == "VARIABLE_TYPE_CHANGED")
+        checkAnswer(sql("SELECT frame_a, typeof(frame_b), frame_b"), Row(1, "tinyint", 9))
+        // A single STRUCT variable.
+        val structError = intercept[SparkException] {
+          fetchIntoRedeclared("SELECT 10, 20", "session.frame_s",
+            Seq("DECLARE OR REPLACE VARIABLE session.frame_s STRING DEFAULT 'a'"))
+        }
+        assert(structError.getCondition == "VARIABLE_TYPE_CHANGED")
+        checkAnswer(sql("SELECT typeof(frame_s), frame_s"), Row("string", "a"))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_a")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_b")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_s")
+      }
+    }
+  }
+
+  test("FETCH INTO a session variable replaced with the same type keeps its new default") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      sql("DECLARE OR REPLACE VARIABLE frame_a INT DEFAULT 1")
+      sql("DECLARE OR REPLACE VARIABLE frame_s STRUCT<x: INT, y: INT> DEFAULT struct(1, 2)")
+      try {
+        fetchIntoRedeclared("SELECT 10", "session.frame_a",
+          Seq("DECLARE OR REPLACE VARIABLE session.frame_a INT DEFAULT 5"))
+        checkAnswer(sql("SELECT frame_a"), Row(10))
+        sql("SET VAR frame_a = DEFAULT")
+        checkAnswer(sql("SELECT frame_a"), Row(5))
+        fetchIntoRedeclared("SELECT 10, 20", "session.frame_s",
+          Seq("DECLARE OR REPLACE VARIABLE session.frame_s STRUCT<x: INT, y: INT> " +
+            "DEFAULT struct(7, 8)"))
+        checkAnswer(sql("SELECT frame_s.x, frame_s.y"), Row(10, 20))
+        sql("SET VAR frame_s = DEFAULT")
+        checkAnswer(sql("SELECT frame_s.x, frame_s.y"), Row(7, 8))
+      } finally {
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_a")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS frame_s")
+      }
+    }
+  }
+
   // Handler tests
   test("EXIT handlers leave on each loop iteration and consecutive blocks") {
     val loop = """
@@ -677,6 +863,62 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
       |""".stripMargin
     // The division in the CAST handler is not enclosed by the handler that returns 2: only the
     // outermost handler can catch it.
+    verifySqlScriptResult(script, Seq(Seq(Row(1))))
+  }
+
+  test("a handler declared in a handler body does not handle an error its own body raises") {
+    // The nested handler is skipped when lookup returns to its frame: the second division goes to
+    // the handler of the outer block. A nested handler that caught its own error again would run
+    // the statements adding 100 and 1000 as well.
+    val script = """
+      |BEGIN
+      |  DECLARE c INT DEFAULT 0;
+      |  outer_blk: BEGIN
+      |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SET c = c + 1;
+      |    BEGIN
+      |      DECLARE EXIT HANDLER FOR CAST_INVALID_INPUT
+      |      BEGIN
+      |        BEGIN
+      |          DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+      |          BEGIN
+      |            SET c = c + 10;
+      |            IF c < 15 THEN SELECT 1 / 0; END IF;
+      |          END;
+      |          SELECT 1 / 0;
+      |        END;
+      |        SET c = c + 100;
+      |      END;
+      |      SELECT CAST('bad' AS INT);
+      |      SET c = c + 1000;
+      |    END;
+      |  END;
+      |  SELECT c;
+      |END
+      |""".stripMargin
+    verifySqlScriptResult(script, Seq(Seq(Row(11))))
+  }
+
+  test("nested EXIT handler completions leave the block of the first one to complete") {
+    // The completions of the handlers of the middle and inner blocks target the script frame
+    // after the first one, which leaves the outer block. They do not replace its LEAVE.
+    val script = """
+      |BEGIN
+      |  DECLARE c INT DEFAULT 0;
+      |  BEGIN
+      |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SET c = c + 1;
+      |    BEGIN
+      |      DECLARE EXIT HANDLER FOR CAST_INVALID_INPUT SELECT 1 / 0;
+      |      BEGIN
+      |        DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO SELECT CAST('bad' AS INT);
+      |        SELECT 1 / 0;
+      |      END;
+      |      SET c = c + 10;
+      |    END;
+      |    SET c = c + 100;
+      |  END;
+      |  SELECT c;
+      |END
+      |""".stripMargin
     verifySqlScriptResult(script, Seq(Seq(Row(1))))
   }
 
