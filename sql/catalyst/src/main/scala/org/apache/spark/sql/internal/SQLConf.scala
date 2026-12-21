@@ -8987,6 +8987,38 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val VARIANT_INCREMENTAL_JSON_WRITER_ENABLED =
+    buildConf("spark.sql.variant.incrementalJsonWriter.enabled")
+      .internal()
+      .doc("When true, Spark writes VARIANT values incrementally with the same JSON output. " +
+        "JSON generators (to_json, JSON_ARRAY, JSON_OBJECT, JSON file writes and Dataset.toJSON) " +
+        "write short scalars and empty containers directly and stream non-empty objects and " +
+        "arrays, strings and binary. Casts of variants to strings, including variant_get and " +
+        "shredded Parquet reads, use a per-thread writer for non-empty objects and arrays. " +
+        "Casts of arrays, structs and maps containing variants, Dataset.show, the spark-sql CLI " +
+        "and the Thrift server also use it for variant strings and binary. " +
+        "For types containing a variant, to_json and JSON_OBJECT check the result size. " +
+        "JSON_ARRAY checks each element whose type contains a variant and, if any does, the " +
+        "whole result. Other elements keep their original writers and limits. Nested JSON " +
+        "constructors and FORMAT JSON arguments count as strings. " +
+        "These checks and casts of variants to strings raise JSON_TEXT_SIZE_LIMIT_EXCEEDED " +
+        "when the text exceeds the JVM array size limit. Casts of arrays, structs and maps " +
+        "check individual variants this way and keep their existing combined size limit. " +
+        "JSON generators also check each variant against Int.MaxValue characters. " +
+        "Classic Dataset.toJSON, the spark-sql CLI and the Thrift server can still throw an " +
+        "OutOfMemoryError when rendering a single variant or a whole row. Spark Connect " +
+        "Dataset.toJSON uses to_json. " +
+        "Between rows, to_json keeps up to 32768 characters of buffer (about 132 KiB including " +
+        "byte buffers), and the JSON_ARRAY result keeps up to 32768 characters (64 KiB). " +
+        "JSON_OBJECT and JSON_ARRAY elements containing variants can reuse larger buffers " +
+        "until the next value that fits in 32768 characters. The shared writer keeps about " +
+        "136 KiB per thread. For to_json, JSON_ARRAY and JSON_OBJECT, regrowing buffers can " +
+        "slow down values over 32768 characters with most of their text outside variants.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL =
     buildConf("spark.sql.legacy.variantPathBackslashAsLiteral")
       .internal()

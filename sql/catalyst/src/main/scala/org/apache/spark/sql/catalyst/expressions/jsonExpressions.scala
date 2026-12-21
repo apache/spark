@@ -27,7 +27,8 @@ import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResul
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, CodegenFallback, ExprCode, FalseLiteral}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block.BlockHelper
-import org.apache.spark.sql.catalyst.expressions.json.{GetJsonObjectEvaluator, JsonExpressionUtils,
+import org.apache.spark.sql.catalyst.expressions.json.{BoundedCharArrayWriter,
+  GetJsonObjectEvaluator, JsonExpressionUtils,
   JsonObjectEvaluator, JsonPathParser, JsonPathResult, JsonQueryLookup, JsonTableEvaluator,
   JsonTablePathTrie, JsonToStructsEvaluator, JsonTupleEvaluator, JsonValueLookup,
   MultiGetJsonObjectEvaluator, PathInstruction, SchemaOfJsonEvaluator, StructsToJsonEvaluator}
@@ -41,6 +42,7 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, Que
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.array.ByteArrayMethods
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -1544,6 +1546,25 @@ case class JsonArray(
   @transient private lazy val elementEvaluators: Array[StructsToJsonEvaluator] =
     new Array[StructsToJsonEvaluator](values.length)
 
+  // With `spark.sql.variant.incrementalJsonWriter.enabled` on and a variant in a rendered element's
+  // type, whose evaluator then bounds its text, the result is built in a `BoundedCharArrayWriter`
+  // too, so that a result whose chars or UTF-8 bytes would not fit fails with
+  // JSON_TEXT_SIZE_LIMIT_EXCEEDED instead of an OutOfMemoryError. The result writer releases
+  // buffers over 32768 chars after every row, including failures. Element writers can still
+  // reuse large buffers across consecutive large values. Otherwise we build a StringBuilder.
+  @transient private lazy val incrementalResult: Boolean =
+    values.indices.exists { i =>
+      !formatJson(i) && values(i).dataType.existsRecursively(_.isInstanceOf[VariantType])
+    } && SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+
+  // The most chars, and bytes of UTF-8, of a result built with `incrementalResult`. Tests lower it
+  // before the first row.
+  private[sql] var maxResultSize: Int = ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH
+
+  @transient private[expressions] lazy val resultWriter: BoundedCharArrayWriter =
+    new BoundedCharArrayWriter(
+      maxChars = maxResultSize, maxUtf8Bytes = maxResultSize, releaseLarge = true)
+
   @transient private lazy val cachedValidatedFormatJsonTexts: Array[String] =
     new Array[String](values.length)
 
@@ -1592,12 +1613,12 @@ case class JsonArray(
   // so a row with N values does N Jackson flushes plus an intermediate string allocation each. A
   // JSON_ARRAY-specific evaluator that opens the top-level array once and writes each element into
   // the shared generator (and codegen for the whole path) would avoid this per-element trip.
-  private def appendRenderedElement(sb: java.lang.StringBuilder, idx: Int, value: Any): Unit = {
+  private def appendRenderedElement(sb: java.lang.Appendable, idx: Int, value: Any): Unit = {
     singleElem(0) = value
     var evaluator = elementEvaluators(idx)
     if (evaluator == null) {
       evaluator = StructsToJsonEvaluator(
-        Map.empty, ArrayType(values(idx).dataType), Some(resolvedZoneId))
+        Map.empty, ArrayType(values(idx).dataType), Some(resolvedZoneId), stringResults = true)
       elementEvaluators(idx) = evaluator
     }
     // Take the Java String directly (via `evaluateString`) rather than `evaluate`'s `UTF8String`,
@@ -1633,7 +1654,15 @@ case class JsonArray(
   }
 
   override def eval(input: InternalRow): Any = {
-    val sb = new java.lang.StringBuilder("[")
+    if (incrementalResult) {
+      try render(input, resultWriter) finally resultWriter.reset()
+    } else {
+      render(input, new java.lang.StringBuilder())
+    }
+  }
+
+  private def render(input: InternalRow, sb: java.lang.Appendable): Any = {
+    sb.append('[')
     var first = true
     var i = 0
     while (i < values.length) {
@@ -1660,8 +1689,12 @@ case class JsonArray(
       }
       i += 1
     }
-    sb.append("]")
-    val jsonStr = UTF8String.fromString(sb.toString)
+    sb.append(']')
+    val jsonStr = sb match {
+      case bounded: BoundedCharArrayWriter =>
+        bounded.toCheckedUTF8String()
+      case _ => UTF8String.fromString(sb.toString)
+    }
     if (returning == StringType) {
       jsonStr
     } else {
@@ -2757,14 +2790,15 @@ case class JsonObjectExpr(
     timeZoneId.getOrElse(SQLConf.get.sessionLocalTimeZone)
 
   // Writes the whole object through one JacksonGenerator lifecycle (see [[JsonObjectEvaluator]]).
-  @transient private lazy val objectEvaluator: JsonObjectEvaluator = JsonObjectEvaluator(
-    memberArray.map(_._2.dataType).toImmutableArraySeq,
-    rawJson,
-    needsValidation,
-    memberArray.map(_._2.foldable).toImmutableArraySeq,
-    nullBehavior == JsonConstructorNullBehavior.Null,
-    resolvedZoneId,
-    prettyName)
+  @transient private[expressions] lazy val objectEvaluator: JsonObjectEvaluator =
+    JsonObjectEvaluator(
+      memberArray.map(_._2.dataType).toImmutableArraySeq,
+      rawJson,
+      needsValidation,
+      memberArray.map(_._2.foldable).toImmutableArraySeq,
+      nullBehavior == JsonConstructorNullBehavior.Null,
+      resolvedZoneId,
+      prettyName)
 
   // Render through an `Invoke` of the object evaluator (like `to_json`) rather than mixing in
   // `CodegenFallback`, which would drop the enclosing Project from whole-stage codegen. The members

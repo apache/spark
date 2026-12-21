@@ -23,6 +23,7 @@ import java.time._
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.ToStringBase
+import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.types.ops.TypeApiOps
 import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils, FractionTimeFormatter, STUtils, TimeFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.HIVE_STYLE
@@ -43,14 +44,19 @@ object HiveResult extends SQLConfHelper {
       date: DateFormatter,
       time: TimeFormatter,
       timestamp: TimestampFormatter,
-      zoneId: ZoneId)
+      zoneId: ZoneId,
+      incrementalVariantJson: Boolean)
 
   def getTimeFormatters: TimeFormatters = {
     val dateFormatter = DateFormatter()
     val timeFormatter = new FractionTimeFormatter()
     val zoneId = DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone)
     val timestampFormatter = TimestampFormatter.getFractionFormatter(zoneId)
-    TimeFormatters(dateFormatter, timeFormatter, timestampFormatter, zoneId)
+    // Read once per formatting call rather than once per variant value.
+    val incrementalVariantJson =
+      SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+    TimeFormatters(
+      dateFormatter, timeFormatter, timestampFormatter, zoneId, incrementalVariantJson)
   }
 
   type BinaryFormatter = Array[Byte] => String
@@ -163,7 +169,11 @@ object HiveResult extends SQLConfHelper {
         HIVE_STYLE,
         startField,
         endField)
-    case (v: VariantVal, VariantType) => v.toJson(formatters.zoneId)
+    // TODO: unlike to_json, this still fails with an OutOfMemoryError rather than
+    // JSON_TEXT_SIZE_LIMIT_EXCEEDED when the text passes the JVM's array size limit, because
+    // toJsonString writes into an unbounded StringWriter. Bounding it is left for a follow-up.
+    case (v: VariantVal, VariantType) =>
+      VariantGet.toJsonString(v, formatters.zoneId, formatters.incrementalVariantJson)
     case (g: Geometry, dt: GeometryType) =>
       val internalGeom = STUtils.serializeGeomFromWKB(g, dt)
       val s = STUtils.stGeomAsEwkt(internalGeom).toString

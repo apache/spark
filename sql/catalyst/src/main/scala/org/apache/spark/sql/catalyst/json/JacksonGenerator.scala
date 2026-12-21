@@ -27,7 +27,9 @@ import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
+import org.apache.spark.types.variant.{Variant, VariantJsonWriter}
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.ArrayImplicits._
 
@@ -119,6 +121,29 @@ class JacksonGenerator(
   private val timeFormatter = options.timeFormatInWrite match {
     case TimeFormatter.defaultPattern => TimeFormatter.getFractionFormatter()
     case customPattern => TimeFormatter(customPattern, isParsing = false)
+  }
+
+  // Write short scalars and empty containers directly. Stream all other variants through
+  // VariantJsonWriter so their JSON stays compact even with pretty printing enabled.
+  private val incrementalVariantJson = dataType.existsRecursively(_.isInstanceOf[VariantType]) &&
+    SQLConf.get.getConf(SQLConf.VARIANT_INCREMENTAL_JSON_WRITER_ENABLED)
+  private lazy val variantJsonWriter = new VariantJsonWriter()
+  // The most chars one variant may write: Int.MaxValue, about the most a Latin-1 String from
+  // `Variant.toJson` holds (it holds about half that for text with a char above U+00FF).
+  // A variant that repeats long keys, or (malformed) whose elements share their data, can expand to
+  // far more JSON than its own size, and would otherwise be written without bound.
+  private[sql] var maxVariantJsonChars: Long = Int.MaxValue
+  private var variantJsonChars = 0L
+  private lazy val rawVariantWriter = new Writer {
+    override def write(cbuf: Array[Char], off: Int, len: Int): Unit = {
+      variantJsonChars += len
+      if (variantJsonChars > maxVariantJsonChars) {
+        throw QueryExecutionErrors.jsonTextCharacterLimitExceededError(maxVariantJsonChars)
+      }
+      gen.writeRaw(cbuf, off, len)
+    }
+    override def flush(): Unit = {}
+    override def close(): Unit = {}
   }
 
   private def makeWriter(dataType: DataType): ValueWriter = dataType match {
@@ -384,7 +409,20 @@ class JacksonGenerator(
   }
 
   def write(v: VariantVal): Unit = {
-    gen.writeRawValue(v.toJson(options.zoneId))
+    if (incrementalVariantJson) {
+      val variant = new Variant(v.getValue, v.getMetadata)
+      // Short scalars and empty containers always fit the default limit. With a lower limit
+      // route even these through rawVariantWriter so every character is counted.
+      if (maxVariantJsonChars < Int.MaxValue ||
+          !VariantJsonWriter.tryWriteDirect(variant, options.zoneId, gen)) {
+        // Register one value (including separators and indentation) before writing its raw text.
+        gen.writeRawValue("")
+        variantJsonChars = 0
+        variantJsonWriter.write(variant, options.zoneId, rawVariantWriter)
+      }
+    } else {
+      gen.writeRawValue(v.toJson(options.zoneId))
+    }
   }
 
   def writeLineEnding(): Unit = {
