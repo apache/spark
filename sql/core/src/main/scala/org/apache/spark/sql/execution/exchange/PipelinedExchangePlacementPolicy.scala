@@ -26,17 +26,14 @@ import org.apache.spark.sql.internal.SQLConf
 
 /**
  * A session policy can restrict Spark's pipelined shuffle candidates, not override safety checks.
- * All registered policies must agree to pipeline an exchange. Any policy can defer an AQE stage
- * or request a blocking boundary, for example to limit a group's peak memory use.
+ * All registered policies must agree to pipeline an exchange. Any policy can request a blocking
+ * boundary, for example to limit a group's peak memory use.
  */
 @Unstable
 trait PipelinedExchangePlacementPolicy extends Serializable {
   /** Whether `exchange` is eligible for pipelined shuffle execution within `plan`. */
   def canPipelineExchange(exchange: ShuffleExchangeLike, plan: SparkPlan,
       isAdaptive: Boolean, conf: SQLConf): Boolean = true
-
-  /** Defer a ready exchange while other stages materialize. AQE ignores this to ensure progress. */
-  def shouldDeferExchangeStage(exchange: Exchange, plan: SparkPlan, conf: SQLConf): Boolean = false
 
   /** Return the subset of candidate `SparkPlan.id`s that must remain blocking. */
   def selectSubgroupBarrierIds(candidateIds: Set[Int], plan: SparkPlan,
@@ -54,8 +51,6 @@ private[sql] object PipelinedExchangePlacementPolicy {
       override def canPipelineExchange(
           ex: ShuffleExchangeLike, plan: SparkPlan, aqe: Boolean, conf: SQLConf): Boolean =
         policies.forall(_.canPipelineExchange(ex, plan, aqe, conf))
-      override def shouldDeferExchangeStage(e: Exchange, plan: SparkPlan, conf: SQLConf): Boolean =
-        policies.exists(_.shouldDeferExchangeStage(e, plan, conf))
       override def selectSubgroupBarrierIds(
           ids: Set[Int], plan: SparkPlan, aqe: Boolean, conf: SQLConf): Set[Int] =
         policies.iterator.flatMap(_.selectSubgroupBarrierIds(ids, plan, aqe, conf)).toSet

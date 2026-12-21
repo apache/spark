@@ -24,7 +24,6 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.{ColumnarRule, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.exchange._
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 
 class SparkSessionExtensionHooksSuite extends PlanTest with LocalSparkSession
@@ -116,36 +115,33 @@ class SparkSessionExtensionHooksSuite extends PlanTest with LocalSparkSession
     }
   }
 
-  test("SPARK-63025: policies compose for exchange vetoes, AQE deferral and subgroup barriers") {
+  test("SPARK-63025: placement policies compose and bind to each cloned session") {
     withExtSession { ext =>
-      ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
-        override def shouldDeferExchangeStage(e: Exchange, plan: SparkPlan, c: SQLConf): Boolean =
-          c.getConfString("spark.test.deferAll", "false").toBoolean ||
-            collect(plan) { case j: SortMergeJoinExec => j.left }.exists(_.exists(_ eq e))
+      ext.injectPipelinedExchangePlacementPolicy(session => new PipelinedExchangePlacementPolicy {
         override def canPipelineExchange(
-            ex: ShuffleExchangeLike, p: SparkPlan, aqe: Boolean, c: SQLConf): Boolean =
+            ex: ShuffleExchangeLike, p: SparkPlan, aqe: Boolean, c: SQLConf): Boolean = {
+          assert(session eq p.session)
           ex.shuffleOrigin != REPARTITION_BY_NUM || c.getConfString("spark.test.cut", "") != "veto"
+        }
       })
       ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
         override def selectSubgroupBarrierIds(
             ids: Set[Int], p: SparkPlan, aqe: Boolean, c: SQLConf): Set[Int] =
           if (c.getConfString("spark.test.cut", "") != "barrier") Set.empty
-          else ids.intersect(p.collect { case s: ShuffleExchangeExec
+          else ids.intersect(p.collect { case s: ShuffleExchangeLike
               if s.shuffleOrigin == REPARTITION_BY_NUM => s.id }.toSet)
       })
     } { spark =>
       assert(spark.extensions.hasOptimizerOrPlannerExtensions)
-      val plan = joinPlan(spark)
-      assert(collect(plan) { case s: ShuffleQueryStageExec => s }.size === 1)
-      assert(exists(plan)(_.isInstanceOf[BroadcastHashJoinExec]))
-      withSQLConf("spark.test.deferAll" -> "true") { joinPlan(spark) }
       val clone = spark.cloneSession()
+      assert(clone.sessionState.pipelinedExchangePlacementPolicy ne
+        spark.sessionState.pipelinedExchangePlacementPolicy)
       clone.withActive {
-        checkPlacement(clone, pipelined = true)
         for (cut <- Seq("veto", "barrier")) withSQLConf("spark.test.cut" -> cut) {
           checkPlacement(clone, pipelined = false)
         }
       }
+      checkPlacement(spark, pipelined = true)
     }
   }
 }
