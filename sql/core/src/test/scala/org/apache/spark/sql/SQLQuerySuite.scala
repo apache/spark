@@ -6708,8 +6708,8 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             sql("SELECT (a, b) IS NULL, count(*) " +
               "FROM row_value_groups GROUP BY GROUPING SETS (((a, b)))"),
             Seq(Row(false, 1), Row(false, 1)))
-          // A row of constants needs no read from the grouping, also beside a nondeterministic
-          // field.
+          // A constant field is read from the grouping too, once, also beside a nondeterministic
+          // field, so that the row is NULL in a super-aggregate row, as the struct is.
           checkAnswer(
             sql("SELECT (rand(0), 1) < (1, 2), count(*) FROM row_value_groups GROUP BY (1, 2)"),
             Row(true, 2))
@@ -6717,6 +6717,14 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             sql("SELECT count(*) FROM row_value_groups GROUP BY (1, 2) " +
               "HAVING (rand(0), 1) < (1, 2)"),
             Row(2))
+          checkAnswer(
+            sql("SELECT (1, a) IS NULL, (1, a) <> (2, 2), count(*) " +
+              "FROM row_value_groups GROUP BY CUBE(((1, a)))"),
+            Seq(Row(false, true, 2), Row(true, null, 2)))
+          checkAnswer(
+            sql("SELECT (1, 2) IS NULL, (1, 2) < (0, 5), count(*) " +
+              "FROM row_value_groups GROUP BY (1, 2) WITH ROLLUP"),
+            Seq(Row(false, false, 2), Row(true, null, 2)))
           // A column of the row on its own, and another row of its columns, are not grouped.
           Seq(
             "SELECT a, count(*) FROM row_value_groups GROUP BY (a, b)",

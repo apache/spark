@@ -457,7 +457,9 @@ object RowValueComparison {
 
   /**
    * `rows` with the fields of each row that is one of `groupedRows` read from it, or None when
-   * none is. A constant field is left as it is, and a row of constant fields has nothing to read.
+   * none is. A constant field is read too, so that where ROLLUP, CUBE or GROUPING SETS make the
+   * grouping expression NULL, every field of the row is NULL, as the row is. A field that is read
+   * no longer matches a grouping expression, so the row is read once.
    */
   private def readFields(
       rows: Seq[Seq[Expression]],
@@ -465,12 +467,11 @@ object RowValueComparison {
     val read = rows.map { row =>
       groupedRows.find { grouped =>
         val groupedFields = fields(grouped)
-        groupedFields.length == row.length && row.exists(!_.foldable) &&
+        groupedFields.length == row.length &&
           groupedFields.zip(row).forall { case (g, f) => g.semanticEquals(f) }
       }.map { grouped =>
-        row.zipWithIndex.map {
-          case (field, _) if field.foldable => field
-          case (field, i) => GroupedRowField(field, GetStructField(grouped, i))
+        row.zipWithIndex.map { case (field, i) =>
+          GroupedRowField(field, GetStructField(grouped, i))
         }
       }
     }

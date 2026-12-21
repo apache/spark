@@ -74,12 +74,13 @@ case class KnownVariantCanonicalized(child: Expression) extends TaggingExpressio
 }
 
 /**
- * Holds the `With` that replaces a row value comparison with a nondeterministic field (see
- * `RowValueComparison`). `RewriteWithExpression` leaves every `With` in it where it is, so each of
+ * Holds a `With` through which a row value comparison reads its nondeterministic fields (see
+ * `RowValueComparison`): the `With` that replaces an ordering, or the `With` around the equality of
+ * a pair of `=` and `<>`. `RewriteWithExpression` leaves every `With` in it where it is, so each of
  * those fields is read at most once, and only when the comparison reaches it. As a node of the
  * expression tree, the mark stays with the `With` through every rule that keeps the comparison,
- * also one that rebuilds the `With` without its tree-node tags. Its SQL is that of the comparison
- * the `With` holds, so that a generated name shows the comparison, whose references show the
+ * also one that rebuilds the `With` without its tree-node tags. Its SQL is that of the ordering or
+ * equality the `With` holds, so that a generated name shows it, with references that show the
  * fields they read (see `usePrettyExpression`).
  */
 case class RowValueReadInPlace(child: Expression) extends TaggingExpression {
