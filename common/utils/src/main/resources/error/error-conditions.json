@@ -10722,6 +10722,16 @@
           "MATERIALIZED CTE <cteName> in a correlated subquery."
         ]
       },
+      "MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP" : {
+        "message" : [
+          "MATERIALIZED CTE <cteName> read by the timestamp of a time travel and by the rest of the query."
+        ]
+      },
+      "MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP_WITH_IDENTIFIER" : {
+        "message" : [
+          "MATERIALIZED CTE <cteName> read by the timestamp of a time travel in a query with an IDENTIFIER clause whose name is evaluated after the timestamp, so it is not known whether the rest of the query reads the CTE too. Name the relation without an IDENTIFIER clause, remove MATERIALIZED, or define the CTE in the subquery of the timestamp."
+        ]
+      },
       "MATERIALIZED_CTE_WITH_OUTER_REFERENCE" : {
         "message" : [
           "MATERIALIZED CTE referencing the outer query column <colName>."
