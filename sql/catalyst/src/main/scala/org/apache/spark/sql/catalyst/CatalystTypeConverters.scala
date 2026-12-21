@@ -30,7 +30,7 @@ import scala.language.existentials
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.types.ops.TypeOps
+import org.apache.spark.sql.catalyst.types.ops.{FileTypeOps, TypeOps}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -644,6 +644,9 @@ object CatalystTypeConverters {
     case arr: Array[Byte] => arr
     case g: org.apache.spark.sql.types.Geometry => STUtils.stGeomFromWKB(g.getBytes, g.getSrid)
     case g: org.apache.spark.sql.types.Geography => STUtils.stGeogFromWKB(g.getBytes, g.getSrid)
+    // A FILE value read through a Row encoder, such as a transformWithState state value that the
+    // state server sends to Python, is a FileRef; Catalyst stores it as the row of its fields.
+    case f: org.apache.spark.sql.types.FileRef => FileTypeOps.fromFileRef(f)
     case arr: Array[Char] => StringConverter.toCatalyst(arr)
     case arr: Array[_] => new GenericArrayData(arr.map(convertToCatalyst))
     case map: Map[_, _] =>
