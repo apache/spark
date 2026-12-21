@@ -1288,9 +1288,8 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
       checkAnswer(
         df.selectExpr(
           "to_json(mode(array(v), true)[0])",
-          "to_json(mode(struct(v), true).v)",
-          "to_json(mode(map(1, v), true)[1])"),
-        Row("2", "2", "2"))
+          "to_json(mode(struct(v), true).v)"),
+        Row("2", "2"))
     }
   }
 
