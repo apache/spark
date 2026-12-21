@@ -245,7 +245,7 @@ public class UTF8StringSuite {
   @Test
   public void containsRawBytes() {
     // Unlike indexOf, contains can match inside a UTF-8 character.
-    UTF8String source = fromString("\u20ac");
+    UTF8String source = fromString("€");
     assertTrue(source.contains(fromBytes(new byte[] {(byte) 0x82, (byte) 0xac})));
     assertFalse(source.contains(fromBytes(new byte[] {(byte) 0x82, (byte) 0xad})));
     assertTrue(fromBytes(new byte[] {1, 0, (byte) 0xff}).contains(
