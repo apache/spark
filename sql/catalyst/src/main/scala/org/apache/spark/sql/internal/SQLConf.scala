@@ -7943,9 +7943,10 @@ object SQLConf {
         "both have no data. Each such child owns its own state, so the stateful operators of " +
         "the query then change from one micro-batch to the next. When false, the plan that " +
         "replaces a source without data in a micro-batch names its source, so that children " +
-        "over different sources are not equal. This flag restores the prior behavior: a " +
-        "streaming query restarted from a checkpoint written before this flag existed reads " +
-        "it as true.")
+        "over different sources are not equal. This also keeps stateless children over " +
+        "different sources from being merged, which does not change the rows. This flag " +
+        "restores the prior behavior: a streaming query restarted from a checkpoint written " +
+        "before this flag existed reads it as true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
