@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.python
 
+import java.io.File
+
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Encoders, Row}
@@ -40,7 +42,8 @@ import org.apache.spark.sql.types.{IntegerType, LongType}
  * positions of the selected predicates in the list `candidates`, and returns the Python literal
  * of the `maxRows` option, when given, from `maxParameterRowsPerRequest()`.
  */
-class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
+class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase
+    with PythonPlannerInterruptTestHelper {
   private val quotedName = s"`$dataSourceName`"
 
   // The methods of a batch reader of a data source that serves batch reads and lookups.
@@ -196,6 +199,63 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       assert(preparedLookupJoin(joinWithStream(lookup)).isEmpty)
       assert(preparedLookupJoin(joinWithStream(lookup.hint("EXTERNAL_LOOKUP"))).isDefined)
       checkAnswer(lookup, Row(1L, 0, "one"))
+    }
+  }
+
+  test("a lookup-only Python data source on the left side of a stream-static join fails") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      val lookup = lookupTable()
+      val stream = MemoryStream[Long](1)(Encoders.scalaLong, spark.sqlContext).toDF()
+      checkError(
+        exception = intercept[AnalysisException] {
+          lookup.join(stream, lookup("id") === stream("value"))
+        },
+        condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.LOOKUP_TABLE_ON_LEFT",
+        parameters = Map("relation" -> quotedName))
+    }
+  }
+
+  test("a command that reads a lookup-only Python data source outside a lookup join fails " +
+      "before it writes") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      withTable("target") {
+        sql("CREATE TABLE target (id BIGINT, tier INT, name STRING) USING parquet")
+        sql("INSERT INTO target VALUES (7, 0, 'kept')")
+        withTempView("lookup_view") {
+          lookupTable().createOrReplaceTempView("lookup_view")
+          // Both overwrite the target in static mode, which deletes its files before the
+          // query runs.
+          Seq(
+            () => lookupTable().write.mode("overwrite").insertInto("target"),
+            () => sql("INSERT OVERWRITE TABLE target SELECT * FROM lookup_view")).foreach {
+            command =>
+              checkError(
+                exception = intercept[AnalysisException](command()),
+                condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+                parameters = Map("tableName" -> quotedName, "operation" -> "batch scan"))
+              checkAnswer(spark.table("target"), Row(7L, 0, "kept"))
+          }
+        }
+      }
+    }
+  }
+
+  test("a static Python data source keeps the lookup support of its class") {
+    assume(shouldTestPandasUDFs)
+    val manager = spark.sessionState.dataSourceManager
+    val lookupOnly = manager.lookupDataSource(staticLookupOnlySourceName)
+    assert(lookupOnly.implementsLookupReader && !lookupOnly.implementsReader)
+    val plain = manager.lookupDataSource(staticSourceName)
+    assert(!plain.implementsLookupReader && plain.implementsReader)
+    withExternalLookup() {
+      val lookup = spark.read.format(staticLookupOnlySourceName).load()
+      assert(lookup.queryExecution.analyzed.isInstanceOf[ExternalLookupRelation])
+      assert(table(lookup).capabilities().asScala ===
+        Set(EXTERNAL_LOOKUP, BATCH_WRITE, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE))
     }
   }
 
@@ -533,6 +593,25 @@ class PythonDataSourceExternalLookupSuite extends PythonDataSourceSuiteBase {
       assert(builder.pushFilters(filters).toSeq === filters.toSeq)
       builder.selectLookupPredicates(Array(candidate("=", "id", new LookupParameter(LongType))))
       assert(builder.pushedFilters().toSeq === Seq(EqualTo("tier", 2)))
+    }
+  }
+
+  test("SPARK-62898: interrupting the planning thread ends a lookup planning call blocked in " +
+      "selectLookupPredicates") {
+    assume(shouldTestPandasUDFs)
+    registerLookupSource(lookupSourceScript(batchReader = None))
+    withExternalLookup() {
+      withTempDir { dir =>
+        val marker = new File(dir, "planning-started")
+        // The reader's selection writes its worker's pid to the marker and then blocks.
+        val select = s"(open('${marker.getAbsolutePath}', 'w').write(" +
+          "str(__import__('os').getpid())), __import__('time').sleep(60), [0])[2]"
+        val builder = scanBuilder(lookupTable("select" -> select))
+        val candidates = Array(candidate("=", "id", new LookupParameter(LongType)))
+        checkInterruptEndsPlanning(marker) {
+          builder.selectLookupPredicates(candidates)
+        }
+      }
     }
   }
 }

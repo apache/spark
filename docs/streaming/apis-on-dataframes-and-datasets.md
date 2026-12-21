@@ -20,14 +20,14 @@ license: |
 
 # API using Datasets and DataFrames
 Since Spark 2.0, DataFrames and Datasets can represent static, bounded data, as well as streaming, unbounded data. Similar to static Datasets/DataFrames, you can use the common entry point `SparkSession`
-([Python](/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.html#pyspark.sql.SparkSession)/[Scala](/api/scala/org/apache/spark/sql/SparkSession.html)/[Java](/api/java/org/apache/spark/sql/SparkSession.html) docs)
+([Python](../api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.html#pyspark.sql.SparkSession)/[Scala](../api/scala/org/apache/spark/sql/SparkSession.html)/[Java](../api/java/org/apache/spark/sql/SparkSession.html) docs)
 to create streaming DataFrames/Datasets from streaming sources, and apply the same operations on them as static DataFrames/Datasets. If you are not familiar with Datasets/DataFrames, you are strongly advised to familiarize yourself with them using the
 [DataFrame/Dataset Programming Guide](../sql-programming-guide.html).
 
 
 ## Creating streaming DataFrames and streaming Datasets
 Streaming DataFrames can be created through the `DataStreamReader` interface
-([Python](/api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader)/[Scala](/api/scala/org/apache/spark/sql/streaming/DataStreamReader.html)/[Java](/api/java/org/apache/spark/sql/streaming/DataStreamReader.html) docs)
+([Python](../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader)/[Scala](../api/scala/org/apache/spark/sql/streaming/DataStreamReader.html)/[Java](../api/java/org/apache/spark/sql/streaming/DataStreamReader.html) docs)
 returned by `SparkSession.readStream()`. Similar to the read interface for creating static DataFrame, you can specify the details of the source – data format, schema, options, etc.
 
 #### Input Sources
@@ -67,7 +67,7 @@ Here are the details of all the sources in Spark.
         <br/>
         <code>latestFirst</code>: whether to process the latest new files first, useful when there is a large backlog of files (default: false)
         <br/>
-        <code>fileNameOnly</code>: whether to check new files based on only the filename instead of on the full path (default: false). With this set to `true`, the following files would be considered as the same file, because their filenames, "dataset.txt", are the same:
+        <code>fileNameOnly</code>: whether to check new files based on only the filename instead of on the full path (default: false). With this set to <code>true</code>, the following files would be considered as the same file, because their filenames, "dataset.txt", are the same:
         <br/>
         "file:///dataset.txt"<br/>
         "s3://a/dataset.txt"<br/>
@@ -76,7 +76,7 @@ Here are the details of all the sources in Spark.
         <br/>
         <code>ignoredPathSegmentRegex</code>: a Java regular expression matched against each directory and file name during file listing; matching names are treated as hidden and skipped (default: "^[._]", which skips names starting with '_' or '.')
         <br/>
-        <code>maxFileAge</code>: Maximum age of a file that can be found in this directory, before it is ignored. For the first batch all files will be considered valid. If <code>latestFirst</code> is set to `true` and <code>maxFilesPerTrigger</code> or <code>maxBytesPerTrigger</code> is set, then this parameter will be ignored, because old files that are valid, and should be processed, may be ignored. The max age is specified with respect to the timestamp of the latest file, and not the timestamp of the current system.(default: 1 week)
+        <code>maxFileAge</code>: Maximum age of a file that can be found in this directory, before it is ignored. For the first batch all files will be considered valid. If <code>latestFirst</code> is set to <code>true</code> and <code>maxFilesPerTrigger</code> or <code>maxBytesPerTrigger</code> is set, then this parameter will be ignored, because old files that are valid, and should be processed, may be ignored. The max age is specified with respect to the timestamp of the latest file, and not the timestamp of the current system.(default: 1 week)
         <br/>
         <code>maxCachedFiles</code>: maximum number of files to cache to be processed in subsequent batches (default: 10000).  If files are available in the cache, they will be read from first before listing from the input source.
         <br/>
@@ -93,7 +93,7 @@ Here are the details of all the sources in Spark.
         NOTE 3: Both delete and move actions are best effort. Failing to delete or move files will not fail the streaming query. Spark may not clean up some source files in some circumstances - e.g. the application doesn't shut down gracefully, too many files are queued to clean up.
         <br/><br/>
         For file-format-specific options, see the related methods in <code>DataStreamReader</code>
-        (<a href="api/python/reference/pyspark.sql/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader">Python</a>/<a href="api/scala/org/apache/spark/sql/streaming/DataStreamReader.html">Scala</a>/<a href="api/java/org/apache/spark/sql/streaming/DataStreamReader.html">Java</a>).
+        (<a href="../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader">Python</a>/<a href="../api/scala/org/apache/spark/sql/streaming/DataStreamReader.html">Scala</a>/<a href="../api/java/org/apache/spark/sql/streaming/DataStreamReader.html">Java</a>).
         E.g. for "parquet" format options see <code>DataStreamReader.parquet()</code>.
         <br/><br/>
         In addition, there are session configurations that affect certain file-formats. See the <a href="../sql-programming-guide.html">SQL Programming Guide</a> for more details. E.g., for "parquet", see <a href="../sql-data-sources-parquet.html#configuration">Parquet configuration</a> section.
@@ -979,11 +979,6 @@ join in one of two cases:
 - **The table supports both lookups and batch reads.** Spark keeps an ordinary join, unless you add
   the `EXTERNAL_LOOKUP` hint to the lookup side.
 
-External lookup joins are enabled by default. To turn them off, set
-`spark.sql.join.externalLookup.enabled` to `false`. Spark then ignores the `EXTERNAL_LOOKUP` hint
-with a warning and plans an ordinary join, and a query that reads a table that supports only
-lookups fails.
-
 <div class="codetabs">
 
 <div data-lang="python"  markdown="1">
@@ -1369,6 +1364,15 @@ This is similar to the [guarantees provided by watermarking on aggregations](#se
 A watermark delay of "2 hours" guarantees that the engine will never drop any data that is less than
  2 hours delayed. But data delayed by more than 2 hours may or may not get processed.
 
+With watermarks on both inputs and an equality on a watermarked column, the join removes a row of
+an input from its state by that equality alone. If the other input's side of that equality is its
+event-time column, or the end of its window, shifted backward by constants, such as
+`leftTime = rightTime - INTERVAL 10 SECONDS`, a later row of the other input that is within its
+watermark delay can miss a row that the join already removed, so the join loses that match. Such a
+query fails when it starts. To fix it, move the shift to the other side of the equality, as in
+`leftTime + INTERVAL 10 SECONDS = rightTime`. Other forms of that equality are not checked yet
+(see SPARK-62794).
+
 ##### Outer Joins with Watermarking
 While the watermark + event-time constraints is optional for inner joins, for outer joins
 they must be specified. This is because for generating the NULL results in outer join, the
@@ -1376,6 +1380,16 @@ engine must know when an input row is not going to match with anything in the fu
 watermark + event-time constraints must be specified for generating correct results. Therefore,
 a query with outer-join will look quite like the ad-monetization example earlier, except that
 there will be an additional parameter specifying it to be an outer-join.
+
+The watermark that bounds the state of an input whose unmatched rows the join outputs must be the
+other input's. A query fails when it starts in these cases: the join has an equality on a
+watermarked column and the other input has no watermark; the other input's side of the equality
+that the join evicts by is that input's event-time column, or the end of its window, shifted
+backward by constants; or the join has no such equality, and no time range condition bounds the
+input's event-time column by the other input's watermark, as
+`leftTime >= rightTime - INTERVAL 1 HOUR` does. A full outer join needs this for both inputs, so it
+needs watermarks on both. Other forms of the equality are not checked yet (see SPARK-62794), nor
+are the cases that SPARK-62002, SPARK-62883 and SPARK-61990 track.
 
 <div class="codetabs">
 
@@ -1553,8 +1567,8 @@ regarding watermark delays and whether data will be dropped or not.
   <tr>
     <td style="vertical-align: middle;">Full Outer</td>
     <td style="vertical-align: middle;">
-      Conditionally supported, must specify watermark on one side + time constraints for correct
-      results, optionally specify watermark on the other side for all state cleanup
+      Conditionally supported, must specify watermark on both sides + time constraints for
+      correct results
     </td>
   </tr>
   <tr>
@@ -1580,9 +1594,14 @@ Additional details on supported joins:
 
 - Joins can be cascaded, that is, you can do `df1.join(df2, ...).join(df3, ...).join(df4, ....)`.
 
-- As of Spark 2.4, you can use joins only when the query is in Append output mode. Other output modes are not yet supported.
+- Stream-stream inner and left semi joins run in Append and Update output mode, and stream-stream outer joins
+  only in Append output mode. The output mode of a query with a stateful operator after a join must also be one
+  that the join allows: for example, an aggregation after an inner stream-stream join does not run in Complete
+  output mode, and an aggregation after an outer stream-stream join runs only in Append output mode.
 
-- You cannot use mapGroupsWithState and flatMapGroupsWithState before and after joins.
+- Chains of `mapGroupsWithState` and `flatMapGroupsWithState` with joins follow the rules for chains of
+  stateful operations in [Unsupported Operations](#unsupported-operations), including the condition for
+  correct results.
 
 In append output mode, you can construct a query having non-map-like operations e.g. aggregation, deduplication, stream-stream join before/after join.
 
@@ -1773,7 +1792,7 @@ streamingDf
 
 Specifically for streaming, you can deduplicate records in data streams using a unique identifier in the events, within the time range of watermark.
 For example, if you set the delay threshold of watermark as "1 hour", duplicated events which occurred within 1 hour can be correctly deduplicated.
-(For more details, please refer to the API doc of [dropDuplicatesWithinWatermark](/api/scala/org/apache/spark/sql/Dataset.html#dropDuplicatesWithinWatermark():org.apache.spark.sql.Dataset[T]).)
+(For more details, please refer to the API doc of [dropDuplicatesWithinWatermark](../api/scala/org/apache/spark/sql/Dataset.html#dropDuplicatesWithinWatermark():org.apache.spark.sql.Dataset[T]).)
 
 This can be used to deal with use case where event time column cannot be a part of unique identifier, mostly due to the case
 where event times are somehow different for the same records. (E.g. non-idempotent writer where issuing event time happens at write)
@@ -1866,11 +1885,11 @@ this configuration judiciously.
 ### Arbitrary Stateful Operations
 Many usecases require more advanced stateful operations than aggregations. For example, in many usecases, you have to track sessions from data streams of events. For doing such sessionization, you will have to save arbitrary types of data as state, and perform arbitrary operations on the state using the data stream events in every trigger.
 
-Since Spark 2.2, this can be done using the legacy `mapGroupsWithState` and `flatMapGroupsWithState` operators. Both operators allow you to apply user-defined code on grouped Datasets to update user-defined state. For more concrete details, take a look at the API documentation ([Scala](/api/scala/org/apache/spark/sql/streaming/GroupState.html)/[Java](/api/java/org/apache/spark/sql/streaming/GroupState.html)) and the examples ([Scala]({{site.SPARK_GITHUB_URL}}/blob/v{{site.SPARK_VERSION_SHORT}}/examples/src/main/scala/org/apache/spark/examples/sql/streaming/StructuredComplexSessionization.scala)/[Java]({{site.SPARK_GITHUB_URL}}/blob/v{{site.SPARK_VERSION_SHORT}}/examples/src/main/java/org/apache/spark/examples/sql/streaming/JavaStructuredComplexSessionization.java)).
+Since Spark 2.2, this can be done using the legacy `mapGroupsWithState` and `flatMapGroupsWithState` operators. Both operators allow you to apply user-defined code on grouped Datasets to update user-defined state. For more concrete details, take a look at the API documentation ([Scala](../api/scala/org/apache/spark/sql/streaming/GroupState.html)/[Java](../api/java/org/apache/spark/sql/streaming/GroupState.html)) and the examples ([Scala]({{site.SPARK_GITHUB_URL}}/blob/v{{site.SPARK_VERSION_SHORT}}/examples/src/main/scala/org/apache/spark/examples/sql/streaming/StructuredComplexSessionization.scala)/[Java]({{site.SPARK_GITHUB_URL}}/blob/v{{site.SPARK_VERSION_SHORT}}/examples/src/main/java/org/apache/spark/examples/sql/streaming/JavaStructuredComplexSessionization.java)).
 
 Since the Spark 4.0 release, users are encouraged to use the new `transformWithState` operator to build their complex stateful applications. For more details, please refer to the in-depth documentation [here](./structured-streaming-transform-with-state.html).
 
-Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. For example, in Update mode Spark doesn't expect that the state function will emit rows which are older than current watermark plus allowed late record delay, whereas in Append mode the state function can emit these rows.
+Though Spark cannot check and force it, the state function should be implemented with respect to the semantics of the output mode. What a stateful operator after a state function gets, and when its results are correct, is described in [Unsupported Operations](#unsupported-operations). `transformWithState` with an event time column fails the query when its function emits a row older than the watermark.
 
 ### Unsupported Operations
 There are a few DataFrame/Dataset operations that are not supported with streaming DataFrames/Datasets.
@@ -1878,7 +1897,10 @@ Some of them are as follows.
 
 - Limit and take the first N rows are not supported on streaming Datasets.
 
-- Distinct operations on streaming Datasets are not supported.
+- Distinct aggregations, such as `count(DISTINCT ...)`, are not supported on streaming Datasets.
+  Use `approx_count_distinct()` instead. Removing duplicate rows with `distinct()`,
+  `dropDuplicates()` or SQL `SELECT DISTINCT` is supported. For SQL `SELECT DISTINCT`, see also the
+  chains of stateful operations below.
 
 - Sorting operations are supported on streaming Datasets only after an aggregation and in Complete Output Mode.
 
@@ -1886,8 +1908,74 @@ Some of them are as follows.
   <a href="#support-matrix-for-joins-in-streaming-queries">support matrix in the Join Operations section</a>
   for more details.
 
-- Chaining multiple stateful operations on streaming Datasets is not supported with Update and Complete mode.
-  - In addition, mapGroupsWithState/flatMapGroupsWithState operation followed by other stateful operation is not supported in Append mode.
+- Some chains of stateful operations on streaming Datasets are not supported; the cases are
+  listed below. Many other chains are supported, subject to the output mode rules of each
+  operator, such as a time window aggregation over another time window aggregation in Append
+  output mode. A query with one of the first two cases below fails at start, because it can return
+  wrong results. For the fixes, see the entry for
+  [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) in the
+  [Structured Streaming migration guide](./ss-migration-guide.html#upgrading-from-structured-streaming-45-to-50).
+  In those two cases, a `dropDuplicates` whose columns do not include the event time column does
+  not count as the later stateful operator.
+
+  A stateful operator after `mapGroupsWithState`, `flatMapGroupsWithState` or
+  `applyInPandasWithState` without an event time timeout is not rejected for that reason, but its
+  results are correct only when each row that the state function emits is a new row, never an
+  update of a row that it emitted in an earlier trigger, and never has an event time older than
+  the watermark. For example, `mapGroupsWithState` without a timeout followed by
+  `groupBy("k").count()` in Update mode counts a key once for each trigger in which the function
+  emits a row for it, so a key with data in three triggers is counted 1, 2 and then 3, without an
+  error.
+  - A stateful operator is not supported after a streaming aggregation, SQL `SELECT DISTINCT` or
+    SQL `UNION` (without `ALL`) in Update or Complete output mode. These operators emit rows again
+    in later triggers, which the downstream operator takes as new rows.
+  - A stateful operator is not supported after `flatMapGroupsWithState`, `mapGroupsWithState` or
+    `applyInPandasWithState` with an event time timeout, in any output mode. Its function can emit
+    rows older than the watermark, or a row for a key again in a later trigger, which the downstream
+    operator can drop as late or take as new rows.
+  - An operator that drops late rows, such as an aggregation or a deduplication, is not supported
+    after a stream-stream join when its event time can come from an input of the join that has a
+    watermark but no state cutoff on that event time: no watermark in the join keys and no time
+    range that bounds the event time of the input by the other input's watermark. That includes a
+    time range that bounds the input only through another TIMESTAMP column, or through one of its
+    columns cast to TIMESTAMP, by which the join then evicts it (as
+    `rightTime BETWEEN leftTime AND CAST(leftDate AS TIMESTAMP)` bounds the left input), and one
+    that bounds it only through a numeric column, a cast from STRING, FLOAT, DOUBLE or VARIANT outside TRY mode, or
+    arithmetic inside a cast, by which the join does not evict it. The join can emit old rows of
+    that input, which the operator would drop as late. An input that has its event time only
+    inside a struct, array or map column counts as having no cutoff. Add a watermark in the join
+    keys or a time range on the event time of that input, as a top-level column. With a watermark
+    in the join keys, the query is not rejected: when the input's side of the key is its
+    event-time column plus one constant that moves it forward, the join's output watermark
+    accounts for the shift, and other keys, including a key column that the input computes from
+    its event time, are not checked yet (see
+    [SPARK-62766](https://issues.apache.org/jira/browse/SPARK-62766)). The exception is a left
+    input that the join evicts by the right input's watermarked key at another position than the
+    left input's watermarked key. It passes when its side of that key is a watermarked column of
+    it, such as its event time or window, or its event time shifted by one day-time interval,
+    calendar interval without months or `timestampadd` in a unit up to `HOUR` that never moves it
+    forward, or that moves it forward, as the join's output watermark accounts for such a shift.
+    Any other side of that key, such as a shift by months or by `timestampadd` in `DAY` or a longer
+    unit, or an expression that can take another column, such as `coalesce(lc, lt)`, fails; move
+    the right input's watermark to its side of the equality on which the left input's watermark is
+    set. A query restarted from a checkpoint written before Spark 4.5 keeps the earlier output
+    watermark for a key that is the input's event-time column plus one constant that moves it
+    forward, so Spark logs a warning for it that names the input and the key; starting the query
+    from a new checkpoint location fixes it. Nor is an input whose event time reaches the later operator only through an
+    operator that computes it, such as a typed map or mapInPandas, through a value computed from
+    columns of both inputs of the join, such as `least(leftTime, rightTime)` or a struct of both
+    inputs' columns, or through a stateful operator that does not drop late rows by it, such as
+    transformWithState or flatMapGroupsWithState without an event-time timeout (see
+    [SPARK-62802](https://issues.apache.org/jira/browse/SPARK-62802)).
+  - Some combinations of `mapGroupsWithState`, `flatMapGroupsWithState` and
+    `applyInPandasWithState` are not supported, whatever their timeouts: more than one
+    `mapGroupsWithState`, `mapGroupsWithState` together with `flatMapGroupsWithState`, more than
+    one `applyInPandasWithState`, and more than one `flatMapGroupsWithState` unless all of them are
+    in Append mode and the query runs in Append output mode. In a query with a streaming
+    aggregation, also SQL `SELECT DISTINCT` or SQL `UNION` (without `ALL`), `flatMapGroupsWithState`
+    and `applyInPandasWithState` are not supported in Update mode, and `applyInPandasWithState` is
+    not supported after a streaming aggregation. A query with one of these combinations fails at
+    start.
   - A known workaround is to split your streaming query into multiple queries having a single stateful operation per each query,
     and ensure end-to-end exactly once per query. Ensuring end-to-end exactly once for the last query is optional.
 
@@ -2101,7 +2189,7 @@ NOTE: this data source is currently marked as experimental - source options and 
 
 ## Starting Streaming Queries
 Once you have defined the final result DataFrame/Dataset, all that is left is for you to start the streaming computation. To do that, you have to use the `DataStreamWriter`
-([Python](/api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter)/[Scala](/api/scala/org/apache/spark/sql/streaming/DataStreamWriter.html)/[Java](/api/java/org/apache/spark/sql/streaming/DataStreamWriter.html) docs)
+([Python](../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter)/[Scala](../api/scala/org/apache/spark/sql/streaming/DataStreamWriter.html)/[Java](../api/java/org/apache/spark/sql/streaming/DataStreamWriter.html) docs)
 returned through `Dataset.writeStream()`. You will have to specify one or more of the following in this interface.
 
 - *Details of the output sink:* Data format, location, etc.
@@ -2176,15 +2264,20 @@ Here is the compatibility matrix.
     <td colspan="2" style="vertical-align: middle;">Queries with <code>mapGroupsWithState</code></td>
     <td style="vertical-align: middle;">Update</td>
     <td style="vertical-align: middle;">
-      Aggregations not allowed in a query with <code>mapGroupsWithState</code>.
+      An aggregation after <code>mapGroupsWithState</code> is not allowed with an event time timeout.
+      Without one, Spark accepts it, and the results are correct only under the condition in
+      <a href="#unsupported-operations">Unsupported Operations</a>.
     </td>
   </tr>
   <tr>
     <td rowspan="2" style="vertical-align: middle;">Queries with <code>flatMapGroupsWithState</code></td>
     <td style="vertical-align: middle;">Append operation mode</td>
-    <td style="vertical-align: middle;">Append</td>
+    <td style="vertical-align: middle;">Append, or the modes of a later aggregation</td>
     <td style="vertical-align: middle;">
-      Aggregations are allowed after <code>flatMapGroupsWithState</code>.
+      An aggregation after <code>flatMapGroupsWithState</code> is not allowed with an event time
+      timeout. Without one, Spark accepts it in an output mode that the aggregation supports, and
+      the results are correct only under the condition in
+      <a href="#unsupported-operations">Unsupported Operations</a>.
     </td>
   </tr>
   <tr>
@@ -2196,9 +2289,10 @@ Here is the compatibility matrix.
   </tr>
   <tr>
       <td colspan="2" style="vertical-align: middle;">Queries with <code>joins</code></td>
-      <td style="vertical-align: middle;">Append</td>
+      <td style="vertical-align: middle;">Append, Update</td>
       <td style="vertical-align: middle;">
-        Update and Complete mode not supported yet. See the
+        Stream-stream joins do not support Complete mode, and stream-stream outer joins support only
+        Append mode. A stream-static join supports Complete mode only with an aggregation. See the
         <a href="#support-matrix-for-joins-in-streaming-queries">support matrix in the Join Operations section</a>
          for more details on what types of joins are supported.
       </td>
@@ -2295,7 +2389,7 @@ Here are the details of all the sinks in Spark.
         By default it's disabled.
         <br/><br/>
         For file-format-specific options, see the related methods in DataFrameWriter
-        (<a href="api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter">Python</a>/<a href="api/scala/org/apache/spark/sql/DataFrameWriter.html">Scala</a>/<a href="api/java/org/apache/spark/sql/DataFrameWriter.html">Java</a>).
+        (<a href="../api/python/reference/pyspark.sql/api/pyspark.sql.DataFrameWriter.html#pyspark.sql.DataFrameWriter">Python</a>/<a href="../api/scala/org/apache/spark/sql/DataFrameWriter.html">Scala</a>/<a href="../api/java/org/apache/spark/sql/DataFrameWriter.html">Java</a>).
         E.g. for "parquet" format options see <code>DataFrameWriter.parquet()</code>
     </td>
     <td>Yes (exactly-once)</td>
@@ -2625,7 +2719,7 @@ query = streamingDF.writeStream.foreach(ForeachWriter()).start()
 
 <div data-lang="scala"  markdown="1">
 
-In Scala, you have to extend the class `ForeachWriter` ([docs](/api/scala/org/apache/spark/sql/ForeachWriter.html)).
+In Scala, you have to extend the class `ForeachWriter` ([docs](../api/scala/org/apache/spark/sql/ForeachWriter.html)).
 
 {% highlight scala %}
 streamingDatasetOfString.writeStream.foreach(
@@ -2650,7 +2744,7 @@ streamingDatasetOfString.writeStream.foreach(
 
 <div data-lang="java"  markdown="1">
 
-In Java, you have to extend the class `ForeachWriter` ([docs](/api/java/org/apache/spark/sql/ForeachWriter.html)).
+In Java, you have to extend the class `ForeachWriter` ([docs](../api/java/org/apache/spark/sql/ForeachWriter.html)).
 {% highlight java %}
 streamingDatasetOfString.writeStream().foreach(
   new ForeachWriter<String>() {
@@ -2816,7 +2910,7 @@ spark.read().table("newTable").show();
 
 </div>
 
-For more details, please check the docs for DataStreamReader ([Python](/api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader)/[Scala](/api/scala/org/apache/spark/sql/streaming/DataStreamReader.html)/[Java](/api/java/org/apache/spark/sql/streaming/DataStreamReader.html) docs) and DataStreamWriter ([Python](/api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter)/[Scala](/api/scala/org/apache/spark/sql/streaming/DataStreamWriter.html)/[Java](/api/java/org/apache/spark/sql/streaming/DataStreamWriter.html) docs).
+For more details, please check the docs for DataStreamReader ([Python](../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamReader.html#pyspark.sql.streaming.DataStreamReader)/[Scala](../api/scala/org/apache/spark/sql/streaming/DataStreamReader.html)/[Java](../api/java/org/apache/spark/sql/streaming/DataStreamReader.html) docs) and DataStreamWriter ([Python](../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.DataStreamWriter.html#pyspark.sql.streaming.DataStreamWriter)/[Scala](../api/scala/org/apache/spark/sql/streaming/DataStreamWriter.html)/[Java](../api/java/org/apache/spark/sql/streaming/DataStreamWriter.html) docs).
 
 #### Triggers
 The trigger settings of a streaming query define the timing of streaming data processing, whether
@@ -3105,7 +3199,7 @@ query.lastProgress();    // the most recent progress update of this streaming qu
 </div>
 
 You can start any number of queries in a single SparkSession. They will all be running concurrently sharing the cluster resources. You can use `sparkSession.streams()` to get the `StreamingQueryManager`
-([Python](/api/python/reference/pyspark.ss/api/pyspark.sql.streaming.StreamingQueryManager.html#pyspark.sql.streaming.StreamingQueryManager)/[Scala](/api/scala/org/apache/spark/sql/streaming/StreamingQueryManager.html)/[Java](/api/java/org/apache/spark/sql/streaming/StreamingQueryManager.html) docs)
+([Python](../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.StreamingQueryManager.html#pyspark.sql.streaming.StreamingQueryManager)/[Scala](../api/scala/org/apache/spark/sql/streaming/StreamingQueryManager.html)/[Java](../api/java/org/apache/spark/sql/streaming/StreamingQueryManager.html) docs)
 that can be used to manage the currently active queries.
 
 <div class="codetabs">
@@ -3163,16 +3257,16 @@ There are multiple ways to monitor active streaming queries. You can either push
 You can directly get the current status and metrics of an active query using
 `streamingQuery.lastProgress()` and `streamingQuery.status()`.
 `lastProgress()` returns a `StreamingQueryProgress` object
-in [Scala](/api/scala/org/apache/spark/sql/streaming/StreamingQueryProgress.html)
-and [Java](/api/java/org/apache/spark/sql/streaming/StreamingQueryProgress.html)
+in [Scala](../api/scala/org/apache/spark/sql/streaming/StreamingQueryProgress.html)
+and [Java](../api/java/org/apache/spark/sql/streaming/StreamingQueryProgress.html)
 and a dictionary with the same fields in Python. It has all the information about
 the progress made in the last trigger of the stream - what data was processed,
 what were the processing rates, latencies, etc. There is also
 `streamingQuery.recentProgress` which returns an array of last few progresses.
 
 In addition, `streamingQuery.status()` returns a `StreamingQueryStatus` object
-in [Scala](/api/scala/org/apache/spark/sql/streaming/StreamingQueryStatus.html)
-and [Java](/api/java/org/apache/spark/sql/streaming/StreamingQueryStatus.html)
+in [Scala](../api/scala/org/apache/spark/sql/streaming/StreamingQueryStatus.html)
+and [Java](../api/java/org/apache/spark/sql/streaming/StreamingQueryStatus.html)
 and a dictionary with the same fields in Python. It gives information about
 what the query is immediately doing - is a trigger active, is data being processed, etc.
 
@@ -3344,7 +3438,7 @@ System.out.println(query.status());
 
 You can also asynchronously monitor all queries associated with a
 `SparkSession` by attaching a `StreamingQueryListener`
-([Python](/api/python/reference/pyspark.ss/api/pyspark.sql.streaming.StreamingQueryListener.html)/[Scala](/api/scala/org/apache/spark/sql/streaming/StreamingQueryListener.html)/[Java](/api/java/org/apache/spark/sql/streaming/StreamingQueryListener.html) docs).
+([Python](../api/python/reference/pyspark.ss/api/pyspark.sql.streaming.StreamingQueryListener.html)/[Scala](../api/scala/org/apache/spark/sql/streaming/StreamingQueryListener.html)/[Java](../api/java/org/apache/spark/sql/streaming/StreamingQueryListener.html) docs).
 Once you attach your custom `StreamingQueryListener` object with
 `sparkSession.streams.addListener()`, you will get callbacks when a query is started and
 stopped and when there is progress made in an active query. Here is an example,

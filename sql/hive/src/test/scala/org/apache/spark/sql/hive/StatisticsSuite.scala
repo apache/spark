@@ -113,34 +113,38 @@ class StatisticsSuite extends StatisticsCollectionTestBase with TestHiveSingleto
   }
 
   test("Hive serde table with incorrect statistics") {
-    withTempDir { tempDir =>
-      withTable("t1") {
-        spark.range(5).write.mode(SaveMode.Overwrite).parquet(tempDir.getCanonicalPath)
-        val dataSize = getDataSize(tempDir)
-        spark.sql(
-          s"""
-             |CREATE EXTERNAL TABLE t1(id BIGINT)
-             |ROW FORMAT SERDE 'org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe'
-             |STORED AS
-             |  INPUTFORMAT 'org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat'
-             |  OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat'
-             |LOCATION '${tempDir.getCanonicalPath}'
-             |TBLPROPERTIES (
-             |'rawDataSize'='-1', 'numFiles'='0', 'totalSize'='0',
-             |'COLUMN_STATS_ACCURATE'='false', 'numRows'='-1'
-             |)""".stripMargin)
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTempDir { tempDir =>
+        withTable("t1") {
+          spark.range(5).write.mode(SaveMode.Overwrite).parquet(tempDir.getCanonicalPath)
+          val dataSize = getDataSize(tempDir)
+          spark.sql(
+            s"""
+               |CREATE EXTERNAL TABLE t1(id BIGINT)
+               |ROW FORMAT SERDE 'org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe'
+               |STORED AS
+               |  INPUTFORMAT 'org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat'
+               |  OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat'
+               |LOCATION '${tempDir.getCanonicalPath}'
+               |TBLPROPERTIES (
+               |'rawDataSize'='-1', 'numFiles'='0', 'totalSize'='0',
+               |'COLUMN_STATS_ACCURATE'='false', 'numRows'='-1'
+               |)""".stripMargin)
 
-        spark.sql("REFRESH TABLE t1")
-        // After SPARK-28573, sizeInBytes should be equal to dataSize.
-        val relation1 = spark.table("t1").queryExecution.analyzed.children.head
-        assert(relation1.stats.sizeInBytes === dataSize)
+          spark.sql("REFRESH TABLE t1")
+          // After SPARK-28573, sizeInBytes should be equal to dataSize.
+          val relation1 = spark.table("t1").queryExecution.analyzed.children.head
+          assert(relation1.stats.sizeInBytes === dataSize)
 
-        spark.sql("REFRESH TABLE t1")
-        // After SPARK-19678 and enable ENABLE_FALL_BACK_TO_HDFS_FOR_STATS,
-        // sizeInBytes should be equal to dataSize.
-        withSQLConf(SQLConf.ENABLE_FALL_BACK_TO_HDFS_FOR_STATS.key -> "true") {
-          val relation2 = spark.table("t1").queryExecution.analyzed.children.head
-          assert(relation2.stats.sizeInBytes === dataSize)
+          spark.sql("REFRESH TABLE t1")
+          // After SPARK-19678 and enable ENABLE_FALL_BACK_TO_HDFS_FOR_STATS,
+          // sizeInBytes should be equal to dataSize.
+          withSQLConf(SQLConf.ENABLE_FALL_BACK_TO_HDFS_FOR_STATS.key -> "true") {
+            val relation2 = spark.table("t1").queryExecution.analyzed.children.head
+            assert(relation2.stats.sizeInBytes === dataSize)
+          }
         }
       }
     }
@@ -1537,32 +1541,36 @@ class StatisticsSuite extends StatisticsCollectionTestBase with TestHiveSingleto
   }
 
   test("SPARK-28518 fix getDataSize refer to ChecksumFileSystem#isChecksumFile") {
-    withTempDir { tempDir =>
-      withTable("t1") {
-        spark.range(5).write.mode(SaveMode.Overwrite).parquet(tempDir.getCanonicalPath)
-        Utils.tryWithResource(new PrintWriter(new File(s"$tempDir/temp.crc"))) { writer =>
-          writer.write("1,2")
-        }
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTempDir { tempDir =>
+        withTable("t1") {
+          spark.range(5).write.mode(SaveMode.Overwrite).parquet(tempDir.getCanonicalPath)
+          Utils.tryWithResource(new PrintWriter(new File(s"$tempDir/temp.crc"))) { writer =>
+            writer.write("1,2")
+          }
 
-        spark.sql(
-          s"""
-             |CREATE EXTERNAL TABLE t1(id BIGINT)
-             |STORED AS parquet
-             |LOCATION '${tempDir.getCanonicalPath}'
-             |TBLPROPERTIES (
-             |'rawDataSize'='-1', 'numFiles'='0', 'totalSize'='0',
-             |'COLUMN_STATS_ACCURATE'='false', 'numRows'='-1'
-             |)""".stripMargin)
+          spark.sql(
+            s"""
+               |CREATE EXTERNAL TABLE t1(id BIGINT)
+               |STORED AS parquet
+               |LOCATION '${tempDir.getCanonicalPath}'
+               |TBLPROPERTIES (
+               |'rawDataSize'='-1', 'numFiles'='0', 'totalSize'='0',
+               |'COLUMN_STATS_ACCURATE'='false', 'numRows'='-1'
+               |)""".stripMargin)
 
-        spark.sql("REFRESH TABLE t1")
-        val relation1 = spark.table("t1").queryExecution.analyzed.children.head
-        // After SPARK-28573, sizeInBytes should be the actual size.
-        assert(relation1.stats.sizeInBytes === getDataSize(tempDir))
+          spark.sql("REFRESH TABLE t1")
+          val relation1 = spark.table("t1").queryExecution.analyzed.children.head
+          // After SPARK-28573, sizeInBytes should be the actual size.
+          assert(relation1.stats.sizeInBytes === getDataSize(tempDir))
 
-        spark.sql("REFRESH TABLE t1")
-        withSQLConf(SQLConf.ENABLE_FALL_BACK_TO_HDFS_FOR_STATS.key -> "true") {
-          val relation2 = spark.table("t1").queryExecution.analyzed.children.head
-          assert(relation2.stats.sizeInBytes === getDataSize(tempDir))
+          spark.sql("REFRESH TABLE t1")
+          withSQLConf(SQLConf.ENABLE_FALL_BACK_TO_HDFS_FOR_STATS.key -> "true") {
+            val relation2 = spark.table("t1").queryExecution.analyzed.children.head
+            assert(relation2.stats.sizeInBytes === getDataSize(tempDir))
+          }
         }
       }
     }

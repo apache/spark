@@ -190,10 +190,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "column" : "s.a",
-    "command" : "DESC TABLE COLUMN"
+    "columnName" : "`s`.`a`"
   }
 }
 
@@ -205,10 +205,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "column" : "s.a",
-    "command" : "DESC TABLE COLUMN"
+    "columnName" : "`s`.`a`"
   }
 }
 
@@ -305,10 +305,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "column" : "s.a",
-    "command" : "DESC TABLE COLUMN"
+    "columnName" : "`s`.`a`"
   }
 }
 
@@ -373,10 +373,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "column" : "s.a",
-    "command" : "DESC TABLE COLUMN"
+    "columnName" : "`s`.`a`"
   }
 }
 
@@ -458,10 +458,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "column" : "s.a",
-    "command" : "DESC TABLE COLUMN"
+    "columnName" : "`s`.`a`"
   }
 }
 
@@ -696,10 +696,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1060",
+  "errorClass" : "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "column" : "s.a",
-    "command" : "DESC TABLE COLUMN"
+    "columnName" : "`s`.`a`"
   }
 }
 

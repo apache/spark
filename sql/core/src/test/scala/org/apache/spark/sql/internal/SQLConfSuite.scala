@@ -23,7 +23,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SPARK_DOC_ROOT, SparkIllegalArgumentException, SparkNoSuchElementException}
-import org.apache.spark.internal.config.{ConfigBuilder, ConfigEntry}
+import org.apache.spark.internal.config.{ConfigBindingPolicy, ConfigBuilder, ConfigEntry}
 import org.apache.spark.network.util.ByteUnit
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -182,6 +182,25 @@ class SQLConfSuite extends SharedSparkSession {
     } finally {
       sql(s"set ${SQLConf.OPTIMIZER_MAX_ITERATIONS.key}=$original")
     }
+  }
+
+  test("SPARK-62151: OBJECT type is disabled by default") {
+    val config = SQLConf.OBJECT_TYPE_ENABLED
+    assert(config.key === "spark.sql.objectType.enabled")
+    assert(SQLConf.getConfigEntry(config.key) === config)
+    assert(!config.isPublic)
+    assert(config.defaultValue === Some(false))
+    assert(config.bindingPolicy === Some(ConfigBindingPolicy.SESSION))
+
+    sqlConf.clear()
+    assert(sqlConf.getConf(config) === false)
+    withSQLConf(config.key -> "true") {
+      assert(sqlConf.getConf(config) === true)
+    }
+    withSQLConf(config.key -> "false") {
+      assert(sqlConf.getConf(config) === false)
+    }
+    assert(sqlConf.getConf(config) === false)
   }
 
   test("proto-backed config - OPTIMIZER_MAX_ITERATIONS") {
@@ -361,7 +380,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.REQUIREMENT",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "-1024b",
         "confRequirement" -> "advisoryPartitionSizeInBytes must be positive")
     )
@@ -374,7 +393,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "90000000000g",
         "confType" -> s"bytes in ${ByteUnit.BYTE}")
     )
@@ -386,7 +405,7 @@ class SQLConfSuite extends SharedSparkSession {
       },
       condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
       parameters = Map(
-        "confName" -> "spark.sql.adaptive.shuffle.targetPostShuffleInputSize",
+        "confName" -> "spark.sql.adaptive.advisoryPartitionSizeInBytes",
         "confValue" -> "-90000000000g",
         "confType" -> s"bytes in ${ByteUnit.BYTE}")
     )
@@ -693,8 +712,8 @@ class SQLConfSuite extends SharedSparkSession {
       val e = intercept[IllegalArgumentException] {
         withSQLConf(key -> value) {}
       }
-      // The value is checked by the fallback, so the error names its key.
-      assert(e.getMessage.contains(PYTHON_WORKER_IDLE_TIMEOUT_SECONDS.key))
+      // The value is checked by the fallback, but the error names the key that was set.
+      assert(e.getMessage.contains(key))
       assert(e.getMessage.contains(s"at most $maxSeconds seconds"))
     }
   }
@@ -719,20 +738,20 @@ class SQLConfSuite extends SharedSparkSession {
         }
     }
     // The per-partition confs fall back to two of them, and so does their check. The error names
-    // the key of the fallback.
+    // the key that was set.
     Seq(
       SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_EXPECTED_NUM_ITEMS ->
-        (SQLConf.RUNTIME_BLOOM_FILTER_EXPECTED_NUM_ITEMS, "The expected number of items"),
+        "The expected number of items",
       SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_NUM_BITS ->
-        (SQLConf.RUNTIME_BLOOM_FILTER_NUM_BITS, "The number of bits")).foreach {
-      case (entry, (fallback, name)) =>
+        "The number of bits").foreach {
+      case (entry, name) =>
         checkError(
           exception = intercept[SparkIllegalArgumentException] {
             sql(s"SET ${entry.key}=0")
           },
           condition = "INVALID_CONF_VALUE.REQUIREMENT",
           parameters = Map(
-            "confName" -> fallback.key,
+            "confName" -> entry.key,
             "confValue" -> "0",
             "confRequirement" -> s"$name must be positive."))
     }

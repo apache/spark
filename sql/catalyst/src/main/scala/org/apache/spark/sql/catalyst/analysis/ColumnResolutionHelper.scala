@@ -305,34 +305,47 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     }
   }
 
-  // Resolves `UnresolvedAttribute` to `OuterReference`.
-  protected def resolveOuterRef(e: Expression): Expression = {
+  // Resolves `UnresolvedAttribute` to `OuterReference`, except for the ones for which `skip`
+  // returns true.
+  protected def resolveOuterRef(
+      e: Expression,
+      skip: UnresolvedAttribute => Boolean = _ => false): Expression = {
     val outerPlan = AnalysisContext.get.outerPlan
     if (outerPlan.isEmpty) return e
 
-    def resolve(nameParts: Seq[String]): Option[Expression] = try {
-      val resolved = ColumnResolutionHelper.outerReferenceSources(outerPlan.get).iterator
-        .flatMap(_.resolveChildren(nameParts, conf.resolver))
-        .nextOption()
-      outerPlan.get match {
-        case UnresolvedHaving(_, _: Aggregate) =>
-          resolved.map {
-            case alias: Alias =>
-              wrapOuterReference(alias.child)
-            case other => wrapOuterReference(other)
-          }
-        case _ =>
-          resolved.map(wrapOuterReference)
-      }
-    } catch {
+    def tryResolve(f: => Option[NamedExpression]): Option[NamedExpression] = try f catch {
       case ae: AnalysisException =>
         logDebug(ae.getMessage)
         None
     }
 
+    def resolve(nameParts: Seq[String]): Option[Expression] = {
+      val sources = ColumnResolutionHelper.outerReferenceSources(outerPlan.get)
+      val resolved =
+        if (conf.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES)) {
+          tryResolve(sources.iterator.flatMap(_.resolveChildren(nameParts, conf.resolver))
+            .nextOption())
+        } else {
+          // A name that fails to resolve against one source, e.g. because it is ambiguous among
+          // the input of an aggregate, can still resolve against the next one, e.g. a selected
+          // column.
+          sources.iterator.flatMap(s => tryResolve(s.resolveChildren(nameParts, conf.resolver)))
+            .nextOption()
+        }
+      if (ColumnResolutionHelper.aggregateOfOuterPlan(outerPlan.get).isDefined) {
+        resolved.map {
+          case alias: Alias =>
+            wrapOuterReference(alias.child)
+          case other => wrapOuterReference(other)
+        }
+      } else {
+        resolved.map(wrapOuterReference)
+      }
+    }
+
     e.transformWithPruning(
       _.containsAnyPattern(UNRESOLVED_ATTRIBUTE, TEMP_RESOLVED_COLUMN)) {
-      case u: UnresolvedAttribute =>
+      case u: UnresolvedAttribute if !skip(u) =>
         resolve(u.nameParts).getOrElse(u)
       // Re-resolves `TempResolvedColumn` as outer references if it has tried to be resolved with
       // Aggregate but failed.
@@ -341,8 +354,10 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     }
   }
 
-  // Resolves `UnresolvedAttribute` to its value.
-  protected def resolveVariables(e: Expression): Expression = {
+  // Resolves `UnresolvedAttribute` to its value, except for the ones for which `skip` returns true.
+  protected def resolveVariables(
+      e: Expression,
+      skip: UnresolvedAttribute => Boolean = _ => false): Expression = {
     val variableResolution =
       new VariableResolution(catalogManager.tempVariableManager, catalogManager)
 
@@ -360,7 +375,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     def innerResolve(e: Expression, isTopLevel: Boolean): Expression = withOrigin(e.origin) {
       if (e.resolved || !e.containsAnyPattern(UNRESOLVED_ATTRIBUTE, TEMP_RESOLVED_COLUMN)) return e
       val resolved = e match {
-        case u @ UnresolvedAttribute(nameParts) =>
+        case u @ UnresolvedAttribute(nameParts) if !skip(u) =>
           val result = withPosition(u) {
             resolve(nameParts, OptionalReferences.optionalNamePartIndices(u)).getOrElse(u) match {
               // We trim unnecessary alias here. Note that, we cannot trim the alias at top-level,
@@ -375,6 +390,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         case t: TempResolvedColumn if t.hasTried => withPosition(t) {
           resolve(t.nameParts, OptionalReferences.optionalNamePartIndices(t)).getOrElse(t) match {
             case _: UnresolvedAttribute => t
+            case Alias(child, _) if !isTopLevel && !keepInputColumnCoercionOnReResolution => child
             case other => other
           }
         }
@@ -396,7 +412,7 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   // "Column c2 not found".
   protected def resolveColWithAgg(e: Expression, plan: LogicalPlan): Expression = plan match {
     case agg: Aggregate =>
-      e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
+      val resolved = e.transformWithPruning(_.containsAnyPattern(UNRESOLVED_ATTRIBUTE)) {
         case u: UnresolvedAttribute =>
           try {
             agg.child.resolve(u.nameParts, conf.resolver).map({
@@ -409,7 +425,31 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
               u
           }
       }
+      if (!(resolved eq e) && !keepInputColumnCoercionOnReResolution) {
+        resolved match {
+          case sortOrder: SortOrder => rememberBeforeTypeCoercion(sortOrder.child)
+          case other => rememberBeforeTypeCoercion(other)
+        }
+      }
+      resolved
     case _ => e
+  }
+
+  protected def keepInputColumnCoercionOnReResolution: Boolean =
+    conf.getConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION)
+
+  // Sets `TempResolvedColumn.beforeTypeCoercion` of the new columns in `host`. It is kept on the
+  // columns, as rules replace the nodes above them. Nothing is recorded while `host` holds a
+  // parameter marker: `BindParameters` binds it once, so going back to `host` would leave it
+  // unbound.
+  private def rememberBeforeTypeCoercion(host: Expression): Unit = {
+    if (!host.containsPattern(PARAMETER)) {
+      host.foreach {
+        case t: TempResolvedColumn if t.beforeTypeCoercion.isEmpty =>
+          t.beforeTypeCoercion = Some(TempResolvedColumnBeforeTypeCoercion(host, t))
+        case _ =>
+      }
+    }
   }
 
   protected def resolveLateralColumnAlias(selectList: Seq[Expression]): Seq[Expression] = {
@@ -569,6 +609,130 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    */
   protected def resolveColsLastResort(e: Expression): Expression = {
     resolveVariables(resolveOuterRef(e))
+  }
+
+  /**
+   * Applies [[resolveColsLastResort]] to the SELECT list of a `Project`, but keeps the columns
+   * that reference the output of a preceding generator in the same SELECT list unresolved, such
+   * as `tag` in `SELECT explode(tags) AS tag, upper(tag)`, or `col` in
+   * `SELECT explode(tags), upper(col)`. The rule `ExtractGenerator` will pull the generator out
+   * into a `Generate` node below the `Project`, and then these columns are resolved to the
+   * generator output.
+   *
+   * The aggregate expressions of an `Aggregate` do not use this. `ExtractGenerator` keeps the
+   * other aggregate expressions in the `Aggregate` below the generator, so they can never
+   * reference the generator output, and a column there keeps its usual last-resort resolution,
+   * such as to a SQL variable of the same name.
+   *
+   * This follows the lateral column alias rule: the output of a generator has higher priority
+   * than outer references and SQL variables only for the SELECT items after the generator. A
+   * reference that comes before the generator, or in the arguments of the generator, keeps its
+   * current resolution.
+   *
+   * The output names of a generator are its alias names, or the field names of its element schema
+   * if it has no alias. As this runs before the rule `ResolveFunctions` in an analyzer iteration,
+   * the function call of a generator is not resolved yet in the first iteration, and a call to a
+   * built-in generator function is recognized by its name. If such a call has no alias, its
+   * output names are not known until it is resolved, so all the columns after it are kept
+   * unresolved in this iteration.
+   *
+   * TODO: A generator call that [[isBuiltinGeneratorCall]] can not recognize, such as a call to a
+   * temporary or persistent function, or a call with a qualified function name, is protected
+   * before it is resolved only through its alias names. A multi-alias is always protected by
+   * `generatorOutputNames`, and a single alias only by the lateral column alias resolution, while
+   * `spark.sql.lateralColumnAlias.enableImplicitResolution` is true. Without an alias, the
+   * references to its output names can still be resolved as outer references or SQL variables in
+   * the first analyzer iteration.
+   */
+  protected def resolveSelectListColsLastResort(selectList: Seq[Expression]): Seq[Expression] = {
+    if (!conf.getConf(SQLConf.PREFER_GENERATOR_ALIAS_OVER_OUTER_REFERENCE_AND_VARIABLE)) {
+      return selectList.map(resolveColsLastResort)
+    }
+    val resolver = conf.resolver
+    // The output names of the generators before the current SELECT item, or `None` if one of
+    // these generators has output names that are not known yet.
+    var precedingGeneratorOutputNames: Option[Seq[String]] = Some(Nil)
+    // Whether a column may reference the output of a generator before the current SELECT item.
+    // It is only rebuilt when a SELECT item changes `precedingGeneratorOutputNames`.
+    var isPrecedingGeneratorOutputRef: Option[UnresolvedAttribute => Boolean] = None
+    selectList.map { e =>
+      val result = isPrecedingGeneratorOutputRef match {
+        case Some(isRef) => resolveVariables(resolveOuterRef(e, isRef), isRef)
+        case None => resolveColsLastResort(e)
+      }
+      (precedingGeneratorOutputNames, generatorOutputNames(e)) match {
+        case (Some(precedingNames), Some(names)) if names.nonEmpty =>
+          val allNames = precedingNames ++ names
+          precedingGeneratorOutputNames = Some(allNames)
+          // Like lateral column alias, only the first name part is used to look up the generator
+          // output, as the generator output does not have qualifiers.
+          isPrecedingGeneratorOutputRef =
+            Some(u => allNames.exists(name => resolver(name, u.nameParts.head)))
+        case (Some(_), None) =>
+          // Any column may reference the output of this generator. Keep them all unresolved
+          // until the generator is resolved in this analyzer iteration, and its output names are
+          // known in the next one.
+          precedingGeneratorOutputNames = None
+          isPrecedingGeneratorOutputRef = Some(_ => true)
+        case _ =>
+      }
+      result
+    }
+  }
+
+  /**
+   * Returns the output names of the generator in a SELECT item, or `None` if the SELECT item has
+   * a generator whose output names are not known yet. Returns an empty sequence if the SELECT
+   * item does not have a generator.
+   */
+  private def generatorOutputNames(selectItem: Expression): Option[Seq[String]] = {
+    // Looks through the wrappers around the expression of a SELECT item that hide its generator:
+    // `PipeExpression`, which wraps the items of the pipe operators `|> SELECT` and `|> EXTEND`
+    // until they are resolved, and `GeneratorOuter`, which is never resolved and which the rule
+    // `ExtractGenerator` replaces with the generator it wraps.
+    def unwrap(e: Expression): Expression = e match {
+      case PipeExpression(child, _, _) => unwrap(child)
+      case GeneratorOuter(g) => unwrap(g)
+      case other => other
+    }
+    selectItem match {
+      case Alias(child, name) => unwrap(child) match {
+        case _: Generator => Some(Seq(name))
+        // The function call of a generator is not resolved yet in the first analyzer iteration.
+        case f: UnresolvedFunction if isBuiltinGeneratorCall(f) => Some(Seq(name))
+        case _ => Some(Nil)
+      }
+      // `MultiAlias` is only allowed for generators, even if its child is not resolved yet.
+      case MultiAlias(_, names) if names.nonEmpty => Some(names)
+      case MultiAlias(child, _) => unwrap(child) match {
+        case g: Generator if g.resolved => Some(g.elementSchema.fieldNames.toSeq)
+        case _ => None
+      }
+      case UnresolvedAlias(child, _) => unwrap(child) match {
+        // Without an alias, the rule `ExtractGenerator` names the generator output with the field
+        // names of the element schema. See `GeneratorResolution.makeGeneratorOutput`.
+        case g: Generator if g.resolved => Some(g.elementSchema.fieldNames.toSeq)
+        case _: Generator => None
+        case f: UnresolvedFunction if isBuiltinGeneratorCall(f) => None
+        case _ => Some(Nil)
+      }
+      case _ => Some(Nil)
+    }
+  }
+
+  /**
+   * Returns whether an unresolved function call will be resolved to a built-in generator
+   * function, such as `explode`. Every built-in generator function is also a built-in table
+   * function, and no other built-in scalar function is. A temporary function of the same name can
+   * take precedence over the built-in function, depending on the function resolution order.
+   */
+  private def isBuiltinGeneratorCall(f: UnresolvedFunction): Boolean = f.nameParts match {
+    case Seq(name) if !f.isInternal =>
+      TableFunctionRegistry.functionSet.contains(
+        FunctionRegistry.builtinFunctionIdentifier(name)) &&
+        catalogManager.v1SessionCatalog.lookupBuiltinOrTempFunction(name)
+          .exists(_.getSource == "built-in")
+    case _ => false
   }
 
   /**
@@ -838,22 +1002,43 @@ object ColumnResolutionHelper {
   /**
    * Returns true if `resolveExprsAndAddMissingAttrs` can resolve a name below `plan` and add the
    * attribute to the output of `plan`. It cannot for a `Distinct`, a `SubqueryAlias`, or a
-   * `PipeOperator`, nor for an operator with more than one child.
+   * `PipeOperator`, nor for an operator with more than one child. Nor can it for the `Generate` of
+   * GAP FILL and the `Project` over it: GAP FILL adds rows, so only its PARTITION BY columns pass
+   * through, and they are in its output already.
    */
   def canAddMissingAttrsThrough(plan: LogicalPlan): Boolean = plan match {
     case _: Distinct | _: SubqueryAlias | _: PipeOperator => false
+    case Generate(_: GapFillRows, _, _, _, _, _) => false
+    case Project(_, Generate(_: GapFillRows, _, _, _, _, _)) => false
     case _: UnaryNode => true
     case _ => false
   }
 
   /**
    * Returns the plans against whose children `resolveOuterRef` resolves a name of a subquery of
-   * `outerPlan`. A subquery in HAVING can reference grouping expressions and aggregate functions,
-   * so it resolves a name against the input of the aggregate first, and then against its output;
-   * `ResolveAggregateFunctions` pushes them down to the aggregate later, like `resolveColumns`.
+   * `outerPlan`. A subquery in HAVING, or in ORDER BY over an aggregate, can reference grouping
+   * expressions and aggregate functions, so it resolves a name against the input of the aggregate
+   * first, and then against the children of `outerPlan`; `ResolveAggregateFunctions` pushes them
+   * down to the aggregate later, as it does for the columns that the `UnresolvedHaving` branch of
+   * `ResolveReferences` and `ResolveReferencesInSort` resolve with `resolveColWithAgg`. With
+   * `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` set, a subquery in ORDER BY
+   * resolves names only against the children of `outerPlan`, as before Spark 4.5.
    */
-  def outerReferenceSources(outerPlan: LogicalPlan): Seq[LogicalPlan] = outerPlan match {
-    case having @ UnresolvedHaving(_, aggregate: Aggregate) => Seq(aggregate, having)
-    case other => Seq(other)
+  def outerReferenceSources(outerPlan: LogicalPlan): Seq[LogicalPlan] =
+    aggregateOfOuterPlan(outerPlan).toSeq :+ outerPlan
+
+  /**
+   * Returns the aggregate whose input a subquery of `outerPlan` can reference: the aggregate of
+   * HAVING, or the aggregate below ORDER BY, which `ResolveAggregateFunctions` pushes the sort
+   * order down to. When `spark.sql.legacy.orderByAndHavingSubqueryOuterReferences` is true, only
+   * the aggregate of HAVING is returned, as before Spark 4.5.
+   */
+  def aggregateOfOuterPlan(outerPlan: LogicalPlan): Option[Aggregate] = outerPlan match {
+    case UnresolvedHaving(_, aggregate: Aggregate) => Some(aggregate)
+    case _ if SQLConf.get.getConf(SQLConf.LEGACY_ORDER_BY_AND_HAVING_SUBQUERY_OUTER_REFERENCES) =>
+      None
+    case Sort(_, _, aggregate: Aggregate, _) => Some(aggregate)
+    case Sort(_, _, Filter(_, aggregate: Aggregate), _) => Some(aggregate)
+    case _ => None
   }
 }

@@ -739,17 +739,21 @@ case class EnsureRequirements(
     // Ties go to a pair both children report as it stands, to keep the no-grouping-node path. A
     // projected count never exceeds the physical one, so nothing outranks such a pair, but a coarse
     // member whose projected count happens to equal it ties, and enumeration order would decide.
+    //
+    // Each pair is projected onto the positions where its two members meet, so the specs compared
+    // here are pair-specific: a member can keep different positions against different members of
+    // the other side.
     val agreeingPairs = for {
       l <- leftCandidates
       r <- rightCandidates
-      // This is the one caller that runs the reduce, so it is the one that asks with the reduce
-      // allowed. See `areKeysCompatible`'s `allowReduce`.
-      if l.areKeysCompatible(r, allowReduce = true)
-    } yield (l, r)
+      // This is the one caller that runs the reduce, which `pairedProjections` allows for.
+      pair <- l.pairedProjections(r)
+    } yield pair
     val bestPair = agreeingPairs.maxByOption { case (l, r) => (rank(l, r), bothUnprojected(l, r)) }
-    // No agreeing pair means no pairing can be planned at all: `isCompatibleWith` and the push
-    // branch's `areKeysCompatible` both fail for every pair, so carrying one to the end would
-    // return `None` after logging a pushdown that does not happen.
+    // No agreeing pair means none of the pairings tried can be planned: `pairedProjections` gives
+    // up at most one pair of the preferred matching, and the push branch below would return
+    // `None` for a pair its final checks refused. Carrying one to the end would only log a
+    // pushdown that does not happen.
     if (bestPair.isEmpty) return None
     val (leftSpec, rightSpec) = bestPair.get
     val leftPartitioning = leftSpec.partitioning
@@ -1066,23 +1070,19 @@ case class EnsureRequirements(
    * and looks at keyed members only. The per-side half is the validator's: `satisfies`, which is
    * strict, so a child that still needs a node answers no.
    *
-   * Both sides also have to answer with an unprojected spec. A projected one describes the layout a
-   * [[GroupPartitionsExec]] would emit rather than the one the child has, so two sides can agree
-   * through their projections while their partitions do not line up at all.
+   * The specs compared are the children's own layouts, never a projection: a projected one
+   * describes the layout a [[GroupPartitionsExec]] would emit rather than the one the child has,
+   * so two sides can agree through their projections while their partitions do not line up at all.
    */
   private def alreadyCoPartitioned(
       left: SparkPlan,
       leftRequired: ClusteredDistribution,
       right: SparkPlan,
       rightRequired: ClusteredDistribution): Boolean = {
-    def unprojectedSpecs(plan: SparkPlan, required: ClusteredDistribution): Seq[KeyedShuffleSpec] =
-      if (plan.outputPartitioning.satisfies(required)) {
-        candidatesFor(plan, required).filter(_.joinKeyPositions.isEmpty)
-      } else {
-        Nil
-      }
-    val leftSpecs = unprojectedSpecs(left, leftRequired)
-    val rightSpecs = unprojectedSpecs(right, rightRequired)
+    def ownSpecs(plan: SparkPlan, required: ClusteredDistribution): Seq[KeyedShuffleSpec] =
+      if (plan.outputPartitioning.satisfies(required)) candidatesFor(plan, required) else Nil
+    val leftSpecs = ownSpecs(left, leftRequired)
+    val rightSpecs = ownSpecs(right, rightRequired)
     leftSpecs.exists(l => rightSpecs.exists(l.isCompatibleWith))
   }
 
@@ -1161,10 +1161,11 @@ case class EnsureRequirements(
         // expressions, so they are composed rather than replaced. The two index spaces differ
         // whenever `g` already projects, which happens on two paths. `resolveChild` projects a
         // co-partitioned child onto its cluster keys before the pairing declines, and the two
-        // derivations disagree about which positions those are. `positionsCoveringClusterKeys`
-        // also keeps an expression that *is* a cluster key, where `KeyedShuffleSpec.keyPositions`
-        // reads an expression's reference. And a re-run reads the positions off a report an
-        // earlier pass already projected.
+        // derivations disagree about which positions those are. `projectablePositions` keeps only
+        // the covering positions that are functions of the cluster keys: an expression whose
+        // reference is a cluster key, the expression itself, or a transform argument, where
+        // `KeyedShuffleSpec.keyPositions` reads only references. And a re-run reads the positions
+        // off a report an earlier pass already projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
         val newGroupPartitions = GroupPartitionsExec(
           g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)
@@ -1197,11 +1198,13 @@ case class EnsureRequirements(
   /**
    * Every spec a co-partitioned child can offer for the given distribution, one per
    * [[KeyedPartitioning]] in its partitioning that can serve it and passes the co-partition key
-   * requirement below. That requirement is on by default and is what usually leaves a collection
-   * with a single candidate. A [[PartitioningCollection]] yields them in member order, nested
-   * collections included, and the caller picks. Returning only the first would decide by
-   * enumeration order which member the join is planned on, and only the caller comparing the two
-   * sides knows which member pairs with the other side's.
+   * requirement below. Each is unprojected: which positions a member keeps depends on the member
+   * of the other side it pairs with, which `KeyedShuffleSpec.pairedProjections` decides per pair.
+   * That requirement is on by default and is what usually leaves a collection with a single
+   * candidate. A [[PartitioningCollection]] yields them in member order, nested collections
+   * included, and the caller picks. Returning only the first would decide by enumeration order
+   * which member the join is planned on, and only the caller comparing the two sides knows which
+   * member pairs with the other side's.
    *
    * A spec describes what the child's [[KeyedPartitioning]] reports once this rule has grouped it.
    * The question is `keysMaySatisfy` rather than `satisfies`, because the caller plans from the
@@ -1223,18 +1226,15 @@ case class EnsureRequirements(
       // The V2 co-partition key requirement asks for all the cluster keys to be covered by the
       // partition keys, to avoid the skew of joining on keys that are coarser than the join keys.
       // Key order and duplicated cluster keys don't matter.
-      //
-      // The coverage requirement is a comparison of expressions, while `keysMaySatisfy` can end in
-      // a projection of the partition keys, so the cheap question is asked first. The requirement
-      // is on by default and turns most members away.
-      if (partitioning.meetsCoPartitionKeyRequirement(distribution) &&
-          partitioning.keysMaySatisfy(distribution)) {
+      if (partitioning.mayCoPartition(distribution)) {
         // `toGrouped` both dedups and sorts, and only a `GroupPartitionsExec` performs either. A
         // source that already reports one partition per key gets no node, so its own key order is
         // what the join will see and claiming the sorted one would be a lie. This is the whole
         // reason the two cases are told apart here rather than always grouping.
         val grouped = if (partitioning.isGrouped) partitioning else partitioning.toGrouped
-        Some(grouped.createShuffleSpec(distribution))
+        // Unprojected: the positions a side keeps depend on the side it pairs with, so the pair
+        // step projects (`KeyedShuffleSpec.pairedProjections`).
+        Some(KeyedShuffleSpec(grouped, distribution))
       } else {
         None
       }
@@ -1347,8 +1347,8 @@ case class EnsureRequirements(
    * A [[KeyedPartitioning]] that can satisfy the distribution, and how it gets there.
    *
    * @param satisfiesAsIs whether it satisfies with no [[GroupPartitionsExec]] at all
-   * @param positions the partition expression positions covering a cluster key, which is what a
-   *                  node would project it to
+   * @param positions the partition expression positions `projectablePositions` keeps; a node
+   *                  projects the member onto them
    */
   private case class AdmittedMember(
       partitioning: KeyedPartitioning,
@@ -1363,7 +1363,7 @@ case class EnsureRequirements(
       keyedPartitionings: Seq[KeyedPartitioning],
       distribution: Distribution): Option[KeyedResolution] = {
     // Which members can satisfy the distribution at all, and which of their partition expression
-    // positions cover a cluster key. Nothing here touches a partition key.
+    // positions `projectablePositions` keeps. Nothing here touches a partition key.
     //
     // Both questions are asked, because neither implies the other. `satisfies` is the strict one,
     // and it also enforces `requiredNumPartitions`. `keysMaySatisfy` ignores the count and allows a
@@ -1376,22 +1376,22 @@ case class EnsureRequirements(
     // only for a member this loop then rejects. Every other case short-circuits: a non-grouped one
     // never reaches it through `satisfies0`, a wrong partition count stops before `satisfies0`, and
     // when either `keysSatisfy` or `keysCanSatisfy`'s projection question says yes the `||` above
-    // stops. What is left is a grouped member whose keys match neither way, and the second
-    // derivation there reads a partition key only in the shape where the two position derivations
-    // disagree, an expression that *is* a cluster key while its references are not.
+    // stops. What is left is a grouped member whose keys match neither way. `keysCanSatisfy`
+    // found no positions to project onto, so neither derivation reads a partition key for it.
     //
     // The positions are only computed for a member that can satisfy. For one that cannot, no
     // position would be covered, and an empty set means something else there.
     val admitted = keyedPartitionings.flatMap { k =>
       val satisfies = k.satisfies(distribution)
       if (satisfies || k.keysMaySatisfy(distribution)) {
-        // Every position survives when the distribution names no cluster keys, since then
-        // nothing needs projecting. Keeping a position is only sound because `keysSatisfy`'s
-        // subset branch also requires one reference per expression, so a kept expression is a
-        // function of a single cluster key and coalescing on the projected keys cannot put rows
-        // that share a cluster key on different partitions.
+        // Every position survives when the distribution names no cluster keys, since then nothing
+        // needs projecting. For a clustering, only `projectablePositions` survive: a covering
+        // position that also reads a non-key column, e.g. `bucket(4, x + y)` under a clustering on
+        // `x` and `b`, is dropped. A member admitted without a projection has every expression a
+        // function of the keys, so all its covering positions survive. Coalescing on the projected
+        // keys then cannot put rows sharing a cluster key on different partitions.
         val positions = distribution match {
-          case c: ClusteredDistribution => k.positionsCoveringClusterKeys(c)
+          case c: ClusteredDistribution => k.projectablePositions(c)
           case _ => k.expressions.indices.to(BitSet)
         }
         // A member covering no position is skipped rather than projected onto nothing, which would

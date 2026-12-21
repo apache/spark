@@ -591,6 +591,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkError(
       exception = intercept[AnalysisException](extract("inline")),
       condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
       parameters = Map(
         "fieldName" -> "`inline`",
         "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
@@ -599,6 +600,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       exception = intercept[AnalysisException](
         extract("URI", caseSensitiveResolution)),
       condition = "FIELD_NOT_FOUND",
+      sqlState = Some("42704"),
       parameters = Map(
         "fieldName" -> "`URI`",
         "fields" -> "`uri`, `offset`, `size`, `content_type`, `checksum`"))
@@ -974,6 +976,13 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkMetadata(CreateNamedStruct(Seq("a", a, "b", b)))
   }
 
+  test("SPARK-61579: a field known not to be NULL keeps the metadata of the field it reads") {
+    val metadata = new MetadataBuilder().putString("comment", "zip").build()
+    val s = AttributeReference("s", new StructType().add("z", StringType, false, metadata))()
+    val struct = CreateNamedStruct(Seq(Literal("z"), KnownNotNull(GetStructField(s, 0))))
+    assert(struct.dataType === new StructType().add("z", StringType, false, metadata))
+  }
+
   test("StringToMap") {
     val expectedDataType = MapType(StringType, StringType, valueContainsNull = true)
     assert(new StringToMap("").dataType === expectedDataType)
@@ -1067,6 +1076,16 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         )
       )
     )
+  }
+
+  test("str_to_map keeps invalid UTF-8 bytes in the keys and values") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    // The pair and key-value delimiters split the input as the split function does.
+    checkEvaluation(
+      new StringToMap($"s".string.at(0)),
+      Map(fromHex("6BE9") -> fromHex("76"), fromHex("6B") -> fromHex("E8")),
+      create_row(fromHex("6BE93A762C6B3AE8")))
   }
 
   test("SPARK-22693: CreateNamedStruct should not use global variables") {

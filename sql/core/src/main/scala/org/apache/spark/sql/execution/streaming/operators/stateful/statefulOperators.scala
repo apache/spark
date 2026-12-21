@@ -579,6 +579,17 @@ trait StateStoreWriter
       newMetadata: OperatorStateMetadata): Unit = {}
 
   /**
+   * Whether the operator metadata of a run's first micro-batch replaces a record that an earlier
+   * attempt of that batch left. Such an attempt never wrote the batch to the commit log, although
+   * its tasks may have committed the state stores, and records are otherwise written once. The
+   * state format version 4 stream-stream join overrides this, as it compares each restart with
+   * the order that the previous run recorded, so that a run that stopped before its first commit
+   * leaves no record behind; transformWithState, which also checks a restart against the metadata
+   * of the previous run, keeps the default.
+   */
+  def replacesUncommittedOperatorMetadata: Boolean = false
+
+  /**
    * Should the MicroBatchExecution run another batch based on this stateful operator and the
    * new input watermark.
    */
@@ -618,11 +629,20 @@ trait WatermarkSupport extends SparkPlan {
   lazy val allowMultipleStatefulOperators: Boolean =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
+  /**
+   * The value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]] for the query. It is read when
+   * the plan is built on the driver, and tasks use this value: they do not read the conf, which
+   * the query may pin to a value of its checkpoint.
+   */
+  protected val watermarkReadsWindowEnd: Boolean =
+    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
   /** Generate an expression that matches data older than the watermark */
   private def watermarkExpression(watermark: Option[Long]): Option[Expression] = {
     WatermarkSupport.watermarkExpression(
       WatermarkSupport.findEventTimeColumn(child.output,
-        allowMultipleEventTimeColumns = !allowMultipleStatefulOperators), watermark)
+        allowMultipleEventTimeColumns = !allowMultipleStatefulOperators), watermark,
+      watermarkReadsWindowEnd)
   }
 
   /** Predicate based on keys that matches data older than the late event filtering watermark */
@@ -676,14 +696,19 @@ trait WatermarkSupport extends SparkPlan {
 
 object WatermarkSupport {
 
-  /** Generate an expression on given attributes that matches data older than the watermark */
+  /**
+   * Generate an expression on given attributes that matches data older than the watermark.
+   * `readWindowEnd` is the value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]] for the
+   * query, as in [[windowEndOrdinal]].
+   */
   def watermarkExpression(
       optionalWatermarkExpression: Option[Expression],
-      optionalWatermarkMs: Option[Long]): Option[Expression] = {
+      optionalWatermarkMs: Option[Long],
+      readWindowEnd: Boolean): Option[Expression] = {
     if (optionalWatermarkExpression.isEmpty || optionalWatermarkMs.isEmpty) return None
 
     Some(LessThanOrEqual(
-      eventTimeValue(optionalWatermarkExpression.get),
+      eventTimeValue(optionalWatermarkExpression.get, readWindowEnd),
       Literal(optionalWatermarkMs.get * 1000)))
   }
 
@@ -691,9 +716,10 @@ object WatermarkSupport {
    * The event time, in microseconds, that a watermark column carries: the column itself for a
    * timestamp, or the end of the window for a window struct.
    */
-  def eventTimeValue(eventTimeColumn: Expression): Expression =
+  def eventTimeValue(eventTimeColumn: Expression, readWindowEnd: Boolean): Expression =
     eventTimeColumn.dataType match {
-      case window: StructType => GetStructField(eventTimeColumn, windowEndOrdinal(window))
+      case window: StructType =>
+        GetStructField(eventTimeColumn, windowEndOrdinal(window, readWindowEnd))
       case _ => eventTimeColumn
     }
 
@@ -701,8 +727,13 @@ object WatermarkSupport {
    * The ordinal of the event time in a window struct. With the fix enabled, use the first
    * field named `end` if it is a timestamp, as required by `withWatermark`. Otherwise use the
    * second-field ordinal 1, preserving state eviction's old choice and V4's old row read.
+   *
+   * `readWindowEnd` is the value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]] for the
+   * query, which enables the fix. The caller reads it when the plan is built on the driver, as
+   * tasks do not read the conf that the query may pin to a value of its checkpoint.
    */
-  def windowEndOrdinal(window: StructType): Int = windowEndField(window).ordinal
+  def windowEndOrdinal(window: StructType, readWindowEnd: Boolean): Int =
+    windowEndField(window, readWindowEnd).ordinal
 
   private[sql] case class WindowEventTimeRead(
       numFields: Int,
@@ -715,14 +746,13 @@ object WatermarkSupport {
    * real layout once the struct has more than 64 fields, so the kill switch must preserve both
    * arguments to the old read.
    */
-  private[sql] def windowEndField(window: StructType): WindowEventTimeRead = {
-    val ordinal = window.fields.indexWhere(_.name == "end")
-    if (SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END) &&
-        ordinal >= 0 && window.fields(ordinal).dataType == TimestampType) {
-      WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
-    } else {
+  private[sql] def windowEndField(
+      window: StructType,
+      readWindowEnd: Boolean): WindowEventTimeRead = {
+    EventTimeWatermark.windowEndOrdinalByName(window, readWindowEnd) match {
+      case Some(ordinal) => WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
       // transformWithState can set an event time column without the withWatermark type check.
-      WindowEventTimeRead(2, 1, readsWindowEnd = false)
+      case None => WindowEventTimeRead(2, 1, readsWindowEnd = false)
     }
   }
 
@@ -1647,7 +1677,8 @@ case class StreamingDeduplicateExec(
       // that only differs under the non-default allowMultiple=false with 2+ event-time columns
       // outside the dedup key.)
       allowMultipleEventTimeColumns = !allowMultipleStatefulOperators,
-      incrementalAwareEvictionWatermark)
+      incrementalAwareEvictionWatermark,
+      watermarkReadsWindowEnd)
 
     CompletionIterator[UnsafeRowPair, Iterator[UnsafeRowPair]](evictionIterator, {
       numRowsReadDuringEviction += evictionIterator.numRowsReadDuringEvictionSoFar
@@ -1702,10 +1733,6 @@ case class StreamingDeduplicateWithinWatermarkExec(
 
   protected val extraOptionOnStateStore: Map[String, String] = Map.empty
 
-  // Read when the plan is built, so that rows expire on the same scale as the watermark.
-  private val watermarkReadsWindowEnd: Boolean =
-    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
-
   // Below variables are defined as lazy, as evaluating these variables does not work with
   // canonicalized plan. Specifically, attributes in child won't have an event time column in
   // the canonicalized plan. These variables are NOT referenced in canonicalized plan, hence
@@ -1714,15 +1741,38 @@ case class StreamingDeduplicateWithinWatermarkExec(
     allowMultipleEventTimeColumns = false).get
   private lazy val delayThresholdMs = eventTimeCol.metadata.getLong(EventTimeWatermark.delayKey)
   private lazy val eventTimeColOrdinal: Int = child.output.indexOf(eventTimeCol)
-  // The event time of a row, in microseconds, as the watermark reads it: the end of the window
-  // for a window struct column.
-  @transient private lazy val eventTimeMicros: UnsafeRow => Long =
+  // The time a key stored for a row expires, in microseconds: the event time of the row as the
+  // watermark reads it, the end of the window for a window struct column, plus the delay.
+  @transient private lazy val expiresAtMicros: UnsafeRow => Long = {
+    // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
+    val delayMicros = DateTimeUtils.millisToMicros(delayThresholdMs)
     EventTimeWatermarkExec.eventTimeValue(eventTimeCol, watermarkReadsWindowEnd) match {
-      case _: Attribute => row => row.getLong(eventTimeColOrdinal)
+      case _: Attribute => row => row.getLong(eventTimeColOrdinal) + delayMicros
       case value =>
         val projection = UnsafeProjection.create(value :: Nil, child.output)
-        row => projection(row).getLong(0)
+        // Only a struct with a TIMESTAMP field named end reads that field as the end of a window.
+        // transformWithState can set any struct as the event time column, and then the second
+        // field is read.
+        val readsWindowEnd = WatermarkSupport.windowEndField(
+          eventTimeCol.dataType.asInstanceOf[StructType], watermarkReadsWindowEnd).readsWindowEnd
+        row => {
+          val eventTime = projection(row)
+          if (!eventTime.isNullAt(0)) {
+            eventTime.getLong(0) + delayMicros
+          } else if (readsWindowEnd && !row.isNullAt(eventTimeColOrdinal)) {
+            // A NULL end of a window never expires, so duplicates of its key are dropped, as
+            // dropDuplicates does in a batch.
+            Long.MaxValue
+          } else {
+            // Every other NULL keeps its earlier behavior, as a NULL timestamp does: the key
+            // reads as time 0, so it expires once the watermark passes the delay. This covers a
+            // NULL window and a NULL field of a struct whose end is not read. Stream-stream join
+            // state format 4 differs only for a NULL window, which it keeps (Long.MaxValue).
+            delayMicros
+          }
+        }
     }
+  }
 
   protected def initializeReusedDupInfoRow(): Option[UnsafeRow] = {
     val timeoutToUnsafeRow = UnsafeProjection.create(schemaForValueRow)
@@ -1738,11 +1788,7 @@ case class StreamingDeduplicateWithinWatermarkExec(
     assert(reusedDupInfoRow.isDefined, "This should have reused row.")
     val timeoutRow = reusedDupInfoRow.get
 
-    val timestamp = eventTimeMicros(data)
-    // The unit of timestamp in Spark is microseconds, convert the delay threshold to micros.
-    val expiresAt = timestamp + DateTimeUtils.millisToMicros(delayThresholdMs)
-
-    timeoutRow.setLong(0, expiresAt)
+    timeoutRow.setLong(0, expiresAtMicros(data))
     store.put(key, timeoutRow)
   }
 
