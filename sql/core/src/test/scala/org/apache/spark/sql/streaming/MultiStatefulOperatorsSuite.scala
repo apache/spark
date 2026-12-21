@@ -301,6 +301,52 @@ class MultiStatefulOperatorsSuite
     )
   }
 
+  test("SPARK-63150: window agg -> groupBy window_time, append mode") {
+    val inputData = MemoryStream[Int]
+
+    val stream = inputData.toDF()
+      .withColumn("eventTime", timestamp_seconds($"value"))
+      .withWatermark("eventTime", "0 seconds")
+      .groupBy(window($"eventTime", "5 seconds").as("window"))
+      .agg(count("*").as("count"))
+      .groupBy(window_time($"window"))
+      .agg(sum("count").as("total"))
+      .select($"window_time(window)".cast("long").as[Long], $"total".as[Long])
+
+    testStream(stream)(
+      AddData(inputData, 0 to 4: _*),
+      CheckNewAnswer(),
+      AddData(inputData, 10),
+      CheckNewAnswer((4, 5)),
+      AddData(inputData, 15),
+      CheckNewAnswer((14, 1))
+    )
+  }
+
+  test("SPARK-63150: window_time in same agg -> window agg, append mode") {
+    val inputData = MemoryStream[Int]
+
+    val stream = inputData.toDF()
+      .withColumn("eventTime", timestamp_seconds($"value"))
+      .withWatermark("eventTime", "0 seconds")
+      .groupBy(window($"eventTime", "5 seconds"))
+      .agg(window_time($"window").as("eventTime"), count("*").as("count"))
+      .groupBy(window($"eventTime", "10 seconds"))
+      .agg(sum("count").as("total"))
+      .select(
+        $"window".getField("start").cast("long").as[Long],
+        $"total".as[Long])
+
+    testStream(stream)(
+      AddData(inputData, 0 to 9: _*),
+      CheckNewAnswer(),
+      AddData(inputData, 20),
+      CheckNewAnswer((0, 10)),
+      AddData(inputData, 30),
+      CheckNewAnswer((20, 1))
+    )
+  }
+
   test("stream deduplication -> aggregation, append mode") {
     val inputData = MemoryStream[Int]
 

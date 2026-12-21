@@ -554,6 +554,24 @@ FROM ts_ntz_data
 GROUP BY window(ts, '5 minutes')
 ORDER BY event_time;
 
+-- window_time_grouping_rollup
+SELECT window_time(window) AS event_time, count(*) AS cnt
+FROM ts_data
+GROUP BY ROLLUP (window(ts, '5 minutes'))
+ORDER BY event_time NULLS LAST;
+
+-- window_time_group_by_window_time
+SELECT window_time(window) AS event_time, count(*) AS cnt
+FROM ts_data
+GROUP BY window_time(window(ts, '5 minutes'))
+ORDER BY event_time;
+
+-- window_time_having_only
+SELECT count(*) AS cnt
+FROM ts_data
+GROUP BY window(ts, '5 minutes')
+HAVING window_time(window) > TIMESTAMP '2021-01-01 00:05:00';
+
 -- window_time_wrong_type
 SELECT window_time(ts) FROM ts_data;
 
@@ -758,7 +776,7 @@ SELECT count(*) FROM ts_data GROUP BY session_window(ts);
 SELECT count(*) FROM ts_data
 GROUP BY session_window(ts, '5 minutes'), session_window(ts, '10 minutes');
 
--- window_time_session_basic_rejected
+-- window_time_session_basic
 SELECT window_time(session_window) AS event_time, count(*) AS cnt
 FROM ts_data
 GROUP BY session_window(ts, '5 minutes')
