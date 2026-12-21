@@ -22,23 +22,12 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
-
-/** An expression that cannot fail but is expensive, so that it stays above a projection. */
-private case class ExpensiveNoThrow(child: Expression)
-  extends UnaryExpression with NoThrow with CodegenFallback {
-  override def dataType: DataType = child.dataType
-  override def expensive: Boolean = true
-  override protected def nullSafeEval(input: Any): Any = input
-  override protected def withNewChildInternal(newChild: Expression): ExpensiveNoThrow =
-    copy(child = newChild)
-}
 
 class InferFiltersFromConstraintsSuite extends PlanTest {
 
@@ -764,7 +753,7 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           (plan, plan.analyze.output(1))
         }
         Seq(Cast($"s", IntegerType, evalMode = EvalMode.ANSI).as("o"), udf($"s").as("o"),
-            ($"k" + 1).as("o"), $"st", $"st".as("o")).foreach {
+            ($"k" + 1).as("o"), $"st", $"st".as("o"), CreateArray(Seq($"st")).as("o")).foreach {
           other =>
             val (plan, j) = withOther(other)
             assert(!conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized),
@@ -774,13 +763,22 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           val (plan, j) = withOther(other)
           assert(conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized), other)
         }
-        // Nor if a conjunct before the first one on `i` stays above the projection, as it is
-        // expensive or can fail: without whole-stage codegen, the projection would compute `i`
-        // for the rows that conjunct removes.
-        Seq(udf($"k".cast(StringType)) > 0, Divide(Literal(10), k) > 0,
-            ExpensiveNoThrow(k) > 0).foreach { c =>
-          assert(!conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)
+        // `PushPredicateThroughNonJoin` pushes the conjuncts before the first one on `i` below the
+        // projection, even expensive ones or ones that can throw, and the ones after it that
+        // cannot throw.
+        Seq(udf($"k".cast(StringType)) > 0, Divide(Literal(10), k) > 0).foreach { c =>
+          assert(conjuncts(c && i > 1, inOrder).contains(IsNotNull(i).canonicalized), c)
         }
+        val throws = If(k > 0, Literal(true), Cast(RaiseError(Literal("x")), BooleanType))
+        assert(conjuncts(i > 1 && k > 0, inOrder).contains(IsNotNull(i).canonicalized))
+        assert(conjuncts(i > 1 && If(i > 0, Literal(true), throws), inOrder)
+          .contains(IsNotNull(i).canonicalized))
+        // But not if one after it that does not read `i` can throw: it stays above the projection,
+        // while the in-lined filter would take it into a scan below, where it could prune
+        // partitions. Nor with a subquery, with which that rule may push none of them.
+        assert(!conjuncts(i > 1 && throws, inOrder).contains(IsNotNull(i).canonicalized))
+        val subquery = Exists(LocalRelation($"z".int).where($"z" > 0))
+        assert(!conjuncts(subquery && i > 1, inOrder).contains(IsNotNull(i).canonicalized))
         // Nor over partition columns only: in-lined below the projection, the filter prunes
         // partitions.
         val table = CatalogTable(
@@ -791,9 +789,12 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
           partitionColumnNames = Seq("p"))
         val hive = HiveTableRelation(table, Seq(AttributeReference("d", StringType)()),
           Seq(AttributeReference("p", StringType)()))
-        Seq(hive.partitionCols.head -> false, hive.dataCols.head -> true).foreach {
-          case (col, inferred) =>
-            val plan = hive.select(udf(col).as("i"))
+        val Seq(d, p) = Seq(hive.dataCols.head, hive.partitionCols.head)
+        def noArgs: Expression = ScalaUDF(() => 1, IntegerType, Nil, Nil)
+        // Neither over no column, which the in-lined filter evaluates as a partition filter too.
+        Seq(udf(p) -> false, noArgs -> false, udf(d) -> true, udf(Concat(Seq(p, d))) -> true)
+          .foreach { case (col, inferred) =>
+            val plan = hive.select(col.as("i"))
             val j = plan.analyze.output.head
             assert(conjunctsOver(plan, j > 1, inOrder).contains(IsNotNull(j).canonicalized) ===
               inferred, col)

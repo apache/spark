@@ -99,6 +99,14 @@ abstract class PrunePartitionSuiteBase extends StatisticsCollectionTestBase {
             "SELECT * FROM (SELECT i, spark_62394_id(p) AS u FROM t) WHERE u = '1'")
             .queryExecution.sparkPlan
           assert(getScanExecPartitionSize(plan) == 1, plan)
+          // Nor where a conjunct after the one on `u` can throw and reads only partition columns:
+          // kept above the projection, it would not prune partitions.
+          val throwing = sql(
+            """
+              |SELECT * FROM (SELECT i, p, spark_62394_id(CAST(i AS STRING)) AS u FROM t)
+              |WHERE u > '0' AND (assert_true(p >= '0') IS NULL) = (p = '1')""".stripMargin)
+            .queryExecution.sparkPlan
+          assert(getScanExecPartitionSize(throwing) == 1, throwing)
         }
       }
     }

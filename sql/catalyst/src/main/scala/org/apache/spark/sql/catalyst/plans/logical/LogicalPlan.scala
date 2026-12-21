@@ -642,7 +642,7 @@ object LogicalPlanIntegrity {
  * A relation that knows which of its output columns are partition columns, so that a rule can tell
  * whether a filter that reads only them can prune partitions.
  */
-trait ExposesPartitionColumns extends LeafNode {
+private[sql] trait ExposesPartitionColumns extends LeafNode {
   def partitionAttributes: AttributeSet
 }
 

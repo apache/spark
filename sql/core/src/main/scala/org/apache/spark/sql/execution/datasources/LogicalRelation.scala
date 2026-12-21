@@ -56,7 +56,7 @@ case class LogicalRelation(
 
   override def partitionAttributes: AttributeSet = relation match {
     case fs: HadoopFsRelation =>
-      AttributeSet(output.filter(a => fs.partitionSchema.names.contains(a.name)))
+      AttributeSet(output.filter(a => fs.partitionSchema.names.exists(conf.resolver(_, a.name))))
     case _ => AttributeSet.empty
   }
 
