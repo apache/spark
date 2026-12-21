@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLite
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils._
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 
 object FilterEstimation {
@@ -39,7 +40,7 @@ case class FilterEstimation(
     condition: Expression,
     childStats: Statistics,
     output: Seq[Attribute],
-    childIsLeaf: Boolean) extends Logging {
+    childIsLeaf: Boolean) extends Logging with PredicateHelper {
 
   private val colStatsMap = ColumnStatsMap(childStats.attributeStats)
 
@@ -86,20 +87,133 @@ case class FilterEstimation(
   }
 
   /**
-   * An inferred condition is implied by the original condition, so their selectivities must not
-   * be multiplied. Estimate each against the same input, with separate mutable column statistics,
-   * and keep the smaller estimate together with its size and column statistics.
+   * Estimates connected groups of original and inferred predicates without double counting.
+   * Shared predicates, or overlapping column paths on the same side, connect their groups.
+   * Unrelated predicates and independent groups compound, with each comparison using the same
+   * input and separate column statistics.
    */
-  def estimateWithInferredCondition(inferredCondition: Expression): Option[Statistics] = {
-    for {
-      originalStats <- estimate
-      inferredStats <- copy(condition = inferredCondition).estimate
-    } yield {
-      if (originalStats.rowCount.get <= inferredStats.rowCount.get) {
-        originalStats
-      } else {
-        inferredStats
+  def estimateWithInferredFilters(
+      inferredFilters: Seq[InferredFilter],
+      hasResidualFilters: Boolean = true): Option[Statistics] = {
+    if (childStats.rowCount.isEmpty) return None
+
+    val originals = ExpressionSet(splitConjunctivePredicates(condition)
+      .filterNot(_ == TrueLiteral))
+    val outputTypes = AttributeMap(output.map(a => a -> a.dataType))
+
+    type InputPath = (ExprId, Seq[String])
+    def columnPath(expression: Expression): Option[InputPath] = expression match {
+      case attr: Attribute => Some(attr.exprId -> Seq.empty)
+      case field: GetStructField =>
+        columnPath(field.child).map { case (id, path) =>
+          id -> (path :+ field.childSchema(field.ordinal).name)
+        }
+      case _ => None
+    }
+    def inputPaths(expression: Expression): Set[InputPath] = {
+      columnPath(expression).map(Set(_))
+        .getOrElse(expression.children.flatMap(inputPaths).toSet)
+    }
+    def overlap(left: Set[InputPath], right: Set[InputPath]): Boolean = {
+      // A whole-struct reference overlaps its fields; sibling field paths stay separate.
+      left.exists { case (id, path) =>
+        right.exists { case (otherId, otherPath) =>
+          id == otherId && (path.startsWith(otherPath) || otherPath.startsWith(path))
+        }
       }
+    }
+
+    val matchedInferred = ExpressionSet(inferredFilters.filter { filter =>
+      filter.originalFilters.flatMap(splitConjunctivePredicates).forall(originals.contains)
+    }.flatMap(filter => splitConjunctivePredicates(filter.child)))
+    val unmatchedInferred = mutable.ArrayBuffer.empty[Expression]
+    var pending = inferredFilters.flatMap { filter =>
+      val sources = ExpressionSet(filter.originalFilters.flatMap(splitConjunctivePredicates))
+      // Check each implication before grouping so an unmatched original does not discard an
+      // alternative proof of the same inferred predicate.
+      val missing = sources -- originals
+      val missingInputsPruned = missing.forall(_.references.exists { attr =>
+        !outputTypes.get(attr).contains(attr.dataType)
+      })
+      val predicates = ExpressionSet(splitConjunctivePredicates(filter.child))
+      // A matched proof suffices; unmatched alternatives must not connect unrelated inputs.
+      val inferred = if (!hasResidualFilters && missing.nonEmpty) {
+        predicates -- matchedInferred
+      } else {
+        predicates
+      }
+      if (inferred.isEmpty) {
+        None
+      } else if (!hasResidualFilters || originals.isEmpty || missingInputsPruned) {
+        Some(sources -> inferred)
+      } else {
+        unmatchedInferred ++= inferred
+        None
+      }
+    }
+    // Keep an unmapped range bound with mapped predicates on the same input.
+    val mappedSources = pending.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
+    pending = pending ++ (originals -- mappedSources).toSeq
+      .map(original => ExpressionSet(Seq(original)) -> ExpressionSet(Nil))
+    val groups = mutable.ArrayBuffer.empty[(ExpressionSet, ExpressionSet)]
+    while (pending.nonEmpty) {
+      var sources = pending.head._1
+      var inferred = pending.head._2
+      pending = pending.tail
+      var expanded = true
+      while (expanded) {
+        // Leaf estimates also connect pushed predicates to originals left as residuals.
+        val sourceInputs = sources.toSeq
+          .filter(source => !hasResidualFilters || originals.contains(source))
+          .flatMap(inputPaths).toSet
+        val inferredInputs = inferred.toSeq.flatMap(inputPaths).toSet
+        val (connected, rest) = pending.partition { case (moreSources, moreInferred) =>
+          moreSources.exists(sources.contains) || moreInferred.exists(inferred.contains) ||
+            moreSources.exists(inferred.contains) || moreInferred.exists(sources.contains) ||
+            moreSources.exists(source => (!hasResidualFilters || originals.contains(source)) &&
+              overlap(inputPaths(source), sourceInputs)) ||
+            moreInferred.exists(predicate => overlap(inputPaths(predicate), inferredInputs))
+        }
+        connected.foreach { case (moreSources, moreInferred) =>
+          sources ++= moreSources
+          inferred ++= moreInferred
+        }
+        pending = rest
+        expanded = connected.nonEmpty
+      }
+      if (inferred.nonEmpty) {
+        groups += (((sources ++ inferred).intersect(originals), inferred))
+      }
+    }
+
+    def strongestInferredCondition(inferred: ExpressionSet): Expression = {
+      // Derived columns may encode the same restriction, such as day and year for a timestamp.
+      // Combine ranges on the same inputs, then use the strongest estimate across input sets.
+      val byInputs = inferred.toSeq.groupBy(inputPaths)
+      inferred.iterator.map(inputPaths).toSeq.distinct
+        .map(byInputs(_).reduceLeft(And)).minBy { candidate =>
+          copy(condition = candidate).estimate.get.rowCount.get
+        }
+    }
+
+    val groupedOriginals = groups.foldLeft(ExpressionSet(Nil))(_ ++ _._1)
+    val selected = groups.map { case (sources, inferred) =>
+      val originalCondition = sources.toSeq.reduceLeftOption(And).getOrElse(TrueLiteral)
+      Seq(originalCondition, strongestInferredCondition(inferred)).minBy { candidate =>
+        copy(condition = candidate).estimate.get.rowCount.get
+      }
+    }
+    val conditions = (originals -- groupedOriginals).toSeq ++ selected
+    val groupedEstimate =
+      copy(condition = conditions.reduceLeftOption(And).getOrElse(TrueLiteral)).estimate.get
+    if (unmatchedInferred.isEmpty) {
+      Some(groupedEstimate)
+    } else {
+      // An unrecognized original prevents comparison, but the scan still guarantees its inferred
+      // predicate. Use it as a bound without compounding it with potentially related filters.
+      val inferredEstimate = copy(condition =
+        strongestInferredCondition(ExpressionSet(unmatchedInferred))).estimate.get
+      Some(Seq(groupedEstimate, inferredEstimate).minBy(_.rowCount.get))
     }
   }
 
@@ -121,6 +235,8 @@ case class FilterEstimation(
    */
   def calculateFilterSelectivity(condition: Expression, update: Boolean = true): Option[Double] = {
     condition match {
+      case InferredFilter(child, _) => calculateFilterSelectivity(child, update)
+
       case And(cond1, cond2) =>
         val percent1 = calculateFilterSelectivity(cond1, update).getOrElse(1.0)
         val percent2 = calculateFilterSelectivity(cond2, update).getOrElse(1.0)

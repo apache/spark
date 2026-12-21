@@ -125,14 +125,29 @@ class DetermineModulesForFilesTests(unittest.TestCase):
             },
             "project/SparkBuild.scala": {modules.build, modules.ui_test},
             "docs/css/custom.css": {modules.docs, modules.ui_test},
+            # csp-compliance.test.js scans every Scala file outside `src/test/`.
+            "core/src/main/scala/org/apache/spark/ui/UIUtils.scala": {
+                modules.core,
+                modules.ui_test,
+            },
+            "sql/core/src/main/scala/org/apache/spark/sql/execution/ui/ExecutionPage.scala": {
+                modules.sql,
+                modules.ui_test,
+            },
+            "mysrc/test/A.scala": {modules.ui_test},
+            "src/testing/A.scala": {modules.ui_test},
         }
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
                 self.assertEqual(determine_modules_for_files([filename]), expected)
-        self.assertNotIn(
-            modules.ui_test,
-            determine_modules_for_files(["python/pyspark/sql/dataframe.py"]),
-        )
+        for filename in (
+            "python/pyspark/sql/dataframe.py",
+            # csp-compliance.test.js does not scan Scala files under `src/test/`.
+            "sql/core/src/test/scala/org/apache/spark/sql/SQLQuerySuite.scala",
+            "src/test/A.scala",
+        ):
+            with self.subTest(filename=filename):
+                self.assertNotIn(modules.ui_test, determine_modules_for_files([filename]))
 
     def test_build_module_selection(self):
         for filename in (
@@ -272,6 +287,32 @@ class DetermineModulesToTestTests(unittest.TestCase):
         }
         result = determine_modules_to_test([modules.sql, modules.core], deduplicated=False)
         self.assertCountEqual([module.name for module in result], expected)
+
+    def test_empty_input_returns_empty_list(self):
+        self.assertEqual(determine_modules_to_test([]), [])
+
+    def test_topological_order_and_tie_breaking(self):
+        # Construct an isolated graph to verify topological ordering and alphabetical tie-breaking.
+        with mock.patch.object(modules, "all_modules", []):
+            base = modules.Module("base", [], [])
+            mid_b = modules.Module("mid-b", [base], [])
+            mid_a = modules.Module("mid-a", [base], [])
+            leaf = modules.Module("leaf", [mid_b, mid_a], [])
+            self.assertEqual(
+                determine_modules_to_test([base]),
+                [base, mid_a, mid_b, leaf],
+            )
+
+        sql_order = determine_modules_to_test([modules.sql])
+        positions = {module: index for index, module in enumerate(sql_order)}
+        for module in sql_order:
+            for dependency in module.dependencies:
+                if dependency in positions:
+                    self.assertLess(
+                        positions[dependency],
+                        positions[module],
+                        f"{dependency.name} should appear before {module.name}",
+                    )
 
 
 class ParseTestModulesTests(unittest.TestCase):

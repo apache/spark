@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 
 class InferFiltersFromConstraintsSuite extends PlanTest {
@@ -75,6 +76,54 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
       $"a" === $"b" && $"a" === 1 && $"b" === 1).analyze
     val optimized = Optimize.execute(originalQuery)
     comparePlans(optimized, correctAnswer)
+  }
+
+  gridTest("inferred filter constraints copied to other inputs lose their marker")(
+      Seq(IntegerType -> Literal(5),
+        StringType("UTF8_LCASE") -> Literal.create("m", StringType("UTF8_LCASE")))) {
+    case (dataType, bound) =>
+      withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+        val a = AttributeReference("a", dataType)()
+        val b = AttributeReference("b", dataType)()
+        val predicate = GreaterThan(a, bound)
+        val marker = InferredFilter(predicate, Seq(predicate))
+        val join = Join(Filter(marker, LocalRelation(a)), LocalRelation(b), Inner,
+          Some(EqualTo(a, b)), JoinHint.NONE)
+        val Join(left, right, _, _, _) = InferFiltersFromConstraints(join): @unchecked
+        assert(left.exists(_.expressions.exists(_.exists(_.isInstanceOf[InferredFilter]))))
+        assert(right.expressions.flatMap(splitConjunctivePredicates)
+          .exists(_.semanticEquals(GreaterThan(b, bound))))
+        assert(!right.expressions.exists(_.exists(_.isInstanceOf[InferredFilter])))
+      }
+  }
+
+  test("inferred filter constraints rewritten with literal bindings lose their marker") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val predicate = GreaterThan(a, b)
+    val marker = InferredFilter(predicate, Seq(predicate))
+    val inferred = new ConstraintHelper {}.inferConstraintsFromLiteralBindings(
+      ExpressionSet(Seq(marker, EqualTo(a, Literal(7)))))
+    assert(inferred.contains(GreaterThan(Literal(7), b)))
+    assert(!inferred.exists(_.exists(_.isInstanceOf[InferredFilter])))
+  }
+
+  test("inferred filter constraints do not add a duplicate back to their source") {
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+      val a = AttributeReference("a", IntegerType)()
+      val b = AttributeReference("b", IntegerType)()
+      val predicate = Or(GreaterThan(a, Literal(7)), LessThan(a, Literal(2)))
+      val marker = InferredFilter(predicate, Seq(predicate))
+      val join = Join(Filter(marker, LocalRelation(a)), LocalRelation(b), Inner,
+        Some(EqualTo(a, b)), JoinHint.NONE)
+      val Join(left, _, _, _, _) = Optimize.execute(join): @unchecked
+      val sourcePredicates = left.collect { case Filter(condition, _) =>
+        splitConjunctivePredicates(condition).map(_.transform {
+          case InferredFilter(child, _) => child
+        })
+      }.flatten
+      assert(sourcePredicates.count(_.semanticEquals(predicate)) == 1, left)
+    }
   }
 
   test("SPARK-60329: evaluateNotNullChecksInOrder places inferred IsNotNull checks in the " +
