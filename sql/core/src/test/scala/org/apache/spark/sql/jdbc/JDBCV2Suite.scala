@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
+import scala.util.Using
 import scala.util.control.NonFatal
 
 import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen.JavaStrLenStaticMagic
@@ -2499,6 +2500,31 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         // untranslated DIV; sharing a = 1 does not make the second OR a rewrite of the first.
         val df = sql(s"SELECT n FROM $table WHERE 1 DIV n > 0 AND (a = 1 OR b = 1) " +
           "AND ((a = 1 AND n > 0) OR crc32(payload) = 0)")
+        checkAnswer(df, Row(1))
+      }
+    }
+  }
+
+  test("SPARK-62679: H2 leaves the standard CHAR check to Spark for supplementary characters") {
+    val table = "h2.test.char_check"
+    val emoji = Character.toString(0x1F600)
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      withTable(table) {
+        sql(s"CREATE TABLE $table (id INT, c CHAR(3))")
+        withConnection { conn =>
+          Using.resource(conn.createStatement()) { stmt =>
+            stmt.executeUpdate(s"""INSERT INTO "test"."char_check" VALUES (1, '$emoji')""")
+            // H2 counts UTF-16 code units: using RPAD would lose the row in this comparison.
+            Using.resource(stmt.executeQuery(s"SELECT RPAD('$emoji', 3, ' ')")) { rs =>
+              assert(rs.next() && rs.getString(1) == s"$emoji ")
+            }
+          }
+        }
+        val df = sql(s"SELECT id FROM $table WHERE c = '$emoji  '")
+        checkFiltersRemoved(df, removed = false)
+        checkPushedInfo(df, "PushedFilters: []")
         checkAnswer(df, Row(1))
       }
     }

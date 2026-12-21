@@ -139,6 +139,16 @@ object PushDownUtils extends Logging {
       scanBuilder: ScanBuilder,
       filters: Seq[Expression],
       partitionFields: Option[Seq[PartitionPredicateField]])
+      : (Either[Seq[sources.Filter], Seq[Predicate]], Seq[Expression]) =
+    pushFilters(scanBuilder, filters, partitionFields, Nil)
+
+  // pruningPredicates are extra offers for the first V2 pass only. The caller retains their
+  // Spark filters even if the source accepts them.
+  private[v2] def pushFilters(
+      scanBuilder: ScanBuilder,
+      filters: Seq[Expression],
+      partitionFields: Option[Seq[PartitionPredicateField]],
+      pruningPredicates: Seq[Predicate])
       : (Either[Seq[sources.Filter], Seq[Predicate]], Seq[Expression]) = {
     // Both V2 filter APIs keep non-deterministic filters for post-scan evaluation. A source may
     // evaluate a pushed predicate a different number of times or at a different point than Spark,
@@ -183,7 +193,7 @@ object PushDownUtils extends Logging {
         val (translated, untranslatableExprs) = deterministicFilters.partitionMap { expr =>
           toPredicate(expr).map(_ -> expr).toLeft(expr)
         }
-        val offered = translated.map(_._1)
+        val offered = translated.map(_._1) ++ pruningPredicates
         val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
         val firstPushed = r.pushedPredicates().toImmutableArraySeq
         val omitted = offered.diff(returned)
@@ -194,12 +204,17 @@ object PushDownUtils extends Logging {
           (Right(firstPushed), ordered)
         }
 
+        // A returned pruning-only predicate has no strict offer to rebuild or retry in the
+        // partition pass. Each one contains a marker the strict translator never builds, so
+        // it cannot be mistaken for a strict offer.
+        val pruningSet = pruningPredicates.toSet
+        assert(!translated.exists(t => pruningSet(t._1)))
         if (returned.diff(offered).nonEmpty) {
           recheckAll("pushPredicates returned a new predicate or too many copies of one")
         } else if (omitted.diff(firstPushed).nonEmpty) {
           recheckAll("an offered predicate was neither returned nor reported as pushed")
         } else {
-          matchReturnedPredicates(translated, returned) match {
+          matchReturnedPredicates(translated, returned.filterNot(pruningSet)) match {
             case None =>
               recheckAll("a returned predicate matches distinct original expressions")
             case Some(postScan) if mayHaveRebuiltResidual(omitted, returned) =>

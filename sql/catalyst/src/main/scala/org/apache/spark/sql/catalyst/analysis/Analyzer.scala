@@ -965,6 +965,7 @@ class Analyzer(
       ResolveCollationName ::
       ResolveSchemaEvolution ::
       ValidateEventTimeWatermarkColumn ::
+      BindCapturedCharReferences ::
       new ResolveReferences(catalogManager) ::
       // Please do not insert any other rules in between. See the TODO comments in rule
       // ResolveLateralColumnAliasReference for more details.

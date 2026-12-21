@@ -25,11 +25,12 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatisti
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, NullPropagation, PruneFilters}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Filter, Histogram, HistogramBin, Project, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Filter, Histogram, HistogramBin, Project, Statistics, Union}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{CharPaddingMetadata, CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
 import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
@@ -1219,6 +1220,186 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
     assert(relationWithMetadata ne relation)
     assert(relationWithMetadata.getTagValue(tag).contains(()))
+  }
+
+  test("SPARK-62533: a streaming relation's identity includes its effective CHAR read mode") {
+    val table = new FakeTableWithSchema() with SupportsMetadataColumns {
+      override def metadataColumns(): Array[MetadataColumn] = Array(new MetadataColumn {
+        override def name(): String = "tag"
+        override def dataType(): DataType = CharType(3)
+      })
+    }
+    def relation(standard: Boolean, padding: Boolean): StreamingRelationV2 = {
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard.toString,
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> padding.toString,
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        StreamingRelationV2.create(None, table.name(), table, CaseInsensitiveStringMap.empty(),
+          None, None, None)
+      }
+    }
+    val sources = Seq(relation(false, false), relation(false, true), relation(true, true))
+    // The policy for a hidden CHAR is not part of the identity until the column is exposed.
+    assert(sources.forall(_.sameResult(sources.head)))
+    val reads = sources.map(_.withMetadataColumns())
+    assert(reads.map(_.schema).distinct.size === 1)
+    assert(reads.map(_.canonicalized).distinct.size === 3)
+    // The policy belongs only to CHAR attributes in the analyzed query. The schema a table
+    // stores contains the raw type but not the query's runtime policy.
+    val padding = CharPaddingMetadata
+    reads.foreach { r =>
+      assert(padding.get(r.output.head.metadata).isEmpty)
+      val charMetadata = r.output.last.metadata
+      assert(padding.get(charMetadata).isDefined)
+      assert(DataTypeUtils.fromAttributes(r.output).fields.last.metadata eq charMetadata)
+      val schema = padding.publicSchema(r.schema)
+      assert(schema.fields.head eq r.schema.fields.head)
+      assert(padding.publicSchema(schema) eq schema)
+      val exported = schema.fields.last.metadata
+      assert(exported === charMetadata)
+      assert(padding.get(exported).isEmpty)
+      val stored = Metadata.fromJson(exported.json)
+      assert(CharVarcharUtils.getRawType(stored).contains(CharType(3)))
+      assert(padding.get(stored).isEmpty)
+    }
+
+    val checked = reads.last
+    checked.setAnalyzed()
+    withSQLConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "false") {
+      val fresh = checked.newInstance().asInstanceOf[StreamingRelationV2]
+      assert(fresh.outputSet.intersect(checked.outputSet).isEmpty)
+      assert(fresh.failableOutputAttributes === AttributeSet(Seq(fresh.output.last)))
+      assert(fresh.analyzed)
+      assert(fresh.sameResult(checked))
+    }
+    // A connector rule can copy the relation with its output reordered, pruned or extended.
+    val reordered = checked.copy(output = checked.output.reverse)
+    assert(reordered.failableOutputAttributes === AttributeSet(Seq(checked.output.last)))
+    val pruned = checked.copy(output = checked.output.init)
+    assert(pruned.failableOutputAttributes.isEmpty && pruned.charVarcharReadMode.isEmpty)
+    val added = sources.last.copy(output = sources.last.output :+ checked.output.last)
+    assert(added.charVarcharReadMode.contains(CharVarcharReadMode.Check))
+    assert(added.failableOutputAttributes === AttributeSet(Seq(checked.output.last)))
+    // Canonicalization keeps the declaration at each normalized ordinal.
+    val char2Md = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "char(2)").build()
+    val varchar2Md = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "varchar(2)").build()
+    val char2 = sources.last.copy(
+      output = sources.last.output :+ AttributeReference("c", StringType, metadata = char2Md)())
+    val varchar2 = sources.last.copy(
+      output = sources.last.output :+ AttributeReference("c", StringType, metadata = varchar2Md)())
+    assert(!char2.sameResult(varchar2))
+  }
+
+  test("SPARK-62533: a streaming relation keeps the nested NOT NULL handling of its analysis") {
+    val table = new FakeTableWithSchema() with SupportsMetadataColumns {
+      override def metadataColumns(): Array[MetadataColumn] = Array(new MetadataColumn {
+        override def name(): String = "tag"
+        override def dataType(): DataType = CharType(3)
+      })
+    }
+    for (legacy <- Seq(false, true)) {
+      val relation = withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> legacy.toString) {
+        StreamingRelationV2.create(None, table.name(), table, CaseInsensitiveStringMap.empty(),
+          None, None, None)
+      }
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> (!legacy).toString) {
+        val read = relation.withMetadataColumns()
+        assert(read.charVarcharReadMode.isDefined)
+        assert(read.charVarcharTrustNestedNotNull == !legacy)
+      }
+    }
+  }
+
+  test("SPARK-62533: a union keeps the CHAR read policy when it widens a declared VARCHAR") {
+    val padding = CharPaddingMetadata
+    def attr(length: Option[Int], policy: padding.Value): Attribute = {
+      val dt = StructType(Seq(StructField("c", StringType), StructField("v", StringType)))
+      val metadata = length.fold(Metadata.empty) { n =>
+        padding.mark(new MetadataBuilder().putString(
+          CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
+          s"struct<c:char(3),v:varchar($n)>").build(), policy)
+      }
+      AttributeReference("s", dt, nullable = true, metadata)()
+    }
+    def merge(children: Attribute*): Attribute =
+      Union.mergeChildOutputs(children.map(Seq(_))).head
+    def declared(a: Attribute): Option[String] = CharVarcharUtils.getRawTypeString(a.metadata)
+    val Seq(raw3, raw10) = Seq(3, 10).map(n => attr(Some(n), padding.Raw))
+    val padded3 = attr(Some(3), padding.Padded)
+    val string = attr(None, padding.Raw)
+
+    // The same declaration keeps a policy for the values of both children.
+    assert(padding.get(merge(raw3, padded3).metadata).contains(padding.Mixed))
+    // Different declarations have no common policy, also after widening or restoring the type.
+    for (widened <- Seq(merge(raw3, raw10), merge(merge(raw3, raw10), raw10))) {
+      assert(declared(widened).contains("struct<c:char(3),v:varchar(10)>"))
+      assert(padding.get(widened.metadata).contains(padding.NoCommonDeclaration))
+    }
+    val restored = merge(merge(raw3, string), raw10)
+    assert(declared(restored).contains("struct<c:char(3),v:varchar(3)>"))
+    assert(padding.get(restored.metadata).contains(padding.NoCommonDeclaration))
+    val removed = merge(string, raw3)
+    assert(declared(removed).isEmpty && padding.get(removed.metadata).isEmpty)
+
+    // A union cast that only changes nullability keeps the values and their policy.
+    val notNull = StructType(Seq(StructField("x", StringType, nullable = false)))
+    val childMetadata = padding.mark(new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "struct<x:char(3)>")
+      .build(), padding.Raw)
+    val child = AttributeReference("s", notNull, nullable = true, childMetadata)()
+    val castMetadata = Union.coercionCastMetadata(child, notNull.asNullable)
+    assert(castMetadata.flatMap(padding.get).contains(padding.Raw))
+  }
+
+  test("SPARK-62533: a union merges nested CHAR policies, not other metadata") {
+    val padding = CharPaddingMetadata
+    val dt = CharType(3, "UTF8_LCASE")
+    def output(name: String, nullable: Boolean, policy: padding.Value): Seq[Attribute] = {
+      val metadata = new MetadataBuilder()
+        .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, dt.catalogString)
+        .putString("comment", name).build()
+      val field = StructField(name, dt.toStringType, nullable, padding.mark(metadata, policy))
+      Seq(AttributeReference("s", StructType(Seq(field)), nullable)())
+    }
+    val children = Seq(output("left", nullable = false, padding.Raw),
+      output("right", nullable = true, padding.Padded))
+    val merged = Union.mergeChildOutputs(children).head
+    assert(merged.nullable && merged.exprId == children.head.head.exprId)
+    assert(merged.dataType === children.map(_.head.dataType).reduce(StructType.unionLikeMerge))
+    val field = merged.dataType.asInstanceOf[StructType].fields.head
+    assert(field.name == "left" && field.nullable && field.dataType == dt.toStringType)
+    assert(field.metadata.getString("comment") == "left")
+    assert(padding.get(field.metadata).contains(padding.Mixed))
+    assert(Union.mergeChildOutputs(Seq.fill(2)(children.head)).head eq children.head.head)
+  }
+
+  test("SPARK-62533: a heterogeneous partial union never acquires a CHAR read policy") {
+    val padding = CharPaddingMetadata
+    val key = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+    val c = new MetadataBuilder().putString(key, "char(3)").putString("comment", "left").build()
+    val raw = padding.mark(c, padding.Raw)
+    val padded = padding.mark(c, padding.Padded)
+    for (other <- Seq(Metadata.empty, new MetadataBuilder().putString(key, "varchar(3)").build(),
+        padding.mark(new MetadataBuilder().putString(key, "char(4)").build(), padding.Raw))) {
+      for (first <- Seq(c, raw, padding.merge(raw, padded))) {
+        val partial = padding.merge(first, other)
+        // The persisted schema and its unrelated metadata are unchanged, even for an
+        // entirely unmarked partial union. Only the driver remembers the incompatibility.
+        assert(partial == c)
+        assert(padding.get(partial).contains(padding.NoCommonDeclaration))
+        assert(padding.get(padding.merge(raw, partial)).contains(padding.NoCommonDeclaration))
+        assert(padding.merge(partial, raw) eq partial)
+        val exported = padding.publicSchema(StructType(Seq(StructField("k", StringType,
+          metadata = partial))))
+        assert(exported("k").metadata == c && padding.get(exported("k").metadata).isEmpty)
+      }
+    }
   }
 
   test("nodePatterns declare the DSv2 relation identity tree patterns") {
