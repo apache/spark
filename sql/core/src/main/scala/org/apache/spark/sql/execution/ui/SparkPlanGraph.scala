@@ -120,7 +120,9 @@ object SparkPlanGraph {
     val nodes = mutable.ArrayBuffer[SparkPlanGraphNode]()
     val edges = mutable.ArrayBuffer[SparkPlanGraphEdge]()
     val exchanges = mutable.HashMap[SparkPlanInfo, SparkPlanGraphNode]()
-    buildSparkPlanGraphNode(planInfo, nodeIdGenerator, nodes, edges, null, null, exchanges)
+    val cachedPlans = mutable.HashMap[String, Seq[Long]]()
+    buildSparkPlanGraphNode(planInfo, nodeIdGenerator, nodes, edges, null, null, exchanges,
+      cachedPlans)
     new SparkPlanGraph(nodes.toSeq, edges.toSeq)
   }
 
@@ -131,7 +133,8 @@ object SparkPlanGraph {
       edges: mutable.ArrayBuffer[SparkPlanGraphEdge],
       parent: SparkPlanGraphNode,
       subgraph: SparkPlanGraphCluster,
-      exchanges: mutable.HashMap[SparkPlanInfo, SparkPlanGraphNode]): Unit = {
+      exchanges: mutable.HashMap[SparkPlanInfo, SparkPlanGraphNode],
+      cachedPlans: mutable.HashMap[String, Seq[Long]]): Unit = {
     planInfo.nodeName match {
       case name if name.startsWith("WholeStageCodegen") =>
         val metrics = planInfo.metrics.map { metric =>
@@ -147,10 +150,12 @@ object SparkPlanGraph {
         nodes += cluster
 
         buildSparkPlanGraphNode(
-          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, cluster, exchanges)
+          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, cluster,
+          exchanges, cachedPlans)
       case "InputAdapter" =>
         buildSparkPlanGraphNode(
-          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, null, exchanges)
+          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, null,
+          exchanges, cachedPlans)
       case "BroadcastQueryStage" | "ShuffleQueryStage" =>
         if (exchanges.contains(planInfo.children.head)) {
           // Point to the re-used exchange
@@ -158,14 +163,17 @@ object SparkPlanGraph {
           edges += SparkPlanGraphEdge(node.id, parent.id)
         } else {
           buildSparkPlanGraphNode(
-            planInfo.children.head, nodeIdGenerator, nodes, edges, parent, null, exchanges)
+            planInfo.children.head, nodeIdGenerator, nodes, edges, parent, null,
+            exchanges, cachedPlans)
         }
       case "TableCacheQueryStage" | "ResultQueryStage" =>
         buildSparkPlanGraphNode(
-          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, null, exchanges)
+          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, null,
+          exchanges, cachedPlans)
       case "Subquery" if subgraph != null =>
         // Subquery should not be included in WholeStageCodegen
-        buildSparkPlanGraphNode(planInfo, nodeIdGenerator, nodes, edges, parent, null, exchanges)
+        buildSparkPlanGraphNode(planInfo, nodeIdGenerator, nodes, edges, parent, null,
+          exchanges, cachedPlans)
       case "Subquery" if exchanges.contains(planInfo) =>
         val node = exchanges(planInfo)
         val newEdge = SparkPlanGraphEdge(node.id, parent.id)
@@ -177,7 +185,8 @@ object SparkPlanGraph {
         // Re-used subquery might appear before the original subquery, so skip this node and let
         // the previous `case` make sure the re-used and the original point to the same node.
         buildSparkPlanGraphNode(
-          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, subgraph, exchanges)
+          planInfo.children.head, nodeIdGenerator, nodes, edges, parent, subgraph,
+          exchanges, cachedPlans)
       case "ReusedExchange" if exchanges.contains(planInfo.children.head) =>
         // Point to the re-used exchange
         val node = exchanges(planInfo.children.head)
@@ -201,8 +210,31 @@ object SparkPlanGraph {
         if (parent != null) {
           edges += SparkPlanGraphEdge(node.id, parent.id)
         }
-        planInfo.children.foreach(
-          buildSparkPlanGraphNode(_, nodeIdGenerator, nodes, edges, node, subgraph, exchanges))
+        val cachedPlanId = if (name == "InMemoryTableScan") {
+          Option(planInfo.metadata).flatMap(_.get(SparkPlanInfo.CACHED_PLAN_ID_KEY))
+        } else {
+          None
+        }
+        cachedPlanId match {
+          case Some(id) if planInfo.children.isEmpty =>
+            // A later read of a cached plan that the plan info includes only under an earlier
+            // read: point to the nodes of that cached plan, the way a reused exchange does.
+            cachedPlans.get(id).foreach { fromIds =>
+              fromIds.foreach(fromId => edges += SparkPlanGraphEdge(fromId, node.id))
+            }
+          case _ =>
+            val numEdges = edges.size
+            planInfo.children.foreach(buildSparkPlanGraphNode(
+              _, nodeIdGenerator, nodes, edges, node, subgraph, exchanges, cachedPlans))
+            cachedPlanId.foreach { id =>
+              if (!cachedPlans.contains(id)) {
+                // The cached plan may start with e.g. a whole-stage codegen node, whose first
+                // operator then has the edge to this node, so remember the edges, not the child.
+                cachedPlans(id) = edges.iterator.drop(numEdges)
+                  .filter(_.toId == node.id).map(_.fromId).toSeq
+              }
+            }
+        }
     }
   }
 }
