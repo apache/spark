@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.collection.mutable
+
 import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
@@ -26,8 +28,9 @@ import org.apache.spark.sql.catalyst.catalog.{
   TemporaryViewRelation,
   UnresolvedCatalogRelation
 }
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, SubqueryAlias}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{
   CatalogManager,
   CatalogPlugin,
@@ -49,7 +52,8 @@ import org.apache.spark.sql.connector.catalog.{
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 
@@ -65,6 +69,7 @@ class RelationResolution(
 
   private def relationCache = AnalysisContext.get.relationCache
   private def tableCache = AnalysisContext.get.tableCache
+  private def v2ViewCache = AnalysisContext.get.v2ViewCache
   private def changelogCache = AnalysisContext.get.changelogCache
 
   /**
@@ -245,7 +250,20 @@ class RelationResolution(
   def resolveRelation(
       u: UnresolvedRelation,
       timeTravelSpec: Option[TimeTravelSpec] = None): Option[LogicalPlan] = {
-    val isWriteTarget = u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
+    if (u.getTagValue(SuppliedRelationRegistry.CATALOG_TARGET_TAG).isDefined) {
+      // A catalog-only command target is never replaced by a supplied relation.
+      SuppliedRelationRegistry.create(Nil).runWith {
+        resolveAnyRelation(u, timeTravelSpec)
+      }
+    } else {
+      resolveAnyRelation(u, timeTravelSpec)
+    }
+  }
+
+  private def resolveAnyRelation(
+      u: UnresolvedRelation,
+      timeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
+    val isWriteTarget = u.isWriteTarget
     val hasTimeTravelWriteOptions =
       isWriteTarget && CatalogV2Util.containsTimeTravelOptions(u.options)
     val timeTravelSpecFromOptions = if (hasTimeTravelWriteOptions) {
@@ -267,14 +285,15 @@ class RelationResolution(
     val isTimeTravel = finalTimeTravelSpec.isDefined || hasTimeTravelWriteOptions
     val identifier = u.multipartIdentifier
 
-    // system.session.v (3 parts): only local temp view by name; same as SessionCatalog matching.
+    // system.session.v (3 parts): overlay, then local temp view by name.
     if (CatalogManager.isFullyQualifiedSystemSessionViewName(identifier)) {
       val normalized = normalizeSessionQualifiedViewIdentifier(identifier)
-      return resolveTempView(
+      return lookupSuppliedTempView(
+        SuppliedRelationRegistry.sessionIdentity(identifier.last),
         normalized,
         u.isStreaming,
         isTimeTravel
-      )
+      ).orElse(resolveTempView(normalized, u.isStreaming, isTimeTravel))
     }
 
     // Two-part session.v: local temp view `v`, or persistent relation `v` in schema `session`.
@@ -283,7 +302,12 @@ class RelationResolution(
         identifier.head.equalsIgnoreCase(CatalogManager.SESSION_NAMESPACE)) {
       val viewNameOnly = Seq(identifier.last)
       val tempSession = () =>
-        resolveTempView(viewNameOnly, u.isStreaming, isTimeTravel)
+        lookupSuppliedTempView(
+          SuppliedRelationRegistry.sessionIdentity(identifier.last),
+          viewNameOnly,
+          u.isStreaming,
+          isTimeTravel
+        ).orElse(resolveTempView(viewNameOnly, u.isStreaming, isTimeTravel))
       val persistentSessionDb = () =>
         tryResolvePersistent(u, identifier, finalTimeTravelSpec)
       return if (conf.prioritizeSystemCatalog) {
@@ -293,14 +317,22 @@ class RelationResolution(
       }
     }
 
-    // Multi-part (but not session-qualified): try temp view first (e.g. global_temp.tbl1), then
-    // persistent.
+    // Multi-part (but not session-qualified): overlay and temp view (e.g. global_temp.tbl1),
+    // then persistent.
     if (identifier.length > 1) {
-      return resolveTempView(
-        identifier,
-        u.isStreaming,
-        isTimeTravel
-      ).orElse(tryResolvePersistent(u, identifier, finalTimeTravelSpec))
+      val globalOverlay =
+        if (identifier.length == 2 && v1SessionCatalog.isGlobalTempViewDB(identifier.head)) {
+          lookupSuppliedTempView(
+            SuppliedRelationRegistry.canonicalize(catalogManager, identifier),
+            identifier,
+            u.isStreaming,
+            isTimeTravel)
+        } else {
+          None
+        }
+      return globalOverlay
+        .orElse(resolveTempView(identifier, u.isStreaming, isTimeTravel))
+        .orElse(tryResolvePersistent(u, identifier, finalTimeTravelSpec))
     }
 
     // 1-part name: try each step in [[relationResolutionSteps]] order (from
@@ -309,13 +341,86 @@ class RelationResolution(
     for (step <- steps) {
       val result = step match {
         case SessionScopeStep =>
-          resolveTempView(identifier, u.isStreaming, isTimeTravel)
+          lookupSuppliedTempView(
+            SuppliedRelationRegistry.sessionIdentity(identifier.head),
+            identifier,
+            u.isStreaming,
+            isTimeTravel
+          ).orElse(resolveTempView(identifier, u.isStreaming, isTimeTravel))
         case PersistentCatalogStep(prefix) =>
           tryResolvePersistent(u, prefix ++ identifier, finalTimeTravelSpec)
       }
       if (result.isDefined) return result
     }
     None
+  }
+
+  /**
+   * The schema-only stand-in for the supplied relation of `identity`, if one is supplied. The
+   * stand-in eclipses the real object of that identity for this analysis. Each lookup site passes
+   * its identity by name, and the registry is read before the identity is built, so a call with no
+   * supplied relations costs one thread-local read here. The hooks stay in the lookup steps because
+   * supplied objects are statement-scoped thread-local state read where names are resolved;
+   * carrying them through the analyzer instead would hand that state between components, where
+   * losing it would silently drop the stand-ins.
+   */
+  private def lookupSuppliedRelation(
+      identity: => Seq[String])(checkMode: => Unit): Option[LogicalPlan] = {
+    if (SuppliedRelationRegistry.get().isEmpty) return None
+    val name = identity
+    SuppliedRelationRegistry.lookup(name, conf.resolver).map { relation =>
+      checkMode
+      val schema = relation.schema.getOrElse {
+        throw QueryCompilationErrors.dataSchemaNotSpecifiedError(toSQLId(name))
+      }
+      val local = LocalRelation(schema)
+      local.setTagValue(SuppliedRelationRegistry.IDENTITY_TAG, name)
+      SubqueryAlias(name, local)
+    }
+  }
+
+  /**
+   * The stand-in for a supplied temp view identity, if one is supplied. The stand-in is a batch
+   * relation with no versions, so a streaming or time-travel read of it fails with the error the
+   * view lookup it eclipses raises for a non-streaming view or for time travel, and `identifier`
+   * names the relation in that error as the view lookup does.
+   */
+  private def lookupSuppliedTempView(
+      identity: => Seq[String],
+      identifier: Seq[String],
+      isStreaming: Boolean,
+      isTimeTravel: Boolean): Option[LogicalPlan] = {
+    lookupSuppliedRelation(identity) {
+      if (isStreaming) {
+        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier)
+      }
+      if (isTimeTravel) {
+        throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
+      }
+    }
+  }
+
+  /**
+   * Checks a read or write that resolves to a supplied persistent stand-in. The stand-in is a
+   * batch schema-only relation, with no versions and no streaming source, so a streaming read or
+   * a time-travel read of it fails. A write target keeps the time-travel checks of the persistent
+   * lookup it eclipses.
+   */
+  private def checkSuppliedPersistentRead(
+      u: UnresolvedRelation,
+      catalog: CatalogPlugin,
+      ident: Identifier,
+      finalTimeTravelSpec: Option[TimeTravelSpec]): Unit = {
+    if (u.isStreaming) {
+      throw QueryCompilationErrors.unsupportedTableOperationError(
+        catalog, ident, "either micro-batch or continuous scan")
+    }
+    if (u.options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
+      rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
+    } else if (finalTimeTravelSpec.nonEmpty) {
+      throw QueryCompilationErrors.timeTravelUnsupportedError(
+        toSQLId(ident.toQualifiedNameParts(catalog)))
+    }
   }
 
   /**
@@ -327,18 +432,14 @@ class RelationResolution(
       finalTimeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
     expandIdentifier(identifier) match {
       case CatalogAndIdentifier(catalog, ident) =>
+        val supplied = lookupSuppliedRelation(ident.toQualifiedNameParts(catalog)) {
+          checkSuppliedPersistentRead(u, catalog, ident, finalTimeTravelSpec)
+        }
+        if (supplied.isDefined) return supplied
         val planId = u.getTagValue(LogicalPlan.PLAN_ID_TAG)
         val writePrivileges = u.options.get(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
         val finalOptions = u.clearWritePrivileges.options
-        if (writePrivileges != null) {
-          CatalogV2Util.rejectTimeTravelOptionsForWrite(catalog, ident, finalOptions)
-        }
-        // Time travel applies to reads only; reject an explicit time-travel specification on a
-        // write target with a user-facing error.
-        if (finalTimeTravelSpec.nonEmpty && writePrivileges != null) {
-          throw QueryCompilationErrors.timeTravelUnsupportedError(
-            toSQLId(ident.toQualifiedNameParts(catalog)))
-        }
+        rejectTimeTravelForWrite(u, catalog, ident, finalTimeTravelSpec)
         val key = toCacheKey(catalog, ident, finalTimeTravelSpec, finalOptions)
         // A reference that requires write privileges is never served from the per-query relation
         // cache. The catalog authorizes the write during the uncached `loadTable` below, and a
@@ -349,7 +450,30 @@ class RelationResolution(
         //
         // The cache key includes the options, so a hit means the options already match and each
         // reference's own bag is honored without re-applying it here.
-        val cached = if (writePrivileges == null) relationCache.get(key) else None
+        //
+        // A cached v2 view with CHAR/VARCHAR columns keeps its raw CatalogTable in `v2ViewCache`
+        // so a later reference resolving under other first-class CHAR/VARCHAR settings or another
+        // value of `spark.sql.legacy.keepCharVarcharTypesInV2Views` gets its own typing without
+        // reloading the view from its catalog.
+        val cached = if (writePrivileges == null) {
+          v2ViewCache.get(key).map { entry =>
+            if (u.isStreaming) {
+              createDataSourceV1Scan(ident, entry.rawView, finalOptions, isStreaming = true)
+            } else {
+              entry.getOrElseUpdate(
+                conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS),
+                conf.charVarcharFirstClassTypes) {
+                val schema = typeV2ViewSchema(entry.rawView.schema)
+                val typed =
+                  if (schema eq entry.rawView.schema) entry.rawView
+                  else entry.rawView.copy(schema = schema)
+                createDataSourceV1Scan(ident, typed, finalOptions, isStreaming = false)
+              }
+            }
+          }.orElse(relationCache.get(key))
+        } else {
+          None
+        }
         cached
           .map(adaptCachedRelation(_, planId))
           .orElse {
@@ -444,7 +568,8 @@ class RelationResolution(
                 relation,
                 finalOptions,
                 u.isStreaming,
-                finalTimeTravelSpec)
+                finalTimeTravelSpec,
+                key)
               // A write target skips cache lookup above so authorization always runs, but its
               // freshly loaded Table is still published for subsequent reads, matching the
               // relation cache behavior below.
@@ -460,10 +585,35 @@ class RelationResolution(
   }
 
   /**
+   * Rejects time travel on a write target of `ident`. Time travel applies to reads only, so an
+   * explicit time-travel option or specification on a write target fails with a user-facing error.
+   */
+  private def rejectTimeTravelForWrite(
+      u: UnresolvedRelation,
+      catalog: CatalogPlugin,
+      ident: Identifier,
+      finalTimeTravelSpec: Option[TimeTravelSpec]): Unit = {
+    val writePrivileges = u.options.get(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
+    if (writePrivileges != null) {
+      CatalogV2Util.rejectTimeTravelOptionsForWrite(catalog, ident, u.clearWritePrivileges.options)
+    }
+    if (finalTimeTravelSpec.nonEmpty && writePrivileges != null) {
+      throw QueryCompilationErrors.timeTravelUnsupportedError(
+        toSQLId(ident.toQualifiedNameParts(catalog)))
+    }
+  }
+
+  /**
    * Resolve a CDC (CHANGES) query: look up the catalog, call loadChangelog(), wrap in
    * ChangelogTable, and return a DataSourceV2Relation.
    */
   def resolveChangelog(u: UnresolvedRelation, ctx: ChangelogContext): Option[LogicalPlan] = {
+    // A stand-in has no changelog, and the changelog lookup below never consults the supplied
+    // relations, so a CHANGES read of one fails here rather than reading the eclipsed object.
+    if (isSuppliedChangelogTarget(u)) {
+      throw QueryCompilationErrors.cdcUnsupportedOnRelationError(
+        toSQLId(u.multipartIdentifier))
+    }
     expandIdentifier(u.multipartIdentifier) match {
       case CatalogAndIdentifier(catalog, ident) =>
         val tableCatalog = catalog.asTableCatalog
@@ -482,6 +632,28 @@ class RelationResolution(
     }
   }
 
+  /**
+   * Whether a CHANGES read of `u` names a supplied relation under an identity the changelog lookup
+   * reads: a persistent identity or a two-part global temp identity.
+   */
+  private def isSuppliedChangelogTarget(u: UnresolvedRelation): Boolean = {
+    val parts = u.multipartIdentifier
+    if (SuppliedRelationRegistry.get().isEmpty) {
+      false
+    } else {
+      val persistent = expandIdentifier(parts) match {
+        case CatalogAndIdentifier(catalog, ident) =>
+          SuppliedRelationRegistry.lookup(ident.toQualifiedNameParts(catalog), conf.resolver)
+            .isDefined
+        case _ => false
+      }
+      val globalTempDb = conf.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
+      val globalTemp = parts.length == 2 && parts.head.equalsIgnoreCase(globalTempDb) &&
+        SuppliedRelationRegistry.lookup(Seq(globalTempDb, parts(1)), conf.resolver).isDefined
+      persistent || globalTemp
+    }
+  }
+
   private def lookupSharedRelationCache(
       catalog: CatalogPlugin,
       ident: Identifier,
@@ -494,11 +666,47 @@ class RelationResolution(
   private def adaptCachedRelation(cached: LogicalPlan, planId: Option[Long]): LogicalPlan = {
     val plan = cached transform {
       case multi: MultiInstanceRelation =>
-        val newRelation = multi.newInstance()
+        val newRelation = multi match {
+          case r: DataSourceV2Relation => DataSourceV2Relation.newInstanceForRead(r)
+          case _ => multi.newInstance()
+        }
         newRelation.copyTagsFrom(multi)
         newRelation
     }
     cloneWithPlanId(plan, planId)
+  }
+
+  private def typeV2ViewSchema(rawSchema: StructType): StructType = {
+    if (!CharVarcharUtils.hasCharVarchar(rawSchema) ||
+        conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)) {
+      rawSchema
+    } else {
+      // Unless CHAR/VARCHAR are first-class types (`spark.sql.preserveCharVarcharTypeInfo`
+      // or `spark.sql.charVarchar.standardSemantics.enabled`), the query engine does not
+      // support them, so expose such view columns as "annotated" strings, as
+      // `SessionCatalog.getTableMetadata` does for a v1 view.
+      CharVarcharUtils.replaceCharVarcharWithStringInSchema(rawSchema)
+    }
+  }
+
+  private def createDataSourceV1Scan(
+      ident: Identifier,
+      v1Table: CatalogTable,
+      options: CaseInsensitiveStringMap,
+      isStreaming: Boolean): LogicalPlan = {
+    if (isStreaming) {
+      if (v1Table.isViewLike) {
+        throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
+          v1Table.fullIdent
+        )
+      }
+      SubqueryAlias(
+        v1Table.fullIdent,
+        UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
+      )
+    } else {
+      v1SessionCatalog.getRelation(v1Table, options)
+    }
   }
 
   private def createRelation(
@@ -507,28 +715,24 @@ class RelationResolution(
       relation: Option[Relation],
       options: CaseInsensitiveStringMap,
       isStreaming: Boolean,
-      timeTravelSpec: Option[TimeTravelSpec]): Option[LogicalPlan] = {
-    def createDataSourceV1Scan(v1Table: CatalogTable): LogicalPlan = {
-      if (isStreaming) {
-        if (v1Table.isViewLike) {
-          throw QueryCompilationErrors.permanentViewNotSupportedByStreamingReadingAPIError(
-            ident.quoted
-          )
-        }
-        SubqueryAlias(
-          v1Table.fullIdent,
-          UnresolvedCatalogRelation(v1Table, options, isStreaming = true)
-        )
-      } else {
-        v1SessionCatalog.getRelation(v1Table, options)
-      }
-    }
-
+      timeTravelSpec: Option[TimeTravelSpec],
+      cacheKey: RelationCacheKey): Option[LogicalPlan] = {
     relation.map {
       // A view is interpreted via v1: project it to a `CatalogTable` and run the v1 scan path,
       // which expands the view text.
       case v: View =>
-        createDataSourceV1Scan(V1Table.toCatalogTable(catalog, ident, v))
+        val viewTable = V1Table.toCatalogTable(catalog, ident, v)
+        val schema = typeV2ViewSchema(viewTable.schema)
+        val typed = if (schema eq viewTable.schema) viewTable else viewTable.copy(schema = schema)
+        val plan = createDataSourceV1Scan(ident, typed, options, isStreaming)
+        if (!isStreaming && CharVarcharUtils.hasCharVarchar(viewTable.schema)) {
+          val entry = new CachedV2View(viewTable)
+          entry.getOrElseUpdate(
+            conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS),
+            conf.charVarcharFirstClassTypes)(plan)
+          v2ViewCache.update(cacheKey, entry)
+        }
+        plan
 
       // To utilize this code path to execute V1 commands, e.g. INSERT,
       // either it must be session catalog, or tracksPartitionsInCatalog
@@ -539,13 +743,14 @@ class RelationResolution(
       case v1Table: V1Table
           if CatalogV2Util.isSessionCatalog(catalog)
           || !v1Table.catalogTable.tracksPartitionsInCatalog =>
-        createDataSourceV1Scan(v1Table.v1Table)
+        createDataSourceV1Scan(ident, v1Table.v1Table, options, isStreaming)
 
       // DelegatingTable is a sentinel meaning "interpret via v1", so unlike the V1Table
       // case above we apply no session-catalog / tracksPartitionsInCatalog guard -- any catalog
       // returning DelegatingTable has opted into v1 read semantics.
       case t: DelegatingTable =>
-        createDataSourceV1Scan(V1Table.toCatalogTable(catalog, ident, t))
+        createDataSourceV1Scan(
+          ident, V1Table.toCatalogTable(catalog, ident, t), options, isStreaming)
 
       case table: Table =>
         if (isStreaming) {
@@ -584,7 +789,7 @@ class RelationResolution(
     lookupTempView(identifier).map { v =>
       val tempViewPlan = v1SessionCatalog.getTempViewRelation(v)
       if (isStreaming && !tempViewPlan.isStreaming) {
-        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier.quoted)
+        throw QueryCompilationErrors.readNonStreamingTempViewError(identifier)
       }
       if (isTimeTravel) {
         throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(identifier))
@@ -679,19 +884,14 @@ class RelationResolution(
       resolvedCatalog: TableCatalog,
       table: Table): DataSourceV2Relation = {
     V2ReferenceUtils.validateLoadedTable(table, ref)
-    DataSourceV2Relation(
-      table = table,
-      output = ref.output,
-      catalog = Some(resolvedCatalog),
-      identifier = Some(ref.identifier),
-      options = ref.options)
+    ref.toRelation(table, resolvedCatalog)
   }
 
   private def adaptCachedRelation(cached: LogicalPlan, ref: V2TableReference): LogicalPlan = {
     cached transform {
       case r: DataSourceV2Relation if matchesReference(r, ref) =>
         V2ReferenceUtils.validateLoadedTable(r.table, ref)
-        r.copy(output = ref.output, options = ref.options)
+        ref.toRelation(r.table, r.catalog.get.asTableCatalog)
     }
   }
 
@@ -754,5 +954,23 @@ class RelationResolution(
       case None =>
         plan
     }
+  }
+}
+
+/**
+ * Per-query cache entry for a v2 view whose stored schema contains CHAR/VARCHAR columns.
+ * Retains the raw [[CatalogTable]] loaded from the catalog and caches the unexpanded view plan
+ * per CHAR/VARCHAR typing mode so later references under different settings are re-typed without
+ * reloading from the catalog.
+ */
+private[analysis] final class CachedV2View(val rawView: CatalogTable) {
+  private val byMode = mutable.Map.empty[(Boolean, Boolean), LogicalPlan]
+
+  def getOrElseUpdate(
+      keepV2Types: Boolean,
+      firstClassTypes: Boolean)(build: => LogicalPlan): LogicalPlan = {
+    // When keepV2Types is true, the raw schema is kept regardless of firstClassTypes.
+    val mode = (keepV2Types, !keepV2Types && firstClassTypes)
+    byMode.getOrElseUpdate(mode, build)
   }
 }

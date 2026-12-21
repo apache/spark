@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.sql.{Date, Timestamp}
-import java.time.{Duration, LocalDate, LocalDateTime, LocalTime, Period}
+import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period}
 import java.time.temporal.ChronoUnit
 import java.util.{Calendar, Locale, TimeZone}
 
@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils._
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.catalyst.util.IntervalUtils.microsToDuration
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, MINUTE, SECOND}
@@ -329,6 +329,70 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast("abcdef", DecimalType(4, 2)).nullable)
     assert(cast("abcdef", DoubleType).nullable)
     assert(cast("abcdef", FloatType).nullable)
+  }
+
+  test("SPARK-59182: cast from string trims the characters that String.trim removes") {
+    import org.apache.spark.unsafe.types.CalendarInterval
+
+    Seq(
+      ("1", ByteType, 1.toByte),
+      ("1", ShortType, 1.toShort),
+      ("1", IntegerType, 1),
+      ("1", LongType, 1L),
+      ("1.5", FloatType, 1.5f),
+      ("1.5", DoubleType, 1.5),
+      ("1.5", DecimalType(2, 1), Decimal(1.5)),
+      ("true", BooleanType, true),
+      ("2024-01-02", DateType, LocalDate.of(2024, 1, 2)),
+      ("2024-01-02 03:04:05", TimestampType, Instant.parse("2024-01-02T03:04:05Z")),
+      ("2024-01-02 03:04:05", TimestampNTZType, LocalDateTime.of(2024, 1, 2, 3, 4, 5)),
+      ("2024-01-02 03:04:05.123456789", TimestampLTZNanosType(9),
+        instantToNanosVal(Instant.parse("2024-01-02T03:04:05.123456789Z"))),
+      ("2024-01-02 03:04:05.123456789", TimestampNTZNanosType(9),
+        localDateTimeToNanosVal(LocalDateTime.of(2024, 1, 2, 3, 4, 5, 123456789))),
+      ("03:04:05", TimeType(), localTime(3, 4, 5)),
+      ("1-2", YearMonthIntervalType(), 14),
+      ("1 02:03:04", DayTimeIntervalType(), 93784000000L),
+      ("1 day", CalendarIntervalType, new CalendarInterval(0, 1, 0L))
+    ).foreach { case (value, to, expected) =>
+      // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
+      checkEvaluation(cast("\u0000\u001F \t" + value + "\n \u0001", to, UTC_OPT), expected)
+
+      // DEL (U+007F) is not trimmed, so the input is malformed.
+      Seq(value + "\u007F", "\u007F" + value).foreach { input =>
+        to match {
+          case _: YearMonthIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING",
+              Map(
+                "typeName" -> "interval year to month",
+                "intervalStr" -> "year-month",
+                "supportedFormat" -> "`[+|-]y-m`, `INTERVAL [+|-]'[+|-]y-m' YEAR TO MONTH`",
+                "input" -> input))
+          case _: DayTimeIntervalType =>
+            checkErrorInExpression[SparkIllegalArgumentException](
+              cast(input, to),
+              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE",
+              Map(
+                "typeName" -> "interval day to second",
+                "intervalStr" -> "day-time",
+                "supportedFormat" ->
+                  "`[+|-]d h:m:s.n`, `INTERVAL [+|-]'[+|-]d h:m:s.n' DAY TO SECOND`",
+                "input" -> input))
+          case CalendarIntervalType =>
+            // A cast to CalendarIntervalType returns NULL for a malformed string in every mode.
+            checkEvaluation(cast(input, to), null)
+          case _ if evalMode == EvalMode.LEGACY =>
+            checkEvaluation(cast(input, to, UTC_OPT), null)
+          case _ =>
+            checkExceptionInExpression[RuntimeException](
+              cast(input, to, UTC_OPT),
+              s"The value ${toSQLValue(input, StringType)} of the type ${toSQLType(StringType)} " +
+                s"cannot be cast to ${toSQLType(to)} because it is malformed.")
+        }
+      }
+    }
   }
 
   test("SPARK-60118: cast string of zero with a large exponent to decimal") {
@@ -934,19 +998,136 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-57303: try-cast nullability follows up-cast admissibility for the timestamp family") {
-    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: an up-cast (lossless widening
-    // within the timestamp family, or DATE -> ts) never fails, so a non-null child stays non-null;
-    // a lossy narrowing is not an up-cast, so the try-cast is conservatively nullable.
+    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: a lossless widening within the
+    // TIMESTAMP or the TIMESTAMP_NTZ family never fails, so a non-null child stays non-null; a
+    // lossy narrowing is not an up-cast, so the try-cast is conservatively nullable. DATE -> ts and
+    // the up-casts between the two families can overflow (a date far from the epoch, a time zone
+    // shift near an end of the range), so they are nullable too. In a nested type, such an
+    // overflow in an element, value or field declared NOT NULL, or in a map key, makes the
+    // enclosing value NULL, so the try-cast is nullable when that value is NOT NULL up to the top.
     def tryCast(from: DataType, to: DataType): Cast =
       Cast(AttributeReference("c", from, nullable = false)(), to, evalMode = EvalMode.TRY)
     foreachNanosPrecision { p =>
-      // Lossless widening micros -> nanos(p) and DATE -> nanos(p): non-null child stays non-null.
+      // Lossless widening micros -> nanos(p): non-null child stays non-null.
       assert(!tryCast(TimestampNTZType, TimestampNTZNanosType(p)).nullable)
       assert(!tryCast(TimestampType, TimestampLTZNanosType(p)).nullable)
-      assert(!tryCast(DateType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(DateType, TimestampNTZNanosType(p)).nullable)
       // Lossy narrowing nanos(p) -> micros is not an up-cast, so the try-cast is nullable.
       assert(tryCast(TimestampNTZNanosType(p), TimestampNTZType).nullable)
       assert(tryCast(TimestampLTZNanosType(p), TimestampType).nullable)
+      // Between the TIMESTAMP and TIMESTAMP_NTZ families: shifted by the time zone, can overflow.
+      assert(tryCast(TimestampType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZType, TimestampLTZNanosType(p)).nullable)
+      assert(tryCast(TimestampLTZNanosType(p), TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZNanosType(p), TimestampLTZNanosType(p)).nullable)
+    }
+    assert(tryCast(TimestampType, TimestampNTZType).nullable)
+    assert(tryCast(TimestampNTZType, TimestampType).nullable)
+  }
+
+  test("SPARK-62950: try-cast between TIMESTAMP and TIMESTAMP_NTZ that overflows gives NULL") {
+    // Tokyo is ahead of UTC: the largest instant overflows when shifted to local time, and the
+    // smallest local time overflows when shifted back to an instant.
+    val tokyo = Some("Asia/Tokyo")
+    Seq(
+      Cast(Literal.create(Long.MaxValue, TimestampType), TimestampNTZType, tokyo, EvalMode.TRY),
+      Cast(Literal.create(Long.MinValue, TimestampNTZType), TimestampType, tokyo, EvalMode.TRY)
+    ).foreach { cast =>
+      assert(cast.nullable)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast of a date far from the epoch to a timestamp gives NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val targets = Seq(TimestampType, TimestampNTZType) ++
+      Seq(TimestampNTZNanosType(9), TimestampLTZNanosType(9))
+    targets.foreach { to =>
+      val cast = Cast(farDate, to, evalMode = EvalMode.TRY)
+      assert(cast.nullable, to)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast that fails in a NOT NULL nested slot gives NULL for the nearest " +
+      "enclosing value that can be NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val nearDate = Literal.create(19000, DateType)
+    val nearMicros = 19000L * MICROS_PER_DAY
+    def tryCast(child: Expression, to: DataType): Cast = Cast(child, to, UTC_OPT, EvalMode.TRY)
+    def struct(value: Expression): Expression = CreateNamedStruct(Seq(Literal("a"), value))
+    val notNullField = StructType(Seq(StructField("a", TimestampType, nullable = false)))
+
+    // A NOT NULL struct field: the struct becomes NULL, and so does the field taken from it.
+    val farStruct = tryCast(struct(farDate), notNullField)
+    assert(farStruct.nullable)
+    checkEvaluation(farStruct, null)
+    checkEvaluation(GetStructField(farStruct, 0), null)
+    checkEvaluation(GetStructField(tryCast(struct(nearDate), notNullField), 0), nearMicros)
+    // Any map key.
+    val farKey = tryCast(CreateMap(Seq(farDate, Literal(1))),
+      MapType(TimestampType, IntegerType, valueContainsNull = true))
+    assert(farKey.nullable)
+    checkEvaluation(farKey, null)
+    checkEvaluation(MapKeys(farKey), null)
+    // A NOT NULL array element or map value.
+    Seq(
+      tryCast(CreateArray(Seq(nearDate, farDate)), ArrayType(TimestampType, containsNull = false)),
+      tryCast(CreateMap(Seq(Literal(1), farDate)),
+        MapType(IntegerType, TimestampType, valueContainsNull = false))
+    ).foreach { cast =>
+      assert(cast.nullable, cast.dataType)
+      checkEvaluation(cast, null)
+    }
+    // Between the TIMESTAMP and TIMESTAMP_NTZ families, as in the top-level test above.
+    val ntzStruct = Cast(struct(Literal.create(Long.MaxValue, TimestampType)),
+      StructType(Seq(StructField("a", TimestampNTZType, nullable = false))), Some("Asia/Tokyo"),
+      EvalMode.TRY)
+    assert(ntzStruct.nullable)
+    checkEvaluation(ntzStruct, null)
+    // The failure reaches the nearest enclosing value that can be NULL, through every NOT NULL one.
+    checkEvaluation(
+      tryCast(struct(struct(farDate)),
+        StructType(Seq(StructField("a", notNullField, nullable = true)))),
+      Row(null))
+    val notNullInner = tryCast(struct(struct(farDate)),
+      StructType(Seq(StructField("a", notNullField, nullable = false))))
+    assert(notNullInner.nullable)
+    checkEvaluation(notNullInner, null)
+    val structs = tryCast(CreateArray(Seq(struct(farDate), struct(nearDate))),
+      ArrayType(notNullField, containsNull = true))
+    assert(!structs.nullable)
+    checkEvaluation(structs, Seq(null, Row(nearMicros)))
+    // Other conversions that fail into a NOT NULL slot, such as an INT that overflows a TINYINT.
+    val ints = CreateArray(Seq(Literal(1000), Literal(1)))
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = false)), null)
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = true)), Seq(null, 1.toByte))
+    checkEvaluation(
+      tryCast(struct(Literal(1000)), StructType(Seq(StructField("a", ByteType, nullable = false)))),
+      null)
+
+    // A slot that can be NULL keeps the NULL, and the cast of a non-nullable child stays
+    // non-nullable.
+    val nullableElements =
+      tryCast(CreateArray(Seq(farDate, nearDate)), ArrayType(TimestampType, containsNull = true))
+    assert(!nullableElements.nullable)
+    checkEvaluation(nullableElements, Seq(null, nearMicros))
+    // A widening within the TIMESTAMP_NTZ family never fails, also in a NOT NULL slot.
+    val ntzToNanos = Cast(
+      AttributeReference("s", StructType(Seq(StructField("a", TimestampNTZType, nullable = false))),
+        nullable = false)(),
+      StructType(Seq(StructField("a", TimestampNTZNanosType(9), nullable = false))),
+      evalMode = EvalMode.TRY)
+    assert(!ntzToNanos.nullable)
+    // Outside TRY, the same casts keep their nullability and results.
+    Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+      val nearStruct = Cast(struct(nearDate), notNullField, UTC_OPT, mode)
+      assert(!nearStruct.nullable, mode)
+      checkEvaluation(nearStruct, Row(nearMicros))
+      val nearKey = Cast(CreateMap(Seq(nearDate, Literal(1))),
+        MapType(TimestampType, IntegerType, valueContainsNull = true), UTC_OPT, mode)
+      assert(!nearKey.nullable, mode)
+      checkEvaluation(MapKeys(nearKey), Seq(nearMicros))
     }
   }
 
@@ -3256,10 +3437,16 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("cast struct to FILE: null uri fails with CAST_TO_FILE_TYPE.NULL_URI") {
-    checkErrorInExpression[SparkRuntimeException](
-      cast(publicFileLiteral(uri = null), FileType()),
-      "CAST_TO_FILE_TYPE.NULL_URI",
-      Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS))))
+    val c = cast(publicFileLiteral(uri = null), FileType())
+    val parameters = Map("sourceType" -> toSQLType(StructType(FileType.PUBLIC_FIELDS)))
+    checkErrorInExpression[SparkRuntimeException](c, "CAST_TO_FILE_TYPE.NULL_URI", parameters)
+    if (evalMode != EvalMode.TRY) {
+      checkError(
+        exception = intercept[SparkRuntimeException](c.eval(InternalRow.empty)),
+        condition = "CAST_TO_FILE_TYPE.NULL_URI",
+        sqlState = "22023",
+        parameters = parameters)
+    }
   }
 
   test("cast nested structs to FILE") {
@@ -3353,9 +3540,20 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val accepted = Seq(
       new StructType().add("f", FileType()),
       ArrayType(FileType()),
-      MapType(StringType, FileType()),
-      new StructType().add("s", new StructType().add("a", IntegerType), nullable = false))
+      MapType(StringType, FileType()))
     accepted.foreach { to =>
+      val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+      assert(result.isSuccess, s"VARIANT -> $to: $result")
+    }
+    // Any non-nullable slot is rejected by default for the same reason (SPARK-61831), so check
+    // with the legacy conf that allows the others that this rule still rejects a FILE slot, and
+    // only a FILE slot.
+    withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> "true") {
+      rejected.foreach { to =>
+        val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
+        assert(result.isFailure, s"VARIANT -> $to: $result")
+      }
+      val to = new StructType().add("s", new StructType().add("a", IntegerType), nullable = false)
       val result = cast(Literal.create(null, VariantType), to).checkInputDataTypes()
       assert(result.isSuccess, s"VARIANT -> $to: $result")
     }
@@ -3451,5 +3649,28 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       """"checksum":"v1"},null]""")
     checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
+  }
+
+  test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
+    // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
+    // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.
+    val cases = Seq(
+      (LocalDate.of(-1, 1, 1), "-0001-01-01", "0002-01-01"),
+      (LocalDate.of(0, 1, 1), "0000-01-01", "0001-01-01"),
+      (LocalDate.of(1, 1, 1), "0001-01-01", "0001-01-01"),
+      (LocalDate.of(999, 1, 1), "0999-01-01", "0999-01-01"),
+      (LocalDate.of(2021, 1, 1), "2021-01-01", "2021-01-01"),
+      (LocalDate.of(9999, 12, 31), "9999-12-31", "9999-12-31"),
+      (LocalDate.of(10000, 1, 1), "+10000-01-01", "10000-01-01"))
+
+    LegacyBehaviorPolicy.values.foreach { policy =>
+      withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> policy.toString) {
+        cases.foreach { case (date, expected, legacyExpected) =>
+          val dateLiteral = Literal.create(localDateToDays(date), DateType)
+          val expectedStr = if (policy == LegacyBehaviorPolicy.LEGACY) legacyExpected else expected
+          checkEvaluation(cast(dateLiteral, StringType), expectedStr)
+        }
+      }
+    }
   }
 }

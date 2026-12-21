@@ -854,8 +854,7 @@ case class DescribeColumnCommand(
     }
     if (!field.isInstanceOf[Attribute]) {
       // If the field is not an attribute after `resolve`, then it's a nested field.
-      throw QueryCompilationErrors.commandNotSupportNestedColumnError(
-        "DESC TABLE COLUMN", colName)
+      throw QueryCompilationErrors.describeNestedColumnNotSupportedError(colNameParts)
     }
 
     val catalogTable = catalog.getTempViewOrPermanentTableMetadata(table)
@@ -870,7 +869,7 @@ case class DescribeColumnCommand(
       None
     }
 
-    val dataType = CharVarcharUtils.getRawType(field.metadata)
+    val dataType = CharVarcharUtils.getRawType(field.dataType, field.metadata)
       .getOrElse(field.dataType).catalogString
     val buffer = ArrayBuffer[Row](
       Row("col_name", field.name),

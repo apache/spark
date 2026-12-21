@@ -56,16 +56,17 @@ object ReplaceNullWithFalseInPredicate extends Rule[LogicalPlan] {
     _.containsAnyPattern(NULL_LITERAL, TRUE_OR_FALSE_LITERAL, INSET, LIKE_FAMLIY), ruleId) {
     case f @ Filter(cond, _) => f.copy(condition = replaceNullWithFalse(cond))
     case j @ Join(_, _, _, Some(cond), _) => j.copy(condition = Some(replaceNullWithFalse(cond)))
-    case rd @ ReplaceData(_, cond, _, _, _, groupFilterCond, _) =>
+    case rd @ ReplaceData(_, cond, _, _, _, _, groupFilterCond, _) =>
       val newCond = replaceNullWithFalse(cond)
       val newGroupFilterCond = groupFilterCond.map(replaceNullWithFalse)
       rd.copy(condition = newCond, groupFilterCondition = newGroupFilterCond)
-    case wd @ WriteDelta(_, cond, _, _, _, groupFilterCond, _) =>
+    case wd @ WriteDelta(_, cond, _, _, _, _, groupFilterCond, _) =>
       val newCond = replaceNullWithFalse(cond)
       val newGroupFilterCond = groupFilterCond.map(replaceNullWithFalse)
       wd.copy(condition = newCond, groupFilterCondition = newGroupFilterCond)
-    case d @ DeleteFromTable(_, cond) => d.copy(condition = replaceNullWithFalse(cond))
-    case u @ UpdateTable(_, _, Some(cond)) => u.copy(condition = Some(replaceNullWithFalse(cond)))
+    case d @ DeleteFromTable(_, cond, _) => d.copy(condition = replaceNullWithFalse(cond))
+    case u @ UpdateTable(_, _, Some(cond), _) =>
+      u.copy(condition = Some(replaceNullWithFalse(cond)))
     case m: MergeIntoTable =>
       m.copy(
         mergeCondition = replaceNullWithFalse(m.mergeCondition),

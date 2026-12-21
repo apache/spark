@@ -36,9 +36,12 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.columnar.{CachedBatch, SimpleMetricsCachedBatchSerializer}
 import org.apache.spark.sql.errors.ExecutionErrors
+import org.apache.spark.sql.execution.{ColumnarToRowExec, ColumnarToRowTransition, FileSourceScanExec, SparkPlan}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -80,6 +83,40 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
   // only real precondition for columnar input is that the plan can produce columnar output, which
   // InMemoryRelation already checks via cachedPlan.supportsColumnar before calling this.
   override def supportsColumnarInput(schema: Seq[Attribute]): Boolean = true
+
+  override def convertToColumnarPlanIfPossible(plan: SparkPlan): SparkPlan = {
+    // Without the CHAR/VARCHAR projection, a whole reader batch of widened values can reach
+    // the cache. Preserve the batching and statistics of the projected input.
+    def isNormalizingScan(p: SparkPlan): Boolean = p match {
+      case s: FileSourceScanExec => s.normalization.nonEmpty && s.supportsColumnar
+      case _ => false
+    }
+
+    plan match {
+      case a: AdaptiveSparkPlanExec if a.inputPlan.exists(isNormalizingScan) =>
+        // AQE requested columnar cache output even with the row projection. Retain the row
+        // boundary even for a scan below a join: replanning can eliminate the join and feed
+        // the scan directly into the cache.
+        val toRows = new Rule[SparkPlan] {
+          override def apply(p: SparkPlan): SparkPlan = p match {
+            case batchPlan if FileSourceScanExec.mayForwardNormalizedBatch(batchPlan) =>
+              // Keep a columnar operator's inputs columnar; convert its output instead.
+              val rows = ColumnarToRowExec(batchPlan)
+              rows.copyTagsFrom(batchPlan)
+              rows
+            case _: ColumnarToRowTransition => p
+            // AQE preparation can remove a redundant row operator above the scan.
+            case _ if !p.supportsColumnar => p.mapChildren(apply)
+            case _ => p
+          }
+        }
+        a.copy(inputPlan = toRows(a.inputPlan), preprocessingRules = a.preprocessingRules :+ toRows,
+          supportsColumnar = true)
+      case _ =>
+        val columnar = super.convertToColumnarPlanIfPossible(plan)
+        if (FileSourceScanExec.mayForwardNormalizedBatch(columnar)) plan else columnar
+    }
+  }
 
   override def convertInternalRowToCachedBatch(
       input: RDD[InternalRow],
@@ -195,6 +232,8 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
         // Geometry/Geography are represented as an Arrow struct (srid + wkb); the fast-path
         // ArrowColumnReader does not handle them, so route them through the fallback.
         case _: GeometryType | _: GeographyType => true
+        // FILE is likewise an Arrow struct (its six fields), which the fast path cannot read.
+        case _: FileType => true
         // Nanosecond timestamps write a 16-byte TimestampNanosVal payload into the UnsafeRow;
         // the fast-path typed readers only write fixed primitives, so use the fallback, which
         // reads through ArrowColumnVector.getTimestampNTZNanos/getTimestampLTZNanos.

@@ -240,6 +240,17 @@ trait ReadStateStore {
       colFamilyName: String = StateStore.DEFAULT_COL_FAMILY_NAME): StateStoreIterator[UnsafeRowPair]
 
   /**
+   * [[prefixScanWithMultiValues]] with a hint that the store may reuse a native iterator across
+   * the scans of the task. Scans of a task that overlap still read separate iterators.
+   */
+  def prefixScanWithMultiValues(
+      prefixKey: UnsafeRow,
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    prefixScanWithMultiValues(prefixKey, colFamilyName)
+  }
+
+  /**
    * Scan key-value pairs in the range [startKey, endKey).
    *
    * @param startKey None to scan from the beginning of the column family,
@@ -282,6 +293,18 @@ trait ReadStateStore {
       colFamilyName: String = StateStore.DEFAULT_COL_FAMILY_NAME)
     : StateStoreIterator[UnsafeRowPair] = {
     throw StateStoreErrors.unsupportedOperationException("rangeScanWithMultiValues", "")
+  }
+
+  /**
+   * [[rangeScanWithMultiValues]] with a hint that the store may reuse a native iterator across
+   * the scans of the task. Scans of a task that overlap still read separate iterators.
+   */
+  def rangeScanWithMultiValues(
+      startKey: Option[UnsafeRow],
+      endKey: Option[UnsafeRow],
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    rangeScanWithMultiValues(startKey, endKey, colFamilyName)
   }
 
   /** Return an iterator containing all the key-value pairs in the StateStore. */
@@ -528,6 +551,13 @@ class WrappedReadStateStore(store: StateStore) extends ReadStateStore {
     store.prefixScanWithMultiValues(prefixKey, colFamilyName)
   }
 
+  override def prefixScanWithMultiValues(
+      prefixKey: UnsafeRow,
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    store.prefixScanWithMultiValues(prefixKey, colFamilyName, reuseIterator)
+  }
+
   override def rangeScan(
       startKey: Option[UnsafeRow],
       endKey: Option[UnsafeRow],
@@ -540,6 +570,14 @@ class WrappedReadStateStore(store: StateStore) extends ReadStateStore {
       endKey: Option[UnsafeRow],
       colFamilyName: String): StateStoreIterator[UnsafeRowPair] = {
     store.rangeScanWithMultiValues(startKey, endKey, colFamilyName)
+  }
+
+  override def rangeScanWithMultiValues(
+      startKey: Option[UnsafeRow],
+      endKey: Option[UnsafeRow],
+      colFamilyName: String,
+      reuseIterator: Boolean): StateStoreIterator[UnsafeRowPair] = {
+    store.rangeScanWithMultiValues(startKey, endKey, colFamilyName, reuseIterator)
   }
 
   override def iteratorWithMultiValues(
@@ -1913,7 +1951,29 @@ object StateStore extends Logging {
       processUnloadedOnly: Boolean = false): Unit = {
     logDebug("Doing maintenance")
     if (SparkEnv.get == null) {
-      throw new IllegalStateException("SparkEnv not active, cannot do maintenance on StateStores")
+      val (providers, pools) = loadedProviders.synchronized {
+        if (maintenanceTask != null) maintenanceTask.stop()
+        val providers = loadedProviders.toSeq
+        loadedProviders.clear()
+        (providers, Seq(highPriorityThreadPool, lowPriorityThreadPool).filter(_ != null))
+      }
+      pools.foreach(_.shutdown())
+      pools.foreach(_.awaitStop())
+      val queued = Iterator.continually(unloadedProvidersToClose.poll()).takeWhile(_ != null)
+        .map { case (id, provider, _) => (id, provider) }
+      val error = new IllegalStateException(
+        "SparkEnv not active, cannot do maintenance on StateStores")
+      (providers.iterator ++ queued).foreach { case (id, provider) =>
+        provider.maintenanceLock.writeLock().lock()
+        try {
+          closeProvider(id, provider)
+        } catch {
+          case NonFatal(e) => error.addSuppressed(e)
+        } finally {
+          provider.maintenanceLock.writeLock().unlock()
+        }
+      }
+      throw error
     }
 
     // Providers that couldn't be processed now and need to be added back to the queue

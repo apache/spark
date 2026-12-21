@@ -1,7 +1,6 @@
 ---
 layout: global
 title: "Migration Guide: PySpark (Python on Spark)"
-displayTitle: "Migration Guide: PySpark (Python on Spark)"
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
