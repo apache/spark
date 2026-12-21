@@ -30,6 +30,9 @@ import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec}
 object ExplainUtils extends AdaptiveSparkPlanHelper {
   def localIdMap: ThreadLocal[java.util.Map[QueryPlan[_], Int]] = QueryPlan.localIdMap
 
+  private def newVisitedSet(): java.util.Set[QueryPlan[_]] =
+    java.util.Collections.newSetFromMap(new IdentityHashMap[QueryPlan[_], java.lang.Boolean]())
+
   /**
    * Given a input physical plan, performs the following tasks.
    *   1. Computes the whole stage codegen id for current operator and records it in the
@@ -51,7 +54,7 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
       append: String => Unit,
       collectedOperators: BitSet): Unit = {
     try {
-      generateWholeStageCodegenIds(plan)
+      generateWholeStageCodegenIds(plan, newVisitedSet())
 
       QueryPlan.append(
         plan,
@@ -63,7 +66,7 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
       append("\n")
 
       val operationsWithID = ArrayBuffer.empty[QueryPlan[_]]
-      collectOperatorsWithID(plan, operationsWithID, collectedOperators)
+      collectOperatorsWithID(plan, operationsWithID, collectedOperators, newVisitedSet())
       operationsWithID.foreach(p => append(p.verboseStringWithOperatorId()))
 
     } catch {
@@ -90,17 +93,18 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
       // Initialize an array of ReusedExchanges to help find Adaptively Optimized Out
       // Exchanges as part of SPARK-42753
       val reusedExchanges = ArrayBuffer.empty[ReusedExchangeExec]
+      val visited = newVisitedSet()
 
       var currentOperatorID = 0
       currentOperatorID = generateOperatorIDs(plan, currentOperatorID, idMap, reusedExchanges,
-        true)
+        true, visited)
 
       val subqueries = ArrayBuffer.empty[(SparkPlan, Expression, BaseSubqueryExec)]
       getSubqueries(plan, subqueries)
 
       currentOperatorID = subqueries.foldLeft(currentOperatorID) {
         (curId, plan) => generateOperatorIDs(plan._3.child, curId, idMap, reusedExchanges,
-          true)
+          true, visited)
       }
 
       // SPARK-42753: Process subtree for a ReusedExchange with unknown child
@@ -110,7 +114,7 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
         if (!idMap.containsKey(child)) {
           optimizedOutExchanges.append(child)
           currentOperatorID = generateOperatorIDs(child, currentOperatorID, idMap,
-            reusedExchanges, false)
+            reusedExchanges, false, visited)
         }
       }
 
@@ -175,6 +179,8 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
    * @param addReusedExchanges Whether to add ReusedExchange nodes to reusedExchanges set. We set it
    *                           to false to avoid processing more nested ReusedExchanges nodes in the
    *                           subtree of an Adpatively Optimized Out Exchange.
+   * @param visited The plans this function was already called on. A plan shared by several
+   *                operators, e.g. a cached plan, already has the ids of its whole subtree.
    * @return The last generated operation id for this input plan. This is to ensure we always
    *         assign incrementing unique id to each operator.
    */
@@ -183,10 +189,11 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
       startOperatorID: Int,
       idMap: java.util.Map[QueryPlan[_], Int],
       reusedExchanges: ArrayBuffer[ReusedExchangeExec],
-      addReusedExchanges: Boolean): Int = {
+      addReusedExchanges: Boolean,
+      visited: java.util.Set[QueryPlan[_]]): Int = {
     var currentOperationID = startOperatorID
     // Skip the subqueries as they are not printed as part of main query block.
-    if (plan.isInstanceOf[BaseSubqueryExec]) {
+    if (plan.isInstanceOf[BaseSubqueryExec] || !visited.add(plan)) {
       return currentOperationID
     }
 
@@ -205,21 +212,21 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
       case _: InputAdapter =>
       case p: AdaptiveSparkPlanExec =>
         currentOperationID = generateOperatorIDs(p.executedPlan, currentOperationID, idMap,
-          reusedExchanges, addReusedExchanges)
+          reusedExchanges, addReusedExchanges, visited)
         if (!p.executedPlan.fastEquals(p.initialPlan)) {
           currentOperationID = generateOperatorIDs(p.initialPlan, currentOperationID, idMap,
-            reusedExchanges, addReusedExchanges)
+            reusedExchanges, addReusedExchanges, visited)
         }
         setOpId(p)
       case p: QueryStageExec =>
         currentOperationID = generateOperatorIDs(p.plan, currentOperationID, idMap,
-          reusedExchanges, addReusedExchanges)
+          reusedExchanges, addReusedExchanges, visited)
         setOpId(p)
       case other: QueryPlan[_] =>
         setOpId(other)
         currentOperationID = other.innerChildren.foldLeft(currentOperationID) {
           (curId, plan) => generateOperatorIDs(plan, curId, idMap, reusedExchanges,
-            addReusedExchanges)
+            addReusedExchanges, visited)
         }
     }
     currentOperationID
@@ -233,13 +240,16 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
    * @param operators An output parameter that contains the operators.
    * @param collectedOperators The IDs of the operators that are already collected and we shouldn't
    *                           collect again.
+   * @param visited The plans this function was already called on, whose whole subtree is already
+   *                collected.
    */
   private def collectOperatorsWithID(
       plan: QueryPlan[_],
       operators: ArrayBuffer[QueryPlan[_]],
-      collectedOperators: BitSet): Unit = {
+      collectedOperators: BitSet,
+      visited: java.util.Set[QueryPlan[_]]): Unit = {
     // Skip the subqueries as they are not printed as part of main query block.
-    if (plan.isInstanceOf[BaseSubqueryExec]) {
+    if (plan.isInstanceOf[BaseSubqueryExec] || !visited.add(plan)) {
       return
     }
 
@@ -253,36 +263,40 @@ object ExplainUtils extends AdaptiveSparkPlanHelper {
       case _: WholeStageCodegenExec =>
       case _: InputAdapter =>
       case p: AdaptiveSparkPlanExec =>
-        collectOperatorsWithID(p.executedPlan, operators, collectedOperators)
+        collectOperatorsWithID(p.executedPlan, operators, collectedOperators, visited)
         if (!p.executedPlan.fastEquals(p.initialPlan)) {
-          collectOperatorsWithID(p.initialPlan, operators, collectedOperators)
+          collectOperatorsWithID(p.initialPlan, operators, collectedOperators, visited)
         }
         collectOperatorWithID(p)
       case p: QueryStageExec =>
-        collectOperatorsWithID(p.plan, operators, collectedOperators)
+        collectOperatorsWithID(p.plan, operators, collectedOperators, visited)
         collectOperatorWithID(p)
       case other: QueryPlan[_] =>
         collectOperatorWithID(other)
-        other.innerChildren.foreach(collectOperatorsWithID(_, operators, collectedOperators))
+        other.innerChildren.foreach(
+          collectOperatorsWithID(_, operators, collectedOperators, visited))
     }
   }
 
   /**
    * Traverses the supplied input plan in a top-down fashion and records the
-   * whole stage code gen id in the plan via setting a tag.
+   * whole stage code gen id in the plan via setting a tag. The ids of a plan do not depend on where
+   * it is reached from, so the plans in `visited`, which were already traversed, are skipped.
    */
-  private def generateWholeStageCodegenIds(plan: QueryPlan[_]): Unit = {
+  private def generateWholeStageCodegenIds(
+      plan: QueryPlan[_],
+      visited: java.util.Set[QueryPlan[_]]): Unit = {
     var currentCodegenId = -1
 
     def setCodegenId(p: QueryPlan[_], children: Seq[QueryPlan[_]]): Unit = {
       if (currentCodegenId != -1) {
         p.setTagValue(QueryPlan.CODEGEN_ID_TAG, currentCodegenId)
       }
-      children.foreach(generateWholeStageCodegenIds)
+      children.foreach(generateWholeStageCodegenIds(_, visited))
     }
 
     // Skip the subqueries as they are not printed as part of main query block.
-    if (plan.isInstanceOf[BaseSubqueryExec]) {
+    if (plan.isInstanceOf[BaseSubqueryExec] || !visited.add(plan)) {
       return
     }
     plan.foreach {
