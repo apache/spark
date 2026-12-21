@@ -629,11 +629,20 @@ trait WatermarkSupport extends SparkPlan {
   lazy val allowMultipleStatefulOperators: Boolean =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
+  /**
+   * The value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]] for the query. It is read when
+   * the plan is built on the driver, and tasks use this value: they do not read the conf, which
+   * the query may pin to a value of its checkpoint.
+   */
+  protected val watermarkReadsWindowEnd: Boolean =
+    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
   /** Generate an expression that matches data older than the watermark */
   private def watermarkExpression(watermark: Option[Long]): Option[Expression] = {
     WatermarkSupport.watermarkExpression(
       WatermarkSupport.findEventTimeColumn(child.output,
-        allowMultipleEventTimeColumns = !allowMultipleStatefulOperators), watermark)
+        allowMultipleEventTimeColumns = !allowMultipleStatefulOperators), watermark,
+      watermarkReadsWindowEnd)
   }
 
   /** Predicate based on keys that matches data older than the late event filtering watermark */
@@ -687,14 +696,19 @@ trait WatermarkSupport extends SparkPlan {
 
 object WatermarkSupport {
 
-  /** Generate an expression on given attributes that matches data older than the watermark */
+  /**
+   * Generate an expression on given attributes that matches data older than the watermark.
+   * `readWindowEnd` is the value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]] for the
+   * query, as in [[windowEndOrdinal]].
+   */
   def watermarkExpression(
       optionalWatermarkExpression: Option[Expression],
-      optionalWatermarkMs: Option[Long]): Option[Expression] = {
+      optionalWatermarkMs: Option[Long],
+      readWindowEnd: Boolean): Option[Expression] = {
     if (optionalWatermarkExpression.isEmpty || optionalWatermarkMs.isEmpty) return None
 
     Some(LessThanOrEqual(
-      eventTimeValue(optionalWatermarkExpression.get),
+      eventTimeValue(optionalWatermarkExpression.get, readWindowEnd),
       Literal(optionalWatermarkMs.get * 1000)))
   }
 
@@ -702,9 +716,10 @@ object WatermarkSupport {
    * The event time, in microseconds, that a watermark column carries: the column itself for a
    * timestamp, or the end of the window for a window struct.
    */
-  def eventTimeValue(eventTimeColumn: Expression): Expression =
+  def eventTimeValue(eventTimeColumn: Expression, readWindowEnd: Boolean): Expression =
     eventTimeColumn.dataType match {
-      case window: StructType => GetStructField(eventTimeColumn, windowEndOrdinal(window))
+      case window: StructType =>
+        GetStructField(eventTimeColumn, windowEndOrdinal(window, readWindowEnd))
       case _ => eventTimeColumn
     }
 
@@ -712,8 +727,13 @@ object WatermarkSupport {
    * The ordinal of the event time in a window struct. With the fix enabled, use the first
    * field named `end` if it is a timestamp, as required by `withWatermark`. Otherwise use the
    * second-field ordinal 1, preserving state eviction's old choice and V4's old row read.
+   *
+   * `readWindowEnd` is the value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]] for the
+   * query, which enables the fix. The caller reads it when the plan is built on the driver, as
+   * tasks do not read the conf that the query may pin to a value of its checkpoint.
    */
-  def windowEndOrdinal(window: StructType): Int = windowEndField(window).ordinal
+  def windowEndOrdinal(window: StructType, readWindowEnd: Boolean): Int =
+    windowEndField(window, readWindowEnd).ordinal
 
   private[sql] case class WindowEventTimeRead(
       numFields: Int,
@@ -726,10 +746,11 @@ object WatermarkSupport {
    * real layout once the struct has more than 64 fields, so the kill switch must preserve both
    * arguments to the old read.
    */
-  private[sql] def windowEndField(window: StructType): WindowEventTimeRead = {
+  private[sql] def windowEndField(
+      window: StructType,
+      readWindowEnd: Boolean): WindowEventTimeRead = {
     val ordinal = window.fields.indexWhere(_.name == "end")
-    if (SQLConf.get.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END) &&
-        ordinal >= 0 && window.fields(ordinal).dataType == TimestampType) {
+    if (readWindowEnd && ordinal >= 0 && window.fields(ordinal).dataType == TimestampType) {
       WindowEventTimeRead(window.length, ordinal, readsWindowEnd = true)
     } else {
       // transformWithState can set an event time column without the withWatermark type check.
@@ -1658,7 +1679,8 @@ case class StreamingDeduplicateExec(
       // that only differs under the non-default allowMultiple=false with 2+ event-time columns
       // outside the dedup key.)
       allowMultipleEventTimeColumns = !allowMultipleStatefulOperators,
-      incrementalAwareEvictionWatermark)
+      incrementalAwareEvictionWatermark,
+      watermarkReadsWindowEnd)
 
     CompletionIterator[UnsafeRowPair, Iterator[UnsafeRowPair]](evictionIterator, {
       numRowsReadDuringEviction += evictionIterator.numRowsReadDuringEvictionSoFar
@@ -1713,10 +1735,6 @@ case class StreamingDeduplicateWithinWatermarkExec(
 
   protected val extraOptionOnStateStore: Map[String, String] = Map.empty
 
-  // Read when the plan is built, so that rows expire on the same scale as the watermark.
-  private val watermarkReadsWindowEnd: Boolean =
-    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
-
   // Below variables are defined as lazy, as evaluating these variables does not work with
   // canonicalized plan. Specifically, attributes in child won't have an event time column in
   // the canonicalized plan. These variables are NOT referenced in canonicalized plan, hence
@@ -1738,7 +1756,7 @@ case class StreamingDeduplicateWithinWatermarkExec(
         // transformWithState can set any struct as the event time column, and then the second
         // field is read.
         val readsWindowEnd = WatermarkSupport.windowEndField(
-          eventTimeCol.dataType.asInstanceOf[StructType]).readsWindowEnd
+          eventTimeCol.dataType.asInstanceOf[StructType], watermarkReadsWindowEnd).readsWindowEnd
         row => {
           val eventTime = projection(row)
           if (!eventTime.isNullAt(0)) {
