@@ -1224,6 +1224,31 @@ class StreamSuite extends StreamTest {
     }
   }
 
+  test("SPARK-63143: two streaming limits in a union, one over an input without data") {
+    // Without the fix, the limit on input1 is removed in a micro-batch in which input1 has no
+    // data, so the limit on input2 takes over its operator ID and reads its count: no error, but
+    // rows of input2 are lost.
+    for (excludedRules <- Seq(ConvertToLocalRelation.ruleName, "")) {
+      val input1 = MemoryStream[Int]
+      val input2 = MemoryStream[Int]
+      val query = input1.toDF().limit(2).union(input2.toDF().limit(4))
+      val batchAnswer =
+        Seq(1, 2).toDF().limit(2).union(Seq(10, 11, 12, 13).toDF().limit(4)).collect()
+      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules) {
+        testStream(query)(
+          MultiAddData(input1, 1, 2)(input2, 10),
+          CheckNewAnswer(1, 2, 10),
+          assertNumStreamingLimits(2),
+          // input1 has no data.
+          AddData(input2, 11, 12, 13),
+          CheckNewAnswer(11, 12, 13),
+          assertNumStreamingLimits(2),
+          CheckAnswer(batchAnswer.toSeq: _*))
+      }
+    }
+  }
+
   test("SPARK-63143: a checkpoint without the conf keeps removing the streaming limit") {
     val key = SQLConf.CAN_REMOVE_STREAMING_LIMIT.key
     withTempDir { checkpointDir =>
